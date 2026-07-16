@@ -4998,6 +4998,9 @@ fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, _stops: bool) -
     if vm.docker_socket {
         unsupported.push("Docker socket forwarding");
     }
+    if vm.waypipe {
+        unsupported.push("Wayland forwarding");
+    }
     // An attached host disk is a device the restored guest would find
     // missing; its contents never travel with the checkpoint.
     if !vm.disks.is_empty() {
@@ -12648,6 +12651,13 @@ mod tests {
         validate_capture_profile(&record, false).unwrap();
         record.source_smolmachine = Some("/tmp/source.smolmachine".to_string());
         validate_capture_profile(&record, false).unwrap();
+
+        // A GUI bridge to the host display cannot be restored either.
+        record.waypipe = true;
+        let error = validate_capture_profile(&record, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Wayland forwarding"), "{error}");
     }
 
     #[test]

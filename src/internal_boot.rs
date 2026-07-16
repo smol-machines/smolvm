@@ -933,6 +933,16 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
                 }
             }
         });
+    // The host `waypipe client` listens here; a stale socket would refuse its bind.
+    let waypipe_socket: Option<std::path::PathBuf> = if config.waypipe {
+        config.vsock_socket.parent().map(|dir| {
+            let path = dir.join("waypipe.sock");
+            let _ = std::fs::remove_file(&path);
+            path
+        })
+    } else {
+        None
+    };
 
     // This process's stderr (the startup log) and the guest console are
     // written for the machine's whole life, at a rate the guest drives (a
@@ -972,6 +982,7 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
         workload_log_socket: workload_log_socket.as_deref(),
         auto_ports: config.auto_ports.as_ref(),
         published_sockets: &published_sockets,
+        waypipe_socket: waypipe_socket.as_deref(),
         packed_layers_dir: config.packed_layers_dir.as_deref(),
         packed_layers_dax_window: config.packed_layers_dax_window,
         extra_disks: &config.extra_disks,
