@@ -692,7 +692,7 @@ pub struct RunCmd {
             // The one-shot pack runner has no way to apply these, so they are
             // refused by name rather than dropped; `machine create --from`
             // takes every one of them.
-            "block_private", "allow_private", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
+            "block_private", "allow_private", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "waypipe", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
         help_heading = "Machine source"
     )]
     pub from: Option<PathBuf>,
@@ -1069,6 +1069,12 @@ pub struct RunCmd {
     #[arg(long = "serial", value_name = "DEVICE[:BAUD]")]
     pub serial: Vec<String>,
 
+    /// Forward guest Wayland apps to the host compositor over vsock. Bridges a
+    /// guest waypipe vsock port to a host Unix socket; run `waypipe client` on
+    /// it and `waypipe server --vsock` in the VM. Requires waypipe in the VM.
+    #[arg(long, help_heading = "Hardware")]
+    pub waypipe: bool,
+
     /// Mount ~/.docker/ into the VM. Registry credentials from `docker login`
     /// (credential helpers included) are resolved on the host for every pull,
     /// so this is only needed for other contents of the directory.
@@ -1353,6 +1359,7 @@ fn can_run_via_packed_launcher(
         && params.disks.is_empty()
         && params.cache_disk.is_none()
         && !params.docker_socket
+        && !params.waypipe
         && params.published_sockets.is_empty()
         && params.auto_ports.is_none()
         && !allow_host_loopback
@@ -1786,6 +1793,7 @@ impl RunCmd {
         params.ssh_agent |= self.ssh_agent;
         params.cuda |= self.cuda;
         params.docker_socket |= self.docker_socket;
+        params.waypipe |= self.waypipe;
         params.gpu |= self.gpu;
         if self.gpu_vram_mib.is_some() {
             params.gpu_vram_mib = self.gpu_vram_mib;
@@ -2491,6 +2499,7 @@ impl RunCmd {
             ssh_agent_socket,
             cuda: self.cuda || params.cuda,
             expose_docker: self.docker_socket || params.docker_socket,
+            waypipe: self.waypipe || params.waypipe,
             auto_ports: params.auto_ports.clone(),
             dns_filter_hosts: params.dns_filter_hosts.clone(),
             credentials: params.credential_policy.as_ref().and_then(|policy| {
@@ -2557,6 +2566,22 @@ impl RunCmd {
                 "Docker socket exposed — once dockerd is running in the VM, reach it with:\n  \
                  DOCKER_HOST=unix://{} docker ps",
                 sock.display()
+            );
+        }
+
+        // Tell the user how to bring up the Wayland bridge. smolvm bridges the
+        // guest's outbound waypipe vsock port to this host Unix socket; the user
+        // runs a `waypipe client` listening on it, next to the host compositor,
+        // and `waypipe server --vsock` in the VM for each app.
+        if self.waypipe || params.waypipe {
+            let sock = smolvm::agent::vm_data_dir(&vm_name).join("waypipe.sock");
+            eprintln!(
+                "Waypipe forwarding enabled. On the host, run a listening client:\n  \
+                 waypipe -s {} client\n\
+                 then in the VM run an app through the vsock server:\n  \
+                 waypipe --vsock -s {} server -- weston-terminal",
+                sock.display(),
+                smolvm_protocol::ports::WAYPIPE
             );
         }
 
@@ -3682,6 +3707,7 @@ mod tests {
             &["--disk", "/tmp/disk.img"],
             &["--cache-disk", "/tmp/base.img:/cache"],
             &["--docker-socket"],
+            &["--waypipe"],
             &["--expose-socket", "/run/app.sock"],
             &["--mount-socket", "/run/h.sock:/run/g.sock"],
             &["--init", "true"],
@@ -5205,6 +5231,7 @@ mod tests {
             &["--network", "fabric"],
             &["--disk-durability", "deferred"],
             &["--docker-socket"],
+            &["--waypipe"],
             &["--expose-socket", "/run/app.sock"],
             &["--allow-host-loopback"],
             &["--docker-config"],
@@ -6040,6 +6067,12 @@ pub struct CreateCmd {
     #[arg(long)]
     pub docker_socket: bool,
 
+    /// Forward guest Wayland apps to the host compositor over vsock. Bridges a
+    /// guest waypipe vsock port to a host Unix socket; run `waypipe client` on
+    /// it and `waypipe server --vsock` in the VM. Requires waypipe in the VM.
+    #[arg(long)]
+    pub waypipe: bool,
+
     /// Publish every TCP port a process in the machine listens on at the same
     /// port on host loopback while it listens (dev servers, `docker run -p`).
     /// A host port already in use is skipped; ports below 1024 are not
@@ -6462,6 +6495,7 @@ impl CreateCmd {
             cuda,
             auto_graph,
             docker_socket,
+            waypipe,
             auto_ports,
             auto_ports_exclude,
             secret_env,
@@ -6609,6 +6643,7 @@ impl CreateCmd {
         }
         cli.cuda |= *cuda;
         cli.docker_socket |= *docker_socket;
+        cli.waypipe |= *waypipe;
         cli.auto_ports =
             merge_auto_ports_flags(cli.auto_ports.take(), *auto_ports, auto_ports_exclude);
         cli.gpu |= *gpu;
