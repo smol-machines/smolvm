@@ -352,6 +352,9 @@ pub struct LaunchFeatures {
     /// port to a host Unix socket in the VM data dir, where the user runs a
     /// `waypipe client` next to the host compositor.
     pub waypipe: bool,
+    /// The host X server's Unix socket for the raw X11 bridge (`--x11`), which
+    /// the CLI resolved from `$DISPLAY`.
+    pub x11_socket: Option<std::path::PathBuf>,
     /// Publish the TCP ports the guest listens on at the same host port on
     /// loopback while they listen. Set only by the local CLI's launches.
     pub auto_ports: Option<crate::data::network::AutoPorts>,
@@ -696,6 +699,8 @@ pub struct LaunchConfig<'a> {
     /// listens next to the host compositor. Derived in the per-VM dir at the
     /// boot-config boundary, so the launcher stays policy-free.
     pub waypipe_socket: Option<&'a Path>,
+    /// The host X server's socket, never unlinked: it is not smolvm's.
+    pub x11_socket: Option<&'a Path>,
     /// Pre-extracted OCI layers directory for .smolmachine-sourced machines.
     /// Mounted via virtiofs as "smolvm_layers" so the agent uses packed layers.
     pub packed_layers_dir: Option<&'a Path>,
@@ -778,6 +783,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         auto_ports,
         published_sockets,
         waypipe_socket,
+        x11_socket,
         packed_layers_dir,
         packed_layers_dax_window,
         extra_disks,
@@ -2121,6 +2127,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             auto_ports_socket: auto_ports_socket.as_deref(),
             workload_log_socket: workload_log_socket.as_deref(),
             waypipe_socket: waypipe_socket.as_deref(),
+            x11_socket: x11_socket.as_deref(),
         };
         let active_vsock: Vec<_> = vsock_service::registry()
             .iter()

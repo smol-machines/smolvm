@@ -649,6 +649,8 @@ pub struct CreateVmParams {
     /// Enable waypipe Wayland forwarding over vsock (guest GUI apps on the host
     /// compositor).
     pub waypipe: bool,
+    /// Bridge the guest X11 socket straight to the host X server over vsock.
+    pub x11: bool,
     /// Publish the TCP ports the guest listens on (`--auto-ports`).
     pub auto_ports: Option<smolvm::data::network::AutoPorts>,
     /// Enable GPU acceleration (virtio-gpu with Venus/Vulkan).
@@ -865,6 +867,7 @@ impl CreateVmParams {
             cuda_vram_limit_mib,
             docker_socket,
             waypipe,
+            x11,
             auto_ports,
             nested_virt,
             gpu,
@@ -941,6 +944,7 @@ impl CreateVmParams {
             cuda,
             docker_socket,
             waypipe,
+            x11,
             ssh_agent,
             forkable,
             cuda_fork_pool_size,
@@ -1842,6 +1846,68 @@ pub fn print_image_download_notice() {
     eprintln!("Downloading the image for this machine. This start can take longer than usual.");
 }
 
+/// The host X server socket `--x11` bridges to, from `$DISPLAY`: `/tmp/.X11-unix/XN`
+/// for a local display, `:N` or `:N.S`, or the path itself when `$DISPLAY` is
+/// a socket path, as XQuartz's is. Without one the machine is refused, as
+/// `--ssh-agent` is without `SSH_AUTH_SOCK`.
+pub(crate) fn host_x11_socket(display: Option<&str>) -> smolvm::Result<std::path::PathBuf> {
+    let refuse = |reason: String| smolvm::Error::config("--x11", reason);
+    let display = display.ok_or_else(|| refuse("$DISPLAY is unset".into()))?;
+    let path = if display.starts_with('/') {
+        std::path::PathBuf::from(display)
+    } else {
+        let number = display
+            .strip_prefix(':')
+            .and_then(|rest| rest.split('.').next())
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| refuse(format!("$DISPLAY={display} is not a local display (:N)")))?;
+        std::path::PathBuf::from(format!("/tmp/.X11-unix/X{number}"))
+    };
+    if !path.exists() {
+        return Err(refuse(format!("no X server socket at {}", path.display())));
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod host_x11_socket_tests {
+    /// `--x11` refuses, with the reason, a display it cannot bridge.
+    #[test]
+    fn x11_refuses_a_display_it_cannot_bridge() {
+        let cases = [
+            (None, "$DISPLAY is unset"),
+            (
+                Some("otherhost:0"),
+                "$DISPLAY=otherhost:0 is not a local display",
+            ),
+            (
+                Some("/private/tmp/com.apple.launchd.x/org.xquartz:0"),
+                "no X server socket at /private/tmp/com.apple.launchd.x/org.xquartz:0",
+            ),
+            (
+                Some(":4242.0"),
+                "no X server socket at /tmp/.X11-unix/X4242",
+            ),
+        ];
+        for (display, reason) in cases {
+            let error = super::host_x11_socket(display).unwrap_err().to_string();
+            assert!(error.contains(reason), "{display:?}: {error}");
+        }
+    }
+
+    /// A `$DISPLAY` that is a socket path, as XQuartz's launchd one is, is
+    /// bridged as it is, so `--x11` works with XQuartz's own `$DISPLAY`.
+    #[cfg(unix)]
+    #[test]
+    fn x11_bridges_a_display_that_is_a_socket_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("org.xquartz:0");
+        let _server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let display = socket.to_str();
+        assert_eq!(super::host_x11_socket(display).unwrap(), socket);
+    }
+}
+
 /// The caller retains its guard through any fork finalization. A bare workload
 /// requests stop separately so stop can acquire the same lock after release.
 #[allow(clippy::too_many_arguments)]
@@ -1985,6 +2051,14 @@ fn start_vm_named_locked(
         })?;
     }
 
+    // Checked before any image work, so a refusal comes at once.
+    let x11_socket = if record.x11 {
+        let display = std::env::var("DISPLAY").ok();
+        Some(host_x11_socket(display.as_deref())?)
+    } else {
+        None
+    };
+
     // A machine with no network cannot pull its registry image in-guest; the
     // host fetches it instead. A restore resumes a guest that already has it.
     if !from_snapshot {
@@ -2111,6 +2185,7 @@ fn start_vm_named_locked(
         auto_ports: record.auto_ports.clone(),
         published_sockets: record.published_sockets.clone(),
         waypipe: record.waypipe,
+        x11_socket,
         dns_filter_hosts: record.dns_filter_hosts.clone(),
         credentials: smolvm::credentials::CredentialLaunch::for_record(name, &record),
         external_interceptor,

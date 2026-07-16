@@ -115,6 +115,9 @@ pub struct BootConfig {
     /// (guest connects out); the user runs a `waypipe client` on the host socket.
     #[serde(default)]
     pub waypipe: bool,
+    /// The host X server socket the raw X11 bridge connects the guest to.
+    #[serde(default)]
+    pub x11_socket: Option<PathBuf>,
     /// Hostnames for DNS filtering. When set, the host starts a DNS filter
     /// listener and the guest agent proxies DNS queries through it.
     #[serde(default)]

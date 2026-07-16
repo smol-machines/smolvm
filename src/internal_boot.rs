@@ -983,6 +983,7 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
         auto_ports: config.auto_ports.as_ref(),
         published_sockets: &published_sockets,
         waypipe_socket: waypipe_socket.as_deref(),
+        x11_socket: config.x11_socket.as_deref(),
         packed_layers_dir: config.packed_layers_dir.as_deref(),
         packed_layers_dax_window: config.packed_layers_dax_window,
         extra_disks: &config.extra_disks,
