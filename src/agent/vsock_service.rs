@@ -23,10 +23,11 @@ pub struct VsockServiceInputs<'a> {
     pub ssh_agent_socket: Option<&'a Path>,
     /// Host CUDA-over-vsock server socket (experimental).
     pub cuda_socket: Option<&'a Path>,
-    /// Host waypipe socket. libkrun bridges the guest's outbound waypipe vsock
-    /// port to this host `AF_UNIX` path, where a `waypipe client` listens next
-    /// to the host compositor. When set, waypipe forwarding is enabled.
+    /// Host socket of the `waypipe client`. When set, waypipe forwarding is on.
     pub waypipe_socket: Option<&'a Path>,
+    /// The host X server's socket, never unlinked: it is not smolvm's. When
+    /// set, the X11 bridge is on.
+    pub x11_socket: Option<&'a Path>,
     /// Host-side Docker socket to expose. libkrun *listens* on this path and
     /// forwards each host connection to the guest, which proxies it to the
     /// in-guest dockerd socket. When set, the Docker bridge is enabled.
@@ -122,6 +123,24 @@ impl VsockService for WaypipeService {
     }
 }
 
+/// X11 bridge: a guest X client connects out to the host X server's socket,
+/// so `listen: false`.
+struct X11Service;
+impl VsockService for X11Service {
+    fn resolve<'a>(&self, inputs: &VsockServiceInputs<'a>) -> Option<ActiveVsockService<'a>> {
+        inputs.x11_socket.map(|socket| ActiveVsockService {
+            name: "X11 socket bridge",
+            port: ports::X11,
+            listen: false,
+            socket,
+            guest_env: &[(
+                smolvm_protocol::guest_env::X11,
+                smolvm_protocol::guest_env::VALUE_ON,
+            )],
+        })
+    }
+}
+
 /// Docker socket bridge: the guest serves on the vsock port (proxying to its
 /// own dockerd socket) and the host connects in via the exposed Unix socket, so
 /// a host client can drive the guest's Docker daemon with `DOCKER_HOST=unix://…`.
@@ -196,6 +215,7 @@ pub fn registry() -> &'static [&'static dyn VsockService] {
         &SshAgentService,
         &CudaService,
         &WaypipeService,
+        &X11Service,
         &DockerSocketService,
         &PortForwardService,
         &AutoPortsService,
@@ -218,6 +238,7 @@ mod tests {
             auto_ports_socket: None,
             workload_log_socket: None,
             waypipe_socket: None,
+            x11_socket: None,
         };
 
         let active = registry()
@@ -243,6 +264,7 @@ mod tests {
             auto_ports_socket: Some(socket),
             workload_log_socket: None,
             waypipe_socket: None,
+            x11_socket: None,
         };
         let active: Vec<_> = registry()
             .iter()

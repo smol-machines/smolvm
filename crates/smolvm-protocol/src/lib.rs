@@ -333,11 +333,11 @@ pub mod ports {
     /// window (`6100..6100+MAX`) below CUDA's 7000.
     pub const PUBLISH_SOCKET_MAX: usize = 64;
 
-    /// Waypipe Wayland forwarding: the guest runs `waypipe server --vsock` and
-    /// connects out to this port; libkrun bridges it to a host Unix socket where
-    /// `waypipe client` listens next to the host compositor. Outbound (guest
-    /// connects out), like the SSH/DNS/CUDA bridges.
+    /// Waypipe Wayland forwarding: the guest daemon connects out to the host
+    /// `waypipe client`.
     pub const WAYPIPE: u32 = 7001;
+    /// X11 bridge: a guest X client connects out to the host X server socket.
+    pub const X11: u32 = 7002;
 }
 
 /// vsock CID constants.

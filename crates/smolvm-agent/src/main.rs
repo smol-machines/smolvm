@@ -153,6 +153,7 @@ mod vsock;
 mod vulkan;
 #[cfg(target_os = "linux")]
 mod workload;
+mod x11;
 
 // ============================================================================
 // Configuration Constants
@@ -701,6 +702,12 @@ fn main() {
     // Start any user-published Unix-socket bridges (`--expose-socket` /
     // `--mount-socket`). No-op when none are configured.
     publish_socket::start_all();
+
+    if x11::is_enabled() {
+        info!("X11 socket bridge enabled, starting guest bridge");
+        x11::start();
+        std::env::set_var("DISPLAY", x11::GUEST_DISPLAY);
+    }
 
     // Mount the Rosetta 2 runtime and register the binfmt_misc handler if the
     // host attached it. Must run after pivot_root (the wrapper lives in the
@@ -5094,6 +5101,7 @@ fn build_oci_spec(
 
     ssh_agent::inject_into_container(&mut spec);
     publish_socket::inject_into_container(&mut spec);
+    x11::inject_into_container(&mut spec);
     rosetta::inject_into_container(&mut spec);
     forkpoint::inject_into_container(&mut spec);
     cuda::inject_into_container(&mut spec, rootfs_path);
@@ -6826,6 +6834,7 @@ fn spawn_interactive_command(
     // Forward SSH agent into the container if enabled at boot.
     ssh_agent::inject_into_container(&mut spec);
     publish_socket::inject_into_container(&mut spec);
+    x11::inject_into_container(&mut spec);
     rosetta::inject_into_container(&mut spec);
     forkpoint::inject_into_container(&mut spec);
     cuda::inject_into_container(&mut spec, rootfs_path);
@@ -8347,6 +8356,7 @@ fn handle_run(
     // is off; harmless on the fresh-container path.
     let mut env = env.to_vec();
     ssh_agent::inject_into_env(&mut env);
+    x11::inject_into_env(&mut env);
     let env = &env[..];
 
     // Honor the image's default USER when the request doesn't pin one, so every
