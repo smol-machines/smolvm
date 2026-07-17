@@ -207,13 +207,15 @@ pub const IDLE_POLL_US: &str = "SMOLVM_IDLE_POLL_US";
 /// machine's `workload.log`. Absent means the output is discarded.
 pub const WORKLOAD_LOGS: &str = "SMOLVM_WORKLOAD_LOGS";
 
-/// Enables the guest-side raw X11 socket bridge: the agent creates a local X11
-/// display socket in the guest and relays each connection out to the host X
-/// server over the `ports::X11` vsock port, so guest X clients render on the
-/// host X server. The agent also exports `DISPLAY` for the workload.
-///
-/// This is a boolean sentinel: the value is [`VALUE_ON`] when set.
+/// Enables the guest X11 bridge to the host X server (`--x11`). Value: [`VALUE_ON`].
 pub const X11: &str = "SMOLVM_X11";
+
+/// Enables the guest waypipe daemon (`--waypipe`). Value: [`VALUE_ON`].
+pub const WAYPIPE: &str = "SMOLVM_WAYPIPE";
+
+/// The guest path of the host `waypipe` the launcher shared; unset, the daemon
+/// runs the container's own.
+pub const WAYPIPE_BIN: &str = "SMOLVM_WAYPIPE_BIN";
 
 #[cfg(test)]
 mod shm_size_tests {

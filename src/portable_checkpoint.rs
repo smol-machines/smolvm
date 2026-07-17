@@ -4998,7 +4998,7 @@ fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, _stops: bool) -
     if vm.docker_socket {
         unsupported.push("Docker socket forwarding");
     }
-    if vm.waypipe {
+    if vm.waypipe.is_some() {
         unsupported.push("Wayland forwarding");
     }
     if vm.x11 {
@@ -12656,7 +12656,7 @@ mod tests {
         validate_capture_profile(&record, false).unwrap();
 
         // A GUI bridge to the host display cannot be restored either.
-        record.waypipe = true;
+        record.waypipe = Some(crate::vm::waypipe::WaypipeMode::Host);
         record.x11 = true;
         let error = validate_capture_profile(&record, false)
             .unwrap_err()

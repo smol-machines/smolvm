@@ -105,11 +105,8 @@ impl VsockService for CudaService {
     }
 }
 
-/// Waypipe Wayland forwarding: the guest runs `waypipe server --vsock` and
-/// connects out to the host, where a `waypipe client` (plain unix mode) listens
-/// on the bridged socket next to the host compositor. Outbound like CUDA/DNS, so
-/// `listen: false`. The guest side needs no env signal (the user starts
-/// `waypipe server` explicitly per app), so `guest_env` is empty.
+/// Waypipe Wayland forwarding: the guest daemon connects out to the host
+/// `waypipe client`, so `listen: false`.
 struct WaypipeService;
 impl VsockService for WaypipeService {
     fn resolve<'a>(&self, inputs: &VsockServiceInputs<'a>) -> Option<ActiveVsockService<'a>> {
@@ -118,7 +115,10 @@ impl VsockService for WaypipeService {
             port: ports::WAYPIPE,
             listen: false,
             socket,
-            guest_env: &[],
+            guest_env: &[(
+                smolvm_protocol::guest_env::WAYPIPE,
+                smolvm_protocol::guest_env::VALUE_ON,
+            )],
         })
     }
 }

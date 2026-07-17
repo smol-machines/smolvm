@@ -798,7 +798,7 @@ pub struct VmRecord {
 
     /// Forward guest Wayland apps to the host compositor (`--waypipe`).
     #[serde(default)]
-    pub waypipe: bool,
+    pub waypipe: Option<crate::vm::waypipe::WaypipeMode>,
 
     /// Bridge guest X11 apps to the host X server (`--x11`).
     #[serde(default)]
@@ -1193,7 +1193,7 @@ impl VmRecord {
             cuda_vram_limit_mib: None,
             cuda_preload_modules: false,
             docker_socket: false,
-            waypipe: false,
+            waypipe: None,
             x11: false,
             auto_ports: None,
             dns_filter_hosts: None,
@@ -1317,7 +1317,7 @@ impl VmRecord {
             cuda_vram_limit_mib: None,
             cuda_preload_modules: false,
             docker_socket: false,
-            waypipe: false,
+            waypipe: None,
             x11: false,
             auto_ports: None,
             dns_filter_hosts: None,
