@@ -574,6 +574,26 @@ fn checkpoint_mount_relocation_refuses_topology_and_permission_changes() {
 }
 
 #[test]
+fn waypipe_needs_an_image() {
+    let spec = CreateSpec {
+        waypipe: Some(WaypipeMode::Host),
+        ..Default::default()
+    };
+    let mut vm_pack = pack_manifest();
+    vm_pack.mode = PackMode::Vm;
+    for source in [SpecSource::Bare, SpecSource::Pack(&vm_pack)] {
+        let error = resolve(source, spec.clone(), Caller::Cli)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("waypipe forwarding needs an image"),
+            "{error}"
+        );
+    }
+    assert_eq!(fresh(spec, Src::Image).waypipe, Some(WaypipeMode::Host));
+}
+
+#[test]
 fn a_checkpoint_restores_what_it_captured() {
     let record = fresh(CreateSpec::default(), Src::Checkpoint);
     assert_eq!((record.cpus, record.mem), (1, 512));
@@ -1593,9 +1613,13 @@ fn cases() -> Vec<Case> {
             .cli(&["--docker-socket"])
             .api(|_| json(serde_json::json!({"dockerSocket": true})))
             .checkpoint(Refused("docker socket")),
-        case!(waypipe, |s, _| s.waypipe = true, |r| r.waypipe)
-            .cli(&["--waypipe"])
-            .checkpoint(Refused("waypipe")),
+        case!(
+            waypipe,
+            |s, _| s.waypipe = Some(WaypipeMode::Container),
+            |r| r.waypipe == Some(WaypipeMode::Container)
+        )
+        .cli(&["--waypipe=container"])
+        .checkpoint(Refused("waypipe")),
         case!(x11, |s, _| s.x11 = true, |r| r.x11)
             .cli(&["--x11"])
             .checkpoint(Refused("x11")),

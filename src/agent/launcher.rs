@@ -348,10 +348,8 @@ pub struct LaunchFeatures {
     /// the VM data dir (`DOCKER_HOST=unix://…`). The guest agent proxies each
     /// host connection to its in-guest `/var/run/docker.sock`.
     pub expose_docker: bool,
-    /// Enable waypipe Wayland forwarding: smolvm bridges a guest waypipe vsock
-    /// port to a host Unix socket in the VM data dir, where the user runs a
-    /// `waypipe client` next to the host compositor.
-    pub waypipe: bool,
+    /// Forward guest Wayland apps to the host compositor (`--waypipe`).
+    pub waypipe: Option<crate::vm::waypipe::WaypipeMode>,
     /// The host X server's Unix socket for the raw X11 bridge (`--x11`), which
     /// the CLI resolved from `$DISPLAY`.
     pub x11_socket: Option<std::path::PathBuf>,
@@ -694,11 +692,11 @@ pub struct LaunchConfig<'a> {
     /// assigns a vsock port (`ports::PUBLISH_SOCKET_BASE + i`), wires libkrun,
     /// and encodes the guest side into `SMOLVM_PUBLISH_SOCKETS`.
     pub published_sockets: &'a [crate::config::PublishedSocketConfig],
-    /// Host-side waypipe socket. When set, libkrun bridges the guest's outbound
-    /// waypipe vsock port to this `AF_UNIX` path, where a `waypipe client`
-    /// listens next to the host compositor. Derived in the per-VM dir at the
-    /// boot-config boundary, so the launcher stays policy-free.
+    /// Host socket the guest's waypipe vsock port is bridged to, where the
+    /// host `waypipe client` listens.
     pub waypipe_socket: Option<&'a Path>,
+    /// Where the guest daemon's waypipe comes from.
+    pub waypipe: Option<crate::vm::waypipe::WaypipeMode>,
     /// The host X server's socket, never unlinked: it is not smolvm's.
     pub x11_socket: Option<&'a Path>,
     /// Pre-extracted OCI layers directory for .smolmachine-sourced machines.
@@ -783,6 +781,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         auto_ports,
         published_sockets,
         waypipe_socket,
+        waypipe,
         x11_socket,
         packed_layers_dir,
         packed_layers_dax_window,
@@ -2666,6 +2665,41 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             }
         }
 
+        // `--waypipe=host` shares a read-only copy of the host binary for the
+        // guest daemon to run, and refuses the launch when it cannot.
+        let mut waypipe_guest_bin = None;
+        if let (Some(vmdir), Some(crate::vm::waypipe::WaypipeMode::Host)) =
+            (waypipe_socket.and_then(Path::parent), waypipe)
+        {
+            let shared = crate::vm::waypipe::host_binary()
+                .ok_or_else(|| "no waypipe on the host PATH".to_string())
+                .and_then(|src| {
+                    crate::vm::waypipe::stage_host_binary(vmdir, &src)
+                        .map_err(|e| format!("cannot stage {}: {e}", src.display()))
+                })
+                .and_then(|dir| {
+                    let add = krun_add_virtiofs3
+                        .ok_or("read-only shares require libkrun with krun_add_virtiofs3")?;
+                    let tag = cstr(smolvm_protocol::WAYPIPE_TAG);
+                    let host_path = cstr(&dir.to_string_lossy());
+                    if add(ctx, tag.as_ptr(), host_path.as_ptr(), 0, true) < 0 {
+                        return Err("krun_add_virtiofs3 failed".to_string());
+                    }
+                    Ok(())
+                });
+            if let Err(reason) = shared {
+                krun_free_ctx(ctx);
+                return Err(Error::agent(
+                    "share waypipe",
+                    format!(
+                        "--waypipe=host: {reason}; \
+                         --waypipe=container runs the image's own waypipe instead"
+                    ),
+                ));
+            }
+            waypipe_guest_bin = Some(format!("{}/waypipe", smolvm_protocol::WAYPIPE_GUEST_PATH));
+        }
+
         boot_timing!("devices configured");
 
         // Set working directory
@@ -2777,6 +2811,10 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         if !published_guest.is_empty() {
             let encoded = smolvm_protocol::publish_socket::encode(&published_guest);
             env_strings.push(cstr(&format!("{}={}", guest_env::PUBLISH_SOCKETS, encoded)));
+        }
+
+        if let Some(bin) = &waypipe_guest_bin {
+            env_strings.push(cstr(&format!("{}={}", guest_env::WAYPIPE_BIN, bin)));
         }
 
         // Tell the agent GPU was requested so it can sanity-check the

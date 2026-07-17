@@ -56,6 +56,15 @@ fn parse_disk_durability(raw: &str) -> smolvm::Result<DiskDurability> {
     })
 }
 
+fn parse_waypipe(raw: &str) -> smolvm::Result<smolvm::vm::waypipe::WaypipeMode> {
+    <smolvm::vm::waypipe::WaypipeMode as clap::ValueEnum>::from_str(raw, false).map_err(|_| {
+        smolvm::Error::config(
+            "Smolfile",
+            format!("waypipe = \"{raw}\" is invalid; expected \"host\" or \"container\""),
+        )
+    })
+}
+
 fn parse_block_io(raw: &str) -> smolvm::Result<BlockIoEngine> {
     <BlockIoEngine as clap::ValueEnum>::from_str(raw, false).map_err(|_| {
         smolvm::Error::config(
@@ -585,7 +594,7 @@ pub fn build_create_spec(
             nested_virt: false,
             cuda,
             docker_socket: sf_docker_socket.unwrap_or(false),
-            waypipe: sf_waypipe.unwrap_or(false),
+            waypipe: sf_waypipe.as_deref().map(parse_waypipe).transpose()?,
             x11: sf_x11.unwrap_or(false),
             ssh_agent: sf_auth.as_ref().and_then(|a| a.ssh_agent).unwrap_or(false),
             forkable,

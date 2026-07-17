@@ -316,11 +316,11 @@ pub struct Smolfile {
     /// Expose the guest's Docker daemon socket to the host as a Unix socket
     /// (`DOCKER_HOST=unix://…`). Requires dockerd running inside the VM.
     pub docker_socket: Option<bool>,
-    /// Enable waypipe Wayland forwarding over vsock: render guest GUI apps on
-    /// the host compositor. Requires waypipe inside the VM.
-    pub waypipe: Option<bool>,
-    /// Bridge the guest X11 socket straight to the host X server over vsock, so
-    /// guest X11 apps render on the host X server with no waypipe involved.
+    /// Forward guest Wayland apps to the host compositor, like `--waypipe`:
+    /// `"host"` runs a copy of the host's waypipe, `"container"` the image's
+    /// own. Needs an image.
+    pub waypipe: Option<String>,
+    /// Bridge guest X11 apps to the host X server, like `--x11`.
     pub x11: Option<bool>,
     /// Publish every TCP port the guest listens on at the same port on the
     /// host's loopback while it listens, like `--auto-ports`.

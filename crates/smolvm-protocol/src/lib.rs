@@ -212,6 +212,17 @@ pub const REMOTE_VOLUME_REFUSED: &str = "refused the volume";
 /// both the wrapper and the `binfmt_misc` registration.
 pub const ROSETTA_GUEST_PATH: &str = "/mnt/rosetta";
 
+/// virtiofs tag of the host `waypipe` binary shared into the guest.
+pub const WAYPIPE_TAG: &str = "waypipe";
+
+/// Guest mount point of the shared host `waypipe` binary.
+pub const WAYPIPE_GUEST_PATH: &str = "/mnt/waypipe";
+
+/// The compression both waypipe ends are started with. They must agree, and
+/// the default (lz4) is missing from a waypipe built without it; vsock is
+/// local, so none.
+pub const WAYPIPE_COMPRESS: &str = "--compress=none";
+
 /// Maximum frame size (32 MB - layer exports use chunked streaming).
 pub const MAX_FRAME_SIZE: u32 = 32 * 1024 * 1024;
 

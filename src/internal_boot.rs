@@ -934,7 +934,7 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
             }
         });
     // The host `waypipe client` listens here; a stale socket would refuse its bind.
-    let waypipe_socket: Option<std::path::PathBuf> = if config.waypipe {
+    let waypipe_socket: Option<std::path::PathBuf> = if config.waypipe.is_some() {
         config.vsock_socket.parent().map(|dir| {
             let path = dir.join("waypipe.sock");
             let _ = std::fs::remove_file(&path);
@@ -953,6 +953,10 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
         .collect();
     if let Err(e) = crate::log_rotation::spawn_size_cap(capped_logs) {
         tracing::warn!(error = %e, "could not start the log size cap");
+    }
+
+    if let Some(socket) = &waypipe_socket {
+        smolvm::vm::waypipe::spawn_client(socket);
     }
 
     proc_timing!("ready to launch");
@@ -983,6 +987,7 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
         auto_ports: config.auto_ports.as_ref(),
         published_sockets: &published_sockets,
         waypipe_socket: waypipe_socket.as_deref(),
+        waypipe: config.waypipe,
         x11_socket: config.x11_socket.as_deref(),
         packed_layers_dir: config.packed_layers_dir.as_deref(),
         packed_layers_dax_window: config.packed_layers_dax_window,

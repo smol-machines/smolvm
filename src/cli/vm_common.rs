@@ -646,10 +646,9 @@ pub struct CreateVmParams {
     pub cuda_vram_limit_mib: Option<u64>,
     /// Expose the guest's Docker daemon socket to the host as a Unix socket.
     pub docker_socket: bool,
-    /// Enable waypipe Wayland forwarding over vsock (guest GUI apps on the host
-    /// compositor).
-    pub waypipe: bool,
-    /// Bridge the guest X11 socket straight to the host X server over vsock.
+    /// Forward guest Wayland apps to the host compositor.
+    pub waypipe: Option<smolvm::vm::waypipe::WaypipeMode>,
+    /// Bridge guest X11 apps to the host X server.
     pub x11: bool,
     /// Publish the TCP ports the guest listens on (`--auto-ports`).
     pub auto_ports: Option<smolvm::data::network::AutoPorts>,
@@ -2053,6 +2052,7 @@ fn start_vm_named_locked(
     } else {
         None
     };
+    smolvm::vm::waypipe::check_host_mode(record.waypipe)?;
 
     let print_image_download_notice = || {
         eprintln!("Downloading the image for this machine. This start can take longer than usual.");

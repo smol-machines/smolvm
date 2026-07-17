@@ -151,6 +151,7 @@ mod terminal_modes;
 mod timesync;
 mod vsock;
 mod vulkan;
+mod waypipe;
 #[cfg(target_os = "linux")]
 mod workload;
 mod x11;
@@ -707,6 +708,12 @@ fn main() {
         info!("X11 socket bridge enabled, starting guest bridge");
         x11::start();
         std::env::set_var("DISPLAY", x11::GUEST_DISPLAY);
+    }
+
+    // The waypipe daemon starts in the workload container on its first exec.
+    if waypipe::is_enabled() {
+        info!("waypipe Wayland forwarding enabled");
+        waypipe::mount_shared_binary_at_boot();
     }
 
     // Mount the Rosetta 2 runtime and register the binfmt_misc handler if the
@@ -4760,7 +4767,7 @@ fn handle_interactive_run(
     }
 
     // Spawn the command with crun
-    let spawned = match spawn_interactive_command(
+    let (spawned, waypipe_warning) = match spawn_interactive_command(
         &image,
         workload_user.as_deref(),
         &prepared.rootfs_path,
@@ -4782,7 +4789,9 @@ fn handle_interactive_run(
         }
     };
 
-    let exit_code = match run_streamed_exec(stream, spawned, timeout_ms) {
+    // CRLF: a raw TTY does no newline translation.
+    let notice = waypipe_warning.map(|warning| format!("\r\n{warning}\r\n"));
+    let exit_code = match run_streamed_exec(stream, spawned, notice, timeout_ms) {
         Ok(code) => code,
         Err(error) => {
             maybe_cleanup(&prepared.workload_id);
@@ -5102,6 +5111,7 @@ fn build_oci_spec(
     ssh_agent::inject_into_container(&mut spec);
     publish_socket::inject_into_container(&mut spec);
     x11::inject_into_container(&mut spec);
+    waypipe::inject_into_container(&mut spec);
     rosetta::inject_into_container(&mut spec);
     forkpoint::inject_into_container(&mut spec);
     cuda::inject_into_container(&mut spec, rootfs_path);
@@ -5433,6 +5443,7 @@ fn handle_run_detached(
                 container_id = %container_id,
                 "detached container started via create+start"
             );
+            waypipe::start_daemon_in_container(&container_id);
             let workload = if workload_is_pid1 {
                 None
             } else {
@@ -5567,17 +5578,29 @@ type InteractiveExec = (Child, Option<pty::PtyMaster>, Option<ExecProcessFile>);
 type InteractiveExec = (Child, Option<()>, Option<ExecProcessFile>);
 
 /// Own the process spec until the streamed child exits, including on disconnect.
+/// A `notice` goes out as the first output, right after `Started`.
 fn run_streamed_exec(
     stream: &mut WireStream<impl ReadWrite>,
     spawned: InteractiveExec,
+    notice: Option<String>,
     timeout_ms: Option<u64>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let (mut child, pty, _process_file) = spawned;
-    let result = send_response(stream, &AgentResponse::Started).and_then(|()| match pty {
-        #[cfg(target_os = "linux")]
-        Some(master) => run_interactive_loop_pty(stream, &mut child, master, timeout_ms),
-        _ => run_interactive_loop(stream, &mut child, timeout_ms),
-    });
+    let result = send_response(stream, &AgentResponse::Started)
+        .and_then(|()| match notice {
+            Some(text) => send_response(
+                stream,
+                &AgentResponse::Stdout {
+                    data: text.into_bytes(),
+                },
+            ),
+            None => Ok(()),
+        })
+        .and_then(|()| match pty {
+            #[cfg(target_os = "linux")]
+            Some(master) => run_interactive_loop_pty(stream, &mut child, master, timeout_ms),
+            _ => run_interactive_loop(stream, &mut child, timeout_ms),
+        });
     if result.is_err() && matches!(child.try_wait(), Ok(None)) {
         terminate_interactive_child(&mut child, None);
     }
@@ -6544,9 +6567,26 @@ fn ensure_main_container(
         }
     }
     info!(container_id = %container_id, overlay_id = ?overlay_id, "established keep-alive main container");
+    // So a background workload has the display too; an exec restarts it and
+    // reports why it is down.
+    waypipe::start_daemon_in_container(&container_id);
     Ok(container_id)
 }
 
+/// Join a running main container, with why waypipe forwarding is not active
+/// there, if it is not.
+#[cfg(target_os = "linux")]
+fn join_main_container(
+    cid: &str,
+    launch: &ResolvedLaunch,
+    tty: bool,
+    unprivileged: bool,
+) -> Result<(InteractiveExec, Option<String>), Box<dyn std::error::Error>> {
+    let warning = waypipe::start_daemon_in_container(cid);
+    spawn_exec_in_container(cid, launch, tty, unprivileged).map(|spawned| (spawned, warning))
+}
+
+/// Spawn the interactive command, with the waypipe warning to show first.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn spawn_interactive_command(
@@ -6559,7 +6599,7 @@ fn spawn_interactive_command(
     persistent_overlay_id: Option<&str>,
     unprivileged: bool,
     s3_volumes: &[smolvm_protocol::S3Volume],
-) -> Result<InteractiveExec, Box<dyn std::error::Error>> {
+) -> Result<(InteractiveExec, Option<String>), Box<dyn std::error::Error>> {
     use std::path::Path;
 
     if launch.command.is_empty() {
@@ -6586,7 +6626,7 @@ fn spawn_interactive_command(
 
     // If a main workload container is running for this overlay, join it.
     if let Some(cid) = resolve_main_container(persistent_overlay_id) {
-        return spawn_exec_in_container(&cid, launch, tty, unprivileged);
+        return join_main_container(&cid, launch, tty, unprivileged);
     }
 
     // On a persistent machine with no main container yet, establish a long-lived
@@ -6607,7 +6647,7 @@ fn spawn_interactive_command(
             &keepalive_launch(image, launch, workload_user),
             s3_volumes,
         ) {
-            Ok(cid) => return spawn_exec_in_container(&cid, launch, tty, unprivileged),
+            Ok(cid) => return join_main_container(&cid, launch, tty, unprivileged),
             Err(e) => {
                 // Falling back to a fresh container would silently drop the
                 // remote volumes, leaving the workload reading an empty
@@ -6634,7 +6674,7 @@ fn spawn_interactive_command(
             &keepalive_launch(image, launch, workload_user),
             s3_volumes,
         )?;
-        return spawn_exec_in_container(&cid, launch, tty, unprivileged);
+        return join_main_container(&cid, launch, tty, unprivileged);
     }
 
     let rootfs_path = Path::new(rootfs);
@@ -6683,7 +6723,7 @@ fn spawn_interactive_command(
     // The single-container `Run` path keeps cgroups disabled (its VM is the
     // limit); per-container cgroups are a pod-only concern.
     let (child, pty) = spawn_crun_run(&bundle_path, &container_id, tty, false)?;
-    Ok((child, pty, None))
+    Ok(((child, pty, None), None))
 }
 
 /// Launch a container with `crun run` and hand back the child plus the PTY
@@ -6799,7 +6839,7 @@ fn spawn_interactive_command(
     _persistent_overlay_id: Option<&str>,
     unprivileged: bool,
     _s3_volumes: &[smolvm_protocol::S3Volume],
-) -> Result<InteractiveExec, Box<dyn std::error::Error>> {
+) -> Result<(InteractiveExec, Option<String>), Box<dyn std::error::Error>> {
     use std::path::Path;
 
     let command: &[String] = &launch.command;
@@ -6835,6 +6875,7 @@ fn spawn_interactive_command(
     ssh_agent::inject_into_container(&mut spec);
     publish_socket::inject_into_container(&mut spec);
     x11::inject_into_container(&mut spec);
+    waypipe::inject_into_container(&mut spec);
     rosetta::inject_into_container(&mut spec);
     forkpoint::inject_into_container(&mut spec);
     cuda::inject_into_container(&mut spec, rootfs_path);
@@ -6851,7 +6892,7 @@ fn spawn_interactive_command(
         .capture_output()
         .spawn()?;
 
-    Ok((child, None, None))
+    Ok(((child, None, None), None))
 }
 
 /// Run the interactive I/O loop using poll() for efficient I/O multiplexing.
@@ -7977,6 +8018,7 @@ fn run_background_in_keepalive(
             (cid, std::path::PathBuf::from(&prepared.rootfs_path))
         }
     };
+    waypipe::start_daemon_in_container(&cid);
 
     // `crun exec --user` needs a numeric uid[:gid]; resolve any username
     // against the container's /etc/passwd, same as the foreground path.
@@ -8202,6 +8244,8 @@ fn run_in_keepalive_container(
     // long-lived VM accumulates one per `run`. Dropped on every exit path.
     let _reaper = EphemeralContainer(ephemeral.then(|| cid.clone()));
 
+    let waypipe_warning = waypipe::start_daemon_in_container(&cid);
+
     // The workload runs via `crun exec --user`, which requires a NUMERIC uid[:gid]
     // — a username (the image's `config.User`, e.g. `nobody`/`node`, or the
     // request user) is rejected with "invalid USERSPEC specified". Resolve it
@@ -8259,11 +8303,21 @@ fn run_in_keepalive_container(
         },
     )?;
 
+    let prepend_waypipe_warning = |stderr: Vec<u8>| -> Vec<u8> {
+        if let Some(warning) = &waypipe_warning {
+            let mut prefixed = format!("{warning}\n").into_bytes();
+            prefixed.extend_from_slice(&stderr);
+            prefixed
+        } else {
+            stderr
+        }
+    };
+
     Ok(match result {
         crate::process::WaitResult::Completed { exit_code, output } => AgentResponse::Completed {
             exit_code,
             stdout: output.stdout,
-            stderr: output.stderr,
+            stderr: prepend_waypipe_warning(output.stderr),
         },
         crate::process::WaitResult::TimedOut { output, timeout_ms } => {
             let mut stderr = output.stderr;
@@ -8273,7 +8327,7 @@ fn run_in_keepalive_container(
             AgentResponse::Completed {
                 exit_code: crate::process::TIMEOUT_EXIT_CODE,
                 stdout: output.stdout,
-                stderr,
+                stderr: prepend_waypipe_warning(stderr),
             }
         }
         crate::process::WaitResult::ClientDisconnected { output } => {
@@ -8282,7 +8336,7 @@ fn run_in_keepalive_container(
             AgentResponse::Completed {
                 exit_code: 137,
                 stdout: output.stdout,
-                stderr,
+                stderr: prepend_waypipe_warning(stderr),
             }
         }
     })
@@ -8357,6 +8411,7 @@ fn handle_run(
     let mut env = env.to_vec();
     ssh_agent::inject_into_env(&mut env);
     x11::inject_into_env(&mut env);
+    waypipe::inject_into_env(&mut env);
     let env = &env[..];
 
     // Honor the image's default USER when the request doesn't pin one, so every
@@ -9798,6 +9853,7 @@ mod exec_process_file_tests {
             let result = run_streamed_exec(
                 &mut WireStream::new(&mut agent),
                 (child, None, Some(file)),
+                None,
                 Some(2000),
             )
             .unwrap();
@@ -9821,6 +9877,7 @@ mod exec_process_file_tests {
         let result = run_streamed_exec(
             &mut WireStream::new(&mut agent),
             (child, None, Some(file)),
+            None,
             None,
         );
         assert!(result.is_err());

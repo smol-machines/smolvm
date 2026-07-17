@@ -110,11 +110,9 @@ pub struct BootConfig {
     /// carried into the boot subprocess and applied by the launcher.
     #[serde(default)]
     pub published_sockets: Vec<crate::config::PublishedSocketConfig>,
-    /// Enable waypipe Wayland forwarding. When set, the boot subprocess derives
-    /// a `waypipe.sock` in the VM data dir and registers an outbound vsock port
-    /// (guest connects out); the user runs a `waypipe client` on the host socket.
+    /// Forward guest Wayland apps through `waypipe.sock` in the VM data dir.
     #[serde(default)]
-    pub waypipe: bool,
+    pub waypipe: Option<crate::vm::waypipe::WaypipeMode>,
     /// The host X server socket the raw X11 bridge connects the guest to.
     #[serde(default)]
     pub x11_socket: Option<PathBuf>,
