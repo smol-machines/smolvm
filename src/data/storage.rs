@@ -723,6 +723,24 @@ mod tests {
         assert!(split_disk_volume_specs(&dup).is_err());
     }
 
+    /// `HOST:GUEST:uid=N` stays a host mount, with the owner the host parser
+    /// reads; only a guest path alone takes `uid=`, `gid=` and `mode=`.
+    #[test]
+    fn owner_options_after_a_host_and_guest_path_stay_a_host_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().display().to_string();
+        let (rest, disk) =
+            split_disk_volume_specs(&[format!("{host}:/data:ro:uid=1000,gid=1001")]).unwrap();
+        assert!(disk.is_empty());
+        let mount = HostMount::parse(&rest).unwrap().remove(0);
+        assert_eq!((mount.owner, mount.read_only), (Some((1000, 1001)), true));
+
+        // A mode is a disk volume's option; the host parser refuses it.
+        let (rest, disk) = split_disk_volume_specs(&[format!("{host}:/data:mode=750")]).unwrap();
+        assert!(disk.is_empty());
+        assert!(HostMount::parse(&rest).is_err());
+    }
+
     #[test]
     fn update_replaces_a_disk_volume_at_the_same_target() {
         let volume = |spec: &str| DiskVolume::parse(spec).unwrap();
