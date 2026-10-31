@@ -17,9 +17,13 @@ smolvm machine start --name gui
 smolvm machine exec --name gui -- weston-terminal
 ```
 
-The host client starts when `$WAYLAND_DISPLAY` is set and `waypipe` is on the
-host `PATH`, and it exits with the machine. Without either, smolvm skips it and
-you can run one yourself:
+The host client starts on a Linux host when `$WAYLAND_DISPLAY` is set and
+`waypipe` is on the host `PATH`, writes `waypipe-client.log` in the machine's
+data directory, and exits with the machine. `machine run` and `machine start`
+say when it is skipped and why; you can then run one yourself. On macOS
+smolvm cannot start it and refuses `--waypipe=host`, since the host's waypipe
+cannot run in the Linux guest: use `--waypipe=container`, with a Wayland
+compositor and `waypipe client` run by hand:
 
 ```bash
 waypipe --compress=none -s "$(smolvm machine data-dir --name gui)/waypipe.sock" client &

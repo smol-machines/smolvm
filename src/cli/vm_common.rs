@@ -2223,6 +2223,9 @@ fn start_vm_named_locked(
     let _ = manager
         .ensure_running_with_full_config(mounts, ports, resources, features)
         .map_err(|e| Error::agent("start machine", e.to_string()))?;
+    if record.waypipe.is_some() {
+        super::machine::print_waypipe_notice(name);
+    }
 
     // Get PID immediately (cheap) and print output before DB write
     let pid = manager.child_pid();

@@ -1699,6 +1699,25 @@ fn run_smolvm(exe: &Path, args: &[&str]) -> smolvm::Result<()> {
     Ok(())
 }
 
+/// Say whether `--waypipe` forwards to this host's compositor, and when the
+/// host client is off, why and how to run one by hand.
+pub(super) fn print_waypipe_notice(vm_name: &str) {
+    let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    match smolvm::vm::waypipe::host_client(has_display) {
+        Ok(_) => {
+            eprintln!("Waypipe forwarding enabled: guest Wayland apps open on your compositor.")
+        }
+        Err(reason) => eprintln!(
+            "Waypipe host client off: {reason}. To forward, run next to a compositor:\n  \
+             waypipe {} -s {} client",
+            smolvm_protocol::WAYPIPE_COMPRESS,
+            smolvm::agent::vm_data_dir(vm_name)
+                .join("waypipe.sock")
+                .display()
+        ),
+    }
+}
+
 /// When an agent request fails because the VM process is gone, replace the
 /// bare transport error ("connection closed") with how the process ended.
 fn explain_vm_death(manager: &smolvm::agent::AgentManager, error: smolvm::Error) -> smolvm::Error {
@@ -2598,24 +2617,8 @@ impl RunCmd {
             );
         }
 
-        // Tell the user how to use the Wayland bridge. Both ends are wired up
-        // automatically: the guest agent runs `waypipe server` as a daemon and
-        // exports WAYLAND_DISPLAY, and on Linux smolvm starts the matching host
-        // `waypipe client` next to the compositor. The host client is skipped
-        // when $WAYLAND_DISPLAY is unset or no `waypipe` is on the host PATH; a
-        // manual fallback for that case is shown below.
         if self.waypipe.or(params.waypipe).is_some() {
-            let sock = smolvm::agent::vm_data_dir(&vm_name).join("waypipe.sock");
-            eprintln!(
-                "Waypipe forwarding enabled (guest Wayland apps -> host compositor). \
-                 Both ends are set up automatically - just run a GUI app in the VM:\n  \
-                 smolvm machine exec -- weston-terminal\n\
-                 If the host client wasn't started (no $WAYLAND_DISPLAY, or no waypipe \
-                 on the host PATH), run one yourself:\n  \
-                 waypipe {} -s {} client",
-                smolvm_protocol::WAYPIPE_COMPRESS,
-                sock.display()
-            );
+            print_waypipe_notice(&vm_name);
         }
 
         if params.auto_ports.is_some() {
