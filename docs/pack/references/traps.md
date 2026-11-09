@@ -164,14 +164,17 @@ source pause)`.
 machine started without the flag on each release: v1.19.0 and v1.19.3 failed with the message above,
 and v1.20.0, v1.20.2, v1.21.1, v1.22.0 and v1.22.2 each wrote one, for example
 `Checkpointed 'nb' to ./c.smolcheckpoint (54 MiB written, 0.911s total, 0.300s source pause)` on
-v1.20.0. **A stored checkpoint still needs the flag**: `--store` against the same kind of machine
-on v1.22.2 fails with
+v1.20.0. **Before v1.24.0 a stored checkpoint still needs the flag**: `--store` against the same
+kind of machine on v1.22.2 fails with
 
 ```
 Error: agent operation failed: checkpoint machine: libkrun save failed: ERR ENOTSUP VM
 snapshot/restore failed: retain COW guest-memory generation: deferred durable save requires
 file-backed guest RAM
 ```
+
+From v1.24.0 (#1584) a stored capture falls back to a synchronous save and needs no flag; only a
+branch does.
 
 A machine **created from a pack** checkpoints from v1.18.0 (#1361), and its restore reattaches the
 pack's layers: on macOS on v1.18.2 a machine created from `from-vm.smolmachine`, checkpointed,

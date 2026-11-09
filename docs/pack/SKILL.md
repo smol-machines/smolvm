@@ -204,7 +204,8 @@ Full detail with the evidence in `references/traps.md`. The ones that cost the m
   `machine create --from`. There is no `machine restore` subcommand. **On macOS before v1.20.0
   taking the checkpoint needs `--branchable`**, and the error, `guest RAM has no file-backed
   regions`, names neither the flag nor the precondition. From v1.20.0 a checkpoint file does not
-  need it and a `--store` capture still does; `references/traps.md` has the releases. Linux
+  need it, and from v1.24.0 a `--store` capture does not either; only a branch does.
+  `references/traps.md` has the releases. Linux
   aarch64 took one without it on v1.18.2. A machine created from a pack can be checkpointed from
   v1.18.0, and `create --from` restores the newest generation a checkpoint carries; `--at ~N` picks an earlier
   one, which `branch-and-checkpoint` covers.
