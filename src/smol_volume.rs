@@ -1,0 +1,238 @@
+//! A machine's storage disk on a smol volume.
+//!
+//! A smol volume is a block device served by the node's volume daemon
+//! (`smolvold`), with its data in an object store and only a cache on the
+//! node. A machine created with `--storage-volume NAME` keeps its storage
+//! disk there instead of in a file in its data directory: the disk can be far
+//! larger than the node, and the machine can start on a node that has never
+//! held it.
+//!
+//! The choice is recorded as a file in the machine's data directory, next to
+//! where the disk would be, in keeping with the rule that what is on disk says
+//! what a machine's disks are. At every launch the volume is attached and
+//! `storage.raw` is made a link to its device, so everything downstream opens
+//! the storage disk as it opens any raw disk.
+
+use crate::error::{Error, Result};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+/// The file in a machine's data directory that names its storage volume.
+const CONFIG_FILE: &str = "storage.volume";
+/// Where the volume daemon's control socket and device records live by default.
+pub const DEFAULT_DAEMON_DIR: &str = "/run/smolvol";
+
+/// Which volume holds a machine's storage disk, and the daemon that serves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageVolume {
+    /// The volume's name in the store.
+    pub name: String,
+    /// The volume daemon's directory (holds `ctl.sock`).
+    pub daemon_dir: PathBuf,
+}
+
+impl StorageVolume {
+    /// Validate a volume name from the command line.
+    pub fn new(name: &str, daemon_dir: Option<&Path>) -> Result<Self> {
+        let ok = !name.is_empty()
+            && name.len() <= 128
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+        if !ok || name.starts_with('.') {
+            return Err(Error::config(
+                "storage volume",
+                format!("'{name}' is not a volume name (letters, digits, '-', '_', '.')"),
+            ));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            daemon_dir: daemon_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_DIR)),
+        })
+    }
+
+    /// Record this choice in the machine's data directory.
+    pub fn record(&self, vm_dir: &Path) -> Result<()> {
+        std::fs::write(
+            vm_dir.join(CONFIG_FILE),
+            format!("{}\n{}\n", self.name, self.daemon_dir.display()),
+        )?;
+        Ok(())
+    }
+
+    /// The storage volume recorded for the machine in `vm_dir`, if any.
+    pub fn recorded(vm_dir: &Path) -> Result<Option<Self>> {
+        let text = match std::fs::read_to_string(vm_dir.join(CONFIG_FILE)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut lines = text.lines();
+        let name = lines.next().unwrap_or_default();
+        let dir = lines.next().filter(|d| !d.is_empty()).map(PathBuf::from);
+        Self::new(name, dir.as_deref()).map(Some)
+    }
+
+    fn command(&self, line: &str) -> Result<String> {
+        let sock = self.daemon_dir.join("ctl.sock");
+        let fail = |what: String| Error::agent("storage volume", what);
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock).map_err(|e| {
+            fail(format!(
+                "the volume daemon is not reachable at {}: {e}",
+                sock.display()
+            ))
+        })?;
+        writeln!(stream, "{line}").map_err(|e| fail(e.to_string()))?;
+        let mut reply = String::new();
+        BufReader::new(stream)
+            .read_line(&mut reply)
+            .map_err(|e| fail(e.to_string()))?;
+        Ok(reply.trim().to_string())
+    }
+
+    /// Have the daemon serve the volume and return its block device. A volume
+    /// that is already attached (the machine exited without a stop) is used
+    /// as it is.
+    pub fn attach(&self) -> Result<PathBuf> {
+        let reply = self.command(&format!("attach {}", self.name))?;
+        if !reply.starts_with("ok") && !reply.contains("is already attached") {
+            return Err(Error::agent(
+                "storage volume",
+                format!("attaching volume '{}': {reply}", self.name),
+            ));
+        }
+        let record = self.daemon_dir.join(&self.name).join("dev");
+        let device = std::fs::read_to_string(&record).map_err(|e| {
+            Error::agent(
+                "storage volume",
+                format!("volume '{}' has no device at {}: {e}", self.name, record.display()),
+            )
+        })?;
+        Ok(PathBuf::from(device.trim()))
+    }
+
+    /// Commit what the volume holds and release its device. Failure is
+    /// reported, not fatal: the next attach picks the volume up either way.
+    pub fn detach(&self) {
+        match self.command(&format!("detach {}", self.name)) {
+            Ok(reply) if reply.contains("is not attached") => {}
+            Ok(reply) if reply.starts_with("error") => {
+                tracing::warn!(volume = %self.name, %reply, "storage volume was not detached")
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(volume = %self.name, %error, "storage volume was not detached")
+            }
+        }
+    }
+}
+
+/// Before a launch opens the machine's disks: if its storage disk is a volume,
+/// attach it and point `storage.raw` at the device, making its filesystem the
+/// first time. Does nothing for a machine with an ordinary storage disk.
+pub fn prepare_for_launch(vm_dir: &Path) -> Result<()> {
+    let Some(volume) = StorageVolume::recorded(vm_dir)? else {
+        return Ok(());
+    };
+    let device = volume.attach()?;
+    let link = vm_dir.join(crate::storage::STORAGE_DISK_FILENAME);
+    match std::fs::symlink_metadata(&link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::read_link(&link)? != device {
+                std::fs::remove_file(&link)?;
+                std::os::unix::fs::symlink(&device, &link)?;
+            }
+        }
+        Ok(_) => {
+            return Err(Error::agent(
+                "storage volume",
+                format!(
+                    "{} is a disk file, but this machine's storage is volume '{}'",
+                    link.display(),
+                    volume.name
+                ),
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::os::unix::fs::symlink(&device, &link)?
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let marker = vm_dir.join("storage.formatted");
+    if !marker.exists() {
+        // A volume that already holds a filesystem (the machine moved here from
+        // another node) is used as it is; only a blank one is formatted.
+        let blank = std::process::Command::new("blkid")
+            .arg(&device)
+            .output()
+            .map(|out| !out.status.success())
+            .unwrap_or(true);
+        if blank {
+            let made = std::process::Command::new("mkfs.ext4")
+                .args(["-q", "-F", "-E", "lazy_itable_init=1,lazy_journal_init=1,nodiscard"])
+                .arg(&device)
+                .output()
+                .map_err(|e| Error::agent("storage volume", format!("mkfs.ext4: {e}")))?;
+            if !made.status.success() {
+                return Err(Error::agent(
+                    "storage volume",
+                    format!(
+                        "formatting {}: {}",
+                        device.display(),
+                        String::from_utf8_lossy(&made.stderr).trim()
+                    ),
+                ));
+            }
+        }
+        std::fs::write(&marker, "1")?;
+    }
+    Ok(())
+}
+
+/// Give the storage volume's device to the uid the machine runs as. The data
+/// directory's own ownership change reaches the link, not the device behind it.
+pub fn hand_device_to(vm_dir: &Path, uid: u32, gid: u32) -> Result<()> {
+    if StorageVolume::recorded(vm_dir)?.is_none() {
+        return Ok(());
+    }
+    let link = vm_dir.join(crate::storage::STORAGE_DISK_FILENAME);
+    let device = std::fs::canonicalize(&link)?;
+    std::os::unix::fs::chown(&device, Some(uid), Some(gid)).map_err(|e| {
+        Error::agent(
+            "storage volume",
+            format!("giving {} to the machine's uid: {e}", device.display()),
+        )
+    })
+}
+
+/// After a machine has stopped: release its storage volume, if it has one.
+pub fn release_after_stop(vm_dir: &Path) {
+    if let Ok(Some(volume)) = StorageVolume::recorded(vm_dir) {
+        volume.detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recorded_volume_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(StorageVolume::recorded(dir.path()).unwrap(), None);
+        let volume = StorageVolume::new("team-a.db_1", Some(Path::new("/srv/vol"))).unwrap();
+        volume.record(dir.path()).unwrap();
+        assert_eq!(StorageVolume::recorded(dir.path()).unwrap(), Some(volume));
+        let default = StorageVolume::new("x", None).unwrap();
+        assert_eq!(default.daemon_dir, PathBuf::from(DEFAULT_DAEMON_DIR));
+    }
+
+    #[test]
+    fn names_that_could_leave_the_daemon_directory_are_refused() {
+        for bad in ["", "../x", "a/b", ".hidden", "a b"] {
+            assert!(StorageVolume::new(bad, None).is_err(), "{bad:?}");
+        }
+    }
+}

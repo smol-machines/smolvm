@@ -5414,6 +5414,17 @@ pub struct CreateCmd {
     #[arg(long = "disk", value_name = "PATH[:ro]")]
     pub disk: Vec<String>,
 
+    /// Keep the machine's storage disk on a smol volume instead of a file on
+    /// this host: the disk can be far larger than the host, and the machine
+    /// can start on a host that has never held it. NAME is a volume the
+    /// host's volume daemon can attach. Fixed at creation.
+    #[arg(long = "storage-volume", value_name = "NAME")]
+    pub storage_volume: Option<String>,
+
+    /// Directory of the volume daemon that serves --storage-volume.
+    #[arg(long = "volume-daemon", value_name = "DIR", requires = "storage_volume")]
+    pub volume_daemon: Option<std::path::PathBuf>,
+
     /// Mount a shared cache disk at a guest path: `BASE:/guest/path`. BASE is
     /// a disk image (raw or qcow2) that stays read-only and can back many
     /// machines at once; this machine reads it and writes only to its own
@@ -5902,7 +5913,24 @@ impl CreateCmd {
             .unwrap_or_else(smolvm::util::generate_machine_name);
         let record = resolved.to_record(&name)?;
         vm_common::warn_record_hosts_blocked_by_private_floor(&record);
+        // Validate before anything is reserved: a bad volume name creates nothing.
+        #[cfg(unix)]
+        let storage_volume = self
+            .storage_volume
+            .as_deref()
+            .map(|volume| {
+                smolvm::smol_volume::StorageVolume::new(volume, self.volume_daemon.as_deref())
+            })
+            .transpose()?;
         let reservation = vm_common::CreateVmReservation::reserve(&name)?;
+        // Written before the machine is published, so its first launch already
+        // finds its storage on the volume and never makes a local disk.
+        #[cfg(unix)]
+        if let Some(volume) = &storage_volume {
+            let dir = smolvm::agent::vm_data_dir(&name);
+            std::fs::create_dir_all(&dir)?;
+            volume.record(&dir)?;
+        }
         reservation.commit(&record)?;
         Ok(record)
     }
@@ -5941,6 +5969,10 @@ impl CreateCmd {
             keep_identity,
             // The machine's name is not an option of it.
             name: _,
+            // Where the storage disk lives is recorded in the machine's
+            // directory by `run`, not in its spec.
+            storage_volume: _,
+            volume_daemon: _,
             labels,
             image,
             // Applied by `run` for this invocation's image resolution.

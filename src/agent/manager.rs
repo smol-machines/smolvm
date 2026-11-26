@@ -2482,7 +2482,31 @@ impl AgentManager {
         storage_gb: Option<u64>,
         overlay_gb: Option<u64>,
     ) -> Result<Self> {
+        Self::for_vm_creation_on(
+            creation,
+            storage_gb,
+            overlay_gb,
+            #[cfg(unix)]
+            None,
+        )
+    }
+
+    /// As [`Self::for_vm_creation`], with the machine's storage disk on a smol
+    /// volume when one is given. The choice is written into the machine's
+    /// directory before its disks are opened, so no local storage disk is
+    /// ever made for it.
+    #[allow(dead_code)]
+    pub fn for_vm_creation_on(
+        creation: &crate::db::VmCreationLease,
+        storage_gb: Option<u64>,
+        overlay_gb: Option<u64>,
+        #[cfg(unix)] storage_volume: Option<&crate::smol_volume::StorageVolume>,
+    ) -> Result<Self> {
         creation.prepare_directory()?;
+        #[cfg(unix)]
+        if let Some(volume) = storage_volume {
+            volume.record(&vm_data_dir(creation.name()))?;
+        }
         Self::open_with_creation(
             creation.name(),
             DiskAccess::Launch {
@@ -2522,6 +2546,14 @@ impl AgentManager {
             DiskAccess::Observe => None,
         };
         let storage_dir = vm_data_dir(&name);
+        // A machine whose storage disk is a smol volume: attach it and point
+        // the storage path at its device before anything resolves that path.
+        // While the machine is stopped the volume is detached and the path
+        // leads nowhere.
+        #[cfg(unix)]
+        if matches!(access, DiskAccess::Launch { .. }) {
+            crate::smol_volume::prepare_for_launch(&storage_dir)?;
+        }
         let (storage_path, storage_format) =
             resolve_disk_image(&storage_dir, crate::storage::STORAGE_DISK_FILENAME);
         let (overlay_path, overlay_format) =
@@ -4588,6 +4620,10 @@ impl AgentManager {
                 // which the host refuses its own keys there: take it back.
                 #[cfg(target_os = "linux")]
                 reclaim_ssh_dir(d);
+                // The ownership change above reaches the storage link, not a
+                // volume's device behind it.
+                #[cfg(unix)]
+                crate::smol_volume::hand_device_to(d, uid, gid)?;
                 #[cfg(target_os = "linux")]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -5754,6 +5790,7 @@ impl AgentManager {
                 self.cleanup_marker_files();
             }
             self.cleanup_dead_vm_runtime();
+            self.release_storage_volume();
             return Ok(());
         }
 
@@ -5819,9 +5856,19 @@ impl AgentManager {
 
         self.cleanup_marker_files();
         self.cleanup_dead_vm_runtime();
+        self.release_storage_volume();
         metrics::gauge!("smolvm_machines_running").decrement(1.0);
 
         Ok(())
+    }
+
+    /// The machine has stopped: have its storage volume, if it has one,
+    /// committed and its device released.
+    fn release_storage_volume(&self) {
+        #[cfg(unix)]
+        if let Some(dir) = self.storage_disk.path().parent() {
+            crate::smol_volume::release_after_stop(dir);
+        }
     }
 
     /// Wait for the agent to be ready.
