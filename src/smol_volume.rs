@@ -1,24 +1,57 @@
-//! A machine's storage disk on a smol volume.
+//! A machine's disks on smol volumes.
 //!
 //! A smol volume is a block device served by the node's volume daemon
 //! (`smolvold`), with its data in an object store and only a cache on the
 //! node. A machine created with `--storage-volume NAME` keeps its storage
-//! disk there instead of in a file in its data directory: the disk can be far
-//! larger than the node, and the machine can start on a node that has never
-//! held it.
+//! disk there instead of in a file in its data directory, and one created
+//! with `--overlay-volume NAME` its root overlay disk: a disk can be far
+//! larger than the node, and a machine with both on volumes can start on a
+//! node that has never held it.
 //!
 //! The choice is recorded as a file in the machine's data directory, next to
 //! where the disk would be, in keeping with the rule that what is on disk says
-//! what a machine's disks are. At every launch the volume is attached and
-//! `storage.raw` is made a link to its device, so everything downstream opens
-//! the storage disk as it opens any raw disk.
+//! what a machine's disks are. At every launch each volume is attached and
+//! the disk's `.raw` path is made a link to its device, so everything
+//! downstream opens the disk as it opens any raw disk.
 
 use crate::error::{Error, Result};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-/// The file in a machine's data directory that names its storage volume.
-const CONFIG_FILE: &str = "storage.volume";
+/// One of the machine's two managed disks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disk {
+    /// `/dev/vda`: image layers, `/workspace`, disk volumes.
+    Storage,
+    /// `/dev/vdb`: the root filesystem's writable layer.
+    Overlay,
+}
+
+impl Disk {
+    const ALL: [Disk; 2] = [Disk::Storage, Disk::Overlay];
+
+    /// The file in a machine's data directory that names this disk's volume.
+    fn config_file(self) -> &'static str {
+        match self {
+            Disk::Storage => "storage.volume",
+            Disk::Overlay => "overlay.volume",
+        }
+    }
+
+    fn raw_filename(self) -> &'static str {
+        match self {
+            Disk::Storage => crate::storage::STORAGE_DISK_FILENAME,
+            Disk::Overlay => crate::storage::OVERLAY_DISK_FILENAME,
+        }
+    }
+
+    fn marker(self) -> &'static str {
+        match self {
+            Disk::Storage => "storage.formatted",
+            Disk::Overlay => "overlay.formatted",
+        }
+    }
+}
 /// Where the volume daemon's control socket and device records live by default.
 pub const DEFAULT_DAEMON_DIR: &str = "/run/smolvol";
 
@@ -53,18 +86,18 @@ impl StorageVolume {
         })
     }
 
-    /// Record this choice in the machine's data directory.
-    pub fn record(&self, vm_dir: &Path) -> Result<()> {
+    /// Record this choice for `disk` in the machine's data directory.
+    pub fn record(&self, vm_dir: &Path, disk: Disk) -> Result<()> {
         std::fs::write(
-            vm_dir.join(CONFIG_FILE),
+            vm_dir.join(disk.config_file()),
             format!("{}\n{}\n", self.name, self.daemon_dir.display()),
         )?;
         Ok(())
     }
 
-    /// The storage volume recorded for the machine in `vm_dir`, if any.
-    pub fn recorded(vm_dir: &Path) -> Result<Option<Self>> {
-        let text = match std::fs::read_to_string(vm_dir.join(CONFIG_FILE)) {
+    /// The volume recorded for `disk` of the machine in `vm_dir`, if any.
+    pub fn recorded(vm_dir: &Path, disk: Disk) -> Result<Option<Self>> {
+        let text = match std::fs::read_to_string(vm_dir.join(disk.config_file())) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -129,15 +162,21 @@ impl StorageVolume {
     }
 }
 
-/// Before a launch opens the machine's disks: if its storage disk is a volume,
-/// attach it and point `storage.raw` at the device, making its filesystem the
-/// first time. Does nothing for a machine with an ordinary storage disk.
+/// Before a launch opens the machine's disks: attach each disk that is a
+/// volume and point its `.raw` path at the device, making its filesystem the
+/// first time. Does nothing for a machine with ordinary disks.
 pub fn prepare_for_launch(vm_dir: &Path) -> Result<()> {
-    let Some(volume) = StorageVolume::recorded(vm_dir)? else {
-        return Ok(());
-    };
+    for disk in Disk::ALL {
+        if let Some(volume) = StorageVolume::recorded(vm_dir, disk)? {
+            prepare_disk(vm_dir, disk, &volume)?;
+        }
+    }
+    Ok(())
+}
+
+fn prepare_disk(vm_dir: &Path, disk: Disk, volume: &StorageVolume) -> Result<()> {
     let device = volume.attach()?;
-    let link = vm_dir.join(crate::storage::STORAGE_DISK_FILENAME);
+    let link = vm_dir.join(disk.raw_filename());
     match std::fs::symlink_metadata(&link) {
         Ok(meta) if meta.file_type().is_symlink() => {
             if std::fs::read_link(&link)? != device {
@@ -149,7 +188,7 @@ pub fn prepare_for_launch(vm_dir: &Path) -> Result<()> {
             return Err(Error::agent(
                 "storage volume",
                 format!(
-                    "{} is a disk file, but this machine's storage is volume '{}'",
+                    "{} is a disk file, but this machine keeps that disk on volume '{}'",
                     link.display(),
                     volume.name
                 ),
@@ -160,7 +199,7 @@ pub fn prepare_for_launch(vm_dir: &Path) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     }
-    let marker = vm_dir.join("storage.formatted");
+    let marker = vm_dir.join(disk.marker());
     if !marker.exists() {
         // A volume that already holds a filesystem (the machine moved here from
         // another node) is used as it is; only a blank one is formatted.
@@ -191,26 +230,31 @@ pub fn prepare_for_launch(vm_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Give the storage volume's device to the uid the machine runs as. The data
-/// directory's own ownership change reaches the link, not the device behind it.
+/// Give each volume's device to the uid the machine runs as. The data
+/// directory's own ownership change reaches the links, not the devices
+/// behind them.
 pub fn hand_device_to(vm_dir: &Path, uid: u32, gid: u32) -> Result<()> {
-    if StorageVolume::recorded(vm_dir)?.is_none() {
-        return Ok(());
+    for disk in Disk::ALL {
+        if StorageVolume::recorded(vm_dir, disk)?.is_none() {
+            continue;
+        }
+        let device = std::fs::canonicalize(vm_dir.join(disk.raw_filename()))?;
+        std::os::unix::fs::chown(&device, Some(uid), Some(gid)).map_err(|e| {
+            Error::agent(
+                "storage volume",
+                format!("giving {} to the machine's uid: {e}", device.display()),
+            )
+        })?;
     }
-    let link = vm_dir.join(crate::storage::STORAGE_DISK_FILENAME);
-    let device = std::fs::canonicalize(&link)?;
-    std::os::unix::fs::chown(&device, Some(uid), Some(gid)).map_err(|e| {
-        Error::agent(
-            "storage volume",
-            format!("giving {} to the machine's uid: {e}", device.display()),
-        )
-    })
+    Ok(())
 }
 
-/// After a machine has stopped: release its storage volume, if it has one.
+/// After a machine has stopped: release its volumes, if it has any.
 pub fn release_after_stop(vm_dir: &Path) {
-    if let Ok(Some(volume)) = StorageVolume::recorded(vm_dir) {
-        volume.detach();
+    for disk in Disk::ALL {
+        if let Ok(Some(volume)) = StorageVolume::recorded(vm_dir, disk) {
+            volume.detach();
+        }
     }
 }
 
@@ -221,10 +265,12 @@ mod tests {
     #[test]
     fn a_recorded_volume_reads_back() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(StorageVolume::recorded(dir.path()).unwrap(), None);
+        assert_eq!(StorageVolume::recorded(dir.path(), Disk::Storage).unwrap(), None);
         let volume = StorageVolume::new("team-a.db_1", Some(Path::new("/srv/vol"))).unwrap();
-        volume.record(dir.path()).unwrap();
-        assert_eq!(StorageVolume::recorded(dir.path()).unwrap(), Some(volume));
+        volume.record(dir.path(), Disk::Storage).unwrap();
+        assert_eq!(StorageVolume::recorded(dir.path(), Disk::Storage).unwrap(), Some(volume));
+        // Each disk has its own record.
+        assert_eq!(StorageVolume::recorded(dir.path(), Disk::Overlay).unwrap(), None);
         let default = StorageVolume::new("x", None).unwrap();
         assert_eq!(default.daemon_dir, PathBuf::from(DEFAULT_DAEMON_DIR));
     }

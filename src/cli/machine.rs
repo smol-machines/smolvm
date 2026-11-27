@@ -5421,8 +5421,15 @@ pub struct CreateCmd {
     #[arg(long = "storage-volume", value_name = "NAME")]
     pub storage_volume: Option<String>,
 
-    /// Directory of the volume daemon that serves --storage-volume.
-    #[arg(long = "volume-daemon", value_name = "DIR", requires = "storage_volume")]
+    /// Keep the machine's root overlay disk (what it installs and changes
+    /// outside /workspace) on a smol volume. With --storage-volume as well,
+    /// nothing of the machine's disks stays on this host. Fixed at creation.
+    #[arg(long = "overlay-volume", value_name = "NAME")]
+    pub overlay_volume: Option<String>,
+
+    /// Directory of the volume daemon that serves --storage-volume and
+    /// --overlay-volume.
+    #[arg(long = "volume-daemon", value_name = "DIR")]
     pub volume_daemon: Option<std::path::PathBuf>,
 
     /// Mount a shared cache disk at a guest path: `BASE:/guest/path`. BASE is
@@ -5915,21 +5922,36 @@ impl CreateCmd {
         vm_common::warn_record_hosts_blocked_by_private_floor(&record);
         // Validate before anything is reserved: a bad volume name creates nothing.
         #[cfg(unix)]
-        let storage_volume = self
-            .storage_volume
-            .as_deref()
-            .map(|volume| {
-                smolvm::smol_volume::StorageVolume::new(volume, self.volume_daemon.as_deref())
-            })
-            .transpose()?;
+        let disk_volumes = [
+            (smolvm::smol_volume::Disk::Storage, &self.storage_volume),
+            (smolvm::smol_volume::Disk::Overlay, &self.overlay_volume),
+        ]
+        .into_iter()
+        .filter_map(|(disk, volume)| volume.as_deref().map(|volume| (disk, volume)))
+        .map(|(disk, volume)| {
+            smolvm::smol_volume::StorageVolume::new(volume, self.volume_daemon.as_deref())
+                .map(|volume| (disk, volume))
+        })
+        .collect::<smolvm::Result<Vec<_>>>()?;
+        #[cfg(unix)]
+        if let [(_, a), (_, b)] = disk_volumes.as_slice() {
+            if a.name == b.name {
+                return Err(smolvm::Error::config(
+                    "storage volume",
+                    "the storage and overlay disks need different volumes",
+                ));
+            }
+        }
         let reservation = vm_common::CreateVmReservation::reserve(&name)?;
         // Written before the machine is published, so its first launch already
         // finds its storage on the volume and never makes a local disk.
         #[cfg(unix)]
-        if let Some(volume) = &storage_volume {
+        if !disk_volumes.is_empty() {
             let dir = smolvm::agent::vm_data_dir(&name);
             std::fs::create_dir_all(&dir)?;
-            volume.record(&dir)?;
+            for (disk, volume) in &disk_volumes {
+                volume.record(&dir, *disk)?;
+            }
         }
         reservation.commit(&record)?;
         Ok(record)
@@ -5972,6 +5994,7 @@ impl CreateCmd {
             // Where the storage disk lives is recorded in the machine's
             // directory by `run`, not in its spec.
             storage_volume: _,
+            overlay_volume: _,
             volume_daemon: _,
             labels,
             image,

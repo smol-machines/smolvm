@@ -2505,7 +2505,10 @@ impl AgentManager {
         creation.prepare_directory()?;
         #[cfg(unix)]
         if let Some(volume) = storage_volume {
-            volume.record(&vm_data_dir(creation.name()))?;
+            volume.record(
+                &vm_data_dir(creation.name()),
+                crate::smol_volume::Disk::Storage,
+            )?;
         }
         Self::open_with_creation(
             creation.name(),
