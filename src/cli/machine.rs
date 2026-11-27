@@ -5416,8 +5416,9 @@ pub struct CreateCmd {
 
     /// Keep the machine's storage disk on a smol volume instead of a file on
     /// this host: the disk can be far larger than the host, and the machine
-    /// can start on a host that has never held it. NAME is a volume the
-    /// host's volume daemon can attach. Fixed at creation.
+    /// can start on a host that has never held it. NAME is a volume of the
+    /// host's volume daemon, made at the machine's first start if it does
+    /// not exist. Fixed at creation.
     #[arg(long = "storage-volume", value_name = "NAME")]
     pub storage_volume: Option<String>,
 

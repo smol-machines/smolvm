@@ -45,6 +45,16 @@ impl Disk {
         }
     }
 
+    /// The size a volume is made with when the machine's first start finds
+    /// none of that name. It is the size the guest sees, not space taken:
+    /// only what is written is stored.
+    fn new_volume_size(self) -> &'static str {
+        match self {
+            Disk::Storage => "8T",
+            Disk::Overlay => "64G",
+        }
+    }
+
     fn marker(self) -> &'static str {
         match self {
             Disk::Storage => "storage.formatted",
@@ -125,6 +135,20 @@ impl StorageVolume {
         Ok(reply.trim().to_string())
     }
 
+    /// Have the daemon make the volume, at `size`, if there is none of this
+    /// name yet. A daemon that predates the request is left to answer the
+    /// attach that follows.
+    fn ensure(&self, size: &str) -> Result<()> {
+        let reply = self.command(&format!("ensure {} {size}", self.name))?;
+        if reply.starts_with("ok") || reply.starts_with("error expected") {
+            return Ok(());
+        }
+        Err(Error::agent(
+            "storage volume",
+            format!("making volume '{}': {reply}", self.name),
+        ))
+    }
+
     /// Have the daemon serve the volume and return its block device. A volume
     /// that is already attached (the machine exited without a stop) is used
     /// as it is.
@@ -183,6 +207,7 @@ pub fn prepare_for_launch(vm_dir: &Path) -> Result<()> {
 }
 
 fn prepare_disk(vm_dir: &Path, disk: Disk, volume: &StorageVolume) -> Result<()> {
+    volume.ensure(disk.new_volume_size())?;
     let device = volume.attach()?;
     let link = vm_dir.join(disk.raw_filename());
     match std::fs::symlink_metadata(&link) {
