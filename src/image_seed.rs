@@ -507,6 +507,10 @@ mod imp {
                 }
             }
         }
+        // A storage disk on a smol volume is never a seed's local layer.
+        if crate::smol_volume::storage_on_volume(&crate::agent::vm_data_dir(name)) {
+            return None;
+        }
         // An existing disk already holds whatever it pulled.
         let storage = crate::agent::vm_data_dir(name).join(crate::storage::STORAGE_DISK_FILENAME);
         if storage.exists()
@@ -537,6 +541,9 @@ mod imp {
             && !crate::data::image_source::is_local_ref(image)
             && crate::data::image_source::packed_layers_dir_for_ref(image).is_none();
         if !archive && !registry {
+            return false;
+        }
+        if crate::smol_volume::storage_on_volume(&crate::agent::vm_data_dir(name)) {
             return false;
         }
         let base = crate::agent::vm_data_dir(name).join(crate::storage::STORAGE_DISK_FILENAME);

@@ -162,6 +162,14 @@ impl StorageVolume {
     }
 }
 
+/// Whether the machine in `vm_dir` keeps its storage disk on a volume. Such a
+/// machine never takes an image seed: a seed is a local copy-on-write layer
+/// over a shared local image, which is what the volume replaces. Its image is
+/// pulled inside the guest, onto the volume.
+pub fn storage_on_volume(vm_dir: &Path) -> bool {
+    matches!(StorageVolume::recorded(vm_dir, Disk::Storage), Ok(Some(_)))
+}
+
 /// Before a launch opens the machine's disks: attach each disk that is a
 /// volume and point its `.raw` path at the device, making its filesystem the
 /// first time. Does nothing for a machine with ordinary disks.
