@@ -217,6 +217,30 @@ pub fn storage_on_volume(vm_dir: &Path) -> bool {
     matches!(StorageVolume::recorded(vm_dir, Disk::Storage), Ok(Some(_)))
 }
 
+/// Whether either of the machine's disks is on a volume.
+pub fn on_volumes(vm_dir: &Path) -> bool {
+    Disk::ALL
+        .iter()
+        .any(|disk| matches!(StorageVolume::recorded(vm_dir, *disk), Ok(Some(_))))
+}
+
+/// Refuse an operation that reads a machine's disks as files on this host.
+/// Branching, checkpointing and exporting a machine all copy or layer over its
+/// disk files; for a machine on volumes the disk is a device over a store, and
+/// those operations have to be done there (a clone or a snapshot of the
+/// volume). Until they are, they are refused by name and nothing is touched.
+pub fn refuse_file_operation(vm_dir: &Path, machine: &str, operation: &str) -> Result<()> {
+    if on_volumes(vm_dir) {
+        return Err(Error::agent_conflict(
+            operation.to_string(),
+            format!(
+                "machine '{machine}' keeps its disks on smol volumes, and {operation} is not available for such machines yet"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Before a launch opens the machine's disks: attach each disk that is a
 /// volume and point its `.raw` path at the device, making its filesystem the
 /// first time. Does nothing for a machine with ordinary disks.

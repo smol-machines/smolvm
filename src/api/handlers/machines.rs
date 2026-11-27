@@ -4843,10 +4843,18 @@ fn classify_fork_error(e: SmolvmError) -> ApiError {
 async fn acquire_fork_source_lock(
     source: String,
 ) -> Result<crate::agent::fork::ForkSourceLock, ApiError> {
-    tokio::task::spawn_blocking(move || crate::agent::fork::lock_fork_source(&source))
-        .await
-        .map_err(|error| ApiError::internal(format!("fork lock task failed: {error}")))?
-        .map_err(classify_fork_error)
+    tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        crate::smol_volume::refuse_file_operation(
+            &crate::agent::vm_data_dir(&source),
+            &source,
+            "branching",
+        )?;
+        crate::agent::fork::lock_fork_source(&source)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("fork lock task failed: {error}")))?
+    .map_err(classify_fork_error)
 }
 
 /// Fork a running, forkable golden machine into a new clone (copy-on-write
