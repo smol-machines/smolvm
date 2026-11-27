@@ -3385,6 +3385,37 @@ async fn create_machine_to_end(
         .then(|| crate::image_seed::seedable_image(&name, image.as_deref(), restored_storage_gb))
         .flatten();
 
+    // Disks on smol volumes: checked here, recorded once the directory exists.
+    #[cfg(unix)]
+    let disk_volumes = {
+        use crate::smol_volume::{Disk, StorageVolume};
+        let volumes = [
+            (Disk::Storage, req.storage_volume.as_deref(), restored_storage_gb),
+            (Disk::Overlay, req.overlay_volume.as_deref(), restored_overlay_gb),
+        ]
+        .into_iter()
+        .filter_map(|(disk, volume, gib)| volume.map(|volume| (disk, volume, gib)))
+        .map(|(disk, volume, gib)| StorageVolume::new(volume, None, gib).map(|volume| (disk, volume)))
+        .collect::<crate::Result<Vec<_>>>()
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+        if let [(_, a), (_, b)] = volumes.as_slice() {
+            if a.name == b.name {
+                return Err(ApiError::BadRequest(
+                    "storageVolume and overlayVolume must be different volumes".to_string(),
+                ));
+            }
+        }
+        if !volumes.is_empty() && (req.from.is_some() || vm_seed.is_some()) {
+            return Err(ApiError::BadRequest(
+                "storageVolume and overlayVolume are for machines created from an image or bare, not from a packed machine or a checkpoint".to_string(),
+            ));
+        }
+        volumes
+    };
+    // A storage disk on a volume takes no local image seed.
+    #[cfg(unix)]
+    let seed_image = seed_image.filter(|_| !disk_volumes.iter().any(|(disk, _)| *disk == crate::smol_volume::Disk::Storage));
+
     // Create manager (does not boot the VM)
     let mut manager = guard.spawn_blocking({
         let name = name.clone();
@@ -3393,6 +3424,12 @@ async fn create_machine_to_end(
         let overlay_gb = restored_overlay_gb;
         move || {
             creation.prepare_directory().map_err(ApiError::from)?;
+            #[cfg(unix)]
+            for (disk, volume) in &disk_volumes {
+                volume
+                    .record(&vm_data_dir(&name), *disk)
+                    .map_err(ApiError::from)?;
+            }
             if let Some(image) = seed_image {
                 let seeded = crate::image_seed::builder_exe()
                     .map_err(|e| crate::Error::config("image seed", e.to_string()))
@@ -8521,6 +8558,10 @@ pub(crate) fn create_spec_from_request(
         stop_timeout_secs,
         storage_gb,
         overlay_gb,
+        // Where the disks live is recorded in the machine's directory by the
+        // create handler, not in its spec.
+        storage_volume: _,
+        overlay_volume: _,
         block_io,
         disk_durability,
         // Resolved by the caller into `cache_disk`.

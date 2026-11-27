@@ -116,7 +116,11 @@ pub(crate) fn remove_owned_data_and_record(
     // Volumes the machine's first start made go with it; their record is in
     // the directory removed next.
     #[cfg(unix)]
-    crate::smol_volume::delete_made_volumes(runtime);
+    {
+        // A machine that was created and never stopped still holds its devices.
+        crate::smol_volume::release_after_stop(runtime);
+        crate::smol_volume::delete_made_volumes(runtime);
+    }
     remove_data_dir(name, runtime)?;
     crate::credentials::remove_bindings_lock(runtime);
     crate::portable_checkpoint::remove_paused_layers(runtime)?;
