@@ -3077,6 +3077,12 @@ async fn create_machine_to_end(
     cached_checkpoint: bool,
 ) -> Result<Json<MachineInfo>, ApiError> {
     req.fold_cloud_shape().map_err(ApiError::BadRequest)?;
+    // A disk on a smol volume can be waiting on the store for a block; unless
+    // the engine was chosen, such a machine gets the one that queues requests
+    // instead of serving them one at a time.
+    if req.block_io.is_none() && (req.storage_volume.is_some() || req.overlay_volume.is_some()) {
+        req.block_io = Some(crate::data::resources::BlockIoEngine::Async);
+    }
     for (key, value) in &req.labels {
         check_label_key(key)?;
         if value.chars().count() > MAX_LABEL_VALUE_LEN {

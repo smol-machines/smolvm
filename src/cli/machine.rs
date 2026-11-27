@@ -5919,8 +5919,16 @@ impl CreateCmd {
             .name
             .clone()
             .unwrap_or_else(smolvm::util::generate_machine_name);
-        let record = resolved.to_record(&name)?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut record = resolved.to_record(&name)?;
         vm_common::warn_record_hosts_blocked_by_private_floor(&record);
+        // A disk on a volume can be waiting on the store for a block. With the
+        // synchronous engine every other request to that disk waits behind it;
+        // unless the engine was chosen, such a machine gets the queued one.
+        #[cfg(unix)]
+        if self.block_io.is_none() && (self.storage_volume.is_some() || self.overlay_volume.is_some()) {
+            record.block_io = smolvm::data::resources::BlockIoEngine::Async;
+        }
         // Validate before anything is reserved: a bad volume name creates nothing.
         #[cfg(unix)]
         let disk_volumes = [
