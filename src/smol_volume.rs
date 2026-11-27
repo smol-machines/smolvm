@@ -8,11 +8,15 @@
 //! larger than the node, and a machine with both on volumes can start on a
 //! node that has never held it.
 //!
-//! The choice is recorded as a file in the machine's data directory, next to
-//! where the disk would be, in keeping with the rule that what is on disk says
-//! what a machine's disks are. At every launch each volume is attached and
-//! the disk's `.raw` path is made a link to its device, so everything
-//! downstream opens the disk as it opens any raw disk.
+//! The choice is recorded per machine in a directory beside the machines' data
+//! directories that only the engine's own user can reach. It is not kept in
+//! the machine's data directory, which the machine's confined VMM can write:
+//! a VMM that could change the record could name another machine's volume and
+//! be handed its device at the next start. At every launch each volume is
+//! attached and the disk's `.raw` path is made a link to its device, so
+//! everything downstream opens the disk as it opens any raw disk. The link is
+//! rewritten from the record at every launch, and the device is handed over
+//! by the path the daemon reports, never by following the link.
 
 use crate::error::{Error, Result};
 use std::io::{BufRead, BufReader, Write};
@@ -30,7 +34,7 @@ pub enum Disk {
 impl Disk {
     const ALL: [Disk; 2] = [Disk::Storage, Disk::Overlay];
 
-    /// The file in a machine's data directory that names this disk's volume.
+    /// The file, among the machine's records, that names this disk's volume.
     fn config_file(self) -> &'static str {
         match self {
             Disk::Storage => "storage.volume",
@@ -70,6 +74,27 @@ impl Disk {
         }
     }
 }
+/// Where a machine's volume records are kept: `disk-volumes/<machine
+/// directory's name>/` beside the directory that holds the machines' data
+/// directories. Made reachable by its owner alone.
+fn records_dir(vm_dir: &Path) -> PathBuf {
+    let name = vm_dir.file_name().unwrap_or_default();
+    match vm_dir.parent().and_then(Path::parent) {
+        Some(root) => root.join("disk-volumes").join(name),
+        None => PathBuf::from("/var/lib/smolvm-disk-volumes").join(name),
+    }
+}
+
+fn ensure_records_dir(vm_dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = records_dir(vm_dir);
+    std::fs::create_dir_all(&dir)?;
+    for private in [dir.parent(), Some(dir.as_path())].into_iter().flatten() {
+        std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
 /// The volume daemon's directory by default: its control socket, each
 /// volume's device record, and the volumes' local data (unsent writes and
 /// cache). It must be on a real disk, which is why it is not under /run.
@@ -112,10 +137,10 @@ impl StorageVolume {
         })
     }
 
-    /// Record this choice for `disk` in the machine's data directory.
+    /// Record this choice for `disk` of the machine whose data directory is `vm_dir`.
     pub fn record(&self, vm_dir: &Path, disk: Disk) -> Result<()> {
         std::fs::write(
-            vm_dir.join(disk.config_file()),
+            ensure_records_dir(vm_dir)?.join(disk.config_file()),
             format!(
                 "{}\n{}\n{}\n",
                 self.name,
@@ -128,7 +153,7 @@ impl StorageVolume {
 
     /// The volume recorded for `disk` of the machine in `vm_dir`, if any.
     pub fn recorded(vm_dir: &Path, disk: Disk) -> Result<Option<Self>> {
-        let text = match std::fs::read_to_string(vm_dir.join(disk.config_file())) {
+        let text = match std::fs::read_to_string(records_dir(vm_dir).join(disk.config_file())) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -183,6 +208,23 @@ impl StorageVolume {
                 format!("attaching volume '{}': {reply}", self.name),
             ));
         }
+        let record = self.daemon_dir.join(&self.name).join("dev");
+        let device = std::fs::read_to_string(&record).map_err(|e| {
+            Error::agent(
+                "storage volume",
+                format!(
+                    "volume '{}' has no device at {}: {e}",
+                    self.name,
+                    record.display()
+                ),
+            )
+        })?;
+        Ok(PathBuf::from(device.trim()))
+    }
+
+    /// The device the daemon is serving the volume as, from the daemon's own
+    /// record of it.
+    fn device(&self) -> Result<PathBuf> {
         let record = self.daemon_dir.join(&self.name).join("dev");
         let device = std::fs::read_to_string(&record).map_err(|e| {
             Error::agent(
@@ -265,7 +307,7 @@ fn prepare_disk(vm_dir: &Path, disk: Disk, volume: &StorageVolume) -> Result<()>
     if volume.ensure(&size)? {
         // This machine made the volume, so deleting the machine deletes it. A
         // volume that was already there belongs to whoever made it.
-        std::fs::write(vm_dir.join(disk.made_marker()), "1")?;
+        std::fs::write(ensure_records_dir(vm_dir)?.join(disk.made_marker()), "1")?;
     }
     let device = volume.attach()?;
     let link = vm_dir.join(disk.raw_filename());
@@ -327,15 +369,15 @@ fn prepare_disk(vm_dir: &Path, disk: Disk, volume: &StorageVolume) -> Result<()>
     Ok(())
 }
 
-/// Give each volume's device to the uid the machine runs as. The data
-/// directory's own ownership change reaches the links, not the devices
-/// behind them.
+/// Give each volume's device to the uid the machine runs as. The device is
+/// the one the daemon reports for the recorded volume: the link in the
+/// machine's directory is the machine's to rewrite and is not followed here.
 pub fn hand_device_to(vm_dir: &Path, uid: u32, gid: u32) -> Result<()> {
     for disk in Disk::ALL {
-        if StorageVolume::recorded(vm_dir, disk)?.is_none() {
+        let Some(volume) = StorageVolume::recorded(vm_dir, disk)? else {
             continue;
-        }
-        let device = std::fs::canonicalize(vm_dir.join(disk.raw_filename()))?;
+        };
+        let device = volume.device()?;
         std::os::unix::fs::chown(&device, Some(uid), Some(gid)).map_err(|e| {
             Error::agent(
                 "storage volume",
@@ -344,6 +386,16 @@ pub fn hand_device_to(vm_dir: &Path, uid: u32, gid: u32) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// The machine is gone: forget which volumes its disks were on.
+pub fn forget(vm_dir: &Path) {
+    let dir = records_dir(vm_dir);
+    if let Err(error) = std::fs::remove_dir_all(&dir) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %dir.display(), %error, "could not remove a deleted machine's volume records");
+        }
+    }
 }
 
 /// After a machine has stopped: release its volumes, if it has any.
@@ -363,7 +415,7 @@ pub fn delete_made_volumes(vm_dir: &Path) {
         let Ok(Some(volume)) = StorageVolume::recorded(vm_dir, disk) else {
             continue;
         };
-        if !vm_dir.join(disk.made_marker()).exists() {
+        if !records_dir(vm_dir).join(disk.made_marker()).exists() {
             continue;
         }
         volume.detach();
@@ -385,26 +437,49 @@ mod tests {
 
     #[test]
     fn a_recorded_volume_reads_back() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            StorageVolume::recorded(dir.path(), Disk::Storage).unwrap(),
-            None
-        );
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("vms").join("0123abcd");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(StorageVolume::recorded(&dir, Disk::Storage).unwrap(), None);
         let volume =
             StorageVolume::new("team-a.db_1", Some(Path::new("/srv/vol")), Some(20)).unwrap();
-        volume.record(dir.path(), Disk::Storage).unwrap();
+        volume.record(&dir, Disk::Storage).unwrap();
         assert_eq!(
-            StorageVolume::recorded(dir.path(), Disk::Storage).unwrap(),
+            StorageVolume::recorded(&dir, Disk::Storage).unwrap(),
             Some(volume)
         );
         // Each disk has its own record.
-        assert_eq!(
-            StorageVolume::recorded(dir.path(), Disk::Overlay).unwrap(),
-            None
-        );
+        assert_eq!(StorageVolume::recorded(&dir, Disk::Overlay).unwrap(), None);
         let default = StorageVolume::new("x", None, Some(0)).unwrap();
         assert_eq!(default.daemon_dir, PathBuf::from(DEFAULT_DAEMON_DIR));
         assert_eq!(default.size_gib, None, "no size means the disk's default");
+    }
+
+    #[test]
+    fn records_are_kept_where_the_machine_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("vms").join("0123abcd");
+        std::fs::create_dir_all(&dir).unwrap();
+        let volume = StorageVolume::new("mine", None, None).unwrap();
+        volume.record(&dir, Disk::Storage).unwrap();
+        // Nothing lands in the machine's directory, which its VMM can write.
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        let records = root.path().join("disk-volumes");
+        let mode = std::fs::metadata(&records).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert!(records.join("0123abcd").join("storage.volume").is_file());
+        // A record written into the machine's directory is not believed: a VMM
+        // cannot name another machine's volume as its own disk.
+        std::fs::write(
+            dir.join("overlay.volume"),
+            "someone-elses\n/var/lib/smolvol\n\n",
+        )
+        .unwrap();
+        assert_eq!(StorageVolume::recorded(&dir, Disk::Overlay).unwrap(), None);
+        assert!(!on_volumes(&root.path().join("vms").join("other")));
+        forget(&dir);
+        assert_eq!(StorageVolume::recorded(&dir, Disk::Storage).unwrap(), None);
     }
 
     #[test]

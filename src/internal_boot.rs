@@ -656,6 +656,17 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
                 read_write.push(parent.to_path_buf());
             }
         }
+        // A disk on a smol volume is a link in the machine's directory to a
+        // device outside it. The engine wrote the link just before this
+        // process started; grant the device it leads to, as an attached raw
+        // device is granted below.
+        for p in [&config.storage_disk_path, &config.overlay_disk_path] {
+            if std::fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                if let Ok(device) = std::fs::canonicalize(p) {
+                    read_write.push(device);
+                }
+            }
+        }
         if let Some(parent) = config.console_log.as_ref().and_then(|c| c.parent()) {
             read_write.push(parent.to_path_buf());
         }
