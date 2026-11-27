@@ -3077,6 +3077,14 @@ async fn create_machine_to_end(
     cached_checkpoint: bool,
 ) -> Result<Json<MachineInfo>, ApiError> {
     req.fold_cloud_shape().map_err(ApiError::BadRequest)?;
+    // Volumes are served by a daemon that exists only on Linux. Elsewhere the
+    // fields are refused, not ignored.
+    #[cfg(not(target_os = "linux"))]
+    if req.storage_volume.is_some() || req.overlay_volume.is_some() {
+        return Err(ApiError::BadRequest(
+            "storageVolume and overlayVolume need a Linux host".to_string(),
+        ));
+    }
     // A disk on a smol volume can be waiting on the store for a block; unless
     // the engine was chosen, such a machine gets the one that queues requests
     // instead of serving them one at a time.

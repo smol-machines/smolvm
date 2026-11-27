@@ -5919,6 +5919,16 @@ impl CreateCmd {
             .name
             .clone()
             .unwrap_or_else(smolvm::util::generate_machine_name);
+        // Volumes are served by a daemon that exists only on Linux. Elsewhere
+        // the flags are refused, not ignored: a machine asked for on volumes
+        // must not quietly get local disks.
+        #[cfg(not(target_os = "linux"))]
+        if self.storage_volume.is_some() || self.overlay_volume.is_some() {
+            return Err(smolvm::Error::config(
+                "storage volume",
+                "--storage-volume and --overlay-volume need a Linux host; nothing was created",
+            ));
+        }
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut record = resolved.to_record(&name)?;
         vm_common::warn_record_hosts_blocked_by_private_floor(&record);
