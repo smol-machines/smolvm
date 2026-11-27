@@ -5272,6 +5272,13 @@
             "description": "Overlay disk size in GiB (default: 10).",
             "minimum": 0
           },
+          "overlayVolume": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Keep the root overlay disk on this smol volume. With `storageVolume`\nas well, none of the machine's disks stay on the host."
+          },
           "ports": {
             "type": "array",
             "items": {
@@ -5356,6 +5363,13 @@
             "format": "int64",
             "description": "Storage disk size in GiB (default: 20).",
             "minimum": 0
+          },
+          "storageVolume": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Keep the storage disk on this smol volume instead of a file on the\nhost. The host's volume daemon makes it at the machine's first start\nif it does not exist, at `storageGb`. Fixed at creation."
           },
           "workdir": {
             "type": [
