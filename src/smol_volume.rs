@@ -187,7 +187,11 @@ impl StorageVolume {
         let device = std::fs::read_to_string(&record).map_err(|e| {
             Error::agent(
                 "storage volume",
-                format!("volume '{}' has no device at {}: {e}", self.name, record.display()),
+                format!(
+                    "volume '{}' has no device at {}: {e}",
+                    self.name,
+                    record.display()
+                ),
             )
         })?;
         Ok(PathBuf::from(device.trim()))
@@ -298,7 +302,12 @@ fn prepare_disk(vm_dir: &Path, disk: Disk, volume: &StorageVolume) -> Result<()>
             .unwrap_or(true);
         if blank {
             let made = std::process::Command::new("mkfs.ext4")
-                .args(["-q", "-F", "-E", "lazy_itable_init=1,lazy_journal_init=1,nodiscard"])
+                .args([
+                    "-q",
+                    "-F",
+                    "-E",
+                    "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
+                ])
                 .arg(&device)
                 .output()
                 .map_err(|e| Error::agent("storage volume", format!("mkfs.ext4: {e}")))?;
@@ -377,12 +386,22 @@ mod tests {
     #[test]
     fn a_recorded_volume_reads_back() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(StorageVolume::recorded(dir.path(), Disk::Storage).unwrap(), None);
-        let volume = StorageVolume::new("team-a.db_1", Some(Path::new("/srv/vol")), Some(20)).unwrap();
+        assert_eq!(
+            StorageVolume::recorded(dir.path(), Disk::Storage).unwrap(),
+            None
+        );
+        let volume =
+            StorageVolume::new("team-a.db_1", Some(Path::new("/srv/vol")), Some(20)).unwrap();
         volume.record(dir.path(), Disk::Storage).unwrap();
-        assert_eq!(StorageVolume::recorded(dir.path(), Disk::Storage).unwrap(), Some(volume));
+        assert_eq!(
+            StorageVolume::recorded(dir.path(), Disk::Storage).unwrap(),
+            Some(volume)
+        );
         // Each disk has its own record.
-        assert_eq!(StorageVolume::recorded(dir.path(), Disk::Overlay).unwrap(), None);
+        assert_eq!(
+            StorageVolume::recorded(dir.path(), Disk::Overlay).unwrap(),
+            None
+        );
         let default = StorageVolume::new("x", None, Some(0)).unwrap();
         assert_eq!(default.daemon_dir, PathBuf::from(DEFAULT_DAEMON_DIR));
         assert_eq!(default.size_gib, None, "no size means the disk's default");

@@ -3396,12 +3396,22 @@ async fn create_machine_to_end(
     let disk_volumes = {
         use crate::smol_volume::{Disk, StorageVolume};
         let volumes = [
-            (Disk::Storage, req.storage_volume.as_deref(), restored_storage_gb),
-            (Disk::Overlay, req.overlay_volume.as_deref(), restored_overlay_gb),
+            (
+                Disk::Storage,
+                req.storage_volume.as_deref(),
+                restored_storage_gb,
+            ),
+            (
+                Disk::Overlay,
+                req.overlay_volume.as_deref(),
+                restored_overlay_gb,
+            ),
         ]
         .into_iter()
         .filter_map(|(disk, volume, gib)| volume.map(|volume| (disk, volume, gib)))
-        .map(|(disk, volume, gib)| StorageVolume::new(volume, None, gib).map(|volume| (disk, volume)))
+        .map(|(disk, volume, gib)| {
+            StorageVolume::new(volume, None, gib).map(|volume| (disk, volume))
+        })
         .collect::<crate::Result<Vec<_>>>()
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
         if let [(_, a), (_, b)] = volumes.as_slice() {
@@ -3420,7 +3430,11 @@ async fn create_machine_to_end(
     };
     // A storage disk on a volume takes no local image seed.
     #[cfg(unix)]
-    let seed_image = seed_image.filter(|_| !disk_volumes.iter().any(|(disk, _)| *disk == crate::smol_volume::Disk::Storage));
+    let seed_image = seed_image.filter(|_| {
+        !disk_volumes
+            .iter()
+            .any(|(disk, _)| *disk == crate::smol_volume::Disk::Storage)
+    });
 
     // Create manager (does not boot the VM)
     let mut manager = guard.spawn_blocking({

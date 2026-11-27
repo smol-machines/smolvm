@@ -5926,15 +5926,25 @@ impl CreateCmd {
         // synchronous engine every other request to that disk waits behind it;
         // unless the engine was chosen, such a machine gets the queued one.
         #[cfg(unix)]
-        if self.block_io.is_none() && (self.storage_volume.is_some() || self.overlay_volume.is_some()) {
+        if self.block_io.is_none()
+            && (self.storage_volume.is_some() || self.overlay_volume.is_some())
+        {
             record.block_io = smolvm::data::resources::BlockIoEngine::Async;
         }
         // Validate before anything is reserved: a bad volume name creates nothing.
         #[cfg(unix)]
         let disk_volumes = [
             // The sizes the machine was resolved with (flags over a Smolfile).
-            (smolvm::smol_volume::Disk::Storage, &self.storage_volume, record.storage_gb),
-            (smolvm::smol_volume::Disk::Overlay, &self.overlay_volume, record.overlay_gb),
+            (
+                smolvm::smol_volume::Disk::Storage,
+                &self.storage_volume,
+                record.storage_gb,
+            ),
+            (
+                smolvm::smol_volume::Disk::Overlay,
+                &self.overlay_volume,
+                record.overlay_gb,
+            ),
         ]
         .into_iter()
         .filter_map(|(disk, volume, gib)| volume.as_deref().map(|volume| (disk, volume, gib)))
