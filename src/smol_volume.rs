@@ -70,8 +70,10 @@ impl Disk {
         }
     }
 }
-/// Where the volume daemon's control socket and device records live by default.
-pub const DEFAULT_DAEMON_DIR: &str = "/run/smolvol";
+/// The volume daemon's directory by default: its control socket, each
+/// volume's device record, and the volumes' local data (unsent writes and
+/// cache). It must be on a real disk, which is why it is not under /run.
+pub const DEFAULT_DAEMON_DIR: &str = "/var/lib/smolvol";
 
 /// Which volume holds a machine's storage disk, and the daemon that serves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
