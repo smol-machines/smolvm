@@ -5924,13 +5924,14 @@ impl CreateCmd {
         // Validate before anything is reserved: a bad volume name creates nothing.
         #[cfg(unix)]
         let disk_volumes = [
-            (smolvm::smol_volume::Disk::Storage, &self.storage_volume),
-            (smolvm::smol_volume::Disk::Overlay, &self.overlay_volume),
+            // The sizes the machine was resolved with (flags over a Smolfile).
+            (smolvm::smol_volume::Disk::Storage, &self.storage_volume, record.storage_gb),
+            (smolvm::smol_volume::Disk::Overlay, &self.overlay_volume, record.overlay_gb),
         ]
         .into_iter()
-        .filter_map(|(disk, volume)| volume.as_deref().map(|volume| (disk, volume)))
-        .map(|(disk, volume)| {
-            smolvm::smol_volume::StorageVolume::new(volume, self.volume_daemon.as_deref())
+        .filter_map(|(disk, volume, gib)| volume.as_deref().map(|volume| (disk, volume, gib)))
+        .map(|(disk, volume, gib)| {
+            smolvm::smol_volume::StorageVolume::new(volume, self.volume_daemon.as_deref(), gib)
                 .map(|volume| (disk, volume))
         })
         .collect::<smolvm::Result<Vec<_>>>()?;

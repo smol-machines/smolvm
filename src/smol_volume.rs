@@ -55,6 +55,14 @@ impl Disk {
         }
     }
 
+    /// Present when the machine's first start made the volume.
+    fn made_marker(self) -> &'static str {
+        match self {
+            Disk::Storage => "storage.volume.made",
+            Disk::Overlay => "overlay.volume.made",
+        }
+    }
+
     fn marker(self) -> &'static str {
         match self {
             Disk::Storage => "storage.formatted",
@@ -72,11 +80,16 @@ pub struct StorageVolume {
     pub name: String,
     /// The volume daemon's directory (holds `ctl.sock`).
     pub daemon_dir: PathBuf,
+    /// The size to make the volume with if it does not exist, in GiB. This is
+    /// the size the guest sees and so the most it can fill: a machine on a
+    /// small plan gets a small disk and an ordinary "no space left" when it
+    /// is full. Unset, the disk's large default is used.
+    pub size_gib: Option<u64>,
 }
 
 impl StorageVolume {
     /// Validate a volume name from the command line.
-    pub fn new(name: &str, daemon_dir: Option<&Path>) -> Result<Self> {
+    pub fn new(name: &str, daemon_dir: Option<&Path>, size_gib: Option<u64>) -> Result<Self> {
         let ok = !name.is_empty()
             && name.len() <= 128
             && name
@@ -93,6 +106,7 @@ impl StorageVolume {
             daemon_dir: daemon_dir
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_DIR)),
+            size_gib: size_gib.filter(|gib| *gib > 0),
         })
     }
 
@@ -100,7 +114,12 @@ impl StorageVolume {
     pub fn record(&self, vm_dir: &Path, disk: Disk) -> Result<()> {
         std::fs::write(
             vm_dir.join(disk.config_file()),
-            format!("{}\n{}\n", self.name, self.daemon_dir.display()),
+            format!(
+                "{}\n{}\n{}\n",
+                self.name,
+                self.daemon_dir.display(),
+                self.size_gib.map(|gib| gib.to_string()).unwrap_or_default()
+            ),
         )?;
         Ok(())
     }
@@ -115,7 +134,8 @@ impl StorageVolume {
         let mut lines = text.lines();
         let name = lines.next().unwrap_or_default();
         let dir = lines.next().filter(|d| !d.is_empty()).map(PathBuf::from);
-        Self::new(name, dir.as_deref()).map(Some)
+        let size_gib = lines.next().and_then(|gib| gib.trim().parse().ok());
+        Self::new(name, dir.as_deref(), size_gib).map(Some)
     }
 
     fn command(&self, line: &str) -> Result<String> {
@@ -138,10 +158,11 @@ impl StorageVolume {
     /// Have the daemon make the volume, at `size`, if there is none of this
     /// name yet. A daemon that predates the request is left to answer the
     /// attach that follows.
-    fn ensure(&self, size: &str) -> Result<()> {
+    /// Returns whether this call made it.
+    fn ensure(&self, size: &str) -> Result<bool> {
         let reply = self.command(&format!("ensure {} {size}", self.name))?;
         if reply.starts_with("ok") || reply.starts_with("error expected") {
-            return Ok(());
+            return Ok(reply.starts_with("ok created"));
         }
         Err(Error::agent(
             "storage volume",
@@ -207,7 +228,15 @@ pub fn prepare_for_launch(vm_dir: &Path) -> Result<()> {
 }
 
 fn prepare_disk(vm_dir: &Path, disk: Disk, volume: &StorageVolume) -> Result<()> {
-    volume.ensure(disk.new_volume_size())?;
+    let size = match volume.size_gib {
+        Some(gib) => format!("{gib}G"),
+        None => disk.new_volume_size().to_string(),
+    };
+    if volume.ensure(&size)? {
+        // This machine made the volume, so deleting the machine deletes it. A
+        // volume that was already there belongs to whoever made it.
+        std::fs::write(vm_dir.join(disk.made_marker()), "1")?;
+    }
     let device = volume.attach()?;
     let link = vm_dir.join(disk.raw_filename());
     match std::fs::symlink_metadata(&link) {
@@ -291,6 +320,30 @@ pub fn release_after_stop(vm_dir: &Path) {
     }
 }
 
+/// The machine is being deleted: delete the volumes its first start made.
+/// Failure is reported and does not stop the delete; what is left is a volume
+/// with no machine, which costs storage and can be deleted by name.
+pub fn delete_made_volumes(vm_dir: &Path) {
+    for disk in Disk::ALL {
+        let Ok(Some(volume)) = StorageVolume::recorded(vm_dir, disk) else {
+            continue;
+        };
+        if !vm_dir.join(disk.made_marker()).exists() {
+            continue;
+        }
+        volume.detach();
+        match volume.command(&format!("delete {}", volume.name)) {
+            Ok(reply) if reply.starts_with("ok") => {}
+            Ok(reply) => {
+                tracing::warn!(volume = %volume.name, %reply, "a deleted machine's volume was not deleted")
+            }
+            Err(error) => {
+                tracing::warn!(volume = %volume.name, %error, "a deleted machine's volume was not deleted")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,19 +352,20 @@ mod tests {
     fn a_recorded_volume_reads_back() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(StorageVolume::recorded(dir.path(), Disk::Storage).unwrap(), None);
-        let volume = StorageVolume::new("team-a.db_1", Some(Path::new("/srv/vol"))).unwrap();
+        let volume = StorageVolume::new("team-a.db_1", Some(Path::new("/srv/vol")), Some(20)).unwrap();
         volume.record(dir.path(), Disk::Storage).unwrap();
         assert_eq!(StorageVolume::recorded(dir.path(), Disk::Storage).unwrap(), Some(volume));
         // Each disk has its own record.
         assert_eq!(StorageVolume::recorded(dir.path(), Disk::Overlay).unwrap(), None);
-        let default = StorageVolume::new("x", None).unwrap();
+        let default = StorageVolume::new("x", None, Some(0)).unwrap();
         assert_eq!(default.daemon_dir, PathBuf::from(DEFAULT_DAEMON_DIR));
+        assert_eq!(default.size_gib, None, "no size means the disk's default");
     }
 
     #[test]
     fn names_that_could_leave_the_daemon_directory_are_refused() {
         for bad in ["", "../x", "a/b", ".hidden", "a b"] {
-            assert!(StorageVolume::new(bad, None).is_err(), "{bad:?}");
+            assert!(StorageVolume::new(bad, None, None).is_err(), "{bad:?}");
         }
     }
 }
