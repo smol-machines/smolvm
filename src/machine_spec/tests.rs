@@ -1923,6 +1923,77 @@ fn the_record_carries_every_resolved_setting() {
     assert_eq!(record.labels["a"], "b");
 }
 
+// `machine create --allow-host` stores the name, not the addresses it resolved
+// to, so removing the name later, also from a running machine, leaves none of
+// them allowed, while an --allow-cidr stays (#2487).
+#[test]
+fn a_cli_allowed_host_leaves_no_addresses_behind_when_it_is_removed() {
+    let (spec, caller) = cli_spec(&[
+        "--allow-host".into(),
+        "localhost".into(),
+        "--allow-cidr".into(),
+        "192.0.2.0/24".into(),
+    ])
+    .unwrap();
+    let record = resolve_from(Src::Image, spec, caller).unwrap();
+    let explicit = Some(vec!["192.0.2.0/24".to_string()]);
+    assert_eq!(record.allowed_cidrs, explicit);
+    assert_eq!(record.dns_filter_hosts, Some(vec!["localhost".to_string()]));
+
+    let removed = record
+        .updated_egress(&crate::config::EgressUpdate {
+            remove_allow_hosts: vec!["localhost".into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.allowed_cidrs, explicit);
+    assert_eq!(removed.dns_filter_hosts, None);
+    // The running machine takes the same list: `apply_live_egress_policy`
+    // sends it the record's CIDRs and hosts.
+    record.check_live_egress(&removed).unwrap();
+}
+
+// A checkpoint restored with `--allow-host` alone keeps none of the CIDRs it
+// captured, as when the name's addresses were stored as CIDRs.
+#[test]
+fn a_cli_allowed_host_replaces_a_checkpoints_captured_cidrs() {
+    use clap::Parser;
+    let argv = [
+        "smolvm",
+        "create",
+        "--name",
+        "m",
+        "--allow-host",
+        "localhost",
+    ];
+    let crate::cli::machine::MachineCmd::Create(cmd) =
+        Harness::try_parse_from(argv).unwrap().command
+    else {
+        panic!("expected machine create");
+    };
+    let (_, spec, caller) = cmd.create_spec().unwrap();
+    let mut manifest = checkpoint_manifest();
+    let network = manifest
+        .checkpoint
+        .as_mut()
+        .unwrap()
+        .network
+        .as_mut()
+        .unwrap();
+    network.allowed_cidrs = Some(vec!["192.0.2.0/24".into()]);
+    let record = resolve(
+        SpecSource::from_manifest(&manifest),
+        cmd.artifact_spec(spec),
+        caller,
+    )
+    .unwrap()
+    .to_record("m")
+    .unwrap();
+    assert_eq!(record.allowed_cidrs, Some(vec![]));
+    assert_eq!(record.dns_filter_hosts, Some(vec!["localhost".to_string()]));
+}
+
 // Explicit policy must be resolved before any caller publishes a machine.
 #[test]
 fn explicit_egress_replaces_inherited_policy_in_the_first_record() {

@@ -680,6 +680,24 @@ pub fn egress_denials_log_file(name: &str) -> PathBuf {
     vm_data_dir(name).join(smolvm_network::EGRESS_DENIALS_LOG)
 }
 
+/// The CIDRs a running machine allows under `record`: its stored ones and each
+/// host written as an address. A record keeps only the host names (#2487), and
+/// the guest never looks such a host up through the gateway, so no learned
+/// answer would ever admit it. A name is not resolved here: that would block
+/// on DNS, and an answer taken as a CIDR could re-open the host's loopback,
+/// which a learned answer cannot; the guest's own lookups admit it.
+fn live_allowed_cidrs(record: &crate::config::VmRecord) -> Vec<String> {
+    let mut cidrs = record.allowed_cidrs.clone().unwrap_or_default();
+    for entry in record.dns_filter_hosts.iter().flatten() {
+        let address = smolvm_protocol::host_pattern::static_resolution_host(entry)
+            .and_then(|host| host.parse::<std::net::IpAddr>().ok());
+        if let Some(address) = address {
+            cidrs.push(ipnet::IpNet::from(address).to_string());
+        }
+    }
+    cidrs
+}
+
 /// Replace a running machine's allow list with `record`'s, through the egress
 /// control socket its network runtime serves. With `with_rules`, the message
 /// also carries a `rules <json>` line that replaces the runtime's whole ordered
@@ -692,7 +710,7 @@ pub fn apply_live_egress_policy(
     with_rules: bool,
 ) -> Result<()> {
     let mut rendered = smolvm_network::egress::render_live_policy(
-        record.allowed_cidrs.as_deref().unwrap_or(&[]),
+        &live_allowed_cidrs(record),
         record.dns_filter_hosts.as_deref().unwrap_or(&[]),
     );
     if with_rules {
@@ -6087,6 +6105,22 @@ mod tests {
             serde_json::from_str::<EgressFlowSummary>(&text).unwrap(),
             summary
         );
+    }
+
+    #[test]
+    fn a_live_allow_list_carries_the_hosts_written_as_addresses() {
+        let mut record =
+            crate::config::VmRecord::new("worker".into(), 1, 512, vec![], vec![], true);
+        record.allowed_cidrs = Some(vec!["10.0.0.0/8".into()]);
+        // An address written as a host resolves without DNS; a subdomain
+        // pattern names no single host to resolve.
+        record.dns_filter_hosts = Some(vec!["192.0.2.7".into(), "*.example.test".into()]);
+        assert_eq!(
+            super::live_allowed_cidrs(&record),
+            ["10.0.0.0/8", "192.0.2.7/32"]
+        );
+        record.dns_filter_hosts = None;
+        assert_eq!(super::live_allowed_cidrs(&record), ["10.0.0.0/8"]);
     }
 
     #[test]

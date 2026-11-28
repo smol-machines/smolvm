@@ -883,8 +883,10 @@ pub struct PackManifest {
     pub network: bool,
 
     /// Outbound CIDR allow-list carried with the pack (`--allow-cidr` /
-    /// `--outbound-localhost-only` / resolved `--allow-host`). Absent means
-    /// no CIDR restriction (or unrestricted when `dns_filter_hosts` is also absent).
+    /// `--outbound-localhost-only`; a pack made from a machine an older smolvm
+    /// created with `--allow-host` also holds the addresses it resolved to).
+    /// Absent means no CIDR restriction (or unrestricted when
+    /// `dns_filter_hosts` is also absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_cidrs: Option<Vec<String>>,
 

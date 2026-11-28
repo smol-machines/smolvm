@@ -115,26 +115,42 @@ fn merge_cli_credentials(
     Ok(())
 }
 
+/// The egress `machine run` and `machine create` flags ask for.
+struct CliEgress {
+    /// The `--allow-cidr` and `--outbound-localhost-only` ranges: the only
+    /// CIDRs a record stores.
+    allow_cidrs: Vec<String>,
+    /// What the `--allow-host` names resolve to now, for this launch only. A
+    /// record keeps just the names, which `machine start` resolves again;
+    /// storing these as CIDRs would keep them allowed after `machine update
+    /// --remove-allow-host` removes the name (#2487).
+    host_cidrs: Vec<String>,
+    net: bool,
+    dns_filter_hosts: Option<Vec<String>>,
+}
+
 fn resolve_egress_flags(
     mut allow_cidr: Vec<String>,
     allow_host: Vec<String>,
     allow_host_pattern: Vec<String>,
     outbound_localhost_only: bool,
     net: bool,
-) -> smolvm::Result<(Vec<String>, bool, Option<Vec<String>>)> {
+) -> smolvm::Result<CliEgress> {
     // Resolve hostnames to CIDRs — fail hard on resolution errors
+    let mut host_cidrs = Vec::new();
     for host in &allow_host {
         let cidrs = crate::cli::parsers::resolve_host_to_cidrs(host)
             .map_err(|e| smolvm::Error::config("--allow-host", e))?;
         tracing::info!(host, ?cidrs, "resolved hostname for egress policy");
-        allow_cidr.extend(cidrs);
+        host_cidrs.extend(cidrs);
     }
 
     if outbound_localhost_only {
         allow_cidr.push("127.0.0.0/8".to_string());
         allow_cidr.push("::1/128".to_string());
     }
-    let net = net || !allow_cidr.is_empty() || !allow_host_pattern.is_empty();
+    let net =
+        net || !allow_cidr.is_empty() || !allow_host.is_empty() || !allow_host_pattern.is_empty();
 
     // Bare stored names retain their legacy apex-and-subdomains meaning.
     let mut hosts = allow_host;
@@ -146,7 +162,12 @@ fn resolve_egress_flags(
     }
     let dns_filter_hosts = if hosts.is_empty() { None } else { Some(hosts) };
 
-    Ok((allow_cidr, net, dns_filter_hosts))
+    Ok(CliEgress {
+        allow_cidrs: allow_cidr,
+        host_cidrs,
+        net,
+        dns_filter_hosts,
+    })
 }
 
 /// Parse `--secret-env KEY=HOST_VAR` and `--secret-file KEY=PATH` flag values
@@ -1686,7 +1707,12 @@ impl RunCmd {
         if self.allow_host_loopback {
             std::env::set_var("SMOLVM_ALLOW_HOST_LOOPBACK", "1");
         }
-        let (cli_allow_cidrs, net, cli_dns_filter_hosts) = resolve_egress_flags(
+        let CliEgress {
+            allow_cidrs: cli_allow_cidrs,
+            host_cidrs: cli_host_cidrs,
+            net,
+            dns_filter_hosts: cli_dns_filter_hosts,
+        } = resolve_egress_flags(
             self.allow_cidr,
             self.allow_host,
             self.allow_host_pattern,
@@ -2131,7 +2157,7 @@ impl RunCmd {
             }
         }
 
-        let resources = VmResources {
+        let mut resources = VmResources {
             cpus: params.cpus,
             memory_mib: params.mem,
             network: params.net,
@@ -2159,6 +2185,15 @@ impl RunCmd {
             disk_volumes: disk_volumes.clone(),
             block_private: params.block_private.clone(),
         };
+        // This launch also allows what the `--allow-host` names resolve to now,
+        // as `machine start` does for a stored machine. A detached run's record
+        // keeps only the names (see `resolve_egress_flags`).
+        if !cli_host_cidrs.is_empty() {
+            resources
+                .allowed_cidrs
+                .get_or_insert_with(Vec::new)
+                .extend(cli_host_cidrs);
+        }
         validate_requested_network_backend(
             &resources,
             params.dns_filter_hosts.as_deref(),
@@ -2963,7 +2998,7 @@ mod tests {
 
     #[test]
     fn strict_host_flags_enable_network_without_static_cidrs() {
-        let (cidrs, net, hosts) = super::resolve_egress_flags(
+        let egress = super::resolve_egress_flags(
             vec![],
             vec![],
             vec!["api.example.com".into(), "*.example.com".into()],
@@ -2971,9 +3006,37 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(cidrs.is_empty());
-        assert!(net);
-        assert_eq!(hosts.unwrap(), ["=api.example.com", "*.example.com"]);
+        assert!(egress.allow_cidrs.is_empty());
+        assert!(egress.host_cidrs.is_empty());
+        assert!(egress.net);
+        assert_eq!(
+            egress.dns_filter_hosts.unwrap(),
+            ["=api.example.com", "*.example.com"]
+        );
+    }
+
+    // #2487: what an --allow-host name resolves to is for the launch, never a
+    // stored CIDR, or removing the name would leave its addresses allowed.
+    #[test]
+    fn allow_host_addresses_are_kept_apart_from_the_stored_cidrs() {
+        let egress =
+            super::resolve_egress_flags(vec![], vec!["localhost".into()], vec![], false, false)
+                .unwrap();
+        assert!(egress.allow_cidrs.is_empty());
+        assert!(!egress.host_cidrs.is_empty());
+        assert!(egress.net, "--allow-host implies --net");
+        assert_eq!(egress.dns_filter_hosts.unwrap(), ["localhost"]);
+
+        let egress = super::resolve_egress_flags(
+            vec!["192.0.2.0/24".into()],
+            vec!["localhost".into()],
+            vec![],
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(egress.allow_cidrs, ["192.0.2.0/24"]);
+        assert!(!egress.host_cidrs.contains(&"192.0.2.0/24".to_string()));
     }
 
     #[test]
@@ -5594,6 +5657,21 @@ impl CreateCmd {
         Ok(record)
     }
 
+    /// `spec` for a machine made from an artifact. A checkpoint keeps each
+    /// captured allow-list field the spec leaves out, so `--allow-host` without
+    /// `--allow-cidr` names an empty CIDR list: the restore keeps none of the
+    /// captured ranges, as when the names' resolved addresses were stored as
+    /// CIDRs (#2487). A pack replaces its allow list as a unit either way.
+    pub(crate) fn artifact_spec(
+        &self,
+        mut spec: smolvm::machine_spec::CreateSpec,
+    ) -> smolvm::machine_spec::CreateSpec {
+        if !self.allow_host.is_empty() && spec.allowed_cidrs.is_none() {
+            spec.allowed_cidrs = Some(Vec::new());
+        }
+        spec
+    }
+
     /// The machine this command asks for: its flags merged over a Smolfile,
     /// or over the spec an embedder hands in on stdin (`--spec-stdin`), and
     /// who is asking. The image is returned apart, since `--from` replaces it.
@@ -5679,7 +5757,14 @@ impl CreateCmd {
             command,
         } = self;
 
-        let (cli_allow_cidrs, cli_net, cli_dns_filter_hosts) = resolve_egress_flags(
+        // The record keeps the `--allow-host` names, not what they resolve to
+        // now: `machine start` resolves them again.
+        let CliEgress {
+            allow_cidrs: cli_allow_cidrs,
+            host_cidrs: _,
+            net: cli_net,
+            dns_filter_hosts: cli_dns_filter_hosts,
+        } = resolve_egress_flags(
             allow_cidr.clone(),
             allow_host.clone(),
             allow_host_pattern.clone(),
@@ -5898,7 +5983,7 @@ impl CreateCmd {
         // creation path. Refusals happen here, before any disk work.
         let resolved = smolvm::machine_spec::resolve(
             smolvm::machine_spec::SpecSource::from_manifest(&manifest),
-            spec,
+            self.artifact_spec(spec),
             caller,
         )?;
 
@@ -7772,10 +7857,14 @@ impl UpdateCmd {
                 );
             }
         }
+        // A record keeps only explicit CIDRs (see `resolve_egress_flags`), but
+        // one an older smolvm created with --allow-host also holds what the
+        // name resolved to then, which cannot be told apart from an --allow-cidr.
         if !self.remove_allow_host.is_empty() && next.allowed_cidrs.is_some() {
             println!(
-                "Allowed CIDRs stay allowed, including addresses `machine create --allow-host` \
-                 resolved; remove them with --remove-allow-cidr."
+                "Allowed CIDRs stay allowed. A machine an older smolvm created with \
+                 --allow-host also holds the addresses the host resolved to then; remove \
+                 them with --remove-allow-cidr."
             );
         }
         Ok(())
