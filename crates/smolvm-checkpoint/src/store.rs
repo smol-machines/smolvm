@@ -4689,6 +4689,7 @@ mod tests {
             cpu_contract: CheckpointCpuContract::LinuxKvmIntelPortableV1,
             cpus: 1,
             memory_mib: 64,
+            gpu_window_mib: None,
             storage_gib: None,
             overlay_gib: None,
             disk_durability: None,

@@ -64,6 +64,9 @@ pub const SUPPORTED_DEVICE_PROFILES: &[&str] = &[
 ];
 const IMAGE_ARCHIVE_ASSET: &str = "checkpoint/image-archive.tar";
 const FIXED_MEMORY_OVERHEAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// How far above the end of RAM a virtio-gpu window may start: past the 32-bit
+/// gap and the shared windows placed before it.
+const GPU_WINDOW_PLACEMENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Directory inside an extracted artifact containing live state.
 pub const ASSET_DIR: &str = "checkpoint";
@@ -2338,7 +2341,8 @@ fn capture_with_completion(
             all(target_os = "macos", target_arch = "aarch64")
         )) && crate::agent::fork::control_socket_cmd(&control, "SAVE_SPARSE_CAPABILITIES")?.trim()
             == "OK sparse-stream-v1 ownership-v1";
-    let max_memory_image = max_checkpoint_memory_image(vm.mem, mounts_image_layers(vm))?;
+    let max_memory_image =
+        max_checkpoint_memory_image(vm.mem, mounts_image_layers(vm), vm.gpu_window_mib)?;
     // A frozen guest was synced when it froze, and cannot free pages now.
     if !frozen {
         crate::agent::fork::sync_fork_source(name)?;
@@ -2737,6 +2741,7 @@ fn capture_with_completion(
         cpu_contract: checkpoint_cpu_contract()?,
         cpus: vm.cpus,
         memory_mib: vm.mem,
+        gpu_window_mib: vm.gpu_window_mib,
         // Persist the effective sizes, not the optional user overrides. This
         // keeps the artifact self-describing if runtime defaults change before
         // it is restored on another host.
@@ -6154,7 +6159,11 @@ fn describe_sparse_asset(path: &Path, relative_path: &str) -> Result<CheckpointA
 
 /// Bound a RAM image by configured guest RAM and the devices' mapped windows.
 /// Capture and restore must use the same bound for packed-layer machines.
-fn max_checkpoint_memory_image(memory_mib: u32, packed_layers: bool) -> Result<u64> {
+fn max_checkpoint_memory_image(
+    memory_mib: u32,
+    packed_layers: bool,
+    gpu_window_mib: Option<u32>,
+) -> Result<u64> {
     // Bound by the largest window a packed-layer guest has booted with, so
     // checkpoints taken before the window shrank still pass.
     let packed_layers_window = if packed_layers {
@@ -6166,7 +6175,20 @@ fn max_checkpoint_memory_image(memory_mib: u32, packed_layers: bool) -> Result<u
         .checked_mul(1024 * 1024)
         .and_then(|bytes| bytes.checked_add(FIXED_MEMORY_OVERHEAD_BYTES))
         .and_then(|bytes| bytes.checked_add(packed_layers_window))
+        .and_then(|bytes| bytes.checked_add(gpu_window_bytes(gpu_window_mib)))
         .ok_or_else(|| Error::agent("checkpoint memory", "memory size overflow"))
+}
+
+/// How far a virtio-gpu window can extend the guest's address space, and with
+/// it the RAM image: the window itself, placed above RAM after the 32-bit gap
+/// and any other shared windows, so up to [`GPU_WINDOW_PLACEMENT_BYTES`] past
+/// where RAM ends. Without the device, nothing. A display machine's pause was
+/// refused as an invalid stream because this was missing (4 GiB window at
+/// 4.5 GiB against a limit of RAM plus 2 GiB).
+fn gpu_window_bytes(gpu_window_mib: Option<u32>) -> u64 {
+    gpu_window_mib.map_or(0, |mib| {
+        (u64::from(mib) << 20).saturating_add(GPU_WINDOW_PLACEMENT_BYTES)
+    })
 }
 
 /// Whether a checkpoint's machine had the packed-layers virtio-fs device.
@@ -6346,6 +6368,7 @@ pub fn validate_compatibility(checkpoint: &PortableCheckpointManifest) -> Result
     let max_memory_image = max_checkpoint_memory_image(
         checkpoint.memory_mib,
         mounts_checkpoint_image_layers(checkpoint),
+        checkpoint.gpu_window_mib,
     )?;
     if checkpoint.state.size == 0
         || checkpoint.state.size > MAX_STATE_BYTES
@@ -7775,6 +7798,7 @@ pub(crate) fn test_checkpoint_manifest() -> PortableCheckpointManifest {
         cpu_contract: checkpoint_cpu_contract().unwrap(),
         cpus: 1,
         memory_mib: 512,
+        gpu_window_mib: None,
         storage_gib: None,
         overlay_gib: None,
         disk_durability: None,
@@ -7815,6 +7839,22 @@ pub(crate) fn test_checkpoint_manifest() -> PortableCheckpointManifest {
 
 #[cfg(test)]
 mod tests {
+
+    /// A display (or `--gpu`) machine maps a virtio-gpu window above its RAM,
+    /// so its RAM image reaches past the plain limit. Seen on a 1 GiB machine:
+    /// a 4 GiB window at 4.5 GiB, against a limit of 3 GiB, refused the pause.
+    #[test]
+    fn a_gpu_window_widens_the_ram_image_a_checkpoint_may_hold() {
+        const GIB: u64 = 1 << 30;
+        let plain = max_checkpoint_memory_image(1024, false, None).unwrap();
+        assert_eq!(plain, 3 * GIB);
+        let display = max_checkpoint_memory_image(1024, false, Some(4096)).unwrap();
+        assert!(
+            display >= 8 * GIB + GIB / 2,
+            "the window observed at 4.5 GiB must fit"
+        );
+        assert_eq!(display, plain + 4 * GIB + GPU_WINDOW_PLACEMENT_BYTES);
+    }
     #[test]
     fn a_save_with_no_reply_says_the_vm_process_died() {
         assert_eq!(
@@ -9185,6 +9225,7 @@ mod tests {
             cpu_contract: checkpoint_cpu_contract().unwrap(),
             cpus: 2,
             memory_mib: 512,
+            gpu_window_mib: None,
             storage_gib: None,
             overlay_gib: None,
             disk_durability: None,
@@ -11035,7 +11076,8 @@ mod tests {
 
         metadata.device_profile = DEVICE_PROFILE_PACKED_LAYERS.to_string();
         validate_compatibility(&metadata).unwrap();
-        metadata.memory.size = max_checkpoint_memory_image(metadata.memory_mib, true).unwrap();
+        metadata.memory.size =
+            max_checkpoint_memory_image(metadata.memory_mib, true, None).unwrap();
         validate_compatibility(&metadata).unwrap();
         metadata.memory.size = 1;
 
@@ -11109,7 +11151,8 @@ mod tests {
 
         metadata.device_profile = DEVICE_PROFILE_PACKED_LAYERS.to_string();
         validate_compatibility(&metadata).unwrap();
-        metadata.memory.size = max_checkpoint_memory_image(metadata.memory_mib, true).unwrap();
+        metadata.memory.size =
+            max_checkpoint_memory_image(metadata.memory_mib, true, None).unwrap();
         validate_compatibility(&metadata).unwrap();
         metadata.memory.size += 1;
         assert!(validate_compatibility(&metadata).is_err());

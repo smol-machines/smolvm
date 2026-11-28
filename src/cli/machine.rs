@@ -6776,8 +6776,19 @@ pub struct ResumeCmd {
 
 impl ResumeCmd {
     pub fn run(self) -> smolvm::Result<()> {
+        // Resume is idempotent: a machine that is not paused but running is
+        // left as it is and the call succeeds, so a retry after a resume that
+        // already happened does not fail. Say which one happened, so a resume
+        // after a pause that failed does not claim it brought anything back.
+        let was_paused = smolvm::db::SmolvmDb::open()?
+            .get_vm(&self.name)?
+            .is_some_and(|record| record.paused_checkpoint.is_some());
         smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_detached(&self.name)?;
-        println!("Machine '{}' resumed", self.name);
+        if was_paused {
+            println!("Machine '{}' resumed", self.name);
+        } else {
+            println!("Machine '{}' was not paused; it is running", self.name);
+        }
         Ok(())
     }
 }

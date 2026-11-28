@@ -933,6 +933,14 @@ pub struct VmRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_rootfs_path: Option<std::path::PathBuf>,
 
+    /// Size in MiB of the virtio-gpu shared-memory window this machine's
+    /// current boot has (`--gpu` or a display), recorded at each boot; `None`
+    /// without the device. A display is chosen per boot from the environment,
+    /// so the record is the only place a later pause can learn of it: the
+    /// window widens the guest's address space, and with it the RAM image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_window_mib: Option<u32>,
+
     /// Persistent container-overlay owner inherited from the root of a fork
     /// lineage. A clone's live overlay keeps its original on-disk name across
     /// every generation; descendants must continue addressing that root name.
@@ -1150,6 +1158,7 @@ impl VmRecord {
             checkpoint_head: None,
             agent_rootfs_digest: None,
             agent_rootfs_path: None,
+            gpu_window_mib: None,
             fork_generation: None,
             fork_lineage_pid_start_time: None,
             fork_overlay_owner: None,
@@ -1266,6 +1275,7 @@ impl VmRecord {
             checkpoint_head: None,
             agent_rootfs_digest: None,
             agent_rootfs_path: None,
+            gpu_window_mib: None,
             fork_generation: None,
             fork_lineage_pid_start_time: None,
             fork_overlay_owner: None,
