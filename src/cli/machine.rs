@@ -5433,6 +5433,23 @@ pub struct CreateCmd {
     #[arg(long = "volume-daemon", value_name = "DIR")]
     pub volume_daemon: Option<std::path::PathBuf>,
 
+    /// Encrypt what --storage-volume and --overlay-volume keep in the store
+    /// with the key in this file (32 bytes or more, on this host). The same
+    /// key is needed wherever the machine starts; without it the disks
+    /// cannot be read. Fixed at creation.
+    #[arg(long = "volume-data-key-file", value_name = "PATH")]
+    pub volume_data_key_file: Option<std::path::PathBuf>,
+
+    /// The most requests a second each of the machine's volumes may make
+    /// (default: no cap).
+    #[arg(long = "volume-iops-cap", value_name = "N")]
+    pub volume_iops_cap: Option<u64>,
+
+    /// The most MiB a second each of the machine's volumes may read and
+    /// write (default: no cap).
+    #[arg(long = "volume-mbps-cap", value_name = "N")]
+    pub volume_mbps_cap: Option<u64>,
+
     /// Mount a shared cache disk at a guest path: `BASE:/guest/path`. BASE is
     /// a disk image (raw or qcow2) that stays read-only and can back many
     /// machines at once; this machine reads it and writes only to its own
@@ -5960,6 +5977,13 @@ impl CreateCmd {
         .filter_map(|(disk, volume, gib)| volume.as_deref().map(|volume| (disk, volume, gib)))
         .map(|(disk, volume, gib)| {
             smolvm::smol_volume::StorageVolume::new(volume, self.volume_daemon.as_deref(), gib)
+                .and_then(|volume| {
+                    volume.with_attach_flags(
+                        self.volume_data_key_file.as_deref(),
+                        self.volume_iops_cap,
+                        self.volume_mbps_cap,
+                    )
+                })
                 .map(|volume| (disk, volume))
         })
         .collect::<smolvm::Result<Vec<_>>>()?;
@@ -6026,6 +6050,9 @@ impl CreateCmd {
             storage_volume: _,
             overlay_volume: _,
             volume_daemon: _,
+            volume_data_key_file: _,
+            volume_iops_cap: _,
+            volume_mbps_cap: _,
             labels,
             image,
             // Applied by `run` for this invocation's image resolution.

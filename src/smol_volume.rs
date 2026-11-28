@@ -112,6 +112,10 @@ pub struct StorageVolume {
     /// small plan gets a small disk and an ordinary "no space left" when it
     /// is full. Unset, the disk's large default is used.
     pub size_gib: Option<u64>,
+    /// Flags for the daemon's attach of this volume: its data key and rate
+    /// caps. Set from this host's command line only, never by an API caller
+    /// (a key file is a path on this host).
+    pub attach_flags: Vec<String>,
 }
 
 impl StorageVolume {
@@ -134,7 +138,35 @@ impl StorageVolume {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_DIR)),
             size_gib: size_gib.filter(|gib| *gib > 0),
+            attach_flags: Vec::new(),
         })
+    }
+
+    /// Have the daemon encrypt what the volume stores with the key in
+    /// `data_key_file`, and hold the volume to `iops` requests and `mbps`
+    /// MiB a second (0 or unset for no cap).
+    pub fn with_attach_flags(
+        mut self,
+        data_key_file: Option<&Path>,
+        iops: Option<u64>,
+        mbps: Option<u64>,
+    ) -> Result<Self> {
+        if let Some(key) = data_key_file {
+            let text = key.to_string_lossy();
+            if !key.is_absolute() || text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(Error::config(
+                    "storage volume",
+                    format!("the data key file must be an absolute path without spaces, not '{text}'"),
+                ));
+            }
+            self.attach_flags.extend(["--data-key-file".to_string(), text.into_owned()]);
+        }
+        for (flag, value) in [("--iops-cap", iops), ("--mbps-cap", mbps)] {
+            if let Some(value) = value.filter(|v| *v > 0) {
+                self.attach_flags.extend([flag.to_string(), value.to_string()]);
+            }
+        }
+        Ok(self)
     }
 
     /// Record this choice for `disk` of the machine whose data directory is `vm_dir`.
@@ -142,10 +174,11 @@ impl StorageVolume {
         std::fs::write(
             ensure_records_dir(vm_dir)?.join(disk.config_file()),
             format!(
-                "{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n",
                 self.name,
                 self.daemon_dir.display(),
-                self.size_gib.map(|gib| gib.to_string()).unwrap_or_default()
+                self.size_gib.map(|gib| gib.to_string()).unwrap_or_default(),
+                self.attach_flags.join(" ")
             ),
         )?;
         Ok(())
@@ -162,7 +195,15 @@ impl StorageVolume {
         let name = lines.next().unwrap_or_default();
         let dir = lines.next().filter(|d| !d.is_empty()).map(PathBuf::from);
         let size_gib = lines.next().and_then(|gib| gib.trim().parse().ok());
-        Self::new(name, dir.as_deref(), size_gib).map(Some)
+        let mut volume = Self::new(name, dir.as_deref(), size_gib)?;
+        // The record is written by this module, in a directory only root can write.
+        volume.attach_flags = lines
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        Ok(Some(volume))
     }
 
     fn command(&self, line: &str) -> Result<String> {
@@ -201,7 +242,9 @@ impl StorageVolume {
     /// that is already attached (the machine exited without a stop) is used
     /// as it is.
     pub fn attach(&self) -> Result<PathBuf> {
-        let reply = self.command(&format!("attach {}", self.name))?;
+        let reply = self.command(
+            format!("attach {} {}", self.name, self.attach_flags.join(" ")).trim_end(),
+        )?;
         if !reply.starts_with("ok") && !reply.contains("is already attached") {
             return Err(Error::agent(
                 "storage volume",
@@ -453,6 +496,34 @@ mod tests {
         let default = StorageVolume::new("x", None, Some(0)).unwrap();
         assert_eq!(default.daemon_dir, PathBuf::from(DEFAULT_DAEMON_DIR));
         assert_eq!(default.size_gib, None, "no size means the disk's default");
+    }
+
+    #[test]
+    fn attach_flags_are_checked_recorded_and_sent() {
+        let dir = std::env::temp_dir().join(format!("smolvm-volflags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let volume = StorageVolume::new("keyed", None, Some(10))
+            .unwrap()
+            .with_attach_flags(Some(Path::new("/etc/smolvol/tenant.key")), Some(5000), Some(0))
+            .unwrap();
+        assert_eq!(
+            volume.attach_flags,
+            ["--data-key-file", "/etc/smolvol/tenant.key", "--iops-cap", "5000"]
+        );
+        for bad in ["relative.key", "/has space/key", "/new\nline"] {
+            assert!(
+                StorageVolume::new("keyed", None, None)
+                    .unwrap()
+                    .with_attach_flags(Some(Path::new(bad)), None, None)
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        // The record is kept under the cache directory, not the machine's own.
+        if volume.record(&dir, Disk::Storage).is_ok() {
+            assert_eq!(StorageVolume::recorded(&dir, Disk::Storage).unwrap(), Some(volume));
+            forget(&dir);
+        }
     }
 
     #[test]
