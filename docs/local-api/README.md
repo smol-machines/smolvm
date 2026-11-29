@@ -20,8 +20,10 @@ The default listen path differs per platform (`/tmp/smolvm.sock` on macOS,
 
 **A plain server has no authentication of any kind.** Whoever can reach the socket or the port can
 create and run machines, so treat it as equivalent to a shell on the host, and prefer the Unix
-socket. Mutual TLS is configured from the environment, and a server started that way still opens a
-plain loopback listener beside it; `references/traps.md` has both.
+socket. A `--listen` address that is not loopback (`0.0.0.0`, `::`, a LAN or public IP) is refused
+unless mutual TLS is configured or `--insecure-no-auth` is passed. Mutual TLS is configured from the
+environment, and a server started that way still opens a plain loopback listener beside it;
+`references/traps.md` has both.
 
 ## The endpoints
 

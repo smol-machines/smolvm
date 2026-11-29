@@ -79,6 +79,13 @@ auth. Loopback TCP is reachable by other local users. A Unix socket is the safer
 binds it in a private temporary directory, sets mode `0600`, then publishes it at the requested
 path before accepting connections. Run the server and its API clients as the same user.
 
+**A network address needs mutual TLS or an explicit opt-in.** A `--listen` that is not loopback
+(`0.0.0.0`, `::`, a LAN or public IP, or one IPv4-mapped as `::ffff:a.b.c.d`) is refused before
+anything binds: `refusing to serve the API on 0.0.0.0:9000 without authentication`. Set the three
+`SMOLVM_SERVE_TLS_*` variables below, or pass `--insecure-no-auth` to serve it unauthenticated
+anyway, which prints a warning at every start. Before the refusal existed, `0.0.0.0` only warned
+and served the full API to the network. `127.0.0.0/8`, `::1` and `::ffff:127.0.0.1` are loopback.
+
 **Web pages are refused unless their origin is allowed.** A request a browser sends for a page
 is served only when its `Origin` is a `--cors-origin` (default `http://localhost` and
 `http://127.0.0.1` on ports 8080 and 3000) or the server's own docs page; others get 403. On a
