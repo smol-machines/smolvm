@@ -465,7 +465,8 @@ pub struct ResolvedEgressPolicy {
     /// manifest fallback — a user-supplied `.smolmachine`'s manifest is the
     /// packaged intent.
     pub network_override: Option<bool>,
-    /// Outbound CIDR allow-list, with `--allow-host` names already resolved.
+    /// Outbound CIDR allow-list. The `--allow-host` names are not in it: the
+    /// boot resolves `dns_filter_hosts` itself (`resolve_pack_allow_list_hosts`).
     pub allowed_cidrs: Option<Vec<String>>,
     /// Hostnames the guest DNS filter permits resolving.
     pub dns_filter_hosts: Option<Vec<String>>,
