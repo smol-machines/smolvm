@@ -143,7 +143,7 @@ pub(crate) fn record_launch_window(vm_dir: &Path, window: u64, pid: u32, pid_sta
 /// The window the machine's running VMM booted with, if it was recorded for
 /// exactly this process.
 pub(crate) fn running_window(vm_dir: &Path, pid: u32, pid_start_time: u64) -> Option<u64> {
-    let text = std::fs::read_to_string(vm_dir.join(PACKED_LAYERS_WINDOW_FILE)).ok()?;
+    let text = read_record(&vm_dir.join(PACKED_LAYERS_WINDOW_FILE))?;
     let mut fields = text.split_whitespace();
     let window = fields.next()?.parse().ok()?;
     let recorded_pid: u32 = fields.next()?.parse().ok()?;
@@ -162,12 +162,7 @@ pub(crate) fn record_snapshot_window(snapshot_dir: &Path, window: u64) -> std::i
 }
 
 fn read_window(path: &Path) -> Option<u64> {
-    let window = std::fs::read_to_string(path)
-        .ok()?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()?;
+    let window = read_record(path)?.split_whitespace().next()?.parse().ok()?;
     valid_window(window).then_some(window)
 }
 
@@ -177,10 +172,15 @@ fn valid_window(window: u64) -> bool {
     window > 0 && window.is_multiple_of(2 << 20) && window <= LEGACY_PACKED_LAYERS_DAX_WINDOW
 }
 
+/// Replace `path` with `contents`. Machine and snapshot directories may be a
+/// VMM's, so no link left at the name is written through.
 fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let partial = path.with_extension(format!("partial-{}", std::process::id()));
-    std::fs::write(&partial, contents)?;
-    std::fs::rename(&partial, path)
+    crate::nofollow::replace_file(path, contents, 0o644)
+}
+
+/// A small record, read without following a link at its name.
+fn read_record(path: &Path) -> Option<String> {
+    String::from_utf8(crate::nofollow::read_file(path, 4096).ok()?).ok()
 }
 
 /// DAX window for one user mount. Normal mounts are explicit opt-in; on a

@@ -56,7 +56,9 @@ struct Busy(PathBuf);
 
 impl Busy {
     fn announce(path: PathBuf) -> Result<Self> {
-        std::fs::write(&path, std::process::id().to_string())
+        // In the machine's merge directory, which its VMM may own: replaced,
+        // never written through a link left at the name.
+        crate::nofollow::replace_file(&path, std::process::id().to_string().as_bytes(), 0o644)
             .map_err(|e| compact_err("announce merge", e))?;
         Ok(Busy(path))
     }
@@ -162,7 +164,7 @@ fn chain(top: &Path) -> Result<Vec<PathBuf>> {
 /// parent leaves undeclared) is probed, as imago does.
 fn chain_formats(top: &Path, top_format: Option<DiskFormat>) -> Result<Vec<(PathBuf, DiskFormat)>> {
     if top_format != Some(DiskFormat::Raw) {
-        crate::disk_grants::report_chain(top, None, "compaction");
+        crate::disk_grants::admit_chain(top, None, "compaction")?;
     }
     let mut layers: Vec<(PathBuf, DiskFormat)> = Vec::new();
     let mut current = top
@@ -329,7 +331,15 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .map_err(|e| compact_err("start runtime", e))
 }
 
+/// Open `path` read-only, through its backing chain when `with_backing`.
+/// imago opens each backing by the name its parent's header holds then, so
+/// every file it opens, `path` included, must be one a walk just admitted.
 fn open_readonly(path: &Path, with_backing: bool) -> Result<SyncFormatAccess<ImagoFile>> {
+    let admitted = if with_backing {
+        crate::disk_grants::admit_chain(path, None, "compaction")?
+    } else {
+        crate::disk_grants::admit_raw(path, None, "compaction")?
+    };
     let builder = Qcow2::<ImagoFile>::builder_path(path).data_file(None);
     let builder = if with_backing {
         builder
@@ -337,7 +347,7 @@ fn open_readonly(path: &Path, with_backing: bool) -> Result<SyncFormatAccess<Ima
         builder.backing(None)
     };
     let qcow = builder
-        .open_sync(PermissiveImplicitOpenGate::default())
+        .open_sync(admitted.gate())
         .map_err(|e| compact_err(&format!("open {}", path.display()), e))?;
     SyncFormatAccess::new(qcow).map_err(|e| compact_err("wrap layer", e))
 }
@@ -1580,6 +1590,46 @@ mod tests {
         flatten_to_raw(top, &out).unwrap();
 
         assert_eq!(std::fs::read(&out).unwrap(), read_all(top));
+    }
+
+    /// A flatten (compaction, `pack create --from-vm`) writes what it reads to a
+    /// file others read, so a chain naming a backing root did not attach, or
+    /// one renamed after the walk, is refused; one its machine owns is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_flatten_reads_only_a_chain_root_attached() {
+        let passwd = Path::new("/etc/passwd");
+        if unsafe { libc::geteuid() } == 0 || !passwd.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let grants = dir.path().join("grants");
+        let (_, layers) = layered(dir.path(), 2);
+        let top = layers.last().unwrap();
+        let evil = dir.path().join("evil.qcow2");
+        super::create_overlay(&evil, SIZE, passwd, DiskFormat::Raw).unwrap();
+
+        crate::disk_grants::enforce_on_this_thread(Some(grants));
+        let kept = flatten_to_raw(top, &dir.path().join("kept.raw"));
+        let refused = flatten_to_raw(&evil, &dir.path().join("refused.raw"));
+        let admitted = crate::disk_grants::admit_chain(top, None, "test").unwrap();
+        crate::portable_checkpoint::rewrite_qcow2_backing(top, passwd.to_str().unwrap()).unwrap();
+        let swapped = Qcow2::<ImagoFile>::builder_path(top)
+            .data_file(None)
+            .open_sync(admitted.gate())
+            .err()
+            .map(|error| error.to_string());
+        crate::disk_grants::enforce_on_this_thread(None);
+
+        kept.unwrap();
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("did not attach"), "{error}");
+        assert!(!dir.path().join("refused.raw").exists());
+        let swapped = swapped.expect("a backing renamed after the walk was opened");
+        assert!(
+            swapped.contains("not a file of the disk chain"),
+            "{swapped}"
+        );
     }
 
     /// A publish flattens with many readers at once: the result must read exactly

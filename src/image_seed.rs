@@ -889,8 +889,12 @@ mod imp {
             grow(&staging, format, size_bytes)?;
             // A clone keeps no link to its seed; record it for revalidation.
             if matches!(format, DiskFormat::Raw) {
-                std::fs::write(source_marker(&storage), seed.as_os_str().as_encoded_bytes())
-                    .map_err(|e| Error::config("image seed", e.to_string()))?;
+                crate::nofollow::replace_file(
+                    &source_marker(&storage),
+                    seed.as_os_str().as_encoded_bytes(),
+                    0o644,
+                )
+                .map_err(|e| Error::config("image seed", e.to_string()))?;
             }
             Ok(())
         });
@@ -905,7 +909,7 @@ mod imp {
         if matches!(format, DiskFormat::Raw) {
             // A raw disk without its format marker counts as blank, and the
             // launcher would copy the empty template over the clone.
-            std::fs::write(storage.with_extension("formatted"), "1")
+            crate::nofollow::replace_file(&storage.with_extension("formatted"), b"1", 0o644)
                 .map_err(|e| Error::config("image seed", e.to_string()))?;
         }
         Ok(())
@@ -1011,7 +1015,7 @@ mod imp {
         let qcow2 = base.with_extension(DiskFormat::Qcow2.extension());
         let (storage, backing) = match qcow2_backing(&qcow2) {
             Some(backing) => (qcow2, backing),
-            None => match std::fs::read(source_marker(&base)) {
+            None => match crate::nofollow::read_file(&source_marker(&base), 4096) {
                 // SAFETY: written by `seed_storage` from an `OsStr` on this host.
                 Ok(bytes) => (
                     base.clone(),
@@ -1351,10 +1355,7 @@ mod imp {
         let fail = |e: std::io::Error| Error::config("grow seeded disk", e.to_string());
         match format {
             DiskFormat::Raw => {
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(disk)
-                    .map_err(fail)?;
+                let file = crate::disk_utils::open_disk(disk, true).map_err(fail)?;
                 if file.metadata().map_err(fail)?.len() < size_bytes {
                     file.set_len(size_bytes).map_err(fail)?;
                 }

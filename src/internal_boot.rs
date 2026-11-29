@@ -245,10 +245,25 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
                     unsafe {
                         let fd = libc::open(
                             cpath.as_ptr(),
-                            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                            // Still root here, in the machine's directory: never
+                            // write through a link its VMM left at the name, nor
+                            // truncate a file that has another name.
+                            libc::O_WRONLY
+                                | libc::O_CREAT
+                                | libc::O_NOFOLLOW
+                                | libc::O_NONBLOCK
+                                | libc::O_CLOEXEC,
                             0o644,
                         );
-                        if fd >= 0 {
+                        let mut st: libc::stat = std::mem::zeroed();
+                        let own = fd >= 0
+                            && libc::fstat(fd, &mut st) == 0
+                            && st.st_mode & libc::S_IFMT == libc::S_IFREG
+                            && st.st_nlink == 1
+                            && libc::ftruncate(fd, 0) == 0;
+                        if fd >= 0 && !own {
+                            libc::close(fd);
+                        } else if fd >= 0 {
                             libc::dup2(fd, 2);
                             libc::close(fd);
                         }
@@ -266,9 +281,11 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
             }
         }
     } else if let Err(e) = crate::process::detach_stdio_to_stderr_file(&config.startup_error_log) {
-        let _ = std::fs::write(
+        // Replaces whatever is at the name, a link included, still as root.
+        let _ = crate::nofollow::replace_file(
             &config.startup_error_log,
-            format!("failed to redirect stdio: {}", e),
+            format!("failed to redirect stdio: {}", e).as_bytes(),
+            0o644,
         );
         crate::process::exit_child(1);
     }
@@ -386,8 +403,16 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
             .ok()
             .and_then(|uid| uid.parse().ok())
         {
-            report_boot_chains(&config, uid);
-            let mut dirs = boot_seed_dirs(&config);
+            // Seeds are mounted only from chains root attached, never from a
+            // name a VMM-writable header holds.
+            let backings = match admit_boot_chains(&config, uid) {
+                Ok(backings) => backings,
+                Err(e) => {
+                    eprintln!("[disk-grants] refusing to boot: {e}");
+                    crate::process::exit_child(1);
+                }
+            };
+            let mut dirs = boot_seed_dirs(&backings);
             dirs.extend(boot_lazy_checkpoint(&config));
             dirs
         } else {
@@ -971,10 +996,15 @@ fn boot_qcow2_disks<'a>(
         )
 }
 
-/// Report each backing in this boot's chains that root did not attach for
-/// them, to the machine's log.
+/// Refuse this boot's chains unless root attached every backing in them, and
+/// hand back each disk's admitted backings, nearest first, by real path. This
+/// runs while the process is still root, so nothing it mounts may come from a
+/// name a VMM-writable header holds: only what the walk admitted.
 #[cfg(target_os = "linux")]
-fn report_boot_chains(config: &crate::agent::boot_config::BootConfig, uid: u32) {
+fn admit_boot_chains(
+    config: &crate::agent::boot_config::BootConfig,
+    uid: u32,
+) -> crate::Result<Vec<Vec<PathBuf>>> {
     let cache_layer = cache_disk_layer(config);
     let disks = boot_qcow2_disks(
         &config.storage_disk_path,
@@ -982,15 +1012,16 @@ fn report_boot_chains(config: &crate::agent::boot_config::BootConfig, uid: u32) 
         &config.extra_disks,
     )
     .chain(cache_layer.as_deref());
+    let mut chains = Vec::new();
     for disk in disks {
-        for backing in crate::disk_grants::report_chain(disk, Some(uid), "boot") {
-            eprintln!(
-                "[disk-grants] {} names backing {} that root did not attach for it",
-                disk.display(),
-                backing.display()
-            );
-        }
+        let admitted = crate::disk_grants::admit_chain(disk, Some(uid), "boot")?;
+        chains.push(if admitted.is_checked() {
+            admitted.backings().to_vec()
+        } else {
+            qcow2_backing_chain(disk)
+        });
     }
+    Ok(chains)
 }
 
 /// The machine's own layer over its cache disk's base, beside its storage disk.
@@ -1005,14 +1036,9 @@ fn cache_disk_layer(config: &crate::agent::boot_config::BootConfig) -> Option<Pa
 /// extra disk, so looking only at the boot's own storage left that seed
 /// root-only and the dropped VMM could not open the source.
 #[cfg(target_os = "linux")]
-fn boot_seed_dirs(config: &crate::agent::boot_config::BootConfig) -> Vec<PathBuf> {
+fn boot_seed_dirs(chains: &[Vec<PathBuf>]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let disks = boot_qcow2_disks(
-        &config.storage_disk_path,
-        &config.overlay_disk_path,
-        &config.extra_disks,
-    );
-    for dir in disks.filter_map(seed_dir_for_disk) {
+    for dir in chains.iter().filter_map(|chain| seed_dir_in(chain)) {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
@@ -1028,12 +1054,12 @@ fn boot_lazy_checkpoint(config: &crate::agent::boot_config::BootConfig) -> Optio
     crate::lazy_disk::trusted_checkpoint(&crate::checkpoint_delta::node_store(), machine)
 }
 
-/// Find a seed in the storage backing chain, including a fork's intermediate
+/// Find a seed in a disk's admitted backings, including a fork's intermediate
 /// overlays. Only an exact cache path with a hex key is eligible for a mount.
 #[cfg(target_os = "linux")]
-fn seed_dir_for_disk(path: &Path) -> Option<PathBuf> {
+fn seed_dir_in(chain: &[PathBuf]) -> Option<PathBuf> {
     let root = crate::image_seed::seed_root().canonicalize().ok()?;
-    qcow2_backing_chain(path).into_iter().find_map(|backing| {
+    chain.iter().find_map(|backing| {
         let backing = backing.canonicalize().ok()?;
         let key_dir = backing.parent()?;
         let key = key_dir.file_name()?.to_str()?;

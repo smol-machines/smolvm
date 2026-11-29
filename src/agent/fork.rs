@@ -1346,6 +1346,10 @@ fn prepare_running_disk_generation(
     // lazily restored one must hold every chunk first.
     crate::lazy_disk::settle(gdir)?;
     ensure_fork_disk_chain_is_bounded(gdir)?;
+    // The uid the source's chains belong to: its VMM's.
+    let owner = vm_ids
+        .map(|(uid, _)| uid)
+        .or_else(|| crate::disk_grants::machine_owner(gdir));
 
     let generation_id = snapshot_dir.file_name().ok_or_else(|| {
         Error::agent(
@@ -1371,7 +1375,7 @@ fn prepare_running_disk_generation(
         let active = gdir.join(Path::new(raw).with_extension("qcow2"));
         let base = if format == DiskFormat::Qcow2 {
             let generation_base = generation_disk_dir.join(format!("{id}.base.qcow2"));
-            if let Err(error) = stage_relocated_qcow2_backings(&base, &generation_base) {
+            if let Err(error) = stage_relocated_qcow2_backings(&base, &generation_base, owner) {
                 rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
                 return Err(error);
             }
@@ -1833,6 +1837,17 @@ fn qcow2_backing_format(path: &Path) -> Result<Option<crate::data::disk::DiskFor
     Ok(None)
 }
 
+/// Mark a clone's disk formatted when its golden's is. A marker says so only
+/// by existing, so its bytes are not copied: the golden's VMM owns that
+/// directory and could have made the marker a link to any host file, whose
+/// copy would land in the clone's directory and pass to the clone's uid.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn copy_formatted_marker(golden: &Path, clone: &Path) {
+    if std::fs::symlink_metadata(golden).is_ok_and(|marker| marker.is_file()) {
+        let _ = crate::nofollow::replace_file(clone, b"1", 0o644);
+    }
+}
+
 /// Preserve relative backing names when an active qcow2 image is moved into a
 /// fork-generation directory. Portable checkpoint disks deliberately use
 /// compact relative names (`0`, `1`, ...); moving only the top image would make
@@ -1840,17 +1855,26 @@ fn qcow2_backing_format(path: &Path) -> Result<Option<crate::data::disk::DiskFor
 /// restored machine. Hard-linking the immutable backing chain keeps the move
 /// O(metadata) and does not duplicate disk contents.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn stage_relocated_qcow2_backings(source_top: &Path, relocated_top: &Path) -> Result<()> {
+///
+/// Every link lands in the machine's own directory, which its uid owns and a
+/// later launch hands to it, so each must be a backing root attached: the
+/// chain is walked first (`owner` is the machine's uid) and a link to any
+/// file the walk did not admit is removed and refused.
+fn stage_relocated_qcow2_backings(
+    source_top: &Path,
+    relocated_top: &Path,
+    owner: Option<u32>,
+) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     use std::path::Component;
 
+    let admitted = crate::disk_grants::admit_chain(source_top, owner, "branch relocation")?;
     let mut source = source_top.canonicalize().map_err(|error| {
         Error::agent(
             "stage fork disk backing",
             format!("{}: {error}", source_top.display()),
         )
     })?;
-    crate::disk_grants::report_chain(&source, None, "branch relocation");
     let mut relocated = relocated_top.to_path_buf();
     let mut seen = HashSet::new();
     for _ in 0..4 * MAX_FORK_DISK_CHAIN_DEPTH {
@@ -1900,8 +1924,8 @@ fn stage_relocated_qcow2_backings(source_top: &Path, relocated_top: &Path) -> Re
             std::fs::create_dir_all(parent)
                 .map_err(|error| Error::agent("stage fork disk backing", error.to_string()))?;
         }
-        match std::fs::hard_link(&source_next, &relocated_next) {
-            Ok(()) => {}
+        let linked = match std::fs::hard_link(&source_next, &relocated_next) {
+            Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let source_meta = std::fs::metadata(&source_next).map_err(|inspect| {
                     Error::agent("stage fork disk backing", inspect.to_string())
@@ -1920,6 +1944,7 @@ fn stage_relocated_qcow2_backings(source_top: &Path, relocated_top: &Path) -> Re
                         ),
                     ));
                 }
+                false
             }
             Err(error) => {
                 return Err(Error::agent(
@@ -1931,6 +1956,14 @@ fn stage_relocated_qcow2_backings(source_top: &Path, relocated_top: &Path) -> Re
                     ),
                 ));
             }
+        };
+        // The name was resolved apart from the walk, and the VMM may have
+        // swapped it since: only a file the walk admitted may stay linked.
+        if let Err(error) = admitted.check_path(&relocated_next) {
+            if linked {
+                let _ = std::fs::remove_file(&relocated_next);
+            }
+            return Err(error);
         }
         // A raw backing is linked like any other, but never read as qcow2.
         if backing_is_raw {
@@ -3953,10 +3986,7 @@ fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Resul
             // Marker basename is the disk stem + ".formatted" (same for the
             // golden's `.raw`/`.qcow2` and the clone's `.qcow2`).
             let marker = Path::new(raw).with_extension("formatted");
-            let src_marker = gdir.join(&marker);
-            if src_marker.exists() {
-                let _ = std::fs::copy(&src_marker, clone_dir.join(&marker));
-            }
+            copy_formatted_marker(&gdir.join(&marker), &clone_dir.join(&marker));
         }
     }
     #[cfg(target_os = "macos")]
@@ -3989,10 +4019,7 @@ fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Resul
                     .map_err(|e| Error::agent("clone disk", format!("{}: {e}", src.display())))?;
             }
             let marker = Path::new(raw).with_extension("formatted");
-            let src_marker = gdir.join(&marker);
-            if src_marker.exists() {
-                let _ = std::fs::copy(&src_marker, clone_dir.join(&marker));
-            }
+            copy_formatted_marker(&gdir.join(&marker), &clone_dir.join(&marker));
         }
     }
     Ok(())
@@ -5560,7 +5587,7 @@ tmpfs /tmp tmpfs rw 0 0
         let generation = temp.path().join("d/generation");
         std::fs::create_dir_all(&generation).unwrap();
         let relocated = generation.join("storage.base.qcow2");
-        stage_relocated_qcow2_backings(&top, &relocated).unwrap();
+        stage_relocated_qcow2_backings(&top, &relocated, None).unwrap();
         std::fs::rename(&top, &relocated).unwrap();
 
         assert_eq!(qcow2_backing_depth(&relocated).unwrap(), 1);
@@ -5569,6 +5596,77 @@ tmpfs /tmp tmpfs rw 0 0
             std::fs::metadata(generation.join("0")).unwrap().ino(),
             "backing should be preserved without copying its contents"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_clone_gets_a_formatted_marker_but_never_what_a_link_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let golden = temp.path().join("golden");
+        let clone = temp.path().join("clone");
+        std::fs::create_dir_all(&golden).unwrap();
+        std::fs::create_dir_all(&clone).unwrap();
+        let secret = temp.path().join("secret");
+        std::fs::write(&secret, b"host secret").unwrap();
+
+        // The golden's VMM made its marker a link to a host file.
+        std::os::unix::fs::symlink(&secret, golden.join("storage.formatted")).unwrap();
+        copy_formatted_marker(
+            &golden.join("storage.formatted"),
+            &clone.join("storage.formatted"),
+        );
+        assert!(!clone.join("storage.formatted").exists());
+
+        std::fs::write(golden.join("overlay.formatted"), b"1").unwrap();
+        // And left a link where the clone's marker goes.
+        std::os::unix::fs::symlink(&secret, clone.join("overlay.formatted")).unwrap();
+        copy_formatted_marker(
+            &golden.join("overlay.formatted"),
+            &clone.join("overlay.formatted"),
+        );
+        assert_eq!(
+            std::fs::read(clone.join("overlay.formatted")).unwrap(),
+            b"1"
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"host secret");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relocating_refuses_to_link_a_backing_root_did_not_attach() {
+        let passwd = Path::new("/etc/passwd");
+        if unsafe { libc::geteuid() } == 0 || !passwd.is_file() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        // A relative name that is a link the VMM left to a root-owned file:
+        // the link would land in the machine's own directory, and the next
+        // launch hands that directory, links and all, to the machine's uid.
+        std::os::unix::fs::symlink(passwd, temp.path().join("0")).unwrap();
+        let top = temp.path().join("storage.qcow2");
+        write_test_qcow2(&top, Some("0"));
+        // As long as a real qcow2 header.
+        let mut header = std::fs::read(&top).unwrap();
+        header.resize(512, 0);
+        std::fs::write(&top, header).unwrap();
+        let generation = temp.path().join("d/generation");
+        std::fs::create_dir_all(&generation).unwrap();
+        let relocated = generation.join("storage.base.qcow2");
+
+        crate::disk_grants::enforce_on_this_thread(Some(temp.path().join("grants")));
+        let refused = stage_relocated_qcow2_backings(&top, &relocated, None);
+        let linked_anyway = generation.join("0").exists();
+        // A chain the machine owns still relocates.
+        std::fs::remove_file(temp.path().join("0")).unwrap();
+        std::fs::write(temp.path().join("0"), vec![0_u8; 20]).unwrap();
+        let kept = stage_relocated_qcow2_backings(&top, &relocated, None);
+        crate::disk_grants::enforce_on_this_thread(None);
+
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("did not attach"), "{error}");
+        assert!(!linked_anyway, "a refused backing was linked");
+        kept.unwrap();
+        assert!(generation.join("0").is_file());
     }
 
     /// A running record carrying a build id, as every engine now writes.

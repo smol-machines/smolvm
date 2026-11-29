@@ -733,11 +733,9 @@ pub fn lock_live_egress(name: &str) -> Result<std::fs::File> {
 }
 
 fn lock_live_egress_at(path: &Path) -> Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
+    // In the machine's directory, which its VMM may own: never created or
+    // opened through a link left at the name.
+    let file = crate::nofollow::lock_file(path)
         .map_err(|error| Error::agent("egress update lock", error.to_string()))?;
     super::fork::lock_file_exclusive(&file)
         .map_err(|error| Error::agent("egress update lock", error.to_string()))?;
