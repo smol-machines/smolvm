@@ -412,7 +412,10 @@ fn run_network_stack(
             if let Some(handle) = switch.as_ref() {
                 match switch_action(frame, handle, config.gateway_mac) {
                     Some(SwitchAction::Forward { src, dst, packet }) => {
-                        handle.forward(src, dst, packet);
+                        // Membership is a grant, and a deny wins over it.
+                        if !egress.denies_peer_packet(&packet) {
+                            handle.forward(src, dst, packet);
+                        }
                         device.drop_staged_frame();
                         continue;
                     }
@@ -445,8 +448,11 @@ fn run_network_stack(
                 FrameAction::Fabric { index } => {
                     if let (Some(handle), Some(packet)) = (fabric.as_ref(), fabric_payload) {
                         // The peer stack re-frames the packet for its own
-                        // guest; smoltcp never sees this frame.
-                        handle.forward(index, packet);
+                        // guest; smoltcp never sees this frame. Membership is
+                        // a grant, and a deny wins over it.
+                        if !egress.denies_peer_packet(&packet) {
+                            handle.forward(index, packet);
+                        }
                     }
                     device.drop_staged_frame();
                 }

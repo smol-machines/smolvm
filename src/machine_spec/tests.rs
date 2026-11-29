@@ -2051,7 +2051,7 @@ fn the_record_carries_every_resolved_setting() {
 fn a_cli_allowed_host_leaves_no_addresses_behind_when_it_is_removed() {
     let (spec, caller) = cli_spec(&[
         "--allow-host".into(),
-        "localhost".into(),
+        "198.51.100.7".into(),
         "--allow-cidr".into(),
         "192.0.2.0/24".into(),
     ])
@@ -2059,11 +2059,14 @@ fn a_cli_allowed_host_leaves_no_addresses_behind_when_it_is_removed() {
     let record = resolve_from(Src::Image, spec, caller).unwrap();
     let explicit = Some(vec!["192.0.2.0/24".to_string()]);
     assert_eq!(record.allowed_cidrs, explicit);
-    assert_eq!(record.dns_filter_hosts, Some(vec!["localhost".to_string()]));
+    assert_eq!(
+        record.dns_filter_hosts,
+        Some(vec!["198.51.100.7".to_string()])
+    );
 
     let removed = record
         .updated_egress(&crate::config::EgressUpdate {
-            remove_allow_hosts: vec!["localhost".into()],
+            remove_allow_hosts: vec!["198.51.100.7".into()],
             ..Default::default()
         })
         .unwrap()
@@ -2086,7 +2089,7 @@ fn a_cli_allowed_host_replaces_a_checkpoints_captured_cidrs() {
         "--name",
         "m",
         "--allow-host",
-        "localhost",
+        "198.51.100.7",
     ];
     let crate::cli::machine::MachineCmd::Create(cmd) =
         Harness::try_parse_from(argv).unwrap().command
@@ -2112,7 +2115,10 @@ fn a_cli_allowed_host_replaces_a_checkpoints_captured_cidrs() {
     .to_record("m")
     .unwrap();
     assert_eq!(record.allowed_cidrs, Some(vec![]));
-    assert_eq!(record.dns_filter_hosts, Some(vec!["localhost".to_string()]));
+    assert_eq!(
+        record.dns_filter_hosts,
+        Some(vec!["198.51.100.7".to_string()])
+    );
 }
 
 // Explicit policy must be resolved before any caller publishes a machine.
