@@ -63,6 +63,62 @@ pub(crate) fn sync_with_operation(
     sync_staged_mounts(record, &mut client)
 }
 
+/// [`sync_with_operation`] that gives up after `limit`, for a caller that must
+/// not wait on the guest longer, such as a forced delete. A guest that stalls
+/// the archive has its connection closed at the limit, which fails the sync.
+/// The host tree is only touched once a whole archive has arrived, so giving
+/// up mid-transfer leaves it as it was.
+pub(crate) fn sync_with_operation_within(
+    record: &VmRecord,
+    manager: &crate::agent::AgentManager,
+    operation: &crate::agent::ControlOperation,
+    limit: std::time::Duration,
+) -> Result<()> {
+    operation.validate_manager(manager)?;
+    operation.validate_staged_record(record)?;
+    if record.staged_mounts.is_empty() || !record.staged_mounts_sync_to_host() {
+        return Ok(());
+    }
+    if !record
+        .pid
+        .is_some_and(|pid| crate::process::is_our_process_strict(pid, record.pid_start_time))
+    {
+        return Err(Error::agent_conflict(
+            "sync staged mounts",
+            "the reviewed machine must be running before synchronization",
+        ));
+    }
+    let mut client = manager.connect()?;
+    within(&mut client, limit, |client| {
+        sync_staged_mounts(record, client)
+    })
+}
+
+/// Run `operation` on `client`, closing the client's connection if it is
+/// still running after `limit`, which makes any read or write on it fail.
+fn within<T>(
+    client: &mut AgentClient,
+    limit: std::time::Duration,
+    operation: impl FnOnce(&mut AgentClient) -> Result<T>,
+) -> Result<T> {
+    let stream = client
+        .clone_stream()
+        .map_err(|error| Error::agent("sync staged mounts", error.to_string()))?;
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::Builder::new()
+        .name("smolvm-sync-limit".into())
+        .spawn(move || {
+            if finished.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        })
+        .map_err(|error| Error::agent("sync staged mounts", error.to_string()))?;
+    let result = operation(client);
+    drop(done);
+    let _ = watchdog.join();
+    result
+}
+
 /// Synchronize every staged mount in `record` back to its host source.
 ///
 /// Live `rw` and `ro` mounts are ignored. The caller must hold the machine's
@@ -335,6 +391,40 @@ fn remove_path(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guest_that_stalls_a_bounded_sync_is_cut_off_at_the_limit() {
+        // A guest that answers the archive request one byte at a time keeps a
+        // sync waiting as long as it likes; a bounded one must end at its limit.
+        use std::io::{Read, Write};
+        let (client_stream, mut guest) = crate::platform::uds::UdsStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut request = [0u8; 4096];
+            let _ = guest.read(&mut request);
+            let _ = guest.write_all(&4096u32.to_be_bytes());
+            while guest.write_all(b" ").is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        let mut client = AgentClient::from_stream(client_stream);
+        let archive = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let result = within(
+            &mut client,
+            std::time::Duration::from_millis(300),
+            |client| {
+                client.archive_directory_to_path("/data", &archive.path().join("a.tar"), |_| {})
+            },
+        );
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "bounded sync took {:?}",
+            started.elapsed()
+        );
+        server.join().unwrap();
+    }
 
     #[test]
     fn a_branch_is_refused_an_explicit_sync_and_told_who_owns_the_host_tree() {

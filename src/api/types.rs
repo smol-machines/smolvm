@@ -983,8 +983,9 @@ pub struct LogsQuery {
 /// Query parameters for delete machine endpoint.
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct DeleteQuery {
-    /// If true, force delete even if stop fails and VM is still running.
-    /// This may orphan the VM process. Default: false.
+    /// If true, a running guest cannot hold up the delete: its staged mounts
+    /// get at most 30 s to synchronize (changes not synchronized by then are
+    /// lost) and it is ended without the shutdown handshake. Default: false.
     #[serde(default)]
     pub force: bool,
     /// If true, also delete any clones forked from this machine before removing

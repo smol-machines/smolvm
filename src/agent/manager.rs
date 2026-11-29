@@ -129,6 +129,10 @@ const VM_EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Timeout when waiting for agent to stop.
 const WAIT_FOR_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Longest a forced delete waits for a running guest's staged mounts to
+/// synchronize before it gives up on them and deletes the machine anyway.
+const FORCED_SYNC_LIMIT: Duration = Duration::from_secs(30);
+
 /// How a manager opens a machine's disks.
 ///
 /// Every command that merely reconnects, inspects, or stops a machine opens
@@ -5374,26 +5378,52 @@ impl AgentManager {
     }
 
     /// Retain control ownership after shutdown for destructive deletion.
+    ///
+    /// `force` is a delete that must not depend on the guest: a staged-folder
+    /// sync it stalls or refuses is given up after [`FORCED_SYNC_LIMIT`] (its
+    /// unsynchronized changes are lost), and the machine is ended without the
+    /// shutdown handshake, which a guest could otherwise drag out.
     pub(crate) fn stop_for_deletion(
         &self,
         record: &crate::config::VmRecord,
+        force: bool,
     ) -> Result<crate::db::VmRecoveryGuard> {
         let mut operation = self.reserve_control_operation()?;
         let resolved = crate::agent::state_probe::resolve_state(&record.name, record);
         if resolved == crate::config::RecordState::Running {
-            crate::staged_mount::sync_with_operation(record, self, &operation)?;
+            if !force {
+                crate::staged_mount::sync_with_operation(record, self, &operation)?;
+            } else if let Err(error) = crate::staged_mount::sync_with_operation_within(
+                record,
+                self,
+                &operation,
+                FORCED_SYNC_LIMIT,
+            ) {
+                tracing::warn!(
+                    machine = %record.name,
+                    %error,
+                    "forced delete: staged mounts were not synchronized; their guest changes are lost"
+                );
+            }
         } else if resolved == crate::config::RecordState::Unreachable
             && !record.staged_mounts.is_empty()
         {
-            return Err(Error::agent_conflict(
-                "delete machine",
-                "machine has unsynchronized staged mounts but its agent is unreachable",
-            ));
+            if !force {
+                return Err(Error::agent_conflict(
+                    "delete machine",
+                    "machine has unsynchronized staged mounts but its agent is unreachable",
+                ));
+            }
+            tracing::warn!(
+                machine = %record.name,
+                "forced delete: agent unreachable; staged mount changes are lost"
+            );
         }
-        let without_handshake = matches!(
-            resolved,
-            crate::config::RecordState::Frozen | crate::config::RecordState::Unreachable
-        );
+        let without_handshake = force
+            || matches!(
+                resolved,
+                crate::config::RecordState::Frozen | crate::config::RecordState::Unreachable
+            );
         if let Err(error) = self.stop_owned(
             &operation,
             if without_handshake {

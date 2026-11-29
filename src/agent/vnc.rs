@@ -21,7 +21,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Sender, TryRecvError};
+use std::sync::mpsc::{SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +44,11 @@ const SECURITY_NONE: u8 = 1;
 /// immediately via the condvar, so shortening it costs only an empty
 /// four-byte reply per tick on an idle desktop.
 const UPDATE_WAIT: Duration = Duration::from_millis(15);
+
+/// Control messages from a client that may wait for the update loop. Each is a
+/// few bytes, except a SetEncodings list (at most 64K encodings, 256 KiB), so
+/// a full queue holds at most 16 MiB.
+const CLIENT_MSG_QUEUE: usize = 64;
 
 /// Pseudo-encoding letting us tell the client the desktop changed size, which
 /// happens when the compositor sets a mode different from the initial one.
@@ -584,7 +589,10 @@ fn run_client<R: Read + Send + 'static, W: Write>(
     // moment it arrives, and control messages reach this loop by channel, so
     // waiting for a frame never delays a keystroke or a pointer move.
     let size = Arc::new((AtomicU32::new(width), AtomicU32::new(height)));
-    let (tx, rx) = std::sync::mpsc::channel::<ClientMsg>();
+    // Bounded: a client that floods requests while not reading our updates
+    // (so this loop is stuck writing to it) stops being read once the queue
+    // is full, instead of growing it without limit.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<ClientMsg>(CLIENT_MSG_QUEUE);
     {
         let input = input.clone();
         let size = Arc::clone(&size);
@@ -787,7 +795,7 @@ fn read_client_messages<R: Read>(
     s: &mut R,
     input: Option<super::input::VncInput>,
     size: Arc<(AtomicU32, AtomicU32)>,
-    tx: Sender<ClientMsg>,
+    tx: SyncSender<ClientMsg>,
 ) -> std::io::Result<()> {
     let mut last_button_mask = 0u8;
     loop {
@@ -1705,5 +1713,45 @@ mod tests {
         let pixels = drive_rfb_session(&mut ws);
         assert_eq!(pixels.len(), (TEST_W * TEST_H * 4) as usize);
         assert_eq!(&pixels[..4], &[9, 8, 7, 255]);
+    }
+
+    #[test]
+    fn a_client_that_floods_requests_without_reading_is_pushed_back() {
+        // Each request makes the server write a full frame. A client that
+        // never reads soon has the server stuck in that write; the server
+        // must then stop reading its requests too, instead of queueing every
+        // one it is sent, so the client's own writes stall. Before the queue
+        // was bounded the server read them all, holding each in memory.
+        let mut s = connect(serve_a_test_desktop());
+        drive_rfb_session(&mut s);
+        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut request = vec![3u8, 0];
+        for value in [0u16, 0, TEST_W as u16, TEST_H as u16] {
+            request.extend_from_slice(&value.to_be_bytes());
+        }
+        let batch: Vec<u8> = request.repeat(6554); // ~64 KiB per write
+        const LIMIT: usize = 64 << 20;
+        let mut written = 0usize;
+        let stalled = loop {
+            if written >= LIMIT {
+                break false;
+            }
+            match s.write(&batch) {
+                Ok(n) => written += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break true
+                }
+                Err(e) => panic!("unexpected write error: {e}"),
+            }
+        };
+        assert!(
+            stalled,
+            "the server kept reading {written} bytes of requests from a client that reads nothing"
+        );
     }
 }

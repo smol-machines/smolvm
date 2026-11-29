@@ -67,7 +67,20 @@ use crate::Error as SmolvmError;
 /// lives in `agent::state_probe`.
 use crate::agent::state_probe::resolve_state as resolve_machine_state;
 
-/// Convert VmRecord to MachineInfo (pure mapping, no I/O).
+/// [`record_to_info`] off the async reactor. Resolving a running machine's
+/// state pings its guest agent, which a slow or silent guest can make last a
+/// whole probe; on a reactor thread that stalled every other request with it.
+async fn machine_info(name: &str, record: &VmRecord) -> Result<MachineInfo, ApiError> {
+    let name = name.to_string();
+    let record = record.clone();
+    tokio::task::spawn_blocking(move || record_to_info(&name, &record))
+        .await
+        .map_err(|error| ApiError::internal(format!("machine info task failed: {error}")))
+}
+
+/// Convert VmRecord to MachineInfo. Resolving the state of a machine recorded
+/// as running pings its agent, so call it through [`machine_info`] from async
+/// code.
 fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
     let actual_state = resolve_machine_state(name, record);
     // Clear stale PID when the process is not actually running, so clients
@@ -3665,7 +3678,7 @@ async fn create_machine_to_end(
         .await?
         .ok_or_else(|| ApiError::internal("machine disappeared after creation".to_string()))?;
 
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// Normalize an API image before the machine is registered. A registry
@@ -3733,10 +3746,13 @@ pub async fn list_machines(
     // write park the worker pool and wedge the liveness probes (this is the path
     // the control plane polls every reconcile). See tests/reactor_wedge.rs.
     let vms = state.list_vm_records().await?;
-    let machines: Vec<MachineInfo> = vms
-        .iter()
-        .map(|(name, record)| record_to_info(name, record))
-        .collect();
+    // Every running machine is probed, each on the blocking pool and all at
+    // once: a guest that answers slowly or not at all costs one bounded probe
+    // in parallel with the rest, never a reactor thread or the sum of them.
+    let machines = futures_util::future::try_join_all(
+        vms.iter().map(|(name, record)| machine_info(name, record)),
+    )
+    .await?;
 
     Ok(Json(ListMachinesResponse { machines }))
 }
@@ -3763,7 +3779,7 @@ pub async fn get_machine(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
 
-    let mut info = record_to_info(&name, &record);
+    let mut info = machine_info(&name, &record).await?;
     info.disk_chain_depth =
         tokio::task::spawn_blocking(move || crate::agent::fork::disk_chain_depth(&name))
             .await
@@ -3857,7 +3873,7 @@ pub async fn update_machine_labels(
             "too many labels ({count}, max {MAX_LABELS})"
         )));
     }
-    Ok(Json(record_to_info(&name, &updated)))
+    Ok(Json(machine_info(&name, &updated).await?))
 }
 
 /// Read a machine's CPU time, memory, disk, egress and guest pressure now, in
@@ -3883,7 +3899,7 @@ pub async fn get_machine_metrics(
         .lookup_vm(&name)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
-    let info = record_to_info(&name, &record);
+    let info = machine_info(&name, &record).await?;
     Ok(Json(machine_metrics_from_info(
         &info,
         std::time::SystemTime::now(),
@@ -4233,7 +4249,7 @@ async fn start_machine_transaction(
 
             state.insert_machine(&name, machine_entry_from_record(&record, manager));
         }
-        return Ok(Json(record_to_info(&name, &record)));
+        return Ok(Json(machine_info(&name, &record).await?));
     }
 
     if resolved == RecordState::Frozen {
@@ -4697,7 +4713,7 @@ async fn start_machine_transaction(
     // is running (wait_for_ready passed), so we bypass actual_state() which
     // may falsely report "stopped" on macOS due to setsid/session-leader
     // PID visibility issues.
-    let mut info = record_to_info(&name, &record);
+    let mut info = machine_info(&name, &record).await?;
     info.state = "running".to_string();
     info.pid = pid;
     info.workload_error = workload_error;
@@ -5913,7 +5929,7 @@ async fn boot_prepared_fork_inner(
             ))
         })?;
 
-    let mut info = record_to_info(&clone, &record);
+    let mut info = machine_info(&clone, &record).await?;
     info.state = "running".to_string();
     info.pid = pid;
     Ok(info)
@@ -6043,7 +6059,7 @@ async fn release_held(
         ))
     })?;
     debug_assert_eq!(activated, merged);
-    Ok(Json(record_to_info(&clone, &updated)))
+    Ok(Json(machine_info(&clone, &updated).await?))
 }
 
 /// Optional identity used to fence delayed cloud retries.
@@ -6125,6 +6141,7 @@ async fn saved_execution_operation(
             .get_vm(&name)
             .map_err(ApiError::database)?
             .ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
+        // Already on a blocking thread.
         Ok(Json(record_to_info(&name, &record)))
     })
     .await
@@ -6347,7 +6364,7 @@ async fn stop_machine_transaction(
         } else {
             record
         };
-        return Ok(Json(record_to_info(&name, &record)));
+        return Ok(Json(machine_info(&name, &record).await?));
     }
 
     let entry = state.get_machine(&name).ok();
@@ -6364,7 +6381,7 @@ async fn stop_machine_transaction(
     .map_err(|error| ApiError::internal(format!("task error: {error}")))?
     .map_err(ApiError::from)?;
 
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// Synchronize guest-local staged mounts without stopping the machine.
@@ -6403,12 +6420,18 @@ async fn sync_machine_transaction(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
     if record.staged_mounts.is_empty() {
-        return Ok(Json(record_to_info(&name, &record)));
+        return Ok(Json(machine_info(&name, &record).await?));
     }
     if let Some(error) = crate::staged_mount::refuse_detached_sync(&record, &name) {
         return Err(ApiError::Conflict(error.to_string()));
     }
-    if crate::agent::state_probe::resolve_state(&name, &record) != RecordState::Running {
+    let (probe_name, probe_record) = (name.clone(), record.clone());
+    let resolved = tokio::task::spawn_blocking(move || {
+        crate::agent::state_probe::resolve_state(&probe_name, &probe_record)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("task error: {error}")))?;
+    if resolved != RecordState::Running {
         return Err(ApiError::Conflict(format!(
             "machine '{name}' must be running to synchronize staged mounts"
         )));
@@ -6420,7 +6443,7 @@ async fn sync_machine_transaction(
         .map_err(|error| ApiError::internal(format!("task error: {error}")))?
         .map_err(ApiError::from)?;
 
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// `POST /drain` — explicit, control-initiated node drain (decommission).
@@ -6535,7 +6558,8 @@ pub async fn drain_machines(state: &Arc<ApiState>) -> bool {
     tag = "Machines",
     params(
         ("name" = String, Path, description = "Machine name"),
-        ("cascade" = Option<bool>, Query, description = "Also delete clones forked from this machine (fork base cannot be removed while its clones depend on it)")
+        ("cascade" = Option<bool>, Query, description = "Also delete clones forked from this machine (fork base cannot be removed while its clones depend on it)"),
+        ("force" = Option<bool>, Query, description = "Do not let a running guest hold up the delete: its staged mounts get at most 30 s to synchronize (changes not synchronized by then are lost) and it is ended without the shutdown handshake")
     ),
     responses(
         (status = 200, description = "Machine deleted", body = DeleteResponse),
@@ -6579,13 +6603,13 @@ async fn delete_machine_transaction(
             // when its fork pool is deleting its workers at the same time. That
             // clone is gone, which is what the cascade wants; failing here would
             // report the golden itself as not found and leave it half-deleted.
-            match delete_one(state.clone(), clone).await {
+            match delete_one_with(state.clone(), clone, query.force).await {
                 Ok(_) | Err(ApiError::NotFound(_)) => {}
                 Err(error) => return Err(error),
             }
         }
     }
-    delete_one(state, name).await.map(Json)
+    delete_one_with(state, name, query.force).await.map(Json)
 }
 
 /// Delete a single machine (no cascade): stop it, delete its data directory,
@@ -6596,12 +6620,22 @@ pub(crate) async fn delete_one(
     state: Arc<ApiState>,
     name: String,
 ) -> Result<DeleteResponse, ApiError> {
+    delete_one_with(state, name, false).await
+}
+
+/// [`delete_one`]; `force` keeps a running guest from holding up the delete
+/// (see `deletion::delete_machine_locked_with`).
+pub(crate) async fn delete_one_with(
+    state: Arc<ApiState>,
+    name: String,
+    force: bool,
+) -> Result<DeleteResponse, ApiError> {
     // A cleanup request may outlive its caller's deadline while waiting for a
     // branch. Keep it queued, and hold its locks through the blocking teardown.
     with_owned_operation(move |reply| async move {
         let sessions = state.exec_sessions().clone();
         let machine = name.clone();
-        let result = delete_one_transaction(state, name).await;
+        let result = delete_one_transaction(state, name, force).await;
         if result.is_ok() {
             // Its commands died with it; their ids must not be read on a
             // machine that reuses the name.
@@ -6635,6 +6669,7 @@ fn remove_machine_data_and_record(
 async fn delete_one_transaction(
     state: Arc<ApiState>,
     name: String,
+    force: bool,
 ) -> Result<DeleteResponse, ApiError> {
     let _admission = state.db().admit_machine_deletion(&name)?;
     // Hold the per-machine lifecycle lock across the whole delete so the layers
@@ -6680,20 +6715,22 @@ async fn delete_one_transaction(
     tokio::task::spawn_blocking(move || {
         if let Ok(entry) = state_delete.get_machine(&reviewed.name) {
             let entry = entry.lock();
-            crate::deletion::delete_machine_locked(
+            crate::deletion::delete_machine_locked_with(
                 state_delete.db(),
                 &reviewed,
                 Some(&entry.manager),
                 true,
                 false,
+                force,
             )?;
         } else {
-            crate::deletion::delete_machine_locked(
+            crate::deletion::delete_machine_locked_with(
                 state_delete.db(),
                 &reviewed,
                 None,
                 true,
                 false,
+                force,
             )?;
         }
         state_delete.forget_deleted_machine(&reviewed.name)?;
@@ -6909,7 +6946,7 @@ pub async fn set_machine_ports(
     .await
     .map_err(|error| ApiError::internal(format!("set ports task failed: {error}")))?
     .map_err(classify_set_ports_error)?;
-    Ok(Json(record_to_info(&name, &saved)))
+    Ok(Json(machine_info(&name, &saved).await?))
 }
 
 /// Set or clear a running machine's live CPU limit.
@@ -6953,7 +6990,7 @@ pub async fn set_machine_cpu_limit(
         crate::Error::Config { .. } => ApiError::BadRequest(error.to_string()),
         other => ApiError::from(other),
     })?;
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// A host port something else holds is `PortConflict`, which the control plane
@@ -7048,7 +7085,7 @@ pub async fn resize_machine(
         })?;
         return match record {
             crate::agent::live_resize::ResizeOutcome::Applied(record) => {
-                Ok(Json(record_to_info(&name, &record)))
+                Ok(Json(machine_info(&name, &record).await?))
             }
             crate::agent::live_resize::ResizeOutcome::Rejected {
                 operation_id,
@@ -7161,7 +7198,7 @@ pub async fn resize_machine(
             ApiError::NotFound(format!("machine '{}' disappeared during resize", name))
         })?;
 
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// Publish a stopped machine's cache disk, its base with everything the
@@ -7817,7 +7854,7 @@ async fn commit_egress_change(
         }
     };
 
-    Ok(Json(record_to_info(&name, &updated)))
+    Ok(Json(machine_info(&name, &updated).await?))
 }
 
 /// Replace a machine's egress policy, in the cloud API's shape: `blocked`,
@@ -7965,7 +8002,7 @@ pub async fn set_machine_env(
         .ok_or_else(|| {
             ApiError::NotFound(format!("machine '{}' disappeared during update", name))
         })?;
-    Ok(Json(record_to_info(&name, &updated)))
+    Ok(Json(machine_info(&name, &updated).await?))
 }
 
 /// Replace a stopped machine's extra CA roots, as `machine update
@@ -8022,7 +8059,7 @@ pub async fn set_machine_extra_ca_roots(
         .ok_or_else(|| {
             ApiError::NotFound(format!("machine '{}' disappeared during update", name))
         })?;
-    Ok(Json(record_to_info(&name, &updated)))
+    Ok(Json(machine_info(&name, &updated).await?))
 }
 
 /// Where the export subprocess writes its executable stub. `pack create -o X` derives the

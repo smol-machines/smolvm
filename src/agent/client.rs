@@ -399,6 +399,15 @@ fn detached_start_timeout() -> Duration {
 /// timeout to allow for protocol overhead and response transmission.
 const TIMEOUT_BUFFER_SECS: u64 = 5;
 
+/// Longest a response frame may take to finish once its first byte arrived on
+/// a connection with no read timeout (an interactive session), which is also
+/// the body window on such a connection.
+const MID_FRAME_READ_LIMIT: Duration = Duration::from_secs(DEFAULT_READ_TIMEOUT_SECS);
+
+/// Least time a frame body gets after its header, so a connection with a very
+/// short read timeout (a boot probe) still accepts a body split across reads.
+const MIN_FRAME_BODY_WINDOW: Duration = Duration::from_secs(1);
+
 /// Maximum silence between complete shutdown progress frames.
 /// A timeout is not permission to terminate a guest with unflushed storage.
 const SHUTDOWN_ACK_TIMEOUT_SECS: u64 = 5;
@@ -3796,6 +3805,61 @@ impl AgentClient {
         consume_streamed_read_with_progress(|| self.recv_raw(), on_progress)
     }
 
+    /// Read a file from the VM, handing each received chunk to `on_chunk` as
+    /// it arrives instead of collecting the file, so a caller relaying it
+    /// holds one chunk at a time. `on_chunk` is called once per `DataChunk`
+    /// frame, also for an empty one, so the first call says the read started;
+    /// an `Err` from it stops the read (this connection is then unusable).
+    /// Returns the bytes read. The same [`FILE_TRANSFER_MAX_TOTAL`] cap and
+    /// errors as [`Self::read_file`] apply; an error before the first call
+    /// means nothing was read.
+    pub fn read_file_chunks<F>(&mut self, path: &str, mut on_chunk: F) -> Result<u64>
+    where
+        F: FnMut(Vec<u8>) -> std::result::Result<(), ()>,
+    {
+        const FILE_READ_TIMEOUT: Duration = Duration::from_secs(600);
+
+        let _timeout_guard = self.set_extended_read_timeout(FILE_READ_TIMEOUT)?;
+        self.send_raw(&AgentRequest::FileRead {
+            path: path.to_string(),
+            target: self.file_target.clone(),
+        })?;
+        let cap = file_transfer_max_total();
+        let mut total = 0u64;
+        loop {
+            match self.recv_raw()? {
+                AgentResponse::DataChunk { data, done } => {
+                    total = total.saturating_add(data.len() as u64);
+                    if total > cap {
+                        return Err(Error::agent(
+                            "read file",
+                            format!(
+                                "guest streamed {total} bytes, exceeding the {cap} byte cap; \
+                                 use a virtiofs mount for larger files"
+                            ),
+                        ));
+                    }
+                    if on_chunk(data).is_err() {
+                        return Err(Error::agent("read file", "the reader went away"));
+                    }
+                    if done {
+                        return Ok(total);
+                    }
+                }
+                AgentResponse::Error { message, code } => {
+                    return Err(
+                        if code.as_deref() == Some(smolvm_protocol::error_codes::NOT_FOUND) {
+                            Error::agent_not_found("read file", message)
+                        } else {
+                            Error::agent("read file", message)
+                        },
+                    );
+                }
+                _ => return Err(Error::agent("read file", "unexpected response type")),
+            }
+        }
+    }
+
     /// Download a file from the VM directly to a local path.
     ///
     /// Unlike [`Self::read_file`] which accumulates the entire file
@@ -4175,114 +4239,147 @@ impl AgentClient {
     ///
     /// # Stall protection
     ///
-    /// When the socket has a read timeout configured, the retry loop is bounded
-    /// by a wall-clock *idle* deadline. Without it, a peer that writes a valid
-    /// length prefix and then stalls mid-frame (fewer body bytes than declared,
-    /// without closing) would spin this loop at 1ms forever, pinning the host
-    /// thread and the per-machine client lock and defeating every client-level
-    /// timeout. The idle deadline is reset on every byte of progress, so a
-    /// slow-but-steady body is never penalized — only a body that delivers *no*
-    /// bytes for a full read-timeout window fails, with a `TimedOut` error.
+    /// The whole buffer must arrive before one fixed deadline, `window` from
+    /// the start of the read. Progress does not move it: a peer that trickles
+    /// one byte just inside every timeout would otherwise hold this thread, and
+    /// whatever it serves, for as long as it liked. A buffer that misses the
+    /// deadline fails with `TimedOut` (or `WouldBlock` when nothing at all
+    /// arrived and the caller asked for that).
     ///
-    /// When no read timeout is configured (interactive sessions), WouldBlock is
-    /// treated as the spurious macOS vsock EAGAIN it is meant to be, and the loop
-    /// retries indefinitely as before — there is no deadline to enforce.
+    /// With no `window` (interactive sessions), the wait for the first byte is
+    /// unbounded, as the command may stay quiet, but once a byte has arrived
+    /// the rest must follow within [`MID_FRAME_READ_LIMIT`].
     fn read_exact_retry(
         &mut self,
         buf: &mut [u8],
         propagate_initial_wouldblock: bool,
+        window: Option<Duration>,
     ) -> std::io::Result<()> {
-        // Idle window: how long we tolerate zero progress before declaring a
-        // stall. Derived from the socket's configured read timeout so it tracks
-        // the caller's intent; `None` means blocking mode (no deadline).
-        let idle_window = self.stream.read_timeout().ok().flatten();
-        let mut deadline = idle_window.map(|w| std::time::Instant::now() + w);
-
-        let mut pos = 0;
-        while pos < buf.len() {
-            // SO_RCVTIMEO is normally enough to bound a blocking read, but a
-            // restored vsock/UDS bridge can occasionally leave recv() blocked
-            // past that socket timeout while many clones reconnect at once.
-            // Poll the descriptor against the same idle deadline before every
-            // read on Unix so a missing response cannot pin a fork-batch worker
-            // forever. A readable event also covers EOF/error; read() below
-            // preserves the precise result in those cases.
-            #[cfg(unix)]
-            if let Some(d) = deadline {
-                let mut pollfd = libc::pollfd {
-                    fd: std::os::unix::io::AsRawFd::as_raw_fd(&self.stream),
-                    events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                    revents: 0,
-                };
-                loop {
-                    let now = std::time::Instant::now();
-                    if now >= d {
-                        return Err(stalled_read_error(pos, propagate_initial_wouldblock));
-                    }
-                    let remaining = d.saturating_duration_since(now);
-                    let timeout_ms = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
-                    // SAFETY: `pollfd` points to one initialized entry for the
-                    // duration of the call; poll does not retain the pointer.
-                    let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
-                    if ready > 0 {
-                        break;
-                    }
-                    if ready == 0 {
-                        return Err(stalled_read_error(pos, propagate_initial_wouldblock));
-                    }
-                    let error = std::io::Error::last_os_error();
-                    if error.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(error);
-                }
-            }
-            match self.stream.read(&mut buf[pos..]) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "connection closed",
-                    ));
-                }
-                Ok(n) => {
-                    pos += n;
-                    // Progress made — extend the idle deadline.
-                    if let Some(w) = idle_window {
-                        deadline = Some(std::time::Instant::now() + w);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if pos == 0 && propagate_initial_wouldblock {
-                        // No data consumed yet and caller wants timeout errors — propagate
-                        return Err(e);
-                    }
-                    // Mid-read (or caller wants full retry). Retry, but bail out
-                    // if the idle deadline has passed so a stalled mid-frame body
-                    // can't busy-spin forever.
-                    if let Some(d) = deadline {
-                        if std::time::Instant::now() >= d {
+        let mut deadline = window.map(|w| Instant::now() + w);
+        // Off Unix there is no poll below, so the socket's own timeout must
+        // shrink with the deadline; it is restored before returning.
+        #[cfg(not(unix))]
+        let original_timeout = self.stream.read_timeout().ok().flatten();
+        let result = (|| {
+            let mut pos = 0;
+            while pos < buf.len() {
+                // SO_RCVTIMEO is normally enough to bound a blocking read, but a
+                // restored vsock/UDS bridge can occasionally leave recv() blocked
+                // past that socket timeout while many clones reconnect at once.
+                // Poll the descriptor against the deadline before every read on
+                // Unix so a missing response cannot pin a fork-batch worker
+                // forever. A readable event also covers EOF/error; read() below
+                // preserves the precise result in those cases.
+                #[cfg(unix)]
+                if let Some(d) = deadline {
+                    let mut pollfd = libc::pollfd {
+                        fd: std::os::unix::io::AsRawFd::as_raw_fd(&self.stream),
+                        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                        revents: 0,
+                    };
+                    loop {
+                        let now = Instant::now();
+                        if now >= d {
                             return Err(stalled_read_error(pos, propagate_initial_wouldblock));
                         }
+                        let remaining = d.saturating_duration_since(now);
+                        let timeout_ms = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
+                        // SAFETY: `pollfd` points to one initialized entry for the
+                        // duration of the call; poll does not retain the pointer.
+                        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+                        if ready > 0 {
+                            break;
+                        }
+                        if ready == 0 {
+                            return Err(stalled_read_error(pos, propagate_initial_wouldblock));
+                        }
+                        let error = std::io::Error::last_os_error();
+                        if error.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(error);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    continue;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                #[cfg(not(unix))]
+                if let Some(d) = deadline {
+                    let remaining = d.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(stalled_read_error(pos, propagate_initial_wouldblock));
+                    }
+                    self.stream
+                        .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+                }
+                match self.stream.read(&mut buf[pos..]) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "connection closed",
+                        ));
+                    }
+                    Ok(n) => {
+                        // The deadline is fixed. Only an unbounded read gains
+                        // one, once its first byte shows a frame has begun.
+                        if pos == 0 && deadline.is_none() {
+                            deadline = Some(Instant::now() + MID_FRAME_READ_LIMIT);
+                        }
+                        pos += n;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        if pos == 0 && propagate_initial_wouldblock {
+                            // No data consumed yet and caller wants timeout errors — propagate
+                            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, e));
+                        }
+                        // Mid-read (or caller wants full retry). Retry, but bail out
+                        // once the deadline has passed so a stalled read cannot
+                        // busy-spin forever.
+                        if let Some(d) = deadline {
+                            if Instant::now() >= d {
+                                return Err(stalled_read_error(pos, propagate_initial_wouldblock));
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
             }
+            Ok(())
+        })();
+        #[cfg(not(unix))]
+        if deadline.is_some() {
+            let _ = self.stream.set_read_timeout(original_timeout);
         }
-        Ok(())
+        result
     }
 
     /// Low-level receive a single response.
+    ///
+    /// The header must arrive within the socket's read timeout, and the body
+    /// within one further window counted from the end of the header (at least
+    /// [`MIN_FRAME_BODY_WINDOW`]; [`MID_FRAME_READ_LIMIT`] with no read
+    /// timeout), however the peer paces its bytes.
     fn receive(&mut self) -> Result<AgentResponse> {
         // Check if a read timeout is set — if so, WouldBlock before any data
         // means a real timeout and should be propagated. If no timeout (interactive
         // sessions), WouldBlock is always a spurious macOS vsock EAGAIN.
-        let has_timeout = self.stream.read_timeout().ok().flatten().is_some();
+        let window = self.stream.read_timeout().ok().flatten();
+        let has_timeout = window.is_some();
 
         let mut header = [0u8; 4];
-        self.read_exact_retry(&mut header, has_timeout)?;
+        if let Err(e) = self.read_exact_retry(&mut header, has_timeout, window) {
+            // Anything but "nothing arrived" may have consumed part of the
+            // header: the stream is desynchronized, so no later read may use it.
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                let _ = self.stream.shutdown(std::net::Shutdown::Read);
+            }
+            return Err(e.into());
+        }
         let len = u32::from_be_bytes(header) as usize;
 
         // Validate frame size to prevent OOM from malicious/buggy responses
@@ -4301,9 +4398,10 @@ impl AgentClient {
         }
 
         let mut buf = vec![0u8; len];
+        let body_window = window.map_or(MID_FRAME_READ_LIMIT, |w| w.max(MIN_FRAME_BODY_WINDOW));
         // Always retry body reads — header is already consumed so we can't
         // propagate an error without corrupting the stream.
-        if let Err(e) = self.read_exact_retry(&mut buf, false) {
+        if let Err(e) = self.read_exact_retry(&mut buf, false, Some(body_window)) {
             // Body read failed — stream is desynchronized. Shut down the
             // read half so future reads fail cleanly.
             let _ = self.stream.shutdown(std::net::Shutdown::Read);
@@ -6175,7 +6273,7 @@ mod stalled_body_tests {
         // retry path (the same path receive() uses for the body).
         let mut buf = [0u8; 8];
         let err = client
-            .read_exact_retry(&mut buf, false)
+            .read_exact_retry(&mut buf, false, Some(Duration::from_millis(100)))
             .expect_err("stalled read must return a bounded error");
         let elapsed = start.elapsed();
 
@@ -6190,6 +6288,153 @@ mod stalled_body_tests {
         );
 
         server.join().expect("server thread joined");
+    }
+
+    /// Writes `prefix`, then one byte of `fill` every `gap` until `count`
+    /// bytes are out or the reader hangs up.
+    fn trickle(
+        mut peer: UdsStream,
+        prefix: Vec<u8>,
+        count: usize,
+        gap: Duration,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            if peer.write_all(&prefix).is_err() {
+                return;
+            }
+            for _ in 0..count {
+                std::thread::sleep(gap);
+                if peer.write_all(b" ").is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_body_trickled_inside_every_timeout_still_ends_at_one_deadline() {
+        // Each byte arrives well within the 200 ms read timeout, which used to
+        // restart the wait for every byte: 64 of them took 3.2 s, and a larger
+        // frame as long as the peer liked. The body gets one window instead.
+        let (client_stream, peer) = UdsStream::pair().unwrap();
+        client_stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let server = trickle(
+            peer,
+            64u32.to_be_bytes().to_vec(),
+            64,
+            Duration::from_millis(50),
+        );
+        let start = Instant::now();
+        let error = AgentClient::from_stream(client_stream)
+            .receive()
+            .expect_err("a body that misses its deadline must fail");
+        let elapsed = start.elapsed();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            elapsed >= MIN_FRAME_BODY_WINDOW - Duration::from_millis(100)
+                && elapsed < MIN_FRAME_BODY_WINDOW + Duration::from_millis(700),
+            "body read lasted {elapsed:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_header_trickled_inside_every_timeout_still_ends_at_one_deadline() {
+        let (client_stream, peer) = UdsStream::pair().unwrap();
+        client_stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let server = trickle(peer, Vec::new(), 4, Duration::from_millis(120));
+        let start = Instant::now();
+        let error = AgentClient::from_stream(client_stream)
+            .receive()
+            .expect_err("a header that misses its deadline must fail");
+        let elapsed = start.elapsed();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "header read lasted {elapsed:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_frame_split_across_reads_inside_its_window_still_arrives() {
+        // Well-behaved peers are unaffected: a reply delivered in pieces with
+        // pauses, inside the windows, is read whole.
+        let (client_stream, mut peer) = UdsStream::pair().unwrap();
+        client_stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let body = serde_json::to_vec(&AgentResponse::Ok { data: None }).unwrap();
+        let server = std::thread::spawn(move || {
+            peer.write_all(&(body.len() as u32).to_be_bytes()[..2])
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            peer.write_all(&(body.len() as u32).to_be_bytes()[2..])
+                .unwrap();
+            for piece in body.chunks(4) {
+                std::thread::sleep(Duration::from_millis(30));
+                peer.write_all(piece).unwrap();
+            }
+            peer
+        });
+        let response = AgentClient::from_stream(client_stream).receive().unwrap();
+        assert!(matches!(response, AgentResponse::Ok { data: None }));
+        drop(server.join().unwrap());
+    }
+
+    #[test]
+    fn a_file_is_handed_over_chunk_by_chunk_and_a_reader_can_stop_it() {
+        let serve = |chunks: usize| {
+            let (client_stream, mut peer) = UdsStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut header = [0u8; 4];
+                peer.read_exact(&mut header).unwrap();
+                let mut request = vec![0u8; u32::from_be_bytes(header) as usize];
+                peer.read_exact(&mut request).unwrap();
+                assert!(String::from_utf8_lossy(&request).contains("file_read"));
+                for i in 0..chunks {
+                    let frame = smolvm_protocol::encode_message(&AgentResponse::DataChunk {
+                        data: vec![i as u8; 1000],
+                        done: i + 1 == chunks,
+                    })
+                    .unwrap();
+                    if peer.write_all(&frame).is_err() {
+                        return;
+                    }
+                }
+            });
+            (AgentClient::from_stream(client_stream), server)
+        };
+
+        let (mut client, server) = serve(3);
+        let mut seen = Vec::new();
+        let total = client
+            .read_file_chunks("/f", |data| {
+                seen.push(data);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(total, 3000);
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].iter().all(|b| *b == 2));
+        server.join().unwrap();
+
+        let (mut client, server) = serve(3);
+        let mut calls = 0;
+        let error = client
+            .read_file_chunks("/f", |_| {
+                calls += 1;
+                Err(())
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1, "the read must stop at the first refused chunk");
+        assert!(error.to_string().contains("reader went away"), "{error}");
+        drop(client);
+        server.join().unwrap();
     }
 }
 
