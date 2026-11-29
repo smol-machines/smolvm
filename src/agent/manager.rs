@@ -533,18 +533,41 @@ pub(crate) fn sweep_machine_leftovers(name: &str, db: &crate::db::SmolvmDb, dir:
                 true
             }
         };
-        if shared {
-            return;
-        }
-        match process::kill_all_as_vm_uid(uid) {
-            Ok(()) => {}
-            Err(error) => {
-                tracing::warn!(%name, uid, %error, "could not sweep processes left running as the machine's uid")
-            }
+        // a VMM launched as the uid and still running, or still booting before
+        // the database names it, holds the uid too
+        if let Err(error) = process::sweep_vm_uid(&vm_uid_registry_dir(), uid, || shared) {
+            tracing::warn!(%name, uid, %error, "could not sweep processes left running as the machine's uid")
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (db, dir);
+}
+
+/// Hand a machine's `ssh/` (the host's own ssh identity for it) back to this
+/// process's user when an earlier engine gave it to the machine's uid, walked
+/// without following a link and through the held machine directory.
+#[cfg(target_os = "linux")]
+fn reclaim_ssh_dir(dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(machine) = crate::nofollow::pin_dir(dir, &[], false) else {
+        return;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(machine.join("ssh")) else {
+        return;
+    };
+    // SAFETY: geteuid and getegid have no preconditions.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if !meta.is_dir() || meta.uid() == uid {
+        return;
+    }
+    match process::chown_tree(&machine.join("ssh"), uid, gid) {
+        Ok(()) => {
+            tracing::info!(dir = %dir.display(), "took the machine's ssh identity back from its uid")
+        }
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "could not take the machine's ssh identity back from its uid")
+        }
+    }
 }
 
 /// Node-shared, content-addressed pack store: `<vm_cache_root>/_shared`. Each
@@ -4466,6 +4489,10 @@ impl AgentManager {
         // drop — so we only keep `pack_idmap_source` when the drop is active;
         // otherwise the VMM stays root and reads the shared copy directly.
         let mut uid_drop_active = false;
+        // The per-VM uid the VMM drops to, when the drop is active: its launch
+        // is recorded for sweeps of that uid ([`process::begin_vm_uid_launch`]).
+        #[cfg(target_os = "linux")]
+        let mut launch_uid: Option<u32> = None;
         if let Some(d) = data_dir.as_deref() {
             if let Some(result) = crate::process::vm_drop_ids(
                 &registry,
@@ -4495,6 +4522,10 @@ impl AgentManager {
                     ],
                 )
                 .map_err(|e| Error::agent("chown vm data dir for uid drop", e.to_string()))?;
+                // An earlier engine handed `ssh/` to the machine's uid too, after
+                // which the host refuses its own keys there: take it back.
+                #[cfg(target_os = "linux")]
+                reclaim_ssh_dir(d);
                 #[cfg(target_os = "linux")]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -4529,6 +4560,10 @@ impl AgentManager {
                     ("SMOLVM_VM_GID", gid.to_string()),
                 ];
                 uid_drop_active = true;
+                #[cfg(target_os = "linux")]
+                {
+                    launch_uid = Some(uid);
+                }
             }
         }
 
@@ -4836,11 +4871,25 @@ impl AgentManager {
                 .map_err(|error| Error::agent("detach boot process pipes", error.to_string()))?;
             cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
         }
+        // No sweep of the uid may run between spawning the VMM and recording it.
+        #[cfg(target_os = "linux")]
+        let launch_guard = match launch_uid {
+            Some(uid) => Some(
+                process::begin_vm_uid_launch(&registry, uid)
+                    .map_err(|e| Error::agent("record VMM launch", e.to_string()))?,
+            ),
+            None => None,
+        };
         let child = cmd
             .spawn()
             .map_err(|e| Error::agent("spawn boot subprocess", e.to_string()))?;
 
         let child_pid = child.id() as i32;
+        #[cfg(target_os = "linux")]
+        if let Some(uid) = launch_uid {
+            process::record_vm_uid_launch(&registry, uid, child_pid);
+            drop(launch_guard);
+        }
         // Register the detached VM PID for the serve supervisor's selective
         // reaper. The boot subprocess owns its process group and is never
         // `wait()`ed, so it would zombie on exit; the supervisor tick reaps it.

@@ -1609,6 +1609,118 @@ pub(crate) fn kill_all_as_vm_uid(uid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The root-owned record of the VMMs launched as each per-VM uid, in the uid
+/// registry: `vmms/<uid>.lock`, held shared by a launch from before it spawns
+/// its VMM until that VMM is recorded, and exclusively by a sweep while it
+/// decides and kills; and `vmms/<uid>/<pid>-<start time>`, one per VMM
+/// spawned. A VMM is recorded the moment it is spawned, before it runs as the
+/// uid and long before any database record names its pid, so a sweep for one
+/// machine never takes a sibling that shares the uid (a branch of the same
+/// source) for a leftover while that sibling boots.
+#[cfg(target_os = "linux")]
+fn vm_uid_launch_dir(registry_dir: &std::path::Path) -> std::path::PathBuf {
+    registry_dir.join("vmms")
+}
+
+#[cfg(target_os = "linux")]
+fn lock_vm_uid_launches(
+    registry_dir: &std::path::Path,
+    uid: u32,
+    operation: libc::c_int,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = vm_uid_launch_dir(registry_dir);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join(format!("{uid}.lock")))?;
+    loop {
+        // SAFETY: a live descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+            return Ok(file);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Hold off sweeps of per-VM uid `uid` while a VMM is spawned as it; record
+/// the VMM with [`record_vm_uid_launch`] before dropping the guard.
+#[cfg(target_os = "linux")]
+pub(crate) fn begin_vm_uid_launch(
+    registry_dir: &std::path::Path,
+    uid: u32,
+) -> std::io::Result<std::fs::File> {
+    lock_vm_uid_launches(registry_dir, uid, libc::LOCK_SH)
+}
+
+/// Record VMM `pid`, just spawned to run as per-VM uid `uid`.
+#[cfg(target_os = "linux")]
+pub(crate) fn record_vm_uid_launch(registry_dir: &std::path::Path, uid: u32, pid: Pid) {
+    let Some(start) = process_start_time(pid) else {
+        return;
+    };
+    let dir = vm_uid_launch_dir(registry_dir).join(uid.to_string());
+    let made = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join(format!("{pid}-{start}")), b""));
+    if let Err(error) = made {
+        tracing::warn!(uid, pid, %error, "could not record a VMM launched as its machine's uid");
+    }
+}
+
+/// Whether a VMM recorded as launched as `uid` ([`record_vm_uid_launch`]) is
+/// still that process. Records of processes gone are dropped.
+#[cfg(target_os = "linux")]
+fn vm_uid_has_recorded_vmm(registry_dir: &std::path::Path, uid: u32) -> bool {
+    let dir = vm_uid_launch_dir(registry_dir).join(uid.to_string());
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    let mut live = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let identity = name.to_str().and_then(|name| {
+            let (pid, start) = name.split_once('-')?;
+            Some((pid.parse::<Pid>().ok()?, start.parse::<u64>().ok()?))
+        });
+        match identity {
+            Some((pid, start)) if is_our_process(pid, Some(start)) => live = true,
+            _ => {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    live
+}
+
+/// Kill every process running as per-VM uid `uid` ([`kill_all_as_vm_uid`])
+/// unless a VMM launched as it still runs ([`record_vm_uid_launch`]) or
+/// `shared` says another machine's does. Launches of the uid wait while this
+/// decides and kills. Returns whether it swept.
+#[cfg(target_os = "linux")]
+pub(crate) fn sweep_vm_uid(
+    registry_dir: &std::path::Path,
+    uid: u32,
+    shared: impl FnOnce() -> bool,
+) -> std::io::Result<bool> {
+    let _guard = lock_vm_uid_launches(registry_dir, uid, libc::LOCK_EX)?;
+    if vm_uid_has_recorded_vmm(registry_dir, uid) || shared() {
+        return Ok(false);
+    }
+    kill_all_as_vm_uid(uid)?;
+    Ok(true)
+}
+
 /// Whether per-VM uid isolation applies here: the launcher is privileged (so it
 /// can chown + setuid) and the operator hasn't opted out with
 /// `SMOLVM_VM_UID_DROP=off`.
@@ -5426,6 +5538,37 @@ mod tests {
         let status = child.wait().unwrap();
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    /// A VMM recorded at its launch holds its uid against sweeps while it
+    /// runs; a record of a process gone is dropped, and a sweep that finds a
+    /// live record or a shared machine sweeps nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_recorded_launch_holds_its_uid_against_sweeps() {
+        let registry = tempfile::tempdir().unwrap();
+        let uid = 2_000_123;
+        assert!(!super::vm_uid_has_recorded_vmm(registry.path(), uid));
+        let guard = super::begin_vm_uid_launch(registry.path(), uid).unwrap();
+        super::record_vm_uid_launch(registry.path(), uid, std::process::id() as super::Pid);
+        drop(guard);
+        assert!(super::vm_uid_has_recorded_vmm(registry.path(), uid));
+        assert!(!super::sweep_vm_uid(registry.path(), uid, || false).unwrap());
+        let dir = registry.path().join("vmms").join(uid.to_string());
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        std::fs::write(dir.join(format!("{}-1", i32::MAX)), b"").unwrap();
+        assert!(!super::vm_uid_has_recorded_vmm(registry.path(), uid));
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "a dead record is dropped"
+        );
+        assert!(
+            !super::sweep_vm_uid(registry.path(), uid, || true).unwrap(),
+            "shared"
+        );
     }
 
     /// Only uids in the per-VM range are ever swept, and only by root.
