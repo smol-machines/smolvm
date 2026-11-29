@@ -233,7 +233,10 @@ Networking is off by default. `--net` opens full outbound TCP, UDP and DNS;
 `--allow-host` (a host and its subdomains), `--allow-host-pattern` (an exact
 host, or `'*.domain'` for subdomains only) and `--allow-cidr` limit it, can be
 combined and repeated, and imply `--net`, as do `--outbound-localhost-only`
-and `--guest-subnet`. `-p HOST:GUEST` publishes a TCP port and
+and `--guest-subnet`. A name never opens the host itself: an answer in
+loopback, `0.0.0.0/8` or link-local is dropped, and a name with no other
+answer is refused, so only `--allow-cidr` or `--outbound-localhost-only`
+reaches the host's loopback. `-p HOST:GUEST` publishes a TCP port and
 `-p HOST:GUEST/udp` a UDP one (each client gets its own session, answered from
 the same host port; datagrams up to 1472 bytes); the server inside must listen
 on `0.0.0.0`, and a published port alone gives no outbound access. Published
@@ -266,7 +269,8 @@ host resolves only to blocked addresses. Both imply `--net` and use the
 virtio-net backend; the Smolfile form is `[network] block_private = true` and
 `allow_private = ["10.20.0.0/16"]`.
 `--deny-cidr CIDR` refuses a range even where an allow would admit it,
-including the host's loopback reached through the gateway. It implies `--net`;
+including the host's loopback reached through the gateway and a member of a
+named network. It implies `--net`;
 the Smolfile form is `[network] deny_cidrs`.
 `--allow-udp CIDR[:PORT[-END]]` admits UDP to a range, optionally one port
 or a port range (`1.1.1.1:123`, `192.0.2.0/24:3478-3480`; write an IPv6 range
@@ -595,4 +599,4 @@ passed. Machines that ask for nested virtualization
 - **`machine prune` works on a running VM.** Regular prune only removes unreferenced layers and is safe while containers are active. `prune --all` requires the VM to be stopped first since it deletes manifests for layers that may be in use.
 - **`machine mount add` mounts into a running machine.** The host directory appears at the guest path at once, in the machine and in every workload container, with no restart; `:ro` is enforced by the host. It lasts until the machine stops (use `machine update -v` to keep a mount), a branch inherits it, and `mount rm` revokes the guest's access, open files included. `POST/GET/DELETE /api/v1/machines/:name/mounts` does the same over the API.
 - **A mounted host directory belongs to the workload user.** When an image-based machine runs as a non-root user (image `USER`, Smolfile `user`, or `-u`), each `-v` directory appears owned by that user inside the machine, so it is writable without `chown`; on the host the files stay owned by the host user. Root workloads, bare machines and host directories owned by root see the host's ownership unchanged.
-- **`machine update` modifies a machine.** Add/remove mounts, ports, env vars, or change CPU/memory without recreating the VM. Changes take effect on next `machine start`. Requires the machine to be stopped, except for allow-list changes (`--allow-host`, `--allow-host-pattern`, `--allow-cidr`, `--remove-allow-host`, `--remove-allow-cidr`, `--allow-udp`, `--remove-allow-udp`) on a machine started with an allow list: those apply to its next connection, datagram or DNS lookup and persist across restarts. Lifting the allow list entirely still needs a stop. Env vars (`-e KEY=VALUE`, `--remove-env KEY`, or `PUT /api/v1/machines/:name/env` to replace them all) also change on a running machine: every command started afterwards gets the new environment, while a process already running keeps the one it started with until it restarts. Published ports change live too. Each live kind is applied in an update of its own. Labels (`--label KEY=VALUE`, `--remove-label KEY`) are host-side metadata and change in any state. The private ranges a machine reopens under `--block-private` change on a stopped machine with `--allow-private`, `--remove-allow-private` and `--reset-allow-private` (replace the list in one step), taking effect on the next start.
+- **`machine update` modifies a machine.** Add/remove mounts, ports, env vars, or change CPU/memory without recreating the VM. Changes take effect on next `machine start`. Requires the machine to be stopped, except for allow-list changes (`--allow-host`, `--allow-host-pattern`, `--allow-cidr`, `--remove-allow-host`, `--remove-allow-cidr`, `--allow-udp`, `--remove-allow-udp`) on a machine started with an allow list: those apply to its next connection, datagram or DNS lookup, and to a connection whose handshake is still in progress, and persist across restarts. Lifting the allow list entirely still needs a stop. Env vars (`-e KEY=VALUE`, `--remove-env KEY`, or `PUT /api/v1/machines/:name/env` to replace them all) also change on a running machine: every command started afterwards gets the new environment, while a process already running keeps the one it started with until it restarts. Published ports change live too. Each live kind is applied in an update of its own. Labels (`--label KEY=VALUE`, `--remove-label KEY`) are host-side metadata and change in any state. The private ranges a machine reopens under `--block-private` change on a stopped machine with `--allow-private`, `--remove-allow-private` and `--reset-allow-private` (replace the list in one step), taking effect on the next start.

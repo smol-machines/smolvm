@@ -89,7 +89,10 @@ subdomains without the apex. `--allow-cidr <CIDR>` permits an address range. All
 DNS, and `--outbound-localhost-only` limits egress to `127.0.0.0/8` and `::1`, also implying `--net`.
 In a Smolfile, `[network] allow_host_patterns` takes the exact and wildcard forms and `allow_hosts`
 the `--allow-host` one. There is no per-host deny-list flag, and `--block-private` denies private
-ranges only: a job that needs broad access needs host or fleet controls as well.
+ranges only: a job that needs broad access needs host or fleet controls as well. A name never opens
+the host itself: an `--allow-host` answer in loopback, `0.0.0.0/8` or link-local is dropped, and a
+name with no other answer (such as `localhost`) is refused by `create` and `run` and skipped with a
+warning at `start`, so only `--allow-cidr` or `--outbound-localhost-only` reaches the host's loopback.
 
 From v1.28.1, `--block-private` blocks private, internal and link-local destinations (the LAN,
 cloud metadata, CGNAT, the host's loopback) while the public internet stays open, and implies
@@ -104,8 +107,8 @@ name that resolves into a private range stays unreachable until `--allow-private
 `machine create`, `run` and `start` print a warning that names the host, its addresses and the
 `--allow-private` range to add.
 
-`--deny-cidr <CIDR>` refuses a range before anything is allowed. `--allow-udp
-<CIDR>[:<PORT>[-<END>]]` admits UDP to a range, on every port or only the ones named, such as
+`--deny-cidr <CIDR>` refuses a range before anything is allowed, a member of a named network
+included. `--allow-udp <CIDR>[:<PORT>[-<END>]]` admits UDP to a range, on every port or only the ones named, such as
 `--allow-udp 1.1.1.1:123` for NTP or `--allow-udp 192.0.2.0/24:3478-3480` for a TURN relay; write
 an IPv6 range with a prefix or in brackets (`[2001:db8::1]:443`). A machine started with an
 external egress interceptor denies every datagram but DNS, and `--allow-udp` is how it reaches a
@@ -113,7 +116,8 @@ UDP service anyway. A deny CIDR still wins over it, cloud metadata stays blocked
 keeps private ranges closed unless `--allow-private` re-opens them, and DNS on port 53 keeps its own
 path. It implies `--net`, the Smolfile form is `[network] allow_udp`, and `machine update
 --allow-udp` / `--remove-allow-udp` change it, live on a machine started with an allow list, as
-`--allow-cidr` does.
+`--allow-cidr` does. A live removal also stops a connection whose handshake is still in progress:
+the policy in force when the handshake completes decides whether it is dialed.
 
 ```console
 $ smolvm machine run --net --image alpine --allow-host registry.npmjs.org -- \

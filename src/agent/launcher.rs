@@ -717,6 +717,11 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
     {
         return Err(Error::config("host network", "host networking cannot use automatic port publishing, credentials, interception or pod networks"));
     }
+    refuse_policy_on_pod_network(
+        resources,
+        egress_refresh_hosts.as_deref(),
+        pod_net.is_some(),
+    )?;
     if let Some(endpoint) = external_interceptor {
         validate_external_interceptor(
             endpoint,
@@ -2912,6 +2917,28 @@ pub fn validate_external_interceptor(
     }
 }
 
+/// A pod-network machine's guest is bridged straight onto the pod's network,
+/// where no smolvm egress policy runs, so a policy it carries would be ignored
+/// silently: refuse it rather than launch with less isolation than asked for.
+fn refuse_policy_on_pod_network(
+    resources: &VmResources,
+    allowed_hosts: Option<&[String]>,
+    pod_network: bool,
+) -> Result<()> {
+    let has_policy = resources.allowed_cidrs.is_some()
+        || allowed_hosts.is_some()
+        || !resources.egress_rules.is_empty()
+        || resources.block_private.is_some();
+    if pod_network && has_policy {
+        return Err(Error::config(
+            "pod network",
+            "an egress policy (--allow-cidr, --allow-host, --deny-cidr, --block-private) is not \
+             enforced on a pod network; use a Kubernetes NetworkPolicy instead",
+        ));
+    }
+    Ok(())
+}
+
 fn select_network_plan(
     resources: &VmResources,
     dns_filter_enabled: bool,
@@ -2958,15 +2985,13 @@ fn resolve_host_subprocess(host: &str) -> std::result::Result<Vec<String>, Strin
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     // `+short` emits CNAMEs (ending in '.') interleaved with IPs; parse::<IpAddr>
-    // silently skips the CNAME lines, leaving only valid addresses.
+    // silently skips the CNAME lines, leaving only valid addresses. A host-local
+    // answer never becomes an allow CIDR (DNS rebinding to the host's loopback).
     let cidrs: Vec<String> = stdout
         .lines()
-        .filter_map(|line| {
-            line.trim()
-                .parse::<std::net::IpAddr>()
-                .ok()
-                .map(|ip| format!("{}/32", ip))
-        })
+        .filter_map(|line| line.trim().parse::<std::net::IpAddr>().ok())
+        .filter(|ip| !crate::smolfile::is_host_local_answer(*ip))
+        .map(|ip| ipnet::IpNet::from(ip).to_string())
         .collect();
 
     if cidrs.is_empty() {
@@ -3443,6 +3468,39 @@ mod tests {
 
     use super::*;
     use std::fs;
+
+    // The pod bridge runs no egress policy, so one would be ignored silently.
+    #[test]
+    fn a_pod_network_refuses_an_egress_policy_it_cannot_enforce() {
+        let open = VmResources {
+            network: true,
+            ..VmResources::default()
+        };
+        assert!(refuse_policy_on_pod_network(&open, None, true).is_ok());
+        let deny = VmResources {
+            egress_rules: vec![smolvm_protocol::EgressRule {
+                transport: None,
+                cidr: Some("10.0.0.0/8".into()),
+                ports: None,
+                action: smolvm_protocol::RuleAction::Deny,
+            }],
+            ..open.clone()
+        };
+        let allow = VmResources {
+            allowed_cidrs: Some(vec!["192.0.2.0/24".into()]),
+            ..open.clone()
+        };
+        let private = VmResources {
+            block_private: Some(vec![]),
+            ..open.clone()
+        };
+        for resources in [&deny, &allow, &private] {
+            assert!(refuse_policy_on_pod_network(resources, None, true).is_err());
+            assert!(refuse_policy_on_pod_network(resources, None, false).is_ok());
+        }
+        let hosts = ["example.com".to_string()];
+        assert!(refuse_policy_on_pod_network(&open, Some(&hosts), true).is_err());
+    }
 
     #[test]
     fn external_interceptor_requires_an_exclusive_host_binding() {
