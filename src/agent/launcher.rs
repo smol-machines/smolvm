@@ -1479,14 +1479,25 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     //     pod netns (opened + tc-redirected while privileged in
                     //     internal_boot), so the pod is reachable at its CNI IP.
                     //   * Otherwise: run the smoltcp NAT gateway (outbound + ports).
+                    // The pod bridge passes only frames sent as the pod's own MAC
+                    // (`guest_mac`, given to libkrun below) and IPv4 address, and
+                    // none to cloud metadata.
                     #[cfg(target_os = "linux")]
-                    let pod_tap_fd: Option<i32> = pod_net.as_ref().map(|p| p.tap_fd);
+                    let pod_tap_fd = pod_net.as_ref().map(|p| {
+                        (
+                            p.tap_fd,
+                            smolvm_network::netns_tap::GuestIdentity {
+                                mac: guest_mac,
+                                ipv4: p.ip,
+                            },
+                        )
+                    });
                     #[cfg(not(target_os = "linux"))]
                     let pod_tap_fd: Option<i32> = None;
 
                     match pod_tap_fd {
                         #[cfg(target_os = "linux")]
-                        Some(tap_fd) => {
+                        Some((tap_fd, guest_identity)) => {
                             use std::os::fd::{FromRawFd, OwnedFd};
                             use std::os::unix::net::UnixStream;
                             // Dup so the bridge owns an independent fd; internal_boot's
@@ -1508,6 +1519,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                             match smolvm_network::netns_tap::start_netns_tap_bridge(
                                 host_unixstream,
                                 tap_owned,
+                                guest_identity,
                             ) {
                                 Ok(bridge) => netns_bridge = Some(bridge),
                                 Err(err) => {

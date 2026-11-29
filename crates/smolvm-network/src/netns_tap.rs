@@ -18,18 +18,28 @@
 //! The shim opens a tap **inside the pod netns**, plugs it into the CNI bridge
 //! the same way a container veth would be, and pumps raw Ethernet frames
 //! between the tap fd and libkrun's unixstream (which uses the
-//! `[4-byte BE length][frame]` protocol from [`crate::frame_stream`]). No IP
-//! logic lives here — the guest configures the CNI address/routes/MTU
-//! statically from boot config; this is a pure L2 wire.
+//! `[4-byte BE length][frame]` protocol from [`crate::frame_stream`]). No
+//! routing or NAT lives here — the guest configures the CNI address/routes/MTU
+//! statically from boot config. Frames toward the guest pass unchanged; every
+//! frame the guest emits is checked by [`check_guest_frame`] first, which holds
+//! it to the pod's own MAC and IPv4 address and to the cloud-metadata floor.
+//!
+//! The source checks matter because the redirected frames leave on the pod's
+//! veth into the node's CNI bridge. A frame carrying another pod's source MAC
+//! would move that MAC to this pod's bridge port in the node's FDB, and an ARP
+//! claiming another pod's IP would repoint its neighbours' ARP entries at this
+//! pod; either way the victim's traffic would be delivered to this veth and
+//! redirected into the guest.
 
 use std::io;
-use std::net::Shutdown;
+use std::net::{IpAddr, Ipv4Addr, Shutdown};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use crate::egress::is_cloud_metadata_endpoint;
 use crate::frame_stream::{read_frame, write_frame};
 
 /// Largest Ethernet frame we relay (jumbo-safe MTU + header + VLAN slack).
@@ -68,6 +78,172 @@ impl Drop for NetnsTapBridge {
     }
 }
 
+/// The addresses the launcher gave the guest NIC on the pod network: the CNI
+/// interface's MAC and the pod's IPv4 address. The guest may send only as
+/// these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestIdentity {
+    /// MAC the guest's virtio-net NIC is configured with.
+    pub mac: [u8; 6],
+    /// The pod's CNI-assigned IPv4 address.
+    pub ipv4: Ipv4Addr,
+}
+
+/// Why [`check_guest_frame`] refused a guest frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameDrop {
+    /// Shorter than the headers it claims to carry.
+    Truncated,
+    /// Ethernet source MAC is not the guest's.
+    SourceMac,
+    /// An EtherType other than IPv4 or ARP (IPv6, VLAN tags, LLC, ...).
+    EtherType,
+    /// A header that does not parse as well-formed IPv4 or Ethernet/IPv4 ARP.
+    Malformed,
+    /// IPv4 source address is not the pod's.
+    SourceIp,
+    /// An IPv4 option other than end, no-op or router alert.
+    IpOption,
+    /// An IP-in-IP, GRE or similar tunnel packet.
+    Tunnel,
+    /// Addressed to a cloud metadata endpoint.
+    Metadata,
+    /// ARP sender hardware or protocol address is not the guest's.
+    ArpSender,
+}
+
+impl FrameDrop {
+    fn as_str(self) -> &'static str {
+        match self {
+            FrameDrop::Truncated => "truncated",
+            FrameDrop::SourceMac => "spoofed source MAC",
+            FrameDrop::EtherType => "unsupported ethertype",
+            FrameDrop::Malformed => "malformed header",
+            FrameDrop::SourceIp => "spoofed source IPv4",
+            FrameDrop::IpOption => "disallowed IPv4 option",
+            FrameDrop::Tunnel => "tunnel protocol",
+            FrameDrop::Metadata => "cloud metadata destination",
+            FrameDrop::ArpSender => "spoofed ARP sender",
+        }
+    }
+}
+
+const ETH_HEADER: usize = 14;
+const ETHERTYPE_IPV4: u16 = 0x0800;
+const ETHERTYPE_ARP: u16 = 0x0806;
+
+/// IP protocols that encapsulate another packet: IP-in-IP (4), IPv6-in-IPv4
+/// (41), GRE (47), IPIP (94), EtherIP (97), ENCAP (98), L2TPv3 (115) and
+/// MPLS-in-IP (137). A node that decapsulates one would route an inner packet
+/// whose destination the floor never saw.
+const TUNNEL_PROTOCOLS: [u8; 8] = [4, 41, 47, 94, 97, 98, 115, 137];
+
+/// Decide whether a frame the guest emitted may reach the pod network. Pure
+/// and allocation-free; runs once per guest frame.
+///
+/// Passes only IPv4 and ARP whose Ethernet source is `guest.mac`. IPv4 needs a
+/// well-formed header from `guest.ipv4`, a destination that is not a cloud
+/// metadata endpoint ([`is_cloud_metadata_endpoint`]), no option but end,
+/// no-op and router alert (so no source route names a further hop), and no
+/// tunnel protocol. Every fragment carries the full header, so fragments are
+/// checked like whole packets. ARP must be Ethernet/IPv4 with `guest.mac` as
+/// sender hardware address, `guest.ipv4` as sender protocol address (or
+/// `0.0.0.0` in a duplicate-address probe) and no metadata target.
+///
+/// Everything else is dropped: IPv6, because the launcher is never told the
+/// pod's IPv6 address, so neither its source nor its neighbour discovery could
+/// be held to the pod's own; VLAN-tagged frames, which the guest NIC is never
+/// configured to send; and every other EtherType.
+pub fn check_guest_frame(guest: &GuestIdentity, frame: &[u8]) -> Result<(), FrameDrop> {
+    if frame.len() < ETH_HEADER {
+        return Err(FrameDrop::Truncated);
+    }
+    if frame[6..12] != guest.mac {
+        return Err(FrameDrop::SourceMac);
+    }
+    let payload = &frame[ETH_HEADER..];
+    match u16::from_be_bytes([frame[12], frame[13]]) {
+        ETHERTYPE_IPV4 => check_ipv4(guest, payload),
+        ETHERTYPE_ARP => check_arp(guest, payload),
+        _ => Err(FrameDrop::EtherType),
+    }
+}
+
+fn check_ipv4(guest: &GuestIdentity, packet: &[u8]) -> Result<(), FrameDrop> {
+    if packet.len() < 20 {
+        return Err(FrameDrop::Truncated);
+    }
+    if packet[0] >> 4 != 4 {
+        return Err(FrameDrop::Malformed);
+    }
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    // Ethernet pads a short packet, so the frame may run past `total_len`.
+    if header_len < 20 || total_len < header_len || total_len > packet.len() {
+        return Err(FrameDrop::Malformed);
+    }
+    if packet[12..16] != guest.ipv4.octets() {
+        return Err(FrameDrop::SourceIp);
+    }
+    let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    if is_cloud_metadata_endpoint(IpAddr::V4(dst)) {
+        return Err(FrameDrop::Metadata);
+    }
+    if TUNNEL_PROTOCOLS.contains(&packet[9]) {
+        return Err(FrameDrop::Tunnel);
+    }
+    check_ipv4_options(&packet[20..header_len])
+}
+
+/// Allow end-of-list, no-op and router alert (IGMP reports carry it) and
+/// refuse the rest, chiefly loose and strict source routes.
+fn check_ipv4_options(options: &[u8]) -> Result<(), FrameDrop> {
+    const END: u8 = 0;
+    const NOOP: u8 = 1;
+    const ROUTER_ALERT: u8 = 148;
+    let mut i = 0;
+    while i < options.len() {
+        match options[i] {
+            END => return Ok(()),
+            NOOP => i += 1,
+            ROUTER_ALERT => {
+                if options.get(i + 1) != Some(&4) || i + 4 > options.len() {
+                    return Err(FrameDrop::Malformed);
+                }
+                i += 4;
+            }
+            _ => return Err(FrameDrop::IpOption),
+        }
+    }
+    Ok(())
+}
+
+fn check_arp(guest: &GuestIdentity, packet: &[u8]) -> Result<(), FrameDrop> {
+    const REQUEST: u16 = 1;
+    const REPLY: u16 = 2;
+    if packet.len() < 28 {
+        return Err(FrameDrop::Truncated);
+    }
+    let op = u16::from_be_bytes([packet[6], packet[7]]);
+    // Ethernet hardware, IPv4 protocol, 6- and 4-byte addresses.
+    if packet[0..6] != [0, 1, 8, 0, 6, 4] || !(op == REQUEST || op == REPLY) {
+        return Err(FrameDrop::Malformed);
+    }
+    if packet[8..14] != guest.mac {
+        return Err(FrameDrop::ArpSender);
+    }
+    let sender_ip = &packet[14..18];
+    let probe = op == REQUEST && sender_ip == [0, 0, 0, 0];
+    if sender_ip != guest.ipv4.octets() && !probe {
+        return Err(FrameDrop::ArpSender);
+    }
+    let target = Ipv4Addr::new(packet[24], packet[25], packet[26], packet[27]);
+    if is_cloud_metadata_endpoint(IpAddr::V4(target)) {
+        return Err(FrameDrop::Metadata);
+    }
+    Ok(())
+}
+
 /// Pump raw Ethernet frames between a tap fd and libkrun's unixstream.
 ///
 /// `tap` is a TAP device fd opened with `IFF_NO_PI` (no 4-byte packet-info
@@ -76,9 +252,13 @@ impl Drop for NetnsTapBridge {
 /// side closes or [`NetnsTapBridge::shutdown`] is called:
 /// - **tap → stream**: `read()` a frame from the tap, `write_frame` it (adds the
 ///   4-byte length prefix libkrun expects).
-/// - **stream → tap**: `read_frame` (strips the prefix), `write()` the raw frame
-///   to the tap.
-pub fn start_netns_tap_bridge(stream: UnixStream, tap: OwnedFd) -> io::Result<NetnsTapBridge> {
+/// - **stream → tap**: `read_frame` (strips the prefix), drop the frame unless
+///   [`check_guest_frame`] passes it for `guest`, `write()` it raw to the tap.
+pub fn start_netns_tap_bridge(
+    stream: UnixStream,
+    tap: OwnedFd,
+    guest: GuestIdentity,
+) -> io::Result<NetnsTapBridge> {
     // TAP writes can otherwise block behind a full device queue after shutdown
     // begins. Both duplicated fds share this file status flag.
     set_nonblocking(tap.as_raw_fd())?;
@@ -100,7 +280,7 @@ pub fn start_netns_tap_bridge(stream: UnixStream, tap: OwnedFd) -> io::Result<Ne
     let stream_rx = stream.clone();
     let t_down = match std::thread::Builder::new()
         .name("netns-tap-rx".into())
-        .spawn(move || pump_stream_to_tap(stream_rx, tap_tx, stream_wake_worker, &stop_b))
+        .spawn(move || pump_stream_to_tap(stream_rx, tap_tx, guest, stream_wake_worker, &stop_b))
     {
         Ok(thread) => thread,
         Err(error) => {
@@ -158,21 +338,43 @@ fn pump_tap_to_stream(tap: OwnedFd, stream: Arc<UnixStream>, wake: UnixStream, s
     }
 }
 
-fn pump_stream_to_tap(stream: Arc<UnixStream>, tap: OwnedFd, wake: UnixStream, stop: &AtomicBool) {
+fn pump_stream_to_tap(
+    stream: Arc<UnixStream>,
+    tap: OwnedFd,
+    guest: GuestIdentity,
+    wake: UnixStream,
+    stop: &AtomicBool,
+) {
     let fd = tap.as_raw_fd();
+    let mut dropped: u64 = 0;
     while !stop.load(Ordering::SeqCst) {
         let mut stream = stream.as_ref();
         match read_frame(&mut stream) {
-            Ok(frame) => match write_tap_frame(fd, &frame, wake.as_raw_fd(), stop) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => {
-                    if !stop.load(Ordering::SeqCst) {
-                        tracing::debug!("netns-tap: tap write ended: {e}");
+            Ok(frame) => {
+                if let Err(reason) = check_guest_frame(&guest, &frame) {
+                    dropped += 1;
+                    // Log the 1st, 2nd, 4th, 8th, ... drop, so a guest sending
+                    // refused frames in a loop cannot flood the log.
+                    if dropped.is_power_of_two() {
+                        tracing::warn!(
+                            dropped,
+                            reason = reason.as_str(),
+                            "netns-tap: dropped guest frame"
+                        );
                     }
-                    break;
+                    continue;
                 }
-            },
+                match write_tap_frame(fd, &frame, wake.as_raw_fd(), stop) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        if !stop.load(Ordering::SeqCst) {
+                            tracing::debug!("netns-tap: tap write ended: {e}");
+                        }
+                        break;
+                    }
+                }
+            }
             Err(e) => {
                 if !stop.load(Ordering::SeqCst) {
                     tracing::debug!("netns-tap: stream read ended: {e}");
@@ -491,6 +693,336 @@ mod tests {
         unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
     }
 
+    const GUEST_MAC: [u8; 6] = [0x0a, 0x58, 0x0a, 0x58, 0x00, 0x6c];
+    const VICTIM_MAC: [u8; 6] = [0x0a, 0x58, 0x0a, 0x58, 0x00, 0x6d];
+    const GATEWAY_MAC: [u8; 6] = [0x0a, 0x58, 0x0a, 0x58, 0x00, 0x01];
+    const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 88, 0, 108);
+    const VICTIM_IP: Ipv4Addr = Ipv4Addr::new(10, 88, 0, 109);
+    const TCP: u8 = 6;
+    const UDP: u8 = 17;
+    const ICMP: u8 = 1;
+
+    fn guest() -> GuestIdentity {
+        GuestIdentity {
+            mac: GUEST_MAC,
+            ipv4: GUEST_IP,
+        }
+    }
+
+    fn eth(src: [u8; 6], ethertype: u16, payload: &[u8]) -> Vec<u8> {
+        let mut frame = GATEWAY_MAC.to_vec();
+        frame.extend_from_slice(&src);
+        frame.extend_from_slice(&ethertype.to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// An IPv4 header plus 8 payload bytes; `frag` is the flags/offset word.
+    fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, options: &[u8], frag: u16) -> Vec<u8> {
+        assert_eq!(options.len() % 4, 0);
+        let header_len = 20 + options.len();
+        let total = (header_len + 8) as u16;
+        let mut p = vec![0x40 | (header_len / 4) as u8, 0];
+        p.extend_from_slice(&total.to_be_bytes());
+        p.extend_from_slice(&[0x12, 0x34]);
+        p.extend_from_slice(&frag.to_be_bytes());
+        p.extend_from_slice(&[64, proto, 0, 0]);
+        p.extend_from_slice(&src.octets());
+        p.extend_from_slice(&dst.octets());
+        p.extend_from_slice(options);
+        p.extend_from_slice(&[0xab; 8]);
+        p
+    }
+
+    fn ipv4_frame(dst: Ipv4Addr, proto: u8) -> Vec<u8> {
+        eth(
+            GUEST_MAC,
+            ETHERTYPE_IPV4,
+            &ipv4_packet(GUEST_IP, dst, proto, &[], 0),
+        )
+    }
+
+    fn arp_packet(op: u16, sha: [u8; 6], spa: Ipv4Addr, tpa: Ipv4Addr) -> Vec<u8> {
+        let mut p = vec![0, 1, 8, 0, 6, 4];
+        p.extend_from_slice(&op.to_be_bytes());
+        p.extend_from_slice(&sha);
+        p.extend_from_slice(&spa.octets());
+        p.extend_from_slice(&[0; 6]);
+        p.extend_from_slice(&tpa.octets());
+        p
+    }
+
+    fn ip(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn passes_the_pods_own_traffic() {
+        let g = guest();
+        for dst in ["10.88.0.1", "10.88.0.109", "1.1.1.1", "255.255.255.255"] {
+            for proto in [TCP, UDP, ICMP] {
+                assert_eq!(check_guest_frame(&g, &ipv4_frame(ip(dst), proto)), Ok(()));
+            }
+        }
+        // Link-local pod infrastructure stays reachable: NodeLocal DNSCache
+        // and Calico's gateway.
+        for dst in ["169.254.20.10", "169.254.1.1"] {
+            assert_eq!(check_guest_frame(&g, &ipv4_frame(ip(dst), UDP)), Ok(()));
+        }
+        // An IGMP report carries router alert; NOP and END padding are fine.
+        let igmp = ipv4_packet(GUEST_IP, ip("224.0.0.22"), 2, &[148, 4, 0, 0], 0);
+        assert_eq!(
+            check_guest_frame(&g, &eth(GUEST_MAC, ETHERTYPE_IPV4, &igmp)),
+            Ok(())
+        );
+        let padded = ipv4_packet(GUEST_IP, ip("1.1.1.1"), TCP, &[1, 1, 0, 7], 0);
+        assert_eq!(
+            check_guest_frame(&g, &eth(GUEST_MAC, ETHERTYPE_IPV4, &padded)),
+            Ok(())
+        );
+        // Ethernet padding after the IP packet.
+        let mut short = ipv4_frame(ip("10.88.0.1"), UDP);
+        short.extend_from_slice(&[0; 18]);
+        assert_eq!(check_guest_frame(&g, &short), Ok(()));
+        // A fragment of an ordinary packet.
+        let frag = ipv4_packet(GUEST_IP, ip("1.1.1.1"), UDP, &[], 0x2000 | 185);
+        assert_eq!(
+            check_guest_frame(&g, &eth(GUEST_MAC, ETHERTYPE_IPV4, &frag)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn drops_cloud_metadata_for_every_protocol_and_fragment() {
+        let g = guest();
+        for dst in [
+            "169.254.169.254",
+            "169.254.169.253",
+            "169.254.170.2",
+            "169.254.170.23",
+            "100.100.100.200",
+        ] {
+            for proto in [TCP, UDP, ICMP, 132, 0, 255] {
+                assert_eq!(
+                    check_guest_frame(&g, &ipv4_frame(ip(dst), proto)),
+                    Err(FrameDrop::Metadata),
+                    "{dst} proto {proto}"
+                );
+            }
+            // First fragment (MF set) and later fragments (offset set).
+            for frag in [0x2000, 0x2000 | 185, 370] {
+                let packet = ipv4_packet(GUEST_IP, ip(dst), UDP, &[], frag);
+                assert_eq!(
+                    check_guest_frame(&g, &eth(GUEST_MAC, ETHERTYPE_IPV4, &packet)),
+                    Err(FrameDrop::Metadata),
+                    "{dst} fragment {frag:#x}"
+                );
+            }
+            // Behind NOP options.
+            let packet = ipv4_packet(GUEST_IP, ip(dst), TCP, &[1, 1, 1, 1], 0);
+            assert_eq!(
+                check_guest_frame(&g, &eth(GUEST_MAC, ETHERTYPE_IPV4, &packet)),
+                Err(FrameDrop::Metadata)
+            );
+        }
+    }
+
+    #[test]
+    fn drops_ipv6_and_tagged_frames() {
+        let g = guest();
+        // IPv6 to AWS's metadata address.
+        let mut v6 = vec![0x60, 0, 0, 0, 0, 8, 17, 64];
+        v6.extend_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        v6.extend_from_slice(
+            &"fd00:ec2::254"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        v6.extend_from_slice(&[0; 8]);
+        assert_eq!(
+            check_guest_frame(&g, &eth(GUEST_MAC, 0x86dd, &v6)),
+            Err(FrameDrop::EtherType)
+        );
+        // An 802.1Q / 802.1ad tag around an ordinary IPv4 packet.
+        for tpid in [0x8100u16, 0x88a8, 0x9100] {
+            let mut tagged = vec![0, 0];
+            tagged.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+            tagged.extend_from_slice(&ipv4_packet(GUEST_IP, ip("1.1.1.1"), TCP, &[], 0));
+            assert_eq!(
+                check_guest_frame(&g, &eth(GUEST_MAC, tpid, &tagged)),
+                Err(FrameDrop::EtherType)
+            );
+        }
+        // RARP, LLDP and an 802.3 length field.
+        for ethertype in [0x8035u16, 0x88cc, 0x0040] {
+            assert_eq!(
+                check_guest_frame(&g, &eth(GUEST_MAC, ethertype, &[0; 46])),
+                Err(FrameDrop::EtherType)
+            );
+        }
+    }
+
+    #[test]
+    fn drops_spoofed_sources() {
+        let g = guest();
+        let packet = ipv4_packet(GUEST_IP, ip("10.88.0.1"), TCP, &[], 0);
+        for src in [VICTIM_MAC, GATEWAY_MAC, [0xff; 6], [0; 6]] {
+            assert_eq!(
+                check_guest_frame(&g, &eth(src, ETHERTYPE_IPV4, &packet)),
+                Err(FrameDrop::SourceMac)
+            );
+        }
+        for src in [VICTIM_IP, ip("0.0.0.0"), ip("10.88.0.1")] {
+            let packet = ipv4_packet(src, ip("10.88.0.1"), TCP, &[], 0);
+            assert_eq!(
+                check_guest_frame(&g, &eth(GUEST_MAC, ETHERTYPE_IPV4, &packet)),
+                Err(FrameDrop::SourceIp)
+            );
+        }
+    }
+
+    #[test]
+    fn drops_source_routes_and_tunnels() {
+        let g = guest();
+        // Loose and strict source routes through an allowed first hop.
+        for kind in [0x83u8, 0x89] {
+            let route = [kind, 7, 4, 169, 254, 169, 254, 0];
+            let packet = ipv4_packet(GUEST_IP, ip("10.88.0.1"), TCP, &route, 0);
+            assert_eq!(
+                check_guest_frame(&g, &eth(GUEST_MAC, ETHERTYPE_IPV4, &packet)),
+                Err(FrameDrop::IpOption)
+            );
+        }
+        // A router alert with the wrong length.
+        let packet = ipv4_packet(GUEST_IP, ip("10.88.0.1"), 2, &[148, 8, 0, 0], 0);
+        assert_eq!(
+            check_guest_frame(&g, &eth(GUEST_MAC, ETHERTYPE_IPV4, &packet)),
+            Err(FrameDrop::Malformed)
+        );
+        for proto in TUNNEL_PROTOCOLS {
+            assert_eq!(
+                check_guest_frame(&g, &ipv4_frame(ip("10.88.0.1"), proto)),
+                Err(FrameDrop::Tunnel),
+                "proto {proto}"
+            );
+        }
+    }
+
+    #[test]
+    fn arp_must_speak_for_the_guest_only() {
+        let g = guest();
+        let arp = |src, op, sha, spa, tpa: &str| {
+            check_guest_frame(
+                &g,
+                &eth(src, ETHERTYPE_ARP, &arp_packet(op, sha, spa, ip(tpa))),
+            )
+        };
+        // Request, gratuitous reply and duplicate-address probe.
+        assert_eq!(arp(GUEST_MAC, 1, GUEST_MAC, GUEST_IP, "10.88.0.1"), Ok(()));
+        assert_eq!(
+            arp(GUEST_MAC, 2, GUEST_MAC, GUEST_IP, "10.88.0.108"),
+            Ok(())
+        );
+        assert_eq!(
+            arp(GUEST_MAC, 1, GUEST_MAC, ip("0.0.0.0"), "10.88.0.108"),
+            Ok(())
+        );
+        // Claiming another pod's IP with the guest's own MAC: the poisoning case.
+        assert_eq!(
+            arp(GUEST_MAC, 2, GUEST_MAC, VICTIM_IP, "10.88.0.1"),
+            Err(FrameDrop::ArpSender)
+        );
+        assert_eq!(
+            arp(GUEST_MAC, 1, GUEST_MAC, VICTIM_IP, "10.88.0.1"),
+            Err(FrameDrop::ArpSender)
+        );
+        // Another pod's MAC as sender hardware address.
+        assert_eq!(
+            arp(GUEST_MAC, 2, VICTIM_MAC, GUEST_IP, "10.88.0.1"),
+            Err(FrameDrop::ArpSender)
+        );
+        assert_eq!(
+            arp(VICTIM_MAC, 2, VICTIM_MAC, VICTIM_IP, "10.88.0.1"),
+            Err(FrameDrop::SourceMac)
+        );
+        // The probe address is valid only in a request.
+        assert_eq!(
+            arp(GUEST_MAC, 2, GUEST_MAC, ip("0.0.0.0"), "10.88.0.1"),
+            Err(FrameDrop::ArpSender)
+        );
+        assert_eq!(
+            arp(GUEST_MAC, 1, GUEST_MAC, GUEST_IP, "169.254.169.254"),
+            Err(FrameDrop::Metadata)
+        );
+        // RARP and InARP opcodes, and a non-Ethernet/IPv4 header.
+        for op in [0, 3, 4, 8] {
+            assert_eq!(
+                arp(GUEST_MAC, op, GUEST_MAC, GUEST_IP, "10.88.0.1"),
+                Err(FrameDrop::Malformed)
+            );
+        }
+        let mut odd = arp_packet(1, GUEST_MAC, GUEST_IP, ip("10.88.0.1"));
+        odd[1] = 6;
+        assert_eq!(
+            check_guest_frame(&g, &eth(GUEST_MAC, ETHERTYPE_ARP, &odd)),
+            Err(FrameDrop::Malformed)
+        );
+    }
+
+    #[test]
+    fn refuses_frames_it_cannot_parse() {
+        let g = guest();
+        assert_eq!(check_guest_frame(&g, &[]), Err(FrameDrop::Truncated));
+        let full = ipv4_frame(ip("1.1.1.1"), TCP);
+        assert_eq!(
+            check_guest_frame(&g, &full[..13]),
+            Err(FrameDrop::Truncated)
+        );
+        assert_eq!(
+            check_guest_frame(&g, &full[..33]),
+            Err(FrameDrop::Truncated)
+        );
+        // Total length beyond the frame, as when a frame is cut short.
+        assert_eq!(
+            check_guest_frame(&g, &full[..full.len() - 1]),
+            Err(FrameDrop::Malformed)
+        );
+        let arp = eth(
+            GUEST_MAC,
+            ETHERTYPE_ARP,
+            &arp_packet(1, GUEST_MAC, GUEST_IP, ip("10.88.0.1")),
+        );
+        assert_eq!(check_guest_frame(&g, &arp[..41]), Err(FrameDrop::Truncated));
+
+        let mangle = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut packet = ipv4_packet(GUEST_IP, ip("1.1.1.1"), TCP, &[], 0);
+            f(&mut packet);
+            check_guest_frame(&g, &eth(GUEST_MAC, ETHERTYPE_IPV4, &packet))
+        };
+        // Version 6 under the IPv4 EtherType.
+        assert_eq!(mangle(&|p| p[0] = 0x65), Err(FrameDrop::Malformed));
+        // Header length below 20 bytes.
+        assert_eq!(mangle(&|p| p[0] = 0x44), Err(FrameDrop::Malformed));
+        // Header length past the packet (options that are not there).
+        assert_eq!(mangle(&|p| p[0] = 0x4f), Err(FrameDrop::Malformed));
+        // Total length shorter than the header, and zero.
+        assert_eq!(
+            mangle(&|p| p[2..4].copy_from_slice(&[0, 19])),
+            Err(FrameDrop::Malformed)
+        );
+        assert_eq!(
+            mangle(&|p| p[2..4].copy_from_slice(&[0, 0])),
+            Err(FrameDrop::Malformed)
+        );
+        // An option whose length runs off the header.
+        let packet = ipv4_packet(GUEST_IP, ip("1.1.1.1"), TCP, &[1, 1, 1, 148], 0);
+        assert_eq!(
+            check_guest_frame(&g, &eth(GUEST_MAC, ETHERTYPE_IPV4, &packet)),
+            Err(FrameDrop::Malformed)
+        );
+    }
+
     #[test]
     fn frames_relay_both_directions() {
         // "tap" side = a socketpair; the pump reads raw bytes from tap_far and
@@ -500,7 +1032,7 @@ mod tests {
         let stream_near = UnixStream::from(stream_near_raw);
         let mut stream_far = UnixStream::from(stream_far_raw);
 
-        let bridge = start_netns_tap_bridge(stream_near, tap_near).unwrap();
+        let bridge = start_netns_tap_bridge(stream_near, tap_near, guest()).unwrap();
 
         // tap → stream: write a raw frame into the tap side; expect it framed on
         // the stream side.
@@ -510,13 +1042,36 @@ mod tests {
         let got = read_frame(&mut stream_far).unwrap();
         assert_eq!(&got, frame);
 
-        // stream → tap: write a framed packet on the stream; expect raw bytes on
-        // the tap side.
-        let frame2 = b"reply frame \x00\x01\x02";
-        write_frame(&mut stream_far, frame2).unwrap();
+        // stream → tap: the guest sends a metadata request, a frame as another
+        // pod's MAC and an ARP claiming another pod's IP, then an ordinary
+        // packet. Only the last reaches the tap.
+        let metadata = ipv4_frame(ip("169.254.169.254"), TCP);
+        let spoofed_mac = eth(
+            VICTIM_MAC,
+            ETHERTYPE_IPV4,
+            &ipv4_packet(GUEST_IP, ip("10.88.0.1"), TCP, &[], 0),
+        );
+        let spoofed_arp = eth(
+            GUEST_MAC,
+            ETHERTYPE_ARP,
+            &arp_packet(2, GUEST_MAC, VICTIM_IP, ip("10.88.0.1")),
+        );
+        for refused in [&metadata, &spoofed_mac, &spoofed_arp] {
+            write_frame(&mut stream_far, refused).unwrap();
+        }
+        let frame2 = ipv4_frame(ip("10.88.0.1"), TCP);
+        write_frame(&mut stream_far, &frame2).unwrap();
         let mut buf = vec![0u8; frame2.len()];
         tap_far_w.read_exact(&mut buf).unwrap();
-        assert_eq!(&buf, frame2);
+        assert_eq!(buf, frame2);
+        // Frames are pumped in order, so the refused ones were handled before
+        // the last one arrived: nothing else is waiting on the tap.
+        tap_far_w.set_nonblocking(true).unwrap();
+        let mut rest = [0u8; 1];
+        assert_eq!(
+            tap_far_w.read(&mut rest).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
 
         // Both peer sockets deliberately remain open. Shutdown must wake the
         // idle TAP and stream reads instead of waiting for peer teardown.
