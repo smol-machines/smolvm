@@ -100,9 +100,9 @@ pub mod embedded;
 #[cfg(unix)]
 pub mod engine;
 pub mod engine_cli;
+pub mod guest_connections;
 /// Local image archives shared with managed Kubernetes clusters.
 pub mod image_feed;
-pub mod guest_connections;
 pub mod image_seed;
 pub mod image_store;
 /// Boots a VM from a written boot-config: the `_boot-vm` subprocess entry point.

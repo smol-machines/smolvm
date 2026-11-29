@@ -171,6 +171,11 @@ mod tests {
         let mut peers = Vec::new();
         for _ in 0..100 {
             let (ours, theirs) = UdsStream::pair().unwrap();
+            // Before the stream can be shut: macOS refuses a socket option
+            // on a shut-down socket with EINVAL.
+            theirs
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             serve_bounded(&slots, ours, "test-conn", drain);
             peers.push(theirs);
             assert!(slots.len() <= 4);
@@ -178,9 +183,6 @@ mod tests {
         assert_eq!(slots.len(), 4);
         // The evicted connections were shut: their peers read EOF.
         let mut buffer = [0u8; 1];
-        peers[0]
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
         assert_eq!(peers[0].read(&mut buffer).unwrap(), 0);
         drop(peers);
         wait_until("every slot freed", || slots.is_empty());
@@ -196,10 +198,12 @@ mod tests {
             kept.push(theirs);
         }
         let (ours, mut refused) = UdsStream::pair().unwrap();
-        serve_bounded(&slots, ours, "test-conn", drain);
+        // Before the refusal shuts it: macOS refuses a socket option on a
+        // shut-down socket with EINVAL.
         refused
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        serve_bounded(&slots, ours, "test-conn", drain);
         let mut buffer = [0u8; 1];
         assert_eq!(refused.read(&mut buffer).unwrap(), 0, "refused at once");
         assert_eq!(slots.len(), 2);
