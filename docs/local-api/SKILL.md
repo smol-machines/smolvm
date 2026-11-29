@@ -163,7 +163,8 @@ messages, and `branch-and-checkpoint` covers pause alongside checkpoints.
   a loopback port is a boundary only in the sense that every process on the host is inside it.
 - **Loopback TCP is for when you need a URL**, in a container network namespace or for a client
   that cannot do Unix sockets. Treat the port as equivalent to a shell on the host, and do not
-  bind anything but `127.0.0.1`.
+  bind anything but `127.0.0.1`. A non-loopback address is refused unless mutual TLS is configured
+  or `--insecure-no-auth` is passed.
 - **`scripts/serve-start.sh` puts its socket under the packet's own state directory**, not in a
   world-traversable temporary directory, and removes it at cleanup.
 - **Machines are deleted before the server is stopped**, because stopping the server does not stop

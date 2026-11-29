@@ -566,7 +566,10 @@ metadata and the traps: `docs/pack/`.
 `smolvm serve start` serves the machine lifecycle over local HTTP, on a Unix
 socket by default (loopback TCP on Windows) or on `--listen 127.0.0.1:8080`.
 A plain server has no authentication: whoever reaches the socket or the port
-can create and run machines. Machines that ask for nested virtualization
+can create and run machines. A `--listen` address that is not loopback
+(`0.0.0.0`, `::`, a LAN or public IP) is refused unless mutual TLS is configured
+(`SMOLVM_SERVE_TLS_CERT`, `_KEY` and `_CLIENT_CA`) or `--insecure-no-auth` is
+passed. Machines that ask for nested virtualization
 (`nestedVirt`) are refused with 403 unless the server runs with `--allow-nested-virt`.
 `smolvm serve openapi` prints the spec; the endpoints, field names and traps:
 `docs/local-api/`.
