@@ -2,20 +2,23 @@
 //!
 //! Under the per-VM uid drop a machine's top disk layers belong to its VMM,
 //! which can rewrite their qcow2 headers to name any file as a backing. Root
-//! follows those chains at boot, capture, compaction and branching, so a name
-//! in a VMM-writable header is no evidence that the machine was given that
-//! file. Whenever root creates a layer over a backing it records the pair
+//! follows those chains at boot, capture, pause, compaction and branching, so
+//! a name in a VMM-writable header is no evidence that the machine was given
+//! that file. Whenever root creates a layer over a backing it records the pair
 //! here, keyed by the layer's identity, in a root-only directory beside the
 //! machine directories. A walk admits a backing the chain's own uid owns (its
 //! VMM can open it anyway), one named by a layer root wrote and nobody else
 //! can, or the one recorded for the layer that names it.
 //!
-//! Walks report what they could not admit and change nothing yet.
+//! A chain naming anything else is refused. A walk hands back the identity of
+//! every file it admitted, and root reads a layer only through a descriptor
+//! whose identity is one of them, so a header rewritten after the walk cannot
+//! steer root to another file.
 
 use std::path::{Path, PathBuf};
 
 /// Record the backing root just attached under `layer`. Best effort: a missing
-/// record shows up as a report from the next walk, never as a failure here.
+/// record shows up as a refusal from the next walk, never as a failure here.
 pub fn record(layer: &Path, backing: &Path) {
     #[cfg(target_os = "linux")]
     if crate::process::vm_uid_drop_active() {
@@ -45,32 +48,236 @@ pub fn record_named(layer: &Path) {
     let _ = layer;
 }
 
-/// Walk the chain under `top` and report each backing root did not attach for
-/// it. `owner` is the uid the chain belongs to, by default the owner of `top`.
-/// Returns the backings it could not admit; the walk stops at the first.
-pub fn report_chain(top: &Path, owner: Option<u32>, site: &str) -> Vec<PathBuf> {
-    #[cfg(target_os = "linux")]
-    if crate::process::vm_uid_drop_active() {
-        let found = imp::unadmitted_in(&grants_root(), top, owner);
-        for finding in &found {
-            tracing::warn!(
-                site,
-                layer = %finding.layer.display(),
-                backing = %finding.backing.display(),
-                owner = finding.owner,
-                "disk chain names a backing root did not attach"
-            );
+/// The files a walk of one chain admitted, its top included.
+///
+/// Root reads a layer of that chain only through [`Admitted::open`], a
+/// descriptor [`Admitted::check`] accepts, or [`Admitted::gate`], so what it
+/// reads is a file the walk admitted, whatever a header names by then. It
+/// admits everything where nothing is enforced: off Linux, without the uid
+/// drop, or for a chain root owns.
+#[derive(Clone, Debug, Default)]
+pub struct Admitted {
+    files: Option<std::sync::Arc<Vec<(u64, u64)>>>,
+    backings: Vec<PathBuf>,
+}
+
+impl Admitted {
+    /// Admits every file: for a chain nothing is enforced on.
+    pub fn unchecked() -> Self {
+        Self::default()
+    }
+
+    /// Whether the walk enforced anything: `false` where it admits every file.
+    pub fn is_checked(&self) -> bool {
+        self.files.is_some()
+    }
+
+    /// The real paths of the backings the walk admitted, nearest first.
+    pub fn backings(&self) -> &[PathBuf] {
+        &self.backings
+    }
+
+    /// Refuse `file`, opened from `path`, unless the walk admitted it.
+    pub fn check(&self, file: &std::fs::File, path: &Path) -> crate::Result<()> {
+        self.check_io(file, path)
+            .map_err(|error| crate::Error::storage("check disk chain", error.to_string()))
+    }
+
+    fn check_io(&self, file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let Some(files) = &self.files {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = file.metadata()?;
+            if !files.contains(&(metadata.dev(), metadata.ino())) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} is not a file of the disk chain smolvm checked",
+                        path.display()
+                    ),
+                ));
+            }
         }
-        return found.into_iter().map(|finding| finding.backing).collect();
+        #[cfg(not(unix))]
+        let _ = (file, path);
+        Ok(())
+    }
+
+    /// Open `path` for reading, refused unless the walk admitted it.
+    pub fn open(&self, path: &Path) -> crate::Result<std::fs::File> {
+        let file = open_options().open(path).map_err(|error| {
+            crate::Error::storage("open disk layer", format!("{}: {error}", path.display()))
+        })?;
+        self.check(&file, path)?;
+        Ok(file)
+    }
+
+    /// Refuse the file now at `path` unless the walk admitted it, as for a
+    /// hard link root has just made to a layer.
+    pub fn check_path(&self, path: &Path) -> crate::Result<()> {
+        #[cfg(unix)]
+        if let Some(files) = &self.files {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+                crate::Error::storage("check disk chain", format!("{}: {error}", path.display()))
+            })?;
+            if !metadata.is_file() || !files.contains(&(metadata.dev(), metadata.ino())) {
+                return Err(crate::Error::storage(
+                    "check disk chain",
+                    format!(
+                        "{} is not a file of the disk chain smolvm checked",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+        Ok(())
+    }
+
+    /// An imago gate that opens only the files this walk admitted.
+    pub fn gate(&self) -> AdmittedGate {
+        AdmittedGate(self.clone())
+    }
+}
+
+/// Read-only, and never blocking in `open` on a FIFO a VMM put at a name.
+fn open_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options
+}
+
+/// An [`imago`] open gate that refuses every file a walk did not admit, the
+/// top it is given included: imago opens a qcow2's backing by the name its
+/// header holds when imago reads it, which may not be the one walked.
+#[derive(Clone, Debug)]
+pub struct AdmittedGate(Admitted);
+
+impl imago::format::gate::ImplicitOpenGate<imago::file::File> for AdmittedGate {
+    async fn open_format<F: imago::FormatDriverBuilder<imago::file::File>>(
+        &mut self,
+        builder: F,
+    ) -> std::io::Result<imago::FormatAccess<imago::file::File>> {
+        let driver = Box::pin(builder.open(self.clone())).await?;
+        Ok(imago::FormatAccess::new(driver))
+    }
+
+    async fn open_storage(
+        &mut self,
+        builder: imago::StorageOpenOptions,
+    ) -> std::io::Result<imago::file::File> {
+        let path = builder
+            .get_filename()
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "Filename required")
+            })?
+            .to_path_buf();
+        let mut options = open_options();
+        options.write(builder.get_writable());
+        #[cfg(target_os = "linux")]
+        if builder.get_direct() {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_DIRECT);
+        }
+        let file = options.open(&path)?;
+        self.0.check_io(&file, &path)?;
+        imago::file::File::from_open_file(file, builder)
+    }
+}
+
+/// Walk the chain under `top` and refuse it when a layer names a backing
+/// root did not attach for it, or `top` is a symbolic link. `owner` is the
+/// uid the chain belongs to, by default the owner of `top`; `site` names the
+/// operation in the refusal.
+pub fn admit_chain(top: &Path, owner: Option<u32>, site: &str) -> crate::Result<Admitted> {
+    admit(top, owner, site, true)
+}
+
+/// [`admit_chain`] for a disk attached raw, whose bytes are the guest's and
+/// name nothing: only `top` itself is admitted.
+pub fn admit_raw(top: &Path, owner: Option<u32>, site: &str) -> crate::Result<Admitted> {
+    admit(top, owner, site, false)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static TEST_GRANTS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Enforce walks on this thread against the grants in `root`, as under the
+/// uid drop, so a test that cannot be root still exercises a refusal.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn enforce_on_this_thread(root: Option<PathBuf>) {
+    TEST_GRANTS.with(|grants| *grants.borrow_mut() = root);
+}
+
+/// The grants a walk enforces, or `None` where nothing is enforced.
+#[cfg(target_os = "linux")]
+fn enforced_grants() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = TEST_GRANTS.with(|grants| grants.borrow().clone()) {
+        return Some(root);
+    }
+    crate::process::vm_uid_drop_active().then(grants_root)
+}
+
+fn admit(top: &Path, owner: Option<u32>, site: &str, chain: bool) -> crate::Result<Admitted> {
+    #[cfg(target_os = "linux")]
+    if let Some(root) = enforced_grants() {
+        if chain && !imp::backfilled(&root) && root == grants_root() {
+            reconcile();
+        }
+        return match imp::admit_in(&root, top, owner, chain) {
+            Ok(None) => Ok(Admitted::unchecked()),
+            Ok(Some(walk)) => Ok(Admitted {
+                files: Some(std::sync::Arc::new(walk.files)),
+                backings: walk.backings,
+            }),
+            Err(refusal) => {
+                tracing::warn!(
+                    site,
+                    layer = %refusal.layer.display(),
+                    backing = %refusal.backing.display(),
+                    owner = refusal.owner,
+                    reason = refusal.reason,
+                    "refused a disk chain"
+                );
+                Err(crate::Error::storage(site, refusal.to_string()))
+            }
+        };
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (top, owner, site);
-    Vec::new()
+    let _ = (top, owner, site, chain);
+    Ok(Admitted::unchecked())
+}
+
+/// The uid a machine directory belongs to, the one its VMM runs as under the
+/// uid drop. The directory sits in the root-owned machines directory, so its
+/// VMM cannot swap it for a link. `None` off Unix or when it cannot be read.
+pub fn machine_owner(dir: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(dir).ok().map(|m| m.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
 }
 
 /// Bring the record up to date with the machines on this node, once per
-/// serve start: chains created before grants existed are recorded as they
-/// stand (once per node), and records whose layer is gone are dropped.
+/// serve start and on the first walk of a node it never ran on: chains
+/// created before grants existed are recorded as they stand (once per node),
+/// and records whose layer is gone are dropped.
 pub fn reconcile() {
     #[cfg(target_os = "linux")]
     if crate::process::vm_uid_drop_active() {
@@ -141,12 +348,41 @@ mod imp {
         backing_path: PathBuf,
     }
 
+    /// Why a walk refused a chain: `layer` names `backing`, or for a refused
+    /// top, both are the top.
     #[derive(Debug)]
-    pub(super) struct Finding {
+    pub(super) struct Refusal {
         pub layer: PathBuf,
         pub backing: PathBuf,
         pub owner: u32,
+        pub reason: &'static str,
     }
+
+    impl std::fmt::Display for Refusal {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            if self.layer == self.backing {
+                write!(f, "disk {} {}", self.layer.display(), self.reason)
+            } else {
+                write!(
+                    f,
+                    "disk layer {} names backing {}, {}",
+                    self.layer.display(),
+                    self.backing.display(),
+                    self.reason
+                )
+            }
+        }
+    }
+
+    /// What a walk admitted: every file by device and inode, top first, and
+    /// the real path of each backing.
+    #[derive(Debug, Default)]
+    pub(super) struct Walk {
+        pub files: Vec<(u64, u64)>,
+        pub backings: Vec<PathBuf>,
+    }
+
+    const NOT_ATTACHED: &str = "which smolvm did not attach for it";
 
     fn open(path: &Path) -> std::io::Result<File> {
         std::fs::OpenOptions::new()
@@ -264,19 +500,77 @@ mod imp {
         (grant.layer == *layer).then_some(grant.backing)
     }
 
-    pub(super) fn unadmitted_in(root: &Path, top: &Path, owner: Option<u32>) -> Vec<Finding> {
-        let Ok(mut file) = open(top) else {
-            return Vec::new();
+    /// Whether this node's chains from before grants have been recorded.
+    pub(super) fn backfilled(root: &Path) -> bool {
+        root.join(BACKFILLED).exists()
+    }
+
+    /// Walk the chain under `top`. `None` when nothing is enforced on it (a
+    /// chain root owns); otherwise every file it admitted, or the first
+    /// backing it could not. A file it cannot open or parse ends the walk:
+    /// whatever a consumer then opens there is not among the admitted files.
+    pub(super) fn admit_in(
+        root: &Path,
+        top: &Path,
+        owner: Option<u32>,
+        chain: bool,
+    ) -> Result<Option<Walk>, Refusal> {
+        use std::os::fd::AsRawFd;
+        let refuse_top = |owner, reason| Refusal {
+            layer: top.to_path_buf(),
+            backing: top.to_path_buf(),
+            owner,
+            reason,
+        };
+        // The top's name is root's, but a VMM owns the directory a machine's
+        // disks are in and could leave a link to any file there. A link the
+        // chain's own uid made is refused; one someone else made (a `--disk`
+        // the user named through a link) is followed.
+        let open_top = |flags| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | flags)
+                .open(top)
+        };
+        let mut file = match open_top(libc::O_NOFOLLOW) {
+            Ok(file) => file,
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                let link_owner = std::fs::symlink_metadata(top).map_or(u32::MAX, |m| m.uid());
+                let made_by_machine = match owner {
+                    Some(0) => false,
+                    Some(owner) => owner == link_owner,
+                    None => link_owner != 0,
+                };
+                if made_by_machine {
+                    return Err(refuse_top(
+                        owner.unwrap_or(link_owner),
+                        "is a symbolic link its machine made",
+                    ));
+                }
+                match open_top(0) {
+                    Ok(file) => file,
+                    Err(_) => return Ok(Some(Walk::default())),
+                }
+            }
+            Err(_) => return Ok(Some(Walk::default())),
         };
         let Ok(mut metadata) = file.metadata() else {
-            return Vec::new();
+            return Ok(Some(Walk::default()));
         };
         let owner = owner.unwrap_or(metadata.uid());
         if owner == 0 {
-            return Vec::new();
+            return Ok(None);
         }
+        if !metadata.is_file() {
+            return Err(refuse_top(owner, "is not a regular file"));
+        }
+        let mut walk = Walk {
+            files: vec![(metadata.dev(), metadata.ino())],
+            backings: Vec::new(),
+        };
         let mut current = top.to_path_buf();
-        for _ in 0..MAX_DEPTH {
+        let depth = if chain { MAX_DEPTH } else { 0 };
+        for _ in 0..depth {
             let Ok(Some((name, raw))) = backing_of(&mut file) else {
                 break;
             };
@@ -295,12 +589,18 @@ mod imp {
                     || granted(root, &Identity::of(&metadata))
                         == Some(Identity::of(&next_metadata)));
             if !admitted {
-                return vec![Finding {
+                return Err(Refusal {
                     layer: current,
                     backing,
                     owner,
-                }];
+                    reason: NOT_ATTACHED,
+                });
             }
+            walk.files.push((next_metadata.dev(), next_metadata.ino()));
+            walk.backings.push(
+                std::fs::read_link(format!("/proc/self/fd/{}", next.as_raw_fd()))
+                    .unwrap_or_else(|_| backing.clone()),
+            );
             if raw {
                 break;
             }
@@ -308,7 +608,7 @@ mod imp {
             file = next;
             metadata = next_metadata;
         }
-        Vec::new()
+        Ok(Some(walk))
     }
 
     /// Every qcow2 layer in a machine directory: its own disks, and those of
@@ -450,15 +750,14 @@ mod imp {
                 return;
             }
             let me = unsafe { libc::geteuid() };
-            assert!(unadmitted_in(&grants, &top, None).is_empty());
+            assert!(admit_in(&grants, &top, None, true).is_ok());
             // Seen as another uid's chain, the same backing is foreign and
             // stays so until root records it for this layer.
             let other = me + 1;
-            let found = unadmitted_in(&grants, &top, Some(other));
-            assert_eq!(found.len(), 1);
-            assert_eq!(found[0].backing, base);
+            let refusal = admit_in(&grants, &top, Some(other), true).unwrap_err();
+            assert_eq!(refusal.backing, base);
             record_in(&grants, &top, &base).unwrap();
-            assert!(unadmitted_in(&grants, &top, Some(other)).is_empty());
+            assert!(admit_in(&grants, &top, Some(other), true).is_ok());
         }
 
         #[test]
@@ -476,7 +775,7 @@ mod imp {
             qcow2(&top, Some("given.qcow2"), false);
             record_in(&grants, &top, &given).unwrap();
             let other = unsafe { libc::geteuid() } + 1;
-            assert!(unadmitted_in(&grants, &top, Some(other)).is_empty());
+            assert!(admit_in(&grants, &top, Some(other), true).is_ok());
 
             // The VMM points its own top layer, same inode, somewhere else.
             let mut bytes = std::fs::read(&top).unwrap();
@@ -488,14 +787,13 @@ mod imp {
                 .open(&top)
                 .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
                 .unwrap();
-            let found = unadmitted_in(&grants, &top, Some(other));
-            assert_eq!(found.len(), 1);
-            assert_eq!(found[0].backing, secret);
+            let refusal = admit_in(&grants, &top, Some(other), true).unwrap_err();
+            assert_eq!(refusal.backing, secret);
 
             // A new file under the old name carries no grant either.
             std::fs::remove_file(&top).unwrap();
             qcow2(&top, Some("given.qcow2"), false);
-            assert_eq!(unadmitted_in(&grants, &top, Some(other)).len(), 1);
+            assert!(admit_in(&grants, &top, Some(other), true).is_err());
         }
 
         #[test]
@@ -512,7 +810,7 @@ mod imp {
             qcow2(&top, Some("base.raw"), true);
             record_in(&grants, &top, &base).unwrap();
             let other = unsafe { libc::geteuid() } + 1;
-            assert!(unadmitted_in(&grants, &top, Some(other)).is_empty());
+            assert!(admit_in(&grants, &top, Some(other), true).is_ok());
         }
 
         #[test]
@@ -550,6 +848,189 @@ mod imp {
                 .unwrap();
             assert_eq!(reconcile_in(&grants, &vms).unwrap(), (0, 1));
             assert!(!record.exists());
+        }
+
+        /// Point `top`, the same inode, at `name`, as a VMM rewriting its
+        /// own header would.
+        fn rename_backing(top: &Path, name: &str) {
+            let mut bytes = std::fs::read(top).unwrap();
+            bytes[16..20].copy_from_slice(&(name.len() as u32).to_be_bytes());
+            bytes[256..256 + name.len()].copy_from_slice(name.as_bytes());
+            bytes[256 + name.len()..].iter_mut().for_each(|b| *b = 0);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(top)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+                .unwrap();
+        }
+
+        fn admitted(walk: Walk) -> super::super::Admitted {
+            super::super::Admitted {
+                files: Some(std::sync::Arc::new(walk.files)),
+                backings: walk.backings,
+            }
+        }
+
+        #[test]
+        fn another_machines_seed_is_refused_without_its_grant() {
+            if running_as_root() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let seeds = dir.path().join("image-seeds");
+            let mine = seeds.join("a".repeat(64)).join("storage.qcow2");
+            let theirs = seeds.join("b".repeat(64)).join("storage.qcow2");
+            for seed in [&mine, &theirs] {
+                std::fs::create_dir_all(seed.parent().unwrap()).unwrap();
+                qcow2(seed, None, false);
+            }
+            let top = dir.path().join("storage.qcow2");
+            qcow2(&top, Some(mine.to_str().unwrap()), false);
+            record_in(&grants, &top, &mine).unwrap();
+            // The chain is another uid's, as a machine's is to the service.
+            let other = unsafe { libc::geteuid() } + 1;
+            let walk = admit_in(&grants, &top, Some(other), true).unwrap().unwrap();
+            assert_eq!(walk.backings, vec![mine.canonicalize().unwrap()]);
+
+            // Its VMM names a seed root never attached for it.
+            rename_backing(&top, theirs.to_str().unwrap());
+            let refusal = admit_in(&grants, &top, Some(other), true).unwrap_err();
+            assert_eq!(refusal.backing, theirs);
+            assert!(refusal.to_string().contains("did not attach"), "{refusal}");
+        }
+
+        #[test]
+        fn a_root_owned_file_is_refused_as_a_backing() {
+            let passwd = Path::new("/etc/passwd");
+            if running_as_root() || !passwd.is_file() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let top = dir.path().join("storage.qcow2");
+            // Declared raw, the walk would stop after admitting it.
+            qcow2(&top, Some("/etc/passwd"), true);
+            let me = unsafe { libc::geteuid() };
+            let refusal = admit_in(&grants, &top, Some(me), true).unwrap_err();
+            assert_eq!(refusal.backing, passwd);
+        }
+
+        #[test]
+        fn a_link_its_machine_made_is_refused_and_one_from_elsewhere_followed() {
+            if running_as_root() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let disk = dir.path().join("disk.qcow2");
+            qcow2(&disk, None, false);
+            let link = dir.path().join("storage.qcow2");
+            std::os::unix::fs::symlink(&disk, &link).unwrap();
+            let me = unsafe { libc::geteuid() };
+            let refusal = admit_in(&grants, &link, Some(me), true).unwrap_err();
+            assert!(refusal.to_string().contains("symbolic link"), "{refusal}");
+            assert!(admit_in(&grants, &link, Some(me + 1), true).is_ok());
+            // A raw disk is refused the same way.
+            assert!(admit_in(&grants, &link, Some(me), false).is_err());
+        }
+
+        #[test]
+        fn only_admitted_files_are_opened_or_kept_linked() {
+            if running_as_root() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let given = dir.path().join("given.qcow2");
+            let secret = dir.path().join("secret.raw");
+            let top = dir.path().join("top.qcow2");
+            qcow2(&given, None, false);
+            std::fs::write(&secret, b"secret").unwrap();
+            qcow2(&top, Some("given.qcow2"), false);
+            record_in(&grants, &top, &given).unwrap();
+            let other = unsafe { libc::geteuid() } + 1;
+            let admitted = admitted(admit_in(&grants, &top, Some(other), true).unwrap().unwrap());
+
+            assert!(admitted.open(&top).is_ok());
+            assert!(admitted.open(&given).is_ok());
+            // What the header names after the walk is never read.
+            rename_backing(&top, secret.to_str().unwrap());
+            assert!(admitted.open(&secret).is_err());
+            let link = dir.path().join("pinned");
+            std::fs::hard_link(&secret, &link).unwrap();
+            assert!(admitted.check_path(&link).is_err());
+            std::fs::remove_file(&link).unwrap();
+            std::fs::hard_link(&given, &link).unwrap();
+            assert!(admitted.check_path(&link).is_ok());
+        }
+
+        /// A real qcow2 at `path`, over `backing` in `format`, for imago.
+        fn imago_qcow2(path: &Path, backing: Option<(&str, &str)>) {
+            use imago::{FormatCreateBuilder, Storage};
+            let builder = || async {
+                let storage = imago::file::File::create_open(
+                    imago::StorageCreateOptions::new().filename(path).size(0),
+                )
+                .await?;
+                let builder =
+                    imago::qcow2::Qcow2::<imago::file::File>::create_builder(storage).size(1 << 20);
+                match backing {
+                    Some((name, format)) => {
+                        builder
+                            .backing(name.to_string(), format.to_string())
+                            .create()
+                            .await
+                    }
+                    None => builder.create().await,
+                }
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(builder())
+                .unwrap();
+        }
+
+        fn open_through(
+            gate: super::super::AdmittedGate,
+            top: &Path,
+        ) -> std::io::Result<imago::qcow2::Qcow2<imago::file::File>> {
+            use imago::FormatDriverBuilder;
+            imago::qcow2::Qcow2::<imago::file::File>::builder_path(top)
+                .data_file(None)
+                .open_sync(gate)
+        }
+
+        #[test]
+        fn the_gate_refuses_a_backing_named_after_the_walk() {
+            if running_as_root() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let given = dir.path().join("given.raw");
+            let secret = dir.path().join("secret.raw");
+            for raw in [&given, &secret] {
+                std::fs::write(raw, vec![7_u8; 1 << 20]).unwrap();
+            }
+            let top = dir.path().join("top.qcow2");
+            imago_qcow2(&top, Some(("given.raw", "raw")));
+            record_in(&grants, &top, &given).unwrap();
+            let other = unsafe { libc::geteuid() } + 1;
+            let admitted = admitted(admit_in(&grants, &top, Some(other), true).unwrap().unwrap());
+            assert!(open_through(admitted.gate(), &top).is_ok());
+
+            // Rewritten between the walk and imago's open: imago follows the
+            // new name, and the gate refuses what it opens.
+            crate::portable_checkpoint::rewrite_qcow2_backing(&top, "secret.raw").unwrap();
+            let error = open_through(admitted.gate(), &top).unwrap_err();
+            assert!(
+                error.to_string().contains("not a file of the disk chain"),
+                "{error}"
+            );
+            // And a fresh walk refuses the chain outright.
+            assert!(admit_in(&grants, &top, Some(other), true).is_err());
         }
     }
 }

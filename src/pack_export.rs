@@ -216,7 +216,9 @@ pub fn collect_from_vm_assets(
             // from the template; a default-size overlay is a qcow2 CoW image and
             // must be flattened to a raw before it can be a template.
             let overlay_for_pack = match overlay_fmt {
-                DiskFormat::Raw => overlay_disk.clone(),
+                DiskFormat::Raw => {
+                    admitted_raw_disk(&vm_dir, &overlay_disk, staging_dir, "overlay-own.raw")?
+                }
                 DiskFormat::Qcow2 => {
                     let flat = staging_dir.join("overlay-flat.raw");
                     flatten_qcow2_to_raw(&overlay_disk, &flat)?;
@@ -235,7 +237,9 @@ pub fn collect_from_vm_assets(
                 ));
             }
             let storage_for_pack = match storage_fmt {
-                DiskFormat::Raw => storage_disk.clone(),
+                DiskFormat::Raw => {
+                    admitted_raw_disk(&vm_dir, &storage_disk, staging_dir, "storage-own.raw")?
+                }
                 DiskFormat::Qcow2 => {
                     let flat = staging_dir.join("storage-flat.raw");
                     flatten_qcow2_to_raw(&storage_disk, &flat)?;
@@ -1842,6 +1846,37 @@ fn export_workspace_seed(
         .map_err(|e| Error::agent("register workspace seed", e.to_string()))?;
     println!("  Workspace seed: {} bytes", total);
     Ok(())
+}
+
+/// The raw disk at `path` of the machine in `vm_dir`, as root may pack it.
+/// Under the uid drop the machine's VMM owns that directory and could have
+/// left a link to any host file at the disk's name, so the disk is read
+/// through a descriptor whose identity was checked and staged as a private
+/// copy under `staging` named `name`. Elsewhere the disk itself is packed.
+fn admitted_raw_disk(
+    vm_dir: &Path,
+    path: &Path,
+    staging: &Path,
+    name: &str,
+) -> crate::Result<PathBuf> {
+    let owner = crate::disk_grants::machine_owner(vm_dir);
+    let admitted = crate::disk_grants::admit_raw(path, owner, "pack from VM")?;
+    if !admitted.is_checked() {
+        return Ok(path.to_path_buf());
+    }
+    let file = admitted.open(path)?;
+    let staged = staging.join(name);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        crate::disk_utils::clone_or_copy_file(
+            Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd())),
+            &staged,
+        )?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+    Ok(staged)
 }
 
 /// Flatten a qcow2 disk (and its backing chain) into a sparse raw image on

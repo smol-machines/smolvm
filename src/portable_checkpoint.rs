@@ -5467,6 +5467,7 @@ impl LayerPins {
     fn pin(
         &mut self,
         source: &Path,
+        admitted: &crate::disk_grants::Admitted,
         archive_path: &str,
         next_target: Option<&str>,
     ) -> Result<bool> {
@@ -5490,6 +5491,9 @@ impl LayerPins {
             tracing::info!(%error, layer = archive_path, "backing layer packed: it cannot be pinned");
             return Ok(false);
         }
+        // A resume installs the pin as the machine's own layer, so it must be
+        // the file the walk admitted, not whatever the name led to since.
+        refuse_unadmitted_link(&self.dir.join(&pin), admitted)?;
         let metadata = std::fs::metadata(self.dir.join(&pin))
             .map_err(|error| Error::agent("pin paused layers", error.to_string()))?;
         self.layers.push(PinnedLayer {
@@ -5538,7 +5542,13 @@ struct LayerPins;
 
 #[cfg(not(unix))]
 impl LayerPins {
-    fn pin(&mut self, _: &Path, _: &str, _: Option<&str>) -> Result<bool> {
+    fn pin(
+        &mut self,
+        _: &Path,
+        _: &crate::disk_grants::Admitted,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<bool> {
         Ok(false)
     }
 }
@@ -5873,7 +5883,15 @@ fn stage_disk_chains_with_links(
             crate::data::disk::DiskFormat::Raw => "raw",
             crate::data::disk::DiskFormat::Qcow2 => "qcow2",
         };
-        crate::disk_grants::report_chain(&source, None, "checkpoint capture");
+        // The machine's VMM can rewrite its layers' headers and swap their
+        // names, so every layer staged below is read through a descriptor
+        // whose identity this walk admitted.
+        let owner = crate::disk_grants::machine_owner(vm_data);
+        let admitted = if format == "qcow2" {
+            crate::disk_grants::admit_chain(&source, owner, "checkpoint capture")?
+        } else {
+            crate::disk_grants::admit_raw(&source, owner, "checkpoint capture")?
+        };
         let disk_staging = checkpoint_dir.join("disks").join(role);
         std::fs::create_dir_all(&disk_staging)
             .map_err(|error| Error::agent("stage checkpoint disk", error.to_string()))?;
@@ -5884,9 +5902,11 @@ fn stage_disk_chains_with_links(
             let target = disk_target(role, index, format)?;
             let artifact_path = format!("checkpoint/disks/{role}/{index}");
             let staged = disk_staging.join(index.to_string());
+            let layer = admitted.open(&source)?;
+            let view = descriptor_path(&layer, &source);
 
             let next = if format == "qcow2" {
-                let (backing, backing_format) = inspect_qcow2(&source)?;
+                let (backing, backing_format) = inspect_qcow2(&view)?;
                 match backing {
                     Some(backing)
                         if role == "cache"
@@ -5929,14 +5949,14 @@ fn stage_disk_chains_with_links(
             };
             let pinned = match pins.as_deref_mut() {
                 Some(pins) if index > 0 => {
-                    pins.pin(&source, &artifact_path, next_target.as_deref())?
+                    pins.pin(&source, &admitted, &artifact_path, next_target.as_deref())?
                 }
                 _ => false,
             };
             let linked = match (linked_heads.as_deref_mut(), next_target.as_deref()) {
                 (Some(heads), Some(target)) if index > 0 && format == "qcow2" => {
-                    match qcow2_head_with_backing(&source, target)? {
-                        Some(head) if std::fs::hard_link(&source, &staged).is_ok() => {
+                    match qcow2_head_with_backing(&view, target)? {
+                        Some(head) if link_admitted(&source, &staged, &admitted)? => {
                             heads.insert(artifact_path.clone(), head);
                             true
                         }
@@ -5950,7 +5970,8 @@ fn stage_disk_chains_with_links(
             } else if linked {
                 "linked"
             } else if cfg!(target_os = "linux") && index > 0 && format == "qcow2" {
-                let file = std::fs::File::open(&source)
+                let file = layer
+                    .try_clone()
                     .map_err(|error| Error::agent("stage checkpoint disk", error.to_string()))?;
                 deferred.0.push(DeferredBacking {
                     file,
@@ -5961,14 +5982,16 @@ fn stage_disk_chains_with_links(
                 });
                 "deferred"
             } else {
-                let method = stage_checkpoint_disk_layer(&source, &staged, index, format)?;
+                let method =
+                    stage_checkpoint_disk_layer(&source, &view, &admitted, &staged, index, format)?;
                 if let Some(next_target) = &next_target {
                     rewrite_qcow2_backing(&staged, next_target)?;
                 }
                 method
             };
 
-            let metadata = std::fs::metadata(&source)
+            let metadata = layer
+                .metadata()
                 .map_err(|error| Error::agent("inspect checkpoint disk", error.to_string()))?;
             tracing::info!(
                 role,
@@ -6177,8 +6200,12 @@ fn copy_open_file(_file: &std::fs::File, _destination: &Path) -> Result<()> {
     ))
 }
 
+/// Stage the layer at `source`, read through `view` (its admitted descriptor
+/// on Linux), into `staged`.
 fn stage_checkpoint_disk_layer(
     source: &Path,
+    view: &Path,
+    admitted: &crate::disk_grants::Admitted,
     staged: &Path,
     index: usize,
     format: &str,
@@ -6188,20 +6215,64 @@ fn stage_checkpoint_disk_layer(
         // backing filename that is rewritten for the self-contained artifact.
         // Both therefore need a private inode. Hard-linking a qcow2 backing and
         // editing its header corrupts the live source's disk chain.
-        crate::disk_utils::clone_or_copy_file(source, staged)?;
+        crate::disk_utils::clone_or_copy_file(view, staged)?;
         return Ok("copy");
     }
 
     // Terminal raw backings are immutable and carry no header to rewrite. An
     // owned hard link is an exact O(1) snapshot and survives source deletion.
     match std::fs::hard_link(source, staged) {
-        Ok(()) => Ok("link"),
+        Ok(()) => {
+            refuse_unadmitted_link(staged, admitted)?;
+            Ok("link")
+        }
         Err(error) if link_refused_copy_instead(&error) => {
-            crate::disk_utils::clone_or_copy_file(source, staged)?;
+            crate::disk_utils::clone_or_copy_file(view, staged)?;
             Ok("copy")
         }
         Err(error) => Err(Error::agent("stage checkpoint disk", error.to_string())),
     }
+}
+
+/// A path that reads the file behind `file`, which was opened from `path`:
+/// its descriptor on Linux, so a name swapped since it was opened and
+/// checked is never followed.
+fn descriptor_path(file: &std::fs::File, path: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = path;
+        PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        path.to_path_buf()
+    }
+}
+
+/// Remove the hard link root just made at `link` unless it is a file the
+/// walk admitted: the name it linked may have been swapped since.
+fn refuse_unadmitted_link(link: &Path, admitted: &crate::disk_grants::Admitted) -> Result<()> {
+    if let Err(error) = admitted.check_path(link) {
+        let _ = std::fs::remove_file(link);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Hard-link the layer at `source` to `staged`. `false` when it cannot be
+/// linked; an error when what got linked is not a file the walk admitted.
+fn link_admitted(
+    source: &Path,
+    staged: &Path,
+    admitted: &crate::disk_grants::Admitted,
+) -> Result<bool> {
+    if std::fs::hard_link(source, staged).is_err() {
+        return Ok(false);
+    }
+    refuse_unadmitted_link(staged, admitted)?;
+    Ok(true)
 }
 
 /// Whether a failed hard link of an immutable checkpoint input should be
@@ -8558,8 +8629,22 @@ mod tests {
         std::fs::write(&layer, b"template").unwrap();
 
         let mut pins = LayerPins::new(&vm_data).unwrap();
-        assert!(!pins.pin(&unlinkable, "disks/storage/1", None).unwrap());
-        assert!(pins.pin(&layer, "disks/overlay/1", None).unwrap());
+        assert!(!pins
+            .pin(
+                &unlinkable,
+                &crate::disk_grants::Admitted::unchecked(),
+                "disks/storage/1",
+                None
+            )
+            .unwrap());
+        assert!(pins
+            .pin(
+                &layer,
+                &crate::disk_grants::Admitted::unchecked(),
+                "disks/overlay/1",
+                None
+            )
+            .unwrap());
         assert_eq!(pins.layers.len(), 1);
     }
 
@@ -9911,13 +9996,29 @@ mod tests {
         let raw_staged = dir.path().join("raw-staged");
         std::fs::write(&source, b"disk-layer").unwrap();
 
-        stage_checkpoint_disk_layer(&source, &qcow_staged, 1, "qcow2").unwrap();
+        stage_checkpoint_disk_layer(
+            &source,
+            &source,
+            &crate::disk_grants::Admitted::unchecked(),
+            &qcow_staged,
+            1,
+            "qcow2",
+        )
+        .unwrap();
         assert_ne!(
             std::fs::metadata(&source).unwrap().ino(),
             std::fs::metadata(&qcow_staged).unwrap().ino()
         );
 
-        stage_checkpoint_disk_layer(&source, &raw_staged, 1, "raw").unwrap();
+        stage_checkpoint_disk_layer(
+            &source,
+            &source,
+            &crate::disk_grants::Admitted::unchecked(),
+            &raw_staged,
+            1,
+            "raw",
+        )
+        .unwrap();
         assert_eq!(
             std::fs::metadata(&source).unwrap().ino(),
             std::fs::metadata(&raw_staged).unwrap().ino()
@@ -10020,6 +10121,94 @@ mod tests {
             std::fs::read(&expected).unwrap()
         );
         assert_eq!(storage[1].asset.size, live.len() as u64);
+    }
+
+    /// Stage `vm`'s disks as a capture (`pins` empty) or a pause would, with
+    /// walks enforced against `grants` as under the uid drop.
+    #[cfg(target_os = "linux")]
+    fn stage_enforced(
+        vm: &Path,
+        checkpoint: &Path,
+        grants: &Path,
+        pins: Option<&mut LayerPins>,
+    ) -> Result<Vec<CheckpointDisk>> {
+        crate::disk_grants::enforce_on_this_thread(Some(grants.to_path_buf()));
+        let staged = stage_disk_chains(vm, checkpoint, pins).map(|(disks, _)| disks);
+        crate::disk_grants::enforce_on_this_thread(None);
+        staged
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_capture_or_pause_refuses_a_backing_root_did_not_attach() {
+        let passwd = Path::new("/etc/passwd");
+        if unsafe { libc::geteuid() } == 0 || !passwd.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let grants = dir.path().join("grants");
+        let vm = dir.path().join("vm");
+        std::fs::create_dir(&vm).unwrap();
+        std::fs::write(vm.join(crate::storage::OVERLAY_DISK_FILENAME), b"overlay").unwrap();
+        // The VMM names a root-owned host file as its storage's backing.
+        create_qcow2(&vm.join("storage.qcow2"), "/etc/passwd", "raw");
+
+        let checkpoint = dir.path().join("capture/checkpoint");
+        let error = stage_enforced(&vm, &checkpoint, &grants, None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("did not attach"), "{error}");
+        assert!(!checkpoint.join("disks/storage/1").exists());
+
+        // A pause would pin it beside the machine and install it on resume.
+        let mut pins = LayerPins::new(&vm).unwrap();
+        let checkpoint = dir.path().join("pause/checkpoint");
+        let error = stage_enforced(&vm, &checkpoint, &grants, Some(&mut pins))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("did not attach"), "{error}");
+        assert!(pins.layers.is_empty());
+        let pinned = std::fs::read_dir(paused_layers_dir(&vm).unwrap())
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(pinned, 0, "a refused backing was pinned");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_capture_refuses_a_disk_its_machine_swapped_for_a_link() {
+        let passwd = Path::new("/etc/passwd");
+        if unsafe { libc::geteuid() } == 0 || !passwd.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let vm = dir.path().join("vm");
+        restored_disk_chain(&vm);
+        let overlay = vm.join(crate::storage::OVERLAY_DISK_FILENAME);
+        std::fs::remove_file(&overlay).unwrap();
+        std::os::unix::fs::symlink(passwd, &overlay).unwrap();
+        let checkpoint = dir.path().join("staging/checkpoint");
+        let error = stage_enforced(&vm, &checkpoint, &dir.path().join("grants"), None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert!(!checkpoint.join("disks/overlay/0").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chain_its_machine_owns_is_captured_under_enforcement() {
+        let dir = tempfile::tempdir().unwrap();
+        let vm = dir.path().join("vm");
+        restored_disk_chain(&vm);
+        let checkpoint = dir.path().join("staging/checkpoint");
+        let disks = stage_enforced(&vm, &checkpoint, &dir.path().join("grants"), None).unwrap();
+        assert_eq!(disks[0].files.len(), 3);
+        assert!(checkpoint.join("disks/storage/0").is_file());
+        assert!(checkpoint.join("disks/overlay/0").is_file());
     }
 
     #[cfg(target_os = "linux")]
@@ -10371,7 +10560,12 @@ mod tests {
         std::fs::write(vm.join("own.raw"), b"own").unwrap();
         let mut pins = LayerPins::new(&vm).unwrap();
         assert!(!pins
-            .pin(&vm.join("own.raw"), "checkpoint/disks/storage/1", None)
+            .pin(
+                &vm.join("own.raw"),
+                &crate::disk_grants::Admitted::unchecked(),
+                "checkpoint/disks/storage/1",
+                None
+            )
             .unwrap());
         pins.commit(&vm.join("pause-1.smolcheckpoint")).unwrap();
         assert!(!paused_layers_dir(&vm).unwrap().exists());
