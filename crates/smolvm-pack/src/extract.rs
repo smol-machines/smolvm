@@ -2395,9 +2395,10 @@ fn dir_disk_usage(path: &Path) -> u64 {
 
 /// Evict least-recently-modified extraction directories under `cache_root` until
 /// the cache's total real disk usage is at or below `max_bytes`. Skips
-/// directories with active leases (a running pack/VM) — they are never evicted,
-/// even if that leaves the cache over the cap. Best-effort: per-entry errors are
-/// skipped. Returns the number of bytes freed.
+/// directories in use (see [`remove_unused_cache_entry`]) and those holding a
+/// `pack start` machine's disk — they are never evicted, even if that leaves the
+/// cache over the cap. Best-effort: per-entry errors are skipped. Returns the
+/// number of bytes freed.
 ///
 /// This is what bounds the otherwise-unbounded extraction cache; it runs
 /// automatically after a new (cache-miss) extraction, and keeps the newest
@@ -2455,19 +2456,18 @@ pub fn evict_cache_to_size_protecting(
         if over == 0 {
             break;
         }
-        if has_active_leases(&path) {
-            continue; // never evict a running pack/VM
-        }
         if protect_canon
             .as_deref()
             .is_some_and(|pc| fs::canonicalize(&path).ok().as_deref() == Some(pc))
         {
             continue; // never evict the extraction we just wrote / are about to boot
         }
-        force_detach_layers_volume(&path);
-        if fs::remove_dir_all(&path).is_ok() {
-            // Also drop the adjacent <checksum>.lock file, if any.
-            let _ = fs::remove_file(path.with_extension("lock"));
+        // A `pack start` machine keeps its disk in the entry, running or not;
+        // only an explicit `pack prune` removes it.
+        if path.join("daemon").exists() {
+            continue;
+        }
+        if matches!(remove_unused_cache_entry(&path), Ok(true)) {
             freed = freed.saturating_add(size);
             over = over.saturating_sub(size);
         }
@@ -2500,6 +2500,36 @@ pub fn sidecar_path_for(exe_path: &Path) -> PathBuf {
 /// is a no-op (after acquiring the lock to ensure visibility of a concurrent
 /// extraction that just finished).
 pub fn extract_sidecar(
+    sidecar_path: &Path,
+    cache_dir: &Path,
+    footer: &PackFooter,
+    force: bool,
+    debug: bool,
+) -> std::io::Result<()> {
+    extract_sidecar_capped(
+        sidecar_path,
+        cache_dir,
+        footer,
+        force,
+        debug,
+        false,
+        ExtractContext {
+            agent_version: None,
+            digest_out: None,
+            defer_memory_sync: None,
+        },
+    )
+}
+
+/// [`extract_sidecar`] into an entry of a size-capped cache of interchangeable
+/// extractions (the pack run cache, the macOS pack templates), evicting the
+/// unused oldest entries beside it past the cap.
+///
+/// Only such a cache may be capped: the eviction deletes every other directory
+/// in `cache_dir`'s parent, which for a machine's own extraction is the
+/// machine's data directory. A caller that boots from the entry holds
+/// [`mark_in_use`] from before this call until the VM is gone.
+pub fn extract_sidecar_into_pack_cache(
     sidecar_path: &Path,
     cache_dir: &Path,
     footer: &PackFooter,
@@ -2566,7 +2596,7 @@ fn extract_via_template(
     let template = shared_pack_dir(root, footer.checksum);
     // Takes the template's lock, extracts only if it is not already complete,
     // and evicts other templates past the cap without touching this one.
-    extract_sidecar(sidecar_path, &template, footer, false, false)?;
+    extract_sidecar_into_pack_cache(sidecar_path, &template, footer, false, false)?;
     // Hold the same lock while cloning, so a concurrent extract or repair of
     // this template cannot mount or change it mid-clone.
     let lock_file = fs::OpenOptions::new()
@@ -2625,8 +2655,8 @@ pub fn extract_sidecar_for_agent(
     debug: bool,
     agent_version: Option<&str>,
 ) -> std::io::Result<()> {
-    // Private per-machine caches are LRU-capped after extraction; the shared
-    // store opts out (see `extract_sidecar_capped`).
+    // Entries of the pack run cache are LRU-capped after extraction; machine
+    // extractions and the shared store opt out (see `extract_sidecar_capped`).
     extract_sidecar_capped(
         sidecar_path,
         cache_dir,
@@ -2653,7 +2683,8 @@ struct ExtractContext<'a> {
 /// Core of [`extract_sidecar`]. `cap_cache` runs the LRU size-cap on
 /// `cache_dir.parent()` after a successful extraction.
 ///
-/// It MUST be `false` for the node-shared store (`_shared`): those entries are
+/// It MUST be `false` for a machine's own extraction, whose parent is the
+/// machine's data directory, and for the node-shared store (`_shared`): those entries are
 /// reference-shared across many VMs via durable `.pack-shared` pointer leases,
 /// but this generic size cap does not inspect those pointers. Blindly capping
 /// the shared root could therefore evict a pack still mounted by live pool VMs —
@@ -4948,7 +4979,7 @@ pub fn extract_from_binary(
 
     if is_sidecar_mode(footer) {
         let sidecar = sidecar_path_for(exe_path);
-        extract_sidecar(&sidecar, cache_dir, footer, false, debug)
+        extract_sidecar_into_pack_cache(&sidecar, cache_dir, footer, false, debug)
     } else {
         // Embedded mode: read compressed assets from the executable
         let mut exe_file = File::open(exe_path)?;
@@ -5551,11 +5582,16 @@ pub fn release_daemon_lease(cache_dir: &Path) {
     }
 }
 
-/// Check whether any active leases exist for this cache directory.
+/// Check whether any active leases exist for this cache directory: an in-use
+/// lease beside it ([`mark_in_use`], [`mark_daemon_in_use`]) or, on macOS, a
+/// lease on its layers volume.
 ///
 /// Used by `pack prune` to skip in-use caches. Garbage-collects stale
 /// leases first (dead PIDs, dead daemon processes).
 pub fn has_active_leases(cache_dir: &Path) -> bool {
+    if has_live_in_use_lease(cache_dir) {
+        return true;
+    }
     #[cfg(target_os = "macos")]
     {
         let leases_dir = cache_dir.join(LEASES_DIR);
@@ -5577,6 +5613,215 @@ pub fn has_active_leases(cache_dir: &Path) -> bool {
         let _ = cache_dir;
         false
     }
+}
+
+// =============================================================================
+// In-use leases on pack cache entries
+//
+// A process booting from an entry of a size-capped cache holds a lease file
+// beside it, `<entry>.lease-<pid>`, or for a `pack start` machine
+// `<entry>.lease-daemon` holding the VM process's PID. They are files beside
+// the entry, not in it, so the listings of the cache skip them and an
+// extraction never clears them. Eviction and `pack prune` skip an entry with a
+// live lease, and decide and delete under the entry's extraction lock
+// (`<entry>.lock`). A run takes its lease before it takes that lock to extract
+// or reuse the entry, so a run that starts during an eviction waits for it and
+// then extracts again instead of booting a deleted tree.
+// =============================================================================
+
+const IN_USE_LEASE: &str = ".lease-";
+const DAEMON_LEASE_NAME: &str = "daemon";
+
+fn in_use_lease_path(entry: &Path, holder: &str) -> std::io::Result<PathBuf> {
+    let name = entry.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("cache entry has no name: {}", entry.display()),
+        )
+    })?;
+    let mut lease = name.to_os_string();
+    lease.push(IN_USE_LEASE);
+    lease.push(holder);
+    Ok(entry.with_file_name(lease))
+}
+
+/// This process's in-use lease on a pack cache entry; dropping it releases it.
+/// `std::process::exit` skips destructors, so drop it before exiting.
+#[must_use = "the entry is only protected while the lease is held"]
+pub struct PackInUse {
+    path: PathBuf,
+}
+
+impl Drop for PackInUse {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Mark a pack cache entry in use by this process, before extracting or
+/// reusing it, so no eviction or prune deletes it until the lease drops.
+pub fn mark_in_use(entry: &Path) -> std::io::Result<PackInUse> {
+    let path = in_use_lease_path(entry, &std::process::id().to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, "")?;
+    Ok(PackInUse { path })
+}
+
+/// Mark a pack cache entry in use by a `pack start` VM process that outlives
+/// this one, until [`clear_daemon_in_use`] or the process exits.
+pub fn mark_daemon_in_use(entry: &Path, pid: u32) -> std::io::Result<()> {
+    fs::write(
+        in_use_lease_path(entry, DAEMON_LEASE_NAME)?,
+        pid.to_string(),
+    )
+}
+
+/// Release a `pack start` VM's lease once it has stopped.
+pub fn clear_daemon_in_use(entry: &Path) {
+    if let Ok(path) = in_use_lease_path(entry, DAEMON_LEASE_NAME) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Whether a live process holds an in-use lease on `entry`, removing the
+/// leases of processes that have exited. A lease whose holder cannot be read
+/// counts as live: keeping an entry is safe, deleting one in use is not.
+fn has_live_in_use_lease(entry: &Path) -> bool {
+    let (Some(parent), Some(name)) = (entry.parent(), entry.file_name()) else {
+        return false;
+    };
+    let mut prefix = name.to_os_string();
+    prefix.push(IN_USE_LEASE);
+    let prefix = prefix.to_string_lossy().into_owned();
+    let Ok(read_dir) = fs::read_dir(parent) else {
+        return false;
+    };
+    let mut live = false;
+    for lease in read_dir.flatten() {
+        let file_name = lease.file_name();
+        let Some(holder) = file_name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let pid = if holder == DAEMON_LEASE_NAME {
+            fs::read_to_string(lease.path())
+                .ok()
+                .and_then(|pid| pid.trim().parse::<u32>().ok())
+        } else {
+            holder.parse::<u32>().ok()
+        };
+        match pid {
+            Some(pid) if !process_alive(pid) => {
+                let _ = fs::remove_file(lease.path());
+            }
+            _ => live = true,
+        }
+    }
+    live
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    if pid <= 0 {
+        return true;
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    let exists = unsafe { libc::kill(pid, 0) } == 0;
+    exists || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the handle is checked before use and closed once.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok == 0 || code == STILL_ACTIVE as u32
+    }
+}
+
+/// Take the advisory lock on `lock_file` if no one holds it, without waiting.
+#[cfg(unix)]
+fn try_lock_file_exclusive(lock_file: &fs::File) -> std::io::Result<bool> {
+    // SAFETY: flock on a file descriptor this `File` owns.
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(windows)]
+fn try_lock_file_exclusive(lock_file: &fs::File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let handle = lock_file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    // SAFETY: a zeroed OVERLAPPED locks from offset 0 on a handle this `File` owns.
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let ret = unsafe {
+        LockFileEx(
+            handle,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            u32::MAX,
+            u32::MAX,
+            &mut overlapped,
+        )
+    };
+    if ret != 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+/// Delete a pack cache entry unless a process is using or extracting it.
+/// Returns whether it was removed.
+///
+/// The entry's extraction lock is held across the lease check and the
+/// removal, and its lock file is kept: removing it would let a later run lock
+/// a new file while a waiter still holds the old one.
+pub fn remove_unused_cache_entry(entry: &Path) -> std::io::Result<bool> {
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(entry.with_extension("lock"))?;
+    if !try_lock_file_exclusive(&lock_file)? || has_active_leases(entry) {
+        return Ok(false);
+    }
+    force_detach_layers_volume(entry);
+    invalidate_extraction(entry)?;
+    fs::remove_dir_all(entry)?;
+    Ok(true)
 }
 
 /// Move this process's lease on a named machine's layers volume (`mount` is
@@ -10926,6 +11171,56 @@ mod tests {
         assert_eq!(cap, 1024 * 1024, "an explicit cap must win outright");
     }
 
+    /// Only the pack cache is capped. A machine's own extraction sits in its
+    /// data directory, beside the machine's other directories, which the cap
+    /// would otherwise delete.
+    #[test]
+    fn extracting_a_machines_pack_leaves_its_data_directory_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        let collector = crate::assets::AssetCollector::new(staging.clone()).unwrap();
+        fs::create_dir(staging.join("checkpoint")).unwrap();
+        fs::write(staging.join("checkpoint/memory.bin"), vec![7u8; 512 * 1024]).unwrap();
+        let manifest = crate::PackManifest::new(
+            "vm://saved".to_string(),
+            "none".to_string(),
+            "linux/amd64".to_string(),
+            "linux/amd64".to_string(),
+        );
+        let sidecar = tmp.path().join("saved.smolmachine");
+        crate::packer::Packer::new(manifest)
+            .with_asset_collector(collector)
+            .pack_artifact(&sidecar)
+            .unwrap();
+        let footer = crate::packer::read_footer_from_sidecar(&sidecar).unwrap();
+
+        let vm = tmp.path().join("vms").join("0123456789abcdef");
+        let sockets = vm.join("s");
+        fs::create_dir_all(&sockets).unwrap();
+        fs::write(sockets.join("keep"), vec![1u8; 256 * 1024]).unwrap();
+
+        let cache = tmp.path().join("smolvm-pack");
+        let old = cache.join("aaaa");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("data"), vec![1u8; 256 * 1024]).unwrap();
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SMOLVM_PACK_CACHE_MAX_BYTES", "1");
+        let machine = extract_sidecar(&sidecar, &vm.join("pack"), &footer, false, false);
+        let pack =
+            extract_sidecar_into_pack_cache(&sidecar, &cache.join("bbbb"), &footer, false, false);
+        std::env::remove_var("SMOLVM_PACK_CACHE_MAX_BYTES");
+        machine.unwrap();
+        pack.unwrap();
+
+        assert!(
+            sockets.join("keep").exists(),
+            "the machine's directories stay"
+        );
+        assert!(!old.exists(), "the pack cache is still capped");
+        assert!(cache.join("bbbb").join("checkpoint/memory.bin").exists());
+    }
+
     /// A cache root that does not exist yet (first extraction) must still size
     /// from the filesystem it is about to be created on, not fall to the floor.
     #[test]
@@ -11015,8 +11310,8 @@ mod tests {
         );
     }
 
-    // Lease tracking is a macOS case-sensitive-volume concept; on Linux
-    // `has_active_leases` is always false (layers live at cache_dir/layers).
+    // The case-sensitive volume's leases live inside the entry, on macOS only;
+    // the in-use leases beside it are covered on every platform below.
     #[cfg(target_os = "macos")]
     #[test]
     fn test_evict_cache_skips_active_lease() {
@@ -11034,6 +11329,96 @@ mod tests {
         let freed = evict_cache_to_size(root, 0);
         assert_eq!(freed, 0, "leased extraction must not be evicted");
         assert!(d.exists());
+    }
+}
+
+/// In-use leases protect a pack cache entry on every platform.
+#[cfg(test)]
+mod in_use_tests {
+    use super::*;
+
+    fn entry(root: &Path, name: &str) -> PathBuf {
+        let d = root.join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("data"), vec![1u8; 256 * 1024]).unwrap();
+        d
+    }
+
+    /// A pack run or `pack start` machine on Linux or Windows used to have no
+    /// lease at all, so another pack's extraction past the cap deleted the
+    /// disks of running packs.
+    #[test]
+    fn an_entry_in_use_is_never_evicted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let running = entry(root, "aaaa");
+        let daemon = entry(root, "bbbb");
+        let stopped_machine = entry(root, "cccc");
+        let unused = entry(root, "dddd");
+
+        let lease = mark_in_use(&running).unwrap();
+        mark_daemon_in_use(&daemon, std::process::id()).unwrap();
+        fs::create_dir_all(stopped_machine.join("daemon")).unwrap();
+
+        evict_cache_to_size(root, 0);
+        assert!(
+            running.join("data").exists(),
+            "a running pack keeps its entry"
+        );
+        assert!(
+            daemon.join("data").exists(),
+            "a running daemon keeps its entry"
+        );
+        assert!(
+            stopped_machine.join("data").exists(),
+            "a stopped `pack start` machine keeps its disk"
+        );
+        assert!(!unused.exists(), "an unused entry is evicted");
+
+        drop(lease);
+        clear_daemon_in_use(&daemon);
+        evict_cache_to_size(root, 0);
+        assert!(
+            !running.exists() && !daemon.exists(),
+            "released entries are evicted"
+        );
+    }
+
+    /// A lease left by a process that has exited does not pin the entry forever.
+    #[cfg(unix)]
+    #[test]
+    fn a_lease_of_an_exited_process_is_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stale = entry(tmp.path(), "aaaa");
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        mark_daemon_in_use(&stale, pid).unwrap();
+        let lease = in_use_lease_path(&stale, DAEMON_LEASE_NAME).unwrap();
+
+        assert!(!has_active_leases(&stale));
+        assert!(!lease.exists(), "the stale lease is removed");
+        assert!(remove_unused_cache_entry(&stale).unwrap());
+    }
+
+    /// Removal decides under the entry's extraction lock, so it never deletes
+    /// an entry a run is extracting or about to reuse.
+    #[test]
+    fn removal_waits_out_an_extraction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let busy = entry(tmp.path(), "aaaa");
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(busy.with_extension("lock"))
+            .unwrap();
+        lock_file_exclusive(&lock).unwrap();
+        assert!(!remove_unused_cache_entry(&busy).unwrap());
+        assert!(busy.join("data").exists());
+        drop(lock);
+        assert!(remove_unused_cache_entry(&busy).unwrap());
+        assert!(!busy.exists());
     }
 }
 

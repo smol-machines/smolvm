@@ -1875,16 +1875,19 @@ impl PackPruneCmd {
                     crate::cli::format_bytes(size)
                 );
             } else {
-                // Detach any mounted case-sensitive volume before removing.
-                // Safe because we verified no active leases above.
-                smolvm_pack::extract::force_detach_layers_volume(path);
-                if let Err(e) = std::fs::remove_dir_all(path) {
-                    tracing::warn!(error = %e, path = %path.display(), "failed to remove {}", label);
-                    continue;
+                // Rechecks the leases under the entry's extraction lock, so a
+                // run that started since the check above is not cut off.
+                match smolvm_pack::extract::remove_unused_cache_entry(path) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        println!("  skipping in-use cache: {} (active lease)", path.display());
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, path = %path.display(), "failed to remove {}", label);
+                        continue;
+                    }
                 }
-                // Also remove lock file if present
-                let lock = path.with_extension("lock");
-                let _ = std::fs::remove_file(&lock);
             }
             freed += size;
             removed += 1;
