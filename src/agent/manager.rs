@@ -4005,14 +4005,43 @@ impl AgentManager {
                 }
             }
         }
+        // A `--disk` record written before smolvm recorded disk formats carries
+        // no format. Decide it once, safely (the disk's current bytes are read
+        // only to migrate, never to follow a backing), and persist it so later
+        // starts attach from the record and never re-derive the format from the
+        // guest-writable disk. New records already carry a format pinned at
+        // attach, so this is a no-op for them.
+        if let Some(name) = self.name() {
+            if resources.disks.iter().any(|disk| disk.format.is_none()) {
+                let mut pinned = Vec::with_capacity(resources.disks.len());
+                for disk in &resources.disks {
+                    pinned.push(
+                        disk.boot_format()
+                            .map_err(|e| crate::Error::agent("attach disk", e))?,
+                    );
+                }
+                for (disk, format) in resources.disks.iter_mut().zip(&pinned) {
+                    disk.format = Some(*format);
+                }
+                let db = crate::db::SmolvmDb::open()?;
+                db.update_reviewed_vm(&review, name, |record| {
+                    for (disk, format) in record.disks.iter_mut().zip(&pinned) {
+                        if disk.format.is_none() {
+                            disk.format = Some(*format);
+                        }
+                    }
+                })?;
+            }
+        }
         let resources_for_config = resources.clone();
         let extra_disks = {
             let mut __d = features.extra_disks;
-            // `--disk` values recorded on the machine, re-attached on every
-            // start in the order given. Format is read from the file's magic
-            // rather than assumed: a block device and a raw image are both
-            // `Raw`, but an attached qcow2 must be declared qcow2 or libkrun
-            // exposes its header as the whole device.
+            // `--disk` values recorded on the machine, re-attached on every start
+            // in the order given, each in the format pinned when it was attached
+            // ([`AttachedDisk::boot_format`]). The format is never re-derived from
+            // the disk's now guest-written bytes: a raw disk the guest filled with
+            // a qcow2 header is still attached raw, and a qcow2 disk is re-checked
+            // for self-containment so a guest-added backing is refused.
             for disk in &resources_for_config.disks {
                 __d.push((
                     disk.path.clone(),
