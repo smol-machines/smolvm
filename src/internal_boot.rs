@@ -905,6 +905,17 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
             }
         });
 
+    // This process's stderr (the startup log) and the guest console are
+    // written for the machine's whole life, at a rate the guest drives (a
+    // network log line per packet, a console write loop). Keep both within
+    // the rotation limit so a guest cannot fill the host disk through them.
+    let capped_logs: Vec<std::path::PathBuf> = std::iter::once(config.startup_error_log.clone())
+        .chain(config.console_log.clone())
+        .collect();
+    if let Err(e) = crate::log_rotation::spawn_size_cap(capped_logs) {
+        tracing::warn!(error = %e, "could not start the log size cap");
+    }
+
     proc_timing!("ready to launch");
 
     // Egress telemetry lands in the per-VM dir (the vsock socket's parent), the

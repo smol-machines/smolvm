@@ -48,6 +48,24 @@ pub const MIN_AUTO_PORT: u16 = 1024;
 /// How a skip reason for a host port that could not be bound starts.
 const UNAVAILABLE: &str = "host port unavailable";
 
+/// Guest connections served at once; a new one past this closes the oldest.
+const MAX_CONNECTIONS: usize = 4;
+
+/// Whether a warning the guest's reports cause may be written now. The guest
+/// sets how often they come, and they land in the machine's startup log, a
+/// host file, so they spend from a budget: a burst, then a few a second.
+fn guest_driven_warning_allowed() -> bool {
+    use smolvm_network::log_budget::{Admit, LogBudget};
+    static BUDGET: Mutex<LogBudget> = Mutex::new(LogBudget::new(50, 2));
+    matches!(
+        BUDGET
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(std::time::Instant::now()),
+        Admit::Write { .. }
+    )
+}
+
 /// The guest ports `-p` publishes on this machine right now, as `(host,
 /// guest)` TCP pairs. One VMM process runs one machine, so the declared set
 /// is process state: the launcher records the boot set and the ports control
@@ -202,7 +220,9 @@ impl<P: PublishPorts> AutoPublisher<P> {
                 continue;
             }
             if reason.starts_with(UNAVAILABLE) {
-                tracing::warn!(port, reason = %reason, "auto ports: skipped");
+                if guest_driven_warning_allowed() {
+                    tracing::warn!(port, reason = %reason, "auto ports: skipped");
+                }
             } else {
                 tracing::info!(port, reason = %reason, "auto ports: not published");
             }
@@ -268,6 +288,14 @@ pub fn start(vm_dir: &Path, port_forward_socket: &Path, exclude: &[u16]) -> Opti
         declared_ports,
     )));
     write_state(&state_file, &AutoPortsState::default());
+    // One connection at a time is the norm; a restored guest opens a new one
+    // while the old one is still closing. Each costs a host thread, so a guest
+    // gets a few at once and a new one closes the oldest.
+    let slots = crate::guest_connections::ConnectionSlots::new(
+        "auto ports",
+        MAX_CONNECTIONS,
+        crate::guest_connections::WhenFull::CloseOldest,
+    );
     let spawned = std::thread::Builder::new()
         .name("auto-ports".into())
         .spawn(move || {
@@ -275,13 +303,14 @@ pub fn start(vm_dir: &Path, port_forward_socket: &Path, exclude: &[u16]) -> Opti
                 let Ok(stream) = stream else {
                     continue;
                 };
-                // One connection at a time is the norm; a restored guest
-                // opens a new one while the old one is still closing.
                 let publisher = Arc::clone(&publisher);
                 let state_file = state_file.clone();
-                let _ = std::thread::Builder::new()
-                    .name("auto-ports-conn".into())
-                    .spawn(move || serve_reports(stream, &publisher, &state_file));
+                crate::guest_connections::serve_bounded(
+                    &slots,
+                    stream,
+                    "auto-ports-conn",
+                    move |stream| serve_reports(stream, &publisher, &state_file),
+                );
             }
         });
     match spawned {
@@ -309,7 +338,9 @@ fn serve_reports<P: PublishPorts>(
         {
             Ok(0) | Err(_) => return,
             Ok(n) if n > MAX_REPORT_BYTES => {
-                tracing::warn!("auto ports: report too long; dropping the connection");
+                if guest_driven_warning_allowed() {
+                    tracing::warn!("auto ports: report too long; dropping the connection");
+                }
                 return;
             }
             Ok(_) => {}

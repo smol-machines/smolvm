@@ -229,3 +229,213 @@ fn malformed_guest_fragment_bounds_are_dropped_before_reassembly() {
     Ipv4Packet::new_unchecked(&mut frame[14..]).set_dont_frag(true);
     assert_eq!(classify_guest_frame(&frame, &[], None), FrameAction::Drop);
 }
+
+/// One Ethernet frame from the guest carrying `ip` (an IPv4 or IPv6 packet).
+fn guest_frame(gateway: &Gateway, ethertype: EthernetProtocol, ip: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0; 14 + ip.len()];
+    let mut ethernet = EthernetFrame::new_unchecked(&mut frame[..]);
+    ethernet.set_dst_addr(EthernetAddress(gateway.config.gateway_mac));
+    ethernet.set_src_addr(EthernetAddress(gateway.config.guest_mac));
+    ethernet.set_ethertype(ethertype);
+    ethernet.payload_mut().copy_from_slice(ip);
+    frame
+}
+
+fn echo_request_v4(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+    use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, Ipv4Repr};
+    let icmp = Icmpv4Repr::EchoRequest {
+        ident: 7,
+        seq_no: 1,
+        data: b"hostile",
+    };
+    let ip = Ipv4Repr {
+        src_addr: src,
+        dst_addr: dst,
+        next_header: IpProtocol::Icmp,
+        payload_len: icmp.buffer_len(),
+        hop_limit: 64,
+    };
+    let mut bytes = vec![0; ip.buffer_len() + icmp.buffer_len()];
+    let checksum = smoltcp::phy::ChecksumCapabilities::default();
+    let mut packet = Ipv4Packet::new_unchecked(&mut bytes[..]);
+    ip.emit(&mut packet, &checksum);
+    icmp.emit(
+        &mut Icmpv4Packet::new_unchecked(packet.payload_mut()),
+        &checksum,
+    );
+    bytes
+}
+
+fn ipv6_packet(src: Ipv6Addr, dst: Ipv6Addr, next_header: IpProtocol, payload: &[u8]) -> Vec<u8> {
+    use smoltcp::wire::{Ipv6Packet, Ipv6Repr};
+    let ip = Ipv6Repr {
+        src_addr: src,
+        dst_addr: dst,
+        next_header,
+        payload_len: payload.len(),
+        hop_limit: 64,
+    };
+    let mut bytes = vec![0; ip.buffer_len() + payload.len()];
+    let mut packet = Ipv6Packet::new_unchecked(&mut bytes[..]);
+    ip.emit(&mut packet);
+    packet.payload_mut().copy_from_slice(payload);
+    bytes
+}
+
+fn echo_request_v6(src: Ipv6Addr, dst: Ipv6Addr) -> Vec<u8> {
+    use smoltcp::wire::{Icmpv6Packet, Icmpv6Repr};
+    let icmp = Icmpv6Repr::EchoRequest {
+        ident: 7,
+        seq_no: 1,
+        data: b"hostile",
+    };
+    let mut body = vec![0; icmp.buffer_len()];
+    icmp.emit(
+        &src,
+        &dst,
+        &mut Icmpv6Packet::new_unchecked(&mut body[..]),
+        &smoltcp::phy::ChecksumCapabilities::default(),
+    );
+    ipv6_packet(src, dst, IpProtocol::Icmpv6, &body)
+}
+
+/// Run the gateway's ICMP path over `frames` the way the poll loop does:
+/// ingress, drain the raw sockets, then egress. Returns what reached the guest.
+fn ping_gateway(frames: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut gateway = Gateway::new();
+    let (icmp4, icmp6) = add_icmp_raw_sockets(&mut gateway.sockets);
+    let egress = EgressPolicy::unrestricted();
+    let gateway_addrs = [
+        IpAddr::V4(gateway.config.gateway_ipv4),
+        IpAddr::V6(gateway.config.gateway_ipv6),
+    ];
+    let (to_relay, _from_guest) = mpsc::sync_channel(16);
+    for frame in frames {
+        gateway.ingress(frame);
+    }
+    drain_icmp_echo(
+        &mut gateway.sockets,
+        icmp4,
+        false,
+        &egress,
+        &gateway_addrs,
+        &to_relay,
+    );
+    drain_icmp_echo(
+        &mut gateway.sockets,
+        icmp6,
+        true,
+        &egress,
+        &gateway_addrs,
+        &to_relay,
+    );
+    gateway.egress()
+}
+
+#[test]
+fn a_ping_from_the_unspecified_address_is_dropped_not_a_gateway_panic() {
+    let gateway = Gateway::new();
+    let (gw4, gw6) = (gateway.config.gateway_ipv4, gateway.config.gateway_ipv6);
+    let hostile = vec![
+        guest_frame(
+            &gateway,
+            EthernetProtocol::Ipv4,
+            &echo_request_v4(Ipv4Addr::UNSPECIFIED, gw4),
+        ),
+        guest_frame(
+            &gateway,
+            EthernetProtocol::Ipv4,
+            &echo_request_v4(Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(8, 8, 8, 8)),
+        ),
+        guest_frame(
+            &gateway,
+            EthernetProtocol::Ipv4,
+            &echo_request_v4(Ipv4Addr::BROADCAST, gw4),
+        ),
+        guest_frame(
+            &gateway,
+            EthernetProtocol::Ipv6,
+            &echo_request_v6(Ipv6Addr::UNSPECIFIED, gw6),
+        ),
+        guest_frame(
+            &gateway,
+            EthernetProtocol::Ipv6,
+            &echo_request_v6("ff02::1".parse().unwrap(), gw6),
+        ),
+    ];
+    assert!(
+        ping_gateway(hostile).is_empty(),
+        "no reply goes to an address that cannot receive one"
+    );
+
+    // An ordinary ping of the gateway is still answered.
+    let gateway = Gateway::new();
+    let guest4 = gateway.config.guest_ipv4;
+    let replies = ping_gateway(vec![guest_frame(
+        &gateway,
+        EthernetProtocol::Ipv4,
+        &echo_request_v4(guest4, gw4),
+    )]);
+    assert_eq!(replies.len(), 1, "the gateway answers a normal ping");
+}
+
+#[test]
+fn a_raw_reply_to_the_unspecified_address_is_dropped_by_the_interface() {
+    // Even a reply that reaches a raw socket addressed to 0.0.0.0 (or ::) is
+    // dropped on egress rather than asserted against, and does not wedge the
+    // socket: the next, valid reply still goes out.
+    let mut gateway = Gateway::new();
+    let (icmp4, icmp6) = add_icmp_raw_sockets(&mut gateway.sockets);
+    let gw4 = gateway.config.gateway_ipv4;
+    let guest4 = gateway.config.guest_ipv4;
+    let echo = |guest: IpAddr, destination: IpAddr, seq: u16| icmp_relay::IcmpEcho {
+        guest,
+        destination,
+        ident: 1,
+        seq,
+        data: b"x".to_vec(),
+    };
+    let bad4 = icmp_relay::build_echo_reply_v4(&echo(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V4(gw4),
+        1,
+    ))
+    .unwrap();
+    let bad6 = icmp_relay::build_echo_reply_v6(&echo(
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        IpAddr::V6(gateway.config.gateway_ipv6),
+        1,
+    ))
+    .unwrap();
+    let good4 =
+        icmp_relay::build_echo_reply_v4(&echo(IpAddr::V4(guest4), IpAddr::V4(gw4), 2)).unwrap();
+    {
+        let socket = gateway.sockets.get_mut::<RawSocket>(icmp4);
+        socket.send_slice(&bad4).unwrap();
+        socket.send_slice(&good4).unwrap();
+    }
+    gateway
+        .sockets
+        .get_mut::<RawSocket>(icmp6)
+        .send_slice(&bad6)
+        .unwrap();
+    assert_eq!(gateway.egress().len(), 1, "only the valid reply leaves");
+}
+
+#[test]
+fn an_icmpv6_error_for_an_unspecified_source_is_not_sent() {
+    // UDP from :: to a gateway port nothing listens on would make smoltcp
+    // answer "port unreachable" to ::, which used to panic choosing a source.
+    let mut gateway = Gateway::new();
+    let gw6 = gateway.config.gateway_ipv6;
+    let mut udp = Vec::new();
+    udp.extend_from_slice(&40000u16.to_be_bytes());
+    udp.extend_from_slice(&9u16.to_be_bytes());
+    udp.extend_from_slice(&12u16.to_be_bytes());
+    udp.extend_from_slice(&[0, 0]);
+    udp.extend_from_slice(b"ping");
+    let packet = ipv6_packet(Ipv6Addr::UNSPECIFIED, gw6, IpProtocol::Udp, &udp);
+    let frame = guest_frame(&gateway, EthernetProtocol::Ipv6, &packet);
+    gateway.ingress(frame);
+    assert!(gateway.egress().is_empty());
+}

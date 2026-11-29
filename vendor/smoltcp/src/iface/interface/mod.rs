@@ -1204,7 +1204,15 @@ impl InterfaceInner {
         frag: &mut Fragmenter,
     ) -> Result<(), DispatchError> {
         let mut ip_repr = packet.ip_repr();
-        assert!(!ip_repr.dst_addr().is_unspecified());
+        // smolvm: a packet to the unspecified address is dropped rather than
+        // asserted against. A raw socket can queue one (a reply to a guest
+        // that sent from 0.0.0.0 or ::), and a panic here stops the whole
+        // gateway for that guest. Dropping it consumes the packet, so the
+        // socket does not retry it or wait on a neighbor that cannot exist.
+        if ip_repr.dst_addr().is_unspecified() {
+            net_debug!("dropping a packet to the unspecified address");
+            return Ok(());
+        }
 
         // Dispatch IEEE802.15.4:
 

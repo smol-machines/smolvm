@@ -7,6 +7,7 @@
 //! the file by size, so the log outlives the machine's process and is readable
 //! while the machine is stopped.
 
+use crate::guest_connections::{serve_bounded, ConnectionSlots, WhenFull};
 use crate::platform::uds::{UdsListener, UdsStream};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -26,9 +27,6 @@ pub fn workload_log_path(dir: &Path) -> PathBuf {
 /// thread, and a guest must not be able to open them without bound.
 const MAX_CONNECTIONS: usize = 8;
 
-/// The connections being served, oldest first, each with a handle to close it.
-type Open = Arc<Mutex<std::collections::VecDeque<(u64, UdsStream)>>>;
-
 /// Listen on `socket_path` and append everything the guest sends to `log`.
 pub fn start(socket_path: &Path, log: &Path) -> io::Result<()> {
     start_with_limit(socket_path, log, MAX_CONNECTIONS)
@@ -38,57 +36,26 @@ fn start_with_limit(socket_path: &Path, log: &Path, limit: usize) -> io::Result<
     let _ = std::fs::remove_file(socket_path);
     let listener = UdsListener::bind(socket_path)?;
     let writer = Arc::new(Mutex::new(LogWriter::open(log)?));
-    let open: Open = Arc::default();
+    // At the limit the OLDEST connection is closed rather than the new one
+    // refused: the newest is the guest's live one, while an old one may be a
+    // connection from before a restore that the host never saw end.
+    let slots = ConnectionSlots::new("workload log", limit, WhenFull::CloseOldest);
     std::thread::Builder::new()
         .name("workload-log".into())
         .spawn(move || {
-            let mut next_id = 0u64;
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
-                        next_id += 1;
-                        serve(stream, next_id, &writer, &open, limit);
+                        let writer = Arc::clone(&writer);
+                        serve_bounded(&slots, stream, "workload-log-conn", move |stream| {
+                            copy_into(stream, &writer)
+                        });
                     }
                     Err(e) => tracing::debug!(error = %e, "workload log accept failed"),
                 }
             }
         })?;
     Ok(())
-}
-
-/// Serve one connection on its own thread. At the limit the OLDEST connection
-/// is closed rather than this one refused: the newest is the guest's live
-/// one, while an old one may be a connection from before a restore that the
-/// host never saw end.
-fn serve(stream: UdsStream, id: u64, writer: &Arc<Mutex<LogWriter>>, open: &Open, limit: usize) {
-    let Ok(handle) = stream.try_clone() else {
-        tracing::warn!("could not serve a workload log connection");
-        return;
-    };
-    {
-        let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
-        while open.len() >= limit {
-            if let Some((_, oldest)) = open.pop_front() {
-                let _ = oldest.shutdown(std::net::Shutdown::Both);
-                tracing::warn!("workload log: closed the oldest connection to stay within {limit}");
-            }
-        }
-        open.push_back((id, handle));
-    }
-    let (thread_writer, thread_open) = (Arc::clone(writer), Arc::clone(open));
-    let spawned = std::thread::Builder::new()
-        .name("workload-log-conn".into())
-        .spawn(move || {
-            copy_into(stream, &thread_writer);
-            let mut open = thread_open.lock().unwrap_or_else(|e| e.into_inner());
-            open.retain(|(other, _)| *other != id);
-        });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "could not serve a workload log connection");
-        open.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(other, _)| *other != id);
-    }
 }
 
 fn copy_into(mut stream: UdsStream, writer: &Mutex<LogWriter>) {
