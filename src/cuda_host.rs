@@ -38,6 +38,11 @@ pub fn set_guest_ram_provider(f: GuestRamProvider) {
     let _ = GUEST_RAM.set(f);
 }
 
+/// Guest connections served at once. A guest process that uses CUDA holds one
+/// (more with several contexts or streams); each costs a host thread and a
+/// backend, so a guest cannot open them without bound.
+const MAX_GUEST_CONNECTIONS: usize = 64;
+
 /// Start the CUDA host server on `socket_path` in a background thread.
 ///
 /// The caller passes the same path to `LaunchConfig::cuda_socket`. Returns once
@@ -167,15 +172,25 @@ pub fn start_with_clone_mode(socket_path: &Path, is_fork_clone: bool) -> std::io
                     .ok();
               }
             }
+            // Each guest process using CUDA holds a connection, so none is cut
+            // off; past the limit a new one is refused rather than given a
+            // host thread (and a backend) of its own.
+            let slots = crate::guest_connections::ConnectionSlots::new(
+                "CUDA host",
+                MAX_GUEST_CONNECTIONS,
+                crate::guest_connections::WhenFull::Refuse,
+            );
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
                         let daemon = daemon.clone();
                         let options = serve_options;
                         let clone_identity = clone_identity;
-                        thread::Builder::new()
-                            .name("cuda-host-conn".into())
-                            .spawn(move || {
+                        crate::guest_connections::serve_bounded(
+                            &slots,
+                            stream,
+                            "cuda-host-conn",
+                            move |stream| {
                                 if let Some(addr) = daemon {
                                     if let Err(e) =
                                         proxy_to_daemon(stream, &addr, clone_identity)
@@ -193,8 +208,8 @@ pub fn start_with_clone_mode(socket_path: &Path, is_fork_clone: bool) -> std::io
                                 {
                                     tracing::debug!(error = %e, "CUDA host connection ended");
                                 }
-                            })
-                            .ok();
+                            },
+                        );
                     }
                     Err(e) => {
                         tracing::debug!(error = %e, "CUDA host accept error");

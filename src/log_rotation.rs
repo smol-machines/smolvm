@@ -24,6 +24,46 @@ pub(crate) const MAX_LOG_FILES: usize = 3;
 ///
 /// Returns `Ok(true)` if rotation occurred, `Ok(false)` if no rotation needed.
 pub fn rotate_if_needed(log_path: &Path) -> io::Result<bool> {
+    rotate_if_larger_than(log_path, MAX_LOG_SIZE)
+}
+
+/// How often a running machine's process checks its own logs against the
+/// size limit. Between two checks a log grows by at most what its writer
+/// manages in this time.
+pub const SIZE_CAP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Keep each of `logs` within the rotation limit for as long as this process
+/// lives, rotating it (copy-truncate, so its writers keep their descriptors)
+/// once it passes [`MAX_LOG_SIZE`].
+///
+/// A machine's process writes logs whose content the guest drives: its own
+/// stderr (the startup log, where the network runtime and libkrun write) and
+/// the guest console. Nothing else rotates them unless `smolvm serve`
+/// supervises the machine, so without this a guest could fill the host disk
+/// through either one.
+pub fn spawn_size_cap(logs: Vec<std::path::PathBuf>) -> io::Result<()> {
+    spawn_size_cap_at(logs, SIZE_CAP_INTERVAL, MAX_LOG_SIZE)
+}
+
+fn spawn_size_cap_at(
+    logs: Vec<std::path::PathBuf>,
+    interval: std::time::Duration,
+    limit: u64,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("log-size-cap".into())
+        .spawn(move || loop {
+            for log in &logs {
+                // Best effort: a log that is gone, or not a plain file, is
+                // left alone and checked again next time.
+                let _ = rotate_if_larger_than(log, limit);
+            }
+            std::thread::sleep(interval);
+        })
+        .map(|_| ())
+}
+
+fn rotate_if_larger_than(log_path: &Path, limit: u64) -> io::Result<bool> {
     let metadata = match fs::symlink_metadata(log_path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -32,7 +72,7 @@ pub fn rotate_if_needed(log_path: &Path) -> io::Result<bool> {
 
     // Only a regular file is a log: the directory may belong to the VM's uid,
     // which can put a link or a FIFO in its place.
-    if !metadata.is_file() || metadata.len() < MAX_LOG_SIZE {
+    if !metadata.is_file() || metadata.len() < limit {
         return Ok(false);
     }
 
@@ -175,6 +215,51 @@ pub fn cleanup_logs(log_path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_size_cap_bounds_a_log_whose_writer_never_stops() {
+        use std::io::Write;
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("agent-startup-error.log");
+        // The writer holds one append descriptor for its whole life, as the
+        // boot process's stderr does.
+        let mut writer = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        let limit = 64 * 1024;
+        spawn_size_cap_at(
+            vec![log.clone()],
+            std::time::Duration::from_millis(5),
+            limit,
+        )
+        .unwrap();
+        let line = [b'x'; 1023];
+        let started = std::time::Instant::now();
+        let mut written = 0u64;
+        while written < 64 * limit {
+            writer.write_all(&line).unwrap();
+            writer.write_all(b"\n").unwrap();
+            written += 1024;
+            if written.is_multiple_of(16 * 1024) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let total = total_log_size(&log).unwrap();
+        assert!(
+            total <= (MAX_LOG_FILES as u64 + 1) * limit * 3,
+            "wrote {written} bytes in {:?}, {total} remain",
+            started.elapsed()
+        );
+        assert!(dir.path().join("agent-startup-error.log.1").exists());
+        // The writer's descriptor still lands in the live file.
+        writer.write_all(b"still here\n").unwrap();
+        assert!(std::fs::read_to_string(&log)
+            .unwrap()
+            .ends_with("still here\n"));
+    }
 
     #[cfg(unix)]
     #[test]

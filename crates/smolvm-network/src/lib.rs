@@ -70,6 +70,7 @@ pub mod fabric;
 pub mod frame_stream;
 mod host_udp;
 pub mod icmp_relay;
+pub mod log_budget;
 pub mod opening;
 pub mod publish_bind;
 // CNI netns ↔ virtio-net L2 bridge for the Kubernetes runtime (Linux only:
@@ -502,15 +503,40 @@ pub(crate) fn format_network_log_line(timestamp: SystemTime, message: &str) -> S
     format!(
         "[{}]: {}",
         humantime::format_rfc3339_seconds(timestamp),
-        message
+        log_budget::escape_control(message)
     )
 }
 
+/// Lines the runtime writes to stderr at once before it starts counting
+/// instead, and how many it writes per second after that. Stderr is the boot
+/// process's startup log, a host file, and most of these lines are a guest
+/// packet's doing (an egress denial per datagram), so a guest must not set
+/// their rate.
+const LOG_BURST: u32 = 200;
+const LOG_PER_SECOND: u32 = 20;
+
+static LOG_BUDGET: std::sync::Mutex<log_budget::LogBudget> =
+    std::sync::Mutex::new(log_budget::LogBudget::new(LOG_BURST, LOG_PER_SECOND));
+
 pub(crate) fn emit_network_log_line(message: fmt::Arguments<'_>) {
-    eprintln!(
-        "{}",
-        format_network_log_line(SystemTime::now(), &message.to_string())
-    );
+    let admit = LOG_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .admit(std::time::Instant::now());
+    let log_budget::Admit::Write { suppressed } = admit else {
+        return;
+    };
+    let now = SystemTime::now();
+    if suppressed > 0 {
+        eprintln!(
+            "{}",
+            format_network_log_line(
+                now,
+                &format!("virtio-net: {suppressed} log lines suppressed (over {LOG_PER_SECOND}/s)")
+            )
+        );
+    }
+    eprintln!("{}", format_network_log_line(now, &message.to_string()));
 }
 
 macro_rules! virtio_net_log {
