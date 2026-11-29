@@ -172,8 +172,10 @@ impl CreationOwner {
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(conflict("creation directory is not an owned directory"));
         }
-        match std::fs::read_to_string(dir.join("name")) {
-            Ok(name) if name == self.name => {}
+        // A VMM may have run in the directory: its `name` is read without
+        // following a link or blocking on a FIFO, and only a name's worth.
+        match crate::nofollow::read_file(&dir.join("name"), 64 * 1024) {
+            Ok(name) if name == self.name.as_bytes() => {}
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
                     && std::fs::read_dir(dir)?.next().is_none() => {}

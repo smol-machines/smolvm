@@ -163,25 +163,43 @@ pub fn write_memory_descriptor(stored: &Path, file: &str, restore_dir: &Path) ->
 
 /// Whether the restore in `restore_dir` rebuilds its RAM lazily.
 pub fn has_lazy_memory(restore_dir: &Path) -> bool {
-    restore_dir.join(MEMORY_DESCRIPTOR).is_file()
+    pin_restore_dir(restore_dir).is_ok_and(|dir| dir.is_file(MEMORY_DESCRIPTOR))
+}
+
+/// A restore directory (in the machine's directory, which the machine's own
+/// user controls under per-VM uid isolation), held open with its own name not
+/// followed if it is a link: what is written in it lands there, whatever its
+/// path is swapped for meanwhile ([`crate::nofollow::PinnedDir`]).
+fn pin_restore_dir(restore_dir: &Path) -> io::Result<crate::nofollow::PinnedDir> {
+    match (
+        restore_dir.parent(),
+        restore_dir.file_name().and_then(|name| name.to_str()),
+    ) {
+        (Some(parent), Some(name)) => crate::nofollow::pin_dir(parent, &[name], false),
+        _ => crate::nofollow::pin_dir(restore_dir, &[], false),
+    }
 }
 
 /// Turn a lazy-RAM restore into an ordinary one by writing its RAM image
 /// from the store: for a boot that cannot fault it in (not branchable).
 /// `checkpoint` must be the machine's recorded one ([`trusted_checkpoint`]);
 /// the descriptor is the VM's to write and is not believed.
-pub fn materialize_memory(checkpoint: &Path, restore_dir: &Path) -> io::Result<()> {
-    let image = restore_dir.join("memory.bin");
-    let partial = restore_dir.join(".memory.bin.partial");
-    let _ = std::fs::remove_file(&partial);
+///
+/// The image is created in the held restore directory, never through a link,
+/// and handed to `owner` (the VM's uid, which opens it after dropping to it)
+/// by its descriptor before it is renamed into place.
+pub fn materialize_memory(
+    checkpoint: &Path,
+    restore_dir: &Path,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    const PARTIAL: &str = ".memory.bin.partial";
+    let dir = pin_restore_dir(restore_dir)?;
+    dir.remove(PARTIAL)?;
     let chunked = ChunkedFile::open(checkpoint, MEMORY_ASSET)?;
     {
         use std::os::unix::fs::FileExt;
-        let file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&partial)?;
+        let file = dir.create_new(PARTIAL, 0o600)?;
         file.set_len(chunked.size())?;
         for chunk in 0..chunked.chunks() {
             if let Some(bytes) = read_arriving(&chunked, chunk, checkpoint)? {
@@ -189,9 +207,12 @@ pub fn materialize_memory(checkpoint: &Path, restore_dir: &Path) -> io::Result<(
             }
         }
         file.sync_all()?;
+        if let Some((uid, gid)) = owner {
+            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
+        }
     }
-    std::fs::rename(&partial, &image)?;
-    std::fs::remove_file(restore_dir.join(MEMORY_DESCRIPTOR))
+    dir.rename(PARTIAL, "memory.bin")?;
+    dir.remove(MEMORY_DESCRIPTOR)
 }
 
 /// The stored checkpoint shared extraction `tree` was materialized from.
@@ -812,9 +833,20 @@ mod tests {
         assert_eq!(descriptor["file"], MEMORY_ASSET);
         assert_eq!(descriptor["version"], 1);
 
-        materialize_memory(&stored, &restore).unwrap();
+        materialize_memory(&stored, &restore, None).unwrap();
         assert!(!has_lazy_memory(&restore));
         assert_eq!(std::fs::read(restore.join("memory.bin")).unwrap(), data);
+
+        // A restore directory swapped for a link is neither read nor written
+        // through: the image never lands in the directory it names.
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        write_memory_descriptor(&stored, MEMORY_ASSET, &elsewhere).unwrap();
+        let linked = root.path().join("linked");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        assert!(!has_lazy_memory(&linked));
+        assert!(materialize_memory(&stored, &linked, None).is_err());
+        assert!(!elsewhere.join("memory.bin").exists());
     }
 
     /// A host file the size of `m`'s disk, which a fill would not refuse on

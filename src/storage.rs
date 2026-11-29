@@ -574,10 +574,14 @@ impl<K: DiskType> VmDisk<K> {
             // resize2fs expands the filesystem into the new space at boot. A
             // disk that is already larger is left alone — callers that open with
             // the default size must not shrink a machine's storage.
-            let mut on_disk = std::fs::metadata(path)?.len();
+            // Sized from the disk itself, never from what a link a machine's
+            // VMM left at the name names, nor by blocking on a FIFO there.
+            let disk_len =
+                || -> Result<u64> { Ok(disk_utils::open_disk(path, false)?.metadata()?.len()) };
+            let mut on_disk = disk_len()?;
             if on_disk < size_bytes {
                 expand_disk::<K>(path, size_gb)?;
-                on_disk = std::fs::metadata(path)?.len();
+                on_disk = disk_len()?;
             }
             Ok(Self {
                 path: path.to_path_buf(),
@@ -619,7 +623,8 @@ impl<K: DiskType> VmDisk<K> {
     /// created up front by the fork path and inherit the backing disk's
     /// already-formatted filesystem.
     pub fn open_existing_with_format(path: &Path, format: DiskFormat) -> Result<Self> {
-        let metadata = std::fs::metadata(path)?;
+        // the disk itself: no link followed, no FIFO blocked on
+        let metadata = disk_utils::open_disk(path, false)?.metadata()?;
         Ok(Self {
             path: path.to_path_buf(),
             size_bytes: metadata.len(),

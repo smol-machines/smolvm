@@ -363,12 +363,18 @@ fn repair(denial: &Denial, uid: u32, gid: u32, groups: &[u32]) -> bool {
     let Ok(rel) = denial.blocked_at.strip_prefix(seen_root) else {
         return false;
     };
-    let target = disk_root.join(rel);
-    // Never follow a link: a repair must not reach outside the tree.
-    let Ok(meta) = std::fs::symlink_metadata(&target) else {
+    // Never follow a link: a repair must not reach outside the tree. The tree
+    // may be the machine's own (its pack layers), which a process running as
+    // its uid could change between a check and a chmod by path, so the target
+    // is reached from `disk_root` one name at a time without following a
+    // link, and checked and changed through that one descriptor.
+    let Some(target) = open_repair_target(disk_root, rel) else {
         return false;
     };
-    if meta.file_type().is_symlink() {
+    let Ok(meta) = target.metadata() else {
+        return false;
+    };
+    if !meta.is_dir() && !meta.is_file() {
         return false;
     }
     let is_dir = meta.is_dir();
@@ -386,11 +392,37 @@ fn repair(denial: &Denial, uid: u32, gid: u32, groups: &[u32]) -> bool {
         return false;
     };
     let bits = bits << class_shift(seen.uid(), seen.gid(), uid, gid, groups);
+    // The file's own mode, read from the descriptor it is set on: never one
+    // read from another file.
     let mode = meta.permissions().mode() & 0o7777;
     if bits == 0 || mode & bits == bits {
         return false;
     }
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode | bits)).is_ok()
+    target
+        .set_permissions(std::fs::Permissions::from_mode(mode | bits))
+        .is_ok()
+}
+
+/// Open `disk_root/rel` (a directory or file) to change its mode, every
+/// component below `disk_root` reached without following a link and the last
+/// opened without blocking on a FIFO. `None` when any is a link or missing.
+#[cfg(target_os = "linux")]
+fn open_repair_target(disk_root: &std::path::Path, rel: &std::path::Path) -> Option<std::fs::File> {
+    let names = rel
+        .components()
+        .map(|component| match component {
+            std::path::Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let Some((name, dirs)) = names.split_last() else {
+        return crate::nofollow::pin_dir(disk_root, &[], false)
+            .and_then(|root| root.open())
+            .ok();
+    };
+    crate::nofollow::pin_dir(disk_root, dirs, false)
+        .and_then(|dir| dir.open_file(name, false))
+        .ok()
 }
 
 /// [`requirements`] then [`check_and_repair`]: warn about optional paths,
@@ -414,6 +446,38 @@ pub fn ensure(config: &BootConfig, uid: u32, gid: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A repair never reaches through a link in the tree it repairs, on the
+    /// way or at the target: the file a link names keeps its mode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repair_targets_are_reached_without_following_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        std::fs::create_dir_all(tree.join("real")).unwrap();
+        std::fs::write(tree.join("real/file"), b"x").unwrap();
+        let host = temp.path().join("host");
+        std::fs::create_dir(&host).unwrap();
+        std::fs::write(host.join("file"), b"secret").unwrap();
+        std::fs::set_permissions(host.join("file"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        std::os::unix::fs::symlink(&host, tree.join("linked")).unwrap();
+        std::os::unix::fs::symlink(host.join("file"), tree.join("leaf")).unwrap();
+
+        assert!(open_repair_target(&tree, Path::new("real/file")).is_some());
+        assert!(open_repair_target(&tree, Path::new("linked/file")).is_none());
+        assert!(open_repair_target(&tree, Path::new("leaf")).is_none());
+        assert!(open_repair_target(&tree, Path::new("../host/file")).is_none());
+        assert_eq!(
+            std::fs::metadata(host.join("file"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
 
     #[test]
     fn repairs_add_read_and_search_but_never_write() {

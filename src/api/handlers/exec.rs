@@ -1334,7 +1334,7 @@ fn read_last_n_lines_bounded(
 ) -> std::io::Result<(Vec<(String, u64)>, u64)> {
     use std::collections::VecDeque;
 
-    let file = std::fs::File::open(path)?;
+    let mut file = open_log(path)?;
     let metadata = file.metadata()?;
     let file_len = metadata.len();
 
@@ -1343,11 +1343,19 @@ fn read_last_n_lines_bounded(
         return Ok((Vec::new(), file_len));
     }
 
-    let mut reader = BufReader::new(file);
+    // Only the end of a long log is scanned for its last lines: the machine's
+    // own process writes it and can make it as long as its disk allows.
+    let mut pos = file_len.saturating_sub(MAX_TAIL_SCAN);
+    file.seek(SeekFrom::Start(pos))?;
+    let mut reader = BufReader::new(std::io::Read::take(file, file_len - pos));
+    if pos > 0 {
+        // The scan starts mid-line: skip to the first whole one.
+        let mut skipped = Vec::new();
+        pos += reader.read_until(b'\n', &mut skipped)? as u64;
+    }
 
     // Use a ring buffer to keep only the last N lines in memory
     let mut ring: VecDeque<(String, u64)> = VecDeque::with_capacity(n + 1);
-    let mut pos = 0u64;
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -1371,6 +1379,17 @@ fn read_last_n_lines_bounded(
 
     Ok((ring.into_iter().collect(), pos))
 }
+
+/// Open a machine's log to read. It lives in the machine's data directory,
+/// which the machine's own user controls under per-VM uid isolation, so it
+/// is opened as [`crate::nofollow::open_read_file`] does: a link, FIFO or
+/// second name planted at its name is refused, never read through.
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    crate::nofollow::open_read_file(path)
+}
+
+/// How far from its end a log is scanned for its last lines (16 MiB).
+const MAX_TAIL_SCAN: u64 = 16 * BYTES_PER_MIB;
 
 /// Maximum bytes to read per poll cycle (64 KiB).
 /// Bounds memory usage per follower and prevents a single large write from
@@ -1397,7 +1416,7 @@ enum ReadAt {
 fn read_from_position(path: &std::path::Path, pos: u64) -> std::io::Result<ReadAt> {
     use std::io::Read as _;
 
-    let mut file = std::fs::File::open(path)?;
+    let mut file = open_log(path)?;
     let metadata = file.metadata()?;
     let file_len = metadata.len();
 
@@ -1740,6 +1759,48 @@ mod exec_stream_queue_tests {
 mod log_stream_tests {
     use super::*;
     use futures_util::StreamExt;
+
+    /// The log API never reads a machine's log through a link (to a root-only
+    /// file or another machine's), a FIFO or a second name.
+    #[cfg(unix)]
+    #[test]
+    fn logs_are_never_read_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, b"ROOT-ONLY\n").unwrap();
+        let log = dir.path().join("agent-console.log");
+        std::os::unix::fs::symlink(&secret, &log).unwrap();
+        assert!(read_last_n_lines_bounded(&log, 5).is_err());
+        assert!(read_from_position(&log, 0).is_err());
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(&log, b"one\ntwo\n").unwrap();
+        let (lines, end) = read_last_n_lines_bounded(&log, 1).unwrap();
+        assert_eq!(lines, vec![("two".to_string(), 8)]);
+        assert_eq!(end, 8);
+    }
+
+    /// A tail of a log longer than the scan window is its last lines, with
+    /// offsets into the whole file.
+    #[test]
+    fn a_long_logs_tail_is_read_from_its_end_with_true_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("workload.log");
+        let line = vec![b'x'; 1023];
+        let mut body = Vec::new();
+        while (body.len() as u64) < MAX_TAIL_SCAN + 4096 {
+            body.extend_from_slice(&line);
+            body.push(b'\n');
+        }
+        body.extend_from_slice(b"last\n");
+        std::fs::write(&log, &body).unwrap();
+        let (lines, end) = read_last_n_lines_bounded(&log, 2).unwrap();
+        assert_eq!(end, body.len() as u64);
+        assert_eq!(
+            lines.last().unwrap(),
+            &("last".to_string(), body.len() as u64)
+        );
+        assert_eq!(lines[0].1, body.len() as u64 - 5);
+    }
 
     #[tokio::test]
     async fn streamed_exec_keeps_split_utf8_intact_and_flushes_incomplete_output_before_exit() {

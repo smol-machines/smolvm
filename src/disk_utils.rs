@@ -259,10 +259,31 @@ pub(crate) fn open_disk(path: &Path, write: bool) -> std::io::Result<std::fs::Fi
     Ok(file)
 }
 
+/// Open `path` read-only to inspect it, never blocking on a FIFO put at the
+/// name, and only a regular file. Unlike [`open_disk`] a link at the name is
+/// followed: a backing a chain names by a linked path is still read.
+pub(crate) fn open_disk_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 /// A path another process (resize2fs, mkfs) can open to reach the file
 /// behind `file`, which was opened from `path`: this process's descriptor on
 /// Linux, so a name swapped since is never followed; elsewhere `path`.
-fn descriptor_path(file: &std::fs::File, path: &Path) -> std::path::PathBuf {
+pub(crate) fn descriptor_path(file: &std::fs::File, path: &Path) -> std::path::PathBuf {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -604,7 +625,7 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
             let _ = std::fs::remove_file(dst);
         }
         let reflink = (|| -> std::io::Result<()> {
-            let source = std::fs::File::open(src)?;
+            let source = open_copy_source(src)?;
             let destination = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -774,12 +795,32 @@ fn sparse_copy_windows(src: &Path, dst: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
+/// Open a copy's source to read: never blocking on a FIFO put at its name,
+/// and only a regular file. A caller whose source sits in a directory a VMM
+/// owns passes the descriptor path of a file it has already checked
+/// ([`descriptor_path`]), so no link at the name is followed either.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_copy_source(src: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let source = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(src)?;
+    if !source.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", src.display()),
+        ));
+    }
+    Ok(source)
+}
+
 /// Copy data extents without materializing holes, including across APFS volumes.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sparse_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
     use std::os::unix::{fs::MetadataExt, io::AsRawFd};
 
-    let mut source = std::fs::File::open(src)?;
+    let mut source = open_copy_source(src)?;
     let metadata = source.metadata()?;
     if !metadata.is_file() || metadata.len() > i64::MAX as u64 {
         return Err(std::io::Error::new(
@@ -956,6 +997,20 @@ mod tests {
     use super::*;
 
     use std::io::{Seek, SeekFrom, Write};
+
+    /// A copy whose source a VMM swapped for a FIFO fails at once instead of
+    /// blocking root's copy, and an inspected disk that is one is refused.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_fifo_source_never_blocks_a_copy_or_an_inspection() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("memory.bin");
+        let fifo = std::ffi::CString::new(src.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(clone_or_copy_file(&src, &dir.path().join("copy")).is_err());
+        assert!(open_disk_nonblocking(&src).is_err());
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

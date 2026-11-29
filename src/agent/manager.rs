@@ -71,7 +71,9 @@ impl BootProgress {
 }
 
 fn console_len(path: Option<&Path>) -> u64 {
-    path.and_then(|path| std::fs::metadata(path).ok())
+    // The log itself, never what a link the machine left at its name names.
+    path.and_then(|path| std::fs::symlink_metadata(path).ok())
+        .filter(|meta| meta.is_file())
         .map_or(0, |meta| meta.len())
 }
 
@@ -407,6 +409,9 @@ fn forkable_in_running_config(path: &Path) -> Option<bool> {
         .map(|config| config.forkable)
 }
 
+/// Most of a guest console log read into an error message: its tail.
+const MAX_CONSOLE_LOG_READ: u64 = 256 * 1024;
+
 /// Largest running configuration read back: mounts, ports and resources.
 const MAX_RUNNING_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -476,16 +481,70 @@ pub(crate) fn cleanup_dead_vm_runtime_at(
     db: &crate::db::SmolvmDb,
     runtime: &Path,
 ) -> Result<()> {
+    // What the VMM left running goes before anything of it is reclaimed.
+    sweep_machine_leftovers(name, db, runtime);
     #[cfg(target_os = "linux")]
     launcher::cleanup_cuda_ring_dir(runtime)
         .map_err(|error| Error::agent("clean CUDA ring directory", error.to_string()))?;
-    #[cfg(not(target_os = "linux"))]
-    let _ = name;
 
     if db.dependent_clones(name)?.is_empty() {
         crate::agent::fork::discard_retained_snapshots_at(db, name, &runtime.join("s"))?;
     }
     Ok(())
+}
+
+/// Kill what machine `name`'s VMM left behind, once that VMM is gone (its
+/// stop, a forced stop, a pause, its own exit, its deletion) and before a new
+/// one is launched for it: every process left in the machine's systemd scope,
+/// and, under per-VM uid isolation, every process running as the machine's
+/// uid when no other machine's VMM runs as it (a branch shares its source's
+/// uid). A process a compromised VMM forked would otherwise outlive the
+/// machine, keep its scope loaded so no later start or resume can adopt it,
+/// and act as the machine's user against its next boot. The machine's uid is
+/// its directory's owner, which only root sets
+/// ([`process::machine_dir_untrusted_owner`]); whether another machine's VMM
+/// runs as it is decided from the database's records, never a file the
+/// machine writes. Best effort: a failure is logged.
+pub(crate) fn sweep_machine_leftovers(name: &str, db: &crate::db::SmolvmDb, dir: &Path) {
+    if let Some(left) = crate::systemd_scope::scope_process_count(name).filter(|&n| n > 0) {
+        tracing::warn!(%name, processes = left, "killing processes left in the machine's scope after its VM exited");
+        if let Err(error) = crate::systemd_scope::kill_scope(name) {
+            tracing::warn!(%name, %error, "could not sweep the machine's scope");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(uid) =
+            process::machine_dir_untrusted_owner(dir).filter(|&uid| process::is_vm_uid(uid))
+        else {
+            return;
+        };
+        let shared = match db.list_vms() {
+            Ok(records) => records.iter().any(|(other, record)| {
+                other != name
+                    && record.pid.is_some_and(|pid| {
+                        process::is_our_process(pid, record.pid_start_time)
+                            && process::runs_only_as(pid, uid)
+                    })
+            }),
+            // unknown: leave the uid's processes alone rather than risk a live sibling
+            Err(error) => {
+                tracing::warn!(%name, %error, "could not list machines to sweep the machine's uid");
+                true
+            }
+        };
+        if shared {
+            return;
+        }
+        match process::kill_all_as_vm_uid(uid) {
+            Ok(()) => {}
+            Err(error) => {
+                tracing::warn!(%name, uid, %error, "could not sweep processes left running as the machine's uid")
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (db, dir);
 }
 
 /// Node-shared, content-addressed pack store: `<vm_cache_root>/_shared`. Each
@@ -515,30 +574,17 @@ thread_local! {
 /// a 20 GiB image that the guest has barely written to consumes only a few MiB.
 /// This is the gauge the control integrates over time for active-disk billing.
 /// `None` if the dir can't be read (machine gone / not yet created).
+///
+/// The directory belongs to the machine's own user under per-VM uid
+/// isolation, so it is walked as [`crate::nofollow::tree_blocks`] does: a
+/// directory swapped for a link is counted as the link, never entered.
 #[cfg(target_os = "linux")]
 pub fn disk_used_mb(name: &str) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    fn walk_blocks(dir: &Path) -> u64 {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return 0;
-        };
-        let mut total = 0u64;
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
-                total = total.saturating_add(walk_blocks(&entry.path()));
-            } else {
-                // st_blocks is in 512-byte units regardless of the fs block size.
-                total = total.saturating_add(meta.blocks().saturating_mul(512));
-            }
-        }
-        total
-    }
     let dir = vm_data_dir(name);
     if !dir.exists() {
         return None;
     }
-    Some(walk_blocks(&dir) / (1024 * 1024))
+    Some(crate::nofollow::tree_blocks(&dir) / (1024 * 1024))
 }
 
 /// macOS host has no VMs (dev stub) — no disk to measure.
@@ -553,7 +599,9 @@ pub fn disk_used_mb(_name: &str) -> Option<u64> {
 /// single source of truth for the format (no format is stored in the record).
 pub fn resolve_disk_image(dir: &Path, raw_filename: &str) -> (PathBuf, DiskFormat) {
     let qcow2 = dir.join(Path::new(raw_filename).with_extension("qcow2"));
-    if qcow2.exists() {
+    // The name itself, not what a link there names: the disk is opened
+    // without following one ([`crate::disk_grants`]).
+    if std::fs::symlink_metadata(&qcow2).is_ok() {
         (qcow2, DiskFormat::Qcow2)
     } else {
         (dir.join(raw_filename), DiskFormat::Raw)
@@ -616,12 +664,14 @@ fn read_shared_pack_pointer_in(
     shared_root: &std::path::Path,
 ) -> Option<PathBuf> {
     let pointer = shared_pack_pointer_path(layers_cache_dir);
-    let metadata = std::fs::symlink_metadata(&pointer).ok()?;
-    if !metadata.file_type().is_file() || metadata.len() > 4096 {
-        tracing::warn!(pointer = %pointer.display(), "shared pack pointer is not a small regular file; ignoring it");
-        return None;
-    }
-    let raw = std::fs::read_to_string(&pointer).ok()?;
+    let raw = match crate::nofollow::read_file(&pointer, 4096) {
+        Ok(raw) => String::from_utf8(raw).ok()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(pointer = %pointer.display(), %error, "shared pack pointer is not a small regular file; ignoring it");
+            return None;
+        }
+    };
     let named = PathBuf::from(raw.trim());
     let target = std::fs::symlink_metadata(&named).ok()?;
     let shared = named.canonicalize().ok()?;
@@ -929,32 +979,68 @@ fn send_live_request(
 }
 
 /// Connect to socket `socket` in machine `name`'s directory, refusing what is
-/// not the machine's own. The directory belongs to the machine's user under
-/// per-VM uid isolation, and what is sent over these sockets (credential
-/// values, trust bundles) is for that machine only, so the socket must be one
-/// under its own single name there, owned and served by the machine's user,
-/// this user or root ([`crate::nofollow::socket`], [`peer_may_serve`]). On
-/// Linux the connect goes to the very inode checked, through `/proc/self/fd`
-/// (which also keeps a long path within `sun_path`). Elsewhere the listener's
-/// bound path must be the machine's own; a long path bound through a
-/// temporary alias since removed is instead checked to name the same socket
-/// file after connecting as before.
+/// not the machine's own ([`connect_socket_in`]). What is sent over these
+/// sockets (credential values, trust bundles) is for that machine only.
 pub(crate) fn connect_machine_socket(
     name: &str,
     socket: &str,
     timeout: Duration,
 ) -> std::result::Result<crate::platform::uds::UdsStream, String> {
-    let dir = vm_data_dir(name);
+    connect_socket_in(&vm_data_dir(name), socket, timeout).map_err(|refusal| match refusal {
+        SocketRefusal::Unreachable(e) => {
+            format!("{e}; a machine started before live changes were supported needs a restart")
+        }
+        SocketRefusal::Refused(reason) => reason,
+    })
+}
+
+/// Why [`connect_socket_in`] did not connect.
+#[derive(Debug)]
+pub(crate) enum SocketRefusal {
+    /// Nothing serves the socket: it is missing, or nothing listens on it.
+    Unreachable(std::io::Error),
+    /// Something is there, but it is not the directory's own socket: a link,
+    /// a second name for a socket elsewhere, or a socket another user serves.
+    Refused(String),
+}
+
+impl std::fmt::Display for SocketRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SocketRefusal::Unreachable(e) => write!(f, "{e}"),
+            SocketRefusal::Refused(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
+/// Connect to socket `socket` in directory `dir` (a machine's directory, its
+/// trusted path), refusing what is not the directory's own. The directory
+/// belongs to the machine's user under per-VM uid isolation, and a process
+/// running as that user could leave a link to another machine's socket at the
+/// name, so the socket must be one under its own single name there, owned and
+/// served by the directory's owner, this user or root
+/// ([`crate::nofollow::socket`], [`peer_may_serve`]). On Linux the connect goes
+/// to the very inode checked, through `/proc/self/fd` (which also keeps a long
+/// path within `sun_path`). On macOS the listener's bound path must be the
+/// machine's own; a long path bound through a temporary alias since removed is
+/// instead checked to name the same socket file after connecting as before.
+/// Every connection to a machine's guest agent goes through here
+/// ([`crate::agent::AgentClient`]), as do its live-change sockets.
+pub(crate) fn connect_socket_in(
+    dir: &Path,
+    socket: &str,
+    timeout: Duration,
+) -> std::result::Result<crate::platform::uds::UdsStream, SocketRefusal> {
     let path = dir.join(socket);
-    let restart = |e: std::io::Error| {
-        format!("{e}; a machine started before live changes were supported needs a restart")
-    };
     #[cfg(unix)]
     {
-        let refused = |e: std::io::Error| format!("{}: {e}", path.display());
-        let found = match crate::nofollow::socket(&dir, socket) {
+        let refused =
+            |e: std::io::Error| SocketRefusal::Refused(format!("{}: {e}", path.display()));
+        let found = match crate::nofollow::socket(dir, socket) {
             Ok(found) => found,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(restart(e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SocketRefusal::Unreachable(e))
+            }
             Err(e) => return Err(refused(e)),
         };
         let pinned = found.pinned_path();
@@ -962,16 +1048,16 @@ pub(crate) fn connect_machine_socket(
             pinned.as_deref().unwrap_or(&path),
             timeout,
         )
-        .map_err(restart)?;
+        .map_err(SocketRefusal::Unreachable)?;
         let peer = stream.peer_uid().map_err(refused)?;
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
         if !peer_may_serve(peer, found.dir_owner, me) {
-            return Err(format!(
+            return Err(SocketRefusal::Refused(format!(
                 "{} is served by uid {peer}, not by the machine's own process (uid {})",
                 path.display(),
                 found.dir_owner
-            ));
+            )));
         }
         if pinned.is_none() {
             match stream.peer_path().map_err(refused)? {
@@ -980,24 +1066,28 @@ pub(crate) fn connect_machine_socket(
                     if bound.file_name() == path.file_name()
                         && bound.parent().is_some_and(|alias| !alias.exists()) =>
                 {
-                    let again = crate::nofollow::socket(&dir, socket).map_err(refused)?;
+                    let again = crate::nofollow::socket(dir, socket).map_err(refused)?;
                     if again.id != found.id {
-                        return Err(format!("{} changed while connecting", path.display()));
+                        return Err(SocketRefusal::Refused(format!(
+                            "{} changed while connecting",
+                            path.display()
+                        )));
                     }
                 }
                 bound => {
-                    return Err(format!(
+                    return Err(SocketRefusal::Refused(format!(
                         "{} reached a socket bound at {}, not the machine's own",
                         path.display(),
                         bound.map_or("no path".into(), |b| b.display().to_string())
-                    ))
+                    )))
                 }
             }
         }
         Ok(stream)
     }
     #[cfg(not(unix))]
-    crate::platform::uds::UdsStream::connect_timeout(&path, timeout).map_err(restart)
+    crate::platform::uds::UdsStream::connect_timeout(&path, timeout)
+        .map_err(SocketRefusal::Unreachable)
 }
 
 /// Whether a socket bound at `bound` is the one at `ours`: the same name in
@@ -1073,7 +1163,9 @@ pub fn read_egress_denials(name: &str, limit: usize) -> Vec<EgressDenial> {
 /// whole read. A window that starts mid-file drops its first, partial line.
 pub fn read_log_tail(path: &std::path::Path, max_bytes: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
+    // In the machine's directory, written by its VMM: never through a link
+    // or blocking on a FIFO ([`crate::nofollow::open_read_file`]).
+    let mut file = crate::nofollow::open_read_file(path).ok()?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let start = len.saturating_sub(max_bytes);
     if start > 0 {
@@ -1164,9 +1256,11 @@ const EGRESS_SIGNALS_REPORTED: usize = 50;
 /// the same value mediated egress decisions carry as `machineId`, or `None`
 /// when the machine was not launched with mediated egress.
 pub fn read_mediation_machine_id(name: &str) -> Option<String> {
-    let bytes =
-        std::fs::read(vm_data_dir(name).join(crate::agent::launcher::MEDIATED_IDENTITY_FILE))
-            .ok()?;
+    let bytes = crate::nofollow::read_file(
+        &vm_data_dir(name).join(crate::agent::launcher::MEDIATED_IDENTITY_FILE),
+        16,
+    )
+    .ok()?;
     let id: [u8; 16] = bytes.try_into().ok()?;
     Some(id.iter().map(|byte| format!("{byte:02x}")).collect())
 }
@@ -1408,7 +1502,7 @@ pub fn read_egress_flows(name: &str, running: bool) -> Option<EgressFlowSummary>
     if !running {
         return None;
     }
-    let text = std::fs::read_to_string(egress_flows_file(name)).ok()?;
+    let text = read_sample_file(&egress_flows_file(name))?;
     parse_egress_flows(&text, std::time::SystemTime::now())
 }
 
@@ -1590,7 +1684,7 @@ pub fn read_guest_pressure(name: &str, running: bool) -> Option<GuestPressure> {
     if !running {
         return None;
     }
-    let text = std::fs::read_to_string(pressure_file(name)).ok()?;
+    let text = read_sample_file(&pressure_file(name))?;
     parse_guest_pressure(&text, std::time::SystemTime::now())
 }
 
@@ -1728,7 +1822,19 @@ pub fn read_egress_telemetry(name: &str) -> Option<u64> {
 }
 
 fn read_egress_telemetry_at(path: &Path) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    read_sample_file(path)?.trim().parse().ok()
+}
+
+/// Largest sample file the VM subprocess writes into its machine's directory
+/// that serve reads back (`egress`, `egress-flows`, `pressure`).
+const MAX_SAMPLE_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Read a sample file the VM subprocess wrote into its machine's directory.
+/// That directory is the VMM's user's, so the file is read as
+/// [`crate::nofollow::read_file`] does: never through a link, never blocking on
+/// a FIFO, never past [`MAX_SAMPLE_FILE_BYTES`].
+fn read_sample_file(path: &Path) -> Option<String> {
+    String::from_utf8(crate::nofollow::read_file(path, MAX_SAMPLE_FILE_BYTES).ok()?).ok()
 }
 
 /// Cache root: `<cache_dir>/smolvm/vms/`.
@@ -1904,11 +2010,18 @@ pub fn observe_vm_dir(name: &str) -> std::io::Result<PathBuf> {
 /// Lower-level form of [`ensure_vm_dir`] that operates on an explicit
 /// directory path. Factored out for testability — callers in production
 /// should use [`ensure_vm_dir`].
+///
+/// The directory belongs to the machine's own user under per-VM uid
+/// isolation, so its `name` is read and written as [`crate::nofollow`] does:
+/// a link, FIFO or second name planted there is refused, never read through
+/// (into an error message) or created through, and a read is capped.
 pub fn ensure_vm_dir_at(dir: &std::path::Path, name: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
 
     let name_file = dir.join("name");
-    match std::fs::read_to_string(&name_file) {
+    match crate::nofollow::read_file(&name_file, MAX_NAME_FILE_BYTES)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    {
         Ok(existing) if existing == name => {
             // Already committed — no-op.
         }
@@ -1930,12 +2043,23 @@ pub fn ensure_vm_dir_at(dir: &std::path::Path, name: &str) -> std::io::Result<Pa
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // First time — write the binding. Done once, never overwritten.
-            std::fs::write(&name_file, name.as_bytes())?;
+            crate::nofollow::replace_file(&name_file, name.as_bytes(), 0o644)?;
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "machine directory {} has an unreadable name file: {e}",
+                    dir.display()
+                ),
+            ))
+        }
     }
     Ok(dir.to_path_buf())
 }
+
+/// Largest `name` file read back: a machine name, with room to spare.
+const MAX_NAME_FILE_BYTES: u64 = 64 * 1024;
 
 /// Agent VM manager.
 ///
@@ -2733,10 +2857,23 @@ impl AgentManager {
     /// The guest console's contents, when the file exists and has anything in
     /// it. Read at failure time: the file lives only as long as the VM
     /// directory, which an ephemeral run removes on the way out.
+    ///
+    /// The file is in the machine's directory, which the machine's own user
+    /// may control: it is read without following a link, and only its last
+    /// [`MAX_CONSOLE_LOG_READ`] bytes, as much as an error message carries.
     fn read_console_log(&self) -> Option<String> {
-        std::fs::read_to_string(self.console_log.as_deref()?)
+        crate::nofollow::read_file_tail(self.console_log.as_deref()?, MAX_CONSOLE_LOG_READ)
             .ok()
-            .map(|content| content.trim().to_string())
+            .map(|content| String::from_utf8_lossy(&content).trim().to_string())
+            .filter(|content| !content.is_empty())
+    }
+
+    /// The boot process's startup log, as [`Self::read_console_log`] reads
+    /// the console: no link followed, its tail only.
+    fn read_startup_log(&self) -> Option<String> {
+        crate::nofollow::read_file_tail(&self.startup_error_log, MAX_CONSOLE_LOG_READ)
+            .ok()
+            .map(|content| String::from_utf8_lossy(&content).trim().to_string())
             .filter(|content| !content.is_empty())
     }
 
@@ -2865,12 +3002,10 @@ impl AgentManager {
     }
 
     /// Read PID and start time from the PID file.
+    ///
+    /// The machine's own user may rewrite it: [`process::read_machine_pid_file`].
     fn read_pid_file_with_start_time(&self) -> Option<(i32, Option<u64>)> {
-        let content = std::fs::read_to_string(&self.pid_file).ok()?;
-        let mut lines = content.lines();
-        let pid = lines.next()?.trim().parse::<i32>().ok()?;
-        let start_time = lines.next().and_then(|s| s.trim().parse::<u64>().ok());
-        Some((pid, start_time))
+        process::read_machine_pid_file(&self.pid_file)
     }
 
     /// Save the running VM config to disk so future CLI invocations can
@@ -2937,10 +3072,13 @@ impl AgentManager {
         if exit_code.is_none() && process::is_alive(pid) {
             return None;
         }
-        let log = std::fs::read_to_string(&self.startup_error_log).ok();
-        let log = log.as_deref().map(str::trim).filter(|l| !l.is_empty());
+        let log = self.read_startup_log();
         let console = self.read_console_log();
-        Some(boot_failure_reason(exit_code, log, console.as_deref()))
+        Some(boot_failure_reason(
+            exit_code,
+            log.as_deref(),
+            console.as_deref(),
+        ))
     }
 
     /// The PID of the VM process this manager spawned, once it has.
@@ -3521,11 +3659,9 @@ impl AgentManager {
         #[cfg(unix)]
         let lock_handle = {
             use std::os::unix::io::AsRawFd;
-            let lock_file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&self.vm_lock)
+            // In the machine's directory: never created or opened through a
+            // link the machine's own user left there ([`crate::nofollow`]).
+            let lock_file = crate::nofollow::lock_file(&self.vm_lock)
                 .map_err(|e| Error::agent("acquire VM lock", e.to_string()))?;
             let ret = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if ret != 0 {
@@ -3545,6 +3681,13 @@ impl AgentManager {
         // that lock while its VMM survives. Failed agent reconnect must not
         // authorize opening the surviving process's disks a second time.
         self.verify_no_persisted_process()?;
+        // No VMM of this machine runs: what an earlier one left behind goes
+        // before a new one is launched and its scope adopted.
+        if let (Some(name), Some(dir)) = (self.name(), self.vsock_socket.parent()) {
+            if let Ok(db) = crate::db::SmolvmDb::open() {
+                sweep_machine_leftovers(name, &db, dir);
+            }
+        }
 
         // Check and update state
         {
@@ -3683,7 +3826,9 @@ impl AgentManager {
             Some(start) => format!("{pid}\n{start}"),
             None => pid.to_string(),
         };
-        if let Err(error) = std::fs::write(&self.pid_file, identity) {
+        if let Err(error) =
+            crate::nofollow::replace_file(&self.pid_file, identity.as_bytes(), 0o644)
+        {
             tracing::warn!(pid, %error, "could not persist failed launch identity; retaining child handle");
         }
         process::stop_vm_process(pid, Duration::ZERO, process::VM_SIGKILL_TIMEOUT)?;
@@ -3722,7 +3867,8 @@ impl AgentManager {
             Some(t) => format!("{}\n{}", child_pid, t),
             None => child_pid.to_string(),
         };
-        if let Err(e) = std::fs::write(&self.pid_file, pid_content) {
+        if let Err(e) = crate::nofollow::replace_file(&self.pid_file, pid_content.as_bytes(), 0o644)
+        {
             tracing::warn!(error = %e, "failed to write PID file");
         }
 
@@ -3931,7 +4077,7 @@ impl AgentManager {
                     if let Some(parent) = record.golden.as_deref() {
                         let path = vm_data_dir(parent)
                             .join(crate::agent::launcher::MEDIATED_IDENTITY_FILE);
-                        let bytes = std::fs::read(&path).map_err(|error| {
+                        let bytes = crate::nofollow::read_file(&path, 16).map_err(|error| {
                             Error::config(
                                 "mediated egress",
                                 format!("branch source identity unavailable: {error}"),
@@ -4335,11 +4481,18 @@ impl AgentManager {
                         e.to_string(),
                     )
                 })?;
+                // Kept from the machine's user: the read-only restore input,
+                // and the host's own ssh identity for the machine (host and
+                // client keys only this host uses; it refuses them once they
+                // belong to anyone else).
                 crate::process::chown_tree_except(
                     d,
                     uid,
                     gid,
-                    Some(&d.join(crate::portable_checkpoint::READONLY_INPUT_DIR)),
+                    &[
+                        &d.join(crate::portable_checkpoint::READONLY_INPUT_DIR),
+                        &d.join("ssh"),
+                    ],
                 )
                 .map_err(|e| Error::agent("chown vm data dir for uid drop", e.to_string()))?;
                 #[cfg(target_os = "linux")]
@@ -4626,10 +4779,8 @@ impl AgentManager {
             };
             let sink = |path: &Option<std::path::PathBuf>| -> std::process::Stdio {
                 match path {
-                    Some(path) => std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
+                    // in the machine's directory: never through a link there
+                    Some(path) => crate::process::open_append_log(path)
                         .map(std::process::Stdio::from)
                         .unwrap_or_else(|_| std::process::Stdio::null()),
                     None if boot_debug => std::process::Stdio::inherit(),
@@ -5502,7 +5653,15 @@ impl AgentManager {
             ("storage", self.storage_disk.path()),
             ("overlay", self.overlay_disk.path()),
         ] {
-            if let Ok(file) = std::fs::File::open(path) {
+            // the disk itself, never what a link left at its name names
+            if let Ok(file) = crate::nofollow::open_file(path, false)
+                .and_then(|file| file.metadata().map(|meta| (file, meta.is_file())))
+                .and_then(|(file, regular)| {
+                    regular
+                        .then_some(file)
+                        .ok_or_else(|| std::io::Error::other("not a regular file"))
+                })
+            {
                 if file.sync_all().is_ok() {
                     tracing::debug!("{} disk synced to host", label);
                 }
@@ -5572,10 +5731,7 @@ impl AgentManager {
                     if let Some(ref mut child) = inner.child {
                         if !child.is_running() {
                             let exit_code = child.exit_code();
-                            let log = std::fs::read_to_string(&self.startup_error_log)
-                                .ok()
-                                .map(|content| content.trim().to_string())
-                                .filter(|content| !content.is_empty());
+                            let log = self.read_startup_log();
                             let console = self.read_console_log();
                             return Err(Error::agent(
                                 "monitor agent",
@@ -5654,10 +5810,7 @@ impl AgentManager {
                 if let Some(ref mut child) = inner.child {
                     if !child.is_running() {
                         let exit_code = child.exit_code();
-                        let log = std::fs::read_to_string(&self.startup_error_log)
-                            .ok()
-                            .map(|content| content.trim().to_string())
-                            .filter(|content| !content.is_empty());
+                        let log = self.read_startup_log();
                         let console = self.read_console_log();
                         return Err(Error::agent(
                             "monitor agent",
@@ -7291,6 +7444,90 @@ mod tests {
         assert_eq!(
             before, after,
             "name file must not be rewritten on repeat calls"
+        );
+    }
+
+    /// A `name` swapped for a link is never read into an error nor written
+    /// through, and a FIFO there never blocks.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_vm_dir_never_follows_a_link_at_the_name_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("abc123");
+        ensure_vm_dir_at(&dir, "my-vm").unwrap();
+        let secret = tmp.path().join("secret");
+        std::fs::write(&secret, b"ROOT-ONLY").unwrap();
+        std::fs::remove_file(dir.join("name")).unwrap();
+        std::os::unix::fs::symlink(&secret, dir.join("name")).unwrap();
+        let err = ensure_vm_dir_at(&dir, "my-vm").unwrap_err().to_string();
+        assert!(!err.contains("ROOT-ONLY"), "{err}");
+
+        let made = tmp.path().join("made-by-root");
+        std::fs::remove_file(dir.join("name")).unwrap();
+        std::os::unix::fs::symlink(&made, dir.join("name")).unwrap();
+        assert!(ensure_vm_dir_at(&dir, "my-vm").is_err());
+        assert!(!made.exists(), "a dangling link's target is never created");
+
+        std::fs::remove_file(dir.join("name")).unwrap();
+        let fifo = std::ffi::CString::new(dir.join("name").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(
+            ensure_vm_dir_at(&dir, "my-vm").is_err(),
+            "refused, not blocked"
+        );
+    }
+
+    /// A machine's socket is connected only as the directory's own: a link
+    /// there to another machine's socket is refused, the real one served.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_machines_socket_is_never_connected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let _listener = crate::platform::uds::UdsListener::bind(b.join("agent.sock")).unwrap();
+        assert!(connect_socket_in(&b, "agent.sock", Duration::from_secs(1)).is_ok());
+        std::os::unix::fs::symlink(b.join("agent.sock"), a.join("agent.sock")).unwrap();
+        match connect_socket_in(&a, "agent.sock", Duration::from_secs(1)) {
+            Err(SocketRefusal::Refused(reason)) => {
+                assert!(reason.contains("not a socket"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // every agent client connects the same way
+        assert!(crate::agent::AgentClient::connect(a.join("agent.sock")).is_err());
+        match connect_socket_in(&a, "missing.sock", Duration::from_secs(1)) {
+            Err(SocketRefusal::Unreachable(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound)
+            }
+            other => panic!("expected unreachable, got {other:?}"),
+        }
+    }
+
+    /// The machine's sample files are never read through a link or a FIFO.
+    #[cfg(unix)]
+    #[test]
+    fn sample_files_are_read_without_links_or_fifos() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("egress"), b"42\n").unwrap();
+        assert_eq!(
+            read_egress_telemetry_at(&tmp.path().join("egress")),
+            Some(42)
+        );
+        std::fs::write(tmp.path().join("secret"), b"7\n").unwrap();
+        std::fs::remove_file(tmp.path().join("egress")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("secret"), tmp.path().join("egress")).unwrap();
+        assert_eq!(read_egress_telemetry_at(&tmp.path().join("egress")), None);
+        let fifo = std::ffi::CString::new(tmp.path().join("pressure").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_sample_file(&tmp.path().join("pressure")),
+            None,
+            "refused, not blocked"
         );
     }
 

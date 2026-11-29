@@ -1395,7 +1395,7 @@ fn materialize_bind_mounts(
         return Ok(serde_json::to_string(&spec).unwrap_or_else(|_| spec_json.to_string()));
     };
 
-    let mounts_dir = share_dir.join(id).join("mounts");
+    let mut mounts_dir: Option<MountsDir> = None;
     let mut n = 0usize;
     for m in mounts.iter_mut() {
         let mtype = m.get("type").and_then(|t| t.as_str()).unwrap_or_default();
@@ -1424,8 +1424,17 @@ fn materialize_bind_mounts(
             continue;
         }
 
-        prepare_mounts_dir(&mounts_dir, owner)?;
-        let dst = mounts_dir.join(n.to_string());
+        if mounts_dir.is_none() {
+            mounts_dir = Some(MountsDir::prepare(share_dir, id, owner)?);
+        }
+        let mounts = mounts_dir.as_ref().expect("prepared above");
+        // The copy is made, and its owner and modes fixed, in a staging
+        // directory only root can enter, then renamed into `mounts/` whole:
+        // `mounts/` belongs to the sandbox's uid, whose VMM could otherwise
+        // plant a link where `cp`, `chown` or `chmod` is about to write and
+        // turn root's copy into a write anywhere on the host.
+        let staging = mounts.staging()?;
+        let dst = staging.path.join("copy");
         // `cp -aT` makes `dst` a copy of `source` (file or dir), preserving
         // modes/owners/symlinks; reflink keeps it cheap on the same fs.
         let status = std::process::Command::new("cp")
@@ -1460,6 +1469,7 @@ fn materialize_bind_mounts(
                 return Err(format!("chmod mount {source}: exited {status}"));
             }
         }
+        mounts.install(&staging, &n.to_string())?;
 
         m["source"] = serde_json::Value::String(format!("{POD_SHARE_GUEST_MOUNT}/{id}/mounts/{n}"));
         n += 1;
@@ -1468,17 +1478,177 @@ fn materialize_bind_mounts(
     serde_json::to_string(&spec).map_err(|e| format!("reserialize spec: {e}"))
 }
 
-/// The directory a container's volume copies live in: readable only by the
-/// VMM that serves them (the sandbox's uid, or root when it keeps root).
-fn prepare_mounts_dir(dir: &Path, owner: Option<(u32, u32)>) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    if let Some((uid, gid)) = owner {
-        std::os::unix::fs::chown(dir, Some(uid), Some(gid))
-            .map_err(|e| format!("chown {}: {e}", dir.display()))?;
+/// The directory a container's volume copies live in (`<share>/<id>/mounts`):
+/// readable only by the VMM that serves them (the sandbox's uid, or root when
+/// it keeps root). It is held open, reached from the share without following
+/// a link, and its owner and mode are set through that descriptor: the
+/// sandbox's VMM can write `<id>/` and could swap a name there for a link.
+struct MountsDir {
+    fd: std::os::fd::OwnedFd,
+}
+
+/// A staging directory beside the copies, private to root, held open.
+struct Staging {
+    fd: std::os::fd::OwnedFd,
+    name: std::ffi::CString,
+    /// The held directory itself (`/proc/<pid>/fd/N`), for `cp`, `chown` and
+    /// `chmod` to work in whatever is renamed around it meanwhile.
+    path: std::path::PathBuf,
+}
+
+impl MountsDir {
+    fn prepare(share_dir: &Path, id: &str, owner: Option<(u32, u32)>) -> Result<Self, String> {
+        use std::os::fd::AsRawFd;
+        std::fs::create_dir_all(share_dir)
+            .map_err(|e| format!("mkdir {}: {e}", share_dir.display()))?;
+        let share = std::fs::File::open(share_dir)
+            .map_err(|e| format!("open {}: {e}", share_dir.display()))?;
+        let share = std::os::fd::OwnedFd::from(share);
+        let container = open_or_make_dir(&share, id, 0o755)
+            .map_err(|e| format!("open {}/{id}: {e}", share_dir.display()))?;
+        let fd = open_or_make_dir(&container, "mounts", 0o700)
+            .map_err(|e| format!("open {}/{id}/mounts: {e}", share_dir.display()))?;
+        if let Some((uid, gid)) = owner {
+            // SAFETY: a live descriptor.
+            if unsafe { nix::libc::fchown(fd.as_raw_fd(), uid, gid) } != 0 {
+                return Err(format!("chown mounts: {}", std::io::Error::last_os_error()));
+            }
+        }
+        // SAFETY: a live descriptor.
+        if unsafe { nix::libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+            return Err(format!("chmod mounts: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Self { fd })
     }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("chmod {}: {e}", dir.display()))
+
+    /// A new staging directory in `mounts/`, root's and mode 0700, so nobody
+    /// else can enter it while root fills it.
+    fn staging(&self) -> Result<Staging, String> {
+        use std::os::fd::AsRawFd;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!(
+            ".staging-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let c_name = std::ffi::CString::new(name.clone()).map_err(|e| e.to_string())?;
+        // SAFETY: a live directory descriptor and a NUL-terminated name.
+        if unsafe { nix::libc::mkdirat(self.fd.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
+            return Err(format!("mkdir {name}: {}", std::io::Error::last_os_error()));
+        }
+        let fd = open_dir_at(&self.fd, &c_name).map_err(|e| format!("open {name}: {e}"))?;
+        // whatever is at the name now, only root may enter it
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::File::from(fd.try_clone().map_err(|e| e.to_string())?)
+            .metadata()
+            .map_err(|e| e.to_string())?;
+        // SAFETY: geteuid has no preconditions.
+        if meta.uid() != unsafe { nix::libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err(format!("staging directory {name} is not private"));
+        }
+        // Named through this process's pid, not `self`: `cp`, `chown` and
+        // `chmod` resolve it in their own processes.
+        let path = std::path::PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            fd.as_raw_fd()
+        ));
+        Ok(Staging {
+            fd,
+            name: c_name,
+            path,
+        })
+    }
+
+    /// Move the finished copy out of `staging` to `name` in `mounts/`,
+    /// replacing whatever an earlier attempt left there, and drop the staging
+    /// directory.
+    fn install(&self, staging: &Staging, name: &str) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        let target = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+        let mounts = std::path::PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()));
+        match std::fs::symlink_metadata(mounts.join(name)) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(mounts.join(name)),
+            Ok(_) => std::fs::remove_file(mounts.join(name)),
+            Err(_) => Ok(()),
+        }
+        .map_err(|e| format!("remove old mount copy {name}: {e}"))?;
+        // SAFETY: live directory descriptors and NUL-terminated names.
+        let renamed = unsafe {
+            nix::libc::renameat(
+                staging.fd.as_raw_fd(),
+                c"copy".as_ptr(),
+                self.fd.as_raw_fd(),
+                target.as_ptr(),
+            )
+        };
+        let error = (renamed != 0).then(std::io::Error::last_os_error);
+        let _ = std::fs::remove_dir_all(&staging.path);
+        // SAFETY: a live directory descriptor and a NUL-terminated name.
+        unsafe {
+            nix::libc::unlinkat(
+                self.fd.as_raw_fd(),
+                staging.name.as_ptr(),
+                nix::libc::AT_REMOVEDIR,
+            )
+        };
+        match error {
+            Some(e) => Err(format!("install mount copy {name}: {e}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Open directory `name` in `dir` without following a link.
+fn open_dir_at(
+    dir: &std::os::fd::OwnedFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: a live directory descriptor and a NUL-terminated name.
+    let fd = unsafe {
+        nix::libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            nix::libc::O_RDONLY
+                | nix::libc::O_DIRECTORY
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a descriptor just returned, owned from here.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// Open directory `name` in `dir` without following a link, making it
+/// (mode `mode`) when missing.
+fn open_or_make_dir(
+    dir: &std::os::fd::OwnedFd,
+    name: &str,
+    mode: u32,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsRawFd;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let c_name = std::ffi::CString::new(name)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    match open_dir_at(dir, &c_name) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // SAFETY: a live directory descriptor and a NUL-terminated name.
+            if unsafe { nix::libc::mkdirat(dir.as_raw_fd(), c_name.as_ptr(), mode) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+            }
+            open_dir_at(dir, &c_name)
+        }
+        opened => opened,
+    }
 }
 
 /// Build a cgroups v1 `Metrics` message (the format containerd's CRI decodes for
@@ -1794,6 +1964,59 @@ mod tests {
 
     // A Secret volume kubelet keeps root-only must not become readable to
     // every local user once copied into the pod share.
+    /// Links the sandbox's VMM leaves in the share are never written,
+    /// chowned or chmodded through: not at `mounts/`, not at a copy's name.
+    #[test]
+    fn volume_copies_never_go_through_a_link_in_the_share() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("volume");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("data"), b"volume").unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"host").unwrap();
+        let spec = serde_json::json!({
+            "mounts": [{
+                "destination": "/data",
+                "type": "bind",
+                "source": source.to_str().unwrap(),
+                "options": ["rbind"],
+            }],
+        })
+        .to_string();
+        let me = std::fs::metadata(root.path()).unwrap();
+        let owner = (me.uid(), me.gid());
+
+        // `mounts` itself a link: refused, nothing written where it points
+        let share = root.path().join("share-a");
+        std::fs::create_dir_all(share.join("ctr")).unwrap();
+        std::os::unix::fs::symlink(&outside, share.join("ctr/mounts")).unwrap();
+        assert!(materialize_bind_mounts(&spec, &share, "ctr", Some(owner), None, None).is_err());
+        let mut names: Vec<_> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["keep"]);
+
+        // a copy's name planted as a link: replaced, never followed
+        let share = root.path().join("share-b");
+        std::fs::create_dir_all(share.join("ctr/mounts")).unwrap();
+        std::os::unix::fs::symlink(&outside, share.join("ctr/mounts/0")).unwrap();
+        materialize_bind_mounts(&spec, &share, "ctr", Some(owner), None, None).unwrap();
+        assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"host");
+        assert!(!outside.join("data").exists());
+        let copy = share.join("ctr/mounts/0");
+        assert!(std::fs::symlink_metadata(&copy).unwrap().is_dir());
+        assert_eq!(std::fs::read(copy.join("data")).unwrap(), b"volume");
+        let left: Vec<_> = std::fs::read_dir(share.join("ctr/mounts"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["0"], "no staging directory left behind");
+    }
+
     #[test]
     fn volume_copies_stay_private_to_the_vmm() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

@@ -553,20 +553,57 @@ pub struct EgressPolicy {
     decision_log: Option<Arc<DecisionLog>>,
 }
 
+/// Open an audit file in a machine's directory to append to, creating it
+/// readable and writable by its owner only (whatever the umask): never through
+/// a link left at its name, never blocking on a FIFO there, and only a regular
+/// file with one name. The directory is the machine's own user's, and the host
+/// reads these files back as root.
+fn open_audit_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(std::io::Error::other(format!(
+                "{} is not a regular audit file",
+                path.display()
+            )));
+        }
+        // an older file created world-writable is narrowed to its owner
+        if metadata.mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    if !metadata.is_file() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a regular audit file",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
 /// Append one timestamped line to an audit file, rotating it once past 8 MiB
 /// (`.1` suffix) so a workload repeating an event at packet rate can't fill the
 /// host disk.
 fn append_audit_line(path: &std::path::Path, message: &str) {
     const ROTATE_BYTES: u64 = 8 * 1024 * 1024;
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > ROTATE_BYTES) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.len() > ROTATE_BYTES) {
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
     use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    if let Ok(mut file) = open_audit_file(path) {
         let _ = writeln!(
             file,
             "{}",
@@ -892,7 +929,8 @@ impl EgressPolicy {
             .lock()
             .map_err(|_| std::io::Error::other("mediated egress audit lock is poisoned"))?;
         const ROTATE_BYTES: u64 = 8 * 1024 * 1024;
-        if std::fs::metadata(&log.path).is_ok_and(|metadata| metadata.len() >= ROTATE_BYTES) {
+        if std::fs::symlink_metadata(&log.path).is_ok_and(|metadata| metadata.len() >= ROTATE_BYTES)
+        {
             std::fs::rename(&log.path, log.path.with_extension("jsonl.1"))?;
         }
         let hex_id = |bytes: &[u8; 16]| {
@@ -915,10 +953,7 @@ impl EgressPolicy {
             "reason": reason,
         });
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log.path)?;
+        let mut file = open_audit_file(&log.path)?;
         serde_json::to_writer(&mut file, &event)?;
         file.write_all(b"\n")
     }
@@ -1183,6 +1218,31 @@ impl EgressPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit files are made owner-only, never appended through a link, and
+    /// an old world-writable one is narrowed.
+    #[cfg(unix)]
+    #[test]
+    fn audit_files_are_owner_only_and_never_written_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(crate::EGRESS_DENIALS_LOG);
+        append_audit_line(&log, "egress policy denied connect to 1.2.3.4:80");
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o666)).unwrap();
+        append_audit_line(&log, "again");
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&victim, &log).unwrap();
+        append_audit_line(&log, "through the link");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+    }
 
     #[test]
     fn the_clouds_ipv6_metadata_endpoints_are_floored_in_every_mode() {

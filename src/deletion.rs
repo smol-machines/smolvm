@@ -101,6 +101,7 @@ pub(crate) fn remove_owned_data_and_record(
     remove_data_dir(name, runtime)?;
     crate::credentials::remove_bindings_lock(runtime);
     crate::portable_checkpoint::remove_paused_layers(runtime)?;
+    crate::portable_checkpoint::remove_pause_artifacts(runtime)?;
     // A pause's resume inputs kept beside the data directory go with it.
     if let Err(error) = crate::portable_checkpoint::remove_paused_resume(runtime) {
         tracing::warn!(machine = name, %error, "could not remove kept resume inputs");

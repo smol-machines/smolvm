@@ -1526,6 +1526,89 @@ const VM_UID_BASE: u32 = 2_000_000;
 #[cfg(target_os = "linux")]
 const VM_UID_SPAN: u32 = 100_000_000;
 
+/// Whether `uid` is one the per-VM uid allocator hands out: one only VMMs (and
+/// what they fork) run as.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_vm_uid(uid: u32) -> bool {
+    (VM_UID_BASE..VM_UID_BASE.saturating_add(VM_UID_SPAN)).contains(&uid)
+}
+
+/// SIGKILL every process running as per-VM uid `uid` (as its real or saved
+/// uid): what a machine's VMM forked, which outlives the VMM and the machine's
+/// stop otherwise, keeps the machine's scope loaded so the next start cannot
+/// adopt it, and acts as the machine's user against its next boot.
+///
+/// The signal is sent by a child of this process that takes that uid and
+/// nothing else and signals everything it may (`kill(-1)`): the kernel then
+/// picks the targets itself, so a process that keeps forking cannot slip
+/// between a scan and the signal, and only processes that uid could signal
+/// anyway are reached, never another user's. Root only, and only a uid in the
+/// per-VM range; the caller makes sure no machine's live VMM runs as it.
+#[cfg(target_os = "linux")]
+pub(crate) fn kill_all_as_vm_uid(uid: u32) -> std::io::Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if !is_vm_uid(uid) || unsafe { libc::geteuid() } != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("uid {uid} is not a per-VM uid this process may sweep"),
+        ));
+    }
+    for _ in 0..8 {
+        // An exited VMM this process has not reaped yet still counts as one.
+        reap_vm_children();
+        if !uid_has_processes(uid)? {
+            return Ok(());
+        }
+        // SAFETY: the child calls only raw system calls (no allocation, no
+        // locks) before it exits, so forking a multithreaded process is safe.
+        let child = unsafe { libc::fork() };
+        if child < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if child == 0 {
+            // SAFETY: raw system calls in the forked child, then _exit.
+            unsafe {
+                let gid = uid as libc::gid_t;
+                let dropped =
+                    libc::syscall(libc::SYS_setgroups, 0, std::ptr::null::<libc::gid_t>()) == 0
+                        && libc::syscall(libc::SYS_setresgid, gid, gid, gid) == 0
+                        && libc::syscall(libc::SYS_setresuid, uid, uid, uid) == 0;
+                if !dropped {
+                    libc::_exit(1);
+                }
+                libc::syscall(libc::SYS_kill, -1, libc::SIGKILL);
+                libc::_exit(0);
+            }
+        }
+        let mut status = 0;
+        loop {
+            // SAFETY: waits for the child forked above.
+            let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+            if waited == child {
+                break;
+            }
+            if waited < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+            return Err(std::io::Error::other(format!(
+                "could not take uid {uid} to sweep its processes"
+            )));
+        }
+        // the killed processes leave the task list once reaped
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if uid_has_processes(uid)? {
+        return Err(std::io::Error::other(format!(
+            "processes running as uid {uid} remain after the sweep"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether per-VM uid isolation applies here: the launcher is privileged (so it
 /// can chown + setuid) and the operator hasn't opted out with
 /// `SMOLVM_VM_UID_DROP=off`.
@@ -1855,18 +1938,18 @@ fn allocate_vm_uid_unless(
     std::fs::create_dir_all(registry_dir)?;
     let _registry_lock = lock_uid_registry(registry_dir)?;
     let cache = key_dir.join(".vm-uid");
-    // Fast path: a cached uid whose marker still belongs to us.
-    if let Some(uid) = std::fs::read_to_string(&cache)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-    {
+    // Fast path: a cached uid whose marker still belongs to us. The cache is
+    // in the machine's directory, which its VMM's user owns: it is read and
+    // written never through a link ([`read_uid_cache`]), and only a uid the
+    // root-owned registry assigns to this machine is taken from it.
+    if let Some(uid) = read_uid_cache(&cache) {
         if uid_marker_key(registry_dir, uid).as_deref() == Some(vm_key) {
             return Ok(uid);
         }
     }
     // Registered under our key already (cache lost)?
     if let Some(uid) = registered_uid(registry_dir, vm_key) {
-        let _ = std::fs::write(&cache, uid.to_string());
+        let _ = crate::nofollow::replace_file(&cache, uid.to_string().as_bytes(), 0o644);
         return Ok(uid);
     }
     // Claim the lowest free uid atomically. A uid whose marker points at a VM
@@ -1901,7 +1984,7 @@ fn allocate_vm_uid_unless(
             Ok(mut f) => {
                 use std::io::Write;
                 f.write_all(vm_key.as_bytes())?;
-                let _ = std::fs::write(&cache, uid.to_string());
+                let _ = crate::nofollow::replace_file(&cache, uid.to_string().as_bytes(), 0o644);
                 return Ok(uid);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue, // raced
@@ -1926,16 +2009,21 @@ pub fn free_vm_uid(registry_dir: &std::path::Path, key_dir: &std::path::Path) {
         tracing::warn!("unable to lock UID registry; retaining assignment");
         return;
     };
-    if let Some(uid) = std::fs::read_to_string(key_dir.join(".vm-uid"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-    {
+    if let Some(uid) = read_uid_cache(&key_dir.join(".vm-uid")) {
         if uid_marker_key(registry_dir, uid).as_deref()
             == key_dir.file_name().and_then(|name| name.to_str())
         {
             let _ = std::fs::remove_file(registry_dir.join(uid.to_string()));
         }
     }
+}
+
+/// The uid cached in a machine's `.vm-uid`, read as [`crate::nofollow`] reads
+/// a file in a directory another user controls: no link, no FIFO, a few bytes.
+#[cfg(target_os = "linux")]
+fn read_uid_cache(cache: &std::path::Path) -> Option<u32> {
+    let bytes = crate::nofollow::read_file(cache, 32).ok()?;
+    std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -2113,7 +2201,7 @@ pub fn ensure_traversable(_dir: &std::path::Path) {}
 /// its VMM will drop to. Linux-only; the caller is root.
 #[cfg(target_os = "linux")]
 pub fn chown_tree(path: &std::path::Path, uid: u32, gid: u32) -> std::io::Result<()> {
-    chown_tree_except(path, uid, gid, None)
+    chown_tree_except(path, uid, gid, &[])
 }
 
 #[cfg(target_os = "linux")]
@@ -2147,7 +2235,8 @@ pub(crate) fn mark_checkpoint_backing(file: &std::fs::File) -> std::io::Result<b
     Err(error)
 }
 
-/// Hand `path` and everything under it to `(uid, gid)`, except `excluded`.
+/// Hand `path` and everything under it to `(uid, gid)`, except what is in
+/// `excluded` (and everything below it).
 ///
 /// The tree may already belong to the VM's uid (every launch after the
 /// first), whose VMM could be swapping entries for links while root walks it.
@@ -2159,11 +2248,11 @@ pub(crate) fn chown_tree_except(
     path: &std::path::Path,
     uid: u32,
     gid: u32,
-    excluded: Option<&std::path::Path>,
+    excluded: &[&std::path::Path],
 ) -> std::io::Result<()> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    if excluded == Some(path) {
+    if excluded.contains(&path) {
         return Ok(());
     }
     let parent = path.parent().unwrap_or(std::path::Path::new("/"));
@@ -2200,11 +2289,11 @@ fn chown_entry(
     path: &std::path::Path,
     uid: u32,
     gid: u32,
-    excluded: Option<&std::path::Path>,
+    excluded: &[&std::path::Path],
 ) -> std::io::Result<()> {
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    if excluded == Some(path) {
+    if excluded.contains(&path) {
         return Ok(());
     }
     let c = std::ffi::CString::new(name.as_bytes())
@@ -2281,7 +2370,7 @@ fn chown_children(
     path: &std::path::Path,
     uid: u32,
     gid: u32,
-    excluded: Option<&std::path::Path>,
+    excluded: &[&std::path::Path],
 ) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     // Listed through the open directory itself, not its name.
@@ -2310,7 +2399,7 @@ pub(crate) fn chown_tree_except(
     _: &std::path::Path,
     _: u32,
     _: u32,
-    _: Option<&std::path::Path>,
+    _: &[&std::path::Path],
 ) -> std::io::Result<()> {
     Ok(())
 }
@@ -3935,6 +4024,151 @@ pub fn kill_verified(pid: Pid, start_time: Option<u64>) -> bool {
     }
 }
 
+/// The user a process named by a file in machine directory `dir` must run as
+/// before this host trusts or signals it, or `None` when there is no such
+/// boundary.
+///
+/// Under per-VM uid isolation a machine's directory belongs to the uid its
+/// VMM drops to, and that VMM can write any pid into the files there (its
+/// `agent.pid`, a RAM guardian's manifest). Root must not signal a process
+/// the machine's own user could not signal itself, so a pid read from such a
+/// file counts only when the process runs entirely as the directory's owner
+/// ([`runs_only_as`]). The directory itself is trusted: its parent is the
+/// host's own `vms` directory, which the machine cannot write, and only root
+/// can change who owns it. A directory this process owns has no boundary.
+pub(crate) fn machine_dir_untrusted_owner(dir: &std::path::Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = std::fs::metadata(dir).ok()?.uid();
+        // SAFETY: geteuid has no preconditions.
+        (owner != unsafe { libc::geteuid() }).then_some(owner)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Whether `pid` runs as `uid` and nothing else: its real, effective, saved
+/// and filesystem uids all `uid`, as the kernel reports them. A process that
+/// is gone, or whose status cannot be read, does not.
+#[cfg(target_os = "linux")]
+pub(crate) fn runs_only_as(pid: Pid, uid: u32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    status_uids_are(&status, uid)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn runs_only_as(pid: Pid, uid: u32) -> bool {
+    // No per-VM uid isolation here: the only boundary left is whether the
+    // process is alive.
+    let _ = uid;
+    pid > 0 && is_alive(pid)
+}
+
+/// Whether a `/proc/<pid>/status` names `uid` as all four of its uids.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn status_uids_are(status: &str, uid: u32) -> bool {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .map(|uids| {
+            let uids: Vec<_> = uids.split_whitespace().collect();
+            uids.len() == 4 && uids.iter().all(|u| u.parse::<u32>().ok() == Some(uid))
+        })
+        .unwrap_or(false)
+}
+
+/// Whether `pid`, read from a file in machine directory `dir`, may be taken
+/// as that machine's own process: when the directory belongs to another user
+/// ([`machine_dir_untrusted_owner`]), only a process running entirely as that
+/// user.
+pub(crate) fn machine_named_pid_trusted(dir: &std::path::Path, pid: Pid) -> bool {
+    match machine_dir_untrusted_owner(dir) {
+        Some(owner) => runs_only_as(pid, owner),
+        None => true,
+    }
+}
+
+/// The pid and start time a machine's pid file (`agent.pid`: a pid line, then
+/// optionally its start time) names, when it may be taken as the machine's
+/// own process. The file is in the machine's directory, which the machine's
+/// user may rewrite under per-VM uid isolation: it is read without following
+/// a link, and a live pid in it counts only when that process runs as the
+/// machine's own user ([`machine_named_pid_trusted`]), so whatever else it
+/// names is never taken for the VM, and never signalled.
+pub fn read_machine_pid_file(path: &std::path::Path) -> Option<(Pid, Option<u64>)> {
+    let content = crate::nofollow::read_file(path, 256).ok()?;
+    let content = String::from_utf8_lossy(&content);
+    let mut lines = content.lines();
+    let pid = lines.next()?.trim().parse::<Pid>().ok()?;
+    let start_time = lines.next().and_then(|s| s.trim().parse::<u64>().ok());
+    if let Some(dir) = path.parent() {
+        if is_alive(pid) && !machine_named_pid_trusted(dir, pid) {
+            tracing::warn!(
+                pid,
+                path = %path.display(),
+                "ignoring a pid file naming a process that does not run as the machine's own user"
+            );
+            return None;
+        }
+    }
+    Some((pid, start_time))
+}
+
+/// SIGKILL `pid`, named by a file in machine directory `dir`, only if it is
+/// still the process started at `start_time` and the machine's own
+/// ([`machine_named_pid_trusted`]). On Linux the process is pinned by a pidfd
+/// across the checks and the signal, so a pid reused in between is never
+/// signalled. Returns whether the signal was sent.
+pub(crate) fn kill_machine_named_pid(dir: &std::path::Path, pid: Pid, start_time: u64) -> bool {
+    let owner = machine_dir_untrusted_owner(dir);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        if pid <= 0 {
+            return false;
+        }
+        // SAFETY: pidfd_open takes a pid and a flags word and returns a new fd.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: a non-negative return is a fresh fd this function owns.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let send = |signal: libc::c_int| {
+            // SAFETY: a live pidfd, a signal number, no siginfo and no flags.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    signal,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0u32,
+                )
+            };
+            rc == 0
+        };
+        let identified = process_start_time(pid)
+            .is_some_and(|actual| start_time_matches(actual, start_time))
+            && owner.is_none_or(|owner| runs_only_as(pid, owner));
+        // Still alive after the checks: the pid named the pinned process
+        // throughout, since a pid is not reused while its process exists.
+        identified && send(0) && send(libc::SIGKILL)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        owner.is_none_or(|owner| runs_only_as(pid, owner)) && kill_verified(pid, Some(start_time))
+    }
+}
+
 /// Identity fallback for our own VM subprocess when start-time can't be verified.
 ///
 /// A live VM is `smolvm-bin _boot-vm <this-vm>/boot-config.json`; that config
@@ -4778,29 +5012,44 @@ pub fn detach_stdio() {
 #[cfg(not(unix))]
 pub fn detach_stdio() {}
 
-/// Redirect stdin/stdout to `/dev/null` and stderr to a log file.
-///
-/// This keeps background children detached from the user's terminal while
-/// preserving boot-time diagnostics for later inspection.
+/// Open the log at `path` to append to, creating it when missing. A machine's
+/// log sits in its directory, which its VMM owns once it has run, and this
+/// process may be root: never append through a link at the name, nor to a
+/// file with another name, nor block on a FIFO.
 #[cfg(unix)]
-pub fn detach_stdio_to_stderr_file(path: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn open_append_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    // A machine's log sits in its directory, which its VMM owns once it has
-    // run, and this process may still be root: never append through a link
-    // at the name, nor to a file with another name, nor block on a FIFO.
-    let stderr_file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    let metadata = stderr_file.metadata()?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("{} is not a regular log file", path.display()),
         ));
     }
-    let stderr_fd = stderr_file.into_raw_fd();
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_append_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
+/// Redirect stdin/stdout to `/dev/null` and stderr to a log file
+/// ([`open_append_log`]).
+///
+/// This keeps background children detached from the user's terminal while
+/// preserving boot-time diagnostics for later inspection.
+#[cfg(unix)]
+pub fn detach_stdio_to_stderr_file(path: &std::path::Path) -> std::io::Result<()> {
+    let stderr_fd = open_append_log(path)?.into_raw_fd();
 
     unsafe {
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
@@ -5103,6 +5352,97 @@ const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
 
 #[cfg(test)]
 mod tests {
+    /// A process counts as a machine's only when all four of its uids are
+    /// the machine's.
+    #[test]
+    fn a_status_names_one_uid_only_when_all_four_are_it() {
+        let status = |uids: &str| format!("Name:\tsleep\nUid:\t{uids}\nGid:\t0\t0\t0\t0\n");
+        assert!(super::status_uids_are(
+            &status("2000000\t2000000\t2000000\t2000000"),
+            2_000_000
+        ));
+        assert!(!super::status_uids_are(&status("0\t0\t0\t0"), 2_000_000));
+        assert!(!super::status_uids_are(
+            &status("2000000\t0\t2000000\t2000000"),
+            2_000_000
+        ));
+        assert!(!super::status_uids_are(
+            &status("2000000\t2000000\t0\t2000000"),
+            2_000_000
+        ));
+        assert!(!super::status_uids_are("Name:\tx\n", 2_000_000));
+    }
+
+    /// A pid file is never read through a link, and a pid named in a
+    /// directory another user owns must run as that user to count; this
+    /// test's own directory has no such boundary.
+    #[cfg(unix)]
+    #[test]
+    fn pid_files_are_read_without_links_and_named_pids_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id() as super::Pid;
+        let start = super::process_start_time(me).unwrap();
+        std::fs::write(dir.path().join("agent.pid"), format!("{me}\n{start}\n")).unwrap();
+        assert_eq!(
+            super::read_machine_pid_file(&dir.path().join("agent.pid")),
+            Some((me, Some(start)))
+        );
+        std::fs::write(dir.path().join("elsewhere"), format!("{me}\n{start}\n")).unwrap();
+        std::fs::remove_file(dir.path().join("agent.pid")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("agent.pid"))
+            .unwrap();
+        assert_eq!(
+            super::read_machine_pid_file(&dir.path().join("agent.pid")),
+            None
+        );
+
+        assert_eq!(super::machine_dir_untrusted_owner(dir.path()), None);
+        assert!(super::machine_named_pid_trusted(dir.path(), me));
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            assert!(super::runs_only_as(me, uid));
+            assert!(!super::runs_only_as(me, uid + 1));
+            assert!(!super::runs_only_as(i32::MAX, uid));
+        }
+    }
+
+    /// A pid named by a machine's file is signalled only when it is still the
+    /// process started then: another start time leaves it alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_named_pid_with_another_start_time_is_not_signalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as super::Pid;
+        let start = super::process_start_time(pid).unwrap();
+        assert!(!super::kill_machine_named_pid(dir.path(), pid, start + 1));
+        assert!(super::is_alive(pid));
+        assert!(super::kill_machine_named_pid(dir.path(), pid, start));
+        let status = child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    /// Only uids in the per-VM range are ever swept, and only by root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_per_vm_uids_are_swept() {
+        assert!(super::is_vm_uid(2_000_000));
+        assert!(!super::is_vm_uid(0));
+        assert!(!super::is_vm_uid(1000));
+        assert!(super::kill_all_as_vm_uid(0).is_err());
+        assert!(super::kill_all_as_vm_uid(1000).is_err());
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(super::kill_all_as_vm_uid(2_000_000).is_err(), "root only");
+        }
+    }
+
     #[test]
     fn cpu_max_quota_scales_to_the_period_with_the_kernel_floor() {
         // 200 millicpus = 0.2 CPU = 20 ms per 100 ms period.
@@ -5301,7 +5641,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, tree.join("escape")).unwrap();
         std::fs::write(tree.join("kept"), b"k").unwrap();
 
-        chown_tree_except(&tree, 2_000_000, 2_000_000, Some(&tree.join("kept"))).unwrap();
+        chown_tree_except(&tree, 2_000_000, 2_000_000, &[&tree.join("kept")]).unwrap();
         assert_eq!(
             std::fs::metadata(tree.join("sub/disk")).unwrap().uid(),
             2_000_000

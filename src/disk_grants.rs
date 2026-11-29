@@ -40,8 +40,11 @@ pub fn record(layer: &Path, backing: &Path) {
 pub fn record_named(layer: &Path) {
     #[cfg(target_os = "linux")]
     if crate::process::vm_uid_drop_active() {
-        if let Ok(Some(backing)) = imp::named_backing(layer) {
-            record(layer, &backing);
+        // One descriptor for the name it reads and the identity it records,
+        // never through a link left at the layer's name: a grant is minted
+        // for exactly the file whose header was read.
+        if let Err(error) = imp::record_named_in(&grants_root(), layer) {
+            tracing::warn!(layer = %layer.display(), %error, "could not record disk backing grant");
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -188,6 +191,55 @@ impl imago::format::gate::ImplicitOpenGate<imago::file::File> for AdmittedGate {
         }
         let file = options.open(&path)?;
         self.0.check_io(&file, &path)?;
+        imago::file::File::from_open_file(file, builder)
+    }
+}
+
+/// An [`imago`] open gate for reading a disk in a directory a VMM may own
+/// when no walk has admitted it: every file it opens is opened without
+/// blocking on a FIFO put at the name, and must be a regular file.
+#[derive(Clone, Debug, Default)]
+pub struct RegularFileGate;
+
+impl imago::format::gate::ImplicitOpenGate<imago::file::File> for RegularFileGate {
+    async fn open_format<F: imago::FormatDriverBuilder<imago::file::File>>(
+        &mut self,
+        builder: F,
+    ) -> std::io::Result<imago::FormatAccess<imago::file::File>> {
+        let driver = Box::pin(builder.open(self.clone())).await?;
+        Ok(imago::FormatAccess::new(driver))
+    }
+
+    async fn open_storage(
+        &mut self,
+        builder: imago::StorageOpenOptions,
+    ) -> std::io::Result<imago::file::File> {
+        let path = builder
+            .get_filename()
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "Filename required")
+            })?
+            .to_path_buf();
+        let mut options = open_options();
+        options.write(builder.get_writable());
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut file = options.open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        // imago opens a qcow2's external data file read-write by the name its
+        // header holds; smolvm never attaches one, so a header naming one is
+        // refused before imago reads it.
+        #[cfg(target_os = "linux")]
+        if imp::external_data_file(&mut file)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} names an external data file", path.display()),
+            ));
+        }
         imago::file::File::from_open_file(file, builder)
     }
 }
@@ -383,12 +435,48 @@ mod imp {
     }
 
     const NOT_ATTACHED: &str = "which smolvm did not attach for it";
+    const EXTERNAL_DATA: &str =
+        "names an external data file, which smolvm never attaches to a disk";
+
+    /// Whether a qcow2 header declares an external data file (incompatible
+    /// feature bit 2, version 3 on): a second file imago opens, read-write, by
+    /// the name the header's data-file extension holds, through no backing
+    /// link a walk sees. smolvm never makes such a disk, so a layer that has
+    /// one was rewritten by its machine.
+    pub(super) fn external_data_file(file: &mut File) -> std::io::Result<bool> {
+        const EXTERNAL_DATA_FILE: u64 = 1 << 2;
+        file.seek(SeekFrom::Start(0))?;
+        let mut header = Vec::with_capacity(80);
+        file.by_ref().take(80).read_to_end(&mut header)?;
+        if header.len() < 80 || header[..4] != *b"QFI\xfb" {
+            return Ok(false);
+        }
+        let version = u32::from_be_bytes(header[4..8].try_into().unwrap());
+        let incompatible = u64::from_be_bytes(header[72..80].try_into().unwrap());
+        Ok(version >= 3 && incompatible & EXTERNAL_DATA_FILE != 0)
+    }
 
     fn open(path: &Path) -> std::io::Result<File> {
         std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(path)
+    }
+
+    /// A layer a grant is recorded for: opened without following a link at
+    /// its name, and only a regular file.
+    fn open_layer(path: &Path) -> std::io::Result<File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        Ok(file)
     }
 
     /// The backing name in a qcow2 header, and whether the header declares
@@ -449,14 +537,28 @@ mod imp {
         }
     }
 
-    pub(super) fn named_backing(layer: &Path) -> std::io::Result<Option<PathBuf>> {
-        let mut file = open(layer)?;
-        Ok(backing_of(&mut file)?.map(|(name, _)| resolve(layer, &name)))
+    /// Record the backing `layer`'s header names, read from the same
+    /// descriptor whose identity the grant records.
+    pub(super) fn record_named_in(root: &Path, layer: &Path) -> std::io::Result<()> {
+        let mut file = open_layer(layer)?;
+        let Some((name, _)) = backing_of(&mut file)? else {
+            return Ok(());
+        };
+        record_file(root, &file, layer, &resolve(layer, &name))
     }
 
     pub(super) fn record_in(root: &Path, layer: &Path, backing: &Path) -> std::io::Result<()> {
+        record_file(root, &open_layer(layer)?, layer, backing)
+    }
+
+    fn record_file(
+        root: &Path,
+        layer_file: &File,
+        layer: &Path,
+        backing: &Path,
+    ) -> std::io::Result<()> {
         let backing_path = resolve(layer, &backing.to_string_lossy()).canonicalize()?;
-        let layer = Identity::of(&open(layer)?.metadata()?);
+        let layer = Identity::of(&layer_file.metadata()?);
         let backing = Identity::of(&open(&backing_path)?.metadata()?);
         write_grant(
             root,
@@ -570,6 +672,18 @@ mod imp {
         };
         let mut current = top.to_path_buf();
         let depth = if chain { MAX_DEPTH } else { 0 };
+        let refuse_data_file = |file: &mut File, layer: &Path| match external_data_file(file) {
+            Ok(false) => Ok(()),
+            // unreadable: no header to name one, or the consumer's own error
+            Err(_) => Ok(()),
+            Ok(true) => Err(Refusal {
+                layer: layer.to_path_buf(),
+                backing: layer.to_path_buf(),
+                owner,
+                reason: EXTERNAL_DATA,
+            }),
+        };
+        refuse_data_file(&mut file, &current)?;
         for _ in 0..depth {
             let Ok(Some((name, raw))) = backing_of(&mut file) else {
                 break;
@@ -606,28 +720,53 @@ mod imp {
             }
             current = backing;
             file = next;
+            refuse_data_file(&mut file, &current)?;
             metadata = next_metadata;
         }
         Ok(Some(walk))
     }
 
     /// Every qcow2 layer in a machine directory: its own disks, and those of
-    /// its branch generations and checkpoint state a few levels down.
-    fn machine_layers(dir: &Path, depth: usize, into: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+    /// its branch generations and checkpoint state a few levels down. The
+    /// directory is its VMM's user's, so it is walked without following a
+    /// link and each layer is opened (never through a link, never blocking)
+    /// as it is found: the file read later is the file found.
+    fn machine_layers(
+        dir: &crate::nofollow::PinnedDir,
+        at: &Path,
+        depth: usize,
+        into: &mut Vec<(PathBuf, File)>,
+    ) {
+        let Ok(names) = dir.list() else {
             return;
         };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if kind.is_dir() && depth > 0 {
-                machine_layers(&path, depth - 1, into);
-            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "qcow2") {
-                into.push(path);
+        for name in names {
+            let path = at.join(&name);
+            if dir.is_dir(&name) {
+                if depth > 0 {
+                    if let Ok(child) = dir.pin(&name, false) {
+                        machine_layers(&child, &path, depth - 1, into);
+                    }
+                }
+            } else if dir.is_file(&name) && path.extension().is_some_and(|ext| ext == "qcow2") {
+                if let Ok(file) = dir.open_file(&name, false) {
+                    into.push((path, file));
+                }
             }
         }
+    }
+
+    /// Whether a backing a layer owned by `layer_owner` names may be granted
+    /// as found, for a chain from before grants: one of another user's
+    /// (the layer's own needs no grant), and never a root-owned file its
+    /// machine's user could not read itself: a VMM running while this pass
+    /// runs could have named one.
+    fn backfillable(backing: &Path, layer_owner: u32) -> bool {
+        std::fs::metadata(backing).is_ok_and(|backing| {
+            backing.is_file()
+                && backing.uid() != layer_owner
+                && (backing.uid() != 0 || backing.mode() & 0o004 != 0)
+        })
     }
 
     pub(super) fn reconcile_in(root: &Path, vms: &Path) -> std::io::Result<(usize, usize)> {
@@ -637,32 +776,39 @@ mod imp {
         let mut layers = Vec::new();
         for entry in std::fs::read_dir(vms)?.flatten() {
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                machine_layers(&entry.path(), 3, &mut layers);
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if let Ok(dir) = crate::nofollow::pin_dir(vms, &[name], false) {
+                    machine_layers(&dir, &entry.path(), 3, &mut layers);
+                }
             }
         }
         let mut live = HashSet::new();
         let mut recorded = 0;
-        for layer in layers {
-            let Ok(file) = open(&layer) else {
-                continue;
-            };
+        for (layer, mut file) in layers {
             let Ok(metadata) = file.metadata() else {
                 continue;
             };
+            if !metadata.is_file() {
+                continue;
+            }
             let identity = Identity::of(&metadata);
             live.insert(identity.file_name());
             if !backfill || metadata.uid() == 0 {
                 continue;
             }
             // Recorded as found: these chains predate grants on this node.
-            let Ok(Some(backing)) = named_backing(&layer) else {
+            // Read from the descriptor opened above, whose identity is recorded.
+            let Ok(Some((name, _))) = backing_of(&mut file) else {
                 continue;
             };
-            let foreign = std::fs::metadata(&backing).is_ok_and(|b| b.uid() != metadata.uid());
-            if foreign
-                && granted(root, &identity).is_none()
-                && record_in(root, &layer, &backing).is_ok()
-            {
+            let backing = resolve(&layer, &name);
+            if !backfillable(&backing, metadata.uid()) || granted(root, &identity).is_some() {
+                continue;
+            }
+            if record_file(root, &file, &layer, &backing).is_ok() {
                 recorded += 1;
             }
         }
@@ -850,6 +996,63 @@ mod imp {
             assert!(!record.exists());
         }
 
+        /// A grant is never recorded through a link left at a layer's name:
+        /// it would admit whatever the linked file's header names.
+        #[test]
+        fn a_grant_is_never_recorded_through_a_link() {
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let real = dir.path().join("real.qcow2");
+            let base = dir.path().join("base.qcow2");
+            qcow2(&base, None, false);
+            qcow2(&real, Some("base.qcow2"), false);
+            let link = dir.path().join("storage.qcow2");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(record_named_in(&grants, &link).is_err());
+            assert!(record_in(&grants, &link, &base).is_err());
+            assert!(!grants.exists() || std::fs::read_dir(&grants).unwrap().next().is_none());
+            // the layer itself records, from the same descriptor it read
+            record_named_in(&grants, &real).unwrap();
+            let identity = Identity::of(&std::fs::metadata(&real).unwrap());
+            assert!(grants.join(identity.file_name()).exists());
+        }
+
+        /// The one-time backfill skips a FIFO or link among a machine's
+        /// layers without blocking, and never grants a root-owned file the
+        /// machine's own user could not read.
+        #[test]
+        fn backfill_never_blocks_follows_links_or_grants_an_unreadable_root_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let vms = dir.path().join("vms");
+            let vm = vms.join("0123456789abcdef");
+            std::fs::create_dir_all(&vm).unwrap();
+            let fifo = std::ffi::CString::new(vm.join("fifo.qcow2").to_str().unwrap()).unwrap();
+            // SAFETY: a NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let outside = dir.path().join("outside.qcow2");
+            qcow2(&outside, Some("/etc/hostname"), false);
+            std::os::unix::fs::symlink(&outside, vm.join("linked.qcow2")).unwrap();
+            assert_eq!(reconcile_in(&grants, &vms).unwrap(), (0, 0));
+            // root-owned and readable by others is grantable; owner-only is not
+            assert!(!backfillable(&dir.path().join("missing"), 1));
+            let readable = dir.path().join("readable.raw");
+            std::fs::write(&readable, b"x").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&readable, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let me = unsafe { libc::geteuid() };
+            assert!(backfillable(&readable, me + 1));
+            assert!(
+                !backfillable(&readable, me),
+                "the layer's own file needs no grant"
+            );
+            if me == 0 {
+                std::fs::set_permissions(&readable, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+                assert!(!backfillable(&readable, 5001));
+            }
+        }
+
         /// Point `top`, the same inode, at `name`, as a VMM rewriting its
         /// own header would.
         fn rename_backing(top: &Path, name: &str) {
@@ -1031,6 +1234,39 @@ mod imp {
             );
             // And a fresh walk refuses the chain outright.
             assert!(admit_in(&grants, &top, Some(other), true).is_err());
+        }
+
+        /// A layer whose header declares an external data file (a second file
+        /// imago opens read-write by a name the header holds) is refused by
+        /// the walk and by the gate that opens unwalked disks.
+        #[test]
+        fn a_layer_naming_an_external_data_file_is_refused() {
+            if running_as_root() {
+                return;
+            }
+            use std::io::{Seek, SeekFrom, Write};
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let top = dir.path().join("top.qcow2");
+            imago_qcow2(&top, None);
+            let other = unsafe { libc::geteuid() } + 1;
+            assert!(admit_in(&grants, &top, Some(other), true).is_ok());
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&top)
+                .unwrap();
+            assert!(!external_data_file(&mut file).unwrap());
+            file.seek(SeekFrom::Start(72)).unwrap();
+            file.write_all(&4_u64.to_be_bytes()).unwrap();
+            assert!(external_data_file(&mut file).unwrap());
+            drop(file);
+            let error = admit_in(&grants, &top, Some(other), true).unwrap_err();
+            assert!(error.to_string().contains("external data file"), "{error}");
+            use imago::FormatDriverBuilder;
+            let gated = imago::qcow2::Qcow2::<imago::file::File>::builder_path(&top)
+                .open_sync(super::super::RegularFileGate);
+            assert!(gated.is_err());
         }
     }
 }

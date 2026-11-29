@@ -36,20 +36,20 @@ fn prepare_lazy_ram(
                 "no record of the machine's checkpoint",
             )
         })?;
-        crate::lazy_disk::materialize_memory(&checkpoint, snapshot_dir)
-            .map_err(|error| crate::Error::agent("prepare restore RAM", error.to_string()))?;
-        // Written as root; the VMM opens it after dropping to the VM's uid.
-        if let Some(uid) = std::env::var("SMOLVM_VM_UID")
+        // Written as root; the VMM opens it after dropping to the VM's uid,
+        // so it is handed over by descriptor, never by a name a link can take.
+        let owner = std::env::var("SMOLVM_VM_UID")
             .ok()
             .and_then(|v| v.parse().ok())
-        {
-            let gid = std::env::var("SMOLVM_VM_GID")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(uid);
-            std::os::unix::fs::chown(snapshot_dir.join("memory.bin"), Some(uid), Some(gid))
-                .map_err(|error| crate::Error::agent("prepare restore RAM", error.to_string()))?;
-        }
+            .map(|uid| {
+                let gid = std::env::var("SMOLVM_VM_GID")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(uid);
+                (uid, gid)
+            });
+        crate::lazy_disk::materialize_memory(&checkpoint, snapshot_dir, owner)
+            .map_err(|error| crate::Error::agent("prepare restore RAM", error.to_string()))?;
         return Ok(false);
     }
     Ok(true)
@@ -64,7 +64,9 @@ fn preopen_guardian_userfaultfd(
     };
     let lazy_ram = prepare_lazy_ram(Path::new(&snapshot_dir), config)?;
     let manifest_path = PathBuf::from(snapshot_dir).join("manifest.bin");
-    let manifest = std::fs::read(&manifest_path)
+    // In a snapshot directory the machine's user writes: never through a
+    // link, never blocking on a FIFO, never more than a manifest's size.
+    let manifest = crate::nofollow::read_file(&manifest_path, 1024 * 1024)
         .map_err(|error| crate::Error::agent("read fork manifest", error.to_string()))?;
     let magic = manifest
         .get(..8)

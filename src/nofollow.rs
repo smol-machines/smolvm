@@ -54,6 +54,48 @@ pub(crate) fn lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     open_lock_file(base, &[name])
 }
 
+/// Open the file at `path`, whose directory is the trusted base, to read
+/// from where the caller chooses (a log it tails or follows): never through a
+/// link, never blocking on a FIFO, and only a regular file with one name that
+/// belongs to this user, root or the directory's owner, as [`read`] checks.
+#[cfg(unix)]
+pub(crate) fn open_read_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let (base, name) = base_and_name(path)?;
+    let (dir, owner) = unix::open_dirs(base, &[], false)?;
+    let file = std::fs::File::from(unix::open_at(
+        &dir,
+        name,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    )?);
+    unix::check_file(&file, owner.uid)?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_read_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let (base, name) = base_and_name(path)?;
+    let file = std::fs::File::open(windows::checked_path(base, &[name], false)?)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+/// The last `max` bytes at most of the file at `path` ([`open_read_file`]):
+/// a log that may have grown past what is worth holding in memory.
+pub(crate) fn read_file_tail(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = open_read_file(path)?;
+    let len = file.metadata()?.len();
+    if len > max {
+        file.seek(SeekFrom::Start(len - max))?;
+    }
+    let mut bytes = Vec::new();
+    file.take(max).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Open the file at `path` without following a link at its name, and
 /// without blocking on a FIFO there, for a caller that checks what it got
 /// (a disk whose size and owner it knows).
@@ -156,6 +198,69 @@ pub(crate) fn list(base: &Path, components: &[&str]) -> std::io::Result<Vec<Stri
     )
 }
 
+/// Remove `base/<components…>`, a file, socket or link (never what a link
+/// names), no directory on the way followed if it is a link. Missing is not
+/// an error.
+#[cfg(unix)]
+pub(crate) fn remove(base: &Path, components: &[&str]) -> std::io::Result<()> {
+    let (name, dirs) = split(components)?;
+    let dir = match unix::open_dirs(base, dirs, false) {
+        Ok((dir, _)) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match unix::unlink_at(&dir, name) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn remove(base: &Path, components: &[&str]) -> std::io::Result<()> {
+    match std::fs::remove_file(windows::checked_path(base, components, false)?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Remove directory `base/<components…>` and everything in it, no
+/// directory on the way or inside followed if it is a link: a link is
+/// removed itself, never what it names. Missing is not an error.
+#[cfg(unix)]
+pub(crate) fn remove_tree(base: &Path, components: &[&str]) -> std::io::Result<()> {
+    let (name, dirs) = split(components)?;
+    let parent = match unix::open_dirs(base, dirs, false) {
+        Ok((dir, _)) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    unix::remove_tree_at(&parent, name)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn remove_tree(base: &Path, components: &[&str]) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(windows::checked_path(base, components, false)?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The bytes the files in directory `base` and below take on disk (their
+/// blocks, not their lengths: disks are sparse), walked without following a
+/// link, entered no deeper than [`MAX_TREE_DEPTH`] directories. What cannot be
+/// read counts nothing.
+#[cfg(unix)]
+pub(crate) fn tree_blocks(base: &Path) -> u64 {
+    match unix::open_dirs(base, &[], false) {
+        Ok((dir, _)) => unix::tree_blocks_at(&dir, MAX_TREE_DEPTH),
+        Err(_) => 0,
+    }
+}
+
+/// How deep [`tree_blocks`] walks.
+#[cfg(unix)]
+const MAX_TREE_DEPTH: usize = 16;
+
 /// Replace `base/<components…>` with `bytes`, mode `mode` from its creation:
 /// written to a new file beside it and renamed over it, so a reader never sees
 /// it partly written. Missing directories on the way are made (mode `0o755`).
@@ -219,6 +324,263 @@ pub(crate) fn write_replacing(
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+/// A directory below a trusted base, reached without following a link and
+/// held open: what is done by name in it lands in that very directory,
+/// whatever its path is swapped for meanwhile.
+///
+/// A machine's subdirectories (its fork snapshots `s/<id>`, disk generations
+/// `d/<id>`, pack layers) belong to the machine's own user under per-VM uid
+/// isolation, which could swap one for a link to any directory between root's
+/// check and its use. [`PinnedDir::path`] names the held directory itself
+/// (`/proc/self/fd/N` on Linux), so path-based code below it (`std::fs`
+/// calls, `remove_dir_all`, a disk library) stays inside it; only the last
+/// name is still looked up, so opens there use `O_NOFOLLOW` (or the
+/// [`PinnedDir`] methods) and modes and owners are changed by descriptor.
+/// The path is valid in this process only, while the `PinnedDir` lives:
+/// never stored, never handed to another process.
+pub(crate) struct PinnedDir {
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+    #[cfg(unix)]
+    owner: unix::Owner,
+    path: std::path::PathBuf,
+}
+
+/// Open directory `base/<components…>` as a [`PinnedDir`]; with `create`,
+/// missing directories on the way are made (root hands them to `base`'s
+/// owner, as [`write_replacing`] does).
+pub(crate) fn pin_dir(
+    base: &Path,
+    components: &[&str],
+    create: bool,
+) -> std::io::Result<PinnedDir> {
+    #[cfg(unix)]
+    {
+        let (fd, owner) = unix::open_dirs(base, components, create)?;
+        #[cfg(target_os = "linux")]
+        let path = {
+            use std::os::fd::AsRawFd;
+            let pinned = std::path::PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+            if pinned.is_dir() {
+                pinned
+            } else {
+                // no /proc: the checked path, as on other systems
+                components
+                    .iter()
+                    .fold(base.to_path_buf(), |path, name| path.join(name))
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let path = components
+            .iter()
+            .fold(base.to_path_buf(), |path, name| path.join(name));
+        Ok(PinnedDir { fd, owner, path })
+    }
+    #[cfg(not(unix))]
+    {
+        let path = windows::checked_path(base, components, create)?;
+        if create {
+            match std::fs::create_dir(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(PinnedDir { path })
+    }
+}
+
+impl PinnedDir {
+    /// A path naming the held directory itself, for this process only.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// `name` in the held directory.
+    pub(crate) fn join(&self, name: impl AsRef<Path>) -> std::path::PathBuf {
+        self.path.join(name)
+    }
+
+    /// The held directory's owner: the machine's own user, below a machine's
+    /// directory.
+    #[cfg(unix)]
+    pub(crate) fn owner(&self) -> (u32, u32) {
+        (self.owner.uid, self.owner.gid)
+    }
+
+    /// The held directory, opened as a file (to sync it, or `fstat` it).
+    pub(crate) fn open(&self) -> std::io::Result<std::fs::File> {
+        #[cfg(unix)]
+        {
+            Ok(std::fs::File::from(self.fd.try_clone()?))
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::File::open(&self.path)
+        }
+    }
+
+    /// Open `name` in the held directory, read-only or read-write, never
+    /// through a link at it and never blocking on a FIFO there.
+    pub(crate) fn open_file(&self, name: &str, write: bool) -> std::io::Result<std::fs::File> {
+        #[cfg(unix)]
+        {
+            let flags = if write { libc::O_RDWR } else { libc::O_RDONLY };
+            Ok(std::fs::File::from(unix::open_at(
+                &self.fd,
+                name,
+                flags | libc::O_NONBLOCK,
+                0,
+            )?))
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(write)
+                .open(windows::checked_path(&self.path, &[name], false)?)
+        }
+    }
+
+    /// Create `name` in the held directory, which must not exist yet (a link
+    /// left there fails the create, never redirects it), mode `mode`.
+    pub(crate) fn create_new(&self, name: &str, mode: u32) -> std::io::Result<std::fs::File> {
+        #[cfg(unix)]
+        {
+            Ok(std::fs::File::from(unix::open_at(
+                &self.fd,
+                name,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                mode,
+            )?))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = mode;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(windows::checked_path(&self.path, &[name], false)?)
+        }
+    }
+
+    /// Read `name` in the held directory as [`read`] does: regular, one
+    /// name, an allowed owner, at most `max` bytes.
+    pub(crate) fn read(&self, name: &str, max: u64) -> std::io::Result<Vec<u8>> {
+        #[cfg(unix)]
+        {
+            let file = std::fs::File::from(unix::open_at(
+                &self.fd,
+                name,
+                libc::O_RDONLY | libc::O_NONBLOCK,
+                0,
+            )?);
+            unix::check_file(&file, self.owner.uid)?;
+            read_capped(&file, max)
+        }
+        #[cfg(not(unix))]
+        {
+            read(&self.path, &[name], max)
+        }
+    }
+
+    /// Whether `name` in the held directory is a regular file (not a link).
+    pub(crate) fn is_file(&self, name: &str) -> bool {
+        #[cfg(unix)]
+        {
+            unix::stat_at(&self.fd, name)
+                .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG)
+        }
+        #[cfg(not(unix))]
+        {
+            is_file(&self.path, &[name])
+        }
+    }
+
+    /// Whether `name` in the held directory is a directory (not a link).
+    pub(crate) fn is_dir(&self, name: &str) -> bool {
+        #[cfg(unix)]
+        {
+            unix::stat_at(&self.fd, name)
+                .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::symlink_metadata(self.path.join(name)).is_ok_and(|meta| meta.is_dir())
+        }
+    }
+
+    /// The names in the held directory.
+    pub(crate) fn list(&self) -> std::io::Result<Vec<String>> {
+        #[cfg(unix)]
+        {
+            unix::list(self.fd.try_clone()?)
+        }
+        #[cfg(not(unix))]
+        {
+            list(&self.path, &[])
+        }
+    }
+
+    /// The directory `name` in the held one, held in turn; with `create`,
+    /// made first when missing.
+    pub(crate) fn pin(&self, name: &str, create: bool) -> std::io::Result<PinnedDir> {
+        pin_dir(&self.path, &[name], create)
+    }
+
+    /// Remove `name` (a file, socket or link) from the held directory;
+    /// missing is not an error.
+    pub(crate) fn remove(&self, name: &str) -> std::io::Result<()> {
+        remove(&self.path, &[name])
+    }
+
+    /// Remove `name` and everything below it from the held directory, no link
+    /// followed ([`remove_tree`]); missing is not an error.
+    pub(crate) fn remove_tree(&self, name: &str) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            unix::remove_tree_at(&self.fd, name)
+        }
+        #[cfg(not(unix))]
+        {
+            remove_tree(&self.path, &[name])
+        }
+    }
+
+    /// Rename `from` to `to`, both in the held directory.
+    pub(crate) fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            unix::rename_at(&self.fd, from, to)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::rename(self.path.join(from), self.path.join(to))
+        }
+    }
+
+    /// Set the mode of `name` in the held directory, a file or directory
+    /// that is not a link (a link is refused), by descriptor.
+    pub(crate) fn set_mode(&self, name: &str, mode: u32) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = std::fs::File::from(unix::open_at(
+                &self.fd,
+                name,
+                libc::O_RDONLY | libc::O_NONBLOCK,
+                0,
+            )?);
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, mode);
+            Ok(())
+        }
+    }
 }
 
 /// Open `base/<components…>` to hold an advisory lock on, read and write,
@@ -670,6 +1032,56 @@ mod unix {
         Ok(())
     }
 
+    /// [`super::tree_blocks`] of the open directory `dir`.
+    pub(super) fn tree_blocks_at(dir: &OwnedFd, depth: usize) -> u64 {
+        let Ok(names) = dir.try_clone().and_then(list) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for name in names {
+            let Ok(stat) = stat_at(dir, &name) else {
+                continue;
+            };
+            if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                if depth > 0 {
+                    if let Ok(child) = open_at(dir, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+                        total = total.saturating_add(tree_blocks_at(&child, depth - 1));
+                    }
+                }
+            } else {
+                // st_blocks is in 512-byte units regardless of the fs block size.
+                #[allow(clippy::unnecessary_cast)] // the field type differs between platforms
+                let blocks = stat.st_blocks as u64;
+                total = total.saturating_add(blocks.saturating_mul(512));
+            }
+        }
+        total
+    }
+
+    /// Remove `name` in `dir`: a directory with everything in it, entered
+    /// only without following a link; anything else unlinked itself.
+    pub(super) fn remove_tree_at(dir: &OwnedFd, name: &str) -> std::io::Result<()> {
+        let child = match open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // a link (ELOOP), or not a directory: the name itself goes
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                return match unlink_at(dir, name) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(()),
+                };
+            }
+            Err(e) => return Err(e),
+        };
+        for entry in list(child.try_clone()?)? {
+            remove_tree_at(&child, &entry)?;
+        }
+        match remove_dir_at(dir, name) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn rename_at(dir: &OwnedFd, from: &str, to: &str) -> std::io::Result<()> {
         let (from, to) = (component(from)?, component(to)?);
         // SAFETY: NUL-terminated names and a live directory descriptor.
@@ -946,5 +1358,135 @@ mod tests {
         assert_eq!(std::fs::read(&swapped).unwrap(), b"new");
 
         assert!(write_replacing(dir.path(), &["..", "escape"], b"x", 0o644).is_err());
+    }
+
+    /// A log opened to read from an offset, or read from its end, is never a
+    /// link, a FIFO or a second name for another file; its tail is its last
+    /// bytes.
+    #[test]
+    fn logs_are_opened_only_as_the_directorys_own_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let secret = elsewhere.path().join("secret");
+        std::fs::write(&secret, b"root only").unwrap();
+        let log = dir.path().join("agent-console.log");
+        std::fs::write(&log, b"line one\nline two\n").unwrap();
+        assert_eq!(read_file_tail(&log, 9).unwrap(), b"line two\n");
+        assert_eq!(read_file_tail(&log, 4096).unwrap(), b"line one\nline two\n");
+        assert!(open_read_file(&log).is_ok());
+
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&secret, &log).unwrap();
+        assert!(open_read_file(&log).is_err());
+        assert!(read_file_tail(&log, 4096).is_err());
+
+        std::fs::remove_file(&log).unwrap();
+        let fifo = std::ffi::CString::new(log.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(open_read_file(&log).is_err(), "refused, not blocked");
+
+        std::fs::remove_file(&log).unwrap();
+        std::fs::hard_link(&secret, &log).unwrap();
+        assert!(open_read_file(&log).is_err(), "a second name");
+    }
+
+    /// Removing a name never reaches what a link names, on the way or at the
+    /// name; a tree is removed without entering a linked directory.
+    #[test]
+    fn removals_never_follow_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other.path().join("0a1b2c3d")).unwrap();
+        std::fs::write(other.path().join("0a1b2c3d/g"), b"other machine's").unwrap();
+        std::fs::write(other.path().join("keep"), b"x").unwrap();
+        // `s` swapped for a link to another machine's directory
+        std::os::unix::fs::symlink(other.path(), dir.path().join("s")).unwrap();
+        assert!(remove(dir.path(), &["s", "0a1b2c3d", "g"]).is_err());
+        assert!(remove_tree(dir.path(), &["s", "0a1b2c3d"]).is_err());
+        assert!(other.path().join("0a1b2c3d/g").exists());
+        // the link itself goes, not what it names
+        remove_tree(dir.path(), &["s"]).unwrap();
+        assert!(!dir.path().join("s").exists());
+        assert!(other.path().join("keep").exists());
+
+        // a real tree with a link inside: the link goes, its target stays
+        std::fs::create_dir_all(dir.path().join("d/c")).unwrap();
+        std::fs::write(dir.path().join("d/c/layer"), b"x").unwrap();
+        std::os::unix::fs::symlink(other.path(), dir.path().join("d/c/escape")).unwrap();
+        remove_tree(dir.path(), &["d"]).unwrap();
+        assert!(!dir.path().join("d").exists());
+        assert!(other.path().join("keep").exists());
+        // missing is fine
+        remove_tree(dir.path(), &["d"]).unwrap();
+        remove(dir.path(), &["nothing"]).unwrap();
+    }
+
+    /// The blocks below a directory are counted without entering a linked
+    /// directory.
+    #[test]
+    fn tree_blocks_count_the_tree_not_what_links_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("big"), vec![1u8; 1 << 20]).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/small"), vec![1u8; 4096]).unwrap();
+        let alone = tree_blocks(dir.path());
+        assert!((4096..1 << 20).contains(&alone), "{alone}");
+        std::os::unix::fs::symlink(other.path(), dir.path().join("linked")).unwrap();
+        assert!(
+            tree_blocks(dir.path()) < 1 << 20,
+            "a linked directory is not entered"
+        );
+    }
+
+    /// What is done in a pinned directory lands in that directory even after
+    /// its path is swapped for a link to another one.
+    #[test]
+    fn a_pinned_directory_stays_put_when_its_path_is_swapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("s/gen")).unwrap();
+        std::fs::write(dir.path().join("s/gen/manifest.bin"), b"ours").unwrap();
+        let pinned = pin_dir(dir.path(), &["s", "gen"], false).unwrap();
+        // swap: the machine moves its directory away and links another in
+        std::fs::rename(dir.path().join("s"), dir.path().join("s.moved")).unwrap();
+        std::fs::create_dir_all(other.path().join("gen")).unwrap();
+        std::fs::write(other.path().join("gen/manifest.bin"), b"theirs").unwrap();
+        std::os::unix::fs::symlink(other.path(), dir.path().join("s")).unwrap();
+
+        assert_eq!(pinned.read("manifest.bin", 64).unwrap(), b"ours");
+        assert_eq!(
+            std::fs::read(pinned.join("manifest.bin")).unwrap(),
+            b"ours",
+            "a path below the pinned directory is the pinned directory's"
+        );
+        pinned.create_new("new", 0o600).unwrap();
+        assert!(dir.path().join("s.moved/gen/new").exists());
+        assert!(!other.path().join("gen/new").exists());
+        pinned.remove("manifest.bin").unwrap();
+        assert_eq!(
+            std::fs::read(other.path().join("gen/manifest.bin")).unwrap(),
+            b"theirs"
+        );
+
+        // a fresh pin refuses the link on the way
+        assert!(pin_dir(dir.path(), &["s", "gen"], false).is_err());
+
+        // modes and owners change by descriptor, never through a link
+        std::fs::write(other.path().join("victim"), b"x").unwrap();
+        std::os::unix::fs::symlink(other.path().join("victim"), pinned.join("partial")).unwrap();
+        assert!(pinned.set_mode("partial", 0o777).is_err());
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            std::fs::metadata(other.path().join("victim"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o777
+        );
+        assert!(pinned.is_file("new"));
+        assert!(!pinned.is_file("partial"));
     }
 }
