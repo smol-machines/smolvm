@@ -100,22 +100,28 @@ impl AttachedDisk {
     /// The format to attach the disk in at boot: the one recorded when it was
     /// attached, never re-derived from the disk's now guest-written bytes.
     ///
-    /// Two guest-controlled surfaces have to be defended here. The first is the
-    /// *format*: an attached disk's bytes are the guest's, so a raw disk whose
-    /// guest wrote a qcow2 header must still be attached raw — otherwise libkrun
-    /// would parse that header and open whatever it names. The recorded format
-    /// (pinned at attach by [`pin_format`]) settles that; a record predating
-    /// formats ([`None`]) is migrated once from what is on disk now, which
-    /// [`detect_disk_format`] reads without ever following a backing.
+    /// The *format* is the guest-reachable surface. A `--disk`'s bytes are the
+    /// guest's — for a raw-attached disk it writes the whole block device — so a
+    /// raw disk whose guest wrote a qcow2 header must still be attached raw;
+    /// otherwise libkrun would parse that header and open whatever it names. The
+    /// format pinned at attach ([`pin_format`]) settles that for every machine
+    /// created since formats were recorded. A record predating them ([`None`])
+    /// is the one that still re-derived the format at each start: a guest that
+    /// turned its raw disk into a qcow2 naming a host backing or external data
+    /// file got it opened on the next boot. Such a record is migrated once, here
+    /// and persisted by the start path, from what is on disk now — read without
+    /// ever following a backing — and a qcow2 that is not self-contained is
+    /// refused rather than attached.
     ///
-    /// The second is the *backing pointer and external-data-file flag inside a
-    /// qcow2 header*. Those live in the same guest-writable bytes, so a disk the
-    /// operator attached as a self-contained qcow2 can be rewritten by the guest
-    /// to name a host file, and at the next start its pinned format is correctly
-    /// qcow2 — libkrun would then open that host file. Attaching a qcow2 `--disk`
-    /// already requires it to be self-contained ([`ensure_self_contained`] at
+    /// The *backing pointer and external-data-file flag inside a qcow2 header*
+    /// are not reachable through virtio-blk (the guest sees the image's virtual
+    /// contents, not its header), but a process with direct access to the disk
+    /// file — a compromised VMM under the per-VM uid drop, or the host user —
+    /// could rewrite them between starts. Attaching a qcow2 `--disk` already
+    /// requires it to be self-contained ([`ensure_self_contained`] at
     /// [`validate`]), so re-verify that invariant on every start, on every
-    /// platform, and refuse a disk that no longer holds it. A raw disk is never
+    /// platform (`disk_grants` enforcement only covers Linux under the uid
+    /// drop), and refuse a disk that no longer holds it. A raw disk is never
     /// parsed for a backing.
     ///
     /// [`pin_format`]: AttachedDisk::pin_format
@@ -876,15 +882,17 @@ mod attached_disk_tests {
         // A self-contained qcow2 today -> attached qcow2 (keeps a genuine one working).
         std::fs::write(&img, qcow2_header("")).unwrap();
         assert_eq!(disk.boot_format().unwrap(), DiskFormat::Qcow2);
-        // A qcow2 naming a backing file is refused: it may be a guest forgery,
-        // and attaching it would hand libkrun that host path.
+        // The live GHSA-www4-j9gw-xgm8 vector: a guest turned its raw legacy
+        // disk into a qcow2 naming a host backing file. Re-detection would
+        // attach it and hand libkrun that host path, so it is refused.
         std::fs::write(&img, qcow2_header("/etc/shadow")).unwrap();
         assert!(disk
             .boot_format()
             .unwrap_err()
             .contains("names a backing file"));
-        // An external-data-file qcow2 is refused too (the gap the old check
-        // missed): libkrun would open the named host file as the disk's data.
+        // A guest-written external-data-file qcow2 is refused too (the gap the
+        // old legacy guard missed: it checked only the backing fields): libkrun
+        // opens the named host file as the disk's data.
         std::fs::write(&img, qcow2_header_external_data()).unwrap();
         assert!(disk
             .boot_format()
@@ -892,12 +900,14 @@ mod attached_disk_tests {
             .contains("external data file"));
     }
 
-    /// The live GHSA-www4-j9gw-xgm8 vector: a disk attached as a self-contained
-    /// qcow2 keeps that pinned format, but the guest owns its bytes and can add a
-    /// backing pointer afterwards. Every start must re-verify self-containment,
-    /// on every platform, so the forged chain is refused rather than followed.
+    /// A qcow2 `--disk` keeps its pinned format, and the guest cannot change its
+    /// header through virtio-blk; but a process with direct access to the file (a
+    /// compromised VMM, or the host user) could add a backing pointer between
+    /// starts. Re-verify self-containment on every start, on every platform, so
+    /// such a disk is refused rather than followed — `disk_grants` only covers
+    /// Linux under the uid drop.
     #[test]
-    fn a_pinned_qcow2_disk_is_refused_once_the_guest_adds_a_backing() {
+    fn a_pinned_qcow2_disk_is_refused_once_its_header_names_a_backing() {
         let dir = tempfile::tempdir().unwrap();
         let img = dir.path().join("attached.qcow2");
         std::fs::write(&img, qcow2_header("")).unwrap();
@@ -905,7 +915,7 @@ mod attached_disk_tests {
         disk.pin_format();
         assert_eq!(disk.format, Some(DiskFormat::Qcow2));
         assert_eq!(disk.boot_format().unwrap(), DiskFormat::Qcow2);
-        // The guest rewrites the header to name a host file as its backing.
+        // The file is rewritten out of band to name a host file as its backing.
         std::fs::write(&img, qcow2_header("/etc/shadow")).unwrap();
         assert_eq!(disk.format, Some(DiskFormat::Qcow2), "format stays pinned");
         assert!(disk
