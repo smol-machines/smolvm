@@ -658,6 +658,9 @@ pub struct CreateVmParams {
     /// record is built, except on the ephemeral `run` path, which mints them
     /// before boot so the launch and the record agree.
     pub credential_placeholders: BTreeMap<String, String>,
+    /// Extra CA roots, PEM content read on this host (`--extra-ca-roots` /
+    /// `[network] extra_ca_roots`), validated when the spec is resolved.
+    pub extra_ca_roots: Option<String>,
     /// User-published Unix-socket bridges (`--expose-socket` / `--mount-socket`).
     pub published_sockets: Vec<smolvm::config::PublishedSocketConfig>,
     /// Absolute path to .smolmachine sidecar (for machines created with --from).
@@ -699,6 +702,8 @@ pub fn params_secret_env(params: &CreateVmParams) -> smolvm::Result<Vec<(String,
         &params.credential_placeholders,
         &params.secret_refs,
         &Default::default(),
+        params.extra_ca_roots.is_some(),
+        &smolvm::util::parse_env_list(&params.env),
     );
     let mut env = resolve_secret_refs_for_env(&refs)?;
     env.extend(credential_env);
@@ -855,6 +860,7 @@ impl CreateVmParams {
             credential_policy,
             // Minted when the record is written.
             credential_placeholders: _,
+            extra_ca_roots,
             published_sockets,
             source_smolmachine: _,
             secret_refs,
@@ -908,6 +914,7 @@ impl CreateVmParams {
             egress_rules,
             credentials: credential_policy,
             credentials_supplied_only: false,
+            extra_ca_roots,
             published_sockets,
             gpu,
             gpu_vram_mib,
@@ -948,6 +955,12 @@ pub(crate) fn print_created(record: &VmRecord) {
         for binding in &policy.credentials {
             println!("  {}", smolvm::credentials::describe_binding(binding));
         }
+    }
+    if let Some(roots) = &record.extra_ca_roots {
+        println!(
+            "  Extra CA roots: {}",
+            roots.matches("BEGIN CERTIFICATE").count()
+        );
     }
     println!(
         "\nUse 'smolvm machine start --name {}' to start the machine",

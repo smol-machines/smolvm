@@ -347,6 +347,12 @@ pub struct LaunchFeatures {
     /// them, so the helper boot would fail configuring virtio-blk. Same trust
     /// domain, same uid, mirroring how a fork clone shares its golden's uid.
     pub uid_share_dir: Option<std::path::PathBuf>,
+    /// Extra CA roots (validated PEM) for a launch with no machine record yet
+    /// (`machine run`). A named machine's come from its record when this is
+    /// unset. The manager writes them to the data dir, mounts them read-only
+    /// for the guest's CA bundle and hands them to the credential interceptor,
+    /// so the VM process never reads a file of the caller's choosing.
+    pub extra_ca_roots: Option<String>,
 }
 
 /// Whether a shared-pack-store `layers/` dir actually holds image layers — i.e.

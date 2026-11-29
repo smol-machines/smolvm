@@ -5074,6 +5074,13 @@
               "type": "string"
             }
           },
+          "extraCaRoots": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Extra CA roots the machine trusts beside the public ones, as PEM\ncertificates (the content, never a path on the server; at most 2 MiB).\nThey are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,\nwhich `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and\ntrusted by the machine's credential interceptor for upstream\nconnections. Anything but certificates, such as a private key, is\nrefused."
+          },
           "from": {
             "type": [
               "string",

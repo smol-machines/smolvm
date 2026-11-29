@@ -1058,6 +1058,22 @@ fn policy(environment_variable: &str) -> CredentialPolicy {
     .unwrap()
 }
 
+/// The CA certificate the parity matrix writes to `{tmp}/roots.pem`.
+fn roots_pem(tmp: &str) -> String {
+    std::fs::read_to_string(format!("{tmp}/roots.pem")).unwrap()
+}
+
+fn write_roots_pem(dir: &std::path::Path) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    std::fs::write(
+        dir.join("roots.pem"),
+        params.self_signed(&key).unwrap().pem(),
+    )
+    .unwrap();
+}
+
 fn test_cache_disk(tmp: &str) -> CacheDisk {
     CacheDisk::parse(&format!("{tmp}/file:/cache")).unwrap()
 }
@@ -1114,6 +1130,7 @@ fn cases() -> Vec<Case> {
         egress_rules,
         credentials,
         credentials_supplied_only,
+        extra_ca_roots,
         published_sockets,
         gpu,
         gpu_vram_mib,
@@ -1481,6 +1498,19 @@ fn cases() -> Vec<Case> {
             e.credentials = Some(policy("GH_TOKEN"));
         })
         .checkpoint(Refused("credential bindings")),
+        // PEM content on every path but the CLI's, which reads a file; a checkpoint carries none, so the restoring
+        // user names them again.
+        case!(
+            extra_ca_roots,
+            |s, tmp| s.extra_ca_roots = Some(roots_pem(tmp)),
+            |r| r
+                .extra_ca_roots
+                .as_deref()
+                .is_some_and(|pem| pem.contains("BEGIN CERTIFICATE"))
+        )
+        .cli(&["--extra-ca-roots", "{tmp}/roots.pem"])
+        .api(|tmp| json(serde_json::json!({ "extraCaRoots": roots_pem(tmp) })))
+        .embedded(|e, tmp| e.spec.extra_ca_roots = Some(roots_pem(tmp))),
         case!(
             published_sockets,
             |s, _| {
@@ -1746,6 +1776,39 @@ fn credentialed_checkpoint_manifest() -> PackManifest {
     manifest
 }
 
+/// Extra CA roots from any caller are checked: garbage and private keys are
+/// refused with the reason, certificates are stored re-encoded.
+#[test]
+fn extra_ca_roots_are_validated_for_every_caller() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_roots_pem(tmp.path());
+    let good = roots_pem(tmp.path().to_str().unwrap());
+    let key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+    for caller in [Caller::Cli, Caller::Api, Caller::Embedded] {
+        let resolve_with = |pem: &str| {
+            resolve(
+                SpecSource::Image(IMAGE),
+                CreateSpec {
+                    extra_ca_roots: Some(pem.to_string()),
+                    ..CreateSpec::default()
+                },
+                caller,
+            )
+            .and_then(|spec| spec.to_record("m"))
+        };
+        let error = resolve_with("not pem").unwrap_err().to_string();
+        assert!(error.contains("no PEM certificate"), "{caller:?}: {error}");
+        let error = resolve_with(&format!("{good}{key}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("private key"), "{caller:?}: {error}");
+        let record = resolve_with(&format!("comment\n{good}")).unwrap();
+        let stored = record.extra_ca_roots.unwrap();
+        assert!(stored.starts_with("-----BEGIN CERTIFICATE-----"));
+        assert!(!stored.contains("comment"));
+    }
+}
+
 /// A checkpoint's bindings read this host's environment only when the CLI
 /// user names each one exactly as captured; the guest keeps its placeholders.
 #[test]
@@ -1851,6 +1914,7 @@ fn every_option_is_applied_or_refused_on_every_path() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp_path = tmp.path().to_str().unwrap().to_string();
     std::fs::write(tmp.path().join("file"), b"disk").unwrap();
+    write_roots_pem(tmp.path());
     let mut checked = 0;
     let mut table = Vec::new();
     for case in cases() {

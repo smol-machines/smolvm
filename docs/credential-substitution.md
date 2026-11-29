@@ -211,12 +211,14 @@ path, and expects the raw value back. See `crates/smolvm-credentials`.
   any certificate it signs for another domain.
   Nothing else in that directory.
 - `/run/smolvm/ca-bundle.pem`: the image's own trust roots followed by the
-  machine CA, assembled by the guest agent at boot so clients keep trusting
-  public hosts.
-- `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO`
-  pointing at the bundle; `NODE_EXTRA_CA_CERTS` and `DENO_CERT` at `ca.pem`.
-  curl, Python, Node, Deno, Git and anything using OpenSSL defaults work
-  unmodified.
+  machine CA and the machine's [extra CA roots](#extra-ca-roots), assembled by
+  the guest agent at boot so clients keep trusting public hosts.
+- `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO`,
+  `NODE_EXTRA_CA_CERTS`, `DENO_CERT`, `AWS_CA_BUNDLE`, `PIP_CERT` and
+  `CARGO_HTTP_CAINFO` pointing at the bundle (Node and Deno add it to their own
+  roots). curl, Python, Node, Deno, Git and anything using OpenSSL defaults
+  work unmodified. A variable the machine sets itself (`-e` at create or on a
+  command) wins.
 - Chrome and Chromium, which ignore those variables, get the CA through a
   `CACertificates` policy at `/etc/chromium/policies/managed` and
   `/etc/opt/chrome/policies/managed` (`smolvm-credentials.json`), in an image
@@ -228,6 +230,44 @@ path, and expects the raw value back. See `crates/smolvm-credentials`.
   CA is baked into the image. A program that reads only the system store, or
   has its own trust store (Java keystores, some Go binaries with pinned
   roots), needs `ca.pem` added to it.
+
+## Extra CA roots
+
+A machine can trust CA certificates of your own beside the public roots, for
+hosts on a company's CA:
+
+```bash
+smolvm machine create --name web --extra-ca-roots ./corp-root.pem \
+  --credential gh=GH_TOKEN@git.corp.example
+```
+
+`--extra-ca-roots PEM_FILE` (repeatable; `machine create`, `machine run`,
+`machine update`, with `--remove-extra-ca-roots`), Smolfile
+`[network] extra_ca_roots = ["corp-root.pem"]` (relative to the Smolfile), API
+`extraCaRoots` (the PEM text) and the embedded `MachineSpec::extra_ca_roots`.
+The files are read when the command runs and the certificates stored in the
+machine record, re-encoded, at most 2 MiB; a block that is not a certificate,
+such as a private key, is refused. The API takes the PEM content only, never a
+path on the server.
+
+They are trusted for that machine alone, in two places:
+
+- **The guest.** Mounted read-only at `/run/smol/trust/roots.pem` and appended
+  to `/run/smolvm/ca-bundle.pem` at each boot, with the trust variables above
+  and Chrome's policy, for a machine without credentials too. Image pulls in
+  the guest trust them as well. A machine with neither credentials nor extra
+  roots gets no bundle and no variables, so images keep their own defaults.
+- **The interceptor**, for the hosts it forwards to, beside the public roots
+  and the host's store. A certificate it refuses fails the request with
+  `502 smolvm credentials: upstream request failed: the upstream certificate
+  was refused (…)`, and the same cause in the machine's log.
+
+`--trust-host-certs` beside credentials uses this: the host's certificates
+become the machine's extra roots instead of a second bundle. A change with
+`machine update` applies from the next start and is refused while the machine
+is paused. Extra roots never travel in a `.smolmachine` (a pack is run on hosts
+whose trust its author does not choose) or a portable checkpoint: name them
+again with `machine create --from`.
 
 ## What happens to a request
 
@@ -272,6 +312,10 @@ Refused with a `403` and a one-line reason in the body:
 
 Under `:body`, a request body that is not `application/x-www-form-urlencoded`
 is refused with a `415`.
+
+`502 smolvm credentials: upstream request failed: …` means the request could
+not be forwarded, and says why: a refused upstream certificate (add its CA as
+an [extra CA root](#extra-ca-roots)), a connection that failed, and so on.
 
 `502 smolvm credentials: credential unavailable` means the host could not
 resolve the binding — the variable is unset, the file is missing or

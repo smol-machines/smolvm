@@ -66,6 +66,10 @@ pub struct HostNetwork {
     pub volumes: Vec<String>,
     /// The HTTPS proxy, for the image pull when `--proxy` was not given.
     pub pull_proxy: Option<String>,
+    /// The host's trust bundle as extra CA roots, in place of `env` and
+    /// `volumes`, for a machine with credential bindings: its guest's CA
+    /// bundle then holds the image's roots, the machine CA and the host's.
+    pub extra_ca_roots: Option<String>,
 }
 
 impl HostNetwork {
@@ -91,15 +95,27 @@ impl HostNetwork {
             out.env.extend(proxy.env());
         }
         if trust_host_certs {
+            let pem = host_trust_bundle()?;
             if has_credentials {
                 // Credential substitution points the same variables at its own
-                // bundle (image roots + the machine CA); the two cannot both win.
-                return Err(smolvm::Error::config(
-                    "--trust-host-certs",
-                    "cannot be combined with --credential yet: both set the machine's trust bundle",
-                ));
+                // bundle (image roots + the machine CA); the host's certificates
+                // join that bundle as extra CA roots instead of replacing it.
+                let (roots, dropped) = smolvm_credentials::usable_roots(&pem);
+                if dropped > 0 {
+                    tracing::warn!(
+                        dropped,
+                        "left out host certificates that could not be used as CA roots"
+                    );
+                }
+                if roots.is_empty() {
+                    return Err(smolvm::Error::config(
+                        "--trust-host-certs",
+                        "found no usable certificates in this host's trust store",
+                    ));
+                }
+                out.extra_ca_roots = Some(roots);
+                return Ok(out);
             }
-            let pem = host_trust_bundle()?;
             let dir = stage_bundle(&pem)?;
             out.volumes
                 .push(format!("{}:{GUEST_TRUST_DIR}:ro", dir.display()));
@@ -277,6 +293,52 @@ fn split_no_proxy(v: &str) -> Vec<String> {
         .collect()
 }
 
+/// Read `--extra-ca-roots` / `[network] extra_ca_roots` files on this host and
+/// check them, joined, as extra CA roots: `None` when there are none. Each
+/// file is read here, by the user's own process, so a machine stores the PEM
+/// content and nothing later reads the file again.
+pub fn read_extra_ca_roots(
+    option: &str,
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> smolvm::Result<Option<String>> {
+    let mut texts = Vec::new();
+    for path in paths {
+        let too_big = std::fs::metadata(&path)
+            .map(|meta| meta.len() > smolvm_credentials::MAX_EXTRA_ROOTS_BYTES as u64)
+            .unwrap_or(false);
+        if too_big {
+            return Err(smolvm::Error::config(
+                option,
+                format!(
+                    "{} is larger than the {} bytes of extra CA roots a machine takes",
+                    path.display(),
+                    smolvm_credentials::MAX_EXTRA_ROOTS_BYTES
+                ),
+            ));
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| smolvm::Error::config(option, format!("read {}: {e}", path.display())))?;
+        smolvm_credentials::validate_extra_roots(&text)
+            .map_err(|e| smolvm::Error::config(option, format!("{}: {e}", path.display())))?;
+        texts.push(text);
+    }
+    if texts.is_empty() {
+        return Ok(None);
+    }
+    smolvm_credentials::validate_extra_roots(&smolvm_credentials::join_pem(
+        texts.iter().map(String::as_str),
+    ))
+    .map(Some)
+    .map_err(|e| smolvm::Error::config(option, e))
+}
+
+/// Join the extra CA roots several sources give (a Smolfile, `--extra-ca-roots`,
+/// `--trust-host-certs` beside credentials), in that order; `None` from none.
+pub fn join_extra_ca_roots(parts: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| smolvm_credentials::join_pem(parts.iter().map(String::as_str)))
+}
+
 /// Overrides where `--trust-host-certs` reads the host's certificates from, for
 /// hosts whose trust store is not the system default (Nix, a custom bundle).
 pub const HOST_CA_BUNDLE_ENV: &str = "SMOLVM_HOST_CA_BUNDLE";
@@ -438,9 +500,62 @@ mod tests {
         );
     }
 
+    fn ca_pem(name: &str) -> String {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.self_signed(&key).unwrap().pem()
+    }
+
+    /// Beside credentials, the host's certificates become extra CA roots of the
+    /// machine's own bundle rather than a second bundle the variables would
+    /// have to choose between.
     #[test]
-    fn trusting_host_certs_is_refused_alongside_credentials() {
-        assert!(HostNetwork::resolve(false, true, true).is_err());
+    fn trusting_host_certs_alongside_credentials_adds_extra_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("host.pem");
+        std::fs::write(&bundle, ca_pem("Host Corp Root")).unwrap();
+        std::env::set_var(HOST_CA_BUNDLE_ENV, &bundle);
+        let with = HostNetwork::resolve(false, true, true);
+        let without = HostNetwork::resolve(false, true, false);
+        std::env::remove_var(HOST_CA_BUNDLE_ENV);
+        let with = with.unwrap();
+        assert!(with.env.is_empty() && with.volumes.is_empty());
+        assert!(with.extra_ca_roots.unwrap().contains("BEGIN CERTIFICATE"));
+        let without = without.unwrap();
+        assert!(without.extra_ca_roots.is_none());
+        assert!(!without.env.is_empty() && !without.volumes.is_empty());
+    }
+
+    #[test]
+    fn extra_ca_root_files_are_read_joined_and_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pem");
+        let b = dir.path().join("b.pem");
+        std::fs::write(&a, ca_pem("A")).unwrap();
+        std::fs::write(&b, ca_pem("B")).unwrap();
+        assert_eq!(read_extra_ca_roots("--extra-ca-roots", []).unwrap(), None);
+        let both = read_extra_ca_roots("--extra-ca-roots", [a.clone(), b])
+            .unwrap()
+            .unwrap();
+        assert_eq!(both.matches("BEGIN CERTIFICATE").count(), 2);
+
+        let junk = dir.path().join("junk.pem");
+        std::fs::write(&junk, "hello").unwrap();
+        let error = read_extra_ca_roots("--extra-ca-roots", [a.clone(), junk])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("junk.pem") && error.contains("no PEM"),
+            "{error}"
+        );
+        let missing = read_extra_ca_roots("--extra-ca-roots", [dir.path().join("nope.pem")])
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("nope.pem"), "{missing}");
     }
 
     #[test]

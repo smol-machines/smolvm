@@ -8389,6 +8389,7 @@ pub(crate) fn create_spec_from_request(
         egress_rules,
         allowed_hosts,
         credentials,
+        extra_ca_roots,
         network_backend,
         guest_subnet,
         restart,
@@ -8481,6 +8482,8 @@ pub(crate) fn create_spec_from_request(
         credentials: credentials.clone(),
         // Values arrive over the API, never from this server's environment.
         credentials_supplied_only: true,
+        // PEM content in the body, never a server path: checked by `resolve`.
+        extra_ca_roots: extra_ca_roots.clone(),
         gpu: *gpu,
         nested_virt: *nested_virt,
         cuda: *cuda || *auto_graph,

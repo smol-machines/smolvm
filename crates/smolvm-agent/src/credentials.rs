@@ -1,30 +1,87 @@
-//! Guest-side trust for credential substitution.
+//! Guest-side trust for credential substitution and for a machine's extra CA
+//! roots.
 //!
 //! When the host mounts a machine's credential CA at
 //! [`GUEST_CA_DIR`](smolvm_protocol::credentials::GUEST_CA_DIR), the workload
 //! must trust it for the hosts the interceptor terminates while still trusting
-//! public roots for everything spliced through. Several clients treat their CA
-//! variable as a replacement for the system store (OpenSSL, curl, Python
-//! `requests`, Git), so the agent assembles one bundle — the image's own roots
-//! followed by the machine CA — and bind-mounts it where the host-provided
-//! environment already points.
+//! public roots for everything spliced through. When it mounts the machine's
+//! extra CA roots at
+//! [`GUEST_EXTRA_ROOTS_DIR`](smolvm_protocol::credentials::GUEST_EXTRA_ROOTS_DIR),
+//! the workload must trust those too. Several clients treat their CA variable
+//! as a replacement for the system store (OpenSSL, curl, Python `requests`,
+//! Git), so the agent assembles one bundle — the image's own roots followed by
+//! the machine CA, then the extra roots — and bind-mounts it where the
+//! host-provided environment already points. The bundle is rebuilt at every
+//! boot from the mounted files; a resumed machine keeps the one it built.
 //!
 //! Chrome and Chromium ignore those variables and the system store alike on
-//! most distributions, so they get the CA through their `CACertificates`
-//! policy: a file of its own in their managed-policy directories, which no
-//! package writes. The image's system bundle and trust anchors are left
-//! alone: a read-only file over a bundle makes the CA package's own update
-//! fail, and an anchor would be baked into the image's bundle by the next
-//! `update-ca-trust`.
+//! most distributions, so they get the same certificates through their
+//! `CACertificates` policy: a file of its own in their managed-policy
+//! directories, which no package writes. The image's system bundle and trust
+//! anchors are left alone: a read-only file over a bundle makes the CA
+//! package's own update fail, and an anchor would be baked into the image's
+//! bundle by the next `update-ca-trust`.
 
 use crate::oci::OciSpec;
-use smolvm_protocol::credentials::{GUEST_CA_BUNDLE, GUEST_CA_DIR, GUEST_CA_FILE};
+use smolvm_protocol::credentials::{
+    GUEST_CA_BUNDLE, GUEST_CA_DIR, GUEST_CA_FILE, GUEST_EXTRA_ROOTS_DIR, GUEST_EXTRA_ROOTS_FILE,
+};
 use std::path::{Path, PathBuf};
 
-/// Every bundle this boot assembled: (the machine CA file it read, the root whose trust roots it started from, where
-/// it was written), so [`refresh`] rebuilds each in place when the host adds a CA.
-static BUILT: std::sync::Mutex<Vec<(PathBuf, PathBuf, PathBuf)>> =
-    std::sync::Mutex::new(Vec::new());
+/// The files a bundle adds to the image's roots: the machine's credential CA
+/// file and its extra roots file, each when the host mounted it.
+#[derive(Clone, PartialEq, Eq)]
+struct Added {
+    ca: Option<PathBuf>,
+    extra: Option<PathBuf>,
+}
+
+impl Added {
+    /// Under `dir_of`, which maps a mount (its tag and guest directory) to
+    /// where the agent sees it; `None` when the host mounted neither.
+    fn find(
+        mounts: &[(String, String, bool)],
+        dir_of: impl Fn(&str, &str) -> PathBuf,
+    ) -> Option<Self> {
+        let at = |dir: &str, file: &str| {
+            mounts
+                .iter()
+                .find(|(_, path, _)| path == dir)
+                .map(|(tag, path, _)| dir_of(tag, path).join(file))
+        };
+        let added = Self {
+            ca: at(GUEST_CA_DIR, GUEST_CA_FILE),
+            extra: at(GUEST_EXTRA_ROOTS_DIR, GUEST_EXTRA_ROOTS_FILE),
+        };
+        (added.ca.is_some() || added.extra.is_some()).then_some(added)
+    }
+
+    /// The certificates to add: the machine CA (its pushed copy, else its
+    /// file), then the extra roots, each ending in a newline.
+    fn read(&self) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        if let Some(ca) = &self.ca {
+            out = read_ca(ca)?;
+        }
+        if let Some(extra) = &self.extra {
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.extend(std::fs::read(extra)?);
+        }
+        Ok(out)
+    }
+
+    /// Whether the files are still there (the container they were bound for has not exited).
+    fn exists(&self) -> bool {
+        self.ca.as_deref().is_none_or(Path::exists)
+            && self.extra.as_deref().is_none_or(Path::exists)
+    }
+}
+
+/// Every bundle this boot assembled: (the files it added, the root whose trust roots it started from, where it was
+/// written), so [`refresh`] rebuilds each in place when the host adds a CA.
+static BUILT: std::sync::Mutex<Vec<(Added, PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
 
 /// The machine's credential CA bundle as the host last pushed it ([`push_ca`]). The host replaces the CA file with a
 /// new one when it adds a CA, and the guest's file cache can serve the old contents for a while after, so a pushed
@@ -46,14 +103,10 @@ fn read_ca(ca_path: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-fn remember(ca_path: &Path, roots: &Path, bundle: &Path) {
+fn remember(added: &Added, roots: &Path, bundle: &Path) {
     let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
     built.retain(|(_, _, b)| b != bundle);
-    built.push((
-        ca_path.to_path_buf(),
-        roots.to_path_buf(),
-        bundle.to_path_buf(),
-    ));
+    built.push((added.clone(), roots.to_path_buf(), bundle.to_path_buf()));
 }
 
 /// Rebuild every bundle this boot assembled from the CA file as it is now. Written in place, so a bundle bind-mounted
@@ -61,14 +114,17 @@ fn remember(ca_path: &Path, roots: &Path, bundle: &Path) {
 pub fn refresh() -> std::io::Result<usize> {
     let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
     // a bundle whose CA file or root is gone (its container exited) has nothing left to trust: dropped, not an error
-    built.retain(|(ca_path, roots, bundle)| {
-        ca_path.exists() && roots.exists() && bundle.parent().is_some_and(Path::exists)
+    built.retain(|(added, roots, bundle)| {
+        added.exists() && roots.exists() && bundle.parent().is_some_and(Path::exists)
     });
     // one bundle that cannot be rewritten does not keep the others on the old roots
     let mut rebuilt = 0;
-    for (ca_path, roots, bundle) in built.iter() {
-        let written = read_ca(ca_path)
-            .and_then(|ca| std::fs::write(bundle, assemble_bundle(roots, Path::new("/"), &ca)));
+    for (added, roots, bundle) in built.iter() {
+        let certs = added.read();
+        let written = match &certs {
+            Ok(certs) => std::fs::write(bundle, assemble_bundle(roots, Path::new("/"), certs)),
+            Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+        };
         match written {
             Ok(()) => rebuilt += 1,
             Err(e) => {
@@ -77,7 +133,7 @@ pub fn refresh() -> std::io::Result<usize> {
         }
         // the browser policy is bound beside the container's bundle
         if bundle == Path::new(AGENT_BUNDLE) {
-            if let Err(e) = read_ca(ca_path).and_then(|ca| write_browser_policy(&ca)) {
+            if let Err(e) = certs.and_then(|certs| write_browser_policy(&certs)) {
                 tracing::warn!(error = %e, "could not rewrite the credential CA browser policy")
             }
         }
@@ -87,7 +143,7 @@ pub fn refresh() -> std::io::Result<usize> {
 
 /// Agent-side location of the assembled bundle (tmpfs; rebuilt every boot).
 const AGENT_BUNDLE: &str = "/run/smolvm-credentials/ca-bundle.pem";
-/// Agent-side Chrome/Chromium policy trusting the machine CA.
+/// Agent-side Chrome/Chromium policy trusting the machine CA and extra roots.
 const AGENT_BROWSER_POLICY: &str = "/run/smolvm-credentials/browser-policy.json";
 
 /// Managed-policy directories of Chromium and of Google Chrome. Created when
@@ -108,32 +164,32 @@ const SYSTEM_BUNDLES: &[&str] = &[
     "etc/ssl/cert.pem",
 ];
 
-/// If the machine's credential CA is among `mounts`, assemble the trust bundle
-/// and bind it into the container at [`GUEST_CA_BUNDLE`].
+/// If the machine's credential CA or its extra CA roots are among `mounts`,
+/// assemble the trust bundle and bind it into the container at
+/// [`GUEST_CA_BUNDLE`].
 pub fn inject_into_container(spec: &mut OciSpec, rootfs: &Path, mounts: &[(String, String, bool)]) {
-    let Some((tag, _, _)) = mounts.iter().find(|(_, path, _)| path == GUEST_CA_DIR) else {
+    let Some(added) = Added::find(mounts, |tag, _| crate::storage::volume_bind_source(tag)) else {
         return;
     };
-    let ca_path = crate::storage::volume_bind_source(tag).join(GUEST_CA_FILE);
-    let ca = match read_ca(&ca_path) {
-        Ok(ca) => ca,
+    let certs = match added.read() {
+        Ok(certs) => certs,
         Err(e) => {
-            tracing::warn!(path = %ca_path.display(), error = %e, "credential CA not readable; workload will not trust the interceptor");
+            tracing::warn!(error = %e, "credential CA or extra CA roots not readable; workload will not trust them");
             return;
         }
     };
-    let bundle = assemble_bundle(rootfs, Path::new("/"), &ca);
+    let bundle = assemble_bundle(rootfs, Path::new("/"), &certs);
     if let Err(e) = write_bundle(&bundle) {
         tracing::warn!(error = %e, "could not write credential trust bundle");
         return;
     }
-    remember(&ca_path, rootfs, Path::new(AGENT_BUNDLE));
+    remember(&added, rootfs, Path::new(AGENT_BUNDLE));
     if let Err(e) = crate::storage::ensure_file_mount_target_under_root(rootfs, GUEST_CA_BUNDLE) {
         tracing::warn!(error = %e, "could not prepare credential trust bundle mountpoint");
         return;
     }
     spec.add_bind_mount(AGENT_BUNDLE, GUEST_CA_BUNDLE, true);
-    if let Err(e) = write_browser_policy(&ca) {
+    if let Err(e) = write_browser_policy(&certs) {
         tracing::warn!(error = %e, "could not write the credential CA browser policy");
         return;
     }
@@ -189,35 +245,34 @@ fn write_browser_policy(ca: &[u8]) -> std::io::Result<()> {
 }
 
 /// For a machine without a container image, whose commands run in the agent's
-/// own root: if the credential CA is among the boot `mounts`, assemble the
-/// trust bundle from the agent's roots and the CA and write it at
-/// [`GUEST_CA_BUNDLE`], where the workload's environment already points.
-/// Without it, clients that honour `SSL_CERT_FILE` trust nothing at all.
+/// own root: if the credential CA or the extra CA roots are among the boot
+/// `mounts`, assemble the trust bundle from the agent's roots and them and
+/// write it at [`GUEST_CA_BUNDLE`], where the workload's environment already
+/// points. Without it, clients that honour `SSL_CERT_FILE` trust nothing at
+/// all.
 pub fn install_for_agent_root(mounts: &[(String, String, bool)]) {
     install_bundle_at(mounts, Path::new("/"), Path::new(GUEST_CA_BUNDLE));
 }
 
 fn install_bundle_at(mounts: &[(String, String, bool)], root: &Path, bundle_path: &Path) {
-    if !mounts.iter().any(|(_, path, _)| path == GUEST_CA_DIR) {
+    // the agent mounts each boot share at its guest path in its own root
+    let Some(added) = Added::find(mounts, |_, path| root.join(path.trim_start_matches('/'))) else {
         return;
-    }
-    let ca_path = root
-        .join(GUEST_CA_DIR.trim_start_matches('/'))
-        .join(GUEST_CA_FILE);
-    let ca = match read_ca(&ca_path) {
-        Ok(ca) => ca,
+    };
+    let certs = match added.read() {
+        Ok(certs) => certs,
         Err(e) => {
-            tracing::warn!(path = %ca_path.display(), error = %e, "credential CA not readable; workload will not trust the interceptor");
+            tracing::warn!(error = %e, "credential CA or extra CA roots not readable; workload will not trust them");
             return;
         }
     };
-    let bundle = assemble_bundle(root, root, &ca);
+    let bundle = assemble_bundle(root, root, &certs);
     let written = bundle_path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(bundle_path, bundle));
     match written {
-        Ok(()) => remember(&ca_path, root, bundle_path),
+        Ok(()) => remember(&added, root, bundle_path),
         Err(e) => {
             tracing::warn!(path = %bundle_path.display(), error = %e, "could not write credential trust bundle")
         }
@@ -226,9 +281,10 @@ fn install_bundle_at(mounts: &[(String, String, bool)], root: &Path, bundle_path
 
 /// Prefer the image's own trust roots. Minimal images without roots still need
 /// public HTTPS trust: use the agent's bundled public roots in that case, then
-/// append the machine CA for intercepted hosts. Never use host-specific roots
-/// here; a host-specific root would silently widen the machine's trust.
-fn assemble_bundle(rootfs: &Path, agent_rootfs: &Path, ca: &[u8]) -> Vec<u8> {
+/// append `added` (the machine CA and the machine's extra roots). Never use
+/// host-specific roots here beyond those the machine was given; a host-specific
+/// root would silently widen the machine's trust.
+fn assemble_bundle(rootfs: &Path, agent_rootfs: &Path, added: &[u8]) -> Vec<u8> {
     let read_roots = |root: &Path| {
         SYSTEM_BUNDLES.iter().find_map(|candidate| {
             // through the image's own links: Fedora's bundle is an absolute
@@ -249,7 +305,7 @@ fn assemble_bundle(rootfs: &Path, agent_rootfs: &Path, ca: &[u8]) -> Vec<u8> {
     if !bundle.is_empty() && !bundle.ends_with(b"\n") {
         bundle.push(b'\n');
     }
-    bundle.extend_from_slice(ca);
+    bundle.extend_from_slice(added);
     if !bundle.ends_with(b"\n") {
         bundle.push(b'\n');
     }
@@ -374,6 +430,73 @@ mod tests {
         let text = std::fs::read_to_string(&bundle).unwrap();
         assert!(text.starts_with("-----BEGIN CERTIFICATE-----\npublic"));
         assert!(text.ends_with("machine\n-----END CERTIFICATE-----\n"));
+    }
+
+    /// A machine with extra CA roots and no credentials still gets the bundle: the image's roots, then its own.
+    /// With credentials too, the machine CA comes before the extra roots, and a rebuild keeps both.
+    #[test]
+    fn extra_roots_are_appended_with_or_without_the_machine_ca() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("etc/ssl/certs")).unwrap();
+        std::fs::write(
+            root.path().join("etc/ssl/certs/ca-certificates.crt"),
+            b"-----BEGIN CERTIFICATE-----\npublic\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let extra_dir = root
+            .path()
+            .join(GUEST_EXTRA_ROOTS_DIR.trim_start_matches('/'));
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        // no trailing newline: the bundle still ends in one
+        std::fs::write(
+            extra_dir.join(GUEST_EXTRA_ROOTS_FILE),
+            b"-----BEGIN CERTIFICATE-----\ncorp\n-----END CERTIFICATE-----",
+        )
+        .unwrap();
+        let extra = (
+            "smolvm1".to_string(),
+            GUEST_EXTRA_ROOTS_DIR.to_string(),
+            true,
+        );
+
+        let only_extra = root.path().join("only-extra.pem");
+        install_bundle_at(std::slice::from_ref(&extra), root.path(), &only_extra);
+        let text = std::fs::read_to_string(&only_extra).unwrap();
+        assert!(
+            text.starts_with("-----BEGIN CERTIFICATE-----\npublic"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("corp\n-----END CERTIFICATE-----\n"),
+            "{text}"
+        );
+        assert_eq!(text.matches("BEGIN CERTIFICATE").count(), 2);
+
+        let ca_dir = root.path().join(GUEST_CA_DIR.trim_start_matches('/'));
+        std::fs::create_dir_all(&ca_dir).unwrap();
+        std::fs::write(
+            ca_dir.join(GUEST_CA_FILE),
+            b"-----BEGIN CERTIFICATE-----\nmachine\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let both = root.path().join("both.pem");
+        let mounts = [
+            ("smolvm0".to_string(), GUEST_CA_DIR.to_string(), true),
+            extra,
+        ];
+        install_bundle_at(&mounts, root.path(), &both);
+        let order = |text: &str| {
+            ["public", "machine", "corp"].map(|name| text.find(&format!("\n{name}\n")).unwrap())
+        };
+        let text = std::fs::read_to_string(&both).unwrap();
+        let [public, machine, corp] = order(&text);
+        assert!(public < machine && machine < corp, "{text}");
+
+        refresh().unwrap();
+        let text = std::fs::read_to_string(&both).unwrap();
+        let [public, machine, corp] = order(&text);
+        assert!(public < machine && machine < corp, "{text}");
+        assert!(browser_policy(text.as_bytes()).len() > 2);
     }
 
     #[test]

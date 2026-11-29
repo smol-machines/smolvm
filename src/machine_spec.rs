@@ -167,6 +167,10 @@ pub struct CreateSpec {
     /// this host's environment. Always so for the API and for bindings a
     /// checkpoint brings.
     pub credentials_supplied_only: bool,
+    /// Extra CA roots, PEM content (never a host path, so no caller makes the
+    /// host read a file): trusted by the guest's CA bundle and the credential
+    /// interceptor. Validated by [`resolve`].
+    pub extra_ca_roots: Option<String>,
     /// Unix-socket bridges between host and guest.
     pub published_sockets: Vec<PublishedSocketConfig>,
 
@@ -288,6 +292,7 @@ impl CreateSpec {
             egress_rules,
             credentials,
             credentials_supplied_only,
+            extra_ca_roots,
             published_sockets,
             gpu,
             gpu_vram_mib,
@@ -367,6 +372,12 @@ impl CreateSpec {
                 (base, top) => top.or(base),
             },
             credentials_supplied_only: credentials_supplied_only || self.credentials_supplied_only,
+            extra_ca_roots: match (self.extra_ca_roots, extra_ca_roots) {
+                (Some(base), Some(top)) => {
+                    Some(smolvm_credentials::join_pem([base.as_str(), top.as_str()]))
+                }
+                (base, top) => top.or(base),
+            },
             published_sockets: list(self.published_sockets, published_sockets),
             gpu: gpu || self.gpu,
             gpu_vram_mib: gpu_vram_mib.or(self.gpu_vram_mib),
@@ -561,6 +572,8 @@ pub struct ResolvedSpec {
     pub credentials: Option<CredentialPolicy>,
     /// Credential values come only from the caller.
     pub credentials_supplied_only: bool,
+    /// Extra CA roots, validated PEM.
+    pub extra_ca_roots: Option<String>,
     /// Socket bridges.
     pub published_sockets: Vec<PublishedSocketConfig>,
     /// Vulkan GPU.
@@ -881,6 +894,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
         egress_rules,
         credentials,
         credentials_supplied_only,
+        extra_ca_roots,
         published_sockets,
         gpu,
         gpu_vram_mib,
@@ -900,6 +914,12 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
     } = spec;
 
     // Input checks that hold for every source.
+    let extra_ca_roots = extra_ca_roots
+        .map(|pem| {
+            smolvm_credentials::validate_extra_roots(&pem)
+                .map_err(|error| Error::config("create machine", error))
+        })
+        .transpose()?;
     for (name, reference) in &secret_refs {
         crate::secrets::validate_ref(reference, caller.secret_scope()).map_err(|error| {
             Error::config("create machine", format!("secret '{name}': {error}"))
@@ -1089,6 +1109,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 egress_rules,
                 credentials,
                 credentials_supplied_only,
+                extra_ca_roots,
                 published_sockets,
                 gpu,
                 gpu_vram_mib,
@@ -1218,6 +1239,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 egress_rules,
                 credentials,
                 credentials_supplied_only,
+                extra_ca_roots,
                 published_sockets,
                 gpu: gpu || pack.gpu,
                 gpu_vram_mib,
@@ -1558,6 +1580,9 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 // Bindings a checkpoint brings read this host's environment
                 // only once the host user has re-authorized them.
                 credentials_supplied_only: !host_values,
+                // A checkpoint carries none (an artifact never chooses what this host trusts); the restoring user names
+                // them again, as for host mounts, and they apply from the restored guest's next bundle.
+                extra_ca_roots,
                 published_sockets: Vec::new(),
                 gpu,
                 gpu_vram_mib: None,
@@ -1727,6 +1752,7 @@ impl ResolvedSpec {
         record.network_backend = self.network_backend;
         record.set_port_mappings(&self.ports);
         record.credential_policy = self.credentials.clone();
+        record.extra_ca_roots = self.extra_ca_roots.clone();
         record
     }
 
@@ -1797,6 +1823,7 @@ impl ResolvedSpec {
             credentials,
             // Read through `credentials_supplied_by_api` below.
             credentials_supplied_only: _,
+            extra_ca_roots,
             published_sockets,
             gpu,
             gpu_vram_mib,
@@ -1912,6 +1939,7 @@ impl ResolvedSpec {
             auto_ports,
             dns_filter_hosts: allowed_hosts,
             credential_policy: credentials,
+            extra_ca_roots,
             external_interceptor_required: restored.external_interceptor_required
                 || restored.mediated_egress_required,
             mediated_egress_required: restored.mediated_egress_required,
