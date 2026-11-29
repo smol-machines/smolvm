@@ -3871,12 +3871,18 @@ impl AgentManager {
                     }
                 }
                 let rootfs_path = self.rootfs_path();
+                // The virtio-gpu window this boot maps, for a later pause or
+                // checkpoint to size the RAM image by (see `gpu_window_mib`).
+                let gpu_window_mib = (resources.gpu || super::requested_display().is_some())
+                    .then(|| resources.effective_gpu_vram_mib());
                 if record.agent_rootfs_digest.as_deref() != Some(rootfs_digest.as_str())
                     || record.agent_rootfs_path.as_deref() != Some(rootfs_path.as_path())
+                    || record.gpu_window_mib != gpu_window_mib
                 {
                     db.update_reviewed_vm(&review, name, |r| {
                         r.agent_rootfs_digest = Some(rootfs_digest.clone());
                         r.agent_rootfs_path = Some(rootfs_path.clone());
+                        r.gpu_window_mib = gpu_window_mib;
                     })?;
                 }
                 if record.mediated_egress_required {

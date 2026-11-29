@@ -609,6 +609,12 @@ pub struct PortableCheckpointManifest {
     pub cpus: u8,
     /// Configured guest memory in MiB.
     pub memory_mib: u32,
+    /// Size in MiB of the virtio-gpu shared-memory window the captured
+    /// machine booted with (`--gpu` or a display), absent without one. The
+    /// window sits in the guest's address space above its RAM, so it widens the
+    /// RAM image a restore accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_window_mib: Option<u32>,
     /// Effective persistent storage size in GiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_gib: Option<u64>,
