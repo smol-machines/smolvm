@@ -364,6 +364,27 @@ fn is_link_local(ip: IpAddr) -> bool {
     }
 }
 
+/// The cloud instance-metadata and credential endpoints themselves, for a
+/// datapath that cannot floor all of `169.254.0.0/16`: the Kubernetes pod
+/// bridge ([`crate::netns_tap`]), where link-local addresses are ordinary pod
+/// infrastructure (Calico's `169.254.1.1` gateway, NodeLocal DNSCache's
+/// `169.254.20.10`). Covers `169.254.169.0/24` (IMDS on AWS, GCP, Azure,
+/// OpenStack, Oracle and the rest, plus AWS's resolver and time service),
+/// `169.254.170.0/24` (ECS task and EKS Pod Identity credentials), Alibaba's
+/// `100.100.100.200`, [`CLOUD_METADATA_V6`] and the IPv4-mapped forms. Every
+/// address here is also floored by [`is_link_local`] except Alibaba's.
+pub fn is_cloud_metadata_endpoint(ip: IpAddr) -> bool {
+    fn v4(v4: Ipv4Addr) -> bool {
+        matches!(v4.octets(), [169, 254, 169 | 170, _] | [100, 100, 100, 200])
+    }
+    match ip {
+        IpAddr::V4(addr) => v4(addr),
+        IpAddr::V6(addr) => {
+            CLOUD_METADATA_V6.contains(&addr) || addr.to_ipv4_mapped().is_some_and(v4)
+        }
+    }
+}
+
 /// IPv6 instance-metadata endpoints outside `fe80::/10`: AWS
 /// (`fd00:ec2::254`) and Google Cloud (`fd20:ce::254`).
 const CLOUD_METADATA_V6: [Ipv6Addr; 2] = [
@@ -1042,6 +1063,33 @@ mod tests {
         }
         let neighbour: IpAddr = "fd00:ec2::253".parse().unwrap();
         assert!(!is_floored(neighbour, FloorMode::MetadataOnly));
+    }
+
+    #[test]
+    fn metadata_endpoints_are_floored_without_the_rest_of_link_local() {
+        for address in [
+            "169.254.169.254",
+            "169.254.169.253",
+            "169.254.170.2",
+            "169.254.170.23",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200",
+        ] {
+            let ip: IpAddr = address.parse().unwrap();
+            assert!(is_cloud_metadata_endpoint(ip), "{address}");
+            // Every one but Alibaba's is inside the backends' wider floor.
+            if !address.ends_with("100.100.100.200") {
+                assert!(is_floored(ip, FloorMode::MetadataOnly), "{address}");
+            }
+        }
+        // Link-local pod infrastructure (Calico gateway, NodeLocal DNSCache).
+        for address in ["169.254.1.1", "169.254.20.10", "10.0.0.1", "fd00:ec2::253"] {
+            let ip: IpAddr = address.parse().unwrap();
+            assert!(!is_cloud_metadata_endpoint(ip), "{address}");
+        }
     }
 
     #[test]
