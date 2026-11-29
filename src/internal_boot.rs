@@ -245,10 +245,25 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
                     unsafe {
                         let fd = libc::open(
                             cpath.as_ptr(),
-                            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                            // Still root here, in the machine's directory: never
+                            // write through a link its VMM left at the name, nor
+                            // truncate a file that has another name.
+                            libc::O_WRONLY
+                                | libc::O_CREAT
+                                | libc::O_NOFOLLOW
+                                | libc::O_NONBLOCK
+                                | libc::O_CLOEXEC,
                             0o644,
                         );
-                        if fd >= 0 {
+                        let mut st: libc::stat = std::mem::zeroed();
+                        let own = fd >= 0
+                            && libc::fstat(fd, &mut st) == 0
+                            && st.st_mode & libc::S_IFMT == libc::S_IFREG
+                            && st.st_nlink == 1
+                            && libc::ftruncate(fd, 0) == 0;
+                        if fd >= 0 && !own {
+                            libc::close(fd);
+                        } else if fd >= 0 {
                             libc::dup2(fd, 2);
                             libc::close(fd);
                         }
@@ -266,9 +281,11 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
             }
         }
     } else if let Err(e) = crate::process::detach_stdio_to_stderr_file(&config.startup_error_log) {
-        let _ = std::fs::write(
+        // Replaces whatever is at the name, a link included, still as root.
+        let _ = crate::nofollow::replace_file(
             &config.startup_error_log,
-            format!("failed to redirect stdio: {}", e),
+            format!("failed to redirect stdio: {}", e).as_bytes(),
+            0o644,
         );
         crate::process::exit_child(1);
     }

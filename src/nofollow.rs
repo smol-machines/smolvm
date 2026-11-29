@@ -19,6 +19,71 @@
 
 use std::path::Path;
 
+/// `path` as a trusted base directory and the one name below it.
+fn base_and_name(path: &Path) -> std::io::Result<(&Path, &str)> {
+    match (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) {
+        (Some(base), Some(name)) => Ok((base, name)),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} names no file in a directory", path.display()),
+        )),
+    }
+}
+
+/// [`read`] of the file at `path`, whose directory is the trusted base: a
+/// file in a machine's directory, say, which its VMM may have swapped.
+pub(crate) fn read_file(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let (base, name) = base_and_name(path)?;
+    read(base, &[name], max)
+}
+
+/// [`write_replacing`] of the file at `path`, whose directory is the trusted
+/// base: a link at the name is replaced, never written through.
+pub(crate) fn replace_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    let (base, name) = base_and_name(path)?;
+    write_replacing(base, &[name], bytes, mode)
+}
+
+/// [`open_lock_file`] of the file at `path`, whose directory is the trusted
+/// base.
+pub(crate) fn lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let (base, name) = base_and_name(path)?;
+    open_lock_file(base, &[name])
+}
+
+/// Open the file at `path` without following a link at its name, and
+/// without blocking on a FIFO there, for a caller that checks what it got
+/// (a disk whose size and owner it knows).
+#[cfg(unix)]
+pub(crate) fn open_file(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Create a new file at `path`, dropping whatever name was there first, and
+/// never through a link: a name recreated in between fails the create.
+#[cfg(unix)]
+pub(crate) fn create_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
 /// Read `base/<components…>`, at most `max` bytes. A longer file is an error,
 /// never a truncated read.
 #[cfg(unix)]
@@ -669,6 +734,34 @@ mod windows {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A file named by its path in a machine's directory: a link at the name
+    /// is never read, written, opened or created through.
+    #[test]
+    fn a_link_at_a_files_name_is_replaced_never_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let name = dir.path().join("storage.formatted");
+        std::os::unix::fs::symlink(&victim, &name).unwrap();
+
+        assert!(read_file(&name, 64).is_err());
+        assert!(open_file(&name, true).is_err());
+        replace_file(&name, b"1", 0o644).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        assert!(!std::fs::symlink_metadata(&name).unwrap().is_symlink());
+        assert_eq!(read_file(&name, 64).unwrap(), b"1");
+
+        std::fs::remove_file(&name).unwrap();
+        std::os::unix::fs::symlink(&victim, &name).unwrap();
+        create_file(&name).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        assert_eq!(std::fs::read(&name).unwrap(), b"");
+
+        let lock = dir.path().join("egress-update.lock");
+        std::os::unix::fs::symlink(&victim, &lock).unwrap();
+        assert!(lock_file(&lock).is_err());
+    }
 
     /// Nothing is read through a link, on the way or at the file's name; a
     /// FIFO never blocks the reader; a file with a second name is refused;

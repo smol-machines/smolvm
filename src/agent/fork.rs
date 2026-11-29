@@ -1844,10 +1844,7 @@ fn qcow2_backing_format(path: &Path) -> Result<Option<crate::data::disk::DiskFor
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn copy_formatted_marker(golden: &Path, clone: &Path) {
     if std::fs::symlink_metadata(golden).is_ok_and(|marker| marker.is_file()) {
-        #[cfg(unix)]
-        let _ = crate::disk_utils::write_new_no_follow(clone, b"1");
-        #[cfg(not(unix))]
-        let _ = std::fs::write(clone, b"1");
+        let _ = crate::nofollow::replace_file(clone, b"1", 0o644);
     }
 }
 

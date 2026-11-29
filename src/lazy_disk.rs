@@ -154,9 +154,10 @@ pub fn write_memory_descriptor(stored: &Path, file: &str, restore_dir: &Path) ->
         "file": file,
         "objects": stored.join("objects"),
     });
-    crate::disk_utils::write_new_no_follow(
+    crate::nofollow::replace_file(
         &restore_dir.join(MEMORY_DESCRIPTOR),
         &serde_json::to_vec(&descriptor)?,
+        0o644,
     )
 }
 
@@ -326,28 +327,31 @@ pub fn publish(stored: &Path, file: &str, staged: &Path, disk: &Path) -> io::Res
         cache: disk.to_path_buf(),
         fill: true,
     };
-    let path = descriptor_path(disk);
-    let partial = suffixed(&path, ".partial");
-    crate::disk_utils::write_new_no_follow(&partial, &serde_json::to_vec(&descriptor)?)?;
-    std::fs::rename(&partial, &path)
+    crate::nofollow::replace_file(
+        &descriptor_path(disk),
+        &serde_json::to_vec(&descriptor)?,
+        0o644,
+    )
 }
+
+/// Largest descriptor or presence record read: a presence record holds a
+/// byte per chunk, and no disk has 2^24 of them.
+const MAX_RECORD: u64 = 1 << 24;
 
 /// Replace the presence record at `path`. Its directory may be the VMM's, so
 /// the record is written as a new file and renamed over the name, which
 /// replaces a link there rather than writing through it.
 fn write_present(path: &Path, present: &[u8]) -> io::Result<()> {
-    let partial = suffixed(path, ".partial");
-    crate::disk_utils::write_new_no_follow(&partial, present)?;
-    std::fs::rename(&partial, path)
+    crate::nofollow::replace_file(path, present, 0o644)
 }
 
 fn read_present(disk: &Path) -> io::Result<Vec<u8>> {
-    crate::disk_utils::read_no_follow(&present_path(disk))
+    crate::nofollow::read_file(&present_path(disk), MAX_RECORD)
 }
 
 fn read_descriptor(disk: &Path) -> io::Result<Descriptor> {
     let path = descriptor_path(disk);
-    serde_json::from_slice(&crate::disk_utils::read_no_follow(&path)?)
+    serde_json::from_slice(&crate::nofollow::read_file(&path, MAX_RECORD)?)
         .map_err(|error| invalid(format!("{}: {error}", path.display())))
 }
 
@@ -364,7 +368,7 @@ fn open_disk_to_fill(disk: &Path) -> io::Result<std::fs::File> {
             format!("{} {why}; refusing to fill it", disk.display()),
         )
     };
-    let file = match crate::disk_utils::open_no_follow(disk, true) {
+    let file = match crate::nofollow::open_file(disk, true) {
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
             return Err(refuse("is a symbolic link"));
         }
@@ -439,7 +443,7 @@ fn settle_in(store: &Path, dir: &Path) -> crate::Result<()> {
     })?;
     for disk in disks {
         let started = Instant::now();
-        let lock = crate::disk_utils::open_no_follow(&descriptor_path(&disk), false)
+        let lock = crate::nofollow::open_file(&descriptor_path(&disk), false)
             .and_then(|lock| {
                 if lock.metadata()?.is_file() {
                     Ok(lock)

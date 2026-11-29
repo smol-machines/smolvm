@@ -56,7 +56,9 @@ struct Busy(PathBuf);
 
 impl Busy {
     fn announce(path: PathBuf) -> Result<Self> {
-        std::fs::write(&path, std::process::id().to_string())
+        // In the machine's merge directory, which its VMM may own: replaced,
+        // never written through a link left at the name.
+        crate::nofollow::replace_file(&path, std::process::id().to_string().as_bytes(), 0o644)
             .map_err(|e| compact_err("announce merge", e))?;
         Ok(Busy(path))
     }

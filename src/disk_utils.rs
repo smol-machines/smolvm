@@ -78,8 +78,6 @@ pub(crate) fn copy_disk_from_template<D: DiskType>(
     size_bytes: u64,
     template_path: &Path,
 ) -> Result<()> {
-    use std::fs::OpenOptions;
-
     tracing::info!(
         template = %template_path.display(),
         target = %disk_path.display(),
@@ -94,6 +92,10 @@ pub(crate) fn copy_disk_from_template<D: DiskType>(
     }
 
     clone_or_copy_file(template_path, disk_path)?;
+    // Everything below goes through the copy's own descriptor: the machine's
+    // directory may belong to its VMM, which could swap the name for a link.
+    let copy = open_disk(disk_path, false)
+        .map_err(|e| Error::storage("open copied disk", e.to_string()))?;
     // The machine's own disk is writable by its owner whatever mode the template
     // carries. A clone keeps the source's mode, and a template left 0444 made every
     // new disk read-only: a VMM that drops to its machine's uid refused to boot
@@ -101,20 +103,22 @@ pub(crate) fn copy_disk_from_template<D: DiskType>(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(disk_path, std::fs::Permissions::from_mode(0o644))
+        copy.set_permissions(std::fs::Permissions::from_mode(0o644))
             .map_err(|e| Error::storage("set copied disk mode", e.to_string()))?;
     }
+    // The same file, now writable, reopened through its descriptor.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(descriptor_path(&copy, disk_path))
+        .map_err(|e| Error::storage("open for resize", e.to_string()))?;
 
     // The default overlay may already have a full-size ext4. With a compact
     // template the guest grows the filesystem to the requested size at boot.
-    let current_size = std::fs::metadata(disk_path)
+    let current_size = file
+        .metadata()
         .map_err(|e| Error::storage("read copied disk metadata", e.to_string()))?
         .len();
     if current_size < size_bytes {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(disk_path)
-            .map_err(|e| Error::storage("open for resize", e.to_string()))?;
         write_last_byte(&mut file, size_bytes, "seek for resize", "extend disk")?;
     } else if current_size > size_bytes {
         // A request below the template's size is a promise about an upper
@@ -127,15 +131,13 @@ pub(crate) fn copy_disk_from_template<D: DiskType>(
         // sparse file, so the filesystem usually fits already and cutting the
         // file is enough; the guest grows it to the disk. Only a filesystem
         // that really is larger than the request needs resize2fs.
-        let fits = ext4_filesystem_bytes(disk_path).is_some_and(|fs| fs <= size_bytes);
+        let opened = descriptor_path(&file, disk_path);
+        let fits = ext4_filesystem_bytes(&opened).is_some_and(|fs| fs <= size_bytes);
         if fits {
-            OpenOptions::new()
-                .write(true)
-                .open(disk_path)
-                .and_then(|file| file.set_len(size_bytes))
+            file.set_len(size_bytes)
                 .map_err(|e| Error::storage("truncate disk", e.to_string()))?;
         } else {
-            shrink_ext4_image::<D>(disk_path, size_bytes)?;
+            shrink_ext4_image::<D>(&file, &opened, size_bytes)?;
         }
     }
 
@@ -178,8 +180,14 @@ pub(crate) fn ext4_filesystem_bytes(disk_path: &Path) -> Option<u64> {
 
 /// Shrink the ext4 filesystem in `disk_path` to `size_bytes` and truncate
 /// the sparse file to match, so the guest's block device and filesystem
-/// agree on the requested size.
-fn shrink_ext4_image<D: DiskType>(disk_path: &Path, size_bytes: u64) -> Result<()> {
+/// agree on the requested size. `disk_path` reads the file behind `file`
+/// (its descriptor, see [`descriptor_path`]), so resize2fs never follows a
+/// name a machine's VMM swapped.
+fn shrink_ext4_image<D: DiskType>(
+    file: &std::fs::File,
+    disk_path: &Path,
+    size_bytes: u64,
+) -> Result<()> {
     let resize2fs = find_e2fsprogs_tool("resize2fs").ok_or_else(|| {
         let hint = if Os::current().is_macos() {
             "On macOS, install with: brew install e2fsprogs"
@@ -226,19 +234,54 @@ fn shrink_ext4_image<D: DiskType>(disk_path: &Path, size_bytes: u64) -> Result<(
             format!("resize2fs failed for {}: {detail}", disk_path.display()),
         ));
     }
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(disk_path)
-        .map_err(|e| Error::storage("open for truncate", e.to_string()))?;
     file.set_len(size_bytes)
         .map_err(|e| Error::storage("truncate disk", e.to_string()))?;
     Ok(())
 }
 
+/// Open the disk at `path`, for writing when `write`, never through a link at
+/// its name and only a regular file: a machine's disks sit in a directory its
+/// VMM may own.
+pub(crate) fn open_disk(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = crate::nofollow::open_file(path, write)?;
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(write)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// A path another process (resize2fs, mkfs) can open to reach the file
+/// behind `file`, which was opened from `path`: this process's descriptor on
+/// Linux, so a name swapped since is never followed; elsewhere `path`.
+fn descriptor_path(file: &std::fs::File, path: &Path) -> std::path::PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = path;
+        std::path::PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            file.as_raw_fd()
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        path.to_path_buf()
+    }
+}
+
 /// Expand a sparse disk image file to a new size.
 pub(crate) fn expand_sparse_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> Result<()> {
-    use std::fs::OpenOptions;
-
     // Use checked_mul so an absurd request (e.g. 2^34 GiB) returns a clean
     // error instead of overflowing u64 — which would debug-panic or, in release,
     // wrap to a tiny/zero byte count and silently truncate the sparse file.
@@ -251,9 +294,13 @@ pub(crate) fn expand_sparse_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> 
             ),
         )
     })?;
+    // One descriptor for every read and write below: the machine's directory
+    // may be its VMM's, which could swap the disk's name for a link.
+    let mut file = open_disk(path, true)
+        .map_err(|e| Error::storage("open disk for expansion", e.to_string()))?;
     // A qcow2 disk's size is its header's virtual size, not its file length:
     // lengthening the file only pads the image and the guest never sees it.
-    if let Some(current_size) = qcow2_virtual_size(path)? {
+    if let Some(current_size) = qcow2_virtual_size(&mut file)? {
         if new_size_bytes == current_size {
             return Ok(());
         }
@@ -275,9 +322,10 @@ pub(crate) fn expand_sparse_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> 
             "expanding {} qcow2 disk",
             D::NAME
         );
-        return set_qcow2_virtual_size(path, new_size_bytes);
+        return set_qcow2_virtual_size(&mut file, new_size_bytes);
     }
-    let current_size = std::fs::metadata(path)
+    let current_size = file
+        .metadata()
         .map_err(|e| Error::storage("get disk metadata", e.to_string()))?
         .len();
 
@@ -306,10 +354,6 @@ pub(crate) fn expand_sparse_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> 
         D::NAME
     );
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|e| Error::storage("open disk for expansion", e.to_string()))?;
     write_last_byte(
         &mut file,
         new_size_bytes,
@@ -354,7 +398,12 @@ pub(crate) fn format_disk_with_mkfs<D: DiskType>(disk_path: &Path) -> Result<()>
         )
     })?;
 
-    let path_str = disk_path
+    // mkfs reaches the disk through this process's descriptor of it, never
+    // by a name a machine's VMM could have swapped for a link.
+    let disk =
+        open_disk(disk_path, false).map_err(|e| Error::storage("open disk", e.to_string()))?;
+    let opened = descriptor_path(&disk, disk_path);
+    let path_str = opened
         .to_str()
         .ok_or_else(|| Error::storage("validate path", "disk path contains invalid characters"))?;
 
@@ -407,11 +456,11 @@ pub(crate) fn format_disk_with_mkfs<D: DiskType>(disk_path: &Path) -> Result<()>
 const QCOW2_SIZE_OFFSET: u64 = 24;
 
 /// The virtual size recorded in a qcow2 header, or `None` for any other file.
-fn qcow2_virtual_size(path: &Path) -> Result<Option<u64>> {
+fn qcow2_virtual_size(file: &mut std::fs::File) -> Result<Option<u64>> {
     use std::io::Read;
     let mut header = [0u8; 32];
-    let mut file =
-        std::fs::File::open(path).map_err(|e| Error::storage("open disk", e.to_string()))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| Error::storage("read disk header", e.to_string()))?;
     match file.read_exact(&mut header) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -426,12 +475,7 @@ fn qcow2_virtual_size(path: &Path) -> Result<Option<u64>> {
 /// Grow a qcow2 image by rewriting its header's virtual size. Clusters past
 /// the old end are unallocated, so they read through to any backing file and
 /// as zeros past its end; the L1 table grows on the first write that needs it.
-fn set_qcow2_virtual_size(path: &Path, new_size_bytes: u64) -> Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|e| Error::storage("open disk for expansion", e.to_string()))?;
+fn set_qcow2_virtual_size(file: &mut std::fs::File, new_size_bytes: u64) -> Result<()> {
     file.seek(SeekFrom::Start(QCOW2_SIZE_OFFSET))
         .and_then(|_| file.write_all(&new_size_bytes.to_be_bytes()))
         .and_then(|()| file.sync_all())
@@ -726,11 +770,17 @@ fn sparse_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
             "sparse copy source must be a regular file with a supported length",
         ));
     }
-    let mut destination = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(dst)?;
+    // Never through a link at the destination's name: copies land in machine
+    // directories a VMM may own.
+    let mut destination = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dst)?
+    };
     let target = destination.metadata()?;
     if metadata.dev() == target.dev() && metadata.ino() == target.ino() {
         return Err(std::io::Error::new(
@@ -881,55 +931,6 @@ fn copy_extent_exact(
     Ok(())
 }
 
-/// Open `path` without following a link at its name, and without blocking on
-/// a FIFO there: for a file root opens in a directory a machine's VMM owns,
-/// which could have swapped any name in it for a link to a host file.
-#[cfg(unix)]
-pub fn open_no_follow(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(write)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-}
-
-/// Read `path` as [`open_no_follow`] opens it, refusing anything but a
-/// regular file.
-#[cfg(unix)]
-pub fn read_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut file = open_no_follow(path, false)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// Write `bytes` to a new file at `path`, dropping whatever name was there
-/// first: never through a link or into an existing file a VMM put at the
-/// name. A name recreated in between fails the write instead of being used.
-#[cfg(unix)]
-pub fn write_new_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
 #[cfg(all(test, unix))]
 mod sparse_archive_tests;
 
@@ -937,22 +938,6 @@ mod sparse_archive_tests;
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    #[test]
-    fn a_link_at_a_name_is_replaced_never_written_or_read_through() {
-        let dir = tempfile::tempdir().unwrap();
-        let victim = dir.path().join("victim");
-        std::fs::write(&victim, b"host file").unwrap();
-        let name = dir.path().join("storage.formatted");
-        std::os::unix::fs::symlink(&victim, &name).unwrap();
-
-        assert!(read_no_follow(&name).is_err());
-        assert!(open_no_follow(&name, true).is_err());
-        write_new_no_follow(&name, b"1").unwrap();
-        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
-        assert!(!std::fs::symlink_metadata(&name).unwrap().is_symlink());
-        assert_eq!(read_no_follow(&name).unwrap(), b"1");
-    }
     use std::io::{Seek, SeekFrom, Write};
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1262,6 +1247,36 @@ mod tests {
                 allocated < logical_len / 2,
                 "sparse clone must not allocate the full {logical_len} bytes (got {allocated} allocated)"
             );
+        }
+    }
+
+    /// A machine's disks sit in a directory its VMM may own once it has run:
+    /// a disk it swapped for a link is never grown, created or chmodded
+    /// through it.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_swapped_for_a_link_is_not_resized_or_created_through_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let victim = temp.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let disk = temp.path().join("storage.raw");
+        std::os::unix::fs::symlink(&victim, &disk).unwrap();
+        assert!(expand_sparse_disk::<crate::storage::Storage>(&disk, 1).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+
+        // A dangling link where a new disk is copied: the disk takes the
+        // link's place, and nothing is created where it pointed.
+        let template = temp.path().join("template.raw");
+        std::fs::write(&template, vec![1_u8; 4096]).unwrap();
+        let missing = temp.path().join("created-by-root");
+        let overlay = temp.path().join("overlay.raw");
+        std::os::unix::fs::symlink(&missing, &overlay).unwrap();
+        let copied =
+            copy_disk_from_template::<crate::storage::Overlay>(&overlay, 1 << 20, &template);
+        assert!(!missing.exists());
+        if copied.is_ok() {
+            let disk = std::fs::symlink_metadata(&overlay).unwrap();
+            assert!(disk.is_file() && disk.len() == 1 << 20);
         }
     }
 

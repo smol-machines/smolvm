@@ -2674,7 +2674,9 @@ fn capture_with_completion(
                 "manifest.bin" => stream.layout(),
                 _ => unreachable!("memory payload is streamed separately"),
             };
-            std::fs::write(snapshot_dir.join(file), bytes)
+            // The VMM may write this directory too: replace, never write
+            // through a link it left.
+            crate::nofollow::replace_file(&snapshot_dir.join(file), bytes, 0o600)
                 .map_err(|e| Error::agent("stage streamed checkpoint metadata", e.to_string()))?;
             continue;
         }
@@ -4297,10 +4299,10 @@ pub fn materialize_pack_layers_with_options(
     if chunked && smolvm_pack::extract::is_extracted(&prepared) {
         std::fs::create_dir_all(&cache_dir)
             .map_err(|error| Error::agent("point at prepared checkpoint", error.to_string()))?;
+        // Beside the machine's data, which its VMM may own: replaced, never
+        // written through a link at the name.
         let pointer = crate::agent::shared_pack_pointer_path(&cache_dir);
-        let partial = pointer.with_extension("partial");
-        std::fs::write(&partial, prepared.as_os_str().as_encoded_bytes())
-            .and_then(|()| std::fs::rename(&partial, &pointer))
+        crate::nofollow::replace_file(&pointer, prepared.as_os_str().as_encoded_bytes(), 0o644)
             .map_err(|error| Error::agent("point at prepared checkpoint", error.to_string()))?;
         return Ok(());
     }
@@ -7518,11 +7520,7 @@ fn install_with(
         // which may have left a link at a marker's name.
         for disk in checkpoint.disks.iter().filter(|disk| disk.role != "cache") {
             let marker = vm_data_dir.join(format!("{}.formatted", disk.role));
-            #[cfg(unix)]
-            let written = crate::disk_utils::write_new_no_follow(&marker, b"1");
-            #[cfg(not(unix))]
-            let written = std::fs::write(&marker, b"1");
-            written.map_err(|error| {
+            crate::nofollow::replace_file(&marker, b"1", 0o644).map_err(|error| {
                 Error::agent("mark checkpoint disk formatted", error.to_string())
             })?;
         }

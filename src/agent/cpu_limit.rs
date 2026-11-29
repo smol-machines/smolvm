@@ -69,7 +69,7 @@ impl ActiveLimit {
 /// reports. The file is read first, so a machine without a limit costs no
 /// process lookup.
 fn read_limit_at(path: &Path, pid: i32, started: impl FnOnce() -> Option<u64>) -> Option<u32> {
-    let limit = ActiveLimit::parse(&std::fs::read_to_string(path).ok()?)?;
+    let limit = ActiveLimit::parse(&read_record(path)?)?;
     (limit.pid == pid && limit.started == started()).then_some(limit.millicpus)
 }
 
@@ -83,8 +83,7 @@ pub fn read_active_cpu_limit(name: &str, pid: Option<i32>) -> Option<u32> {
 }
 
 fn read_desired_at(dir: &Path) -> Option<u32> {
-    std::fs::read_to_string(dir.join(DESIRED_FILE))
-        .ok()?
+    read_record(&dir.join(DESIRED_FILE))?
         .trim()
         .parse()
         .ok()
@@ -93,13 +92,15 @@ fn read_desired_at(dir: &Path) -> Option<u32> {
 
 /// Replace `path` with `contents` through a temp file and rename, so a reader
 /// sees the old contents or the new ones, and a failed write leaves the old.
+/// The machine's directory may be its VMM's, so no link a VMM left at the
+/// name (or at a temporary one) is written through.
 fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let written = std::fs::write(&tmp, contents).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+    crate::nofollow::replace_file(path, contents.as_bytes(), 0o644)
+}
+
+/// The small record at `path`, read without following a link at its name.
+fn read_record(path: &Path) -> Option<String> {
+    String::from_utf8(crate::nofollow::read_file(path, 4096).ok()?).ok()
 }
 
 fn remove_if_present(path: &Path) -> std::io::Result<()> {
@@ -252,6 +253,22 @@ pub fn set_cpu_limit(db: &SmolvmDb, name: &str, millicpus: Option<u32>) -> Resul
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_a_limit_record_is_replaced_and_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"2000\n").unwrap();
+        let machine = dir.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        std::os::unix::fs::symlink(&victim, machine.join(DESIRED_FILE)).unwrap();
+        assert_eq!(read_desired_at(&machine), None);
+
+        record_desired_at(&machine, Some(1500)).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"2000\n");
+        assert_eq!(read_desired_at(&machine), Some(1500));
+    }
+
     #[test]
     fn limit_must_be_nonzero_and_within_the_normal_cap() {
         assert!(validate_millicpus(0, 4).is_err());
@@ -374,10 +391,18 @@ mod tests {
     fn a_failed_atomic_write_leaves_the_previous_limit() {
         let dir = tempfile::tempdir().unwrap();
         record_desired_at(dir.path(), Some(200)).unwrap();
-        // A directory where the temp file goes makes the write fail.
-        std::fs::create_dir(dir.path().join("cpu-limit-desired.tmp")).unwrap();
-        assert!(record_desired_at(dir.path(), Some(50)).is_err());
-        assert_eq!(read_desired_at(dir.path()), Some(200));
+        // A directory no temp file can be made in makes the write fail (root
+        // could make one anyway).
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |bits| std::fs::Permissions::from_mode(bits);
+            std::fs::set_permissions(dir.path(), mode(0o500)).unwrap();
+            let failed = record_desired_at(dir.path(), Some(50)).is_err();
+            std::fs::set_permissions(dir.path(), mode(0o700)).unwrap();
+            assert!(failed);
+            assert_eq!(read_desired_at(dir.path()), Some(200));
+        }
         for bad in ["", "0", "x"] {
             std::fs::write(dir.path().join(DESIRED_FILE), bad).unwrap();
             assert_eq!(read_desired_at(dir.path()), None, "{bad:?}");

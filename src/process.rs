@@ -4784,10 +4784,22 @@ pub fn detach_stdio() {}
 /// preserving boot-time diagnostics for later inspection.
 #[cfg(unix)]
 pub fn detach_stdio_to_stderr_file(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // A machine's log sits in its directory, which its VMM owns once it has
+    // run, and this process may still be root: never append through a link
+    // at the name, nor to a file with another name, nor block on a FIFO.
     let stderr_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    let metadata = stderr_file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular log file", path.display()),
+        ));
+    }
     let stderr_fd = stderr_file.into_raw_fd();
 
     unsafe {
