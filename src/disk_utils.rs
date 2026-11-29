@@ -881,12 +881,78 @@ fn copy_extent_exact(
     Ok(())
 }
 
+/// Open `path` without following a link at its name, and without blocking on
+/// a FIFO there: for a file root opens in a directory a machine's VMM owns,
+/// which could have swapped any name in it for a link to a host file.
+#[cfg(unix)]
+pub fn open_no_follow(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Read `path` as [`open_no_follow`] opens it, refusing anything but a
+/// regular file.
+#[cfg(unix)]
+pub fn read_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = open_no_follow(path, false)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Write `bytes` to a new file at `path`, dropping whatever name was there
+/// first: never through a link or into an existing file a VMM put at the
+/// name. A name recreated in between fails the write instead of being used.
+#[cfg(unix)]
+pub fn write_new_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 #[cfg(all(test, unix))]
 mod sparse_archive_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_a_name_is_replaced_never_written_or_read_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let name = dir.path().join("storage.formatted");
+        std::os::unix::fs::symlink(&victim, &name).unwrap();
+
+        assert!(read_no_follow(&name).is_err());
+        assert!(open_no_follow(&name, true).is_err());
+        write_new_no_follow(&name, b"1").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        assert!(!std::fs::symlink_metadata(&name).unwrap().is_symlink());
+        assert_eq!(read_no_follow(&name).unwrap(), b"1");
+    }
     use std::io::{Seek, SeekFrom, Write};
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -23,7 +23,11 @@
 //! stored checkpoint a machine's lazy disks read is recorded in the store,
 //! root-only ([`record`]): the launcher mounts only that checkpoint for the
 //! VMM, [`settle`] fills only from it, and retention keeps it while the
-//! machine still has lazy disks ([`kept_checkpoints`]).
+//! machine still has lazy disks ([`kept_checkpoints`]). Nor are its names:
+//! root opens every file there without following a link at the name, writes
+//! only new files, and fills only a disk that is a regular file of the
+//! directory's owner, so a VMM that swaps one for a link gets nothing written
+//! anywhere else.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -150,9 +154,9 @@ pub fn write_memory_descriptor(stored: &Path, file: &str, restore_dir: &Path) ->
         "file": file,
         "objects": stored.join("objects"),
     });
-    std::fs::write(
-        restore_dir.join(MEMORY_DESCRIPTOR),
-        serde_json::to_vec(&descriptor)?,
+    crate::disk_utils::write_new_no_follow(
+        &restore_dir.join(MEMORY_DESCRIPTOR),
+        &serde_json::to_vec(&descriptor)?,
     )
 }
 
@@ -324,25 +328,63 @@ pub fn publish(stored: &Path, file: &str, staged: &Path, disk: &Path) -> io::Res
     };
     let path = descriptor_path(disk);
     let partial = suffixed(&path, ".partial");
-    std::fs::write(&partial, serde_json::to_vec(&descriptor)?)?;
+    crate::disk_utils::write_new_no_follow(&partial, &serde_json::to_vec(&descriptor)?)?;
     std::fs::rename(&partial, &path)
 }
 
+/// Replace the presence record at `path`. Its directory may be the VMM's, so
+/// the record is written as a new file and renamed over the name, which
+/// replaces a link there rather than writing through it.
 fn write_present(path: &Path, present: &[u8]) -> io::Result<()> {
     let partial = suffixed(path, ".partial");
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&partial)?;
-        file.write_all(present)?;
-        file.sync_all()?;
-    }
+    crate::disk_utils::write_new_no_follow(&partial, present)?;
     std::fs::rename(&partial, path)
+}
+
+fn read_present(disk: &Path) -> io::Result<Vec<u8>> {
+    crate::disk_utils::read_no_follow(&present_path(disk))
 }
 
 fn read_descriptor(disk: &Path) -> io::Result<Descriptor> {
     let path = descriptor_path(disk);
-    serde_json::from_slice(&std::fs::read(&path)?)
+    serde_json::from_slice(&crate::disk_utils::read_no_follow(&path)?)
         .map_err(|error| invalid(format!("{}: {error}", path.display())))
+}
+
+/// Open `disk` to fill it. Root fills disks in a machine's directory, whose
+/// VMM could have swapped the disk for a link, or a hard link, to any host
+/// file. So the disk must be a regular file at its own name, owned by the
+/// directory's owner, or by this process with no other name (a disk root
+/// staged that the machine never ran on).
+fn open_disk_to_fill(disk: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let refuse = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} {why}; refusing to fill it", disk.display()),
+        )
+    };
+    let file = match crate::disk_utils::open_no_follow(disk, true) {
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(refuse("is a symbolic link"));
+        }
+        other => other?,
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(refuse("is not a regular file"));
+    }
+    let directory_owner = disk
+        .parent()
+        .and_then(|dir| std::fs::symlink_metadata(dir).ok())
+        .map(|dir| dir.uid());
+    let me = unsafe { libc::geteuid() };
+    let owned =
+        Some(metadata.uid()) == directory_owner || (metadata.uid() == me && metadata.nlink() == 1);
+    if !owned {
+        return Err(refuse("is not a file of its machine"));
+    }
+    Ok(file)
 }
 
 /// The stored checkpoint a descriptor names.
@@ -397,7 +439,15 @@ fn settle_in(store: &Path, dir: &Path) -> crate::Result<()> {
     })?;
     for disk in disks {
         let started = Instant::now();
-        let lock = std::fs::File::open(descriptor_path(&disk)).map_err(failed)?;
+        let lock = crate::disk_utils::open_no_follow(&descriptor_path(&disk), false)
+            .and_then(|lock| {
+                if lock.metadata()?.is_file() {
+                    Ok(lock)
+                } else {
+                    Err(invalid("lazy disk descriptor is not a regular file"))
+                }
+            })
+            .map_err(failed)?;
         let served = match lock.try_lock() {
             Ok(()) => false,
             Err(std::fs::TryLockError::WouldBlock) => true,
@@ -460,7 +510,7 @@ fn wait_filled(checkpoint: &Path, disk: &Path, timeout: Duration) -> io::Result<
     let chunks = chunked_file(checkpoint, disk)?.chunks();
     let deadline = Instant::now() + timeout;
     loop {
-        if std::fs::read(present_path(disk)).is_ok_and(|p| all_present(&p, chunks)) {
+        if read_present(disk).is_ok_and(|p| all_present(&p, chunks)) {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -506,18 +556,18 @@ fn read_arriving(
 /// the caller holds the descriptor's lock exclusively.
 fn fill(checkpoint: &Path, disk: &Path) -> io::Result<()> {
     let chunked = chunked_file(checkpoint, disk)?;
-    let present = std::fs::read(present_path(disk))?;
+    let present = read_present(disk)?;
+    let file = open_disk_to_fill(disk)?;
     // A record that does not describe this file could claim chunks the file
     // lacks, or lose ones the guest wrote: neither can be repaired here.
     // A qcow2 layer the guest wrote may have grown past the checkpoint's
     // bytes; those are its own and are kept.
-    if present.len() != chunked.chunks() || std::fs::metadata(disk)?.len() < chunked.size() {
+    if present.len() != chunked.chunks() || file.metadata()?.len() < chunked.size() {
         return Err(invalid("lazy disk presence record does not match the disk"));
     }
     if all_present(&present, chunked.chunks()) {
         return Ok(());
     }
-    let file = std::fs::OpenOptions::new().write(true).open(disk)?;
     let missing: Vec<usize> = (0..chunked.chunks())
         .filter(|&i| present[i] != 1 && !chunked.is_zero(i))
         .collect();
@@ -761,6 +811,63 @@ mod tests {
         materialize_memory(&stored, &restore).unwrap();
         assert!(!has_lazy_memory(&restore));
         assert_eq!(std::fs::read(restore.join("memory.bin")).unwrap(), data);
+    }
+
+    /// A host file the size of `m`'s disk, which a fill would not refuse on
+    /// length alone.
+    fn host_file(m: &Setup) -> (PathBuf, Vec<u8>) {
+        let path = m._root.path().join("victim");
+        let bytes = vec![0x5a; std::fs::metadata(&m.disk).unwrap().len() as usize];
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    }
+
+    #[test]
+    fn a_disk_swapped_for_a_link_is_not_filled_through_it() {
+        let m = lazy_machine(&pattern(3 * MIB));
+        let (victim, before) = host_file(&m);
+        std::fs::remove_file(&m.disk).unwrap();
+        std::os::unix::fs::symlink(&victim, &m.disk).unwrap();
+
+        let error = settle_in(&m.store, &m.machine).unwrap_err().to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(std::fs::read(&victim).unwrap(), before);
+    }
+
+    #[test]
+    fn a_link_at_the_presence_records_is_never_written_through() {
+        let data = pattern(3 * MIB);
+        let m = lazy_machine(&data);
+        let (victim, before) = host_file(&m);
+        // Where the fill stages its new record, before renaming it over.
+        let partial = suffixed(&present_path(&m.disk), ".partial");
+        std::os::unix::fs::symlink(&victim, &partial).unwrap();
+
+        settle_in(&m.store, &m.machine).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), before);
+        assert_eq!(std::fs::read(&m.disk).unwrap(), data);
+
+        // A record that is itself a link is not read through either.
+        let m = lazy_machine(&data);
+        let (victim, _) = host_file(&m);
+        std::fs::remove_file(present_path(&m.disk)).unwrap();
+        std::os::unix::fs::symlink(&victim, present_path(&m.disk)).unwrap();
+        assert!(settle_in(&m.store, &m.machine).is_err());
+        assert!(is_lazy(&m.disk));
+    }
+
+    #[test]
+    fn publishing_replaces_a_link_at_the_descriptor_instead_of_writing_through_it() {
+        let m = lazy_machine(&pattern(2 * MIB));
+        let (victim, before) = host_file(&m);
+        let staged = m.machine.join(".staged-again");
+        stage(&m.stored, FILE, &staged).unwrap();
+        let disk = m.machine.join("overlay.raw");
+        let partial = suffixed(&descriptor_path(&disk), ".partial");
+        std::os::unix::fs::symlink(&victim, &partial).unwrap();
+        publish(&m.stored, FILE, &staged, &disk).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), before);
+        assert!(read_descriptor(&disk).is_ok());
     }
 
     #[test]

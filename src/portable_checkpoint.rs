@@ -7514,10 +7514,17 @@ fn install_with(
             crate::disk_grants::record_named(&vm_data_dir.join(name));
         }
         crate::agent::create_disk_overlays(&cow_tops)?;
+        // A resume installs into a directory the paused machine's VMM owned,
+        // which may have left a link at a marker's name.
         for disk in checkpoint.disks.iter().filter(|disk| disk.role != "cache") {
-            std::fs::write(vm_data_dir.join(format!("{}.formatted", disk.role)), b"1").map_err(
-                |error| Error::agent("mark checkpoint disk formatted", error.to_string()),
-            )?;
+            let marker = vm_data_dir.join(format!("{}.formatted", disk.role));
+            #[cfg(unix)]
+            let written = crate::disk_utils::write_new_no_follow(&marker, b"1");
+            #[cfg(not(unix))]
+            let written = std::fs::write(&marker, b"1");
+            written.map_err(|error| {
+                Error::agent("mark checkpoint disk formatted", error.to_string())
+            })?;
         }
         Ok(())
     })();

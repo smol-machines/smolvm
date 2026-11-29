@@ -1837,6 +1837,20 @@ fn qcow2_backing_format(path: &Path) -> Result<Option<crate::data::disk::DiskFor
     Ok(None)
 }
 
+/// Mark a clone's disk formatted when its golden's is. A marker says so only
+/// by existing, so its bytes are not copied: the golden's VMM owns that
+/// directory and could have made the marker a link to any host file, whose
+/// copy would land in the clone's directory and pass to the clone's uid.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn copy_formatted_marker(golden: &Path, clone: &Path) {
+    if std::fs::symlink_metadata(golden).is_ok_and(|marker| marker.is_file()) {
+        #[cfg(unix)]
+        let _ = crate::disk_utils::write_new_no_follow(clone, b"1");
+        #[cfg(not(unix))]
+        let _ = std::fs::write(clone, b"1");
+    }
+}
+
 /// Preserve relative backing names when an active qcow2 image is moved into a
 /// fork-generation directory. Portable checkpoint disks deliberately use
 /// compact relative names (`0`, `1`, ...); moving only the top image would make
@@ -3975,10 +3989,7 @@ fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Resul
             // Marker basename is the disk stem + ".formatted" (same for the
             // golden's `.raw`/`.qcow2` and the clone's `.qcow2`).
             let marker = Path::new(raw).with_extension("formatted");
-            let src_marker = gdir.join(&marker);
-            if src_marker.exists() {
-                let _ = std::fs::copy(&src_marker, clone_dir.join(&marker));
-            }
+            copy_formatted_marker(&gdir.join(&marker), &clone_dir.join(&marker));
         }
     }
     #[cfg(target_os = "macos")]
@@ -4011,10 +4022,7 @@ fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Resul
                     .map_err(|e| Error::agent("clone disk", format!("{}: {e}", src.display())))?;
             }
             let marker = Path::new(raw).with_extension("formatted");
-            let src_marker = gdir.join(&marker);
-            if src_marker.exists() {
-                let _ = std::fs::copy(&src_marker, clone_dir.join(&marker));
-            }
+            copy_formatted_marker(&gdir.join(&marker), &clone_dir.join(&marker));
         }
     }
     Ok(())
@@ -5591,6 +5599,39 @@ tmpfs /tmp tmpfs rw 0 0
             std::fs::metadata(generation.join("0")).unwrap().ino(),
             "backing should be preserved without copying its contents"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_clone_gets_a_formatted_marker_but_never_what_a_link_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let golden = temp.path().join("golden");
+        let clone = temp.path().join("clone");
+        std::fs::create_dir_all(&golden).unwrap();
+        std::fs::create_dir_all(&clone).unwrap();
+        let secret = temp.path().join("secret");
+        std::fs::write(&secret, b"host secret").unwrap();
+
+        // The golden's VMM made its marker a link to a host file.
+        std::os::unix::fs::symlink(&secret, golden.join("storage.formatted")).unwrap();
+        copy_formatted_marker(
+            &golden.join("storage.formatted"),
+            &clone.join("storage.formatted"),
+        );
+        assert!(!clone.join("storage.formatted").exists());
+
+        std::fs::write(golden.join("overlay.formatted"), b"1").unwrap();
+        // And left a link where the clone's marker goes.
+        std::os::unix::fs::symlink(&secret, clone.join("overlay.formatted")).unwrap();
+        copy_formatted_marker(
+            &golden.join("overlay.formatted"),
+            &clone.join("overlay.formatted"),
+        );
+        assert_eq!(
+            std::fs::read(clone.join("overlay.formatted")).unwrap(),
+            b"1"
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"host secret");
     }
 
     #[cfg(target_os = "linux")]
