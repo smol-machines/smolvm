@@ -551,17 +551,29 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
     {
         use std::ffi::CString;
 
-        if dst.exists() {
-            let _ = std::fs::remove_file(dst);
-        }
-
+        // clonefile() creates through a link left at its destination name, and
+        // the destination may sit in a directory a VMM owns: clone to a fresh
+        // name beside it and rename that over whatever is at `dst`.
+        let staging = dst.with_file_name(format!(
+            ".{}.clone-{}-{}",
+            dst.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default(),
+        ));
         let src_c = CString::new(src.to_string_lossy().as_bytes())
             .map_err(|e| Error::storage("clonefile src path", e.to_string()))?;
-        let dst_c = CString::new(dst.to_string_lossy().as_bytes())
+        let staging_c = CString::new(staging.to_string_lossy().as_bytes())
             .map_err(|e| Error::storage("clonefile dst path", e.to_string()))?;
 
-        let ret = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+        let ret = unsafe { libc::clonefile(src_c.as_ptr(), staging_c.as_ptr(), 0) };
         if ret == 0 {
+            if let Err(error) = std::fs::rename(&staging, dst) {
+                let _ = std::fs::remove_file(&staging);
+                return Err(Error::storage("publish cloned file", error.to_string()));
+            }
             tracing::debug!(src = %src.display(), dst = %dst.display(), "clonefile succeeded");
             return Ok(());
         }
@@ -571,6 +583,10 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
             errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
             "clonefile unavailable, falling back to sparse copy"
         );
+        // The sparse copy refuses a link at `dst`; take one out of its way.
+        if std::fs::symlink_metadata(dst).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(dst);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -583,7 +599,8 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
         // are flattened and packed. Unsupported filesystems return EXDEV /
         // EOPNOTSUPP and fall through to the portable sparse copier.
         const FICLONE: libc::c_ulong = 0x4004_9409;
-        if dst.exists() {
+        // A dangling link counts too: the create below refuses any name in use.
+        if std::fs::symlink_metadata(dst).is_ok() {
             let _ = std::fs::remove_file(dst);
         }
         let reflink = (|| -> std::io::Result<()> {
