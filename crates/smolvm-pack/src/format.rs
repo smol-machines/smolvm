@@ -744,6 +744,13 @@ pub struct CheckpointSettings {
     /// Seconds after boot before health checks start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_startup_grace_secs: Option<u64>,
+    /// The captured guest had the machine's extra CA roots mounted. The roots
+    /// themselves never travel (an artifact does not choose what the restoring
+    /// host trusts), but the resumed guest needs the same devices, so the
+    /// restore mounts the directory again: with the roots the restoring user
+    /// names, else empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extra_ca_roots_mount: bool,
 }
 
 impl CheckpointSettings {

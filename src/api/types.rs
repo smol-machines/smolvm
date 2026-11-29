@@ -316,6 +316,17 @@ pub struct SetMachineEnvRequest {
     pub env: std::collections::BTreeMap<String, String>,
 }
 
+/// Body of `PUT /api/v1/machines/{name}/extra-ca-roots`: the machine's extra
+/// CA roots, replacing what it had.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetExtraCaRootsRequest {
+    /// PEM certificates (the content, never a path on the server; at most
+    /// 2 MiB), or `null` to remove them. Anything but certificates, such as a
+    /// private key, is refused.
+    pub extra_ca_roots: Option<String>,
+}
+
 /// A command as the smol cloud API takes it: an argument list, or one string
 /// run with `sh -lc`.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -1256,6 +1267,15 @@ pub struct CreateMachineRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub credentials: Option<smolvm_protocol::CredentialPolicy>,
+    /// Extra CA roots the machine trusts beside the public ones, as PEM
+    /// certificates (the content, never a path on the server; at most 2 MiB).
+    /// They are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,
+    /// which `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and
+    /// trusted by the machine's credential interceptor for upstream
+    /// connections. Anything but certificates, such as a private key, is
+    /// refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_ca_roots: Option<String>,
     /// Network backend: `tsi` (outbound-only) or `virtio-net`.
     ///
     /// When omitted, machines created through the API default to `virtio-net`:

@@ -670,7 +670,7 @@ pub struct RunCmd {
             // The one-shot pack runner has no way to apply these, so they are
             // refused by name rather than dropped; `machine create --from`
             // takes every one of them.
-            "block_private", "allow_private", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init"],
+            "block_private", "allow_private", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
         help_heading = "Machine source"
     )]
     pub from: Option<PathBuf>,
@@ -832,9 +832,27 @@ pub struct RunCmd {
     /// corporate TLS-inspection root on the host. Mounts them read-only at
     /// /etc/smolvm-host-trust/ca-bundle.pem and points SSL_CERT_FILE,
     /// NODE_EXTRA_CA_CERTS, REQUESTS_CA_BUNDLE and similar at it.
-    /// SMOLVM_HOST_CA_BUNDLE selects another bundle. Not with --credential.
+    /// SMOLVM_HOST_CA_BUNDLE selects another bundle. With --credential, they
+    /// join the machine's own CA bundle as extra CA roots instead.
     #[arg(long, help_heading = "Network")]
     pub trust_host_certs: bool,
+
+    /// Trust the CA certificates in this PEM file beside the public roots, for
+    /// this machine only (repeatable): added to the guest's CA bundle at
+    /// /run/smolvm/ca-bundle.pem, which SSL_CERT_FILE, NODE_EXTRA_CA_CERTS and
+    /// similar then name, and trusted by the credential interceptor for the
+    /// hosts it forwards to. Read now and stored in the machine.
+    #[arg(
+        long = "extra-ca-roots",
+        value_name = "PEM_FILE",
+        help_heading = "Network"
+    )]
+    pub extra_ca_roots: Vec<PathBuf>,
+
+    /// The host's trust bundle, set by `run` when `--trust-host-certs` meets
+    /// credential bindings: joins the extra CA roots.
+    #[arg(skip)]
+    pub host_extra_ca_roots: Option<String>,
 
     /// Bind a credential the workload may use without ever seeing it:
     /// NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER]. The guest gets a placeholder in ENV_VAR;
@@ -1604,8 +1622,10 @@ impl RunCmd {
         let host = crate::cli::host_network::HostNetwork::resolve(
             self.use_host_proxy,
             self.trust_host_certs,
-            !self.credential.is_empty(),
+            !self.credential.is_empty()
+                || crate::cli::smolfile::binds_credentials(self.smolfile.as_deref()),
         )?;
+        self.host_extra_ca_roots = host.extra_ca_roots;
         self.env = host
             .env
             .into_iter()
@@ -1777,6 +1797,20 @@ impl RunCmd {
             (None, some) => some,
         };
         merge_cli_credentials(&mut params, &self.credential)?;
+        // Checked now: an ephemeral machine boots before its spec is resolved.
+        params.extra_ca_roots = crate::cli::host_network::join_extra_ca_roots([
+            params.extra_ca_roots.take(),
+            crate::cli::host_network::read_extra_ca_roots(
+                "--extra-ca-roots",
+                self.extra_ca_roots.iter().cloned(),
+            )?,
+            self.host_extra_ca_roots.take(),
+        ])
+        .map(|pem| {
+            smolvm_credentials::validate_extra_roots(&pem)
+                .map_err(|e| Error::config("--extra-ca-roots", e))
+        })
+        .transpose()?;
         // Ephemeral machines boot before their record exists: mint placeholders
         // now so the launch, the workload env and the record all agree.
         vm_common::prepare_params_credentials(&mut params)?;
@@ -2332,6 +2366,7 @@ impl RunCmd {
                 )
             }),
             published_sockets: params.published_sockets.clone(),
+            extra_ca_roots: params.extra_ca_roots.clone(),
             // A foreground ephemeral VM exists only to serve this command, so bind
             // its lifetime to this process. Without the watchdog the VM survives a
             // SIGKILL of the CLI — which is how orchestrators (and CI) enforce
@@ -5291,9 +5326,27 @@ pub struct CreateCmd {
     /// corporate TLS-inspection root on the host. Mounts them read-only at
     /// /etc/smolvm-host-trust/ca-bundle.pem and points SSL_CERT_FILE,
     /// NODE_EXTRA_CA_CERTS, REQUESTS_CA_BUNDLE and similar at it.
-    /// SMOLVM_HOST_CA_BUNDLE selects another bundle. Not with --credential.
+    /// SMOLVM_HOST_CA_BUNDLE selects another bundle. With --credential, they
+    /// join the machine's own CA bundle as extra CA roots instead.
     #[arg(long, help_heading = "Network")]
     pub trust_host_certs: bool,
+
+    /// Trust the CA certificates in this PEM file beside the public roots, for
+    /// this machine only (repeatable): added to the guest's CA bundle at
+    /// /run/smolvm/ca-bundle.pem, which SSL_CERT_FILE, NODE_EXTRA_CA_CERTS and
+    /// similar then name, and trusted by the credential interceptor for the
+    /// hosts it forwards to. Read now and stored in the machine.
+    #[arg(
+        long = "extra-ca-roots",
+        value_name = "PEM_FILE",
+        help_heading = "Network"
+    )]
+    pub extra_ca_roots: Vec<PathBuf>,
+
+    /// The host's trust bundle, set by `run` when `--trust-host-certs` meets
+    /// credential bindings: joins the extra CA roots.
+    #[arg(skip)]
+    pub host_extra_ca_roots: Option<String>,
 
     /// Bind a credential the workload may use without ever seeing it:
     /// NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER]. The guest gets a placeholder in ENV_VAR;
@@ -5562,8 +5615,10 @@ impl CreateCmd {
         let host = crate::cli::host_network::HostNetwork::resolve(
             self.use_host_proxy,
             self.trust_host_certs,
-            !self.credential.is_empty(),
+            !self.credential.is_empty()
+                || crate::cli::smolfile::binds_credentials(self.smolfile.as_deref()),
         )?;
+        self.host_extra_ca_roots = host.extra_ca_roots;
         self.env = host
             .env
             .into_iter()
@@ -5721,6 +5776,8 @@ impl CreateCmd {
             // Folded into env, volume and net by `run` before this.
             use_host_proxy: _,
             trust_host_certs: _,
+            extra_ca_roots,
+            host_extra_ca_roots,
             credential,
             outbound_localhost_only,
             block_private,
@@ -5867,6 +5924,14 @@ impl CreateCmd {
             }
             cli.net = true;
         }
+        cli.extra_ca_roots = crate::cli::host_network::join_extra_ca_roots([
+            cli.extra_ca_roots.take(),
+            crate::cli::host_network::read_extra_ca_roots(
+                "--extra-ca-roots",
+                extra_ca_roots.iter().cloned(),
+            )?,
+            host_extra_ca_roots.clone(),
+        ]);
         cli.published_sockets = parse_published_sockets(expose_socket, mount_socket)?;
         cli.published_sockets.extend(parse_serial_flags(serial)?);
         // CLI `--secret-*` refs win over Smolfile `[secrets]` of the same name.
@@ -7437,6 +7502,15 @@ pub struct UpdateCmd {
     /// Remove a label by key (repeatable). A key the machine lacks is ignored.
     #[arg(long = "remove-label", value_name = "KEY")]
     pub remove_labels: Vec<String>,
+
+    /// Replace the machine's extra CA roots with the certificates in these PEM
+    /// files (repeatable), read now, from its next start.
+    #[arg(long = "extra-ca-roots", value_name = "PEM_FILE")]
+    pub extra_ca_roots: Vec<PathBuf>,
+
+    /// Remove the machine's extra CA roots, from its next start.
+    #[arg(long, conflicts_with = "extra_ca_roots")]
+    pub remove_extra_ca_roots: bool,
 }
 
 /// Turn a machine's networking off in its record, returning the changes made.
@@ -7704,6 +7778,8 @@ impl UpdateCmd {
             shm_size,
             labels,
             remove_labels,
+            extra_ca_roots,
+            remove_extra_ca_roots,
         } = self;
         let egress = *net
             || *outbound_localhost_only
@@ -7741,7 +7817,9 @@ impl UpdateCmd {
             || disk_durability.is_some()
             || !dns_option.is_empty()
             || *clear_dns_options
-            || shm_size.is_some();
+            || shm_size.is_some()
+            || !extra_ca_roots.is_empty()
+            || *remove_extra_ca_roots;
         let labels = !labels.is_empty() || !remove_labels.is_empty();
         let env = !env.is_empty() || !remove_env.is_empty();
         (egress, ports, labels, env, other)
@@ -7962,6 +8040,22 @@ impl UpdateCmd {
             .map_err(|e| smolvm::Error::config("update remove ports", e))?;
 
         self.next_ports(&record)?;
+
+        // Extra CA roots, read and checked before anything is written. A paused
+        // machine resumes with the trust bundle and mounts it was paused with,
+        // so they change only once it has resumed and stopped.
+        let extra_ca_roots = crate::cli::host_network::read_extra_ca_roots(
+            "--extra-ca-roots",
+            self.extra_ca_roots.iter().cloned(),
+        )?;
+        if (extra_ca_roots.is_some() || self.remove_extra_ca_roots)
+            && record.paused_checkpoint.is_some()
+        {
+            return Err(smolvm::Error::config(
+                "--extra-ca-roots",
+                "the machine is paused and resumes with the CA roots it was paused with; resume and stop it first",
+            ));
+        }
 
         // Compute the complete mount set in its rich form so changing a stopped
         // machine cannot lose the staged/live distinction or mount order.
@@ -8241,6 +8335,16 @@ impl UpdateCmd {
             if let Some(ref size) = self.shm_size {
                 changes.push(format!("  shm size: {size}"));
                 r.shm_size = Some(size.clone());
+            }
+
+            if let Some(ref roots) = extra_ca_roots {
+                changes.push(format!(
+                    "  extra CA roots: {} certificate(s)",
+                    roots.matches("BEGIN CERTIFICATE").count()
+                ));
+                r.extra_ca_roots = Some(roots.clone());
+            } else if self.remove_extra_ca_roots && r.extra_ca_roots.take().is_some() {
+                changes.push("  extra CA roots: removed".to_string());
             }
 
             // GPU

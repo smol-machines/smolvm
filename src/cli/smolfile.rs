@@ -21,6 +21,15 @@ pub fn load(path: &std::path::Path) -> smolvm::Result<Smolfile> {
     smolvm::smolfile::load(path)
 }
 
+/// Whether the Smolfile at `path` binds credentials (`[[network.credentials]]`),
+/// for flags decided before the Smolfile is merged. An unreadable one binds
+/// none here; the merge reports why.
+pub fn binds_credentials(path: Option<&std::path::Path>) -> bool {
+    path.and_then(|path| load(path).ok())
+        .and_then(|smolfile| smolfile.network)
+        .is_some_and(|network| !network.credentials.is_empty())
+}
+
 /// Parse a Smolfile `net_backend` value with the very parser `--net-backend`
 /// uses, so the two can never accept different spellings. Serde would also
 /// reject an unknown value, but only with its own vocabulary ("unknown
@@ -385,6 +394,16 @@ pub fn build_create_spec(
     // Merge network policy: [network] section, then CLI extends
     let network = sf_network.unwrap_or_default();
 
+    // [network].extra_ca_roots: PEM files read now, relative to the Smolfile.
+    let smolfile_dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let extra_ca_roots = crate::cli::host_network::read_extra_ca_roots(
+        "smolfile [network] extra_ca_roots",
+        network
+            .extra_ca_roots
+            .iter()
+            .map(|file| smolfile_dir.join(file)),
+    )?;
+
     // Preserve original hostnames for DNS filtering.
     // Do NOT resolve these to CIDRs here — CDN-backed hosts rotate IPs and the
     // resolved addresses would be stale by the time the machine is started.
@@ -527,6 +546,7 @@ pub fn build_create_spec(
                 },
             ),
             credentials_supplied_only: false,
+            extra_ca_roots,
             published_sockets: Vec::new(),
             gpu: sf_gpu.unwrap_or(false),
             gpu_vram_mib: sf_gpu_vram,
@@ -656,6 +676,7 @@ pub fn build_create_params(
         credentials,
         // `machine run` reads credential values from this host.
         credentials_supplied_only: _,
+        extra_ca_roots,
         published_sockets,
         gpu,
         gpu_vram_mib,
@@ -733,6 +754,7 @@ pub fn build_create_params(
         dns_filter_hosts: allowed_hosts,
         credential_policy: credentials,
         credential_placeholders: Default::default(),
+        extra_ca_roots,
         published_sockets,
         source_smolmachine: None,
     })

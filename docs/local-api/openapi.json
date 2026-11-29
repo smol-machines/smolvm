@@ -2283,6 +2283,88 @@
         }
       }
     },
+    "/api/v1/machines/{name}/extra-ca-roots": {
+      "put": {
+        "tags": [
+          "Machines"
+        ],
+        "summary": "Replace a stopped machine's extra CA roots, as `machine update\n--extra-ca-roots` does: they are added to its guest CA bundle and trusted by\nits credential interceptor from its next start. `null` removes them. A\npaused machine resumes with the trust it was paused with, so it is refused.",
+        "operationId": "set_machine_extra_ca_roots",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Machine name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetExtraCaRootsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Extra CA roots replaced",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineInfo"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not PEM certificates, a private key among them, or larger than 2 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Machine not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Machine is not stopped, or is paused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Update failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/machines/{name}/fork": {
       "post": {
         "tags": [
@@ -5073,6 +5155,13 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "extraCaRoots": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Extra CA roots the machine trusts beside the public ones, as PEM\ncertificates (the content, never a path on the server; at most 2 MiB).\nThey are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,\nwhich `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and\ntrusted by the machine's credential interceptor for upstream\nconnections. Anything but certificates, such as a private key, is\nrefused."
           },
           "from": {
             "type": [
@@ -9052,6 +9141,20 @@
             "description": "Host CPU the machine's VMM may use, in milli-CPUs across all its vCPUs\n(200 = a fifth of one CPU), from 1 to vCPUs × 1000. `null` clears the\nlimit back to one CPU per vCPU. Required: an empty body is refused.\nThe guest still sees all its vCPUs, and the limit holds for every later\nlaunch of the machine until cleared.",
             "example": 200,
             "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "SetExtraCaRootsRequest": {
+        "type": "object",
+        "description": "Body of `PUT /api/v1/machines/{name}/extra-ca-roots`: the machine's extra\nCA roots, replacing what it had.",
+        "properties": {
+          "extraCaRoots": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "PEM certificates (the content, never a path on the server; at most\n2 MiB), or `null` to remove them. Anything but certificates, such as a\nprivate key, is refused."
           }
         },
         "additionalProperties": false

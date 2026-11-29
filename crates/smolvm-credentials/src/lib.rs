@@ -17,6 +17,7 @@ pub mod ca;
 pub mod intercept;
 pub mod policy;
 pub mod resolver;
+pub mod roots;
 mod scrub;
 pub use smolvm_protocol::sni;
 
@@ -27,4 +28,5 @@ pub use policy::{
     InjectionLocation, PolicyError, MAX_CREDENTIAL_VALUE_BYTES,
 };
 pub use resolver::{CredentialRequest, CredentialResolver, ResolveError, StaticResolver};
+pub use roots::{join_pem, usable_roots, validate_extra_roots, MAX_EXTRA_ROOTS_BYTES};
 pub use smolvm_protocol::InterceptEndpoint;

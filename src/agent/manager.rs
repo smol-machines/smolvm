@@ -3785,7 +3785,7 @@ impl AgentManager {
     /// The subprocess is single-threaded and runs `krun_start_enter` safely.
     pub fn start_via_subprocess(
         &self,
-        mounts: Vec<HostMount>,
+        mut mounts: Vec<HostMount>,
         ports: Vec<PortMapping>,
         mut resources: VmResources,
         mut features: launcher::LaunchFeatures,
@@ -4249,6 +4249,35 @@ impl AgentManager {
             data_dir.as_deref(),
         ) {
             cache.prepare_layer(dir)?;
+        }
+        // The machine's extra CA roots: a `machine run` launch carries its own, a named machine's come from its
+        // record. Written into the data dir before the uid-drop chown below and mounted read-only for the guest's
+        // CA bundle; the interceptor gets the bytes in the boot config, so the VM process never reads a file of the
+        // caller's choosing for them.
+        // A machine restored from a checkpoint whose guest had the mount keeps
+        // it, empty when no roots were named again, so the guest resumes with
+        // the devices it was captured with.
+        let (extra_ca_roots, keep_roots_mount) = match features.extra_ca_roots.take() {
+            Some(pem) => (Some(pem), false),
+            None => match self.name() {
+                Some(name) => crate::db::SmolvmDb::open()?
+                    .get_vm(name)?
+                    .map(|record| (record.extra_ca_roots, record.extra_ca_roots_mount))
+                    .unwrap_or_default(),
+                None => (None, false),
+            },
+        };
+        if let Some(dir) = data_dir.as_deref() {
+            if let Some(mount) = crate::credentials::stage_extra_roots(
+                dir,
+                extra_ca_roots.as_deref(),
+                keep_roots_mount,
+            )? {
+                mounts.push(mount);
+            }
+        }
+        if let Some(launch) = features.credentials.as_mut() {
+            launch.upstream_roots_pem = extra_ca_roots;
         }
         // Whether the per-VM uid drop is active for this boot. The idmapped pack
         // bind mount needs CAP_SYS_ADMIN (root) — the same precondition as the

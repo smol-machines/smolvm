@@ -45,6 +45,8 @@ pub(crate) fn record_secret_refs_env(
             &record.credential_placeholders,
             &record.secret_refs,
             &record.credential_withheld_variables,
+            record.extra_ca_roots.is_some(),
+            &record.env,
         ),
         None => {
             let guard = entry.lock();
@@ -58,6 +60,8 @@ pub(crate) fn record_secret_refs_env(
                 credentials
                     .map(|c| &c.withheld_variables)
                     .unwrap_or(&Default::default()),
+                credentials.is_some_and(|c| c.upstream_roots_pem.is_some()),
+                &[],
             )
         }
     };
@@ -150,6 +154,14 @@ pub(crate) fn machine_command_context(
     use crate::util::layer_env;
     layer_env(&mut env, crate::api::types::EnvVar::to_tuples(request_env));
     layer_env(&mut env, record_secret_refs_env(entry, record)?);
+    // A CA variable the request sets wins over the one naming the machine's trust bundle.
+    layer_env(
+        &mut env,
+        crate::api::types::EnvVar::to_tuples(request_env)
+            .into_iter()
+            .filter(|(key, _)| smolvm_protocol::credentials::is_guest_trust_var(key))
+            .collect(),
+    );
     layer_env(
         &mut env,
         crate::secrets::expose_into_env(resolve_request_secrets(request_secrets)?),
@@ -308,6 +320,36 @@ mod tests {
             .iter()
             .any(|(key, value)| key == "DB_PASSWORD" && value == "hunter2"));
         std::env::remove_var(&host_var);
+    }
+
+    /// An API command on a machine with extra CA roots gets the trust variables naming its bundle, except one
+    /// the request or the machine sets itself.
+    #[test]
+    fn a_request_trust_variable_wins_over_the_bundle() {
+        let name = format!("extra-roots-{:032x}", rand::random::<u128>());
+        let mut record = crate::config::VmRecord::new(name.clone(), 1, 128, vec![], vec![], false);
+        record.extra_ca_roots = Some("roots".into());
+        record.env = vec![("GIT_SSL_CAINFO".into(), "/etc/machine.pem".into())];
+        let entry = std::sync::Arc::new(parking_lot::Mutex::new(
+            crate::api::handlers::machines::machine_entry_from_record(
+                &record,
+                crate::agent::AgentManager::for_vm(&name).unwrap(),
+            ),
+        ));
+        let request = [crate::api::types::EnvVar {
+            name: "SSL_CERT_FILE".into(),
+            value: "/etc/request.pem".into(),
+        }];
+        let (env, _) =
+            machine_command_context(&entry, Some(&record), &request, &BTreeMap::new(), None)
+                .unwrap();
+        let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!(get("SSL_CERT_FILE"), Some("/etc/request.pem"));
+        assert_eq!(get("GIT_SSL_CAINFO"), Some("/etc/machine.pem"));
+        assert_eq!(
+            get("NODE_EXTRA_CA_CERTS"),
+            Some(smolvm_protocol::credentials::GUEST_CA_BUNDLE)
+        );
     }
     use smolvm_protocol::SecretRef;
     use std::collections::BTreeMap;

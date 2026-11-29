@@ -22,8 +22,14 @@ host's outbound address, so it must also listen on a non-loopback address.
 `/etc/smolvm-host-trust/ca-bundle.pem` and points `SSL_CERT_FILE`,
 `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` and similar at
 it, so a corporate TLS-inspection root works in the image pull and the
-workload. `SMOLVM_HOST_CA_BUNDLE` selects another bundle. It cannot be combined
-with `--credential` yet.
+workload. `SMOLVM_HOST_CA_BUNDLE` selects another bundle. With `--credential`
+the host's roots become the machine's extra CA roots instead, appended to the
+credential trust bundle.
+
+`--extra-ca-roots PEM_FILE` trusts CA certificates of your own for one machine:
+its guest CA bundle and its credential interceptor, nothing else on the host.
+The file is read by the CLI (the API takes PEM text, never a server path) and
+stored in the record; a private key in it is refused.
 
 ```sh
 smolvm machine run --net --use-host-proxy --trust-host-certs --image alpine -- wget -qO- https://example.com
