@@ -1176,22 +1176,36 @@ const EXTRA_ROOTS_DIR_NAME: &str = "extra-ca-roots";
 /// Write a machine's extra CA roots (validated PEM) into its data dir `vm_dir`
 /// and return the read-only mount that shows them to the guest agent at
 /// [`GUEST_EXTRA_ROOTS_DIR`]; with none, remove a copy an earlier boot left and
-/// return `None`. Called by the privileged manager before the VM process
-/// starts, so the directory is owned like the rest of the data dir and the VM
-/// process only serves it.
-pub fn stage_extra_roots(vm_dir: &Path, pem: Option<&str>) -> Result<Option<HostMount>> {
+/// return `None`, or, when `keep_mount` (a guest restored from a checkpoint
+/// that had the mount needs the same devices), return the mount of an empty
+/// directory. Called by the privileged manager before the VM process starts,
+/// so the directory is owned like the rest of the data dir and the VM process
+/// only serves it.
+pub fn stage_extra_roots(
+    vm_dir: &Path,
+    pem: Option<&str>,
+    keep_mount: bool,
+) -> Result<Option<HostMount>> {
     let dir = vm_dir.join(EXTRA_ROOTS_DIR_NAME);
-    let Some(pem) = pem else {
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| {
-                Error::config("extra CA roots", format!("remove {}: {e}", dir.display()))
-            })?;
+    let file = dir.join(GUEST_EXTRA_ROOTS_FILE);
+    let staged = match pem {
+        Some(pem) => std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, pem)),
+        None if keep_mount => {
+            std::fs::create_dir_all(&dir).and_then(|()| match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            })
         }
-        return Ok(None);
+        None => {
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).map_err(|e| {
+                    Error::config("extra CA roots", format!("remove {}: {e}", dir.display()))
+                })?;
+            }
+            return Ok(None);
+        }
     };
-    std::fs::create_dir_all(&dir)
-        .and_then(|()| std::fs::write(dir.join(GUEST_EXTRA_ROOTS_FILE), pem))
-        .map_err(|e| Error::config("extra CA roots", format!("write {}: {e}", dir.display())))?;
+    staged.map_err(|e| Error::config("extra CA roots", format!("write {}: {e}", dir.display())))?;
     Ok(Some(HostMount {
         source: dir,
         target: PathBuf::from(GUEST_EXTRA_ROOTS_DIR),
@@ -2836,7 +2850,7 @@ mod tests {
     #[test]
     fn extra_roots_are_staged_for_the_guest_and_removed_when_gone() {
         let vm_dir = tempfile::tempdir().unwrap();
-        let mount = stage_extra_roots(vm_dir.path(), Some("PEM\n"))
+        let mount = stage_extra_roots(vm_dir.path(), Some("PEM\n"), false)
             .unwrap()
             .unwrap();
         assert_eq!(mount.target, Path::new(GUEST_EXTRA_ROOTS_DIR));
@@ -2845,7 +2859,15 @@ mod tests {
             std::fs::read_to_string(mount.source.join(GUEST_EXTRA_ROOTS_FILE)).unwrap(),
             "PEM\n"
         );
-        assert!(stage_extra_roots(vm_dir.path(), None).unwrap().is_none());
+        // A restored guest that had the mount keeps it, empty.
+        let kept = stage_extra_roots(vm_dir.path(), None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.source, mount.source);
+        assert!(!kept.source.join(GUEST_EXTRA_ROOTS_FILE).exists());
+        assert!(stage_extra_roots(vm_dir.path(), None, false)
+            .unwrap()
+            .is_none());
         assert!(!mount.source.exists());
     }
 

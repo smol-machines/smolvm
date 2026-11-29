@@ -316,6 +316,17 @@ pub struct SetMachineEnvRequest {
     pub env: std::collections::BTreeMap<String, String>,
 }
 
+/// Body of `PUT /api/v1/machines/{name}/extra-ca-roots`: the machine's extra
+/// CA roots, replacing what it had.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetExtraCaRootsRequest {
+    /// PEM certificates (the content, never a path on the server; at most
+    /// 2 MiB), or `null` to remove them. Anything but certificates, such as a
+    /// private key, is refused.
+    pub extra_ca_roots: Option<String>,
+}
+
 /// A command as the smol cloud API takes it: an argument list, or one string
 /// run with `sh -lc`.
 #[derive(Debug, Clone, Deserialize, ToSchema)]

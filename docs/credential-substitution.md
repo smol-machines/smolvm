@@ -244,7 +244,9 @@ smolvm machine create --name web --extra-ca-roots ./corp-root.pem \
 `--extra-ca-roots PEM_FILE` (repeatable; `machine create`, `machine run`,
 `machine update`, with `--remove-extra-ca-roots`), Smolfile
 `[network] extra_ca_roots = ["corp-root.pem"]` (relative to the Smolfile), API
-`extraCaRoots` (the PEM text) and the embedded `MachineSpec::extra_ca_roots`.
+`extraCaRoots` (the PEM text) on create and
+`PUT /api/v1/machines/{name}/extra-ca-roots` (`{"extraCaRoots": PEM | null}`,
+stopped machines only), and the embedded `MachineSpec::extra_ca_roots`.
 The files are read when the command runs and the certificates stored in the
 machine record, re-encoded, at most 2 MiB; a block that is not a certificate,
 such as a private key, is refused. The API takes the PEM content only, never a
@@ -264,10 +266,19 @@ They are trusted for that machine alone, in two places:
 
 `--trust-host-certs` beside credentials uses this: the host's certificates
 become the machine's extra roots instead of a second bundle. A change with
-`machine update` applies from the next start and is refused while the machine
-is paused. Extra roots never travel in a `.smolmachine` (a pack is run on hosts
-whose trust its author does not choose) or a portable checkpoint: name them
-again with `machine create --from`.
+`machine update` or the API applies from the next start and is refused while
+the machine is paused, which resumes with the trust it was paused with.
+
+Extra roots never travel in a `.smolmachine` (a pack is run on hosts whose
+trust its author does not choose) or a portable checkpoint, as credential
+values do not. A checkpoint records only that its guest had the roots mount:
+`machine create --from` keeps the mount, with the roots named again by
+`--extra-ca-roots`, or empty without them. Either way the resumed guest keeps
+the bundle in its captured memory, as it keeps the machine CA; without roots
+named again, the interceptor does not trust them and the next cold start
+builds a bundle without them. Roots named for a checkpoint captured without
+them are refused (the guest resumes with its captured devices); add them with
+`machine update` after its first stop.
 
 ## What happens to a request
 

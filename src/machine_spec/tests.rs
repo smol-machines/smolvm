@@ -1510,7 +1510,9 @@ fn cases() -> Vec<Case> {
         )
         .cli(&["--extra-ca-roots", "{tmp}/roots.pem"])
         .api(|tmp| json(serde_json::json!({ "extraCaRoots": roots_pem(tmp) })))
-        .embedded(|e, tmp| e.spec.extra_ca_roots = Some(roots_pem(tmp))),
+        .embedded(|e, tmp| e.spec.extra_ca_roots = Some(roots_pem(tmp)))
+        // the matrix's checkpoint was captured without the mount
+        .checkpoint(Refused("extra ca roots cannot be set")),
         case!(
             published_sockets,
             |s, _| {
@@ -1807,6 +1809,61 @@ fn extra_ca_roots_are_validated_for_every_caller() {
         assert!(stored.starts_with("-----BEGIN CERTIFICATE-----"));
         assert!(!stored.contains("comment"));
     }
+}
+
+/// A checkpoint whose guest had the extra roots mount restores with it, empty
+/// or with the roots the user names again (they never travel); one captured
+/// without it refuses roots, since the guest resumes with its devices.
+#[test]
+fn a_restore_keeps_the_extra_roots_mount_its_guest_had() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_roots_pem(tmp.path());
+    let pem = roots_pem(tmp.path().to_str().unwrap());
+    let mut with_mount = checkpoint_manifest();
+    with_mount
+        .checkpoint
+        .as_mut()
+        .unwrap()
+        .settings
+        .extra_ca_roots_mount = true;
+    let restore = |manifest: &PackManifest, roots: Option<String>| {
+        resolve(
+            SpecSource::from_manifest(manifest),
+            CreateSpec {
+                extra_ca_roots: roots,
+                ..CreateSpec::default()
+            },
+            Caller::Cli,
+        )
+        .and_then(|spec| spec.to_record("m"))
+    };
+
+    let empty = restore(&with_mount, None).unwrap();
+    assert!(empty.extra_ca_roots_mount && empty.extra_ca_roots.is_none());
+    let named = restore(&with_mount, Some(pem.clone())).unwrap();
+    assert!(named.extra_ca_roots_mount && named.extra_ca_roots.is_some());
+
+    let without = checkpoint_manifest();
+    let plain = restore(&without, None).unwrap();
+    assert!(!plain.extra_ca_roots_mount);
+    let error = restore(&without, Some(pem)).unwrap_err().to_string();
+    assert!(error.contains("captured without them"), "{error}");
+}
+
+/// A checkpoint records whether its guest had the extra roots mount, never the roots.
+#[test]
+fn a_checkpoint_records_the_extra_roots_mount_not_the_roots() {
+    let mut record = VmRecord::new("m".into(), 1, 128, vec![], vec![], false);
+    assert!(!crate::portable_checkpoint::test_checkpoint_settings(&record).extra_ca_roots_mount);
+    record.extra_ca_roots = Some("roots".into());
+    let settings = crate::portable_checkpoint::test_checkpoint_settings(&record);
+    assert!(settings.extra_ca_roots_mount);
+    assert!(!serde_json::to_string(&settings)
+        .unwrap()
+        .contains("roots\""));
+    record.extra_ca_roots = None;
+    record.extra_ca_roots_mount = true;
+    assert!(crate::portable_checkpoint::test_checkpoint_settings(&record).extra_ca_roots_mount);
 }
 
 /// A checkpoint's bindings read this host's environment only when the CLI

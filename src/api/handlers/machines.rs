@@ -47,8 +47,8 @@ use crate::api::types::{
     ExportResponse, ForkBatchRequest, ForkBatchResponse, ForkReleaseRequest, ForkRequest,
     ListMachinesResponse, MachineInfo, MachineMetricsResponse, MachineNetwork, MachinePressure,
     MountInfo, MountSpec, PortSpec, PressureReading, ResizeMachineRequest, ResourceSpec,
-    SetCpuLimitRequest, SetMachineEnvRequest, SetPortsRequest, StartMachineQuery,
-    UpdateEgressRequest, UpdateMachineLabelsRequest,
+    SetCpuLimitRequest, SetExtraCaRootsRequest, SetMachineEnvRequest, SetPortsRequest,
+    StartMachineQuery, UpdateEgressRequest, UpdateMachineLabelsRequest,
 };
 use crate::config::{RecordState, VmRecord};
 use crate::data::disk::{Overlay, Storage};
@@ -7979,6 +7979,63 @@ pub async fn set_machine_env(
     Ok(Json(record_to_info(&name, &updated)))
 }
 
+/// Replace a stopped machine's extra CA roots, as `machine update
+/// --extra-ca-roots` does: they are added to its guest CA bundle and trusted by
+/// its credential interceptor from its next start. `null` removes them. A
+/// paused machine resumes with the trust it was paused with, so it is refused.
+#[utoipa::path(
+    put,
+    path = "/api/v1/machines/{name}/extra-ca-roots",
+    tag = "Machines",
+    params(
+        ("name" = String, Path, description = "Machine name")
+    ),
+    request_body = SetExtraCaRootsRequest,
+    responses(
+        (status = 200, description = "Extra CA roots replaced", body = MachineInfo),
+        (status = 400, description = "Not PEM certificates, a private key among them, or larger than 2 MiB", body = ApiErrorResponse),
+        (status = 404, description = "Machine not found", body = ApiErrorResponse),
+        (status = 409, description = "Machine is not stopped, or is paused", body = ApiErrorResponse),
+        (status = 500, description = "Update failed", body = ApiErrorResponse)
+    )
+)]
+pub async fn set_machine_extra_ca_roots(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    Json(req): Json<SetExtraCaRootsRequest>,
+) -> Result<Json<MachineInfo>, ApiError> {
+    let roots = req
+        .extra_ca_roots
+        .map(|pem| smolvm_credentials::validate_extra_roots(&pem).map_err(ApiError::BadRequest))
+        .transpose()?;
+    let lifecycle = state.lifecycle_lock(&name);
+    let _guard = lifecycle.lock_owned().await;
+    let record = state
+        .lookup_vm(&name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    if record.paused_checkpoint.is_some() {
+        return Err(ApiError::Conflict(format!(
+            "machine '{name}' is paused and resumes with the CA roots it was paused with; resume and stop it first"
+        )));
+    }
+    match record.actual_state() {
+        RecordState::Stopped | RecordState::Created => {}
+        other => {
+            return Err(ApiError::Conflict(format!(
+                "machine '{name}' must be stopped before its extra CA roots change. Current state: {other:?}"
+            )));
+        }
+    }
+    let updated = state
+        .update_vm(&name, move |r| r.extra_ca_roots = roots)
+        .await?
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("machine '{}' disappeared during update", name))
+        })?;
+    Ok(Json(record_to_info(&name, &updated)))
+}
+
 /// Where the export subprocess writes its executable stub. `pack create -o X` derives the
 /// real artifact as `X.smolmachine`, so this must NOT already end in that extension or the
 /// CLI rejects it outright.
@@ -9907,6 +9964,76 @@ mod tests {
         )
         .await;
         assert!(matches!(missing.unwrap_err(), ApiError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn set_extra_ca_roots_validates_and_needs_a_stopped_unpaused_machine() {
+        let (_dir, state) = setup_test_state();
+        create_test_vm(state.db(), "roots-vm", Some(20), Some(5));
+        let request = |body: serde_json::Value| -> SetExtraCaRootsRequest {
+            serde_json::from_value(body).unwrap()
+        };
+        let set = |body: serde_json::Value| {
+            set_machine_extra_ca_roots(
+                State(state.clone()),
+                Path("roots-vm".into()),
+                Json(request(body)),
+            )
+        };
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
+
+        let _ = set(serde_json::json!({ "extraCaRoots": pem }))
+            .await
+            .unwrap();
+        let saved = state.db().get_vm("roots-vm").unwrap().unwrap();
+        assert_eq!(
+            saved.extra_ca_roots,
+            Some(smolvm_credentials::validate_extra_roots(&pem).unwrap())
+        );
+
+        for bad in [
+            "garbage".to_string(),
+            format!("{pem}{}", key.serialize_pem()),
+        ] {
+            let error = set(serde_json::json!({ "extraCaRoots": bad })).await;
+            assert!(matches!(error.unwrap_err(), ApiError::BadRequest(_)));
+        }
+        assert_eq!(
+            state
+                .db()
+                .get_vm("roots-vm")
+                .unwrap()
+                .unwrap()
+                .extra_ca_roots,
+            saved.extra_ca_roots
+        );
+
+        state
+            .db()
+            .update_vm("roots-vm", |r| {
+                r.paused_checkpoint = Some("pause.smolcheckpoint".into())
+            })
+            .unwrap();
+        let paused = set(serde_json::json!({ "extraCaRoots": null })).await;
+        assert!(matches!(paused.unwrap_err(), ApiError::Conflict(_)));
+        state
+            .db()
+            .update_vm("roots-vm", |r| r.paused_checkpoint = None)
+            .unwrap();
+
+        let _ = set(serde_json::json!({ "extraCaRoots": null }))
+            .await
+            .unwrap();
+        assert!(state
+            .db()
+            .get_vm("roots-vm")
+            .unwrap()
+            .unwrap()
+            .extra_ca_roots
+            .is_none());
     }
 
     #[tokio::test]

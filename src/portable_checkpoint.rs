@@ -4778,6 +4778,7 @@ fn checkpoint_settings(vm: &VmRecord) -> smolvm_pack::format::CheckpointSettings
         health_timeout_secs: vm.health_timeout_secs,
         health_retries: vm.health_retries,
         health_startup_grace_secs: vm.health_startup_grace_secs,
+        extra_ca_roots_mount: vm.extra_ca_roots.is_some() || vm.extra_ca_roots_mount,
     }
 }
 
@@ -7854,6 +7855,12 @@ fn consume_with_retained_backing(vm_data_dir: &Path, retain_memory: bool) -> Res
         tracing::warn!(path = %dir.display(), %error, "checkpoint consumed but payload cleanup failed");
     }
     Ok(())
+}
+
+/// The settings a checkpoint of `vm` records, for tests.
+#[cfg(test)]
+pub(crate) fn test_checkpoint_settings(vm: &VmRecord) -> smolvm_pack::format::CheckpointSettings {
+    checkpoint_settings(vm)
 }
 
 /// A minimal checkpoint manifest this runtime accepts, for tests.

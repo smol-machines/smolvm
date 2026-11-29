@@ -816,6 +816,13 @@ pub struct VmRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_ca_roots: Option<String>,
 
+    /// Boot with the extra CA roots mount even while the machine has no roots:
+    /// it was restored from a checkpoint whose guest had the mount, and a
+    /// resumed guest needs the devices it was captured with. The mount is then
+    /// an empty directory, which the guest agent treats as no extra roots.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extra_ca_roots_mount: bool,
+
     /// A host interceptor was bound to this machine. Future boots must supply
     /// an interceptor again; the token and endpoint remain launch-scoped and
     /// are never written to the machine record.
@@ -1150,6 +1157,7 @@ impl VmRecord {
             dns_filter_hosts: None,
             credential_policy: None,
             extra_ca_roots: None,
+            extra_ca_roots_mount: false,
             external_interceptor_required: false,
             mediated_egress_required: false,
             credential_placeholders: std::collections::BTreeMap::new(),
@@ -1268,6 +1276,7 @@ impl VmRecord {
             dns_filter_hosts: None,
             credential_policy: None,
             extra_ca_roots: None,
+            extra_ca_roots_mount: false,
             external_interceptor_required: false,
             mediated_egress_required: false,
             credential_placeholders: std::collections::BTreeMap::new(),

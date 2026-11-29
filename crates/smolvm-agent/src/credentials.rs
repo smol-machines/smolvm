@@ -51,7 +51,8 @@ impl Added {
         };
         let added = Self {
             ca: at(GUEST_CA_DIR, GUEST_CA_FILE),
-            extra: at(GUEST_EXTRA_ROOTS_DIR, GUEST_EXTRA_ROOTS_FILE),
+            // a machine restored from a checkpoint keeps the mount without roots: an empty directory adds nothing
+            extra: at(GUEST_EXTRA_ROOTS_DIR, GUEST_EXTRA_ROOTS_FILE).filter(|file| file.exists()),
         };
         (added.ca.is_some() || added.extra.is_some()).then_some(added)
     }
@@ -497,6 +498,45 @@ mod tests {
         let [public, machine, corp] = order(&text);
         assert!(public < machine && machine < corp, "{text}");
         assert!(browser_policy(text.as_bytes()).len() > 2);
+    }
+
+    /// A machine restored from a checkpoint keeps the extra roots mount without roots: alone it builds no bundle,
+    /// beside the credential CA it changes nothing.
+    #[test]
+    fn an_empty_extra_roots_mount_adds_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(
+            root.path()
+                .join(GUEST_EXTRA_ROOTS_DIR.trim_start_matches('/')),
+        )
+        .unwrap();
+        let extra = (
+            "smolvm1".to_string(),
+            GUEST_EXTRA_ROOTS_DIR.to_string(),
+            true,
+        );
+        let alone = root.path().join("alone.pem");
+        install_bundle_at(std::slice::from_ref(&extra), root.path(), &alone);
+        assert!(!alone.exists());
+
+        let ca_dir = root.path().join(GUEST_CA_DIR.trim_start_matches('/'));
+        std::fs::create_dir_all(&ca_dir).unwrap();
+        std::fs::write(
+            ca_dir.join(GUEST_CA_FILE),
+            b"-----BEGIN CERTIFICATE-----\nmachine\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let with_ca = root.path().join("with-ca.pem");
+        let mounts = [
+            ("smolvm0".to_string(), GUEST_CA_DIR.to_string(), true),
+            extra,
+        ];
+        install_bundle_at(&mounts, root.path(), &with_ca);
+        let text = std::fs::read_to_string(&with_ca).unwrap();
+        assert!(
+            text.ends_with("machine\n-----END CERTIFICATE-----\n"),
+            "{text}"
+        );
     }
 
     #[test]

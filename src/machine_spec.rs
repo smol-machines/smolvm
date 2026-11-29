@@ -471,6 +471,9 @@ pub struct RestoredState {
     /// The captured machine keeps a `local:` image on its storage disk rather
     /// than mounting host-backed layers.
     pub packed_image_on_storage: bool,
+    /// The captured guest had the extra CA roots mounted, so the restored
+    /// machine boots with that mount, empty when no roots were named again.
+    pub extra_ca_roots_mount: bool,
 }
 
 /// A [`CreateSpec`] with every rule applied: the machine's settings, ready to
@@ -1501,6 +1504,15 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             let mounts = crate::portable_checkpoint::restored_host_mounts_at(checkpoint, &mounts)?;
 
             let captured_settings = &checkpoint.settings;
+            // The resumed guest keeps the devices it was captured with: roots
+            // can be named again only where it had the mount for them.
+            if extra_ca_roots.is_some() && !captured_settings.extra_ca_roots_mount {
+                return Err(fixed(
+                    "extra CA roots",
+                    "this checkpoint was captured without them and the guest resumes with the devices it was \
+                     captured with; add them with `machine update` after its first stop",
+                ));
+            }
             ResolvedSpec {
                 caller,
                 image_from_artifact: true,
@@ -1617,6 +1629,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                             .is_some_and(|policy| !policy.is_empty()),
                     packed_image_on_storage:
                         crate::portable_checkpoint::checkpoint_image_on_storage(checkpoint),
+                    extra_ca_roots_mount: captured_settings.extra_ca_roots_mount,
                 }),
             }
         }
@@ -1940,6 +1953,7 @@ impl ResolvedSpec {
             dns_filter_hosts: allowed_hosts,
             credential_policy: credentials,
             extra_ca_roots,
+            extra_ca_roots_mount: restored.extra_ca_roots_mount,
             external_interceptor_required: restored.external_interceptor_required
                 || restored.mediated_egress_required,
             mediated_egress_required: restored.mediated_egress_required,
