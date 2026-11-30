@@ -240,7 +240,7 @@ where
 
     for (_, template, dest, _, size_gb_override) in definitions {
         if template.is_some() {
-            std::fs::write(dest.with_extension("formatted"), b"1")?;
+            crate::nofollow::replace_file(&dest.with_extension("formatted"), b"1", 0o644)?;
         } else {
             seed_one_disk(cache_dir, None, &dest, None, size_gb_override)?;
         }
@@ -418,7 +418,7 @@ fn seed_one_disk(
         let size = size_gb_override
             .map(|gb| gb * BYTES_PER_GIB)
             .unwrap_or(512 * 1024 * 1024);
-        std::fs::File::create(dest)?.set_len(size)?;
+        create_disk_file(dest)?.set_len(size)?;
         return Ok(());
     };
 
@@ -433,8 +433,10 @@ fn seed_one_disk(
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     // Grow back to the logical/requested size (set_len extends sparsely; the guest
-    // resize2fs expands the ext4 to fill it at boot).
-    let copied = std::fs::metadata(dest)?.len();
+    // resize2fs expands the ext4 to fill it at boot). Through the copy's own
+    // descriptor: the machine's directory may be its VMM's.
+    let disk = crate::disk_utils::open_disk(dest, true)?;
+    let copied = disk.metadata()?.len();
     let target = [
         Some(copied),
         logical_size,
@@ -445,14 +447,24 @@ fn seed_one_disk(
     .max()
     .unwrap_or(copied);
     if target > copied {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(dest)?
-            .set_len(target)?;
+        disk.set_len(target)?;
     }
 
-    std::fs::write(&formatted_marker, b"")?;
+    crate::nofollow::replace_file(&formatted_marker, b"", 0o644)?;
     Ok(())
+}
+
+/// Create a disk file at `dest`, in a machine's directory, which its VMM may
+/// own: never through a link a VMM left at the name.
+fn create_disk_file(dest: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        crate::nofollow::create_file(dest)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::create(dest)
+    }
 }
 
 /// Resolve a pack template's relative path within `cache_dir`, rejecting anything
@@ -562,10 +574,14 @@ impl<K: DiskType> VmDisk<K> {
             // resize2fs expands the filesystem into the new space at boot. A
             // disk that is already larger is left alone — callers that open with
             // the default size must not shrink a machine's storage.
-            let mut on_disk = std::fs::metadata(path)?.len();
+            // Sized from the disk itself, never from what a link a machine's
+            // VMM left at the name names, nor by blocking on a FIFO there.
+            let disk_len =
+                || -> Result<u64> { Ok(disk_utils::open_disk(path, false)?.metadata()?.len()) };
+            let mut on_disk = disk_len()?;
             if on_disk < size_bytes {
                 expand_disk::<K>(path, size_gb)?;
-                on_disk = std::fs::metadata(path)?.len();
+                on_disk = disk_len()?;
             }
             Ok(Self {
                 path: path.to_path_buf(),
@@ -607,7 +623,8 @@ impl<K: DiskType> VmDisk<K> {
     /// created up front by the fork path and inherit the backing disk's
     /// already-formatted filesystem.
     pub fn open_existing_with_format(path: &Path, format: DiskFormat) -> Result<Self> {
-        let metadata = std::fs::metadata(path)?;
+        // the disk itself: no link followed, no FIFO blocked on
+        let metadata = disk_utils::open_disk(path, false)?.metadata()?;
         Ok(Self {
             path: path.to_path_buf(),
             size_bytes: metadata.len(),
@@ -788,7 +805,8 @@ impl<K: DiskType> VmDisk<K> {
 
     /// Mark a disk as formatted by creating its marker file.
     pub fn mark_formatted(&self) -> Result<()> {
-        std::fs::write(self.disk_marker_path(), "1")?;
+        // Never written through a link a machine's VMM left at the name.
+        crate::nofollow::replace_file(&self.disk_marker_path(), b"1", 0o644)?;
         Ok(())
     }
 
@@ -893,6 +911,31 @@ pub fn expand_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Seeding a machine's disks into a directory its VMM may own: a link at
+    /// the disk's or its marker's name is replaced, never written through.
+    #[cfg(unix)]
+    #[test]
+    fn seeding_replaces_links_a_vmm_left_in_the_machine_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let victim = temp.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let cache = temp.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(cache.join("overlay.raw"), vec![3_u8; 8192]).unwrap();
+        let machine = temp.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        let dest = machine.join("overlay.raw");
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
+        std::os::unix::fs::symlink(&victim, dest.with_extension("formatted")).unwrap();
+
+        seed_one_disk(&cache, Some("overlay.raw"), &dest, Some(1 << 20), None).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        assert_eq!(std::fs::metadata(&dest).unwrap().len(), 1 << 20);
+        assert!(!std::fs::symlink_metadata(dest.with_extension("formatted"))
+            .unwrap()
+            .is_symlink());
+    }
 
     #[cfg(target_os = "linux")]
     const TEST_ARTIFACT_SHA256: &str =

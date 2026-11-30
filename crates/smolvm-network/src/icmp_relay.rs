@@ -418,6 +418,13 @@ pub fn should_relay_icmp(destination: IpAddr, egress: &EgressPolicy) -> bool {
 /// IP packet) into a relayable [`IcmpEcho`]. Non-echo ICMP returns `None`.
 pub fn parse_guest_echo_v4(ip_packet: &[u8]) -> Option<IcmpEcho> {
     let ipv4 = Ipv4Packet::new_checked(ip_packet).ok()?;
+    // The reply goes back to the source, so an echo from an address no reply
+    // can reach (0.0.0.0, broadcast, multicast) is dropped here: answering
+    // one would hand smoltcp a packet to the unspecified address.
+    let src = ipv4.src_addr();
+    if src.is_unspecified() || src.is_broadcast() || src.is_multicast() {
+        return None;
+    }
     let icmp = Icmpv4Packet::new_checked(ipv4.payload()).ok()?;
     match Icmpv4Repr::parse(&icmp, &ChecksumCapabilities::ignored()).ok()? {
         Icmpv4Repr::EchoRequest {
@@ -440,6 +447,9 @@ pub fn parse_guest_echo_v6(ip_packet: &[u8]) -> Option<IcmpEcho> {
     let ipv6 = Ipv6Packet::new_checked(ip_packet).ok()?;
     let src = ipv6.src_addr();
     let dst = ipv6.dst_addr();
+    if src.is_unspecified() || src.is_multicast() {
+        return None;
+    }
     let icmp = Icmpv6Packet::new_checked(ipv6.payload()).ok()?;
     match Icmpv6Repr::parse(&src, &dst, &icmp, &ChecksumCapabilities::ignored()).ok()? {
         Icmpv6Repr::EchoRequest {

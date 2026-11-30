@@ -73,6 +73,7 @@ pub mod credentials;
 // process groups — all POSIX. GPU acceleration is unavailable on Windows anyway,
 // so the module (and its callers in cuda_host) are unix-only.
 pub mod checkpoint_delta;
+pub mod checkpoint_durability;
 pub mod checkpoint_retention;
 pub mod checkpoint_store;
 /// The engine's command-line commands, usable by other front ends (the `smol` CLI
@@ -100,6 +101,7 @@ pub mod embedded;
 #[cfg(unix)]
 pub mod engine;
 pub mod engine_cli;
+pub mod guest_connections;
 /// Local image archives shared with managed Kubernetes clusters.
 pub mod image_feed;
 pub mod image_seed;
@@ -138,6 +140,7 @@ pub(crate) mod test_support;
 pub mod usage;
 pub mod util;
 pub mod vm;
+pub mod vm_access;
 pub mod vm_exit;
 /// Shared machine-workload launch used by every machine-start front-end.
 pub mod workload;

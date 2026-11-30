@@ -182,14 +182,21 @@ pub fn own_cgroup_oom_kills(_pid: i32) -> Option<u64> {
 /// Note that smolvm is about to stop the VMM `pid` itself, so its exit is
 /// recorded as [`Cause::Stopped`] rather than as a kill.
 pub fn mark_stop_requested(machine_dir: &Path, pid: i32) {
-    let _ = std::fs::write(machine_dir.join(STOP_REQUESTED_FILE), pid.to_string());
+    // The machine's directory is its VMM's: replace the name, never write
+    // through a link left there.
+    let _ = crate::nofollow::replace_file(
+        &machine_dir.join(STOP_REQUESTED_FILE),
+        pid.to_string().as_bytes(),
+        0o644,
+    );
 }
 
 /// Write `exit` into `machine_dir`, replacing the previous run's record.
 pub fn record(machine_dir: &Path, exit: &VmmExit) {
     let marker = machine_dir.join(STOP_REQUESTED_FILE);
-    let requested = std::fs::read_to_string(&marker)
+    let requested = crate::nofollow::read_file(&marker, 64)
         .ok()
+        .and_then(|pid| String::from_utf8(pid).ok())
         .and_then(|pid| pid.trim().parse::<i32>().ok())
         == Some(exit.pid);
     let mut exit = exit.clone();
@@ -201,11 +208,9 @@ pub fn record(machine_dir: &Path, exit: &VmmExit) {
     }
     let exit = &exit;
     let path = machine_dir.join(VMM_EXIT_FILE);
-    let staged = machine_dir.join(format!(".{VMM_EXIT_FILE}.{}", std::process::id()));
     let written = serde_json::to_vec_pretty(exit)
         .map_err(std::io::Error::other)
-        .and_then(|json| std::fs::write(&staged, json))
-        .and_then(|()| std::fs::rename(&staged, &path));
+        .and_then(|json| crate::nofollow::replace_file(&path, &json, 0o644));
     let expected = matches!(exit.cause, Cause::Stopped)
         || (exit.cause == Cause::Exited && exit.exit_code == Some(0));
     match written {
@@ -214,7 +219,6 @@ pub fn record(machine_dir: &Path, exit: &VmmExit) {
         }
         Ok(()) => tracing::warn!(pid = exit.pid, cause = ?exit.cause, "VMM {}", exit.describe()),
         Err(error) => {
-            let _ = std::fs::remove_file(&staged);
             tracing::warn!(pid = exit.pid, %error, "could not record why the VMM ended");
         }
     }
@@ -222,13 +226,31 @@ pub fn record(machine_dir: &Path, exit: &VmmExit) {
 
 /// The last recorded VMM exit for the machine whose directory is `machine_dir`.
 pub fn read(machine_dir: &Path) -> Option<VmmExit> {
-    let json = std::fs::read(machine_dir.join(VMM_EXIT_FILE)).ok()?;
+    let json = crate::nofollow::read_file(&machine_dir.join(VMM_EXIT_FILE), 1 << 20).ok()?;
     serde_json::from_slice(&json).ok()
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_replace_a_link_in_the_machine_directory_instead_of_writing_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let machine = dir.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        std::os::unix::fs::symlink(&victim, machine.join(STOP_REQUESTED_FILE)).unwrap();
+        std::os::unix::fs::symlink(&victim, machine.join(VMM_EXIT_FILE)).unwrap();
+
+        // A link at the marker is not believed.
+        record(&machine, &from_wait_status(7, 0, None));
+        mark_stop_requested(&machine, 7);
+        record(&machine, &from_wait_status(7, 9, None));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        assert_eq!(read(&machine).unwrap().cause, Cause::Stopped);
+    }
 
     // The raw wait status is the point, so the child is reaped by waitpid
     // rather than Child::wait.

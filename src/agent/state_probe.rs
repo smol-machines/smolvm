@@ -311,11 +311,32 @@ fn probe_agent(name: &str) -> bool {
     // operation — isn't falsely reported as Unreachable. The 100ms timeout
     // caused `machine ls` / `machine status` to flap to Unreachable any
     // time the agent happened to be processing another request.
-    let Ok(mut client) = AgentClient::connect_for_state_probe(manager.vsock_socket()) else {
+    probe_socket(manager.vsock_socket())
+}
+
+/// Whether the agent at `socket` answers a ping within [`STATE_PROBE_BUDGET`].
+fn probe_socket(socket: &std::path::Path) -> bool {
+    let started = std::time::Instant::now();
+    let Ok(mut client) = AgentClient::connect_for_state_probe(socket) else {
+        return false;
+    };
+    // One budget for the whole probe: the answer must arrive within what is
+    // left of it, however the guest paces its bytes.
+    let Some(remaining) = STATE_PROBE_BUDGET
+        .checked_sub(started.elapsed())
+        .filter(|left| !left.is_zero())
+    else {
+        return false;
+    };
+    let Ok(_restore) = client.set_extended_read_timeout(remaining) else {
         return false;
     };
     client.ping().is_ok()
 }
+
+/// Longest a state probe waits for a guest agent's answer, connection
+/// included. A guest that answers slower than this reads as unreachable.
+const STATE_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
 
 #[cfg(test)]
 mod tests {
@@ -328,6 +349,33 @@ mod tests {
         r.state = state;
         r.pid = pid;
         r
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guest_that_trickles_its_answer_reads_as_unreachable_within_the_budget() {
+        // One byte of the reply every half second resets a per-byte timeout
+        // forever; the probe's single budget must still end it.
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 256];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(&4096u32.to_be_bytes());
+            while stream.write_all(b" ").is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
+        let started = std::time::Instant::now();
+        assert!(!probe_socket(&socket));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < STATE_PROBE_BUDGET + std::time::Duration::from_secs(2),
+            "probe took {elapsed:?}"
+        );
     }
 
     #[test]

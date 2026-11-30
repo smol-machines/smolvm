@@ -22,12 +22,55 @@ pub(crate) struct AgentReader(OwnedReadHalf, Arc<AtomicBool>);
 /// The writing half of an agent connection.
 pub(crate) struct AgentWriter(OwnedWriteHalf, Arc<AtomicBool>);
 
+/// How long a connect to an agent socket may take, a full listener backlog
+/// included.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Open a connection to the agent listening on `socket`.
+///
+/// The socket is in the machine's directory, which the machine's own user
+/// controls under per-VM uid isolation, so it is connected only as that
+/// directory's own socket, served by its own process
+/// ([`crate::agent::connect_socket_in`]), never by its path alone: a link
+/// there to another machine's socket would run this machine's requests in
+/// that machine's guest.
 pub(crate) async fn connect(socket: &Path) -> std::io::Result<(AgentReader, AgentWriter)> {
-    let stream = UnixStream::connect(socket).await?;
+    let stream = UnixStream::from_std(connect_checked(socket.to_path_buf()).await?)?;
     let (r, w) = stream.into_split();
     let binary = Arc::new(AtomicBool::new(false));
     Ok((AgentReader(r, binary.clone()), AgentWriter(w, binary)))
+}
+
+/// [`crate::agent::connect_socket_in`] of `socket`, off the async runtime, as a
+/// non-blocking std stream for tokio.
+async fn connect_checked(
+    socket: std::path::PathBuf,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    tokio::task::spawn_blocking(move || {
+        let (dir, name) = match (socket.parent(), socket.file_name().and_then(|n| n.to_str())) {
+            (Some(dir), Some(name)) => (dir, name),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} names no socket in a directory", socket.display()),
+                ))
+            }
+        };
+        let stream =
+            crate::agent::connect_socket_in(dir, name, CONNECT_TIMEOUT).map_err(|refusal| {
+                match refusal {
+                    crate::agent::SocketRefusal::Unreachable(error) => error,
+                    crate::agent::SocketRefusal::Refused(reason) => {
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason)
+                    }
+                }
+            })?;
+        let stream: std::os::unix::net::UnixStream = stream.as_socket().try_clone()?.into();
+        stream.set_nonblocking(true)?;
+        Ok(stream)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 impl AgentWriter {
@@ -263,6 +306,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link at a machine's agent socket to another socket is refused, never
+    /// connected through; the socket itself still connects.
+    #[tokio::test]
+    async fn an_agent_socket_link_is_never_connected_through() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other = elsewhere.path().join("other.sock");
+        let _other = tokio::net::UnixListener::bind(&other).unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        let linked = machine.path().join("agent.sock");
+        std::os::unix::fs::symlink(&other, &linked).unwrap();
+        let error = connect(&linked).await.err().expect("a link is refused");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+
+        std::fs::remove_file(&linked).unwrap();
+        let _own = tokio::net::UnixListener::bind(&linked).unwrap();
+        assert!(connect(&linked).await.is_ok());
+    }
 
     #[tokio::test]
     async fn split_connection_negotiates_binary_and_keeps_legacy_peers_working() {

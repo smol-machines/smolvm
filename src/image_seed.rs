@@ -35,6 +35,31 @@
 //! on Linux. Clones are independent of the seed, so eviction never has to keep
 //! one alive.
 
+/// How long `smolvm serve` trusts a digest it resolved for an image seed, in
+/// seconds; 0 (the default) resolves at the registry on every create and start.
+static API_DIGEST_TTL_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Set the digest TTL the API's seed paths use (`serve start --seed-digest-ttl`).
+pub fn set_api_digest_ttl(secs: u64) {
+    API_DIGEST_TTL_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The digest TTL the API's seed paths use, or `None` when it is off.
+pub fn api_digest_ttl() -> Option<u64> {
+    Some(API_DIGEST_TTL_SECS.load(std::sync::atomic::Ordering::Relaxed)).filter(|secs| *secs > 0)
+}
+
+/// Whether eviction after a seed build runs on its own thread instead of in the
+/// request that built the seed. Only `smolvm serve` turns it on: its process is
+/// long-lived, while a CLI run or an embedding process may exit or fork at any
+/// point and keeps pruning inline.
+static BACKGROUND_PRUNE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Run seed eviction off the request path (`smolvm serve`).
+pub fn prune_in_background() {
+    BACKGROUND_PRUNE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(unix)]
 pub use imp::{
     discard_unbooted_storage, ensure_image_seed, exit_by_signal, interruptible,
@@ -239,7 +264,12 @@ pub fn discard_unbooted_storage(_: &str, _: &str, _: bool) -> bool {
 
 #[cfg(not(unix))]
 /// Seeds need a Unix host, so other platforms have nothing to revalidate.
-pub fn revalidate_seed(_: &str, _: &str, _: &crate::registry::PullAuth) -> crate::Result<bool> {
+pub fn revalidate_seed(
+    _: &str,
+    _: &str,
+    _: &crate::registry::PullAuth,
+    _: Option<u64>,
+) -> crate::Result<bool> {
     Ok(false)
 }
 
@@ -699,7 +729,7 @@ mod imp {
         drop(cache);
         note_recent_image(&root, image);
         if built {
-            prune(&root, max_bytes(), &seed);
+            prune_after_build(&root, &seed);
         }
         Ok(true)
     }
@@ -724,7 +754,7 @@ mod imp {
         note_recent_image(&root, image);
         if built {
             if let Some((seed, _)) = seed_disk(&key_dir) {
-                prune(&root, max_bytes(), &seed);
+                prune_after_build(&root, &seed);
             }
         }
         Ok(())
@@ -859,8 +889,12 @@ mod imp {
             grow(&staging, format, size_bytes)?;
             // A clone keeps no link to its seed; record it for revalidation.
             if matches!(format, DiskFormat::Raw) {
-                std::fs::write(source_marker(&storage), seed.as_os_str().as_encoded_bytes())
-                    .map_err(|e| Error::config("image seed", e.to_string()))?;
+                crate::nofollow::replace_file(
+                    &source_marker(&storage),
+                    seed.as_os_str().as_encoded_bytes(),
+                    0o644,
+                )
+                .map_err(|e| Error::config("image seed", e.to_string()))?;
             }
             Ok(())
         });
@@ -875,7 +909,7 @@ mod imp {
         if matches!(format, DiskFormat::Raw) {
             // A raw disk without its format marker counts as blank, and the
             // launcher would copy the empty template over the clone.
-            std::fs::write(storage.with_extension("formatted"), "1")
+            crate::nofollow::replace_file(&storage.with_extension("formatted"), b"1", 0o644)
                 .map_err(|e| Error::config("image seed", e.to_string()))?;
         }
         Ok(())
@@ -970,13 +1004,18 @@ mod imp {
     /// Reauthorize a seed attached at API create with the credentials supplied
     /// at start. A moved tag or denied request discards the untouched overlay;
     /// the start path can then seed again or let the guest pull normally.
-    pub fn revalidate_seed(name: &str, image: &str, auth: &PullAuth) -> Result<bool> {
+    pub fn revalidate_seed(
+        name: &str,
+        image: &str,
+        auth: &PullAuth,
+        digest_ttl: Option<u64>,
+    ) -> Result<bool> {
         let dir = crate::agent::vm_data_dir(name);
         let base = dir.join(crate::storage::STORAGE_DISK_FILENAME);
         let qcow2 = base.with_extension(DiskFormat::Qcow2.extension());
         let (storage, backing) = match qcow2_backing(&qcow2) {
             Some(backing) => (qcow2, backing),
-            None => match std::fs::read(source_marker(&base)) {
+            None => match crate::nofollow::read_file(&source_marker(&base), 4096) {
                 // SAFETY: written by `seed_storage` from an `OsStr` on this host.
                 Ok(bytes) => (
                     base.clone(),
@@ -1006,9 +1045,9 @@ mod imp {
             // registry to ask.
             let digest = match crate::data::image_source::local_archive_hash(image) {
                 Some(hash) => hash.to_string(),
-                None => {
-                    rt.block_on(crate::image_store::authorized_reference_digest(image, auth))?
-                }
+                None => resolved_digest(image, auth, digest_ttl, || {
+                    rt.block_on(crate::image_store::authorized_reference_digest(image, auth))
+                })?,
             };
             let small_gb = small_seed_gb(
                 crate::db::SmolvmDb::open()?
@@ -1181,21 +1220,67 @@ mod imp {
             .map_err(|e| Error::config("image seed", e.to_string()))?;
         let seed = key_dir.join(seed_file(format));
         let staging = seed.with_extension(format!("{}.{}", format.extension(), std::process::id()));
+        // The builder ran an image as its own uid, which owns its directory:
+        // the disk is taken only as that machine's own regular file, its chain
+        // naming only what smolvm attached, and exactly that file is moved.
+        let checked = checked_builder_disk(&builder, &disk, format)?;
         std::fs::rename(&disk, &staging).map_err(|e| Error::config("image seed", e.to_string()))?;
-        *staged = Some((staging, seed));
+        *staged = Some((staging.clone(), seed));
+        let moved = crate::nofollow::open_file(&staging, false)
+            .and_then(|file| file.metadata())
+            .map_err(|e| Error::config("image seed", e.to_string()))?;
+        if (moved.dev(), moved.ino()) != checked {
+            return Err(Error::config(
+                "image seed",
+                "the builder's storage disk changed while it was staged",
+            ));
+        }
         Ok(())
+    }
+
+    /// The device and inode of the builder's storage disk `disk` in its
+    /// machine directory `builder`, once it is known to be a regular file with
+    /// one name, owned by the builder's user or this one, and (as a chain)
+    /// naming only backings smolvm attached ([`crate::disk_grants`]).
+    pub(super) fn checked_builder_disk(
+        builder: &Path,
+        disk: &Path,
+        format: DiskFormat,
+    ) -> Result<(u64, u64)> {
+        let owner = crate::disk_grants::machine_owner(builder);
+        match format {
+            DiskFormat::Qcow2 => crate::disk_grants::admit_chain(disk, owner, "image seed")?,
+            DiskFormat::Raw => crate::disk_grants::admit_raw(disk, owner, "image seed")?,
+        };
+        let meta = crate::nofollow::open_file(disk, false)
+            .and_then(|file| file.metadata())
+            .map_err(|e| Error::config("image seed", format!("{}: {e}", disk.display())))?;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.nlink() != 1 || !(meta.uid() == me || Some(meta.uid()) == owner)
+        {
+            return Err(Error::config(
+                "image seed",
+                format!("{} is not the builder's own storage disk", disk.display()),
+            ));
+        }
+        Ok((meta.dev(), meta.ino()))
     }
 
     /// Publish the seed privately. A dropped VMM uid sees its selected seed
     /// through a read-only idmapped mount in its private mount namespace.
     fn publish(staging: &Path, seed: &Path) -> Result<()> {
         let seed_error = |e: std::io::Error| Error::config("image seed", e.to_string());
-        let file = std::fs::File::open(staging).map_err(seed_error)?;
+        // never through a link, and its owner and mode set on the file opened
+        let file = crate::nofollow::open_file(staging, false).map_err(seed_error)?;
+        if !file.metadata().map_err(seed_error)?.is_file() {
+            return Err(seed_error(std::io::Error::other("not a regular file")));
+        }
         if unsafe { libc::fchown(file.as_raw_fd(), libc::geteuid(), libc::getegid()) } != 0 {
             return Err(seed_error(std::io::Error::last_os_error()));
         }
         file.sync_all().map_err(seed_error)?;
-        std::fs::set_permissions(staging, std::fs::Permissions::from_mode(0o400))
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))
             .map_err(seed_error)?;
         std::fs::set_permissions(
             seed.parent().expect("seed path has a parent"),
@@ -1316,10 +1401,7 @@ mod imp {
         let fail = |e: std::io::Error| Error::config("grow seeded disk", e.to_string());
         match format {
             DiskFormat::Raw => {
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(disk)
-                    .map_err(fail)?;
+                let file = crate::disk_utils::open_disk(disk, true).map_err(fail)?;
                 if file.metadata().map_err(fail)?.len() < size_bytes {
                     file.set_len(size_bytes).map_err(fail)?;
                 }
@@ -1327,9 +1409,11 @@ mod imp {
             }
             DiskFormat::Qcow2 => {
                 use imago::FormatDriverBuilder;
+                // the machine's own regular file, never a link or FIFO left there
+                crate::disk_utils::open_disk(disk, false).map_err(fail)?;
                 let qcow = imago::qcow2::Qcow2::<imago::file::File>::builder_path(disk)
                     .write(true)
-                    .open_sync(imago::PermissiveImplicitOpenGate::default())
+                    .open_sync(crate::disk_grants::RegularFileGate)
                     .map_err(fail)?;
                 let access = imago::SyncFormatAccess::new(qcow).map_err(fail)?;
                 if access.size() < size_bytes {
@@ -1383,57 +1467,132 @@ mod imp {
             .unwrap_or(DEFAULT_MAX_BYTES)
     }
 
+    /// Evict least recently used seeds after a build, on a thread of its own
+    /// when the process asked for that (`smolvm serve`), else in the caller.
+    fn prune_after_build(root: &Path, keep: &Path) {
+        if super::BACKGROUND_PRUNE.load(std::sync::atomic::Ordering::Relaxed) {
+            let (root, keep) = (root.to_path_buf(), keep.to_path_buf());
+            let spawned = std::thread::Builder::new()
+                .name("seed-prune".into())
+                .spawn(move || prune(&root, max_bytes(), &keep));
+            if spawned.is_ok() {
+                return;
+            }
+        }
+        prune(root, max_bytes(), keep);
+    }
+
     /// Evict least recently used seeds while the cache is over `max_bytes`. A seed
     /// is only evicted when no disk image under smolvm's cache backs onto it: every
     /// machine, fork generation and paused disk that uses one keeps it.
     fn prune(root: &Path, max_bytes: u64, keep: &Path) {
+        let scan_root = crate::agent::vm_cache_root()
+            .parent()
+            .map_or_else(crate::agent::vm_cache_root, Path::to_path_buf);
+        prune_with(root, max_bytes, keep, || backing_references(&scan_root));
+    }
+
+    /// Slack under the scan's start time for filesystems with coarse timestamps.
+    const SCAN_START_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+    /// Prefix of a seed directory being deleted. Eviction renames the directory
+    /// first, so a pruner that dies mid-delete never leaves a half-deleted seed
+    /// under its key; the next prune removes what is left.
+    const EVICTING_PREFIX: &str = ".evicting-";
+
+    /// `prune` with the backing-reference scan supplied, so tests can act during it.
+    ///
+    /// The scan walks every disk image under smolvm's cache, which takes minutes
+    /// on a host with thousands of branches, so it runs WITHOUT the cache lock:
+    /// creates keep attaching seeds while it runs. A seed attached during the scan
+    /// may be missed by it, but attaching stamps the seed's mtime while the
+    /// shared cache lock is held, and the eviction below runs under the exclusive
+    /// lock, so every such attach has finished and stamped by then. Any seed used
+    /// since the scan started is kept.
+    pub(super) fn prune_with(
+        root: &Path,
+        max_bytes: u64,
+        keep: &Path,
+        scan: impl FnOnce() -> std::io::Result<std::collections::HashSet<PathBuf>>,
+    ) {
+        // One pruner at a time: a second scan would find nothing the first misses.
+        let Some(_pruning) = Lock::try_exclusive(&root.join(".prune.lock")) else {
+            return;
+        };
+        remove_evicting(root);
+        let total: u64 = cached_seeds(root).iter().map(|(_, bytes, _)| bytes).sum();
+        if total <= max_bytes {
+            return;
+        }
+        let scan_started = std::time::SystemTime::now()
+            .checked_sub(SCAN_START_SLACK)
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let Ok(referenced) = scan() else {
+            // An incomplete scan cannot prove an old seed is unreferenced.
+            return;
+        };
         let Ok(_cache) = CacheLock::exclusive(root) else {
             return;
         };
+        let mut seeds = cached_seeds(root);
+        let mut total: u64 = seeds.iter().map(|(_, bytes, _)| bytes).sum();
+        seeds.sort_by_key(|(_, _, used)| *used);
+        let mut nonce = 0u32;
+        for (seed, bytes, used) in seeds {
+            if total <= max_bytes {
+                break;
+            }
+            let canonical = seed.canonicalize().unwrap_or_else(|_| seed.clone());
+            if seed == keep || used >= scan_started || referenced.contains(&canonical) {
+                continue;
+            }
+            let dir = seed.parent().expect("seed path has a parent");
+            let key = dir.file_name().unwrap_or_default().to_string_lossy();
+            let lock = root.join(format!("{key}.lock"));
+            // Skip a seed another process is building or about to use.
+            let Some(_lock) = Lock::try_exclusive(&lock) else {
+                continue;
+            };
+            nonce += 1;
+            let evicting = root.join(format!(
+                "{EVICTING_PREFIX}{key}-{}-{nonce}",
+                std::process::id()
+            ));
+            if std::fs::rename(dir, &evicting).is_ok() {
+                total = total.saturating_sub(bytes);
+                let _ = std::fs::remove_dir_all(&evicting);
+                tracing::info!(seed = %seed.display(), "evicted image seed");
+            }
+        }
+    }
+
+    /// Every seed in the cache with its allocated size and last use.
+    fn cached_seeds(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
         let Ok(entries) = std::fs::read_dir(root) else {
-            return;
+            return Vec::new();
         };
-        let mut seeds: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
+        entries
             .flatten()
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
             .filter_map(|entry| seed_disk(&entry.path()).map(|(seed, _)| seed))
             .filter_map(|seed| {
                 let meta = std::fs::metadata(&seed).ok()?;
                 Some((seed, meta.blocks() * 512, meta.modified().ok()?))
             })
-            .collect();
-        let mut total: u64 = seeds.iter().map(|(_, bytes, _)| bytes).sum();
-        if total <= max_bytes {
-            return;
-        }
-        let Ok(referenced) = backing_references(
-            &crate::agent::vm_cache_root()
-                .parent()
-                .map_or_else(crate::agent::vm_cache_root, Path::to_path_buf),
-        ) else {
-            // An incomplete scan cannot prove an old seed is unreferenced.
+            .collect()
+    }
+
+    /// Finish deleting seeds an earlier pruner renamed but did not remove.
+    fn remove_evicting(root: &Path) {
+        let Ok(entries) = std::fs::read_dir(root) else {
             return;
         };
-        seeds.sort_by_key(|(_, _, used)| *used);
-        for (seed, bytes, _) in seeds {
-            if total <= max_bytes {
-                break;
-            }
-            let canonical = seed.canonicalize().unwrap_or_else(|_| seed.clone());
-            if seed == keep || referenced.contains(&canonical) {
-                continue;
-            }
-            let dir = seed.parent().expect("seed path has a parent");
-            let lock = root.join(format!(
-                "{}.lock",
-                dir.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            // Skip a seed another process is building or about to use.
-            let Some(_lock) = Lock::try_exclusive(&lock) else {
-                continue;
-            };
-            if std::fs::remove_dir_all(dir).is_ok() {
-                total = total.saturating_sub(bytes);
-                tracing::info!(seed = %seed.display(), "evicted image seed");
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(EVICTING_PREFIX)
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
             }
         }
     }
@@ -1457,7 +1616,8 @@ mod imp {
                 } else if kind.is_file() {
                     if path.extension().is_some_and(|ext| ext == "qcow2") {
                         // Treat unreadable disk headers as an incomplete scan.
-                        let _ = std::fs::File::open(&path)?;
+                        // A machine's disk: never through a link or blocking on a FIFO.
+                        let _ = crate::disk_utils::open_disk(&path, false)?;
                     }
                     if let Some(backing) = qcow2_backing(&path) {
                         let backing = if backing.is_absolute() {
@@ -1477,7 +1637,9 @@ mod imp {
     pub(super) fn qcow2_backing(path: &Path) -> Option<PathBuf> {
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::ffi::OsStrExt;
-        let mut file = std::fs::File::open(path).ok()?;
+        // Machine disks are scanned too, in directories their VMMs own: no
+        // link followed at the name, no FIFO blocked on, a regular file only.
+        let mut file = crate::disk_utils::open_disk(path, false).ok()?;
         let mut header = [0u8; 20];
         file.read_exact(&mut header).ok()?;
         if header[..4] != *b"QFI\xfb" {
@@ -1657,6 +1819,91 @@ mod imp {
 mod tests {
     use super::imp::*;
     use std::path::PathBuf;
+
+    /// A seed directory `key` under `root` holding a 64 KiB disk last used
+    /// `age_secs` ago; returns the disk's path.
+    fn fake_seed(root: &std::path::Path, key: &str, age_secs: u64) -> PathBuf {
+        let dir = root.join(key);
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk = dir.join("storage.qcow2");
+        std::fs::write(&disk, vec![7u8; 64 * 1024]).unwrap();
+        let used = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        std::fs::File::options()
+            .write(true)
+            .open(&disk)
+            .unwrap()
+            .set_modified(used)
+            .unwrap();
+        disk
+    }
+
+    #[test]
+    fn prune_evicts_old_unreferenced_seeds_and_keeps_referenced_and_kept_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let old = fake_seed(root.path(), "a".repeat(64).as_str(), 3600);
+        let referenced = fake_seed(root.path(), "b".repeat(64).as_str(), 3600);
+        let keep = fake_seed(root.path(), "c".repeat(64).as_str(), 3600);
+        let canonical = referenced.canonicalize().unwrap();
+        prune_with(root.path(), 1, &keep, || {
+            Ok([canonical].into_iter().collect())
+        });
+        assert!(!old.exists(), "an old unreferenced seed is evicted");
+        assert!(referenced.exists(), "a seed a disk backs onto is kept");
+        assert!(keep.exists(), "the seed just built is kept");
+    }
+
+    #[test]
+    fn prune_scans_without_the_cache_lock_and_keeps_a_seed_attached_during_the_scan() {
+        use std::os::fd::AsRawFd;
+        let root = tempfile::tempdir().unwrap();
+        let attached = fake_seed(root.path(), "d".repeat(64).as_str(), 3600);
+        let idle = fake_seed(root.path(), "e".repeat(64).as_str(), 3600);
+        let keep = fake_seed(root.path(), "f".repeat(64).as_str(), 3600);
+        let lock_path = root.path().join(".cache.lock");
+        prune_with(root.path(), 1, &keep, || {
+            // A create takes the shared cache lock while the scan runs...
+            let lock = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            let got = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+            assert_eq!(got, 0, "a create must not wait for the scan");
+            // ...and attaches a disk to a seed in a directory the scan already
+            // passed, stamping the seed as used.
+            std::fs::File::options()
+                .write(true)
+                .open(&attached)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now())
+                .unwrap();
+            Ok(Default::default())
+        });
+        assert!(attached.exists(), "a seed used during the scan is kept");
+        assert!(!idle.exists(), "an idle seed is still evicted");
+    }
+
+    #[test]
+    fn prune_finishes_an_interrupted_eviction_and_does_not_count_it_as_a_seed() {
+        let root = tempfile::tempdir().unwrap();
+        // A pruner that died mid-delete left this behind.
+        let leftover = root
+            .path()
+            .join(format!(".evicting-{}-1-1", "a".repeat(64)));
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("storage.qcow2"), vec![0u8; 64 * 1024]).unwrap();
+        let only = fake_seed(root.path(), "b".repeat(64).as_str(), 3600);
+        let scanned = std::cell::Cell::new(false);
+        // The one real seed fits the budget: nothing to scan or evict.
+        prune_with(root.path(), 1 << 30, &only, || {
+            scanned.set(true);
+            Ok(Default::default())
+        });
+        assert!(!leftover.exists(), "the half-deleted seed is removed");
+        assert!(only.exists());
+        assert!(!scanned.get(), "a cache under budget is not scanned");
+    }
 
     #[test]
     fn recently_used_images_are_prewarmed_newest_first_within_the_window() {
@@ -1917,6 +2164,36 @@ mod tests {
             Some(PathBuf::from("/seeds/k/storage.qcow2"))
         );
         assert_eq!(qcow2_backing(&dir.path().join("b.raw")), None);
+    }
+
+    /// The builder's storage disk becomes a seed only as its own regular
+    /// file: a link its user left there (to a host file, another machine's
+    /// disk), a FIFO or a second name for another file is refused.
+    #[test]
+    fn a_builder_disk_swapped_for_a_link_fifo_or_hard_link_is_refused() {
+        use crate::storage::DiskFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let builder = dir.path().join("builder");
+        std::fs::create_dir(&builder).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let disk = builder.join("storage.raw");
+        std::os::unix::fs::symlink(&victim, &disk).unwrap();
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_err());
+
+        std::fs::remove_file(&disk).unwrap();
+        let fifo = std::ffi::CString::new(disk.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_err());
+
+        std::fs::remove_file(&disk).unwrap();
+        std::fs::hard_link(&victim, &disk).unwrap();
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_err());
+
+        std::fs::remove_file(&disk).unwrap();
+        std::fs::write(&disk, vec![0u8; 4096]).unwrap();
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_ok());
     }
 
     #[test]

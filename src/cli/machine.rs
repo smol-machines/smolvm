@@ -54,7 +54,7 @@ fn is_likely_image_ref(s: &str) -> bool {
     s.contains('/') && !s.starts_with('/') && !s.starts_with("./") && !s.starts_with("../")
 }
 
-/// `machine create`'s own long options that appear in a workload command, i.e.
+/// A subcommand's own long options that appear in a workload command, i.e.
 /// after the `--` separator, where they are arguments for the guest process
 /// rather than machine options.
 ///
@@ -62,9 +62,8 @@ fn is_likely_image_ref(s: &str) -> bool {
 /// in ordinary commands to name without drowning the real signal. The long
 /// options come from clap itself, so a newly added flag is covered without
 /// touching this list.
-fn create_flags_in_workload(command: &[String]) -> Vec<String> {
-    use clap::Args as _;
-    let spec = CreateCmd::augment_args(clap::Command::new("create"));
+fn flags_in_workload<T: clap::Args>(name: &'static str, command: &[String]) -> Vec<String> {
+    let spec = T::augment_args(clap::Command::new(name));
     let longs: std::collections::HashSet<String> = spec
         .get_arguments()
         .filter_map(|arg| arg.get_long().map(|long| format!("--{long}")))
@@ -76,6 +75,29 @@ fn create_flags_in_workload(command: &[String]) -> Vec<String> {
         }
     }
     found
+}
+
+fn create_flags_in_workload(command: &[String]) -> Vec<String> {
+    flags_in_workload::<CreateCmd>("create", command)
+}
+
+fn update_flags_in_workload(command: &[String]) -> Vec<String> {
+    flags_in_workload::<UpdateCmd>("update", command)
+}
+
+fn warn_stray_flags_in_workload(stray_flags: &[String]) {
+    if !stray_flags.is_empty() {
+        eprintln!(
+            "note: {} came after `--`, so {} passed to the workload and did not \
+             configure the machine. Machine options go before `--`.",
+            stray_flags.join(", "),
+            if stray_flags.len() == 1 {
+                "it was"
+            } else {
+                "they were"
+            }
+        );
+    }
 }
 
 /// The refusal for credentials on an ephemeral `.smolmachine` run. That run
@@ -115,26 +137,42 @@ fn merge_cli_credentials(
     Ok(())
 }
 
+/// The egress `machine run` and `machine create` flags ask for.
+struct CliEgress {
+    /// The `--allow-cidr` and `--outbound-localhost-only` ranges: the only
+    /// CIDRs a record stores.
+    allow_cidrs: Vec<String>,
+    /// What the `--allow-host` names resolve to now, for this launch only. A
+    /// record keeps just the names, which `machine start` resolves again;
+    /// storing these as CIDRs would keep them allowed after `machine update
+    /// --remove-allow-host` removes the name (#2487).
+    host_cidrs: Vec<String>,
+    net: bool,
+    dns_filter_hosts: Option<Vec<String>>,
+}
+
 fn resolve_egress_flags(
     mut allow_cidr: Vec<String>,
     allow_host: Vec<String>,
     allow_host_pattern: Vec<String>,
     outbound_localhost_only: bool,
     net: bool,
-) -> smolvm::Result<(Vec<String>, bool, Option<Vec<String>>)> {
+) -> smolvm::Result<CliEgress> {
     // Resolve hostnames to CIDRs — fail hard on resolution errors
+    let mut host_cidrs = Vec::new();
     for host in &allow_host {
         let cidrs = crate::cli::parsers::resolve_host_to_cidrs(host)
             .map_err(|e| smolvm::Error::config("--allow-host", e))?;
         tracing::info!(host, ?cidrs, "resolved hostname for egress policy");
-        allow_cidr.extend(cidrs);
+        host_cidrs.extend(cidrs);
     }
 
     if outbound_localhost_only {
         allow_cidr.push("127.0.0.0/8".to_string());
         allow_cidr.push("::1/128".to_string());
     }
-    let net = net || !allow_cidr.is_empty() || !allow_host_pattern.is_empty();
+    let net =
+        net || !allow_cidr.is_empty() || !allow_host.is_empty() || !allow_host_pattern.is_empty();
 
     // Bare stored names retain their legacy apex-and-subdomains meaning.
     let mut hosts = allow_host;
@@ -146,7 +184,12 @@ fn resolve_egress_flags(
     }
     let dns_filter_hosts = if hosts.is_empty() { None } else { Some(hosts) };
 
-    Ok((allow_cidr, net, dns_filter_hosts))
+    Ok(CliEgress {
+        allow_cidrs: allow_cidr,
+        host_cidrs,
+        net,
+        dns_filter_hosts,
+    })
 }
 
 /// Parse `--secret-env KEY=HOST_VAR` and `--secret-file KEY=PATH` flag values
@@ -494,7 +537,7 @@ pub enum MachineCmd {
     /// Grow a running machine's CPUs, RAM, or disks without rebooting
     Resize(ResizeCmd),
 
-    /// Modify settings on a stopped machine (mounts, ports, resources, disks)
+    /// Modify settings on a stopped machine (mounts, ports, resources, disks, command)
     Update(UpdateCmd),
 
     /// List cached images and storage usage
@@ -649,7 +692,7 @@ pub struct RunCmd {
             // The one-shot pack runner has no way to apply these, so they are
             // refused by name rather than dropped; `machine create --from`
             // takes every one of them.
-            "block_private", "allow_private", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init"],
+            "block_private", "allow_private", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
         help_heading = "Machine source"
     )]
     pub from: Option<PathBuf>,
@@ -811,9 +854,27 @@ pub struct RunCmd {
     /// corporate TLS-inspection root on the host. Mounts them read-only at
     /// /etc/smolvm-host-trust/ca-bundle.pem and points SSL_CERT_FILE,
     /// NODE_EXTRA_CA_CERTS, REQUESTS_CA_BUNDLE and similar at it.
-    /// SMOLVM_HOST_CA_BUNDLE selects another bundle. Not with --credential.
+    /// SMOLVM_HOST_CA_BUNDLE selects another bundle. With --credential, they
+    /// join the machine's own CA bundle as extra CA roots instead.
     #[arg(long, help_heading = "Network")]
     pub trust_host_certs: bool,
+
+    /// Trust the CA certificates in this PEM file beside the public roots, for
+    /// this machine only (repeatable): added to the guest's CA bundle at
+    /// /run/smolvm/ca-bundle.pem, which SSL_CERT_FILE, NODE_EXTRA_CA_CERTS and
+    /// similar then name, and trusted by the credential interceptor for the
+    /// hosts it forwards to. Read now and stored in the machine.
+    #[arg(
+        long = "extra-ca-roots",
+        value_name = "PEM_FILE",
+        help_heading = "Network"
+    )]
+    pub extra_ca_roots: Vec<PathBuf>,
+
+    /// The host's trust bundle, set by `run` when `--trust-host-certs` meets
+    /// credential bindings: joins the extra CA roots.
+    #[arg(skip)]
+    pub host_extra_ca_roots: Option<String>,
 
     /// Bind a credential the workload may use without ever seeing it:
     /// NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER]. The guest gets a placeholder in ENV_VAR;
@@ -1583,8 +1644,10 @@ impl RunCmd {
         let host = crate::cli::host_network::HostNetwork::resolve(
             self.use_host_proxy,
             self.trust_host_certs,
-            !self.credential.is_empty(),
+            !self.credential.is_empty()
+                || crate::cli::smolfile::binds_credentials(self.smolfile.as_deref()),
         )?;
+        self.host_extra_ca_roots = host.extra_ca_roots;
         self.env = host
             .env
             .into_iter()
@@ -1686,7 +1749,12 @@ impl RunCmd {
         if self.allow_host_loopback {
             std::env::set_var("SMOLVM_ALLOW_HOST_LOOPBACK", "1");
         }
-        let (cli_allow_cidrs, net, cli_dns_filter_hosts) = resolve_egress_flags(
+        let CliEgress {
+            allow_cidrs: cli_allow_cidrs,
+            host_cidrs: cli_host_cidrs,
+            net,
+            dns_filter_hosts: cli_dns_filter_hosts,
+        } = resolve_egress_flags(
             self.allow_cidr,
             self.allow_host,
             self.allow_host_pattern,
@@ -1751,6 +1819,20 @@ impl RunCmd {
             (None, some) => some,
         };
         merge_cli_credentials(&mut params, &self.credential)?;
+        // Checked now: an ephemeral machine boots before its spec is resolved.
+        params.extra_ca_roots = crate::cli::host_network::join_extra_ca_roots([
+            params.extra_ca_roots.take(),
+            crate::cli::host_network::read_extra_ca_roots(
+                "--extra-ca-roots",
+                self.extra_ca_roots.iter().cloned(),
+            )?,
+            self.host_extra_ca_roots.take(),
+        ])
+        .map(|pem| {
+            smolvm_credentials::validate_extra_roots(&pem)
+                .map_err(|e| Error::config("--extra-ca-roots", e))
+        })
+        .transpose()?;
         // Ephemeral machines boot before their record exists: mint placeholders
         // now so the launch, the workload env and the record all agree.
         vm_common::prepare_params_credentials(&mut params)?;
@@ -2131,7 +2213,7 @@ impl RunCmd {
             }
         }
 
-        let resources = VmResources {
+        let mut resources = VmResources {
             cpus: params.cpus,
             memory_mib: params.mem,
             network: params.net,
@@ -2159,6 +2241,15 @@ impl RunCmd {
             disk_volumes: disk_volumes.clone(),
             block_private: params.block_private.clone(),
         };
+        // This launch also allows what the `--allow-host` names resolve to now,
+        // as `machine start` does for a stored machine. A detached run's record
+        // keeps only the names (see `resolve_egress_flags`).
+        if !cli_host_cidrs.is_empty() {
+            resources
+                .allowed_cidrs
+                .get_or_insert_with(Vec::new)
+                .extend(cli_host_cidrs);
+        }
         validate_requested_network_backend(
             &resources,
             params.dns_filter_hosts.as_deref(),
@@ -2297,6 +2388,7 @@ impl RunCmd {
                 )
             }),
             published_sockets: params.published_sockets.clone(),
+            extra_ca_roots: params.extra_ca_roots.clone(),
             // A foreground ephemeral VM exists only to serve this command, so bind
             // its lifetime to this process. Without the watchdog the VM survives a
             // SIGKILL of the CLI — which is how orchestrators (and CI) enforce
@@ -2963,7 +3055,7 @@ mod tests {
 
     #[test]
     fn strict_host_flags_enable_network_without_static_cidrs() {
-        let (cidrs, net, hosts) = super::resolve_egress_flags(
+        let egress = super::resolve_egress_flags(
             vec![],
             vec![],
             vec!["api.example.com".into(), "*.example.com".into()],
@@ -2971,9 +3063,54 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(cidrs.is_empty());
-        assert!(net);
-        assert_eq!(hosts.unwrap(), ["=api.example.com", "*.example.com"]);
+        assert!(egress.allow_cidrs.is_empty());
+        assert!(egress.host_cidrs.is_empty());
+        assert!(egress.net);
+        assert_eq!(
+            egress.dns_filter_hosts.unwrap(),
+            ["=api.example.com", "*.example.com"]
+        );
+    }
+
+    // #2487: what an --allow-host name resolves to is for the launch, never a
+    // stored CIDR, or removing the name would leave its addresses allowed.
+    #[test]
+    fn allow_host_addresses_are_kept_apart_from_the_stored_cidrs() {
+        let egress =
+            super::resolve_egress_flags(vec![], vec!["198.51.100.7".into()], vec![], false, false)
+                .unwrap();
+        assert!(egress.allow_cidrs.is_empty());
+        assert!(!egress.host_cidrs.is_empty());
+        assert!(egress.net, "--allow-host implies --net");
+        assert_eq!(egress.dns_filter_hosts.unwrap(), ["198.51.100.7"]);
+
+        let egress = super::resolve_egress_flags(
+            vec!["192.0.2.0/24".into()],
+            vec!["198.51.100.7".into()],
+            vec![],
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(egress.allow_cidrs, ["192.0.2.0/24"]);
+        assert!(!egress.host_cidrs.contains(&"192.0.2.0/24".to_string()));
+    }
+
+    // A name that resolves only to the host itself never becomes an allow
+    // CIDR (DNS rebinding to host loopback); --allow-cidr is the way to it.
+    #[test]
+    fn an_allowed_host_that_resolves_only_to_loopback_is_refused() {
+        let Err(error) =
+            super::resolve_egress_flags(vec![], vec!["localhost".into()], vec![], false, false)
+        else {
+            panic!("an allowed host resolving only to loopback was accepted");
+        };
+        let error = error.to_string();
+        assert!(error.contains("host-local"), "{error}");
+        let egress =
+            super::resolve_egress_flags(vec!["127.0.0.1/32".into()], vec![], vec![], false, false)
+                .unwrap();
+        assert_eq!(egress.allow_cidrs, ["127.0.0.1/32"]);
     }
 
     #[test]
@@ -3561,7 +3698,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_force_uses_the_stop_command_without_a_pid_argument() {
+    fn stop_accepts_a_pid_only_for_forced_shutdown() {
         for flag in ["--force", "-f"] {
             let cli =
                 TestMachineCli::try_parse_from(["machine", "stop", "-n", "web", flag]).unwrap();
@@ -3570,6 +3707,21 @@ mod tests {
             };
             assert!(cmd.force);
             assert_eq!(cmd.name.as_deref(), Some("web"));
+        }
+        let MachineCmd::Stop(cmd) =
+            TestMachineCli::try_parse_from(["machine", "stop", "--force", "--pid", "42"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected machine stop")
+        };
+        assert_eq!(cmd.pid, Some(42));
+        assert!(TestMachineCli::try_parse_from(["machine", "stop", "--pid", "42"]).is_err());
+        for invalid in ["0", "1", "-1", "2147483648"] {
+            assert!(TestMachineCli::try_parse_from([
+                "machine", "stop", "--force", "--pid", invalid
+            ])
+            .is_err());
         }
         assert!(TestMachineCli::try_parse_from(["machine", "stop", "--force"]).is_ok());
         assert!(
@@ -4037,6 +4189,50 @@ mod tests {
         cmd
     }
 
+    /// smolvm#2476: the private allow list is a stopped-machine change, never
+    /// one a running machine takes live like the egress allow list.
+    #[test]
+    fn update_private_ranges_wait_for_a_stopped_machine() {
+        for flags in [
+            &["--allow-private", "10.0.1.5/32"][..],
+            &["--remove-allow-private", "10.0.1.5/32"][..],
+            &["--reset-allow-private", "--allow-private", "10.0.2.0/24"][..],
+        ] {
+            let cmd = parse_update(flags);
+            assert!(!cmd.changes_only_egress(), "{flags:?} must not apply live");
+            assert!(!cmd.changes_only_env() && !cmd.changes_only_labels());
+        }
+        let cmd = parse_update(&["--allow-private", "10.0.1.5"]);
+        assert_eq!(
+            cmd.allow_private,
+            vec!["10.0.1.5/32".to_string()],
+            "a bare address is one host"
+        );
+        assert!(
+            TestMachineCli::try_parse_from([
+                "machine",
+                "update",
+                "--name",
+                "l",
+                "--reset-allow-private",
+                "--remove-allow-private",
+                "10.0.1.5/32",
+            ])
+            .is_err(),
+            "a reset replaces the list, so a removal has nothing to remove"
+        );
+        assert!(TestMachineCli::try_parse_from([
+            "machine",
+            "update",
+            "--name",
+            "l",
+            "--no-net",
+            "--allow-private",
+            "10.0.1.5/32",
+        ])
+        .is_err());
+    }
+
     #[test]
     fn update_changes_labels_alone_in_any_state() {
         assert!(parse_update(&["--label", "kit=git"]).changes_only_labels());
@@ -4140,6 +4336,155 @@ mod tests {
             &mut labels,
         );
         assert_eq!(labels.get("kit").map(String::as_str), Some("git"));
+    }
+
+    #[test]
+    fn update_accepts_trailing_workload_command() {
+        let cmd = parse_update(&["--", "/usr/lib/systemd/systemd"]);
+        assert_eq!(cmd.command, ["/usr/lib/systemd/systemd"]);
+        assert!(cmd.validate_command().is_ok());
+
+        let cmd = parse_update(&["--mem", "4096", "--", "/bin/sh", "-c", "echo hi"]);
+        assert_eq!(cmd.mem, Some(4096));
+        assert_eq!(cmd.command, ["/bin/sh", "-c", "echo hi"]);
+        assert!(cmd.validate_command().is_ok());
+
+        let cmd = parse_update(&["--mem", "4096"]);
+        assert!(cmd.command.is_empty());
+
+        // `last = true` rejects a bare positional without `--`.
+        assert!(TestMachineCli::try_parse_from([
+            "machine",
+            "update",
+            "--name",
+            "l",
+            "/usr/lib/systemd/systemd",
+        ])
+        .is_err());
+
+        // Empty executable is rejected, while an empty argument after it is valid.
+        assert!(parse_update(&["--", ""]).validate_command().is_err());
+        assert!(parse_update(&["--", "/bin/sh", "-c", ""])
+            .validate_command()
+            .is_ok());
+    }
+
+    #[test]
+    fn update_command_is_not_a_live_only_change() {
+        let alone = parse_update(&["--", "/bin/sh"]);
+        assert!(!alone.changes_only_env());
+        assert!(!alone.changes_only_ports());
+        assert!(!alone.changes_only_labels());
+        assert!(!alone.changes_only_egress());
+
+        for live in [
+            &["-e", "A=1"][..],
+            &["-p", "3000:3000"],
+            &["--label", "k=v"],
+            &["--allow-host", "pypi.org"],
+        ] {
+            let mixed = parse_update(&[live, &["--", "/bin/sh"]].concat());
+            assert!(!mixed.changes_only_env(), "{live:?}");
+            assert!(!mixed.changes_only_ports(), "{live:?}");
+            assert!(!mixed.changes_only_labels(), "{live:?}");
+            assert!(!mixed.changes_only_egress(), "{live:?}");
+        }
+    }
+
+    #[test]
+    fn update_command_replaces_entrypoint_and_cmd_in_db() {
+        use smolvm::config::{RecordState, VmRecord};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = smolvm::db::SmolvmDb::open_at(&dir.path().join("state.db")).unwrap();
+
+        let mut record = VmRecord::new("l".to_string(), 2, 1024, vec![], vec![], false);
+        record.state = RecordState::Stopped;
+        record.entrypoint = vec!["/old/entrypoint".to_string()];
+        record.cmd = vec!["old-arg".to_string()];
+        db.insert_vm("l", &record).unwrap();
+
+        // Updating another setting without `-- <cmd>` preserves entrypoint and cmd.
+        parse_update(&["--mem", "2048"]).run_with_db(&db).unwrap();
+        let kept = db.get_vm("l").unwrap().unwrap();
+        assert_eq!(kept.mem, 2048);
+        assert_eq!(kept.entrypoint, ["/old/entrypoint"]);
+        assert_eq!(kept.cmd, ["old-arg"]);
+
+        // Updating with `-- <cmd>` clears entrypoint and replaces cmd.
+        parse_update(&["--", "/usr/lib/systemd/systemd", "--unit=multi-user.target"])
+            .run_with_db(&db)
+            .unwrap();
+        let updated = db.get_vm("l").unwrap().unwrap();
+        assert!(updated.entrypoint.is_empty());
+        assert_eq!(
+            updated.cmd,
+            ["/usr/lib/systemd/systemd", "--unit=multi-user.target"]
+        );
+    }
+
+    #[test]
+    fn update_command_refuses_running_and_paused_machines() {
+        use smolvm::config::{RecordState, VmRecord};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = smolvm::db::SmolvmDb::open_at(&dir.path().join("state.db")).unwrap();
+
+        let pid = std::process::id() as i32;
+        let mut running = VmRecord::new("run-vm".to_string(), 2, 1024, vec![], vec![], false);
+        running.state = RecordState::Running;
+        running.pid = Some(pid);
+        running.pid_start_time = smolvm::process::process_start_time(pid);
+        running.entrypoint = vec!["/init".to_string()];
+        running.cmd = vec!["serve".to_string()];
+        db.insert_vm("run-vm", &running).unwrap();
+
+        let mut paused = VmRecord::new("pause-vm".to_string(), 2, 1024, vec![], vec![], false);
+        paused.state = RecordState::Paused;
+        paused.entrypoint = vec!["/init".to_string()];
+        paused.cmd = vec!["serve".to_string()];
+        db.insert_vm("pause-vm", &paused).unwrap();
+
+        for (name, extra) in [
+            ("run-vm", &["--", "/bin/sh"][..]),
+            ("run-vm", &["--label", "k=v", "--", "/bin/sh"][..]),
+            ("pause-vm", &["--", "/bin/sh"][..]),
+        ] {
+            let argv = [&["machine", "update", "--name", name][..], extra].concat();
+            let MachineCmd::Update(cmd) = TestMachineCli::parse_from(argv).command else {
+                panic!("expected machine update command");
+            };
+            let err = cmd.run_with_db(&db).unwrap_err();
+            assert!(
+                matches!(err, smolvm::Error::InvalidState { ref expected, .. } if expected == "stopped"),
+                "expected InvalidState(stopped) for {name} {extra:?}, got {err:?}"
+            );
+            let unchanged = db.get_vm(name).unwrap().unwrap();
+            assert_eq!(unchanged.entrypoint, ["/init"]);
+            assert_eq!(unchanged.cmd, ["serve"]);
+        }
+    }
+
+    #[test]
+    fn update_flags_after_separator_are_detected() {
+        let cmd = parse_update(&[
+            "--",
+            "/bin/sh",
+            "-c",
+            "sleep infinity",
+            "--mem",
+            "4096",
+            "--net",
+        ]);
+        assert_eq!(cmd.mem, None);
+        assert!(!cmd.net);
+        assert_eq!(update_flags_in_workload(&cmd.command), ["--mem", "--net"]);
+
+        let words: Vec<String> = ["myserver", "--listen", "0.0.0.0", "-v", "-e", "-p", "8080"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(update_flags_in_workload(&words).is_empty());
     }
 
     #[test]
@@ -5169,9 +5514,27 @@ pub struct CreateCmd {
     /// corporate TLS-inspection root on the host. Mounts them read-only at
     /// /etc/smolvm-host-trust/ca-bundle.pem and points SSL_CERT_FILE,
     /// NODE_EXTRA_CA_CERTS, REQUESTS_CA_BUNDLE and similar at it.
-    /// SMOLVM_HOST_CA_BUNDLE selects another bundle. Not with --credential.
+    /// SMOLVM_HOST_CA_BUNDLE selects another bundle. With --credential, they
+    /// join the machine's own CA bundle as extra CA roots instead.
     #[arg(long, help_heading = "Network")]
     pub trust_host_certs: bool,
+
+    /// Trust the CA certificates in this PEM file beside the public roots, for
+    /// this machine only (repeatable): added to the guest's CA bundle at
+    /// /run/smolvm/ca-bundle.pem, which SSL_CERT_FILE, NODE_EXTRA_CA_CERTS and
+    /// similar then name, and trusted by the credential interceptor for the
+    /// hosts it forwards to. Read now and stored in the machine.
+    #[arg(
+        long = "extra-ca-roots",
+        value_name = "PEM_FILE",
+        help_heading = "Network"
+    )]
+    pub extra_ca_roots: Vec<PathBuf>,
+
+    /// The host's trust bundle, set by `run` when `--trust-host-certs` meets
+    /// credential bindings: joins the extra CA roots.
+    #[arg(skip)]
+    pub host_extra_ca_roots: Option<String>,
 
     /// Bind a credential the workload may use without ever seeing it:
     /// NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER]. The guest gets a placeholder in ENV_VAR;
@@ -5440,8 +5803,10 @@ impl CreateCmd {
         let host = crate::cli::host_network::HostNetwork::resolve(
             self.use_host_proxy,
             self.trust_host_certs,
-            !self.credential.is_empty(),
+            !self.credential.is_empty()
+                || crate::cli::smolfile::binds_credentials(self.smolfile.as_deref()),
         )?;
+        self.host_extra_ca_roots = host.extra_ca_roots;
         self.env = host
             .env
             .into_iter()
@@ -5456,18 +5821,7 @@ impl CreateCmd {
         // workload may legitimately take an option of the same name), so name
         // them. Checked before the `--from` branch so both create paths warn.
         let stray_flags = create_flags_in_workload(&self.command);
-        if !stray_flags.is_empty() {
-            eprintln!(
-                "note: {} came after `--`, so {} passed to the workload and did not \
-                 configure the machine. Machine options go before `--`.",
-                stray_flags.join(", "),
-                if stray_flags.len() == 1 {
-                    "it was"
-                } else {
-                    "they were"
-                }
-            );
-        }
+        warn_stray_flags_in_workload(&stray_flags);
 
         // --max-image-size raises the archive cap for this invocation by setting
         // the env var the resolver reads (image_source::max_archive_bytes).
@@ -5535,6 +5889,21 @@ impl CreateCmd {
         Ok(record)
     }
 
+    /// `spec` for a machine made from an artifact. A checkpoint keeps each
+    /// captured allow-list field the spec leaves out, so `--allow-host` without
+    /// `--allow-cidr` names an empty CIDR list: the restore keeps none of the
+    /// captured ranges, as when the names' resolved addresses were stored as
+    /// CIDRs (#2487). A pack replaces its allow list as a unit either way.
+    pub(crate) fn artifact_spec(
+        &self,
+        mut spec: smolvm::machine_spec::CreateSpec,
+    ) -> smolvm::machine_spec::CreateSpec {
+        if !self.allow_host.is_empty() && spec.allowed_cidrs.is_none() {
+            spec.allowed_cidrs = Some(Vec::new());
+        }
+        spec
+    }
+
     /// The machine this command asks for: its flags merged over a Smolfile,
     /// or over the spec an embedder hands in on stdin (`--spec-stdin`), and
     /// who is asking. The image is returned apart, since `--from` replaces it.
@@ -5584,6 +5953,8 @@ impl CreateCmd {
             // Folded into env, volume and net by `run` before this.
             use_host_proxy: _,
             trust_host_certs: _,
+            extra_ca_roots,
+            host_extra_ca_roots,
             credential,
             outbound_localhost_only,
             block_private,
@@ -5620,7 +5991,14 @@ impl CreateCmd {
             command,
         } = self;
 
-        let (cli_allow_cidrs, cli_net, cli_dns_filter_hosts) = resolve_egress_flags(
+        // The record keeps the `--allow-host` names, not what they resolve to
+        // now: `machine start` resolves them again.
+        let CliEgress {
+            allow_cidrs: cli_allow_cidrs,
+            host_cidrs: _,
+            net: cli_net,
+            dns_filter_hosts: cli_dns_filter_hosts,
+        } = resolve_egress_flags(
             allow_cidr.clone(),
             allow_host.clone(),
             allow_host_pattern.clone(),
@@ -5723,6 +6101,14 @@ impl CreateCmd {
             }
             cli.net = true;
         }
+        cli.extra_ca_roots = crate::cli::host_network::join_extra_ca_roots([
+            cli.extra_ca_roots.take(),
+            crate::cli::host_network::read_extra_ca_roots(
+                "--extra-ca-roots",
+                extra_ca_roots.iter().cloned(),
+            )?,
+            host_extra_ca_roots.clone(),
+        ]);
         cli.published_sockets = parse_published_sockets(expose_socket, mount_socket)?;
         cli.published_sockets.extend(parse_serial_flags(serial)?);
         // CLI `--secret-*` refs win over Smolfile `[secrets]` of the same name.
@@ -5839,7 +6225,7 @@ impl CreateCmd {
         // creation path. Refusals happen here, before any disk work.
         let resolved = smolvm::machine_spec::resolve(
             smolvm::machine_spec::SpecSource::from_manifest(&manifest),
-            spec,
+            self.artifact_spec(spec),
             caller,
         )?;
 
@@ -5968,6 +6354,15 @@ impl CreateCmd {
                 }
                 #[cfg(not(target_os = "linux"))]
                 unreachable!("shared pack extraction is Linux-only")
+            } else if let Some(ref checkpoint) = checkpoint {
+                smolvm::portable_checkpoint::extract_checkpoint_for_restore(
+                    sidecar_path,
+                    &cache_dir,
+                    footer.as_ref().expect("file artifact has a footer"),
+                    &manifest,
+                    checkpoint,
+                )
+                .map(|()| (cache_dir.clone(), None::<String>))
             } else {
                 smolvm_pack::extract::extract_sidecar_for_machine(
                     sidecar_path,
@@ -6689,6 +7084,10 @@ pub struct StopCmd {
     /// Unsaved data may be lost.
     #[arg(short = 'f', long, conflicts_with = "timeout")]
     pub force: bool,
+
+    /// Force-stop only if this host PID still runs the named machine.
+    #[arg(long, requires = "force", value_parser = clap::value_parser!(i32).range(2..))]
+    pub pid: Option<i32>,
 }
 
 #[derive(Args, Debug)]
@@ -6713,8 +7112,19 @@ pub struct ResumeCmd {
 
 impl ResumeCmd {
     pub fn run(self) -> smolvm::Result<()> {
+        // Resume is idempotent: a machine that is not paused but running is
+        // left as it is and the call succeeds, so a retry after a resume that
+        // already happened does not fail. Say which one happened, so a resume
+        // after a pause that failed does not claim it brought anything back.
+        let was_paused = smolvm::db::SmolvmDb::open()?
+            .get_vm(&self.name)?
+            .is_some_and(|record| record.paused_checkpoint.is_some());
         smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_detached(&self.name)?;
-        println!("Machine '{}' resumed", self.name);
+        if was_paused {
+            println!("Machine '{}' resumed", self.name);
+        } else {
+            println!("Machine '{}' was not paused; it is running", self.name);
+        }
         Ok(())
     }
 }
@@ -6723,7 +7133,7 @@ impl StopCmd {
     pub fn run(self) -> smolvm::Result<()> {
         let name = vm_common::resolve_vm_name(self.name)?;
         if self.force {
-            return vm_common::force_stop_vm_named(name.as_deref().unwrap_or("default"));
+            return vm_common::force_stop_vm_named(name.as_deref().unwrap_or("default"), self.pid);
         }
         let timeout = self.timeout.map(std::time::Duration::from_secs);
         match &name {
@@ -6871,7 +7281,11 @@ impl LogsCmd {
         stdout.write_all(&shown).map_err(read_err)?;
         stdout.flush().map_err(read_err)?;
         if self.follow {
-            let offset = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+            // the log itself, never what a link the machine left at its name names
+            let offset = std::fs::symlink_metadata(&log)
+                .ok()
+                .filter(|m| m.is_file())
+                .map_or(0, |m| m.len());
             smolvm::workload_log::follow(
                 &log,
                 offset,
@@ -6985,7 +7399,7 @@ impl LsCmd {
 /// together before any changes, then applied RAM first, CPUs, then disks.
 /// Stopped machines retain disk expansion support; use `update` for stopped
 /// CPU/RAM settings. Sizes are absolute targets.
-/// CPU shrinking requires Linux x86_64 and a compatible runtime and agent.
+/// CPU shrinking requires Linux and a compatible runtime and agent.
 /// RAM and disk shrinking are rejected without reducing capacity.
 ///
 /// Examples:
@@ -7008,7 +7422,7 @@ pub struct ResizeCmd {
     #[arg(short = 'n', long, value_name = "NAME", env = smolvm::data::consts::ENV_SMOLVM_MACHINE_NAME)]
     pub name: Option<String>,
 
-    /// Target online vCPU count (shrink supported on compatible Linux x86_64 runtimes)
+    /// Target online vCPU count (shrink supported on compatible Linux runtimes)
     #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u8).range(1..))]
     pub cpus: Option<u8>,
 
@@ -7053,8 +7467,10 @@ impl ResizeCmd {
 ///   smolvm machine update --name myvm --remove-volume ./src:/app
 ///   smolvm machine update --name myvm --net -e DEBUG=1
 ///   smolvm machine update --name myvm --allow-host pypi.org   # while running
+///   smolvm machine update --name myvm --remove-allow-private 10.0.1.5/32 --allow-private 10.0.2.9/32
 ///   smolvm machine update --name myvm -e API_URL=https://api.example.com   # while running
 ///   smolvm machine update --name myvm --auto-ports
+///   smolvm machine update --name myvm -- /usr/lib/systemd/systemd
 #[derive(Args, Debug)]
 pub struct UpdateCmd {
     /// Machine to update
@@ -7182,6 +7598,23 @@ pub struct UpdateCmd {
     )]
     pub reset_allow_list: bool,
 
+    /// Re-open a private range under --block-private, as `machine create
+    /// --allow-private` does (turns the block on if it is off). Can be used
+    /// multiple times. Takes effect on the next start.
+    #[arg(long = "allow-private", value_parser = parse_cidr, value_name = "CIDR", conflicts_with = "no_net")]
+    pub allow_private: Vec<String>,
+
+    /// Close a private range again, written as it was added. The block stays
+    /// on with the remaining ranges reopened.
+    #[arg(long = "remove-allow-private", value_parser = parse_cidr, value_name = "CIDR")]
+    pub remove_allow_private: Vec<String>,
+
+    /// Replace the private ranges the machine reopens with exactly this
+    /// update's --allow-private entries, in one step. With none, the block
+    /// stays on and no private range is reopened.
+    #[arg(long = "reset-allow-private", conflicts_with = "remove_allow_private")]
+    pub reset_allow_private: bool,
+
     /// Add/replace environment variable (KEY=VALUE)
     #[arg(short = 'e', long = "env", value_name = "KEY=VALUE")]
     pub env: Vec<String>,
@@ -7251,6 +7684,23 @@ pub struct UpdateCmd {
     /// Remove a label by key (repeatable). A key the machine lacks is ignored.
     #[arg(long = "remove-label", value_name = "KEY")]
     pub remove_labels: Vec<String>,
+
+    /// Replace the machine's extra CA roots with the certificates in these PEM
+    /// files (repeatable), read now, from its next start.
+    #[arg(long = "extra-ca-roots", value_name = "PEM_FILE")]
+    pub extra_ca_roots: Vec<PathBuf>,
+
+    /// Remove the machine's extra CA roots, from its next start.
+    #[arg(long, conflicts_with = "extra_ca_roots")]
+    pub remove_extra_ca_roots: bool,
+
+    /// Replace the machine's workload command (entrypoint and cmd). Takes
+    /// effect on the next `machine start`, not `pause`/`resume`.
+    ///
+    /// `last = true` requires the `--` separator so bare positionals fail
+    /// loudly instead of being silently captured as a command.
+    #[arg(last = true, value_name = "COMMAND")]
+    pub command: Vec<String>,
 }
 
 /// Turn a machine's networking off in its record, returning the changes made.
@@ -7366,6 +7816,28 @@ impl UpdateCmd {
             }
         }
         Ok(())
+    }
+
+    /// Check that a trailing workload command starts with a non-empty executable.
+    fn validate_command(&self) -> smolvm::Result<()> {
+        if self.command.first().is_some_and(String::is_empty) {
+            return Err(smolvm::Error::config(
+                "update",
+                "command executable cannot be empty",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Replace the machine's entrypoint and command with the trailing workload
+    /// command, if one was given. Returns a change line when updated.
+    fn apply_command(&self, record: &mut smolvm::config::VmRecord) -> Option<String> {
+        if self.command.is_empty() {
+            return None;
+        }
+        record.entrypoint.clear();
+        record.cmd = self.command.clone();
+        Some(format!("  command: {}", self.command.join(" ")))
     }
 
     /// Apply `--remove-env` then `--env` to `env`. Returns a line per change.
@@ -7499,6 +7971,9 @@ impl UpdateCmd {
             allow_udp,
             remove_allow_udp,
             reset_allow_list,
+            allow_private,
+            remove_allow_private,
+            reset_allow_private,
             env,
             remove_env,
             workdir,
@@ -7515,6 +7990,9 @@ impl UpdateCmd {
             shm_size,
             labels,
             remove_labels,
+            extra_ca_roots,
+            remove_extra_ca_roots,
+            command,
         } = self;
         let egress = *net
             || *outbound_localhost_only
@@ -7527,7 +8005,12 @@ impl UpdateCmd {
             || !remove_allow_udp.is_empty()
             || *reset_allow_list;
         let ports = !port.is_empty() || !remove_port.is_empty();
-        let other = !volume.is_empty()
+        // The private-range block is set up when the machine starts, so a
+        // change to what it reopens waits for a stopped machine.
+        let other = !allow_private.is_empty()
+            || !remove_allow_private.is_empty()
+            || *reset_allow_private
+            || !volume.is_empty()
             || !remove_volume.is_empty()
             || *auto_ports
             || *no_auto_ports
@@ -7547,7 +8030,10 @@ impl UpdateCmd {
             || disk_durability.is_some()
             || !dns_option.is_empty()
             || *clear_dns_options
-            || shm_size.is_some();
+            || shm_size.is_some()
+            || !extra_ca_roots.is_empty()
+            || *remove_extra_ca_roots
+            || !command.is_empty();
         let labels = !labels.is_empty() || !remove_labels.is_empty();
         let env = !env.is_empty() || !remove_env.is_empty();
         (egress, ports, labels, env, other)
@@ -7683,20 +8169,28 @@ impl UpdateCmd {
                 );
             }
         }
+        // A record keeps only explicit CIDRs (see `resolve_egress_flags`), but
+        // one an older smolvm created with --allow-host also holds what the
+        // name resolved to then, which cannot be told apart from an --allow-cidr.
         if !self.remove_allow_host.is_empty() && next.allowed_cidrs.is_some() {
             println!(
-                "Allowed CIDRs stay allowed, including addresses `machine create --allow-host` \
-                 resolved; remove them with --remove-allow-cidr."
+                "Allowed CIDRs stay allowed. A machine an older smolvm created with \
+                 --allow-host also holds the addresses the host resolved to then; remove \
+                 them with --remove-allow-cidr."
             );
         }
         Ok(())
     }
 
     pub fn run(self) -> smolvm::Result<()> {
+        let db = smolvm::db::SmolvmDb::open()?;
+        self.run_with_db(&db)
+    }
+
+    fn run_with_db(self, db: &smolvm::db::SmolvmDb) -> smolvm::Result<()> {
         use smolvm::config::RecordState;
         use smolvm::data::storage::HostMount;
 
-        let db = smolvm::db::SmolvmDb::open()?;
         let record = db
             .get_vm(&self.name)?
             .ok_or_else(|| smolvm::Error::vm_not_found(&self.name))?;
@@ -7704,16 +8198,16 @@ impl UpdateCmd {
         let set_labels = smolvm::util::parse_labels(&self.labels)?;
         let state = record.actual_state();
         if self.changes_only_labels() {
-            return self.update_labels(&db, &set_labels);
+            return self.update_labels(db, &set_labels);
         }
         if state == RecordState::Running && self.changes_only_egress() {
-            return self.update_running_egress(&db, &record);
+            return self.update_running_egress(db, &record);
         }
         if state == RecordState::Running && self.changes_only_ports() {
-            return self.update_running_ports(&db, &record);
+            return self.update_running_ports(db, &record);
         }
         if state == RecordState::Running && self.changes_only_env() {
-            return self.update_running_env(&db);
+            return self.update_running_env(db);
         }
 
         // Must be stopped (same check as resize)
@@ -7740,10 +8234,18 @@ impl UpdateCmd {
         proposed.validate()?;
 
         self.validate_env_specs()?;
+        self.validate_command()?;
 
         // The egress allow list after this update, validated as a whole before
         // anything is written (#1299).
         let egress = self.next_egress(&record)?;
+        // The private ranges reopened under --block-private after this update,
+        // validated before anything is written.
+        let private_floor = record.updated_private_floor(
+            &self.allow_private,
+            &self.remove_allow_private,
+            self.reset_allow_private,
+        )?;
 
         // Parse and validate new mounts (after state check so
         // "machine is running" takes priority over "directory not found")
@@ -7757,6 +8259,22 @@ impl UpdateCmd {
             .map_err(|e| smolvm::Error::config("update remove ports", e))?;
 
         self.next_ports(&record)?;
+
+        // Extra CA roots, read and checked before anything is written. A paused
+        // machine resumes with the trust bundle and mounts it was paused with,
+        // so they change only once it has resumed and stopped.
+        let extra_ca_roots = crate::cli::host_network::read_extra_ca_roots(
+            "--extra-ca-roots",
+            self.extra_ca_roots.iter().cloned(),
+        )?;
+        if (extra_ca_roots.is_some() || self.remove_extra_ca_roots)
+            && record.paused_checkpoint.is_some()
+        {
+            return Err(smolvm::Error::config(
+                "--extra-ca-roots",
+                "the machine is paused and resumes with the CA roots it was paused with; resume and stop it first",
+            ));
+        }
 
         // Compute the complete mount set in its rich form so changing a stopped
         // machine cannot lose the staged/live distinction or mount order.
@@ -7831,6 +8349,11 @@ impl UpdateCmd {
             .no_net
             .then(|| smolvm::credentials::lock_bindings(&self.name))
             .transpose()?;
+        // Everything after `--` is the workload command, so machine options
+        // written there are passed to the guest process instead of updating
+        // the machine. Name them just as `machine create` does.
+        warn_stray_flags_in_workload(&update_flags_in_workload(&self.command));
+
         // Single DB transaction: all settings + disk sizes together.
         db.update_vm(&self.name, |r| {
             // Disk sizes (must match the physical expansion above)
@@ -7994,12 +8517,35 @@ impl UpdateCmd {
                 }
             }
 
+            if let Some(ranges) = &private_floor {
+                let before = r.block_private.clone().unwrap_or_default();
+                for cidr in ranges.iter().filter(|c| !before.contains(c)) {
+                    changes.push(format!("  allowed private range: {cidr}"));
+                }
+                for cidr in before.iter().filter(|c| !ranges.contains(c)) {
+                    changes.push(format!("  removed private range: {cidr}"));
+                }
+                if r.block_private.is_none() {
+                    changes.push("  block private: enabled".to_string());
+                }
+                // As at create: the block implies outbound networking.
+                if !r.network {
+                    changes.push("  network: enabled".to_string());
+                    r.network = true;
+                }
+                r.block_private = Some(ranges.clone());
+            }
+
             changes.extend(self.apply_env(&mut r.env));
 
             // Workdir
             if let Some(ref wd) = self.workdir {
                 changes.push(format!("  workdir: {}", wd));
                 r.workdir = Some(wd.clone());
+            }
+
+            if let Some(change) = self.apply_command(r) {
+                changes.push(change);
             }
 
             changes.extend(self.apply_labels(&mut r.labels, &set_labels));
@@ -8017,6 +8563,16 @@ impl UpdateCmd {
             if let Some(ref size) = self.shm_size {
                 changes.push(format!("  shm size: {size}"));
                 r.shm_size = Some(size.clone());
+            }
+
+            if let Some(ref roots) = extra_ca_roots {
+                changes.push(format!(
+                    "  extra CA roots: {} certificate(s)",
+                    roots.matches("BEGIN CERTIFICATE").count()
+                ));
+                r.extra_ca_roots = Some(roots.clone());
+            } else if self.remove_extra_ca_roots && r.extra_ca_roots.take().is_some() {
+                changes.push("  extra CA roots: removed".to_string());
             }
 
             // GPU

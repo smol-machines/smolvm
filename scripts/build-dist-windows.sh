@@ -138,8 +138,12 @@ USAGE (run smolvm.exe directly)
   smolvm.exe machine stats --name myvm
   smolvm.exe machine stop --name myvm
 
+SUPPORTED ON WINDOWS
+  Networking, port forwarding, persistent machines, volumes, pack create/run,
+  checkpoints, pause/resume, and branches made with --freeze-source.
+
 NOT YET SUPPORTED ON WINDOWS
-  GPU acceleration; machine fork / snapshot.
+  GPU acceleration; branches without --freeze-source; checkpoint --store.
 
 More: https://github.com/smol-machines/smolvm
 EOF

@@ -209,6 +209,305 @@ pub fn parse_labels(raw: &[String]) -> crate::Result<std::collections::BTreeMap<
     Ok(labels)
 }
 
+/// Remove the directory tree at `path`, like [`std::fs::remove_dir_all`], at
+/// any depth, without recursion.
+///
+/// `std`'s Unix implementation recurses once per directory level, and a tree a
+/// guest built through a shared folder can be nested deeper than any thread's
+/// stack (a guest only needs `mkdir d && cd d` in a loop). Here every
+/// subdirectory is first moved up into `path` itself under a fresh name, then
+/// emptied, so the walk never goes more than one level below `path`, holds at
+/// most two directories open and needs no path longer than one name. Symlinks
+/// are removed, never followed. A missing `path` is `NotFound`, as with `std`.
+#[cfg(unix)]
+pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
+    use std::ffi::{CStr, CString};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    /// Names read per directory scan. A scan is repeated until it finds
+    /// nothing, so a huge directory is processed in bounded batches.
+    const BATCH: usize = 1024;
+
+    fn cstr(bytes: &[u8]) -> io::Result<CString> {
+        CString::new(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    }
+
+    fn open_dir_at(parent: libc::c_int, name: &CStr) -> io::Result<OwnedFd> {
+        // SAFETY: `name` is a valid C string; the returned descriptor is owned.
+        let fd = unsafe {
+            libc::openat(
+                parent,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just opened and is owned by nobody else.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Up to `BATCH` entries of `dir` (not `.` or `..`), each with whether it
+    /// is a directory (not following symlinks).
+    fn scan(dir: &OwnedFd) -> io::Result<Vec<(CString, bool)>> {
+        // fdopendir takes ownership of its descriptor, so give it a duplicate.
+        // SAFETY: plain descriptor duplication.
+        let dup = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // A duplicate shares the offset, which the last scan left at its end:
+        // start from the beginning. Not `rewinddir`, which on macOS and the
+        // BSDs returns to the offset the stream was opened at.
+        // SAFETY: plain seek on a descriptor we own.
+        if unsafe { libc::lseek(dup, 0, libc::SEEK_SET) } < 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: `dup` is still ours to close.
+            unsafe { libc::close(dup) };
+            return Err(error);
+        }
+        // SAFETY: `dup` is a valid directory descriptor that the stream now owns.
+        let stream = unsafe { libc::fdopendir(dup) };
+        if stream.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: fdopendir failed, so `dup` is still ours to close.
+            unsafe { libc::close(dup) };
+            return Err(error);
+        }
+        let mut entries = Vec::new();
+        let result = loop {
+            if entries.len() >= BATCH {
+                break Ok(());
+            }
+            // SAFETY: errno is thread-local; reset it to tell end from error.
+            unsafe { *errno_location() = 0 };
+            // SAFETY: `stream` is a live directory stream.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                // SAFETY: reading thread-local errno.
+                let errno = unsafe { *errno_location() };
+                break if errno == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::from_raw_os_error(errno))
+                };
+            }
+            // SAFETY: readdir returned a valid entry, live until the next call.
+            let (name, d_type) = unsafe {
+                (
+                    CStr::from_ptr((*entry).d_name.as_ptr()).to_owned(),
+                    (*entry).d_type,
+                )
+            };
+            if matches!(name.as_bytes(), b"." | b"..") {
+                continue;
+            }
+            let is_dir = match d_type {
+                libc::DT_DIR => true,
+                libc::DT_UNKNOWN => {
+                    // SAFETY: `stat` is plain old data filled in by fstatat.
+                    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                    // SAFETY: valid descriptor, C string and out pointer.
+                    let rc = unsafe {
+                        libc::fstatat(
+                            dir.as_raw_fd(),
+                            name.as_ptr(),
+                            &mut stat,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    };
+                    rc == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                }
+                _ => false,
+            };
+            entries.push((name, is_dir));
+        };
+        // SAFETY: closes the stream and its duplicate descriptor exactly once.
+        unsafe { libc::closedir(stream) };
+        result.map(|()| entries)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn errno_location() -> *mut libc::c_int {
+        // SAFETY: always valid for the calling thread.
+        unsafe { libc::__errno_location() }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    unsafe fn errno_location() -> *mut libc::c_int {
+        // SAFETY: always valid for the calling thread.
+        unsafe { libc::__error() }
+    }
+
+    fn unlink_at(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+        // SAFETY: valid descriptor and C string.
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return std::fs::remove_file(path);
+    }
+    let path_c = cstr(path.as_os_str().as_bytes())?;
+    let root = open_dir_at(libc::AT_FDCWD, &path_c)?;
+    let mut moved = 0u64;
+    loop {
+        let entries = scan(&root)?;
+        if entries.is_empty() {
+            break;
+        }
+        for (name, is_dir) in entries {
+            if !is_dir {
+                unlink_at(&root, &name, 0)?;
+                continue;
+            }
+            // Empty this child one level deep: its subdirectories move up
+            // into the root, to be emptied by a later scan.
+            let child = open_dir_at(root.as_raw_fd(), &name)?;
+            loop {
+                let inner = scan(&child)?;
+                if inner.is_empty() {
+                    break;
+                }
+                for (entry, entry_is_dir) in inner {
+                    if !entry_is_dir {
+                        unlink_at(&child, &entry, 0)?;
+                        continue;
+                    }
+                    loop {
+                        moved += 1;
+                        let fresh = cstr(format!(".smolvm-rm-{moved}").as_bytes())?;
+                        // SAFETY: valid descriptors and C strings.
+                        let rc = unsafe {
+                            libc::renameat(
+                                child.as_raw_fd(),
+                                entry.as_ptr(),
+                                root.as_raw_fd(),
+                                fresh.as_ptr(),
+                            )
+                        };
+                        if rc == 0 {
+                            break;
+                        }
+                        let error = io::Error::last_os_error();
+                        // The fresh name is taken by a non-empty directory
+                        // (EEXIST on some systems) or by a file: try the next.
+                        if !matches!(
+                            error.raw_os_error(),
+                            Some(libc::ENOTEMPTY) | Some(libc::EEXIST) | Some(libc::ENOTDIR)
+                        ) {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            drop(child);
+            unlink_at(&root, &name, libc::AT_REMOVEDIR)?;
+        }
+    }
+    drop(root);
+    std::fs::remove_dir(path)
+}
+
+/// Off Unix, `std`'s removal: its Windows implementation keeps its own list
+/// of open directories instead of recursing.
+#[cfg(not(unix))]
+pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(path)
+}
+
+#[cfg(all(test, unix))]
+mod remove_tree_tests {
+    use super::remove_dir_all_flat;
+    use std::ffi::CString;
+
+    /// Nest `depth` directories named `d` under `root`, one level at a time
+    /// through descriptors, as a guest can (no path is ever longer than "d").
+    fn nest(root: &std::path::Path, depth: usize) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = CString::new("d").unwrap();
+        let root_c = CString::new(root.as_os_str().as_bytes()).unwrap();
+        // SAFETY: plain descriptor calls on valid C strings; every descriptor
+        // opened here is closed before the next level is opened.
+        unsafe {
+            let mut fd = libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+            assert!(fd >= 0);
+            for _ in 0..depth {
+                assert_eq!(libc::mkdirat(fd, name.as_ptr(), 0o755), 0);
+                let next = libc::openat(fd, name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+                assert!(next >= 0);
+                libc::close(fd);
+                fd = next;
+            }
+            let file = CString::new("leaf").unwrap();
+            let leaf = libc::openat(fd, file.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+            assert!(leaf >= 0);
+            libc::close(leaf);
+            libc::close(fd);
+        }
+    }
+
+    #[test]
+    fn a_tree_deeper_than_any_stack_is_removed_on_a_small_one() {
+        // std's recursive removal needs a stack frame per level. Run on a
+        // 128 KiB stack to show this one needs none. Fewer levels on macOS,
+        // where each directory made that deep costs far more.
+        let depth = if cfg!(target_os = "linux") {
+            50_000
+        } else {
+            10_000
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vol");
+        std::fs::create_dir(&root).unwrap();
+        nest(&root, depth);
+        std::fs::write(root.join("top.txt"), b"x").unwrap();
+        let target = root.clone();
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || remove_dir_all_flat(&target))
+            .unwrap()
+            .join()
+            .expect("removal must not overflow its stack")
+            .unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn symlinks_are_removed_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let root = dir.path().join("vol");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("a/b/link")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("toplink")).unwrap();
+        std::fs::write(root.join(".smolvm-rm-1"), b"a file with a reserved name").unwrap();
+        std::fs::create_dir_all(root.join(".smolvm-rm-2/x")).unwrap();
+        remove_dir_all_flat(&root).unwrap();
+        assert!(!root.exists());
+        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_missing_path_is_not_found_and_a_file_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = remove_dir_all_flat(&dir.path().join("nope")).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        remove_dir_all_flat(&file).unwrap();
+        assert!(!file.exists());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// API env entries must carry their value: a bare name must never pull the

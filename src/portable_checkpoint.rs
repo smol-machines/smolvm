@@ -9,7 +9,7 @@ use crate::config::{RecordState, SmolvmConfig, VmRecord};
 use crate::{Error, Result};
 use imago::file::File as ImagoFile;
 use imago::qcow2::Qcow2;
-use imago::{FormatDriverBuilder, PermissiveImplicitOpenGate};
+use imago::FormatDriverBuilder;
 use sha2::{Digest, Sha256};
 use smolvm_pack::assets::AssetCollector;
 use smolvm_pack::format::{
@@ -64,6 +64,9 @@ pub const SUPPORTED_DEVICE_PROFILES: &[&str] = &[
 ];
 const IMAGE_ARCHIVE_ASSET: &str = "checkpoint/image-archive.tar";
 const FIXED_MEMORY_OVERHEAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// How far above the end of RAM a virtio-gpu window may start: past the 32-bit
+/// gap and the shared windows placed before it.
+const GPU_WINDOW_PLACEMENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Directory inside an extracted artifact containing live state.
 pub const ASSET_DIR: &str = "checkpoint";
@@ -87,6 +90,7 @@ const PAUSED_LAYERS_SUFFIX: &str = ".paused-layers";
 /// keeps its pause's resume inputs unpacked, so a resume on this host need
 /// not decode them from the artifact.
 const PAUSED_RESUME_SUFFIX: &str = ".paused-resume";
+const PAUSE_ARTIFACT_SUFFIX: &str = ".pause";
 /// The record in that directory naming the artifact its inputs belong to.
 const PAUSED_RESUME_RECORD: &str = "artifact";
 /// Free disk a pause leaves untouched beyond its RAM size when it keeps its
@@ -377,10 +381,15 @@ pub fn resume_deferred_restore_syncs() {
         if let Ok(entries) = std::fs::read_dir(crate::agent::vm_cache_root()) {
             for entry in entries.flatten() {
                 let input_dir = entry.path().join(READONLY_INPUT_DIR);
+                // The machine's directory is its VMM's user's, which could
+                // put its own `.restore-input` there: only the service-owned
+                // 0700 one root made is taken up, read without following a
+                // link and never blocking on a FIFO ([`open_synced_input`]).
+                let Some(memory) = open_synced_input(&entry.path()) else {
+                    continue;
+                };
                 if current(&input_dir.join(UNSYNCED_INPUT_MARKER)) {
-                    if let Ok(memory) = std::fs::File::open(input_dir.join("memory.bin")) {
-                        inputs.push((memory, input_dir));
-                    }
+                    inputs.push((memory, input_dir));
                 }
             }
         }
@@ -390,6 +399,23 @@ pub fn resume_deferred_restore_syncs() {
         }
         .start();
     }
+}
+
+/// A machine's retained RAM input at `<vm_dir>/.restore-input/memory.bin`,
+/// as [`open_readonly_memory`] trusts it: the directory reached without
+/// following a link, owned by root with mode 0700, the image a root-owned
+/// regular file not writable by others.
+#[cfg(target_os = "linux")]
+fn open_synced_input(vm_dir: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let input = crate::nofollow::pin_dir(vm_dir, &[READONLY_INPUT_DIR], false).ok()?;
+    let directory = input.open().ok()?.metadata().ok()?;
+    if directory.uid() != 0 || directory.mode() & 0o777 != 0o700 {
+        return None;
+    }
+    let memory = input.open_file("memory.bin", false).ok()?;
+    let metadata = memory.metadata().ok()?;
+    (metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0).then_some(memory)
 }
 
 /// How long a deferred write-back waits for concurrent restores to install.
@@ -487,7 +513,8 @@ pub(crate) fn open_readonly_memory(vm_dir: &Path) -> Result<std::fs::File> {
 }
 
 pub(crate) fn has_readonly_memory(snapshot: &Path) -> bool {
-    snapshot.join(READONLY_INPUT_MARKER).is_file()
+    // the snapshot directory and marker themselves, never what a link names
+    pin_last(snapshot).is_ok_and(|dir| dir.is_file(READONLY_INPUT_MARKER))
 }
 
 /// Downgrading the runtime or explicitly requesting a leaf restore remains safe.
@@ -505,15 +532,19 @@ pub(crate) fn prepare_memory_backend(snapshot: &Path, branchable: bool) -> Resul
             .ok_or_else(|| Error::agent("prepare restore RAM", "missing VM directory"))?;
         let input = open_readonly_memory(vm_dir)?;
         use std::os::fd::AsRawFd;
+        // The snapshot directory is in the machine's directory, which its
+        // user may own: held open, so the copy and the marker removal land
+        // in it, never in a directory a link at its name names.
+        let held = pin_last(snapshot)?;
         // Copy from the checked descriptor, not a second unvalidated path lookup.
         crate::disk_utils::clone_or_copy_file(
             Path::new(&format!("/proc/self/fd/{}", input.as_raw_fd())),
-            &snapshot.join("memory.bin"),
+            &held.join("memory.bin"),
         )?;
-        std::fs::File::open(snapshot.join("memory.bin"))?.sync_all()?;
-        std::fs::File::open(snapshot)?.sync_all()?;
-        std::fs::remove_file(snapshot.join(READONLY_INPUT_MARKER))?;
-        std::fs::File::open(snapshot)?.sync_all()?;
+        held.open_file("memory.bin", false)?.sync_all()?;
+        held.open()?.sync_all()?;
+        held.remove(READONLY_INPUT_MARKER)?;
+        held.open()?.sync_all()?;
         remove_readonly_input(vm_dir)?;
         std::fs::File::open(vm_dir)?.sync_all()?;
         Ok(())
@@ -526,6 +557,101 @@ pub(crate) fn prepare_memory_backend(snapshot: &Path, branchable: bool) -> Resul
             "read-only input is Linux-only",
         ))
     }
+}
+
+/// Whether `path` (not a link) is the directory `held` holds.
+fn same_directory(held: &crate::nofollow::PinnedDir, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (
+            held.open().and_then(|dir| dir.metadata()),
+            std::fs::symlink_metadata(path),
+        ) {
+            (Ok(held), Ok(named)) => {
+                named.is_dir() && (held.dev(), held.ino()) == (named.dev(), named.ino())
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = held;
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+    }
+}
+
+/// Hold the directory at `path` open, its own name not followed if it is a
+/// link: a directory in a machine's directory, which the machine's own user
+/// controls ([`crate::nofollow::PinnedDir`]).
+fn pin_last(path: &Path) -> std::io::Result<crate::nofollow::PinnedDir> {
+    match (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) {
+        (Some(parent), Some(name)) => crate::nofollow::pin_dir(parent, &[name], false),
+        _ => crate::nofollow::pin_dir(path, &[], false),
+    }
+}
+
+/// Open `name` the VMM saved in the checkpoint directory of the held capture
+/// directory `capture`: never through a link at either, never blocking on a
+/// FIFO, and only a regular file with one name owned by the capture
+/// directory's owner (the VMM's user) or this process's.
+fn runtime_snapshot_file(
+    capture: &crate::nofollow::PinnedDir,
+    name: &str,
+) -> std::io::Result<std::fs::File> {
+    let file = capture.pin(ASSET_DIR, false)?.open_file(name, false)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if meta.nlink() != 1 || !(meta.uid() == me || meta.uid() == capture.owner().0) {
+            return Err(std::io::Error::other(
+                "not a file of the machine's own with one name",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Whether `path` (not a link) is the file `file` is open on.
+fn same_file(file: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), std::fs::symlink_metadata(path)) {
+            (Ok(open), Ok(named)) => {
+                named.is_file() && (open.dev(), open.ino()) == (named.dev(), named.ino())
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        false
+    }
+}
+
+/// Connect to a machine's control socket at `path` only as the socket of its
+/// own directory, served by its own process ([`crate::agent::connect_socket_in`]).
+fn connect_control(path: &Path) -> std::result::Result<crate::platform::uds::UdsStream, String> {
+    let (dir, name) = match (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) {
+        (Some(dir), Some(name)) => (dir, name),
+        _ => return Err(format!("{} names no socket", path.display())),
+    };
+    crate::agent::connect_socket_in(dir, name, std::time::Duration::from_secs(30))
+        .map_err(|e| e.to_string())
 }
 
 // FINISH_SAVE consumes and closes its output file before replying. Only use
@@ -720,16 +846,26 @@ pub fn materialize_for_restore_at(
 /// 0.05 s once cached. Started before boot so the read overlaps it; best-effort,
 /// and a read cut short when the process exits only leaves pages to fault in.
 pub fn prefetch_restore_memory(vm_data_dir: &Path) {
-    let Some(dir) = pending_dir(vm_data_dir) else {
+    if pending_dir(vm_data_dir).is_none() {
+        return;
+    }
+    // The machine's own regular file, opened here without following a link
+    // or blocking on a FIFO the machine's user may have left there.
+    let Ok(mut file) = crate::nofollow::pin_dir(vm_data_dir, &[INSTALLED_DIR], false)
+        .and_then(|dir| dir.open_file("memory.bin", false))
+        .and_then(|file| {
+            if file.metadata()?.is_file() {
+                Ok(file)
+            } else {
+                Err(std::io::Error::other("not a regular file"))
+            }
+        })
+    else {
         return;
     };
-    let path = dir.join("memory.bin");
     std::thread::spawn(move || {
         use std::io::Read;
         let started = std::time::Instant::now();
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            return;
-        };
         let mut buffer = vec![0u8; 8 << 20];
         let mut bytes = 0u64;
         while let Ok(read) = file.read(&mut buffer) {
@@ -2323,6 +2459,11 @@ fn capture_with_completion(
         RuntimeCapture::from(runtime_capture_dir(name, vm)?)
     };
     let runtime_snapshot = runtime_capture.path().join(ASSET_DIR);
+    // The capture directory is the VMM's to write (it saves its RAM there),
+    // so it is held open now, while it is the one just made, and what the
+    // VMM saved is read through it ([`runtime_snapshot_file`]).
+    let capture_dir = pin_last(runtime_capture.path())
+        .map_err(|e| Error::agent("hold runtime checkpoint directory", e.to_string()))?;
     #[cfg(target_os = "linux")]
     let mut memory_reservation = Some(
         crate::agent::fork::ForkLineageMemoryReservation::checkpoint(name, &runtime_snapshot)?,
@@ -2338,7 +2479,8 @@ fn capture_with_completion(
             all(target_os = "macos", target_arch = "aarch64")
         )) && crate::agent::fork::control_socket_cmd(&control, "SAVE_SPARSE_CAPABILITIES")?.trim()
             == "OK sparse-stream-v1 ownership-v1";
-    let max_memory_image = max_checkpoint_memory_image(vm.mem, mounts_image_layers(vm))?;
+    let max_memory_image =
+        max_checkpoint_memory_image(vm.mem, mounts_image_layers(vm), vm.gpu_window_mib)?;
     // A frozen guest was synced when it froze, and cannot free pages now.
     if !frozen {
         crate::agent::fork::sync_fork_source(name)?;
@@ -2522,8 +2664,8 @@ fn capture_with_completion(
     };
 
     let mut sparse_socket = if prepared && sparse_capable {
-        let mut stream = crate::platform::uds::UdsStream::connect(&pause.control)
-            .map_err(|e| Error::agent("connect sparse checkpoint stream", e.to_string()))?;
+        let mut stream = connect_control(&pause.control)
+            .map_err(|e| Error::agent("connect sparse checkpoint stream", e))?;
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(30 * 60)))
             .map_err(|e| Error::agent("configure sparse checkpoint stream", e.to_string()))?;
@@ -2590,8 +2732,8 @@ fn capture_with_completion(
             pause.prepared_save = None;
             Some(memory)
         } else if prepared {
-            let mut stream = crate::platform::uds::UdsStream::connect(&pause.control)
-                .map_err(|e| Error::agent("connect checkpoint stream", e.to_string()))?;
+            let mut stream = connect_control(&pause.control)
+                .map_err(|e| Error::agent("connect checkpoint stream", e))?;
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(30 * 60)))
                 .map_err(|e| Error::agent("configure checkpoint stream", e.to_string()))?;
@@ -2612,8 +2754,7 @@ fn capture_with_completion(
             pause.prepared_save = None;
             Some(memory)
         } else {
-            let path = runtime_snapshot.join("memory.bin");
-            let mut file = std::fs::File::open(&path)
+            let mut file = runtime_snapshot_file(&capture_dir, "memory.bin")
                 .map_err(|e| Error::agent("read checkpoint memory", e.to_string()))?;
             let size = file
                 .metadata()
@@ -2670,13 +2811,22 @@ fn capture_with_completion(
                 "manifest.bin" => stream.layout(),
                 _ => unreachable!("memory payload is streamed separately"),
             };
-            std::fs::write(snapshot_dir.join(file), bytes)
+            // The VMM may write this directory too: replace, never write
+            // through a link it left.
+            crate::nofollow::replace_file(&snapshot_dir.join(file), bytes, 0o600)
                 .map_err(|e| Error::agent("stage streamed checkpoint metadata", e.to_string()))?;
             continue;
         }
+        // What the VMM saved, as the VMM's own regular file in the held
+        // capture directory: never a link it left, nor a FIFO.
+        let source = runtime_snapshot_file(&capture_dir, file)
+            .map_err(|e| Error::agent("stage checkpoint files", format!("{file}: {e}")))?;
+        let saved = capture_dir
+            .pin(ASSET_DIR, false)
+            .map_err(|e| Error::agent("stage checkpoint files", e.to_string()))?;
         if file == "memory.bin"
             && prepared
-            && link_completed_memory(&runtime_snapshot.join(file), &snapshot_dir.join(file))?
+            && link_completed_memory(&saved.join(file), &snapshot_dir.join(file))?
         {
             continue;
         }
@@ -2684,12 +2834,15 @@ fn capture_with_completion(
         // than copying gigabytes the packer reads once anyway.
         if file == "memory.bin"
             && discard_staging
-            && std::fs::hard_link(runtime_snapshot.join(file), snapshot_dir.join(file)).is_ok()
+            && std::fs::hard_link(saved.join(file), snapshot_dir.join(file)).is_ok()
         {
-            continue;
+            if same_file(&source, &snapshot_dir.join(file)) {
+                continue;
+            }
+            let _ = std::fs::remove_file(snapshot_dir.join(file));
         }
         crate::disk_utils::clone_or_copy_file(
-            &runtime_snapshot.join(file),
+            &crate::disk_utils::descriptor_path(&source, &saved.join(file)),
             &snapshot_dir.join(file),
         )?;
     }
@@ -2737,6 +2890,7 @@ fn capture_with_completion(
         cpu_contract: checkpoint_cpu_contract()?,
         cpus: vm.cpus,
         memory_mib: vm.mem,
+        gpu_window_mib: vm.gpu_window_mib,
         // Persist the effective sizes, not the optional user overrides. This
         // keeps the artifact self-describing if runtime defaults change before
         // it is restored on another host.
@@ -3977,17 +4131,32 @@ fn restore_embedded_host_image(
 ) -> Result<RestoredHostImage> {
     validate_embedded_image(host)?;
     let asset = host.archive.as_ref().expect("validated embedded archive");
-    if !std::fs::symlink_metadata(path)?.file_type().is_file()
-        || describe_asset(path, IMAGE_ARCHIVE_ASSET)? != *asset
-    {
-        return Err(Error::agent(
+    // In the machine's directory, which its user may own: opened once, no link
+    // followed, and the file hashed is the file imported (through its
+    // descriptor), whatever the name is swapped for meanwhile.
+    let integrity = || {
+        Error::agent(
             "restore checkpoint",
             "embedded image archive failed integrity verification",
-        ));
+        )
+    };
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(integrity)?;
+    let file = path
+        .parent()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+        .and_then(pin_last)
+        .and_then(|dir| dir.open_file(name, false))
+        .map_err(|_| integrity())?;
+    if !file.metadata()?.is_file() || describe_open_asset(&file, IMAGE_ARCHIVE_ASSET)? != *asset {
+        return Err(integrity());
     }
+    let checked = crate::disk_utils::descriptor_path(&file, path);
     let resolved =
         crate::data::image_source::resolve(crate::data::image_source::ImageSource::Archive(
-            crate::data::image_source::ArchiveInput::File(path.to_owned()),
+            crate::data::image_source::ArchiveInput::File(checked),
         ))?;
     let crate::data::image_source::ResolvedImage::Local { reference, .. } = resolved else {
         return Err(Error::agent(
@@ -4154,6 +4323,102 @@ pub fn materialize_pack_layers(name: &str, sidecar: &Path) -> Result<()> {
     )
 }
 
+/// Extract a single-file checkpoint sidecar into `dest`, skipping the runtime
+/// libraries, storage template, and (when this host already has the pinned
+/// rootfs) `agent-rootfs.tar` that [`install`] never reads and
+/// [`discard_transport_pack`] deletes immediately afterwards.
+///
+/// Uses [`smolvm_pack::extract::extract_verified_checkpoint_sidecar`] so the
+/// full sidecar checksum is still verified in one sequential read before any
+/// extracted file is installed.
+pub fn extract_checkpoint_for_restore(
+    sidecar: &Path,
+    dest: &Path,
+    footer: &smolvm_pack::PackFooter,
+    manifest: &smolvm_pack::PackManifest,
+    checkpoint: &PortableCheckpointManifest,
+) -> Result<()> {
+    let (skip, required) = restore_extract_filter(manifest, checkpoint, false, &[]);
+    smolvm_pack::extract::extract_verified_checkpoint_sidecar(
+        sidecar, dest, footer, &skip, &required,
+    )
+    .map_err(|error| Error::agent("extract checkpoint sidecar", error.to_string()))
+}
+
+/// Build the `(skip, required)` path lists for selective checkpoint sidecar
+/// extraction.
+///
+/// The host boots its own runtime libraries and storage template, so those
+/// stay packed. `agent-rootfs.tar` is skipped whenever the host already has
+/// the checkpoint's pinned rootfs digest, and extracted (without unpacking it
+/// into `agent-rootfs/`) only when `pin_restore_rootfs` needs it to populate
+/// the rootfs store or learn a legacy checkpoint's digest.
+fn restore_extract_filter(
+    manifest: &smolvm_pack::PackManifest,
+    checkpoint: &PortableCheckpointManifest,
+    keep_disks: bool,
+    pinned: &[PinnedLayer],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let rootfs_available = pinned_rootfs_available(checkpoint);
+    restore_extract_filter_with_rootfs(manifest, checkpoint, keep_disks, pinned, rootfs_available)
+}
+
+fn restore_extract_filter_with_rootfs(
+    manifest: &smolvm_pack::PackManifest,
+    checkpoint: &PortableCheckpointManifest,
+    keep_disks: bool,
+    pinned: &[PinnedLayer],
+    rootfs_available: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut skip: Vec<PathBuf> = manifest
+        .assets
+        .libraries
+        .iter()
+        .map(|asset| PathBuf::from(&asset.path))
+        .collect();
+    skip.push(PathBuf::from("lib"));
+    if rootfs_available {
+        skip.push(PathBuf::from(&manifest.assets.agent_rootfs.path));
+    }
+    if let Some(template) = &manifest.assets.storage_template {
+        skip.push(PathBuf::from(&template.path));
+    }
+    if keep_disks {
+        skip.push(PathBuf::from("checkpoint/disks"));
+    }
+
+    let mut required: Vec<PathBuf> = expected_assets(checkpoint)
+        .into_iter()
+        .map(|(_, path)| PathBuf::from(path))
+        .collect();
+    if let Some(asset) = &checkpoint.credential_ca {
+        required.push(PathBuf::from(&asset.path));
+    }
+    if let Some(host_image) = &checkpoint.host_image {
+        if let Some(archive) = &host_image.archive {
+            required.push(PathBuf::from(&archive.path));
+        }
+    }
+    if !rootfs_available {
+        required.push(PathBuf::from(&manifest.assets.agent_rootfs.path));
+    }
+    if !keep_disks {
+        required.extend(
+            checkpoint
+                .disks
+                .iter()
+                .flat_map(|disk| disk.files.iter())
+                .filter(|file| {
+                    !pinned
+                        .iter()
+                        .any(|layer| layer.archive_path == file.asset.path)
+                })
+                .map(|file| PathBuf::from(&file.asset.path)),
+        );
+    }
+    (skip, required)
+}
+
 /// [`materialize_pack_layers`] with the shortcuts a restore can take: a
 /// SHA-256 already known for the artifact's inode (see
 /// [`VerifiedSidecar::digest_proof`]), and, for a long-lived server, leaving
@@ -4186,19 +4451,20 @@ pub fn materialize_pack_layers_with_options(
         &crate::agent::shared_pack_cache_root(),
         footer.checksum,
     );
-    let chunked = smolvm_pack::packer::read_manifest_from_sidecar(sidecar)
-        .ok()
-        .and_then(|manifest| manifest.checkpoint)
+    let manifest = smolvm_pack::packer::read_manifest_from_sidecar(sidecar).ok();
+    let chunked = manifest
+        .as_ref()
+        .and_then(|manifest| manifest.checkpoint.as_ref())
         .is_some_and(|checkpoint| {
             checkpoint.payload == smolvm_pack::format::CheckpointLayout::Chunked
         });
     if chunked && smolvm_pack::extract::is_extracted(&prepared) {
         std::fs::create_dir_all(&cache_dir)
             .map_err(|error| Error::agent("point at prepared checkpoint", error.to_string()))?;
+        // Beside the machine's data, which its VMM may own: replaced, never
+        // written through a link at the name.
         let pointer = crate::agent::shared_pack_pointer_path(&cache_dir);
-        let partial = pointer.with_extension("partial");
-        std::fs::write(&partial, prepared.as_os_str().as_encoded_bytes())
-            .and_then(|()| std::fs::rename(&partial, &pointer))
+        crate::nofollow::replace_file(&pointer, prepared.as_os_str().as_encoded_bytes(), 0o644)
             .map_err(|error| Error::agent("point at prepared checkpoint", error.to_string()))?;
         return Ok(());
     }
@@ -4209,6 +4475,15 @@ pub fn materialize_pack_layers_with_options(
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(Error::agent("clear packed layers cache", error.to_string())),
+    }
+    if let Some(manifest) = manifest.as_ref() {
+        if let Some(checkpoint) = manifest.checkpoint.as_ref() {
+            if checkpoint.payload != smolvm_pack::format::CheckpointLayout::Chunked {
+                return extract_checkpoint_for_restore(
+                    sidecar, &cache_dir, &footer, manifest, checkpoint,
+                );
+            }
+        }
     }
     smolvm_pack::extract::extract_sidecar_for_machine(sidecar, &cache_dir, &footer)
         .map_err(|error| Error::agent("extract sidecar", error.to_string()))
@@ -4667,6 +4942,7 @@ fn checkpoint_settings(vm: &VmRecord) -> smolvm_pack::format::CheckpointSettings
         health_timeout_secs: vm.health_timeout_secs,
         health_retries: vm.health_retries,
         health_startup_grace_secs: vm.health_startup_grace_secs,
+        extra_ca_roots_mount: vm.extra_ca_roots.is_some() || vm.extra_ca_roots_mount,
     }
 }
 
@@ -4731,8 +5007,9 @@ fn inspect_qcow2(path: &Path) -> Result<(Option<String>, Option<String>)> {
         .backing(None)
         .data_file(None)
         // The gate opens only the explicitly supplied top-level path here;
-        // backing and external-data auto-open are both disabled above.
-        .open_sync(PermissiveImplicitOpenGate::default())
+        // backing and external-data auto-open are both disabled above. It
+        // never blocks on a FIFO a VMM put at the name.
+        .open_sync(crate::disk_grants::RegularFileGate)
         .map_err(|error| Error::agent("inspect checkpoint qcow2", error.to_string()))?;
     if qcow.requires_external_data_file() {
         return Err(Error::agent(
@@ -4758,7 +5035,9 @@ fn detect_disk_format(path: &Path, declared: Option<&str>) -> Result<&'static st
         }
         None => {}
     }
-    let mut file = std::fs::File::open(path)
+    // A machine's disk may sit in a directory its VMM owns: never block on a
+    // FIFO put at the name, and read only a regular file.
+    let mut file = crate::disk_utils::open_disk_nonblocking(path)
         .map_err(|error| Error::agent("inspect checkpoint disk", error.to_string()))?;
     let mut magic = [0_u8; 4];
     let count = file
@@ -4816,10 +5095,9 @@ fn qcow2_head_with_backing(path: &Path, backing: &str) -> Result<Option<Vec<u8>>
 }
 
 pub(crate) fn rewrite_qcow2_backing(path: &Path, backing: &str) -> Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
+    // Only ever a layer root staged: never written through a link at its
+    // name, nor opened blocking on a FIFO, nor anything but a regular file.
+    let mut file = crate::disk_utils::open_disk(path, true)
         .map_err(|error| Error::agent("rewrite qcow2 backing", error.to_string()))?;
     for (offset, bytes) in qcow2_backing_patches(&mut file, path, backing)? {
         file.seek(SeekFrom::Start(offset))
@@ -4953,7 +5231,8 @@ fn disk_chain_identity(vm_data: &Path) -> Result<String> {
     let mut identity = String::new();
     for (role, raw_name) in checkpoint_disk_roles(true) {
         let (mut source, initial_format) = crate::agent::resolve_disk_image(vm_data, raw_name);
-        if !source.is_file() {
+        // The machine's own disk, never what a link it left at the name names.
+        if !std::fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file()) {
             continue;
         }
         let mut format = match initial_format {
@@ -5020,7 +5299,12 @@ fn record_paused_disks(vm_data: &Path, artifact: &Path, captured: Option<&str>) 
         }
         let marker = paused_disks_marker(vm_data)?;
         let partial = marker.with_extension(format!("{}", std::process::id()));
-        let mut file = std::fs::File::create(&partial)?;
+        // Private regardless of the umask: resume trusts this record only when
+        // no one else can write it, and under a group-writable umask (002, the
+        // Ubuntu default) a plainly created file failed that check, which sent
+        // every resume down the slower path that installs the checkpoint's disks.
+        let _ = std::fs::remove_file(&partial);
+        let mut file = create_private_file(&partial)?;
         writeln!(file, "{}", artifact.display())?;
         file.write_all(captured.as_bytes())?;
         file.sync_all()?;
@@ -5096,6 +5380,68 @@ pub(crate) fn paused_export_owner(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?.strip_prefix('.')?;
     let (owner, _) = name.split_once(PAUSED_EXPORT_INFIX)?;
     (!owner.is_empty()).then_some(owner)
+}
+
+/// Where a pause writes the machine's checkpoint artifact: a directory beside
+/// its data directory, made by this process and private to it (`0700`), like
+/// [`paused_layers_dir`]. The data directory is the VMM's user's, which is
+/// still running while the artifact is written and could swap it for a link
+/// before it is read back for the resume.
+pub(crate) fn pause_artifact_dir(vm_data: &Path) -> Result<PathBuf> {
+    let dir = match (vm_data.parent(), vm_data.file_name()) {
+        (Some(parent), Some(name)) => parent.join(format!(
+            ".{}{PAUSE_ARTIFACT_SUFFIX}",
+            name.to_string_lossy()
+        )),
+        _ => {
+            return Err(Error::agent(
+                "pause machine",
+                format!("{} has no parent", vm_data.display()),
+            ))
+        }
+    };
+    #[cfg(unix)]
+    let builder = {
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    match builder.create(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(Error::agent("pause machine", error.to_string())),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&dir)?;
+        // SAFETY: geteuid has no preconditions.
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err(Error::agent(
+                "pause machine",
+                format!("{} is not this process's private directory", dir.display()),
+            ));
+        }
+    }
+    Ok(dir)
+}
+
+/// Drop a machine's pause artifacts ([`pause_artifact_dir`]).
+pub(crate) fn remove_pause_artifacts(vm_data: &Path) -> Result<()> {
+    let dir = match (vm_data.parent(), vm_data.file_name()) {
+        (Some(parent), Some(name)) => parent.join(format!(
+            ".{}{PAUSE_ARTIFACT_SUFFIX}",
+            name.to_string_lossy()
+        )),
+        _ => return Ok(()),
+    };
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Drop a machine's pinned layers. A layer stays on disk while its owner or
@@ -5351,6 +5697,7 @@ impl LayerPins {
     fn pin(
         &mut self,
         source: &Path,
+        admitted: &crate::disk_grants::Admitted,
         archive_path: &str,
         next_target: Option<&str>,
     ) -> Result<bool> {
@@ -5374,6 +5721,9 @@ impl LayerPins {
             tracing::info!(%error, layer = archive_path, "backing layer packed: it cannot be pinned");
             return Ok(false);
         }
+        // A resume installs the pin as the machine's own layer, so it must be
+        // the file the walk admitted, not whatever the name led to since.
+        refuse_unadmitted_link(&self.dir.join(&pin), admitted)?;
         let metadata = std::fs::metadata(self.dir.join(&pin))
             .map_err(|error| Error::agent("pin paused layers", error.to_string()))?;
         self.layers.push(PinnedLayer {
@@ -5422,7 +5772,13 @@ struct LayerPins;
 
 #[cfg(not(unix))]
 impl LayerPins {
-    fn pin(&mut self, _: &Path, _: &str, _: Option<&str>) -> Result<bool> {
+    fn pin(
+        &mut self,
+        _: &Path,
+        _: &crate::disk_grants::Admitted,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<bool> {
         Ok(false)
     }
 }
@@ -5596,8 +5952,19 @@ fn install_pinned_layer_from(pins: &Path, layer: &PinnedLayer, extracted: &Path)
     }
     match &layer.next_target {
         Some(target) => {
+            use std::os::unix::fs::PermissionsExt;
             crate::disk_utils::clone_or_copy_file(&pin, &destination)?;
+            // The copy keeps the pin's mode, and a pin is another machine's
+            // immutable layer, often read-only (0400): opening it to rewrite
+            // the backing name failed with EACCES, and the paused branch could
+            // never resume. Make the private copy writable for the header
+            // rewrite, then give it back the pin's mode.
+            // By descriptor, never through a link left at the copy's name.
+            let copy = crate::disk_utils::open_disk(&destination, false)?;
+            let mode = copy.metadata()?.permissions().mode();
+            copy.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             rewrite_qcow2_backing(&destination, target)?;
+            copy.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
         // A raw layer has nothing to rewrite, and installs as a link.
         None => {
@@ -5748,7 +6115,15 @@ fn stage_disk_chains_with_links(
             crate::data::disk::DiskFormat::Raw => "raw",
             crate::data::disk::DiskFormat::Qcow2 => "qcow2",
         };
-        crate::disk_grants::report_chain(&source, None, "checkpoint capture");
+        // The machine's VMM can rewrite its layers' headers and swap their
+        // names, so every layer staged below is read through a descriptor
+        // whose identity this walk admitted.
+        let owner = crate::disk_grants::machine_owner(vm_data);
+        let admitted = if format == "qcow2" {
+            crate::disk_grants::admit_chain(&source, owner, "checkpoint capture")?
+        } else {
+            crate::disk_grants::admit_raw(&source, owner, "checkpoint capture")?
+        };
         let disk_staging = checkpoint_dir.join("disks").join(role);
         std::fs::create_dir_all(&disk_staging)
             .map_err(|error| Error::agent("stage checkpoint disk", error.to_string()))?;
@@ -5759,9 +6134,11 @@ fn stage_disk_chains_with_links(
             let target = disk_target(role, index, format)?;
             let artifact_path = format!("checkpoint/disks/{role}/{index}");
             let staged = disk_staging.join(index.to_string());
+            let layer = admitted.open(&source)?;
+            let view = descriptor_path(&layer, &source);
 
             let next = if format == "qcow2" {
-                let (backing, backing_format) = inspect_qcow2(&source)?;
+                let (backing, backing_format) = inspect_qcow2(&view)?;
                 match backing {
                     Some(backing)
                         if role == "cache"
@@ -5804,14 +6181,14 @@ fn stage_disk_chains_with_links(
             };
             let pinned = match pins.as_deref_mut() {
                 Some(pins) if index > 0 => {
-                    pins.pin(&source, &artifact_path, next_target.as_deref())?
+                    pins.pin(&source, &admitted, &artifact_path, next_target.as_deref())?
                 }
                 _ => false,
             };
             let linked = match (linked_heads.as_deref_mut(), next_target.as_deref()) {
                 (Some(heads), Some(target)) if index > 0 && format == "qcow2" => {
-                    match qcow2_head_with_backing(&source, target)? {
-                        Some(head) if std::fs::hard_link(&source, &staged).is_ok() => {
+                    match qcow2_head_with_backing(&view, target)? {
+                        Some(head) if link_admitted(&source, &staged, &admitted)? => {
                             heads.insert(artifact_path.clone(), head);
                             true
                         }
@@ -5825,7 +6202,8 @@ fn stage_disk_chains_with_links(
             } else if linked {
                 "linked"
             } else if cfg!(target_os = "linux") && index > 0 && format == "qcow2" {
-                let file = std::fs::File::open(&source)
+                let file = layer
+                    .try_clone()
                     .map_err(|error| Error::agent("stage checkpoint disk", error.to_string()))?;
                 deferred.0.push(DeferredBacking {
                     file,
@@ -5836,14 +6214,16 @@ fn stage_disk_chains_with_links(
                 });
                 "deferred"
             } else {
-                let method = stage_checkpoint_disk_layer(&source, &staged, index, format)?;
+                let method =
+                    stage_checkpoint_disk_layer(&source, &view, &admitted, &staged, index, format)?;
                 if let Some(next_target) = &next_target {
                     rewrite_qcow2_backing(&staged, next_target)?;
                 }
                 method
             };
 
-            let metadata = std::fs::metadata(&source)
+            let metadata = layer
+                .metadata()
                 .map_err(|error| Error::agent("inspect checkpoint disk", error.to_string()))?;
             tracing::info!(
                 role,
@@ -6052,8 +6432,12 @@ fn copy_open_file(_file: &std::fs::File, _destination: &Path) -> Result<()> {
     ))
 }
 
+/// Stage the layer at `source`, read through `view` (its admitted descriptor
+/// on Linux), into `staged`.
 fn stage_checkpoint_disk_layer(
     source: &Path,
+    view: &Path,
+    admitted: &crate::disk_grants::Admitted,
     staged: &Path,
     index: usize,
     format: &str,
@@ -6063,20 +6447,77 @@ fn stage_checkpoint_disk_layer(
         // backing filename that is rewritten for the self-contained artifact.
         // Both therefore need a private inode. Hard-linking a qcow2 backing and
         // editing its header corrupts the live source's disk chain.
-        crate::disk_utils::clone_or_copy_file(source, staged)?;
+        crate::disk_utils::clone_or_copy_file(view, staged)?;
         return Ok("copy");
     }
 
     // Terminal raw backings are immutable and carry no header to rewrite. An
     // owned hard link is an exact O(1) snapshot and survives source deletion.
     match std::fs::hard_link(source, staged) {
-        Ok(()) => Ok("link"),
-        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
-            crate::disk_utils::clone_or_copy_file(source, staged)?;
+        Ok(()) => {
+            refuse_unadmitted_link(staged, admitted)?;
+            Ok("link")
+        }
+        Err(error) if link_refused_copy_instead(&error) => {
+            crate::disk_utils::clone_or_copy_file(view, staged)?;
             Ok("copy")
         }
         Err(error) => Err(Error::agent("stage checkpoint disk", error.to_string())),
     }
+}
+
+/// A path that reads the file behind `file`, which was opened from `path`:
+/// its descriptor on Linux, so a name swapped since it was opened and
+/// checked is never followed.
+fn descriptor_path(file: &std::fs::File, path: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = path;
+        PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        path.to_path_buf()
+    }
+}
+
+/// Remove the hard link root just made at `link` unless it is a file the
+/// walk admitted: the name it linked may have been swapped since.
+fn refuse_unadmitted_link(link: &Path, admitted: &crate::disk_grants::Admitted) -> Result<()> {
+    if let Err(error) = admitted.check_path(link) {
+        let _ = std::fs::remove_file(link);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Hard-link the layer at `source` to `staged`. `false` when it cannot be
+/// linked; an error when what got linked is not a file the walk admitted.
+fn link_admitted(
+    source: &Path,
+    staged: &Path,
+    admitted: &crate::disk_grants::Admitted,
+) -> Result<bool> {
+    if std::fs::hard_link(source, staged).is_err() {
+        return Ok(false);
+    }
+    refuse_unadmitted_link(staged, admitted)?;
+    Ok(true)
+}
+
+/// Whether a failed hard link of an immutable checkpoint input should be
+/// replaced by a copy, which is the same snapshot at the cost of the bytes.
+/// Besides another filesystem (EXDEV), Linux refuses to link a file the
+/// caller does not own (`fs.protected_hardlinks`: EPERM), as when root
+/// expanded the shared disk template that a user's machine is built on; that
+/// failed the user's checkpoint capture outright.
+fn link_refused_copy_instead(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EXDEV | libc::EPERM | libc::EACCES | libc::EMLINK | libc::EOPNOTSUPP)
+    )
 }
 
 /// Build an integrity entry for a staged checkpoint payload.
@@ -6089,8 +6530,17 @@ pub fn describe_asset(path: &Path, relative_path: &str) -> Result<CheckpointAsse
             format!("{} is not a regular file", path.display()),
         ));
     }
-    let mut file = std::fs::File::open(path)
+    let file = std::fs::File::open(path)
         .map_err(|error| Error::agent("open checkpoint payload", error.to_string()))?;
+    describe_open_asset(&file, relative_path)
+}
+
+/// [`describe_asset`] of a file already opened and checked.
+fn describe_open_asset(mut file: &std::fs::File, relative_path: &str) -> Result<CheckpointAsset> {
+    let size = file
+        .metadata()
+        .map_err(|error| Error::agent("inspect checkpoint payload", error.to_string()))?
+        .len();
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
@@ -6104,7 +6554,7 @@ pub fn describe_asset(path: &Path, relative_path: &str) -> Result<CheckpointAsse
     }
     Ok(CheckpointAsset {
         path: relative_path.to_string(),
-        size: metadata.len(),
+        size,
         sha256: hex::encode(hasher.finalize()),
     })
 }
@@ -6127,7 +6577,11 @@ fn describe_sparse_asset(path: &Path, relative_path: &str) -> Result<CheckpointA
 
 /// Bound a RAM image by configured guest RAM and the devices' mapped windows.
 /// Capture and restore must use the same bound for packed-layer machines.
-fn max_checkpoint_memory_image(memory_mib: u32, packed_layers: bool) -> Result<u64> {
+fn max_checkpoint_memory_image(
+    memory_mib: u32,
+    packed_layers: bool,
+    gpu_window_mib: Option<u32>,
+) -> Result<u64> {
     // Bound by the largest window a packed-layer guest has booted with, so
     // checkpoints taken before the window shrank still pass.
     let packed_layers_window = if packed_layers {
@@ -6139,7 +6593,20 @@ fn max_checkpoint_memory_image(memory_mib: u32, packed_layers: bool) -> Result<u
         .checked_mul(1024 * 1024)
         .and_then(|bytes| bytes.checked_add(FIXED_MEMORY_OVERHEAD_BYTES))
         .and_then(|bytes| bytes.checked_add(packed_layers_window))
+        .and_then(|bytes| bytes.checked_add(gpu_window_bytes(gpu_window_mib)))
         .ok_or_else(|| Error::agent("checkpoint memory", "memory size overflow"))
+}
+
+/// How far a virtio-gpu window can extend the guest's address space, and with
+/// it the RAM image: the window itself, placed above RAM after the 32-bit gap
+/// and any other shared windows, so up to [`GPU_WINDOW_PLACEMENT_BYTES`] past
+/// where RAM ends. Without the device, nothing. A display machine's pause was
+/// refused as an invalid stream because this was missing (4 GiB window at
+/// 4.5 GiB against a limit of RAM plus 2 GiB).
+fn gpu_window_bytes(gpu_window_mib: Option<u32>) -> u64 {
+    gpu_window_mib.map_or(0, |mib| {
+        (u64::from(mib) << 20).saturating_add(GPU_WINDOW_PLACEMENT_BYTES)
+    })
 }
 
 /// Whether a checkpoint's machine had the packed-layers virtio-fs device.
@@ -6319,6 +6786,7 @@ pub fn validate_compatibility(checkpoint: &PortableCheckpointManifest) -> Result
     let max_memory_image = max_checkpoint_memory_image(
         checkpoint.memory_mib,
         mounts_checkpoint_image_layers(checkpoint),
+        checkpoint.gpu_window_mib,
     )?;
     if checkpoint.state.size == 0
         || checkpoint.state.size > MAX_STATE_BYTES
@@ -6986,16 +7454,24 @@ fn install_with(
     #[cfg(target_os = "linux")]
     protect_restore_directory(vm_data_dir)?;
     let destination = vm_data_dir.join(INSTALLED_DIR);
-    if destination.exists() {
+    if std::fs::symlink_metadata(&destination).is_ok() {
         return Err(Error::agent(
             "install checkpoint",
             format!("{} already exists", destination.display()),
         ));
     }
-    let partial = vm_data_dir.join(format!(".{INSTALLED_DIR}-{}-partial", std::process::id()));
-    let _ = std::fs::remove_dir_all(&partial);
-    std::fs::create_dir(&partial)
+    let partial_name = format!(".{INSTALLED_DIR}-{}-partial", std::process::id());
+    let partial_named = vm_data_dir.join(&partial_name);
+    let _ = std::fs::remove_dir_all(&partial_named);
+    std::fs::create_dir(&partial_named)
         .map_err(|error| Error::agent("create checkpoint directory", error.to_string()))?;
+    // The machine's directory may belong to a uid a live VMM of its lineage
+    // runs as, which could swap the staging directory for a link: it is held
+    // open from here on and everything below is staged through that
+    // ([`crate::nofollow::PinnedDir`]); the published one is checked to be it.
+    let staging = crate::nofollow::pin_dir(vm_data_dir, &[&partial_name], false)
+        .map_err(|error| Error::agent("create checkpoint directory", error.to_string()))?;
+    let partial = staging.path().to_path_buf();
 
     let result = (|| -> Result<()> {
         // The restore launches from this directory: record the window its
@@ -7233,8 +7709,23 @@ fn install_with(
         pin_restore_rootfs(extracted, checkpoint, &partial)?;
         std::fs::write(partial.join(PENDING_MARKER), b"1\n")
             .map_err(|error| Error::agent("mark checkpoint pending", error.to_string()))?;
-        std::fs::rename(&partial, &destination)
+        std::fs::rename(&partial_named, &destination)
             .map_err(|error| Error::agent("publish checkpoint", error.to_string()))?;
+        if !same_directory(&staging, &destination) {
+            return Err(Error::agent(
+                "publish checkpoint",
+                "the staged checkpoint directory was replaced while it was staged",
+            ));
+        }
+        // From here on the published directory is reached through the held
+        // one where its path follows the rename (Linux), elsewhere by the
+        // name just checked to be it.
+        let destination = if staging.path_follows_renames() {
+            staging.path()
+        } else {
+            destination.clone()
+        };
+        let destination = destination.as_path();
 
         // The machine's disks now belong to this resume, kept or replaced.
         remove_paused_disks_marker(vm_data_dir)?;
@@ -7287,15 +7778,21 @@ fn install_with(
             crate::disk_grants::record_named(&vm_data_dir.join(name));
         }
         crate::agent::create_disk_overlays(&cow_tops)?;
+        // A resume installs into a directory the paused machine's VMM owned,
+        // which may have left a link at a marker's name.
         for disk in checkpoint.disks.iter().filter(|disk| disk.role != "cache") {
-            std::fs::write(vm_data_dir.join(format!("{}.formatted", disk.role)), b"1").map_err(
-                |error| Error::agent("mark checkpoint disk formatted", error.to_string()),
-            )?;
+            let marker = vm_data_dir.join(format!("{}.formatted", disk.role));
+            crate::nofollow::replace_file(&marker, b"1", 0o644).map_err(|error| {
+                Error::agent("mark checkpoint disk formatted", error.to_string())
+            })?;
         }
         Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(&partial);
+        // by their names in the machine's directory: std's removal unlinks a
+        // link there rather than following it
+        drop(staging);
+        let _ = std::fs::remove_dir_all(&partial_named);
         let _ = std::fs::remove_dir_all(&destination);
         let _ = remove_readonly_input(vm_data_dir);
     }
@@ -7384,13 +7881,6 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
     // template the artifact carries for other hosts stay packed. The agent
     // rootfs too, unless the guest booted on one this host no longer has: then
     // the carried copy is extracted and installed in the rootfs store.
-    let mut skip: Vec<PathBuf> = manifest
-        .assets
-        .libraries
-        .iter()
-        .map(|asset| PathBuf::from(&asset.path))
-        .collect();
-    skip.push(PathBuf::from("lib"));
     let rootfs_available = pinned_rootfs_available(checkpoint);
     // The pause kept what the installer reads unpacked: install it from there
     // rather than decoding the artifact, which is only needed elsewhere.
@@ -7417,47 +7907,19 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
             };
         }
     }
-    if rootfs_available {
-        skip.push(PathBuf::from(&manifest.assets.agent_rootfs.path));
-    }
-    if let Some(template) = &manifest.assets.storage_template {
-        skip.push(PathBuf::from(&template.path));
-    }
-    if keep_disks {
-        skip.push(PathBuf::from("checkpoint/disks"));
-    }
-    // Extract only the files the installer will read. The extractor verifies
-    // every compressed and manifest byte before any state is installed.
-    let mut required: Vec<PathBuf> = expected_assets(checkpoint)
-        .into_iter()
-        .map(|(_, path)| PathBuf::from(path))
-        .collect();
-    if let Some(asset) = &checkpoint.credential_ca {
-        required.push(PathBuf::from(&asset.path));
-    }
-    if !rootfs_available {
-        required.push(PathBuf::from(&manifest.assets.agent_rootfs.path));
-    }
     // Layers the pause pinned rather than packed come from their pins.
     let pinned = if keep_disks {
         Vec::new()
     } else {
         paused_layers(&vm_data, artifact)?
     };
-    if !keep_disks {
-        required.extend(
-            checkpoint
-                .disks
-                .iter()
-                .flat_map(|disk| disk.files.iter())
-                .filter(|file| {
-                    !pinned
-                        .iter()
-                        .any(|layer| layer.archive_path == file.asset.path)
-                })
-                .map(|file| PathBuf::from(&file.asset.path)),
-        );
-    }
+    let (skip, required) = restore_extract_filter_with_rootfs(
+        &manifest,
+        checkpoint,
+        keep_disks,
+        &pinned,
+        rootfs_available,
+    );
     let extract_and_install = |parent: &Path| -> Result<Option<RestoredHostImage>> {
         let staged = tempfile::Builder::new()
             .prefix("resume-")
@@ -7574,8 +8036,9 @@ const ROOTFS_PIN: &str = "agent-rootfs.sha256";
 /// The agent rootfs digest the pending restore in `vm_data_dir` must boot
 /// with, when the install pinned one (see [`pin_restore_rootfs`]).
 pub fn pinned_rootfs_digest(vm_data_dir: &Path) -> Option<String> {
-    let dir = pending_dir(vm_data_dir)?;
-    let digest = std::fs::read_to_string(dir.join(ROOTFS_PIN)).ok()?;
+    pending_dir(vm_data_dir)?;
+    let digest = crate::nofollow::read(vm_data_dir, &[INSTALLED_DIR, ROOTFS_PIN], 256).ok()?;
+    let digest = String::from_utf8(digest).ok()?;
     let digest = digest.trim();
     (!digest.is_empty()).then(|| digest.to_string())
 }
@@ -7671,11 +8134,13 @@ fn has_lazy_memory(dir: &Path) -> bool {
 /// Return the pending one-shot checkpoint directory for a machine, if any.
 pub fn pending_dir(vm_data_dir: &Path) -> Option<PathBuf> {
     let dir = vm_data_dir.join(INSTALLED_DIR);
-    let marker = dir.join(PENDING_MARKER);
-    if marker.is_file()
-        && dir.join("checkpoint.bin").is_file()
-        && (dir.join("memory.bin").is_file() || has_readonly_memory(&dir) || has_lazy_memory(&dir))
-        && dir.join("manifest.bin").is_file()
+    // The machine's directory is its own user's: the pending directory and
+    // its files count only as themselves, never through a link.
+    let pinned = crate::nofollow::pin_dir(vm_data_dir, &[INSTALLED_DIR], false).ok()?;
+    if pinned.is_file(PENDING_MARKER)
+        && pinned.is_file("checkpoint.bin")
+        && (pinned.is_file("memory.bin") || has_readonly_memory(&dir) || has_lazy_memory(&dir))
+        && pinned.is_file("manifest.bin")
     {
         Some(dir)
     } else {
@@ -7693,12 +8158,16 @@ fn consume_with_retained_backing(vm_data_dir: &Path, retain_memory: bool) -> Res
     let Some(dir) = pending_dir(vm_data_dir) else {
         return Ok(());
     };
+    // Held open: everything below is done in the machine's own pending
+    // directory, never in one a link put at its name names.
+    let pinned = crate::nofollow::pin_dir(vm_data_dir, &[INSTALLED_DIR], false)
+        .map_err(|error| Error::agent("consume checkpoint", error.to_string()))?;
     let mut retained_memory = None;
     let readonly_input = has_readonly_memory(&dir);
     if retain_memory && !readonly_input {
-        let source = dir.join("memory.bin");
+        let source = pinned.join("memory.bin");
         let destination = vm_data_dir.join(RETAINED_MEMORY_BACKING);
-        if destination.exists() {
+        if std::fs::symlink_metadata(&destination).is_ok() {
             return Err(Error::agent(
                 "consume checkpoint",
                 format!(
@@ -7711,7 +8180,7 @@ fn consume_with_retained_backing(vm_data_dir: &Path, retain_memory: bool) -> Res
             .map_err(|error| Error::agent("retain checkpoint memory", error.to_string()))?;
         retained_memory = Some((source, destination));
     }
-    std::fs::remove_file(dir.join(PENDING_MARKER)).map_err(|error| {
+    std::fs::remove_file(pinned.join(PENDING_MARKER)).map_err(|error| {
         if let Some((source, destination)) = retained_memory.as_ref() {
             if let Err(rollback_error) = std::fs::rename(destination, source) {
                 tracing::warn!(
@@ -7729,10 +8198,17 @@ fn consume_with_retained_backing(vm_data_dir: &Path, retain_memory: bool) -> Res
             tracing::warn!(%error, "checkpoint consumed but retained RAM cleanup failed");
         }
     }
-    if let Err(error) = std::fs::remove_dir_all(&dir) {
+    drop(pinned);
+    if let Err(error) = crate::nofollow::remove_tree(vm_data_dir, &[INSTALLED_DIR]) {
         tracing::warn!(path = %dir.display(), %error, "checkpoint consumed but payload cleanup failed");
     }
     Ok(())
+}
+
+/// The settings a checkpoint of `vm` records, for tests.
+#[cfg(test)]
+pub(crate) fn test_checkpoint_settings(vm: &VmRecord) -> smolvm_pack::format::CheckpointSettings {
+    checkpoint_settings(vm)
 }
 
 /// A minimal checkpoint manifest this runtime accepts, for tests.
@@ -7748,6 +8224,7 @@ pub(crate) fn test_checkpoint_manifest() -> PortableCheckpointManifest {
         cpu_contract: checkpoint_cpu_contract().unwrap(),
         cpus: 1,
         memory_mib: 512,
+        gpu_window_mib: None,
         storage_gib: None,
         overlay_gib: None,
         disk_durability: None,
@@ -7788,6 +8265,22 @@ pub(crate) fn test_checkpoint_manifest() -> PortableCheckpointManifest {
 
 #[cfg(test)]
 mod tests {
+
+    /// A display (or `--gpu`) machine maps a virtio-gpu window above its RAM,
+    /// so its RAM image reaches past the plain limit. Seen on a 1 GiB machine:
+    /// a 4 GiB window at 4.5 GiB, against a limit of 3 GiB, refused the pause.
+    #[test]
+    fn a_gpu_window_widens_the_ram_image_a_checkpoint_may_hold() {
+        const GIB: u64 = 1 << 30;
+        let plain = max_checkpoint_memory_image(1024, false, None).unwrap();
+        assert_eq!(plain, 3 * GIB);
+        let display = max_checkpoint_memory_image(1024, false, Some(4096)).unwrap();
+        assert!(
+            display >= 8 * GIB + GIB / 2,
+            "the window observed at 4.5 GiB must fit"
+        );
+        assert_eq!(display, plain + 4 * GIB + GPU_WINDOW_PLACEMENT_BYTES);
+    }
     #[test]
     fn a_save_with_no_reply_says_the_vm_process_died() {
         assert_eq!(
@@ -7826,6 +8319,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_refused_hard_link_of_a_checkpoint_input_falls_back_to_a_copy() {
+        for errno in [
+            libc::EXDEV,
+            libc::EPERM,
+            libc::EACCES,
+            libc::EMLINK,
+            libc::EOPNOTSUPP,
+        ] {
+            assert!(link_refused_copy_instead(
+                &std::io::Error::from_raw_os_error(errno)
+            ));
+        }
+        // A missing source or a full disk is a real failure, not a reason to copy.
+        for errno in [libc::ENOENT, libc::ENOSPC, libc::EIO] {
+            assert!(!link_refused_copy_instead(
+                &std::io::Error::from_raw_os_error(errno)
+            ));
+        }
+    }
 
     // A checkpoint can list a qcow2 layer as raw: install never inspects a raw
     // file, so its backing path would reach a host file through the layer
@@ -8399,8 +8913,22 @@ mod tests {
         std::fs::write(&layer, b"template").unwrap();
 
         let mut pins = LayerPins::new(&vm_data).unwrap();
-        assert!(!pins.pin(&unlinkable, "disks/storage/1", None).unwrap());
-        assert!(pins.pin(&layer, "disks/overlay/1", None).unwrap());
+        assert!(!pins
+            .pin(
+                &unlinkable,
+                &crate::disk_grants::Admitted::unchecked(),
+                "disks/storage/1",
+                None
+            )
+            .unwrap());
+        assert!(pins
+            .pin(
+                &layer,
+                &crate::disk_grants::Admitted::unchecked(),
+                "disks/overlay/1",
+                None
+            )
+            .unwrap());
         assert_eq!(pins.layers.len(), 1);
     }
 
@@ -8583,8 +9111,7 @@ mod tests {
         std::fs::write(source.path(), b"immutable RAM").unwrap();
         let input = retained.join("memory.bin");
         std::fs::hard_link(source.path(), &input).unwrap();
-        crate::process::chown_tree_except(machine.path(), 2000000, 2000000, Some(&retained))
-            .unwrap();
+        crate::process::chown_tree_except(machine.path(), 2000000, 2000000, &[&retained]).unwrap();
         assert_eq!(std::fs::metadata(&retained).unwrap().uid(), 0);
         assert_eq!(std::fs::metadata(&input).unwrap().uid(), 0);
         let opened = open_readonly_memory(machine.path()).unwrap();
@@ -9101,6 +9628,87 @@ mod tests {
         assert!(!partial3.join(ROOTFS_PIN).exists());
     }
 
+    #[test]
+    fn restore_extract_skips_runtime_libs_and_agent_rootfs_when_host_has_it() {
+        let (staging, checkpoint) = installable_checkpoint();
+        std::fs::create_dir_all(staging.path().join("lib")).unwrap();
+        std::fs::write(staging.path().join("lib/libkrun.dylib"), b"runtime-lib").unwrap();
+        std::fs::write(staging.path().join("agent-rootfs.tar"), b"rootfs-tar").unwrap();
+        std::fs::write(staging.path().join("storage-template.ext4"), b"template").unwrap();
+
+        let mut manifest = smolvm_pack::format::PackManifest::new(
+            "vm://bare".into(),
+            "none".into(),
+            "linux/arm64".into(),
+            "darwin/arm64".into(),
+        );
+        manifest.assets.libraries = vec![smolvm_pack::format::AssetEntry {
+            path: "lib/libkrun.dylib".into(),
+            size: 11,
+        }];
+        manifest.assets.agent_rootfs = smolvm_pack::format::AssetEntry {
+            path: "agent-rootfs.tar".into(),
+            size: 10,
+        };
+        manifest.assets.storage_template = Some(smolvm_pack::format::AssetEntry {
+            path: "storage-template.ext4".into(),
+            size: 8,
+        });
+        manifest.checkpoint = Some(checkpoint.clone());
+
+        let out = tempfile::tempdir().unwrap();
+        let sidecar = out.path().join("checkpoint.smolmachine");
+        let collector =
+            smolvm_pack::assets::AssetCollector::new(staging.path().to_path_buf()).unwrap();
+        Packer::new(manifest.clone())
+            .with_asset_collector(collector)
+            .pack_artifact(&sidecar)
+            .unwrap();
+        let footer = smolvm_pack::packer::read_footer_from_sidecar(&sidecar).unwrap();
+
+        // When the host already has the pinned rootfs, skip agent-rootfs.tar,
+        // runtime libs, and storage template while still extracting checkpoint
+        // state and disks.
+        let (skip_with_rootfs, required_with_rootfs) =
+            restore_extract_filter_with_rootfs(&manifest, &checkpoint, false, &[], true);
+        let dest_skip = out.path().join("dest-skip");
+        smolvm_pack::extract::extract_verified_checkpoint_sidecar(
+            &sidecar,
+            &dest_skip,
+            &footer,
+            &skip_with_rootfs,
+            &required_with_rootfs,
+        )
+        .unwrap();
+        assert!(dest_skip.join("checkpoint/checkpoint.bin").is_file());
+        assert!(dest_skip.join("checkpoint/memory.bin").is_file());
+        assert!(dest_skip.join("checkpoint/disks/storage/0").is_file());
+        assert!(dest_skip.join("checkpoint/disks/overlay/0").is_file());
+        assert!(!dest_skip.join("agent-rootfs.tar").exists());
+        assert!(!dest_skip.join("agent-rootfs").exists());
+        assert!(!dest_skip.join("lib/libkrun.dylib").exists());
+        assert!(!dest_skip.join("storage-template.ext4").exists());
+
+        // When the host lacks the pinned rootfs (or the checkpoint is legacy),
+        // extract agent-rootfs.tar as a file (without unpacking agent-rootfs/)
+        // while still skipping runtime libs and storage template.
+        let (skip_need_rootfs, required_need_rootfs) =
+            restore_extract_filter_with_rootfs(&manifest, &checkpoint, false, &[], false);
+        let dest_need = out.path().join("dest-need");
+        smolvm_pack::extract::extract_verified_checkpoint_sidecar(
+            &sidecar,
+            &dest_need,
+            &footer,
+            &skip_need_rootfs,
+            &required_need_rootfs,
+        )
+        .unwrap();
+        assert!(dest_need.join("agent-rootfs.tar").is_file());
+        assert!(!dest_need.join("agent-rootfs").exists());
+        assert!(!dest_need.join("lib/libkrun.dylib").exists());
+        assert!(!dest_need.join("storage-template.ext4").exists());
+    }
+
     fn installable_checkpoint() -> (tempfile::TempDir, PortableCheckpointManifest) {
         let extracted = tempfile::tempdir().unwrap();
         let source = extracted.path().join(ASSET_DIR);
@@ -9137,6 +9745,7 @@ mod tests {
             cpu_contract: checkpoint_cpu_contract().unwrap(),
             cpus: 2,
             memory_mib: 512,
+            gpu_window_mib: None,
             storage_gib: None,
             overlay_gib: None,
             disk_durability: None,
@@ -9670,13 +10279,29 @@ mod tests {
         let raw_staged = dir.path().join("raw-staged");
         std::fs::write(&source, b"disk-layer").unwrap();
 
-        stage_checkpoint_disk_layer(&source, &qcow_staged, 1, "qcow2").unwrap();
+        stage_checkpoint_disk_layer(
+            &source,
+            &source,
+            &crate::disk_grants::Admitted::unchecked(),
+            &qcow_staged,
+            1,
+            "qcow2",
+        )
+        .unwrap();
         assert_ne!(
             std::fs::metadata(&source).unwrap().ino(),
             std::fs::metadata(&qcow_staged).unwrap().ino()
         );
 
-        stage_checkpoint_disk_layer(&source, &raw_staged, 1, "raw").unwrap();
+        stage_checkpoint_disk_layer(
+            &source,
+            &source,
+            &crate::disk_grants::Admitted::unchecked(),
+            &raw_staged,
+            1,
+            "raw",
+        )
+        .unwrap();
         assert_eq!(
             std::fs::metadata(&source).unwrap().ino(),
             std::fs::metadata(&raw_staged).unwrap().ino()
@@ -9781,6 +10406,94 @@ mod tests {
         assert_eq!(storage[1].asset.size, live.len() as u64);
     }
 
+    /// Stage `vm`'s disks as a capture (`pins` empty) or a pause would, with
+    /// walks enforced against `grants` as under the uid drop.
+    #[cfg(target_os = "linux")]
+    fn stage_enforced(
+        vm: &Path,
+        checkpoint: &Path,
+        grants: &Path,
+        pins: Option<&mut LayerPins>,
+    ) -> Result<Vec<CheckpointDisk>> {
+        crate::disk_grants::enforce_on_this_thread(Some(grants.to_path_buf()));
+        let staged = stage_disk_chains(vm, checkpoint, pins).map(|(disks, _)| disks);
+        crate::disk_grants::enforce_on_this_thread(None);
+        staged
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_capture_or_pause_refuses_a_backing_root_did_not_attach() {
+        let passwd = Path::new("/etc/passwd");
+        if unsafe { libc::geteuid() } == 0 || !passwd.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let grants = dir.path().join("grants");
+        let vm = dir.path().join("vm");
+        std::fs::create_dir(&vm).unwrap();
+        std::fs::write(vm.join(crate::storage::OVERLAY_DISK_FILENAME), b"overlay").unwrap();
+        // The VMM names a root-owned host file as its storage's backing.
+        create_qcow2(&vm.join("storage.qcow2"), "/etc/passwd", "raw");
+
+        let checkpoint = dir.path().join("capture/checkpoint");
+        let error = stage_enforced(&vm, &checkpoint, &grants, None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("did not attach"), "{error}");
+        assert!(!checkpoint.join("disks/storage/1").exists());
+
+        // A pause would pin it beside the machine and install it on resume.
+        let mut pins = LayerPins::new(&vm).unwrap();
+        let checkpoint = dir.path().join("pause/checkpoint");
+        let error = stage_enforced(&vm, &checkpoint, &grants, Some(&mut pins))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("did not attach"), "{error}");
+        assert!(pins.layers.is_empty());
+        let pinned = std::fs::read_dir(paused_layers_dir(&vm).unwrap())
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(pinned, 0, "a refused backing was pinned");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_capture_refuses_a_disk_its_machine_swapped_for_a_link() {
+        let passwd = Path::new("/etc/passwd");
+        if unsafe { libc::geteuid() } == 0 || !passwd.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let vm = dir.path().join("vm");
+        restored_disk_chain(&vm);
+        let overlay = vm.join(crate::storage::OVERLAY_DISK_FILENAME);
+        std::fs::remove_file(&overlay).unwrap();
+        std::os::unix::fs::symlink(passwd, &overlay).unwrap();
+        let checkpoint = dir.path().join("staging/checkpoint");
+        let error = stage_enforced(&vm, &checkpoint, &dir.path().join("grants"), None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert!(!checkpoint.join("disks/overlay/0").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chain_its_machine_owns_is_captured_under_enforcement() {
+        let dir = tempfile::tempdir().unwrap();
+        let vm = dir.path().join("vm");
+        restored_disk_chain(&vm);
+        let checkpoint = dir.path().join("staging/checkpoint");
+        let disks = stage_enforced(&vm, &checkpoint, &dir.path().join("grants"), None).unwrap();
+        assert_eq!(disks[0].files.len(), 3);
+        assert!(checkpoint.join("disks/storage/0").is_file());
+        assert!(checkpoint.join("disks/overlay/0").is_file());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_pause_pins_the_layers_another_machine_owns_instead_of_packing_them() {
@@ -9879,6 +10592,83 @@ mod tests {
 
         remove_paused_layers(&fork).unwrap();
         assert!(!paused_layers_dir(&fork).unwrap().exists());
+    }
+
+    /// smolvm#2477: a branch's pinned layer that is read-only (a golden's
+    /// immutable base) still installs. The copy used to keep the pin's 0400
+    /// mode, the backing rewrite then failed with EACCES, and a paused branch
+    /// on a host without reflinks could only be deleted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_only_pinned_layer_installs_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let golden = dir.path().join("golden");
+        let live = restored_disk_chain(&golden);
+        let fork = dir.path().join("fork");
+        std::fs::create_dir(&fork).unwrap();
+        std::fs::write(fork.join(crate::storage::OVERLAY_DISK_FILENAME), b"overlay").unwrap();
+        create_qcow2(
+            &fork.join("storage.qcow2"),
+            golden.join("storage.qcow2").to_str().unwrap(),
+            "qcow2",
+        );
+        for entry in std::fs::read_dir(&golden).unwrap() {
+            let path = entry.unwrap().path();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        let checkpoint = dir.path().join("staging/checkpoint");
+        let mut pins = LayerPins::new(&fork).unwrap();
+        let (disks, _) = stage_disk_chains(&fork, &checkpoint, Some(&mut pins)).unwrap();
+        let artifact = fork.join("pause-1.smolcheckpoint");
+        pins.commit(&artifact).unwrap();
+
+        let extracted = dir.path().join("extracted");
+        for layer in &paused_layers(&fork, &artifact).unwrap() {
+            install_pinned_layer(&fork, layer, &extracted).unwrap();
+        }
+        let installed = extracted.join("checkpoint/disks/storage/2");
+        let expected = dir.path().join("expected");
+        std::fs::write(&expected, &live).unwrap();
+        rewrite_qcow2_backing(&expected, &disks[0].files[3].target).unwrap();
+        assert_eq!(
+            std::fs::read(&installed).unwrap(),
+            std::fs::read(&expected).unwrap()
+        );
+        assert_eq!(
+            std::fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
+            0o400,
+            "the installed backing keeps the pin's mode"
+        );
+    }
+
+    /// smolvm#2477: the record that lets resume keep a paused machine's own
+    /// disks is private whatever the umask. Created plainly, it was
+    /// group-writable under umask 002, resume refused to trust it, and every
+    /// resume took the path that installs the checkpoint's disks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_paused_disks_record_is_private_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let golden = dir.path().join("golden");
+        restored_disk_chain(&golden);
+        let fork = dir.path().join("fork");
+        std::fs::create_dir(&fork).unwrap();
+        create_qcow2(
+            &fork.join("storage.qcow2"),
+            golden.join("storage.qcow2").to_str().unwrap(),
+            "qcow2",
+        );
+        let captured = disk_chain_identity(&fork).unwrap();
+        let artifact = fork.join("pause-1.smolcheckpoint");
+        record_paused_disks(&fork, &artifact, Some(&captured));
+        let marker = paused_disks_marker(&fork).unwrap();
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        remove_paused_disks_marker(&fork).unwrap();
     }
 
     /// An off-host export links its inputs while the machine is locked and
@@ -10053,7 +10843,12 @@ mod tests {
         std::fs::write(vm.join("own.raw"), b"own").unwrap();
         let mut pins = LayerPins::new(&vm).unwrap();
         assert!(!pins
-            .pin(&vm.join("own.raw"), "checkpoint/disks/storage/1", None)
+            .pin(
+                &vm.join("own.raw"),
+                &crate::disk_grants::Admitted::unchecked(),
+                "checkpoint/disks/storage/1",
+                None
+            )
             .unwrap());
         pins.commit(&vm.join("pause-1.smolcheckpoint")).unwrap();
         assert!(!paused_layers_dir(&vm).unwrap().exists());
@@ -10320,6 +11115,80 @@ mod tests {
             std::fs::read(machine.path().join(RETAINED_MEMORY_BACKING)).unwrap(),
             b"live-memory"
         );
+    }
+
+    /// A pending checkpoint whose directory the machine's user swapped for
+    /// a link to another one (another machine's) is not taken as pending,
+    /// and consuming leaves that other directory alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_pending_checkpoint_is_neither_found_nor_consumed_through() {
+        let machine = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let pending = other.path().join(INSTALLED_DIR);
+        std::fs::create_dir(&pending).unwrap();
+        for (name, body) in [
+            (PENDING_MARKER, &b"1\n"[..]),
+            ("checkpoint.bin", b"state"),
+            ("manifest.bin", b"layout"),
+            ("memory.bin", b"another machine's RAM"),
+            (ROOTFS_PIN, b"abc\n"),
+        ] {
+            std::fs::write(pending.join(name), body).unwrap();
+        }
+        assert!(pending_dir(other.path()).is_some());
+        std::os::unix::fs::symlink(&pending, machine.path().join(INSTALLED_DIR)).unwrap();
+        assert!(pending_dir(machine.path()).is_none());
+        assert!(pinned_rootfs_digest(machine.path()).is_none());
+        consume_with_retained_backing(machine.path(), true).unwrap();
+        assert!(pending.join(PENDING_MARKER).exists());
+        assert!(pending.join("memory.bin").exists());
+        assert!(!machine.path().join(RETAINED_MEMORY_BACKING).exists());
+    }
+
+    /// What a VMM saved into its capture directory is read only as its own
+    /// regular file: a link it left there, or a FIFO, is refused at once.
+    #[cfg(unix)]
+    #[test]
+    fn runtime_snapshot_files_refuse_links_and_fifos() {
+        let machine = tempfile::tempdir().unwrap();
+        let capture = machine.path().join("checkpoint-capture-x");
+        std::fs::create_dir_all(capture.join(ASSET_DIR)).unwrap();
+        let held = pin_last(&capture).unwrap();
+        let saved = capture.join(ASSET_DIR);
+        std::fs::write(saved.join("checkpoint.bin"), b"state").unwrap();
+        assert!(runtime_snapshot_file(&held, "checkpoint.bin").is_ok());
+
+        let victim = machine.path().join("victim");
+        std::fs::write(&victim, b"root-only").unwrap();
+        std::os::unix::fs::symlink(&victim, saved.join("memory.bin")).unwrap();
+        assert!(runtime_snapshot_file(&held, "memory.bin").is_err());
+        let fifo = std::ffi::CString::new(saved.join("manifest.bin").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(runtime_snapshot_file(&held, "manifest.bin").is_err());
+
+        // the checkpoint directory itself swapped for a link
+        std::fs::remove_dir_all(&saved).unwrap();
+        let elsewhere = machine.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("checkpoint.bin"), b"other").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &saved).unwrap();
+        assert!(runtime_snapshot_file(&held, "checkpoint.bin").is_err());
+    }
+
+    /// A disk probe never blocks on a FIFO put at a disk's name.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_a_probed_disk_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("storage.qcow2");
+        let fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(detect_disk_format(&fifo_path, None).is_err());
+        assert!(inspect_qcow2(&fifo_path).is_err());
+        assert!(rewrite_qcow2_backing(&fifo_path, "base.raw").is_err());
     }
 
     #[test]
@@ -10910,7 +11779,8 @@ mod tests {
 
         metadata.device_profile = DEVICE_PROFILE_PACKED_LAYERS.to_string();
         validate_compatibility(&metadata).unwrap();
-        metadata.memory.size = max_checkpoint_memory_image(metadata.memory_mib, true).unwrap();
+        metadata.memory.size =
+            max_checkpoint_memory_image(metadata.memory_mib, true, None).unwrap();
         validate_compatibility(&metadata).unwrap();
         metadata.memory.size = 1;
 
@@ -10984,7 +11854,8 @@ mod tests {
 
         metadata.device_profile = DEVICE_PROFILE_PACKED_LAYERS.to_string();
         validate_compatibility(&metadata).unwrap();
-        metadata.memory.size = max_checkpoint_memory_image(metadata.memory_mib, true).unwrap();
+        metadata.memory.size =
+            max_checkpoint_memory_image(metadata.memory_mib, true, None).unwrap();
         validate_compatibility(&metadata).unwrap();
         metadata.memory.size += 1;
         assert!(validate_compatibility(&metadata).is_err());

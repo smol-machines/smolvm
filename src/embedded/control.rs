@@ -72,6 +72,10 @@ pub struct MachineSpec {
     /// else from the embedding process's own variable of the binding's name.
     /// A policy implies networking.
     pub credentials: Option<smolvm_protocol::CredentialPolicy>,
+    /// Extra CA roots, as PEM content (never a path), the machine trusts beside
+    /// the public ones: added to the guest's CA bundle and trusted by its
+    /// credential interceptor, as the CLI's `--extra-ca-roots`.
+    pub extra_ca_roots: Option<String>,
 }
 
 impl MachineSpec {
@@ -94,6 +98,7 @@ impl MachineSpec {
             runtime_managed,
             remote_volumes,
             credentials,
+            extra_ca_roots,
         } = self.clone();
         let VmResources {
             cpus,
@@ -151,6 +156,7 @@ impl MachineSpec {
             // A value comes from `supply_credential_values`, else from the
             // embedding process's own variable of the binding's name.
             credentials,
+            extra_ca_roots,
             gpu,
             gpu_vram_mib,
             rosetta,
@@ -272,13 +278,16 @@ impl MachineSpec {
 
 /// The guest variables a machine's credentials add to every command and to
 /// its workload: each bound variable's placeholder, plus the variables that
-/// point HTTP clients at the machine CA. None of it is secret.
+/// point HTTP clients at the machine CA and its extra CA roots. None of it is
+/// secret.
 pub(crate) fn credential_env(record: &VmRecord) -> Vec<(String, String)> {
     crate::credentials::workload_env(
         record.credential_policy.as_ref(),
         &record.credential_placeholders,
         &BTreeMap::new(),
         &Default::default(),
+        record.extra_ca_roots.is_some(),
+        &record.env,
     )
     .1
 }

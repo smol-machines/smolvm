@@ -47,8 +47,8 @@ use crate::api::types::{
     ExportResponse, ForkBatchRequest, ForkBatchResponse, ForkReleaseRequest, ForkRequest,
     ListMachinesResponse, MachineInfo, MachineMetricsResponse, MachineNetwork, MachinePressure,
     MountInfo, MountSpec, PortSpec, PressureReading, ResizeMachineRequest, ResourceSpec,
-    SetCpuLimitRequest, SetMachineEnvRequest, SetPortsRequest, StartMachineQuery,
-    UpdateEgressRequest, UpdateMachineLabelsRequest,
+    SetCpuLimitRequest, SetExtraCaRootsRequest, SetMachineEnvRequest, SetPortsRequest,
+    StartMachineQuery, UpdateEgressRequest, UpdateMachineLabelsRequest,
 };
 use crate::config::{RecordState, VmRecord};
 use crate::data::disk::{Overlay, Storage};
@@ -67,7 +67,20 @@ use crate::Error as SmolvmError;
 /// lives in `agent::state_probe`.
 use crate::agent::state_probe::resolve_state as resolve_machine_state;
 
-/// Convert VmRecord to MachineInfo (pure mapping, no I/O).
+/// [`record_to_info`] off the async reactor. Resolving a running machine's
+/// state pings its guest agent, which a slow or silent guest can make last a
+/// whole probe; on a reactor thread that stalled every other request with it.
+async fn machine_info(name: &str, record: &VmRecord) -> Result<MachineInfo, ApiError> {
+    let name = name.to_string();
+    let record = record.clone();
+    tokio::task::spawn_blocking(move || record_to_info(&name, &record))
+        .await
+        .map_err(|error| ApiError::internal(format!("machine info task failed: {error}")))
+}
+
+/// Convert VmRecord to MachineInfo. Resolving the state of a machine recorded
+/// as running pings its agent, so call it through [`machine_info`] from async
+/// code.
 fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
     let actual_state = resolve_machine_state(name, record);
     // Clear stale PID when the process is not actually running, so clients
@@ -85,6 +98,7 @@ fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
         crate::process::process_memory_stats_cached(pid, stats.map(|s| s.rss_bytes))
     });
     MachineInfo {
+        workload_error: None,
         disk_chain_depth: None,
         runtime: pid.and_then(crate::agent::live_resize::RuntimeIdentity::observe),
         name: name.to_string(),
@@ -1118,6 +1132,13 @@ pub async fn capture_portable_checkpoint(
     })
     .await?;
     let (result, retention, incremental) = result.map_err(checkpoint_capture_error)?;
+    if incremental.is_some() {
+        // The incremental export is published unsynced so this request can
+        // answer once it is written; sync it in the background, through a
+        // descriptor that covers the cache and upload links made below.
+        crate::checkpoint_durability::begin(&artifact)
+            .map_err(|error| ApiError::internal(format!("sync checkpoint artifact: {error}")))?;
+    }
     let incremental_headers: Vec<(&'static str, String)> = match &incremental {
         Some(capture) => vec![
             (
@@ -1375,6 +1396,22 @@ pub async fn upload_held_checkpoint(
         }
         cached
     };
+    // An artifact this process did not publish may be one held from before a
+    // crash, written but never synced: verify it is whole before its bytes
+    // become the checkpoint other hosts restore.
+    if !crate::checkpoint_durability::written_here(&source) {
+        let verified = source.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::portable_checkpoint::verify_sidecar_pinned(&verified)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("verify held checkpoint: {error}")))?
+        .map_err(|error| {
+            ApiError::Conflict(format!(
+                "held checkpoint {key} failed verification: {error}"
+            ))
+        })?;
+    }
     let size = upload_checkpoint(&source, urls).await?;
     if source == held {
         let _ = std::fs::remove_file(&held);
@@ -2428,38 +2465,101 @@ pub async fn restore_portable_checkpoint(
                 .map_err(|error| {
                     ApiError::internal(format!("build checkpoint fetch client: {error}"))
                 })?;
-            let response = client.get(url).send().await.map_err(|error| {
-                ApiError::internal(format!(
-                    "fetch checkpoint from source url: {}",
-                    error.without_url()
-                ))
-            })?;
-            if !response.status().is_success() {
-                return Err(ApiError::BadRequest(format!(
-                    "checkpoint source url returned {}",
-                    response.status()
-                )));
-            }
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|error| {
-                    ApiError::internal(format!(
-                        "read checkpoint from source url: {}",
-                        error.without_url()
-                    ))
-                })?;
-                received = received.checked_add(chunk.len() as u64).ok_or_else(|| {
-                    ApiError::BadRequest("checkpoint upload size overflow".to_string())
-                })?;
-                if received > limit {
+            // One stream from object storage runs at about 100 MB/s, so a
+            // multi-GB checkpoint kept the restore waiting a minute or more
+            // before it began. A large one that answers ranged requests comes
+            // over parallel parts instead (the cache-base downloader, about
+            // 2 GB/s), then is read back once, in order, through the same
+            // hasher, so it is verified exactly as a streamed one is.
+            let plan = crate::api::cache_base_fetch::FetchPlan::default();
+            let ranged = crate::api::cache_base_fetch::ranged_size(&client, &url)
+                .await?
+                .filter(|total| *total >= plan.parallel_min_bytes);
+            if let Some(total) = ranged {
+                if total > limit {
                     return Err(ApiError::BadRequest(format!(
                         "checkpoint exceeds the configured {limit}-byte upload limit"
                     )));
                 }
-                file.write_all(&chunk)
+                let parts = file
+                    .try_clone()
                     .await
-                    .map_err(|error| ApiError::internal(format!("write checkpoint: {error}")))?;
-                hasher.update(chunk).await;
+                    .map_err(|error| {
+                        ApiError::internal(format!("open checkpoint upload: {error}"))
+                    })?
+                    .into_std()
+                    .await;
+                crate::api::cache_base_fetch::fetch_parts_into(
+                    &client,
+                    &url,
+                    Arc::new(parts),
+                    total,
+                    plan,
+                    "checkpoint",
+                    false,
+                )
+                .await?;
+                let mut written = tokio::fs::File::open(&artifact).await.map_err(|error| {
+                    ApiError::internal(format!("read checkpoint back: {error}"))
+                })?;
+                let mut buffer = vec![0_u8; 8 << 20];
+                loop {
+                    let count = written.read(&mut buffer).await.map_err(|error| {
+                        ApiError::internal(format!("read checkpoint back: {error}"))
+                    })?;
+                    if count == 0 {
+                        break;
+                    }
+                    received = received.checked_add(count as u64).ok_or_else(|| {
+                        ApiError::BadRequest("checkpoint upload size overflow".to_string())
+                    })?;
+                    hasher
+                        .update(axum::body::Bytes::copy_from_slice(&buffer[..count]))
+                        .await;
+                }
+                if received != total {
+                    return Err(ApiError::internal(format!(
+                        "checkpoint read back {received} of {total} bytes"
+                    )));
+                }
+            }
+            let response = match ranged {
+                Some(_) => None,
+                None => Some(client.get(url).send().await.map_err(|error| {
+                    ApiError::internal(format!(
+                        "fetch checkpoint from source url: {}",
+                        error.without_url()
+                    ))
+                })?),
+            };
+            if let Some(response) = response {
+                if !response.status().is_success() {
+                    return Err(ApiError::BadRequest(format!(
+                        "checkpoint source url returned {}",
+                        response.status()
+                    )));
+                }
+                let mut stream = response.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|error| {
+                        ApiError::internal(format!(
+                            "read checkpoint from source url: {}",
+                            error.without_url()
+                        ))
+                    })?;
+                    received = received.checked_add(chunk.len() as u64).ok_or_else(|| {
+                        ApiError::BadRequest("checkpoint upload size overflow".to_string())
+                    })?;
+                    if received > limit {
+                        return Err(ApiError::BadRequest(format!(
+                            "checkpoint exceeds the configured {limit}-byte upload limit"
+                        )));
+                    }
+                    file.write_all(&chunk).await.map_err(|error| {
+                        ApiError::internal(format!("write checkpoint: {error}"))
+                    })?;
+                    hasher.update(chunk).await;
+                }
             }
         } else {
             let mut body = request.into_body().into_data_stream();
@@ -2871,12 +2971,11 @@ fn shutdown_machine_process(
 /// without becoming the recorded process, so only the scope reaches it; left
 /// alone it outlives the machine. An empty or missing scope is left as is.
 fn sweep_machine_scope(name: &str) {
-    let Some(left) = crate::systemd_scope::scope_process_count(name).filter(|&n| n > 0) else {
-        return;
-    };
-    tracing::warn!(%name, processes = left, "killing processes left in the machine's scope after its VM exited");
-    if let Err(error) = crate::systemd_scope::kill_scope(name) {
-        tracing::warn!(%name, %error, "could not sweep the machine's scope after teardown");
+    match crate::db::SmolvmDb::open() {
+        Ok(db) => crate::agent::sweep_machine_leftovers(name, &db, &vm_data_dir(name)),
+        Err(error) => {
+            tracing::warn!(%name, %error, "could not open the database to sweep the machine")
+        }
     }
 }
 
@@ -3281,7 +3380,7 @@ async fn create_machine_to_end(
                             &image,
                             &crate::registry::PullAuth::FromConfig,
                             storage_gb,
-                            None,
+                            crate::image_seed::api_digest_ttl(),
                             None,
                             None,
                         )
@@ -3601,7 +3700,7 @@ async fn create_machine_to_end(
         .await?
         .ok_or_else(|| ApiError::internal("machine disappeared after creation".to_string()))?;
 
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// Normalize an API image before the machine is registered. A registry
@@ -3669,10 +3768,13 @@ pub async fn list_machines(
     // write park the worker pool and wedge the liveness probes (this is the path
     // the control plane polls every reconcile). See tests/reactor_wedge.rs.
     let vms = state.list_vm_records().await?;
-    let machines: Vec<MachineInfo> = vms
-        .iter()
-        .map(|(name, record)| record_to_info(name, record))
-        .collect();
+    // Every running machine is probed, each on the blocking pool and all at
+    // once: a guest that answers slowly or not at all costs one bounded probe
+    // in parallel with the rest, never a reactor thread or the sum of them.
+    let machines = futures_util::future::try_join_all(
+        vms.iter().map(|(name, record)| machine_info(name, record)),
+    )
+    .await?;
 
     Ok(Json(ListMachinesResponse { machines }))
 }
@@ -3699,7 +3801,7 @@ pub async fn get_machine(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
 
-    let mut info = record_to_info(&name, &record);
+    let mut info = machine_info(&name, &record).await?;
     info.disk_chain_depth =
         tokio::task::spawn_blocking(move || crate::agent::fork::disk_chain_depth(&name))
             .await
@@ -3793,7 +3895,7 @@ pub async fn update_machine_labels(
             "too many labels ({count}, max {MAX_LABELS})"
         )));
     }
-    Ok(Json(record_to_info(&name, &updated)))
+    Ok(Json(machine_info(&name, &updated).await?))
 }
 
 /// Read a machine's CPU time, memory, disk, egress and guest pressure now, in
@@ -3819,7 +3921,7 @@ pub async fn get_machine_metrics(
         .lookup_vm(&name)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
-    let info = record_to_info(&name, &record);
+    let info = machine_info(&name, &record).await?;
     Ok(Json(machine_metrics_from_info(
         &info,
         std::time::SystemTime::now(),
@@ -3923,25 +4025,14 @@ pub async fn get_machine_mediation_events(
         .ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
     let events = tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Seek, SeekFrom};
         let path = vm_data_dir(&name).join(smolvm_network::EGRESS_DECISIONS_LOG);
         let mut events: Vec<crate::api::types::MediationDecisionEvent> = Vec::new();
         for path in [path.with_extension("jsonl.1"), path] {
-            let mut file = match std::fs::File::open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+            // Decoded lossily: a destination the guest named may put a
+            // multi-byte character where the window starts.
+            let Some(bytes) = crate::agent::read_log_tail(&path, 512 * 1024) else {
+                continue;
             };
-            let len = file.metadata()?.len();
-            let start = len.saturating_sub(512 * 1024);
-            file.seek(SeekFrom::Start(start))?;
-            let mut bytes = String::new();
-            file.read_to_string(&mut bytes)?;
-            if start > 0 {
-                bytes = bytes
-                    .split_once('\n')
-                    .map_or(String::new(), |(_, rest)| rest.to_owned());
-            }
             events.extend(
                 bytes
                     .lines()
@@ -4180,7 +4271,7 @@ async fn start_machine_transaction(
 
             state.insert_machine(&name, machine_entry_from_record(&record, manager));
         }
-        return Ok(Json(record_to_info(&name, &record)));
+        return Ok(Json(machine_info(&name, &record).await?));
     }
 
     if resolved == RecordState::Frozen {
@@ -4398,7 +4489,12 @@ async fn start_machine_transaction(
                 .flatten()
         };
         if let Some(image) = preseeded_image {
-            match crate::image_seed::revalidate_seed(&name_clone, &image, &seed_auth) {
+            match crate::image_seed::revalidate_seed(
+                &name_clone,
+                &image,
+                &seed_auth,
+                crate::image_seed::api_digest_ttl(),
+            ) {
                 Ok(true) => {}
                 Ok(false) => {
                     seed_image = seedable_image(&image);
@@ -4434,7 +4530,7 @@ async fn start_machine_transaction(
                         &image,
                         &seed_auth,
                         storage_gb,
-                        None,
+                        crate::image_seed::api_digest_ttl(),
                         None,
                         None,
                     )
@@ -4516,6 +4612,9 @@ async fn start_machine_transaction(
     // double-launched. Best-effort: a launch failure leaves a reachable VM
     // (Running, exec-able) rather than failing the start and stranding a retry
     // on the early-return path where the workload would never get launched.
+    // Why the image's workload did not start, when the VM did: reported on the
+    // response so the caller can see a machine whose server is not running.
+    let mut workload_error: Option<String> = None;
     if let Some(image) = record.image.clone().filter(|_| !restoring_checkpoint) {
         let entry = state.get_machine(&name)?;
         let mut command = record.entrypoint.clone();
@@ -4621,6 +4720,8 @@ async fn start_machine_transaction(
                 error = ?e,
                 "failed to launch image workload after start; VM is up but its server is not running"
             );
+            metrics::counter!("smolvm_workload_launch_failures_total").increment(1);
+            workload_error = Some(e.message().to_string());
         }
     }
 
@@ -4634,9 +4735,10 @@ async fn start_machine_transaction(
     // is running (wait_for_ready passed), so we bypass actual_state() which
     // may falsely report "stopped" on macOS due to setsid/session-leader
     // PID visibility issues.
-    let mut info = record_to_info(&name, &record);
+    let mut info = machine_info(&name, &record).await?;
     info.state = "running".to_string();
     info.pid = pid;
+    info.workload_error = workload_error;
     Ok(Json(info))
 }
 
@@ -5849,7 +5951,7 @@ async fn boot_prepared_fork_inner(
             ))
         })?;
 
-    let mut info = record_to_info(&clone, &record);
+    let mut info = machine_info(&clone, &record).await?;
     info.state = "running".to_string();
     info.pid = pid;
     Ok(info)
@@ -5979,7 +6081,7 @@ async fn release_held(
         ))
     })?;
     debug_assert_eq!(activated, merged);
-    Ok(Json(record_to_info(&clone, &updated)))
+    Ok(Json(machine_info(&clone, &updated).await?))
 }
 
 /// Optional identity used to fence delayed cloud retries.
@@ -6061,6 +6163,7 @@ async fn saved_execution_operation(
             .get_vm(&name)
             .map_err(ApiError::database)?
             .ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
+        // Already on a blocking thread.
         Ok(Json(record_to_info(&name, &record)))
     })
     .await
@@ -6283,7 +6386,7 @@ async fn stop_machine_transaction(
         } else {
             record
         };
-        return Ok(Json(record_to_info(&name, &record)));
+        return Ok(Json(machine_info(&name, &record).await?));
     }
 
     let entry = state.get_machine(&name).ok();
@@ -6300,7 +6403,7 @@ async fn stop_machine_transaction(
     .map_err(|error| ApiError::internal(format!("task error: {error}")))?
     .map_err(ApiError::from)?;
 
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// Synchronize guest-local staged mounts without stopping the machine.
@@ -6339,12 +6442,18 @@ async fn sync_machine_transaction(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
     if record.staged_mounts.is_empty() {
-        return Ok(Json(record_to_info(&name, &record)));
+        return Ok(Json(machine_info(&name, &record).await?));
     }
     if let Some(error) = crate::staged_mount::refuse_detached_sync(&record, &name) {
         return Err(ApiError::Conflict(error.to_string()));
     }
-    if crate::agent::state_probe::resolve_state(&name, &record) != RecordState::Running {
+    let (probe_name, probe_record) = (name.clone(), record.clone());
+    let resolved = tokio::task::spawn_blocking(move || {
+        crate::agent::state_probe::resolve_state(&probe_name, &probe_record)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("task error: {error}")))?;
+    if resolved != RecordState::Running {
         return Err(ApiError::Conflict(format!(
             "machine '{name}' must be running to synchronize staged mounts"
         )));
@@ -6356,7 +6465,7 @@ async fn sync_machine_transaction(
         .map_err(|error| ApiError::internal(format!("task error: {error}")))?
         .map_err(ApiError::from)?;
 
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// `POST /drain` — explicit, control-initiated node drain (decommission).
@@ -6471,7 +6580,8 @@ pub async fn drain_machines(state: &Arc<ApiState>) -> bool {
     tag = "Machines",
     params(
         ("name" = String, Path, description = "Machine name"),
-        ("cascade" = Option<bool>, Query, description = "Also delete clones forked from this machine (fork base cannot be removed while its clones depend on it)")
+        ("cascade" = Option<bool>, Query, description = "Also delete clones forked from this machine (fork base cannot be removed while its clones depend on it)"),
+        ("force" = Option<bool>, Query, description = "Do not let a running guest hold up the delete: its staged mounts get at most 30 s to synchronize (changes not synchronized by then are lost) and it is ended without the shutdown handshake")
     ),
     responses(
         (status = 200, description = "Machine deleted", body = DeleteResponse),
@@ -6515,13 +6625,13 @@ async fn delete_machine_transaction(
             // when its fork pool is deleting its workers at the same time. That
             // clone is gone, which is what the cascade wants; failing here would
             // report the golden itself as not found and leave it half-deleted.
-            match delete_one(state.clone(), clone).await {
+            match delete_one_with(state.clone(), clone, query.force).await {
                 Ok(_) | Err(ApiError::NotFound(_)) => {}
                 Err(error) => return Err(error),
             }
         }
     }
-    delete_one(state, name).await.map(Json)
+    delete_one_with(state, name, query.force).await.map(Json)
 }
 
 /// Delete a single machine (no cascade): stop it, delete its data directory,
@@ -6532,12 +6642,22 @@ pub(crate) async fn delete_one(
     state: Arc<ApiState>,
     name: String,
 ) -> Result<DeleteResponse, ApiError> {
+    delete_one_with(state, name, false).await
+}
+
+/// [`delete_one`]; `force` keeps a running guest from holding up the delete
+/// (see `deletion::delete_machine_locked_with`).
+pub(crate) async fn delete_one_with(
+    state: Arc<ApiState>,
+    name: String,
+    force: bool,
+) -> Result<DeleteResponse, ApiError> {
     // A cleanup request may outlive its caller's deadline while waiting for a
     // branch. Keep it queued, and hold its locks through the blocking teardown.
     with_owned_operation(move |reply| async move {
         let sessions = state.exec_sessions().clone();
         let machine = name.clone();
-        let result = delete_one_transaction(state, name).await;
+        let result = delete_one_transaction(state, name, force).await;
         if result.is_ok() {
             // Its commands died with it; their ids must not be read on a
             // machine that reuses the name.
@@ -6571,6 +6691,7 @@ fn remove_machine_data_and_record(
 async fn delete_one_transaction(
     state: Arc<ApiState>,
     name: String,
+    force: bool,
 ) -> Result<DeleteResponse, ApiError> {
     let _admission = state.db().admit_machine_deletion(&name)?;
     // Hold the per-machine lifecycle lock across the whole delete so the layers
@@ -6616,20 +6737,22 @@ async fn delete_one_transaction(
     tokio::task::spawn_blocking(move || {
         if let Ok(entry) = state_delete.get_machine(&reviewed.name) {
             let entry = entry.lock();
-            crate::deletion::delete_machine_locked(
+            crate::deletion::delete_machine_locked_with(
                 state_delete.db(),
                 &reviewed,
                 Some(&entry.manager),
                 true,
                 false,
+                force,
             )?;
         } else {
-            crate::deletion::delete_machine_locked(
+            crate::deletion::delete_machine_locked_with(
                 state_delete.db(),
                 &reviewed,
                 None,
                 true,
                 false,
+                force,
             )?;
         }
         state_delete.forget_deleted_machine(&reviewed.name)?;
@@ -6845,7 +6968,7 @@ pub async fn set_machine_ports(
     .await
     .map_err(|error| ApiError::internal(format!("set ports task failed: {error}")))?
     .map_err(classify_set_ports_error)?;
-    Ok(Json(record_to_info(&name, &saved)))
+    Ok(Json(machine_info(&name, &saved).await?))
 }
 
 /// Set or clear a running machine's live CPU limit.
@@ -6889,7 +7012,7 @@ pub async fn set_machine_cpu_limit(
         crate::Error::Config { .. } => ApiError::BadRequest(error.to_string()),
         other => ApiError::from(other),
     })?;
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// A host port something else holds is `PortConflict`, which the control plane
@@ -6984,7 +7107,7 @@ pub async fn resize_machine(
         })?;
         return match record {
             crate::agent::live_resize::ResizeOutcome::Applied(record) => {
-                Ok(Json(record_to_info(&name, &record)))
+                Ok(Json(machine_info(&name, &record).await?))
             }
             crate::agent::live_resize::ResizeOutcome::Rejected {
                 operation_id,
@@ -7097,7 +7220,7 @@ pub async fn resize_machine(
             ApiError::NotFound(format!("machine '{}' disappeared during resize", name))
         })?;
 
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// Publish a stopped machine's cache disk, its base with everything the
@@ -7753,7 +7876,7 @@ async fn commit_egress_change(
         }
     };
 
-    Ok(Json(record_to_info(&name, &updated)))
+    Ok(Json(machine_info(&name, &updated).await?))
 }
 
 /// Replace a machine's egress policy, in the cloud API's shape: `blocked`,
@@ -7901,7 +8024,64 @@ pub async fn set_machine_env(
         .ok_or_else(|| {
             ApiError::NotFound(format!("machine '{}' disappeared during update", name))
         })?;
-    Ok(Json(record_to_info(&name, &updated)))
+    Ok(Json(machine_info(&name, &updated).await?))
+}
+
+/// Replace a stopped machine's extra CA roots, as `machine update
+/// --extra-ca-roots` does: they are added to its guest CA bundle and trusted by
+/// its credential interceptor from its next start. `null` removes them. A
+/// paused machine resumes with the trust it was paused with, so it is refused.
+#[utoipa::path(
+    put,
+    path = "/api/v1/machines/{name}/extra-ca-roots",
+    tag = "Machines",
+    params(
+        ("name" = String, Path, description = "Machine name")
+    ),
+    request_body = SetExtraCaRootsRequest,
+    responses(
+        (status = 200, description = "Extra CA roots replaced", body = MachineInfo),
+        (status = 400, description = "Not PEM certificates, a private key among them, or larger than 2 MiB", body = ApiErrorResponse),
+        (status = 404, description = "Machine not found", body = ApiErrorResponse),
+        (status = 409, description = "Machine is not stopped, or is paused", body = ApiErrorResponse),
+        (status = 500, description = "Update failed", body = ApiErrorResponse)
+    )
+)]
+pub async fn set_machine_extra_ca_roots(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    Json(req): Json<SetExtraCaRootsRequest>,
+) -> Result<Json<MachineInfo>, ApiError> {
+    let roots = req
+        .extra_ca_roots
+        .map(|pem| smolvm_credentials::validate_extra_roots(&pem).map_err(ApiError::BadRequest))
+        .transpose()?;
+    let lifecycle = state.lifecycle_lock(&name);
+    let _guard = lifecycle.lock_owned().await;
+    let record = state
+        .lookup_vm(&name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    if record.paused_checkpoint.is_some() {
+        return Err(ApiError::Conflict(format!(
+            "machine '{name}' is paused and resumes with the CA roots it was paused with; resume and stop it first"
+        )));
+    }
+    match record.actual_state() {
+        RecordState::Stopped | RecordState::Created => {}
+        other => {
+            return Err(ApiError::Conflict(format!(
+                "machine '{name}' must be stopped before its extra CA roots change. Current state: {other:?}"
+            )));
+        }
+    }
+    let updated = state
+        .update_vm(&name, move |r| r.extra_ca_roots = roots)
+        .await?
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("machine '{}' disappeared during update", name))
+        })?;
+    Ok(Json(machine_info(&name, &updated).await?))
 }
 
 /// Where the export subprocess writes its executable stub. `pack create -o X` derives the
@@ -8314,6 +8494,7 @@ pub(crate) fn create_spec_from_request(
         egress_rules,
         allowed_hosts,
         credentials,
+        extra_ca_roots,
         network_backend,
         guest_subnet,
         restart,
@@ -8406,6 +8587,8 @@ pub(crate) fn create_spec_from_request(
         credentials: credentials.clone(),
         // Values arrive over the API, never from this server's environment.
         credentials_supplied_only: true,
+        // PEM content in the body, never a server path: checked by `resolve`.
+        extra_ca_roots: extra_ca_roots.clone(),
         gpu: *gpu,
         nested_virt: *nested_virt,
         cuda: *cuda || *auto_graph,
@@ -9829,6 +10012,76 @@ mod tests {
         )
         .await;
         assert!(matches!(missing.unwrap_err(), ApiError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn set_extra_ca_roots_validates_and_needs_a_stopped_unpaused_machine() {
+        let (_dir, state) = setup_test_state();
+        create_test_vm(state.db(), "roots-vm", Some(20), Some(5));
+        let request = |body: serde_json::Value| -> SetExtraCaRootsRequest {
+            serde_json::from_value(body).unwrap()
+        };
+        let set = |body: serde_json::Value| {
+            set_machine_extra_ca_roots(
+                State(state.clone()),
+                Path("roots-vm".into()),
+                Json(request(body)),
+            )
+        };
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
+
+        let _ = set(serde_json::json!({ "extraCaRoots": pem }))
+            .await
+            .unwrap();
+        let saved = state.db().get_vm("roots-vm").unwrap().unwrap();
+        assert_eq!(
+            saved.extra_ca_roots,
+            Some(smolvm_credentials::validate_extra_roots(&pem).unwrap())
+        );
+
+        for bad in [
+            "garbage".to_string(),
+            format!("{pem}{}", key.serialize_pem()),
+        ] {
+            let error = set(serde_json::json!({ "extraCaRoots": bad })).await;
+            assert!(matches!(error.unwrap_err(), ApiError::BadRequest(_)));
+        }
+        assert_eq!(
+            state
+                .db()
+                .get_vm("roots-vm")
+                .unwrap()
+                .unwrap()
+                .extra_ca_roots,
+            saved.extra_ca_roots
+        );
+
+        state
+            .db()
+            .update_vm("roots-vm", |r| {
+                r.paused_checkpoint = Some("pause.smolcheckpoint".into())
+            })
+            .unwrap();
+        let paused = set(serde_json::json!({ "extraCaRoots": null })).await;
+        assert!(matches!(paused.unwrap_err(), ApiError::Conflict(_)));
+        state
+            .db()
+            .update_vm("roots-vm", |r| r.paused_checkpoint = None)
+            .unwrap();
+
+        let _ = set(serde_json::json!({ "extraCaRoots": null }))
+            .await
+            .unwrap();
+        assert!(state
+            .db()
+            .get_vm("roots-vm")
+            .unwrap()
+            .unwrap()
+            .extra_ca_roots
+            .is_none());
     }
 
     #[tokio::test]

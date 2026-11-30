@@ -905,9 +905,35 @@ fn write_endpoint(engine: &Engine, record: &ContainerRecord) -> ApiResult<()> {
         .join("ep")
         .join(format!("{}.json", &record.id[..12]));
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, smolvm_network::switch::render_endpoint_file(&members))
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| ApiError::internal(format!("write the container's switch endpoint: {e}")))
+    write_new_then_rename(
+        &tmp,
+        &path,
+        smolvm_network::switch::render_endpoint_file(&members).as_bytes(),
+    )
+    .map_err(|e| ApiError::internal(format!("write the container's switch endpoint: {e}")))
+}
+
+/// Write `bytes` to a new file at `tmp` and rename it over `path`. The
+/// temporary name is created afresh and never through a link left there, so
+/// a stale or planted entry at it is replaced, never written through.
+fn write_new_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    match std::fs::remove_file(tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(tmp)
+        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|()| std::fs::rename(tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    written
 }
 
 fn link_all(engine: &Engine, record: &ContainerRecord) {
@@ -1483,6 +1509,22 @@ async fn lock_network(engine: &Engine) -> ApiResult<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An endpoint file's temporary name planted as a link is replaced, never
+    /// written through.
+    #[test]
+    fn endpoint_files_are_never_written_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host").unwrap();
+        let tmp = dir.path().join("abc.json.tmp");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        let path = dir.path().join("abc.json");
+        write_new_then_rename(&tmp, &path, b"endpoint").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host");
+        assert_eq!(std::fs::read(&path).unwrap(), b"endpoint");
+        assert!(!tmp.exists());
+    }
 
     #[tokio::test]
     async fn transfer_owned_dependency_network_rejects_new_members_and_removal() {
