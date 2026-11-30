@@ -98,21 +98,43 @@ impl AttachedDisk {
     }
 
     /// The format to attach the disk in at boot: the one recorded when it was
-    /// attached. A disk recorded before formats were, that now reads as a qcow2
-    /// image naming a backing file, is refused: the guest may have written that
-    /// header, and opening its backing file would hand the guest a host path.
+    /// attached, never re-derived from the disk's now guest-written bytes.
+    ///
+    /// The *format* is the guest-reachable surface. A `--disk`'s bytes are the
+    /// guest's — for a raw-attached disk it writes the whole block device — so a
+    /// raw disk whose guest wrote a qcow2 header must still be attached raw;
+    /// otherwise libkrun would parse that header and open whatever it names. The
+    /// format pinned at attach ([`pin_format`]) settles that for every machine
+    /// created since formats were recorded. A record predating them ([`None`])
+    /// is the one that still re-derived the format at each start: a guest that
+    /// turned its raw disk into a qcow2 naming a host backing or external data
+    /// file got it opened on the next boot. Such a record is migrated once, here
+    /// and persisted by the start path, from what is on disk now — read without
+    /// ever following a backing — and a qcow2 that is not self-contained is
+    /// refused rather than attached.
+    ///
+    /// The *backing pointer and external-data-file flag inside a qcow2 header*
+    /// are not reachable through virtio-blk (the guest sees the image's virtual
+    /// contents, not its header), but a process with direct access to the disk
+    /// file — a compromised VMM under the per-VM uid drop, or the host user —
+    /// could rewrite them between starts. Attaching a qcow2 `--disk` already
+    /// requires it to be self-contained ([`ensure_self_contained`] at
+    /// [`validate`]), so re-verify that invariant on every start, on every
+    /// platform (`disk_grants` enforcement only covers Linux under the uid
+    /// drop), and refuse a disk that no longer holds it. A raw disk is never
+    /// parsed for a backing.
+    ///
+    /// [`pin_format`]: AttachedDisk::pin_format
+    /// [`validate`]: AttachedDisk::validate
     pub fn boot_format(&self) -> Result<DiskFormat, String> {
-        if let Some(format) = self.format {
-            return Ok(format);
+        let format = match self.format {
+            Some(format) => format,
+            None => detect_disk_format(&self.path),
+        };
+        if format == DiskFormat::Qcow2 {
+            ensure_self_contained(&self.path, "disk")?;
         }
-        let detected = detect_disk_format(&self.path);
-        if detected == DiskFormat::Qcow2 && qcow2_has_backing_file(&self.path) {
-            return Err(format!(
-                "{}: attached before smolvm recorded disk formats, and now a qcow2 image with a backing file; recreate the machine with this --disk if that is intended",
-                self.path.display()
-            ));
-        }
-        Ok(detected)
+        Ok(format)
     }
 
     /// Reject anything that cannot be attached, with the reason a caller can act
@@ -504,20 +526,6 @@ pub fn detect_disk_format(path: &std::path::Path) -> DiskFormat {
     }
 }
 
-/// Whether the qcow2 image at `path` names a backing file in its header.
-fn qcow2_has_backing_file(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    let mut header = [0u8; 20];
-    let read = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header));
-    // A header that cannot be read is treated as naming one: refuse, not guess.
-    if read.is_err() {
-        return true;
-    }
-    let offset = u64::from_be_bytes(header[8..16].try_into().unwrap());
-    let size = u32::from_be_bytes(header[16..20].try_into().unwrap());
-    offset != 0 || size != 0
-}
-
 /// Marker type for the persistent rootfs overlay disk.
 #[derive(Debug, Clone, Copy)]
 pub enum Overlay {}
@@ -832,6 +840,16 @@ mod attached_disk_tests {
         h
     }
 
+    /// A v3 qcow2 header that declares an external data file (incompat bit 2),
+    /// which libkrun would open from the name the guest left in the image.
+    fn qcow2_header_external_data() -> Vec<u8> {
+        let mut h = vec![0u8; 512];
+        h[0..4].copy_from_slice(&[0x51, 0x46, 0x49, 0xfb]);
+        h[4..8].copy_from_slice(&3u32.to_be_bytes());
+        h[72..80].copy_from_slice(&(1u64 << 2).to_be_bytes());
+        h
+    }
+
     #[test]
     fn a_disk_keeps_the_format_it_was_attached_in_after_the_guest_rewrites_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -851,19 +869,59 @@ mod attached_disk_tests {
     }
 
     #[test]
-    fn a_disk_recorded_without_a_format_is_refused_once_it_names_a_backing_file() {
+    fn a_disk_recorded_without_a_format_is_migrated_safely_and_refuses_a_forged_chain() {
         let dir = tempfile::tempdir().unwrap();
         let img = dir.path().join("legacy.img");
         // A record from before formats were recorded deserializes without one.
         let disk: AttachedDisk =
             serde_json::from_str(&format!(r#"{{"path":{:?}}}"#, img.to_string_lossy())).unwrap();
         assert_eq!(disk.format, None);
+        // Raw today -> attached raw, never parsed.
         std::fs::write(&img, vec![0u8; 4096]).unwrap();
         assert_eq!(disk.boot_format().unwrap(), DiskFormat::Raw);
+        // A self-contained qcow2 today -> attached qcow2 (keeps a genuine one working).
         std::fs::write(&img, qcow2_header("")).unwrap();
         assert_eq!(disk.boot_format().unwrap(), DiskFormat::Qcow2);
+        // The live GHSA-www4-j9gw-xgm8 vector: a guest turned its raw legacy
+        // disk into a qcow2 naming a host backing file. Re-detection would
+        // attach it and hand libkrun that host path, so it is refused.
         std::fs::write(&img, qcow2_header("/etc/shadow")).unwrap();
-        assert!(disk.boot_format().unwrap_err().contains("backing file"));
+        assert!(disk
+            .boot_format()
+            .unwrap_err()
+            .contains("names a backing file"));
+        // A guest-written external-data-file qcow2 is refused too (the gap the
+        // old legacy guard missed: it checked only the backing fields): libkrun
+        // opens the named host file as the disk's data.
+        std::fs::write(&img, qcow2_header_external_data()).unwrap();
+        assert!(disk
+            .boot_format()
+            .unwrap_err()
+            .contains("external data file"));
+    }
+
+    /// A qcow2 `--disk` keeps its pinned format, and the guest cannot change its
+    /// header through virtio-blk; but a process with direct access to the file (a
+    /// compromised VMM, or the host user) could add a backing pointer between
+    /// starts. Re-verify self-containment on every start, on every platform, so
+    /// such a disk is refused rather than followed — `disk_grants` only covers
+    /// Linux under the uid drop.
+    #[test]
+    fn a_pinned_qcow2_disk_is_refused_once_its_header_names_a_backing() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("attached.qcow2");
+        std::fs::write(&img, qcow2_header("")).unwrap();
+        let mut disk = AttachedDisk::parse(&img.to_string_lossy()).unwrap();
+        disk.pin_format();
+        assert_eq!(disk.format, Some(DiskFormat::Qcow2));
+        assert_eq!(disk.boot_format().unwrap(), DiskFormat::Qcow2);
+        // The file is rewritten out of band to name a host file as its backing.
+        std::fs::write(&img, qcow2_header("/etc/shadow")).unwrap();
+        assert_eq!(disk.format, Some(DiskFormat::Qcow2), "format stays pinned");
+        assert!(disk
+            .boot_format()
+            .unwrap_err()
+            .contains("names a backing file"));
     }
 
     #[test]

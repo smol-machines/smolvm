@@ -21,8 +21,7 @@ use crate::{Error, Result};
 use imago::file::File as ImagoFile;
 use imago::qcow2::Qcow2;
 use imago::{
-    FormatCreateBuilder, FormatDriverBuilder, Mapping, PermissiveImplicitOpenGate, Storage,
-    StorageCreateOptions, SyncFormatAccess,
+    FormatCreateBuilder, FormatDriverBuilder, Mapping, PermissiveImplicitOpenGate, SyncFormatAccess,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -56,7 +55,9 @@ struct Busy(PathBuf);
 
 impl Busy {
     fn announce(path: PathBuf) -> Result<Self> {
-        std::fs::write(&path, std::process::id().to_string())
+        // In the machine's merge directory, which its VMM may own: replaced,
+        // never written through a link left at the name.
+        crate::nofollow::replace_file(&path, std::process::id().to_string().as_bytes(), 0o644)
             .map_err(|e| compact_err("announce merge", e))?;
         Ok(Busy(path))
     }
@@ -108,11 +109,8 @@ fn lock_disk_gc(gdir: &Path, operation: libc::c_int) -> Result<Option<std::fs::F
     let parent = gdir
         .parent()
         .ok_or_else(|| compact_err("lock disk GC", "machine has no parent directory"))?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(parent.join(".disk-chain-gc.lock"))
+    // Never through a link or FIFO left at the name ([`crate::nofollow::lock_file`]).
+    let file = crate::nofollow::lock_file(&parent.join(".disk-chain-gc.lock"))
         .map_err(|error| compact_err("open disk GC lock", error))?;
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
@@ -135,10 +133,20 @@ fn compact_dir(gdir: &Path) -> PathBuf {
     gdir.join("d").join("c")
 }
 
+/// `gdir/d` and its merge directory `gdir/d/c`, made when missing and held
+/// without following a link at either ([`super::pin_machine_subdir`]).
+fn pin_merge_dir(gdir: &Path) -> Result<(crate::nofollow::PinnedDir, crate::nofollow::PinnedDir)> {
+    let disk_root = super::pin_machine_subdir(gdir, "d", true)
+        .map_err(|e| compact_err("create merge dir", e))?;
+    let merge_dir = super::pin_machine_subdir(&disk_root.path(), "c", true)
+        .map_err(|e| compact_err("create merge dir", e))?;
+    Ok((disk_root, merge_dir))
+}
+
 fn is_qcow2(path: &Path) -> Result<bool> {
     use std::io::Read;
     let mut magic = [0_u8; 4];
-    let mut file = std::fs::File::open(path).map_err(|e| compact_err("open layer", e))?;
+    let mut file = super::open_disk_header(path).map_err(|e| compact_err("open layer", e))?;
     match file.read_exact(&mut magic) {
         Ok(()) => Ok(magic == *b"QFI\xfb"),
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
@@ -161,13 +169,18 @@ fn chain(top: &Path) -> Result<Vec<PathBuf>> {
 /// nothing declares (`top` when `top_format` is `None`, or a backing its
 /// parent leaves undeclared) is probed, as imago does.
 fn chain_formats(top: &Path, top_format: Option<DiskFormat>) -> Result<Vec<(PathBuf, DiskFormat)>> {
-    if top_format != Some(DiskFormat::Raw) {
-        crate::disk_grants::report_chain(top, None, "compaction");
-    }
+    // Every layer this walk names by path is one the admission walked: a
+    // header the VMM rewrites in between cannot steer the walk elsewhere.
+    let admitted = if top_format != Some(DiskFormat::Raw) {
+        crate::disk_grants::admit_chain(top, None, "compaction")?
+    } else {
+        crate::disk_grants::Admitted::unchecked()
+    };
     let mut layers: Vec<(PathBuf, DiskFormat)> = Vec::new();
     let mut current = top
         .canonicalize()
         .map_err(|e| compact_err("resolve layer", e))?;
+    admitted.check_path(&current)?;
     let mut format = match top_format {
         Some(format) => format,
         None => probed_format(&current)?,
@@ -204,6 +217,7 @@ fn chain_formats(top: &Path, top_format: Option<DiskFormat>) -> Result<Vec<(Path
         current = next
             .canonicalize()
             .map_err(|e| compact_err("resolve backing", e))?;
+        admitted.check_path(&current)?;
         format = match declared {
             Some(format) => format,
             None => probed_format(&current)?,
@@ -329,7 +343,15 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .map_err(|e| compact_err("start runtime", e))
 }
 
+/// Open `path` read-only, through its backing chain when `with_backing`.
+/// imago opens each backing by the name its parent's header holds then, so
+/// every file it opens, `path` included, must be one a walk just admitted.
 fn open_readonly(path: &Path, with_backing: bool) -> Result<SyncFormatAccess<ImagoFile>> {
+    let admitted = if with_backing {
+        crate::disk_grants::admit_chain(path, None, "compaction")?
+    } else {
+        crate::disk_grants::admit_raw(path, None, "compaction")?
+    };
     let builder = Qcow2::<ImagoFile>::builder_path(path).data_file(None);
     let builder = if with_backing {
         builder
@@ -337,33 +359,72 @@ fn open_readonly(path: &Path, with_backing: bool) -> Result<SyncFormatAccess<Ima
         builder.backing(None)
     };
     let qcow = builder
-        .open_sync(PermissiveImplicitOpenGate::default())
+        .open_sync(admitted.gate())
         .map_err(|e| compact_err(&format!("open {}", path.display()), e))?;
     SyncFormatAccess::new(qcow).map_err(|e| compact_err("wrap layer", e))
 }
 
+/// Create `out` as a new empty qcow2 of `size` bytes, backed by `backing`
+/// when given, and return it open read-write.
+///
+/// `out` sits in a directory a machine's VMM may write, which could leave a
+/// link at the name: it is created once, never through a link
+/// ([`crate::nofollow::create_file`]), and everything after (formatting,
+/// writing, its mode and owner, the sync) uses that one descriptor.
+fn create_image(
+    out: &Path,
+    size: u64,
+    backing: Option<(&str, DiskFormat)>,
+) -> Result<std::fs::File> {
+    let file = crate::nofollow::create_file(out)
+        .map_err(|e| compact_err(&format!("create {}", out.display()), e))?;
+    let storage = writable_storage(&file, out)?;
+    runtime()?
+        .block_on(async {
+            let builder = Qcow2::<ImagoFile>::create_builder(storage).size(size);
+            match backing {
+                Some((backing, format)) => {
+                    let format = match format {
+                        DiskFormat::Qcow2 => "qcow2",
+                        DiskFormat::Raw => "raw",
+                    };
+                    builder
+                        .backing(backing.to_string(), format.to_string())
+                        .create()
+                        .await
+                }
+                None => builder.create().await,
+            }
+        })
+        .map_err(|e| compact_err(&format!("create {}", out.display()), e))?;
+    Ok(file)
+}
+
+/// `file`, the image root created at `out`, as imago storage to write.
+fn writable_storage(file: &std::fs::File, out: &Path) -> Result<ImagoFile> {
+    let clone = file
+        .try_clone()
+        .map_err(|e| compact_err("reopen created image", e))?;
+    ImagoFile::from_open_file(
+        clone,
+        imago::StorageOpenOptions::new().filename(out).write(true),
+    )
+    .map_err(|e| compact_err("reopen created image", e))
+}
+
 /// Create `out` as an empty qcow2 of `size` bytes backed by `backing`.
-fn create_overlay(out: &Path, size: u64, backing: &Path, format: DiskFormat) -> Result<()> {
-    let format = match format {
-        DiskFormat::Qcow2 => "qcow2",
-        DiskFormat::Raw => "raw",
-    };
+fn create_overlay(
+    out: &Path,
+    size: u64,
+    backing: &Path,
+    format: DiskFormat,
+) -> Result<std::fs::File> {
     let backing = backing
         .to_str()
         .ok_or_else(|| compact_err("backing path", "not UTF-8"))?;
-    runtime()?
-        .block_on(async {
-            let storage =
-                ImagoFile::create_open(StorageCreateOptions::new().filename(out).size(0)).await?;
-            Qcow2::<ImagoFile>::create_builder(storage)
-                .size(size)
-                .backing(backing.to_string(), format.to_string())
-                .create()
-                .await
-        })
-        .map_err(|e| compact_err(&format!("create {}", out.display()), e))?;
+    let file = create_image(out, size, Some((backing, format)))?;
     crate::disk_grants::record(out, Path::new(backing));
-    Ok(())
+    Ok(file)
 }
 
 /// The guest ranges a layer itself defines (data, compressed data or an explicit
@@ -396,7 +457,7 @@ fn defined_ranges(layer: &Path, size: u64, into: &mut Vec<(u64, u64)>) -> Result
 /// allocation map. A file system without one reports the whole file as data.
 fn raw_data_ranges(path: &Path, size: u64, into: &mut Vec<(u64, u64)>) -> Result<()> {
     use std::os::unix::io::AsRawFd;
-    let file = std::fs::File::open(path).map_err(|e| compact_err("open raw layer", e))?;
+    let file = super::open_disk_header(path).map_err(|e| compact_err("open raw layer", e))?;
     let fd = file.as_raw_fd();
     let end = size.min(
         file.metadata()
@@ -442,20 +503,16 @@ fn raw_data_ranges(path: &Path, size: u64, into: &mut Vec<(u64, u64)>) -> Result
 /// syncs it before relying on it surviving a crash. A publish reads the file
 /// back for its hash and upload while that sync runs, rather than after it.
 pub(crate) fn flatten_standalone(top: &Path, out: &Path, copied: &dyn Fn()) -> Result<()> {
+    flatten_standalone_file(top, out, copied).map(drop)
+}
+
+/// [`flatten_standalone`], returning `out` open read-write.
+fn flatten_standalone_file(top: &Path, out: &Path, copied: &dyn Fn()) -> Result<std::fs::File> {
     let ChainData { view, size, ranges } = chain_data(top)?;
-    runtime()?
-        .block_on(async {
-            let storage =
-                ImagoFile::create_open(StorageCreateOptions::new().filename(out).size(0)).await?;
-            Qcow2::<ImagoFile>::create_builder(storage)
-                .size(size)
-                .create()
-                .await
-        })
-        .map_err(|e| compact_err(&format!("create {}", out.display()), e))?;
+    let file = create_image(out, size, None)?;
     drop(view);
     let result = (|| {
-        let qcow = Qcow2::<ImagoFile>::builder_path(out)
+        let qcow = Qcow2::<ImagoFile>::builder(writable_storage(&file, out)?)
             .data_file(None)
             .backing(None)
             .write(true)
@@ -478,7 +535,7 @@ pub(crate) fn flatten_standalone(top: &Path, out: &Path, copied: &dyn Fn()) -> R
     if result.is_err() {
         let _ = std::fs::remove_file(out);
     }
-    result
+    result.map(|()| file)
 }
 
 /// Read `ranges` of `top`'s chain in [`COPY_CHUNK`] chunks with
@@ -582,11 +639,8 @@ pub(crate) fn flatten_to_raw(top: &Path, out: &Path) -> Result<()> {
     use std::os::unix::fs::FileExt;
     let ChainData { view, size, ranges } = chain_data(top)?;
     let result = (|| {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(out)
+        // a new file, never one a link left at the name points to
+        let file = crate::nofollow::create_file(out)
             .map_err(|e| compact_err(&format!("create {}", out.display()), e))?;
         file.set_len(size)
             .map_err(|e| compact_err("size raw image", e))?;
@@ -629,7 +683,18 @@ fn coalesce(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 /// Write `out`, backed by `new_backing`, so it reads exactly as `top` does,
 /// given that `new_backing` reads exactly as `stop` (a layer in `top`'s chain).
 /// Only the ranges the layers above `stop` define are copied.
-pub(super) fn merge_onto(top: &Path, stop: &Path, new_backing: &Path, out: &Path) -> Result<()> {
+#[cfg(test)]
+fn merge_onto(top: &Path, stop: &Path, new_backing: &Path, out: &Path) -> Result<()> {
+    merge_onto_file(top, stop, new_backing, out).map(drop)
+}
+
+/// [`merge_onto`], returning `out` open read-write.
+fn merge_onto_file(
+    top: &Path,
+    stop: &Path,
+    new_backing: &Path,
+    out: &Path,
+) -> Result<std::fs::File> {
     let formats = chain_formats(top, None)?;
     let layers: Vec<PathBuf> = formats.iter().map(|(layer, _)| layer.clone()).collect();
     // The new backing's format is the one the chain declares for it; only a
@@ -655,9 +720,9 @@ pub(super) fn merge_onto(top: &Path, stop: &Path, new_backing: &Path, out: &Path
     for layer in &layers[..above] {
         defined_ranges(layer, size, &mut ranges)?;
     }
-    create_overlay(out, size, new_backing, backing_format)?;
+    let file = create_overlay(out, size, new_backing, backing_format)?;
     let result = (|| {
-        let qcow = Qcow2::<ImagoFile>::builder_path(out)
+        let qcow = Qcow2::<ImagoFile>::builder(writable_storage(&file, out)?)
             .data_file(None)
             .write(true)
             .open_sync(PermissiveImplicitOpenGate::default())
@@ -689,7 +754,22 @@ pub(super) fn merge_onto(top: &Path, stop: &Path, new_backing: &Path, out: &Path
     if result.is_err() {
         let _ = std::fs::remove_file(out);
     }
-    result
+    result.map(|()| file)
+}
+
+/// Give `file`, a layer root just wrote, the mode bits of `like` (never its
+/// set-id or sticky bits) and the owner `owner`, by descriptor: never by a
+/// path a link could redirect to a host file.
+fn hand_over_layer(file: &std::fs::File, mode: u32, owner: (u32, u32)) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+        .map_err(|e| compact_err("copy mode", e))?;
+    let current = file.metadata().map_err(|e| compact_err("stat layer", e))?;
+    if (current.uid(), current.gid()) != owner {
+        std::os::unix::fs::fchown(file, Some(owner.0), Some(owner.1))
+            .map_err(|e| compact_err("hand layer to its owner", e))?;
+    }
+    Ok(())
 }
 
 /// The immutable layer to flatten in `live`'s chain and the layer it is flattened
@@ -893,23 +973,28 @@ fn build_clone_base_copy(gdir: &Path, id: &str, base: &Path, copy: &Path) -> Res
     if copy.is_file() {
         return Ok(());
     }
-    let dir = compact_dir(gdir);
-    std::fs::create_dir_all(&dir).map_err(|e| compact_err("create merge dir", e))?;
+    // `d` and `d/c` are held without following a link at either: the
+    // source's VMM owns its directory and could swap one for a link to a host
+    // directory before root writes, chmods or renames in it.
+    let (disk_root, merge_dir) = pin_merge_dir(gdir)?;
+    let dir = merge_dir.path().to_path_buf();
     // A branch's VMM runs as the source's user, not the service's: it must be
     // able to reach the copy whatever the service's umask.
     {
         use std::os::unix::fs::PermissionsExt;
-        for traversed in [gdir.join("d"), dir.clone()] {
-            let mode = std::fs::metadata(&traversed)
+        for traversed in [&disk_root, &merge_dir] {
+            let traversed = traversed
+                .open()
+                .map_err(|e| compact_err("open merge dir", e))?;
+            let mode = traversed
+                .metadata()
                 .map_err(|e| compact_err("stat merge dir", e))?
                 .permissions()
                 .mode();
             if mode & 0o111 != 0o111 {
-                std::fs::set_permissions(
-                    &traversed,
-                    std::fs::Permissions::from_mode((mode | 0o711) & 0o7777),
-                )
-                .map_err(|e| compact_err("open merge dir to branches", e))?;
+                traversed
+                    .set_permissions(std::fs::Permissions::from_mode((mode | 0o711) & 0o777))
+                    .map_err(|e| compact_err("open merge dir to branches", e))?;
             }
         }
     }
@@ -923,23 +1008,16 @@ fn build_clone_base_copy(gdir: &Path, id: &str, base: &Path, copy: &Path) -> Res
     let depth = layers.len() - 1;
     let floor = kept_floor(id, &layers);
     let result = (|| -> Result<()> {
-        match &floor {
-            Some(floor) => merge_onto(base, floor, floor, &partial)?,
-            None => flatten_standalone(base, &partial, &|| {})?,
-        }
+        let file = match &floor {
+            Some(floor) => merge_onto_file(base, floor, floor, &partial)?,
+            None => flatten_standalone_file(base, &partial, &|| {})?,
+        };
         let meta = std::fs::metadata(base).map_err(|e| compact_err("stat clone base", e))?;
-        std::fs::set_permissions(&partial, meta.permissions())
-            .map_err(|e| compact_err("copy mode", e))?;
         {
             use std::os::unix::fs::MetadataExt;
-            let current = std::fs::metadata(&partial).map_err(|e| compact_err("stat copy", e))?;
-            if (current.uid(), current.gid()) != (meta.uid(), meta.gid()) {
-                std::os::unix::fs::chown(&partial, Some(meta.uid()), Some(meta.gid()))
-                    .map_err(|e| compact_err("hand clone base to its owner", e))?;
-            }
+            hand_over_layer(&file, meta.mode(), (meta.uid(), meta.gid()))?;
         }
-        std::fs::File::open(&partial)
-            .and_then(|file| file.sync_all())
+        file.sync_all()
             .map_err(|e| compact_err("sync clone base", e))?;
         // The copy stands for the file it was named after; a base that changed
         // while it was read (it never should) is not what the name promises.
@@ -949,8 +1027,14 @@ fn build_clone_base_copy(gdir: &Path, id: &str, base: &Path, copy: &Path) -> Res
                 format!("{} changed while it was copied", base.display()),
             ));
         }
-        std::fs::rename(&partial, copy).map_err(|e| compact_err("publish clone base", e))?;
-        std::fs::File::open(&dir)
+        let copy_name = copy
+            .file_name()
+            .ok_or_else(|| compact_err("publish clone base", "copy has no name"))?;
+        // into the held merge directory, never one a link swapped in names
+        std::fs::rename(&partial, dir.join(copy_name))
+            .map_err(|e| compact_err("publish clone base", e))?;
+        merge_dir
+            .open()
             .and_then(|d| d.sync_all())
             .map_err(|e| compact_err("sync merge dir", e))
     })();
@@ -993,8 +1077,8 @@ fn flatten_in_place(
     if root.is_some_and(|root| layers.get(1).is_some_and(|backing| backing == root)) {
         return Ok(());
     }
-    let dir = compact_dir(&owner);
-    std::fs::create_dir_all(&dir).map_err(|e| compact_err("create merge dir", e))?;
+    let (_disk_root, merge_dir) = pin_merge_dir(&owner)?;
+    let dir = merge_dir.path().to_path_buf();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1011,30 +1095,21 @@ fn flatten_in_place(
         std::process::id(),
     ));
     let result = (|| -> Result<()> {
-        match root {
-            Some(root) => merge_onto(target, root, root, &partial)?,
-            None => flatten_standalone(target, &partial, &|| {})?,
-        }
+        let file = match root {
+            Some(root) => merge_onto_file(target, root, root, &partial)?,
+            None => flatten_standalone_file(target, &partial, &|| {})?,
+        };
         let meta = std::fs::metadata(target).map_err(|e| compact_err("stat target", e))?;
-        std::fs::set_permissions(&partial, meta.permissions())
-            .map_err(|e| compact_err("copy mode", e))?;
-        #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let vm_ids = vm_ids.filter(|_| gdir.canonicalize().ok().as_ref() == Some(&owner));
-            if let Some((uid, gid)) = vm_ids.or(Some((meta.uid(), meta.gid()))) {
-                let current =
-                    std::fs::metadata(&partial).map_err(|e| compact_err("stat flat", e))?;
-                if (current.uid(), current.gid()) != (uid, gid) {
-                    std::os::unix::fs::chown(&partial, Some(uid), Some(gid))
-                        .map_err(|e| compact_err("hand flat layer to its owner", e))?;
-                }
-            }
+            hand_over_layer(
+                &file,
+                meta.mode(),
+                vm_ids.unwrap_or((meta.uid(), meta.gid())),
+            )?;
         }
-        #[cfg(not(unix))]
-        let _ = vm_ids;
-        std::fs::File::open(&partial)
-            .and_then(|file| file.sync_all())
+        file.sync_all()
             .map_err(|error| compact_err("sync flat layer and metadata", error))?;
         #[cfg(test)]
         pause_publication_for_qa(gdir, "before-rename");
@@ -1105,14 +1180,19 @@ fn reachable_layers(machine_dirs: &[PathBuf]) -> Option<HashSet<PathBuf>> {
                 }
             }
         }
-        let Ok(snapshots) = std::fs::read_dir(dir.join("s")) else {
+        // listed and read without following a link the machine left on the way
+        let Ok(snapshots) = super::list_snapshot_dirs(&dir.join("s")) else {
             continue;
         };
-        for snapshot in snapshots.flatten() {
-            let Ok(listing) = std::fs::read_to_string(snapshot.path().join("generation-disks.tsv"))
-            else {
+        for snapshot in snapshots {
+            let Ok(listing) = super::read_snapshot_file(
+                &snapshot,
+                "generation-disks.tsv",
+                super::MAX_GENERATION_MANIFEST_BYTES,
+            ) else {
                 continue;
             };
+            let listing = String::from_utf8_lossy(&listing);
             for line in listing.lines() {
                 let mut fields = line.split('\t').skip(1);
                 if let Some(base) = fields.next() {
@@ -1130,7 +1210,8 @@ fn reachable_layers(machine_dirs: &[PathBuf]) -> Option<HashSet<PathBuf>> {
 
 /// Whether a merge for this source is running here or, judging by a fresh partial
 /// file, in another process. A partial older than [`STALE_PARTIAL`] is removed.
-fn merge_in_progress(gdir_d: &Path) -> bool {
+/// `gdir_d` is the source's real `d` path, `disk_root` that directory held.
+fn merge_in_progress(gdir_d: &Path, disk_root: Option<&crate::nofollow::PinnedDir>) -> bool {
     {
         let guard = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         if guard
@@ -1140,38 +1221,41 @@ fn merge_in_progress(gdir_d: &Path) -> bool {
             return true;
         }
     }
-    let Ok(entries) = std::fs::read_dir(gdir_d.join("c")) else {
+    let Some(Ok(merge_dir)) = disk_root.map(|disk_root| disk_root.pin("c", false)) else {
+        return false;
+    };
+    let Ok(entries) = merge_dir.list() else {
         return false;
     };
     let mut running = false;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path.to_string_lossy();
+    for name in entries {
         if !name.ends_with(".partial") && !name.ends_with(".busy") {
             continue;
         }
         if name.ends_with(".busy") {
-            let dead = std::fs::read_to_string(&path)
+            // read no-follow and capped: the VMM may own this directory
+            let dead = merge_dir
+                .read(&name, 32)
                 .ok()
-                .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+                .and_then(|pid| String::from_utf8(pid).ok())
+                .and_then(|pid| pid.trim().parse::<libc::pid_t>().ok())
                 .filter(|pid| *pid > 0)
                 .is_some_and(|pid| {
                     (unsafe { libc::kill(pid, 0) }) == -1
                         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
                 });
             if dead {
-                let _ = std::fs::remove_file(&path);
+                let _ = merge_dir.remove(&name);
                 continue;
             }
         }
-        let age = entry
-            .metadata()
+        let age = std::fs::symlink_metadata(merge_dir.join(&name))
             .and_then(|m| m.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok());
         match age {
             Some(age) if age > STALE_PARTIAL => {
-                let _ = std::fs::remove_file(&path);
+                let _ = merge_dir.remove(&name);
             }
             _ => running = true,
         }
@@ -1185,11 +1269,20 @@ fn merge_in_progress(gdir_d: &Path) -> bool {
 /// while reachability is scanned. Ancestor compaction can only shorten existing
 /// paths, so scanning before taking the GC lock conservatively keeps extra layers
 /// without blocking other machines' compactions during the scan.
+///
+/// `gdir/d` belongs to the machine's VMM uid, which could swap it (or a
+/// generation in it) for a link to another machine's directory: it is held
+/// without following a link and walked by descriptor, so only files really in
+/// it are ever removed, and each is matched by its real path, `gdir`'s real
+/// path joined with the names walked.
 pub(super) fn collect_unreachable_layers(gdir: &Path, machine_dirs: &[PathBuf]) -> Result<usize> {
-    let Ok(gdir_d) = gdir.join("d").canonicalize() else {
+    let Ok(disk_root) = crate::nofollow::pin_dir(gdir, &["d"], false) else {
         return Ok(0);
     };
-    if merge_in_progress(&gdir_d) {
+    let Ok(gdir_d) = gdir.canonicalize().map(|gdir| gdir.join("d")) else {
+        return Ok(0);
+    };
+    if merge_in_progress(&gdir_d, Some(&disk_root)) {
         return Ok(0);
     }
     let Some(reachable) = reachable_layers(machine_dirs) else {
@@ -1199,34 +1292,40 @@ pub(super) fn collect_unreachable_layers(gdir: &Path, machine_dirs: &[PathBuf]) 
     let Some(_gc_guard) = lock_disk_gc(gdir, libc::LOCK_EX | libc::LOCK_NB)? else {
         return Ok(0);
     };
-    if merge_in_progress(&gdir_d) {
+    if merge_in_progress(&gdir_d, Some(&disk_root)) {
         return Ok(0);
     }
     // A merge marker left by an earlier release names a merge nothing adopts
     // any more; drop it so the merged file goes once no chain reaches it.
-    if let Ok(entries) = std::fs::read_dir(gdir_d.join("c")) {
-        for entry in entries.flatten() {
-            if entry.path().extension().and_then(|e| e.to_str()) == Some("ready") {
-                let _ = std::fs::remove_file(entry.path());
+    if let Ok(merge_dir) = disk_root.pin("c", false) {
+        for name in merge_dir.list().unwrap_or_default() {
+            if Path::new(&name).extension().and_then(|e| e.to_str()) == Some("ready") {
+                let _ = merge_dir.remove(&name);
             }
         }
     }
     let mut removed = 0;
-    let entries = std::fs::read_dir(&gdir_d).map_err(|e| compact_err("list layers", e))?;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
+    let entries = disk_root
+        .list()
+        .map_err(|e| compact_err("list layers", e))?;
+    for name in entries {
+        if !disk_root.is_dir(&name) {
             continue;
         }
-        let is_compact = dir.file_name().is_some_and(|n| n == "c");
-        let is_generation = super::snapshot_generation_id(&dir).is_some();
+        let real = gdir_d.join(&name);
+        let is_compact = name == "c";
+        let is_generation = super::snapshot_generation_id(&real).is_some();
         if !is_compact && !is_generation {
             continue;
         }
-        removed += remove_unreachable_files(&dir, &reachable, is_compact)?;
+        let Ok(dir) = disk_root.pin(&name, false) else {
+            continue;
+        };
+        removed += remove_unreachable_files(&dir, &real, &reachable, is_compact)?;
+        drop(dir);
         if is_generation {
             // Only succeeds once nothing in it is reachable.
-            let _ = std::fs::remove_dir(&dir);
+            let _ = std::fs::remove_dir(disk_root.join(&name));
         }
     }
     if removed > 0 {
@@ -1235,32 +1334,34 @@ pub(super) fn collect_unreachable_layers(gdir: &Path, machine_dirs: &[PathBuf]) 
     Ok(removed)
 }
 
+/// Remove the files in `dir` (held; its real path `real`) and below that no
+/// chain reaches, walking by descriptor without following a link.
 fn remove_unreachable_files(
-    dir: &Path,
+    dir: &crate::nofollow::PinnedDir,
+    real: &Path,
     reachable: &HashSet<PathBuf>,
     layers_only: bool,
 ) -> Result<usize> {
     let mut removed = 0;
-    let entries = std::fs::read_dir(dir).map_err(|e| compact_err("list layer dir", e))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            removed += remove_unreachable_files(&path, reachable, layers_only)?;
-            let _ = std::fs::remove_dir(&path);
+    let entries = dir.list().map_err(|e| compact_err("list layer dir", e))?;
+    for name in entries {
+        let path = real.join(&name);
+        if dir.is_dir(&name) {
+            if let Ok(child) = dir.pin(&name, false) {
+                removed += remove_unreachable_files(&child, &path, reachable, layers_only)?;
+            }
+            let _ = std::fs::remove_dir(dir.join(&name));
             continue;
         }
         // In the merge directory only finished layers go; markers and partials stay.
         if layers_only && path.extension().and_then(|e| e.to_str()) != Some("qcow2") {
             continue;
         }
-        let canonical = path
-            .canonicalize()
-            .map_err(|e| compact_err("resolve layer", e))?;
-        if !reachable.contains(&canonical) {
-            std::fs::remove_file(&path).map_err(|e| compact_err("remove layer", e))?;
+        // A link is not a layer: what it names is never matched or removed, the
+        // link itself goes like any unreachable name.
+        if !reachable.contains(&path) {
+            dir.remove(&name)
+                .map_err(|e| compact_err("remove layer", e))?;
             removed += 1;
         }
     }
@@ -1271,10 +1372,77 @@ fn remove_unreachable_files(
 mod tests {
     use super::*;
 
+    /// Collection never goes through a machine's `d`, or a generation in it,
+    /// swapped for a link to another machine's directory: nothing there is
+    /// removed, however unreachable it looks.
+    #[test]
+    fn collection_never_follows_a_linked_disk_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(other.join("d/c")).unwrap();
+        std::fs::create_dir_all(other.join("d/0123abcd")).unwrap();
+        std::fs::write(other.join("d/c/storage.1.qcow2"), b"x").unwrap();
+        std::fs::write(other.join("d/0123abcd/storage.base.qcow2"), b"x").unwrap();
+        let machine = temp.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        std::os::unix::fs::symlink(other.join("d"), machine.join("d")).unwrap();
+        assert_eq!(collect_unreachable_layers(&machine, &[]).unwrap(), 0);
+
+        std::fs::remove_file(machine.join("d")).unwrap();
+        std::fs::create_dir(machine.join("d")).unwrap();
+        std::os::unix::fs::symlink(other.join("d/0123abcd"), machine.join("d/0123abcd")).unwrap();
+        std::os::unix::fs::symlink(other.join("d/c"), machine.join("d/c")).unwrap();
+        assert_eq!(collect_unreachable_layers(&machine, &[]).unwrap(), 0);
+        assert!(other.join("d/c/storage.1.qcow2").exists());
+        assert!(other.join("d/0123abcd/storage.base.qcow2").exists());
+
+        // a real generation of its own is still collected
+        std::fs::create_dir(machine.join("d/89abcdef")).unwrap();
+        std::fs::write(machine.join("d/89abcdef/storage.base.qcow2"), b"x").unwrap();
+        assert_eq!(collect_unreachable_layers(&machine, &[]).unwrap(), 1);
+        assert!(!machine.join("d/89abcdef").exists());
+    }
+
+    /// A layer root writes is created as a new file: a link left at its name
+    /// is replaced, never written, chmodded or chowned through.
+    #[test]
+    fn a_link_at_a_new_layers_name_is_never_written_through() {
+        let temp = tempfile::tempdir().unwrap();
+        let victim = temp.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let out = temp.path().join("layer.flatten.partial");
+        std::os::unix::fs::symlink(&victim, &out).unwrap();
+        let file = create_image(&out, 1 << 20, None).unwrap();
+        hand_over_layer(&file, 0o4755, {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata().unwrap();
+            (meta.uid(), meta.gid())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        let meta = std::fs::symlink_metadata(&out).unwrap();
+        assert!(meta.is_file());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            meta.permissions().mode() & 0o7777,
+            0o755,
+            "no set-id bit copied"
+        );
+        assert!(is_qcow2(&out).unwrap());
+    }
+
+    /// [`merge_in_progress`] of the `d` directory at `d`, held when it exists.
+    fn merge_in_progress_path(d: &Path) -> bool {
+        let pinned = d
+            .parent()
+            .and_then(|parent| crate::nofollow::pin_dir(parent, &["d"], false).ok());
+        merge_in_progress(d, pinned.as_ref())
+    }
+
     /// Tests build their chains from host-written layers, whose format the
     /// probe reads correctly.
     fn create_overlay(out: &Path, size: u64, backing: &Path) -> Result<()> {
-        super::create_overlay(out, size, backing, probed_format(backing)?)
+        super::create_overlay(out, size, backing, probed_format(backing)?).map(drop)
     }
 
     /// A guest owns its raw disk's bytes and can make them a qcow2 header
@@ -1582,6 +1750,46 @@ mod tests {
         assert_eq!(std::fs::read(&out).unwrap(), read_all(top));
     }
 
+    /// A flatten (compaction, `pack create --from-vm`) writes what it reads to a
+    /// file others read, so a chain naming a backing root did not attach, or
+    /// one renamed after the walk, is refused; one its machine owns is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_flatten_reads_only_a_chain_root_attached() {
+        let passwd = Path::new("/etc/passwd");
+        if unsafe { libc::geteuid() } == 0 || !passwd.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let grants = dir.path().join("grants");
+        let (_, layers) = layered(dir.path(), 2);
+        let top = layers.last().unwrap();
+        let evil = dir.path().join("evil.qcow2");
+        super::create_overlay(&evil, SIZE, passwd, DiskFormat::Raw).unwrap();
+
+        crate::disk_grants::enforce_on_this_thread(Some(grants));
+        let kept = flatten_to_raw(top, &dir.path().join("kept.raw"));
+        let refused = flatten_to_raw(&evil, &dir.path().join("refused.raw"));
+        let admitted = crate::disk_grants::admit_chain(top, None, "test").unwrap();
+        crate::portable_checkpoint::rewrite_qcow2_backing(top, passwd.to_str().unwrap()).unwrap();
+        let swapped = Qcow2::<ImagoFile>::builder_path(top)
+            .data_file(None)
+            .open_sync(admitted.gate())
+            .err()
+            .map(|error| error.to_string());
+        crate::disk_grants::enforce_on_this_thread(None);
+
+        kept.unwrap();
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("did not attach"), "{error}");
+        assert!(!dir.path().join("refused.raw").exists());
+        let swapped = swapped.expect("a backing renamed after the walk was opened");
+        assert!(
+            swapped.contains("not a file of the disk chain"),
+            "{swapped}"
+        );
+    }
+
     /// A publish flattens with many readers at once: the result must read exactly
     /// as the chain across every reader's share, chunk boundaries and all-zero
     /// spans, and stand alone.
@@ -1701,7 +1909,7 @@ mod tests {
         let mut existing_bytes = vec![0_u8; SIZE as usize];
         existing_reader.read(&mut existing_bytes, 0).unwrap();
         assert_eq!(existing_bytes, parent_expected);
-        assert!(!merge_in_progress(&parent.join("d")));
+        assert!(!merge_in_progress_path(&parent.join("d")));
     }
 
     #[test]
@@ -2501,7 +2709,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("a contended claim returns instead of deadlocking");
         assert!(refused, "the running merge keeps the disk");
-        assert!(merge_in_progress(Path::new("/claim-test/d")));
+        assert!(merge_in_progress_path(Path::new("/claim-test/d")));
         drop(first);
         assert!(
             Claim::take(key).is_some(),
@@ -2566,7 +2774,7 @@ mod tests {
         assert!(worker.finish().success());
         assert_eq!(read_all(&live), before);
         assert_eq!(super::super::qcow2_backing_depth(&live).unwrap(), depth);
-        assert!(!merge_in_progress(&source.join("d")));
+        assert!(!merge_in_progress_path(&source.join("d")));
         for generation in std::fs::read_dir(source.join("d")).unwrap().flatten() {
             for entry in std::fs::read_dir(generation.path()).unwrap().flatten() {
                 assert!(!entry.file_name().to_string_lossy().ends_with(".partial"));
@@ -2600,7 +2808,7 @@ mod tests {
         );
         worker.0.kill().unwrap();
         assert!(!worker.finish().success());
-        assert!(!merge_in_progress(&source.join("d")));
+        assert!(!merge_in_progress_path(&source.join("d")));
         assert!(!source.join("d/c/qa.busy").exists());
         compact_if_near_limit(&source, None).unwrap();
         assert_eq!(read_all(&live), before);
@@ -2700,7 +2908,7 @@ mod tests {
                 phase == "before-rename"
             );
             assert_eq!(read_all(&live), before);
-            assert!(!merge_in_progress(&source.join("d")));
+            assert!(!merge_in_progress_path(&source.join("d")));
             let machines = [source.clone(), child.clone()];
             collect_unreachable_layers(&source, &machines).unwrap();
             compact_if_near_limit(&child, None).unwrap();

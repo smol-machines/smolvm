@@ -680,6 +680,8 @@ pub fn record_env_with_secrets(
         &record.credential_placeholders,
         &record.secret_refs,
         &record.credential_withheld_variables,
+        record.extra_ca_roots.is_some(),
+        &record.env,
     );
     env.extend(crate::secrets::expose_into_env(
         crate::secrets::resolve_refs_to_env(&refs, crate::secrets::ResolutionScope::RecordReplay)?,

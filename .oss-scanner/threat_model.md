@@ -49,7 +49,8 @@ Treat these as attacker-controlled:
   third party and must not read, write or execute anything on the host outside its
   extraction root.
 - **Requests to the local HTTP API** (`src/api/`, `smolvm serve start`). The server has no
-  authentication by design and listens on a Unix socket or loopback; the caller is trusted
+  authentication by design and listens on a Unix socket or loopback; it refuses any other
+  address unless mutual TLS is configured or `--insecure-no-auth` is passed. The caller is trusted
   to run machines but is treated as *untrusted for anything beyond that*: request bodies
   may carry no resolvable secret reference (`from_env`, `from_file`), may not mount the
   protected host trees, and may not enable nested virtualization unless the server was
@@ -150,7 +151,8 @@ finding against the defaults weighs more than one that needs a capability forwar
 Not vulnerabilities: anything that presupposes a compromised host or a hostile local user on
 the host; anything reached only through a capability the user forwarded and behaving as
 documented (`--volume`, `--ssh-agent`, `--net`, published ports, `--mount-socket`); guest
-behaviour with no host effect; the API having no authentication; release archives being
+behaviour with no host effect; the API having no authentication on a Unix socket, on loopback or
+under `--insecure-no-auth`; release archives being
 unsigned (documented). A guest escape in libkrun, libkrunfw or the guest kernel belongs
 upstream unless it is in one of our `patches/`.
 

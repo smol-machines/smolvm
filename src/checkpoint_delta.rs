@@ -111,16 +111,19 @@ pub fn capture(
         _ => None,
     };
     let started = std::time::Instant::now();
-    let export = store::export_chunked(&output, base.as_deref(), artifact, |manifest| {
-        if let Some(checkpoint) = manifest.checkpoint.as_mut() {
-            checkpoint.version = if checkpoint.base.is_some() {
-                crate::portable_checkpoint::DELTA_FORMAT_VERSION
-            } else {
-                crate::portable_checkpoint::HISTORY_FORMAT_VERSION
-            };
-        }
-    })
-    .map_err(io("export checkpoint"))?;
+    // Published unsynced: the caller syncs it off the request with
+    // `checkpoint_durability::begin` before anything relies on it across a crash.
+    let export =
+        store::export_chunked_deferred_sync(&output, base.as_deref(), artifact, |manifest| {
+            if let Some(checkpoint) = manifest.checkpoint.as_mut() {
+                checkpoint.version = if checkpoint.base.is_some() {
+                    crate::portable_checkpoint::DELTA_FORMAT_VERSION
+                } else {
+                    crate::portable_checkpoint::HISTORY_FORMAT_VERSION
+                };
+            }
+        })
+        .map_err(io("export checkpoint"))?;
     let export_elapsed = started.elapsed();
     tracing::info!(
         machine = name,
@@ -146,6 +149,24 @@ pub fn capture(
 }
 
 /// The stored directory of checkpoint `id` on this node, if it is complete.
+/// Wait while this node streams checkpoint `id` into its store, so a delta of
+/// it finds it complete. Returns at once when no import of it is running, and
+/// gives up after a while: the delta is then refused as if the base were absent.
+#[cfg(unix)]
+fn wait_for_import(store: &Path, id: &str) {
+    let Ok(Some(record)) = store::find_lineage(store, id) else {
+        return;
+    };
+    let directory = PathBuf::from(record.path);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+    while store::is_importing(&directory)
+        && !directory.join(store::IMPORT_FAILED).exists()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 fn held_checkpoint(store: &Path, id: &str) -> Result<Option<PathBuf>> {
     let Some(record) = store::find_lineage(store, id).map_err(io("read checkpoint lineage"))?
     else {
@@ -285,6 +306,16 @@ pub struct Imported {
 /// base must already be held here with the exact index digest it names;
 /// otherwise this fails with a conflict naming the base to import first.
 pub fn import(artifact: &Path) -> Result<Option<Imported>> {
+    import_with(artifact, false)
+}
+
+/// [`import`]; with `streamed`, under lazy restores, return once the file's
+/// resume inputs are in and import the rest in the background. Only a restore
+/// streams: an import on its own is asked for so the checkpoint is held here,
+/// as a later delta's base, and must be complete when it returns.
+fn import_with(artifact: &Path, streamed: bool) -> Result<Option<Imported>> {
+    #[cfg(not(unix))]
+    let _ = streamed;
     let footer = smolvm_pack::packer::read_footer_from_sidecar(artifact)
         .map_err(|e| Error::agent("read checkpoint footer", e.to_string()))?;
     let manifest = smolvm_pack::packer::read_manifest_from_sidecar(artifact)
@@ -327,6 +358,9 @@ pub fn import(artifact: &Path) -> Result<Option<Imported>> {
         Some(base) => {
             _base_pin = crate::checkpoint_retention::pin(&store, &base.id)
                 .map_err(io("pin base checkpoint"))?;
+            // A base a restore here is still streaming in is held once it is in.
+            #[cfg(unix)]
+            wait_for_import(&store, &base.id);
             let Some(directory) = held_checkpoint(&store, &base.id)? else {
                 return Err(Error::agent_conflict(
                     "restore checkpoint",
@@ -350,6 +384,12 @@ pub fn import(artifact: &Path) -> Result<Option<Imported>> {
         }
         None => None,
     };
+    // A restore serving its disks lazily goes on once the file's resume
+    // inputs are in; the disks keep arriving behind it.
+    #[cfg(unix)]
+    if streamed && crate::lazy_disk::enabled() {
+        return import_streamed(artifact, &footer, checkpoint, id, &store, pin, base).map(Some);
+    }
     let staging_root = store.join("staging");
     std::fs::create_dir_all(&staging_root).map_err(io("create checkpoint staging"))?;
     let staging = tempfile::Builder::new()
@@ -420,6 +460,376 @@ pub fn import(artifact: &Path) -> Result<Option<Imported>> {
     }))
 }
 
+/// Where a streamed import records which file it reads until it is complete,
+/// so a restart can finish it.
+#[cfg(unix)]
+fn import_source(store: &Path, id: &str) -> PathBuf {
+    store.join("staging").join(format!("{id}.import-source"))
+}
+
+/// The identity a recorded import source must still have to be read again.
+/// Not ctime: a restore verifying the same file must not see it change, so
+/// the import records its path instead of linking it.
+#[cfg(unix)]
+fn source_identity(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(
+        "{} {} {} {} {}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec()
+    )
+}
+
+/// Record `artifact` as the source of import `id`; `None` if it cannot be.
+#[cfg(unix)]
+fn record_import_source(store: &Path, id: &str, artifact: &Path) -> Option<PathBuf> {
+    let artifact = std::path::absolute(artifact).ok()?;
+    let identity = source_identity(&std::fs::metadata(&artifact).ok()?);
+    let record = import_source(store, id);
+    let tmp = record.with_extension("import-source.tmp");
+    std::fs::create_dir_all(store.join("staging")).ok()?;
+    let mut body = identity.into_bytes();
+    body.push(b'\n');
+    body.extend_from_slice(artifact.as_os_str().as_encoded_bytes());
+    std::fs::write(&tmp, body).ok()?;
+    std::fs::rename(&tmp, &record).ok()?;
+    Some(record)
+}
+
+/// The file `record` names, if it is still the one the import was reading.
+#[cfg(unix)]
+fn recorded_import_source(record: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let body = std::fs::read(record).ok()?;
+    let newline = body.iter().position(|b| *b == b'\n')?;
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&body[newline + 1..]));
+    let metadata = std::fs::metadata(&path).ok()?;
+    (metadata.is_file() && source_identity(&metadata).as_bytes() == &body[..newline])
+        .then_some(path)
+}
+
+/// Where a streamed import keeps the file it reads once the request that
+/// received it is done with it.
+#[cfg(unix)]
+fn kept_import_source(store: &Path, id: &str) -> PathBuf {
+    store.join("staging").join(format!("{id}.import-file"))
+}
+
+/// A streamed import still reading a file, by that file's path.
+#[cfg(unix)]
+struct Reading {
+    store: PathBuf,
+    id: String,
+    kept: bool,
+}
+
+#[cfg(unix)]
+static READING: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Reading>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(unix)]
+fn reading() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<PathBuf, Reading>> {
+    READING.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Called with checkpoint links locked, just before a request removes
+/// `artifact`: if a streamed import is still reading it, keep a link to it
+/// where a restart finds it. Linking only then leaves the inode untouched
+/// while the request verifies it.
+#[cfg(unix)]
+pub fn keep_import_source(artifact: &Path) {
+    let Ok(artifact) = std::path::absolute(artifact) else {
+        return;
+    };
+    let mut reading = reading();
+    let Some(entry) = reading.get_mut(&artifact).filter(|entry| !entry.kept) else {
+        return;
+    };
+    let kept = kept_import_source(&entry.store, &entry.id);
+    let _ = std::fs::remove_file(&kept);
+    if std::fs::hard_link(&artifact, &kept).is_ok()
+        && record_import_source(&entry.store, &entry.id, &kept).is_some()
+    {
+        entry.kept = true;
+    } else {
+        let _ = std::fs::remove_file(&kept);
+    }
+}
+
+/// A streamed import's claim on its source, given up when it is dropped.
+#[cfg(unix)]
+struct ImportSource {
+    artifact: Option<PathBuf>,
+    store: PathBuf,
+    id: String,
+}
+
+#[cfg(unix)]
+impl ImportSource {
+    fn claim(store: &Path, id: &str, artifact: &Path) -> Self {
+        let artifact = std::path::absolute(artifact).ok();
+        if let Some(artifact) = &artifact {
+            reading().insert(
+                artifact.clone(),
+                Reading {
+                    store: store.to_path_buf(),
+                    id: id.to_owned(),
+                    kept: false,
+                },
+            );
+            record_import_source(store, id, artifact);
+        }
+        Self {
+            artifact,
+            store: store.to_path_buf(),
+            id: id.to_owned(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ImportSource {
+    fn drop(&mut self) {
+        crate::api::handlers::machines::with_checkpoint_links_locked(|| {
+            if let Some(artifact) = &self.artifact {
+                reading().remove(artifact);
+            }
+            let _ = std::fs::remove_file(kept_import_source(&self.store, &self.id));
+        });
+        let _ = std::fs::remove_file(import_source(&self.store, &self.id));
+    }
+}
+
+/// Finish, in the background, every checkpoint a previous process was still
+/// streaming in when it stopped, from the file it kept; mark failed any it
+/// cannot, so lazily restored disks waiting on it stop waiting. Called once
+/// at serve start, before any import of this process begins.
+#[cfg(unix)]
+pub fn resume_interrupted_imports() {
+    let store = node_store();
+    let Ok(entries) = std::fs::read_dir(published_dir(&store)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let directory = entry.path();
+        if !store::is_importing(&directory) || directory.join(store::IMPORT_FAILED).exists() {
+            continue;
+        }
+        let id = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".checkpoint"))
+            .map(str::to_owned);
+        let record = id.as_deref().map(|id| import_source(&store, id));
+        let source = record.as_deref().and_then(recorded_import_source);
+        match (id, source) {
+            (Some(id), Some(source)) => {
+                tracing::warn!(directory = %directory.display(), "resuming a checkpoint import a restart interrupted");
+                let store = store.clone();
+                std::thread::spawn(move || resume_import(&store, &id, &directory, &source));
+            }
+            (id, _) => match std::fs::write(directory.join(store::IMPORT_FAILED), b"1\n") {
+                Ok(()) => {
+                    if let Some(id) = id {
+                        drop(ImportSource {
+                            artifact: None,
+                            store: store.clone(),
+                            id,
+                        });
+                    }
+                    tracing::warn!(
+                        directory = %directory.display(),
+                        "a checkpoint import was interrupted by a restart and cannot be resumed; marked failed"
+                    )
+                }
+                Err(error) => tracing::warn!(
+                    directory = %directory.display(),
+                    %error,
+                    "could not mark an interrupted checkpoint import failed"
+                ),
+            },
+        }
+    }
+}
+
+#[cfg(unix)]
+fn resume_import(store: &Path, id: &str, directory: &Path, source: &Path) {
+    let started = std::time::Instant::now();
+    let _pin = crate::checkpoint_retention::pin(store, id);
+    let result = (|| -> std::io::Result<()> {
+        let footer = smolvm_pack::packer::read_footer_from_sidecar(source)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let payload = std::io::Read::take(std::fs::File::open(source)?, footer.assets_size);
+        store::resume_streamed(payload, directory)?;
+        store::adopt_objects(store, directory)?;
+        Ok(())
+    })();
+    drop(ImportSource {
+        artifact: None,
+        store: store.to_path_buf(),
+        id: id.to_owned(),
+    });
+    match result {
+        Ok(()) => tracing::info!(
+            %id,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "interrupted checkpoint import finished"
+        ),
+        Err(error) => tracing::error!(%id, %error, "interrupted checkpoint import failed"),
+    }
+}
+
+/// [`import`] that publishes the checkpoint as its objects arrive and returns
+/// once everything but its storage and overlay disks is in. The rest is
+/// unpacked in the background; a lazily restored disk waits for each object
+/// it needs. If the rest fails, the checkpoint is marked so and its readers
+/// stop waiting.
+#[cfg(unix)]
+fn import_streamed(
+    artifact: &Path,
+    footer: &smolvm_pack::format::PackFooter,
+    checkpoint: &smolvm_pack::format::PortableCheckpointManifest,
+    id: String,
+    store: &Path,
+    pin: Option<std::sync::Arc<crate::checkpoint_retention::Pin>>,
+    base: Option<(String, PathBuf)>,
+) -> Result<Imported> {
+    use std::io::Read;
+    let published = published_dir(store);
+    std::fs::create_dir_all(&published).map_err(io("create checkpoint store"))?;
+    let directory = published.join(format!("{id}.checkpoint"));
+    if directory.exists() {
+        // Not held, so an earlier import of it stopped short. Readers of a
+        // failed import already stopped waiting on it.
+        if store::is_importing(&directory) && !directory.join(store::IMPORT_FAILED).exists() {
+            return Err(Error::agent_conflict(
+                "restore checkpoint",
+                format!("checkpoint {id} is still being imported here; retry"),
+            ));
+        }
+        let stale = store.join("staging").join(format!(
+            ".stale-{id}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(store.join("staging")).map_err(io("create checkpoint staging"))?;
+        std::fs::rename(&directory, &stale).map_err(io("move aside an unfinished import"))?;
+        let _ = std::fs::remove_dir_all(&stale);
+    }
+    let payload = std::fs::File::open(artifact)
+        .map_err(io("open checkpoint"))?
+        .take(footer.assets_size);
+    // Which file it is, until every object is in, so a restart of this
+    // process finishes the import instead of leaving machines without disks.
+    let source = ImportSource::claim(store, &id, artifact);
+    let lineage = checkpoint.lineage.clone().expect("checked by import");
+    let base_id = base.as_ref().map(|(id, _)| id.clone());
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    let started = std::time::Instant::now();
+    let tail = {
+        let (directory, store, id, pin) = (
+            directory.clone(),
+            store.to_path_buf(),
+            id.clone(),
+            pin.clone(),
+        );
+        std::thread::Builder::new()
+            .name("checkpoint-import".into())
+            .spawn(move || -> Result<usize> {
+                // Held until every object is in, so retention leaves it be.
+                let _pin = pin;
+                let _source = source;
+                let mut base_objects = 0;
+                store::unpack_streamed(
+                    payload,
+                    &directory,
+                    &|path| !store::is_served_disk(path),
+                    |directory| {
+                        let indexed_id = store::read_manifest(directory)?
+                            .checkpoint
+                            .and_then(|checkpoint| checkpoint.lineage)
+                            .map(|lineage| lineage.id);
+                        if indexed_id.as_deref() != Some(id.as_str()) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "the checkpoint's index names a different checkpoint id than its manifest",
+                            ));
+                        }
+                        if let Some((_, base)) = &base {
+                            base_objects = store::link_from_base(directory, base)?;
+                        }
+                        store::record_lineage(
+                            &store,
+                            &store::LineageRecord {
+                                id: id.clone(),
+                                parent: lineage.parent.clone(),
+                                machine: lineage.machine.clone(),
+                                created_at: lineage.created_at.clone(),
+                                path: directory.to_string_lossy().into_owned(),
+                            },
+                        )
+                    },
+                    || {
+                        let _ = ready_tx.send(());
+                    },
+                )
+                .map_err(io("unpack checkpoint"))?;
+                store::adopt_objects(&store, &directory).map_err(io("adopt checkpoint objects"))?;
+                Ok(base_objects)
+            })
+            .map_err(io("start checkpoint import"))?
+    };
+    // The sender drops when the import ends, so a failure before the resume
+    // inputs are in surfaces here instead of waiting forever.
+    if ready_rx.recv().is_err() {
+        return match tail.join() {
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(_)) => Err(Error::agent(
+                "restore checkpoint",
+                "import ended before it was ready",
+            )),
+            Err(_) => Err(Error::agent(
+                "restore checkpoint",
+                "checkpoint import panicked",
+            )),
+        };
+    }
+    let ready_ms = started.elapsed().as_millis() as u64;
+    {
+        let (id, directory) = (id.clone(), directory.clone());
+        std::thread::spawn(move || match tail.join() {
+            Ok(Ok(base_objects)) => tracing::info!(
+                %id,
+                ready_ms,
+                complete_ms = started.elapsed().as_millis() as u64,
+                base_objects,
+                "chunked checkpoint import finished"
+            ),
+            Ok(Err(error)) => tracing::error!(
+                %id,
+                directory = %directory.display(),
+                %error,
+                "chunked checkpoint import failed after its machine was released"
+            ),
+            Err(_) => tracing::error!(%id, "chunked checkpoint import panicked"),
+        });
+    }
+    tracing::info!(%id, ready_ms, "chunked checkpoint ready to restore");
+    Ok(Imported {
+        pin,
+        id,
+        directory,
+        base: base_id,
+        already_held: false,
+        ..Default::default()
+    })
+}
+
 /// `Some` once `shared` is extracted: the tree for a chunked `artifact`, or
 /// `None` inside for a classic one, which takes the ordinary path.
 fn already_prepared(artifact: &Path, shared: &Path) -> Result<Option<Option<PathBuf>>> {
@@ -482,6 +892,15 @@ fn lock_shared_extraction(shared: &Path) -> Result<std::fs::File> {
 /// extraction directory its footer names, reusing the closest held base's
 /// materialization. Returns `None` for classic files.
 pub fn prepare_restore(artifact: &Path) -> Result<Option<PathBuf>> {
+    prepare_restore_with_digest(artifact, None)
+}
+
+/// [`prepare_restore`] given the SHA-256 the service took of `artifact` as it
+/// received it, so recording the tree's identity does not read it again.
+pub fn prepare_restore_with_digest(
+    artifact: &Path,
+    mut digest: Option<smolvm_pack::extract::ArtifactDigestProof>,
+) -> Result<Option<PathBuf>> {
     let footer = smolvm_pack::packer::read_footer_from_sidecar(artifact)
         .map_err(|e| Error::agent("read checkpoint footer", e.to_string()))?;
     let shared_root = crate::agent::shared_pack_cache_root();
@@ -499,7 +918,7 @@ pub fn prepare_restore(artifact: &Path) -> Result<Option<PathBuf>> {
         return Ok(prepared);
     }
     let started = std::time::Instant::now();
-    let Some(imported) = import(artifact)? else {
+    let Some(imported) = import_with(artifact, true)? else {
         return Ok(None);
     };
     let import_ms = started.elapsed().as_millis() as u64;
@@ -550,9 +969,6 @@ pub fn prepare_restore(artifact: &Path) -> Result<Option<PathBuf>> {
     ));
     let _ = std::fs::remove_dir_all(&partial);
     let started = std::time::Instant::now();
-    // RAM written below reaches the disk later, as for a deferred extraction.
-    smolvm_pack::extract::mark_unsynced(&smolvm_pack::extract::unsynced_marker_path(&shared))
-        .map_err(io("mark checkpoint memory unsynced"))?;
     // Lazy restores serve the machine's disks from the store as the guest
     // reads them, so the tree leaves them out.
     #[cfg(unix)]
@@ -560,9 +976,28 @@ pub fn prepare_restore(artifact: &Path) -> Result<Option<PathBuf>> {
     #[cfg(not(unix))]
     let lazy = false;
     #[cfg(unix)]
-    let skip = |path: &str| lazy && crate::lazy_disk::is_lazy_asset(path);
+    let skip = |path: &str| lazy && crate::lazy_disk::left_out_of_tree(path);
     #[cfg(not(unix))]
     let skip = |_: &str| false;
+    // RAM written below reaches the disk later, as for a deferred extraction.
+    // A tree that leaves RAM out has none to write back; marking it would make
+    // the write-back fail and the tree count as unextracted.
+    // Only Linux defers the write-back (it needs the host's boot id to tell a
+    // later boot that the RAM may be lost); elsewhere the RAM is flushed before
+    // the tree is published.
+    let ram_in_tree = !skip("checkpoint/memory.bin");
+    let defer_ram_sync = ram_in_tree && cfg!(target_os = "linux");
+    let unsynced = smolvm_pack::extract::unsynced_marker_path(&shared);
+    if defer_ram_sync {
+        smolvm_pack::extract::mark_unsynced(&unsynced)
+            .map_err(io("mark checkpoint memory unsynced"))?;
+    } else if let Err(error) = std::fs::remove_file(&unsynced) {
+        // One left by an earlier tree for this key would send this one to
+        // a write-back of RAM it does not hold.
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(io("clear checkpoint memory unsynced")(error));
+        }
+    }
     let materialized = store::materialize_over_except(
         &imported.directory,
         &partial,
@@ -602,6 +1037,14 @@ pub fn prepare_restore(artifact: &Path) -> Result<Option<PathBuf>> {
         let _ = std::fs::remove_dir_all(&partial);
         io("mark materialized checkpoint")(error)
     })?;
+    if ram_in_tree && !defer_ram_sync {
+        let flushed = std::fs::File::open(partial.join("checkpoint/memory.bin"))
+            .and_then(|memory| memory.sync_all());
+        if let Err(error) = flushed {
+            let _ = std::fs::remove_dir_all(&partial);
+            return Err(io("write checkpoint memory")(error));
+        }
+    }
     smolvm_pack::extract::mark_extracted(&partial).map_err(io("mark checkpoint extracted"))?;
     #[cfg(unix)]
     {
@@ -612,7 +1055,12 @@ pub fn prepare_restore(artifact: &Path) -> Result<Option<PathBuf>> {
     // refused after this returns. Record whose payload the entry holds before
     // it can be found, so another artifact with the same key is refused
     // rather than served this tree.
-    smolvm_pack::extract::record_shared_artifact_sha256(artifact, &shared).map_err(|error| {
+    smolvm_pack::extract::record_shared_artifact_sha256_observed(
+        artifact,
+        &shared,
+        digest.as_mut(),
+    )
+    .map_err(|error| {
         let _ = std::fs::remove_dir_all(&partial);
         io("record materialized checkpoint")(error)
     })?;
@@ -620,6 +1068,28 @@ pub fn prepare_restore(artifact: &Path) -> Result<Option<PathBuf>> {
         Ok(()) => {}
         Err(_) if smolvm_pack::extract::is_extracted(&shared) => {
             let _ = std::fs::remove_dir_all(&partial);
+        }
+        // An earlier tree for this key that no longer counts as extracted (its
+        // RAM write-back failed: "extracted again on next use"). Machines hold
+        // their own links to what they use from it, so replace it.
+        Err(error) if shared.is_dir() => {
+            let stale = shared_root.join(format!(
+                ".{:08x}-stale-{}",
+                footer.checksum,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&stale);
+            let replaced =
+                std::fs::rename(&shared, &stale).and_then(|()| std::fs::rename(&partial, &shared));
+            if let Err(retry) = replaced {
+                let _ = std::fs::remove_dir_all(&partial);
+                return Err(io("publish materialized checkpoint")(std::io::Error::new(
+                    retry.kind(),
+                    format!("{error}; replacing the stale tree: {retry}"),
+                )));
+            }
+            tracing::warn!(tree = %shared.display(), "replaced a restore tree that was to be extracted again");
+            let _ = std::fs::remove_dir_all(&stale);
         }
         Err(error) => {
             let _ = std::fs::remove_dir_all(&partial);
@@ -662,6 +1132,110 @@ pub fn prepare_restore(artifact: &Path) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A restore verifies the artifact while it is being imported, so the
+    /// import's claim on it must not change the inode; once the request lets
+    /// go, a kept link must survive it for a restart, and the import's end
+    /// must clean up both.
+    #[cfg(unix)]
+    #[test]
+    fn an_import_keeps_its_source_only_once_the_request_lets_go() {
+        use std::os::unix::fs::MetadataExt;
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        let root = tempfile::TempDir::new().unwrap();
+        let store = root.path().join("store");
+        let artifact = root.path().join("upload.smolcheckpoint");
+        std::fs::write(&artifact, b"payload").unwrap();
+        let inode = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.ino(), m.ctime(), m.ctime_nsec(), m.nlink())
+        };
+        let before = inode(&artifact);
+        let source = ImportSource::claim(&store, ID, &artifact);
+        let record = import_source(&store, ID);
+        assert_eq!(
+            inode(&artifact),
+            before,
+            "claiming the source changed its inode"
+        );
+        assert_eq!(
+            recorded_import_source(&record).as_deref(),
+            Some(artifact.as_path())
+        );
+
+        // The request is done with the upload: the import keeps it.
+        keep_import_source(&artifact);
+        std::fs::remove_file(&artifact).unwrap();
+        let kept = kept_import_source(&store, ID);
+        assert_eq!(
+            recorded_import_source(&record).as_deref(),
+            Some(kept.as_path())
+        );
+        assert_eq!(std::fs::read(&kept).unwrap(), b"payload");
+
+        drop(source);
+        assert!(
+            !kept.exists() && !record.exists(),
+            "the import left its source behind"
+        );
+        // A request ending after the import must not keep anything.
+        std::fs::write(&artifact, b"payload").unwrap();
+        keep_import_source(&artifact);
+        assert!(!kept.exists());
+    }
+
+    /// A different file at the recorded path is not the one being imported.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_import_source_is_not_resumed_from() {
+        const ID: &str = "fedcba9876543210fedcba9876543210";
+        let root = tempfile::TempDir::new().unwrap();
+        let store = root.path().join("store");
+        let artifact = root.path().join("upload.smolcheckpoint");
+        std::fs::write(&artifact, b"payload").unwrap();
+        let record = record_import_source(&store, ID, &artifact).unwrap();
+        std::fs::remove_file(&artifact).unwrap();
+        std::fs::write(&artifact, b"another payload").unwrap();
+        assert_eq!(recorded_import_source(&record), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_delta_waits_for_its_base_to_finish_streaming_in() {
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        let root = tempfile::TempDir::new().unwrap();
+        let store = root.path().join("store");
+        let directory = store.join("published").join(format!("{ID}.checkpoint"));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(store::IMPORTING), b"1\n").unwrap();
+        store::record_lineage(
+            &store,
+            &store::LineageRecord {
+                id: ID.into(),
+                parent: None,
+                machine: "m".into(),
+                created_at: "t".into(),
+                path: directory.to_string_lossy().into_owned(),
+            },
+        )
+        .unwrap();
+        let marker = directory.join(store::IMPORTING);
+        let finishes = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::remove_file(marker).unwrap();
+        });
+        let started = std::time::Instant::now();
+        wait_for_import(&store, ID);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+        finishes.join().unwrap();
+
+        // A failed import is not waited for.
+        std::fs::write(directory.join(store::IMPORTING), b"1\n").unwrap();
+        std::fs::write(directory.join(store::IMPORT_FAILED), b"1\n").unwrap();
+        let started = std::time::Instant::now();
+        wait_for_import(&store, ID);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
 
     #[test]
     fn a_held_checkpoint_stands_in_only_for_the_same_index() {

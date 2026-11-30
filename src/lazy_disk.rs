@@ -23,7 +23,11 @@
 //! stored checkpoint a machine's lazy disks read is recorded in the store,
 //! root-only ([`record`]): the launcher mounts only that checkpoint for the
 //! VMM, [`settle`] fills only from it, and retention keeps it while the
-//! machine still has lazy disks ([`kept_checkpoints`]).
+//! machine still has lazy disks ([`kept_checkpoints`]). Nor are its names:
+//! root opens every file there without following a link at the name, writes
+//! only new files, and fills only a disk that is a regular file of the
+//! directory's owner, so a VMM that swaps one for a link gets nothing written
+//! anywhere else.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -57,6 +61,34 @@ pub fn enable() {
 /// Whether restores serve their disks lazily.
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+static MEMORY_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Also rebuild restored RAM lazily from now on (`serve start --lazy-ram`).
+pub fn enable_memory() {
+    MEMORY_ENABLED.store(true, Ordering::Relaxed);
+}
+
+/// RAM image path within a checkpoint, as its index names it.
+pub const MEMORY_ASSET: &str = "checkpoint/memory.bin";
+/// Descriptor libkrun reads from a restore directory instead of the RAM image.
+pub const MEMORY_DESCRIPTOR: &str = "memory.bin.lazy";
+
+/// Whether restores also rebuild guest RAM lazily from the store: asked for,
+/// and only where the boot can hand the VMM a kernel-fault userfaultfd it
+/// opened as root, the same hosts that restore RAM as a read-only input.
+///
+/// Off unless asked for. Lazily rebuilt RAM lives in a memfd per machine,
+/// which the host cannot evict, while an ordinary restore maps one RAM image
+/// that every restore of the checkpoint shares and the page cache can drop:
+/// four restores of one checkpoint hold four copies, enough to run a host out
+/// of memory where the ordinary restore fits.
+pub fn memory_enabled() -> bool {
+    enabled()
+        && MEMORY_ENABLED.load(Ordering::Relaxed)
+        && cfg!(target_os = "linux")
+        && crate::process::vm_uid_drop_active()
 }
 
 /// `DISK.lazydisk`, read by libkrun. Fields libkrun does not know are refused
@@ -105,6 +137,82 @@ pub const TREE_WITHOUT_DISKS: &str = ".lazy-disks-left-out";
 /// cache disk is rebased onto this host's base at install, so it is not.
 pub fn is_lazy_asset(path: &str) -> bool {
     path.starts_with("checkpoint/disks/storage/") || path.starts_with("checkpoint/disks/overlay/")
+}
+
+/// Whether a lazy restore's shared extraction leaves `path` out: its lazy
+/// disks, and its RAM where [`memory_enabled`].
+pub fn left_out_of_tree(path: &str) -> bool {
+    is_lazy_asset(path) || (path == MEMORY_ASSET && memory_enabled())
+}
+
+/// Write the descriptor that makes the restore in `restore_dir` rebuild its
+/// RAM from file `file` of the stored checkpoint at `stored`.
+pub fn write_memory_descriptor(stored: &Path, file: &str, restore_dir: &Path) -> io::Result<()> {
+    let descriptor = serde_json::json!({
+        "version": 1,
+        "index": stored.join("checkpoint.json"),
+        "file": file,
+        "objects": stored.join("objects"),
+    });
+    crate::nofollow::replace_file(
+        &restore_dir.join(MEMORY_DESCRIPTOR),
+        &serde_json::to_vec(&descriptor)?,
+        0o644,
+    )
+}
+
+/// Whether the restore in `restore_dir` rebuilds its RAM lazily.
+pub fn has_lazy_memory(restore_dir: &Path) -> bool {
+    pin_restore_dir(restore_dir).is_ok_and(|dir| dir.is_file(MEMORY_DESCRIPTOR))
+}
+
+/// A restore directory (in the machine's directory, which the machine's own
+/// user controls under per-VM uid isolation), held open with its own name not
+/// followed if it is a link: what is written in it lands there, whatever its
+/// path is swapped for meanwhile ([`crate::nofollow::PinnedDir`]).
+fn pin_restore_dir(restore_dir: &Path) -> io::Result<crate::nofollow::PinnedDir> {
+    match (
+        restore_dir.parent(),
+        restore_dir.file_name().and_then(|name| name.to_str()),
+    ) {
+        (Some(parent), Some(name)) => crate::nofollow::pin_dir(parent, &[name], false),
+        _ => crate::nofollow::pin_dir(restore_dir, &[], false),
+    }
+}
+
+/// Turn a lazy-RAM restore into an ordinary one by writing its RAM image
+/// from the store: for a boot that cannot fault it in (not branchable).
+/// `checkpoint` must be the machine's recorded one ([`trusted_checkpoint`]);
+/// the descriptor is the VM's to write and is not believed.
+///
+/// The image is created in the held restore directory, never through a link,
+/// and handed to `owner` (the VM's uid, which opens it after dropping to it)
+/// by its descriptor before it is renamed into place.
+pub fn materialize_memory(
+    checkpoint: &Path,
+    restore_dir: &Path,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    const PARTIAL: &str = ".memory.bin.partial";
+    let dir = pin_restore_dir(restore_dir)?;
+    dir.remove(PARTIAL)?;
+    let chunked = ChunkedFile::open(checkpoint, MEMORY_ASSET)?;
+    {
+        use std::os::unix::fs::FileExt;
+        let file = dir.create_new(PARTIAL, 0o600)?;
+        file.set_len(chunked.size())?;
+        for chunk in 0..chunked.chunks() {
+            if let Some(bytes) = read_arriving(&chunked, chunk, checkpoint)? {
+                file.write_all_at(&bytes, chunk as u64 * ChunkedFile::chunk_size())?;
+            }
+        }
+        file.sync_all()?;
+        if let Some((uid, gid)) = owner {
+            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
+        }
+    }
+    dir.rename(PARTIAL, "memory.bin")?;
+    dir.remove(MEMORY_DESCRIPTOR)
 }
 
 /// The stored checkpoint shared extraction `tree` was materialized from.
@@ -162,7 +270,9 @@ pub fn record(store: &Path, machine: &Path, checkpoint: &Path) -> io::Result<()>
 /// The stored checkpoint machine directory `machine`'s lazy disks may read,
 /// when it has lazy disks and a record of it.
 pub fn trusted_checkpoint(store: &Path, machine: &Path) -> Option<PathBuf> {
-    if lazy_disks(machine).ok()?.is_empty() {
+    if lazy_disks(machine).ok()?.is_empty()
+        && !has_lazy_memory(&machine.join(crate::portable_checkpoint::INSTALLED_DIR))
+    {
         return None;
     }
     let record: Record =
@@ -238,27 +348,68 @@ pub fn publish(stored: &Path, file: &str, staged: &Path, disk: &Path) -> io::Res
         cache: disk.to_path_buf(),
         fill: true,
     };
-    let path = descriptor_path(disk);
-    let partial = suffixed(&path, ".partial");
-    std::fs::write(&partial, serde_json::to_vec(&descriptor)?)?;
-    std::fs::rename(&partial, &path)
+    crate::nofollow::replace_file(
+        &descriptor_path(disk),
+        &serde_json::to_vec(&descriptor)?,
+        0o644,
+    )
 }
 
+/// Largest descriptor or presence record read: a presence record holds a
+/// byte per chunk, and no disk has 2^24 of them.
+const MAX_RECORD: u64 = 1 << 24;
+
+/// Replace the presence record at `path`. Its directory may be the VMM's, so
+/// the record is written as a new file and renamed over the name, which
+/// replaces a link there rather than writing through it.
 fn write_present(path: &Path, present: &[u8]) -> io::Result<()> {
-    let partial = suffixed(path, ".partial");
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&partial)?;
-        file.write_all(present)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&partial, path)
+    crate::nofollow::replace_file(path, present, 0o644)
+}
+
+fn read_present(disk: &Path) -> io::Result<Vec<u8>> {
+    crate::nofollow::read_file(&present_path(disk), MAX_RECORD)
 }
 
 fn read_descriptor(disk: &Path) -> io::Result<Descriptor> {
     let path = descriptor_path(disk);
-    serde_json::from_slice(&std::fs::read(&path)?)
+    serde_json::from_slice(&crate::nofollow::read_file(&path, MAX_RECORD)?)
         .map_err(|error| invalid(format!("{}: {error}", path.display())))
+}
+
+/// Open `disk` to fill it. Root fills disks in a machine's directory, whose
+/// VMM could have swapped the disk for a link, or a hard link, to any host
+/// file. So the disk must be a regular file at its own name, owned by the
+/// directory's owner, or by this process with no other name (a disk root
+/// staged that the machine never ran on).
+fn open_disk_to_fill(disk: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let refuse = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} {why}; refusing to fill it", disk.display()),
+        )
+    };
+    let file = match crate::nofollow::open_file(disk, true) {
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(refuse("is a symbolic link"));
+        }
+        other => other?,
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(refuse("is not a regular file"));
+    }
+    let directory_owner = disk
+        .parent()
+        .and_then(|dir| std::fs::symlink_metadata(dir).ok())
+        .map(|dir| dir.uid());
+    let me = unsafe { libc::geteuid() };
+    let owned =
+        Some(metadata.uid()) == directory_owner || (metadata.uid() == me && metadata.nlink() == 1);
+    if !owned {
+        return Err(refuse("is not a file of its machine"));
+    }
+    Ok(file)
 }
 
 /// The stored checkpoint a descriptor names.
@@ -313,7 +464,15 @@ fn settle_in(store: &Path, dir: &Path) -> crate::Result<()> {
     })?;
     for disk in disks {
         let started = Instant::now();
-        let lock = std::fs::File::open(descriptor_path(&disk)).map_err(failed)?;
+        let lock = crate::nofollow::open_file(&descriptor_path(&disk), false)
+            .and_then(|lock| {
+                if lock.metadata()?.is_file() {
+                    Ok(lock)
+                } else {
+                    Err(invalid("lazy disk descriptor is not a regular file"))
+                }
+            })
+            .map_err(failed)?;
         let served = match lock.try_lock() {
             Ok(()) => false,
             Err(std::fs::TryLockError::WouldBlock) => true,
@@ -376,7 +535,7 @@ fn wait_filled(checkpoint: &Path, disk: &Path, timeout: Duration) -> io::Result<
     let chunks = chunked_file(checkpoint, disk)?.chunks();
     let deadline = Instant::now() + timeout;
     loop {
-        if std::fs::read(present_path(disk)).is_ok_and(|p| all_present(&p, chunks)) {
+        if read_present(disk).is_ok_and(|p| all_present(&p, chunks)) {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -389,23 +548,51 @@ fn wait_filled(checkpoint: &Path, disk: &Path, timeout: Duration) -> io::Result<
     }
 }
 
+/// How long a chunk of a checkpoint still being imported is waited for.
+const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Chunk `index` of `chunked`, waiting for it while `checkpoint` is still
+/// being imported. An import that failed will not bring it.
+fn read_arriving(
+    chunked: &ChunkedFile,
+    index: usize,
+    checkpoint: &Path,
+) -> io::Result<Option<Vec<u8>>> {
+    let deadline = Instant::now() + ARRIVAL_TIMEOUT;
+    loop {
+        match chunked.read(index) {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && crate::checkpoint_store::is_importing(checkpoint)
+                    && !checkpoint
+                        .join(crate::checkpoint_store::IMPORT_FAILED)
+                        .exists()
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Fill every chunk of `disk` its presence record lacks, from the store. No
 /// VMM may have the disk open, one would hold chunks it has not recorded yet:
 /// the caller holds the descriptor's lock exclusively.
 fn fill(checkpoint: &Path, disk: &Path) -> io::Result<()> {
     let chunked = chunked_file(checkpoint, disk)?;
-    let present = std::fs::read(present_path(disk))?;
+    let present = read_present(disk)?;
+    let file = open_disk_to_fill(disk)?;
     // A record that does not describe this file could claim chunks the file
     // lacks, or lose ones the guest wrote: neither can be repaired here.
     // A qcow2 layer the guest wrote may have grown past the checkpoint's
     // bytes; those are its own and are kept.
-    if present.len() != chunked.chunks() || std::fs::metadata(disk)?.len() < chunked.size() {
+    if present.len() != chunked.chunks() || file.metadata()?.len() < chunked.size() {
         return Err(invalid("lazy disk presence record does not match the disk"));
     }
     if all_present(&present, chunked.chunks()) {
         return Ok(());
     }
-    let file = std::fs::OpenOptions::new().write(true).open(disk)?;
     let missing: Vec<usize> = (0..chunked.chunks())
         .filter(|&i| present[i] != 1 && !chunked.is_zero(i))
         .collect();
@@ -420,7 +607,7 @@ fn fill(checkpoint: &Path, disk: &Path) -> io::Result<()> {
                         let Some(&chunk) = missing.get(at) else {
                             return Ok(());
                         };
-                        if let Some(bytes) = chunked.read(chunk)? {
+                        if let Some(bytes) = read_arriving(&chunked, chunk, checkpoint)? {
                             file.write_all_at(&bytes, chunk as u64 * ChunkedFile::chunk_size())?;
                         }
                     }
@@ -568,6 +755,155 @@ mod tests {
         let filled = std::fs::read(&m.disk).unwrap();
         assert_eq!(&filled[..data.len()], &data[..]);
         assert_eq!(&filled[5 * MIB..], b"grown");
+    }
+
+    /// Take chunk 1's object out of `stored`, as if still on its way, and mark
+    /// the checkpoint as being imported.
+    fn hold_back_chunk_one(stored: &Path) -> (PathBuf, PathBuf) {
+        let chunked = ChunkedFile::open(stored, FILE).unwrap();
+        assert!(!chunked.is_zero(1));
+        let index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(stored.join("checkpoint.json")).unwrap())
+                .unwrap();
+        let hash = index["files"][0]["chunks"][1].as_str().unwrap().to_string();
+        let object = stored.join("objects").join(&hash);
+        let held = stored.join("held-object");
+        std::fs::rename(&object, &held).unwrap();
+        std::fs::write(stored.join(crate::checkpoint_store::IMPORTING), b"1\n").unwrap();
+        (object, held)
+    }
+
+    #[test]
+    fn filling_waits_for_a_chunk_still_being_imported() {
+        let data = pattern(3 * MIB);
+        let m = lazy_machine(&data);
+        let (object, held) = hold_back_chunk_one(&m.stored);
+        let arrives = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::rename(held, object).unwrap();
+        });
+        settle_in(&m.store, &m.machine).unwrap();
+        arrives.join().unwrap();
+        assert_eq!(std::fs::read(&m.disk).unwrap(), data);
+    }
+
+    #[test]
+    fn filling_stops_at_once_when_the_import_failed() {
+        let m = lazy_machine(&pattern(3 * MIB));
+        hold_back_chunk_one(&m.stored);
+        std::fs::write(
+            m.stored.join(crate::checkpoint_store::IMPORT_FAILED),
+            b"1\n",
+        )
+        .unwrap();
+        let started = Instant::now();
+        assert!(settle_in(&m.store, &m.machine).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(is_lazy(&m.disk));
+    }
+
+    #[test]
+    fn lazy_ram_is_described_and_can_be_written_out_instead() {
+        let root = tempfile::TempDir::new().unwrap();
+        let store = root.path().join("store");
+        let data = pattern(3 * MIB);
+        let stored = store.join(PUBLISHED).join("vm-m.checkpoint");
+        std::fs::create_dir_all(&stored).unwrap();
+        std::fs::create_dir_all(store.join("cache")).unwrap();
+        let mut writer =
+            crate::checkpoint_store::Writer::new(&store.join("cache"), &stored).unwrap();
+        let file = writer
+            .ingest(MEMORY_ASSET, data.len() as u64, 0o600, &mut &*data)
+            .unwrap();
+        let manifest = smolvm_pack::format::PackManifest::new(
+            "vm://test".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        writer.finish(&stored, manifest, vec![file]).unwrap();
+        let restore = root.path().join("restore");
+        std::fs::create_dir(&restore).unwrap();
+
+        write_memory_descriptor(&stored, MEMORY_ASSET, &restore).unwrap();
+        assert!(has_lazy_memory(&restore));
+        let descriptor: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(restore.join(MEMORY_DESCRIPTOR)).unwrap())
+                .unwrap();
+        assert_eq!(descriptor["file"], MEMORY_ASSET);
+        assert_eq!(descriptor["version"], 1);
+
+        materialize_memory(&stored, &restore, None).unwrap();
+        assert!(!has_lazy_memory(&restore));
+        assert_eq!(std::fs::read(restore.join("memory.bin")).unwrap(), data);
+
+        // A restore directory swapped for a link is neither read nor written
+        // through: the image never lands in the directory it names.
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        write_memory_descriptor(&stored, MEMORY_ASSET, &elsewhere).unwrap();
+        let linked = root.path().join("linked");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        assert!(!has_lazy_memory(&linked));
+        assert!(materialize_memory(&stored, &linked, None).is_err());
+        assert!(!elsewhere.join("memory.bin").exists());
+    }
+
+    /// A host file the size of `m`'s disk, which a fill would not refuse on
+    /// length alone.
+    fn host_file(m: &Setup) -> (PathBuf, Vec<u8>) {
+        let path = m._root.path().join("victim");
+        let bytes = vec![0x5a; std::fs::metadata(&m.disk).unwrap().len() as usize];
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    }
+
+    #[test]
+    fn a_disk_swapped_for_a_link_is_not_filled_through_it() {
+        let m = lazy_machine(&pattern(3 * MIB));
+        let (victim, before) = host_file(&m);
+        std::fs::remove_file(&m.disk).unwrap();
+        std::os::unix::fs::symlink(&victim, &m.disk).unwrap();
+
+        let error = settle_in(&m.store, &m.machine).unwrap_err().to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(std::fs::read(&victim).unwrap(), before);
+    }
+
+    #[test]
+    fn a_link_at_the_presence_records_is_never_written_through() {
+        let data = pattern(3 * MIB);
+        let m = lazy_machine(&data);
+        let (victim, before) = host_file(&m);
+        // Where the fill stages its new record, before renaming it over.
+        let partial = suffixed(&present_path(&m.disk), ".partial");
+        std::os::unix::fs::symlink(&victim, &partial).unwrap();
+
+        settle_in(&m.store, &m.machine).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), before);
+        assert_eq!(std::fs::read(&m.disk).unwrap(), data);
+
+        // A record that is itself a link is not read through either.
+        let m = lazy_machine(&data);
+        let (victim, _) = host_file(&m);
+        std::fs::remove_file(present_path(&m.disk)).unwrap();
+        std::os::unix::fs::symlink(&victim, present_path(&m.disk)).unwrap();
+        assert!(settle_in(&m.store, &m.machine).is_err());
+        assert!(is_lazy(&m.disk));
+    }
+
+    #[test]
+    fn publishing_replaces_a_link_at_the_descriptor_instead_of_writing_through_it() {
+        let m = lazy_machine(&pattern(2 * MIB));
+        let (victim, before) = host_file(&m);
+        let staged = m.machine.join(".staged-again");
+        stage(&m.stored, FILE, &staged).unwrap();
+        let disk = m.machine.join("overlay.raw");
+        let partial = suffixed(&descriptor_path(&disk), ".partial");
+        std::os::unix::fs::symlink(&victim, &partial).unwrap();
+        publish(&m.stored, FILE, &staged, &disk).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), before);
+        assert!(read_descriptor(&disk).is_ok());
     }
 
     #[test]

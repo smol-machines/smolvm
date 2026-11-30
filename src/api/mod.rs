@@ -128,6 +128,7 @@ use state::ApiState;
         handlers::machines::delete_cache_base,
         handlers::machines::update_machine_egress,
         handlers::machines::set_machine_env,
+        handlers::machines::set_machine_extra_ca_roots,
         handlers::machines::branch_machines_batch,
         handlers::machines::fork_machines_batch,
         handlers::machines::update_machine_labels,
@@ -187,6 +188,7 @@ use state::ApiState;
         types::PublishCacheDiskResponse,
         types::UpdateEgressRequest,
         types::SetMachineEnvRequest,
+        types::SetExtraCaRootsRequest,
         types::ForkBatchRequest,
         types::ForkBatchResponse,
         types::UpdateMachineLabelsRequest,
@@ -453,6 +455,10 @@ pub fn create_router(state: Arc<ApiState>, cors_origins: Vec<String>) -> Router 
             post(handlers::machines::update_machine_egress),
         )
         .route("/{id}/env", put(handlers::machines::set_machine_env))
+        .route(
+            "/{id}/extra-ca-roots",
+            put(handlers::machines::set_machine_extra_ca_roots),
+        )
         .route(
             "/{id}/labels",
             patch(handlers::machines::update_machine_labels),

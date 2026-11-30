@@ -343,7 +343,12 @@ pub enum RelayTarget {
         binding: crate::MediatedBinding,
         destination: SocketAddr,
         direct_address: SocketAddr,
+        /// Whether the policy admitted `direct_address` when the flow opened.
+        /// The decider answers later, so a direct route is checked again then.
         direct_allowed: bool,
+        /// `direct_address` is smolvm's own gateway service, admitted whatever
+        /// the allow list says.
+        direct_is_service: bool,
         audit: EgressPolicy,
     },
 }
@@ -607,6 +612,7 @@ impl TcpRelayTable {
                             self.host_connect_addr(destination).ip(),
                             Some(destination.port()),
                         ),
+                        direct_is_service: false,
                         audit: self.egress.clone(),
                     };
                 }
@@ -633,6 +639,7 @@ impl TcpRelayTable {
                 direct_address: self.host_connect_addr(destination),
                 direct_allowed: self.egress.allows(self.host_connect_addr(destination).ip())
                     || self.is_host_service_destination(destination),
+                direct_is_service: self.is_host_service_destination(destination),
                 audit: self.egress.clone(),
             },
             _ => RelayTarget::Connect(self.host_connect_addr(destination)),
@@ -702,6 +709,23 @@ impl TcpRelayTable {
             destination.ip(),
             Some(destination.port()),
         )
+    }
+
+    /// The relay target for an outbound flow whose guest handshake just
+    /// completed, under the policy in force now, or `None` (recorded as a
+    /// denial) when that policy no longer admits it: a live allow-list change
+    /// can revoke a destination between the guest's SYN and its ACK.
+    fn admit_established(&self, destination: SocketAddr) -> Option<RelayTarget> {
+        if !self.destination_allowed(destination) {
+            tracing::debug!(
+                %destination,
+                "virtio-net: egress policy revoked the destination before the relay dialed it"
+            );
+            self.egress
+                .record_denial("connect", &format_args!("to {destination}"));
+            return None;
+        }
+        Some(self.outbound_target(destination))
     }
 
     fn is_host_service_destination(&self, destination: SocketAddr) -> bool {
@@ -827,9 +851,33 @@ impl TcpRelayTable {
                 continue;
             };
             relay_flow_data(connection, &mut read_buffer);
-            if let Some(new_connection) = take_if_established(connection) {
-                new_connections.push(new_connection);
+            let established = take_if_established(connection);
+            let outbound = connection.reserved_published_port.is_none();
+            if let Some(mut new_connection) = established {
+                // The guest chose when to finish its handshake, and the allow
+                // list may have changed since its SYN was admitted, so the
+                // flow is judged again, on the policy now in force, before
+                // anything is dialed.
+                match outbound.then(|| self.admit_established(new_connection.destination)) {
+                    None => new_connections.push(new_connection),
+                    Some(Some(relay_target)) => {
+                        new_connection.relay_target = relay_target;
+                        new_connections.push(new_connection);
+                    }
+                    Some(None) => {
+                        if let Some(connection) = self.connections.get_mut(&id) {
+                            connection.exit_state.store(RelayExitMode::Abort);
+                            connection
+                                .set
+                                .get_mut::<tcp::Socket>(connection.handle)
+                                .abort();
+                        }
+                    }
+                }
             }
+            let Some(connection) = self.connections.get_mut(&id) else {
+                continue;
+            };
             loop {
                 if matches!(
                     interface.poll_egress(now, device, &mut connection.set),
@@ -1403,6 +1451,7 @@ pub(crate) fn open_relay_target(
             destination,
             direct_address,
             direct_allowed,
+            direct_is_service,
             audit,
         } => {
             // The guest handshake is complete, but the origin has not been
@@ -1443,6 +1492,15 @@ pub(crate) fn open_relay_target(
                     return Err(error);
                 }
             };
+            // The decider took its time; an allow list changed meanwhile
+            // decides the direct route, not the one in force at the SYN.
+            let direct_allowed = direct_allowed
+                && (direct_is_service
+                    || audit.allows_flow(
+                        FlowTransport::Tcp,
+                        direct_address.ip(),
+                        Some(destination.port()),
+                    ));
             if decision == Decision::AllowDirect && !direct_allowed {
                 audit.record_decision("tcp", "deny", &destination, "direct_target_policy")?;
                 return Err(io::Error::new(
@@ -3013,6 +3071,7 @@ mod tests {
                         destination,
                         direct_address: origin_addr,
                         direct_allowed: true,
+                        direct_is_service: false,
                         audit: EgressPolicy::unrestricted(),
                     },
                     from_smoltcp: guest_rx,
@@ -3091,6 +3150,7 @@ mod tests {
                             destination,
                             direct_address: destination,
                             direct_allowed: false,
+                            direct_is_service: false,
                             audit: EgressPolicy::unrestricted(),
                         },
                         from_smoltcp: guest_rx,
@@ -3395,6 +3455,121 @@ mod tests {
         // Every flow is open and quiet: nothing is queued for the next pass.
         assert!(table.touched.is_empty());
         assert!(table.poll_queue.take().is_empty());
+    }
+
+    /// A guest opens a flow the allow list admits, the list is replaced before
+    /// the guest finishes its handshake, and the flow is or is not dialed.
+    fn handshake_after_live_change(replacement: &[String]) -> (usize, tcp::State) {
+        use smoltcp::wire::IpAddress;
+        let mut link = TestLink {
+            queue: Default::default(),
+        };
+        let mut interface = test_interface(&mut link);
+        let mut guest = SocketSet::new(vec![]);
+        let policy = EgressPolicy::new(Some(&["192.0.2.10/32".to_string()]), None);
+        let mut table = TcpRelayTable::new(None, policy.clone(), vec![], None);
+        let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 443);
+        let source = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 96, 0, 1)), 40_000);
+        // Admitted at the SYN, as the poll loop does.
+        assert!(table.create_tcp_socket(source, destination));
+        policy
+            .replace_allow_list(&crate::egress::render_live_policy(replacement, &[]))
+            .unwrap();
+        let client = guest.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        ));
+        guest
+            .get_mut::<tcp::Socket>(client)
+            .connect(
+                interface.context(),
+                (IpAddress::v4(192, 0, 2, 10), 443),
+                40_000,
+            )
+            .unwrap();
+        let mut dialed = 0;
+        for now_ms in (10..400).step_by(10) {
+            dialed += poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+        }
+        (dialed, guest.get::<tcp::Socket>(client).state())
+    }
+
+    #[test]
+    fn a_destination_revoked_before_the_handshake_completes_is_never_dialed() {
+        let (dialed, state) = handshake_after_live_change(&["192.0.2.99/32".to_string()]);
+        assert_eq!(dialed, 0, "the relay dialed a revoked destination");
+        assert_eq!(state, tcp::State::Closed, "the guest was not reset");
+        // A replacement that keeps the destination still dials it.
+        let (dialed, state) = handshake_after_live_change(&["192.0.2.10/32".to_string()]);
+        assert_eq!(dialed, 1);
+        assert_eq!(state, tcp::State::Established);
+    }
+
+    #[test]
+    fn a_mediated_direct_route_is_judged_on_the_policy_when_the_decider_answers() {
+        use std::net::TcpListener;
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let broker = TcpListener::bind("127.0.0.1:0").unwrap();
+        let binding = crate::MediatedBinding {
+            endpoint: crate::InterceptEndpoint {
+                addr: broker.local_addr().unwrap(),
+                token: [0x5a; 32],
+            },
+            machine_id: [7; 16],
+            parent_id: [3; 16],
+        };
+        // The direct target was admitted when the flow opened; the list has
+        // been replaced since, and no longer covers it.
+        let audit = EgressPolicy::new(Some(&[origin_addr.ip().to_string()]), None);
+        audit
+            .replace_allow_list(&crate::egress::render_live_policy(
+                &["192.0.2.99/32".to_string()],
+                &[],
+            ))
+            .unwrap();
+        let destination: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let broker_thread = thread::spawn(move || {
+            let (mut stream, _) = broker.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            FlowPrelude::read_from(&mut stream, &binding.endpoint.token).unwrap();
+            Decision::AllowDirect.write_to(&mut stream).unwrap();
+        });
+        let (guest_tx, guest_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let (reply_tx, _reply_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        guest_tx.send(b"hello".to_vec()).unwrap();
+        drop(guest_tx);
+        let state = RelayExitState::new();
+        let result = tcp_relay_loop(
+            NewTcpConnection {
+                destination,
+                relay_target: RelayTarget::Mediated {
+                    binding,
+                    destination,
+                    direct_address: origin_addr,
+                    direct_allowed: true,
+                    direct_is_service: false,
+                    audit,
+                },
+                from_smoltcp: guest_rx,
+                to_smoltcp: reply_tx,
+                exit_state: state.clone(),
+                proxy_wake: RelayWaker::standalone(),
+                watch_opening: None,
+            },
+            Arc::new(WakePipe::new()),
+            &state,
+        );
+        broker_thread.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            origin.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "the revoked direct target was dialed"
+        );
     }
 
     #[test]

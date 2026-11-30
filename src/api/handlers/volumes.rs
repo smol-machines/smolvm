@@ -142,7 +142,13 @@ pub async fn deprovision_volume(
             }
         }
     }
-    match std::fs::remove_dir_all(&path) {
+    // A guest that had the volume mounted chose its contents, nesting
+    // included: remove it without recursion, and off the reactor, since a
+    // large tree takes a while.
+    let removal = tokio::task::spawn_blocking(move || crate::util::remove_dir_all_flat(&path))
+        .await
+        .map_err(|e| ApiError::internal(format!("volume removal task failed: {e}")))?;
+    match removal {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // already gone
         Err(e) => return Err(ApiError::internal(e)),

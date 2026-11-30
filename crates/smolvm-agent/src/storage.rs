@@ -5910,6 +5910,7 @@ fn establish_keepalive_container(
             crate::crun::create_failure_reason(&container_id, &create)
         )));
     }
+    crate::crun::remove_create_log(&container_id);
 
     let start = CrunCommand::start(&container_id)
         .output()
@@ -5968,8 +5969,12 @@ fn run_exec_in_container(
     .stdin_null()
     .capture_output()
     .spawn()
+    .map(|child| (child, None::<()>))
     .map_err(|e| e.to_string());
-    let mut child = spawned.map_err(|e| StorageError::new(format!("crun exec failed: {}", e)))?;
+    // `_process_file` removes the exec's process file (when it has one) once the
+    // wait below has seen crun exit.
+    let (mut child, _process_file) =
+        spawned.map_err(|e| StorageError::new(format!("crun exec failed: {}", e)))?;
 
     // On timeout/disconnect, kill only the exec'd process — NOT the main
     // container. The main container hosts the shared namespace for all execs;
@@ -6694,10 +6699,11 @@ impl Drop for DockerAuthDir {
     }
 }
 
-/// Mount a small private tmpfs on `dir`, so what is written there stays in
-/// memory.
+/// Mount a private tmpfs on `dir` with the tmpfs `options` (its size cap and
+/// mode), so what is written there stays in memory. Nothing on it can be run
+/// or act as a device or a setuid binary.
 #[cfg(target_os = "linux")]
-fn mount_private_tmpfs(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn mount_private_tmpfs(dir: &Path, options: &std::ffi::CStr) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let target = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
     // SAFETY: every pointer is a valid NUL-terminated string.
@@ -6707,7 +6713,7 @@ fn mount_private_tmpfs(dir: &Path) -> std::io::Result<()> {
             target.as_ptr(),
             c"tmpfs".as_ptr(),
             libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-            c"size=64k,mode=0700".as_ptr().cast(),
+            options.as_ptr().cast(),
         )
     };
     if rc == 0 {
@@ -6719,7 +6725,7 @@ fn mount_private_tmpfs(dir: &Path) -> std::io::Result<()> {
 
 /// The agent only runs in a Linux guest; elsewhere it is built for tests.
 #[cfg(not(target_os = "linux"))]
-fn mount_private_tmpfs(_dir: &Path) -> std::io::Result<()> {
+pub(crate) fn mount_private_tmpfs(_dir: &Path, _options: &std::ffi::CStr) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
@@ -6739,7 +6745,7 @@ fn setup_docker_auth(image: &str, auth: Option<&RegistryAuth>) -> Result<DockerA
 
     let config_json = match auth {
         Some(a) => {
-            mount_private_tmpfs(auth_dir.path()).map_err(|e| {
+            mount_private_tmpfs(auth_dir.path(), c"size=64k,mode=0700").map_err(|e| {
                 StorageError::new(format!(
                     "failed to mount tmpfs for registry credentials: {}",
                     e
@@ -6791,14 +6797,21 @@ fn apply_proxy_env(cmd: &mut Command, proxy: Option<&str>, no_proxy: Option<&str
 /// realm (a credential for our own API, whose host serves `/v2/auth`), crane
 /// meets the interceptor's certificate mid-pull, so it must trust that CA too:
 /// it gets its usual roots followed by the machine CA, as the workload does.
+///
+/// A machine's extra CA roots are appended the same way, so an image on a
+/// registry with a private CA pulls in the guest.
 fn apply_registry_trust(cmd: &mut Command) {
-    let credential_ca = Path::new(smolvm_protocol::credentials::GUEST_CA_DIR)
-        .join(smolvm_protocol::credentials::GUEST_CA_FILE);
+    use smolvm_protocol::credentials::{
+        GUEST_CA_DIR, GUEST_CA_FILE, GUEST_EXTRA_ROOTS_DIR, GUEST_EXTRA_ROOTS_FILE,
+    };
+    let credential_ca = Path::new(GUEST_CA_DIR).join(GUEST_CA_FILE);
+    let extra_roots = Path::new(GUEST_EXTRA_ROOTS_DIR).join(GUEST_EXTRA_ROOTS_FILE);
     apply_registry_trust_from(
         cmd,
         &RegistryTrust {
             host_bundle: Path::new("/etc/smolvm-host-trust/ca-bundle.pem"),
             credential_ca: &credential_ca,
+            extra_roots: &extra_roots,
             system_bundle: Path::new("/etc/ssl/certs/ca-certificates.crt"),
             assembled: Path::new("/run/smolvm-credentials/registry-ca-bundle.pem"),
         },
@@ -6811,6 +6824,8 @@ struct RegistryTrust<'a> {
     host_bundle: &'a Path,
     /// The credential interceptor's CA, when the machine has credentials.
     credential_ca: &'a Path,
+    /// The machine's extra CA roots, when it has some.
+    extra_roots: &'a Path,
     /// The agent's own roots, used when there is no host bundle.
     system_bundle: &'a Path,
     /// Where the combined bundle is written.
@@ -6818,14 +6833,23 @@ struct RegistryTrust<'a> {
 }
 
 fn apply_registry_trust_from(cmd: &mut Command, trust: &RegistryTrust<'_>) {
-    let Ok(credential_ca) = std::fs::read(trust.credential_ca) else {
+    let mut added = std::fs::read(trust.credential_ca).unwrap_or_default();
+    if let Ok(extra) = std::fs::read(trust.extra_roots) {
+        if !added.is_empty() && !added.ends_with(b"\n") {
+            added.push(b'\n');
+        }
+        added.extend(extra);
+    }
+    if added.is_empty() {
         if trust.host_bundle.is_file() {
             cmd.env("SSL_CERT_FILE", trust.host_bundle);
         }
         return;
-    };
+    }
+    let credential_ca = added;
     // SSL_CERT_FILE replaces the default store, so the bundle carries the
-    // roots crane would otherwise use, followed by the machine CA.
+    // roots crane would otherwise use, followed by the machine CA and the
+    // extra roots.
     let base = if trust.host_bundle.is_file() {
         trust.host_bundle
     } else {
@@ -8234,6 +8258,7 @@ mod tests {
         let trust = RegistryTrust {
             host_bundle: &host,
             credential_ca: &credential,
+            extra_roots: &dir.path().join("trust/roots.pem"),
             system_bundle: &system,
             assembled: &assembled,
         };
@@ -8259,6 +8284,7 @@ mod tests {
         let trust = RegistryTrust {
             host_bundle: &host,
             credential_ca: &credential,
+            extra_roots: &dir.path().join("trust/roots.pem"),
             system_bundle: &system,
             assembled: &assembled,
         };
@@ -8288,6 +8314,31 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&assembled).unwrap(),
             "HOST ROOTS\nMACHINE CA\n"
+        );
+
+        // The machine's extra roots follow the machine CA, and stand alone without it.
+        let extra = dir.path().join("trust/roots.pem");
+        std::fs::create_dir_all(extra.parent().unwrap()).unwrap();
+        std::fs::write(&extra, "CORP ROOT\n").unwrap();
+        apply_registry_trust_from(&mut Command::new("crane"), &trust);
+        assert_eq!(
+            std::fs::read_to_string(&assembled).unwrap(),
+            "HOST ROOTS\nMACHINE CA\nCORP ROOT\n"
+        );
+        std::fs::remove_file(&credential).unwrap();
+        std::fs::remove_file(&host).unwrap();
+        let mut cmd = Command::new("crane");
+        apply_registry_trust_from(&mut cmd, &trust);
+        assert_eq!(
+            std::fs::read_to_string(&assembled).unwrap(),
+            "SYSTEM ROOTS\nCORP ROOT\n"
+        );
+        assert_eq!(
+            explicit_envs(&cmd),
+            vec![(
+                "SSL_CERT_FILE".to_string(),
+                assembled.to_string_lossy().into_owned()
+            )]
         );
     }
 

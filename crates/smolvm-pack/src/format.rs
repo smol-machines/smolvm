@@ -609,6 +609,12 @@ pub struct PortableCheckpointManifest {
     pub cpus: u8,
     /// Configured guest memory in MiB.
     pub memory_mib: u32,
+    /// Size in MiB of the virtio-gpu shared-memory window the captured
+    /// machine booted with (`--gpu` or a display), absent without one. The
+    /// window sits in the guest's address space above its RAM, so it widens the
+    /// RAM image a restore accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_window_mib: Option<u32>,
     /// Effective persistent storage size in GiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_gib: Option<u64>,
@@ -738,6 +744,13 @@ pub struct CheckpointSettings {
     /// Seconds after boot before health checks start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_startup_grace_secs: Option<u64>,
+    /// The captured guest had the machine's extra CA roots mounted. The roots
+    /// themselves never travel (an artifact does not choose what the restoring
+    /// host trusts), but the resumed guest needs the same devices, so the
+    /// restore mounts the directory again: with the roots the restoring user
+    /// names, else empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extra_ca_roots_mount: bool,
 }
 
 impl CheckpointSettings {
@@ -883,8 +896,10 @@ pub struct PackManifest {
     pub network: bool,
 
     /// Outbound CIDR allow-list carried with the pack (`--allow-cidr` /
-    /// `--outbound-localhost-only` / resolved `--allow-host`). Absent means
-    /// no CIDR restriction (or unrestricted when `dns_filter_hosts` is also absent).
+    /// `--outbound-localhost-only`; a pack made from a machine an older smolvm
+    /// created with `--allow-host` also holds the addresses it resolved to).
+    /// Absent means no CIDR restriction (or unrestricted when
+    /// `dns_filter_hosts` is also absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_cidrs: Option<Vec<String>>,
 

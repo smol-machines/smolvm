@@ -316,6 +316,17 @@ pub struct SetMachineEnvRequest {
     pub env: std::collections::BTreeMap<String, String>,
 }
 
+/// Body of `PUT /api/v1/machines/{name}/extra-ca-roots`: the machine's extra
+/// CA roots, replacing what it had.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetExtraCaRootsRequest {
+    /// PEM certificates (the content, never a path on the server; at most
+    /// 2 MiB), or `null` to remove them. Anything but certificates, such as a
+    /// private key, is refused.
+    pub extra_ca_roots: Option<String>,
+}
+
 /// A command as the smol cloud API takes it: an argument list, or one string
 /// run with `sh -lc`.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -972,8 +983,9 @@ pub struct LogsQuery {
 /// Query parameters for delete machine endpoint.
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct DeleteQuery {
-    /// If true, force delete even if stop fails and VM is still running.
-    /// This may orphan the VM process. Default: false.
+    /// If true, a running guest cannot hold up the delete: its staged mounts
+    /// get at most 30 s to synchronize (changes not synchronized by then are
+    /// lost) and it is ended without the shutdown handshake. Default: false.
     #[serde(default)]
     pub force: bool,
     /// If true, also delete any clones forked from this machine before removing
@@ -1010,6 +1022,11 @@ pub struct HealthResponse {
     pub checkpoint_device_profiles: Vec<&'static str>,
     /// Portable-checkpoint metadata formats understood by the reader.
     pub checkpoint_format_versions: Vec<u32>,
+    /// The oldest smolvm release whose running machines this engine branches:
+    /// a machine started by that release or a newer one keeps branching after
+    /// the engine under it is upgraded to this one.
+    #[schema(example = "1.35.0")]
+    pub branch_source_floor: &'static str,
 }
 
 /// Machine counts for health response.
@@ -1251,6 +1268,15 @@ pub struct CreateMachineRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub credentials: Option<smolvm_protocol::CredentialPolicy>,
+    /// Extra CA roots the machine trusts beside the public ones, as PEM
+    /// certificates (the content, never a path on the server; at most 2 MiB).
+    /// They are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,
+    /// which `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and
+    /// trusted by the machine's credential interceptor for upstream
+    /// connections. Anything but certificates, such as a private key, is
+    /// refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_ca_roots: Option<String>,
     /// Network backend: `tsi` (outbound-only) or `virtio-net`.
     ///
     /// When omitted, machines created through the API default to `virtio-net`:
@@ -1514,6 +1540,12 @@ impl CreateMachineRequest {
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineInfo {
+    /// Set on a start whose VM booted but whose image workload failed to
+    /// launch: the machine is reachable by exec, but its server is not running.
+    /// The start is not refused, so a caller that needs the workload must check
+    /// this; a later start retries the launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_error: Option<String>,
     /// Maximum number of backing layers across storage, overlay and cache disks.
     /// Measured on machine detail requests; omitted when unavailable. A raw or
     /// standalone disk has depth zero. This is not the branch generation.
@@ -1812,7 +1844,7 @@ pub struct ResizeMachineRequest {
     /// Total usable RAM allocation in MiB (live growth, optional).
     #[serde(default, rename = "memoryMb")]
     pub mem: Option<u32>,
-    /// Target online CPU count; shrinking requires a compatible Linux x86_64 runtime and agent.
+    /// Target online CPU count; shrinking requires a compatible Linux runtime and agent.
     #[serde(default)]
     pub cpus: Option<u8>,
     /// Storage disk size in GiB (expand only, optional).
