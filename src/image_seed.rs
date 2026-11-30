@@ -1220,21 +1220,67 @@ mod imp {
             .map_err(|e| Error::config("image seed", e.to_string()))?;
         let seed = key_dir.join(seed_file(format));
         let staging = seed.with_extension(format!("{}.{}", format.extension(), std::process::id()));
+        // The builder ran an image as its own uid, which owns its directory:
+        // the disk is taken only as that machine's own regular file, its chain
+        // naming only what smolvm attached, and exactly that file is moved.
+        let checked = checked_builder_disk(&builder, &disk, format)?;
         std::fs::rename(&disk, &staging).map_err(|e| Error::config("image seed", e.to_string()))?;
-        *staged = Some((staging, seed));
+        *staged = Some((staging.clone(), seed));
+        let moved = crate::nofollow::open_file(&staging, false)
+            .and_then(|file| file.metadata())
+            .map_err(|e| Error::config("image seed", e.to_string()))?;
+        if (moved.dev(), moved.ino()) != checked {
+            return Err(Error::config(
+                "image seed",
+                "the builder's storage disk changed while it was staged",
+            ));
+        }
         Ok(())
+    }
+
+    /// The device and inode of the builder's storage disk `disk` in its
+    /// machine directory `builder`, once it is known to be a regular file with
+    /// one name, owned by the builder's user or this one, and (as a chain)
+    /// naming only backings smolvm attached ([`crate::disk_grants`]).
+    pub(super) fn checked_builder_disk(
+        builder: &Path,
+        disk: &Path,
+        format: DiskFormat,
+    ) -> Result<(u64, u64)> {
+        let owner = crate::disk_grants::machine_owner(builder);
+        match format {
+            DiskFormat::Qcow2 => crate::disk_grants::admit_chain(disk, owner, "image seed")?,
+            DiskFormat::Raw => crate::disk_grants::admit_raw(disk, owner, "image seed")?,
+        };
+        let meta = crate::nofollow::open_file(disk, false)
+            .and_then(|file| file.metadata())
+            .map_err(|e| Error::config("image seed", format!("{}: {e}", disk.display())))?;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.nlink() != 1 || !(meta.uid() == me || Some(meta.uid()) == owner)
+        {
+            return Err(Error::config(
+                "image seed",
+                format!("{} is not the builder's own storage disk", disk.display()),
+            ));
+        }
+        Ok((meta.dev(), meta.ino()))
     }
 
     /// Publish the seed privately. A dropped VMM uid sees its selected seed
     /// through a read-only idmapped mount in its private mount namespace.
     fn publish(staging: &Path, seed: &Path) -> Result<()> {
         let seed_error = |e: std::io::Error| Error::config("image seed", e.to_string());
-        let file = std::fs::File::open(staging).map_err(seed_error)?;
+        // never through a link, and its owner and mode set on the file opened
+        let file = crate::nofollow::open_file(staging, false).map_err(seed_error)?;
+        if !file.metadata().map_err(seed_error)?.is_file() {
+            return Err(seed_error(std::io::Error::other("not a regular file")));
+        }
         if unsafe { libc::fchown(file.as_raw_fd(), libc::geteuid(), libc::getegid()) } != 0 {
             return Err(seed_error(std::io::Error::last_os_error()));
         }
         file.sync_all().map_err(seed_error)?;
-        std::fs::set_permissions(staging, std::fs::Permissions::from_mode(0o400))
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))
             .map_err(seed_error)?;
         std::fs::set_permissions(
             seed.parent().expect("seed path has a parent"),
@@ -1363,9 +1409,11 @@ mod imp {
             }
             DiskFormat::Qcow2 => {
                 use imago::FormatDriverBuilder;
+                // the machine's own regular file, never a link or FIFO left there
+                crate::disk_utils::open_disk(disk, false).map_err(fail)?;
                 let qcow = imago::qcow2::Qcow2::<imago::file::File>::builder_path(disk)
                     .write(true)
-                    .open_sync(imago::PermissiveImplicitOpenGate::default())
+                    .open_sync(crate::disk_grants::RegularFileGate)
                     .map_err(fail)?;
                 let access = imago::SyncFormatAccess::new(qcow).map_err(fail)?;
                 if access.size() < size_bytes {
@@ -1568,7 +1616,8 @@ mod imp {
                 } else if kind.is_file() {
                     if path.extension().is_some_and(|ext| ext == "qcow2") {
                         // Treat unreadable disk headers as an incomplete scan.
-                        let _ = std::fs::File::open(&path)?;
+                        // A machine's disk: never through a link or blocking on a FIFO.
+                        let _ = crate::disk_utils::open_disk(&path, false)?;
                     }
                     if let Some(backing) = qcow2_backing(&path) {
                         let backing = if backing.is_absolute() {
@@ -1588,7 +1637,9 @@ mod imp {
     pub(super) fn qcow2_backing(path: &Path) -> Option<PathBuf> {
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::ffi::OsStrExt;
-        let mut file = std::fs::File::open(path).ok()?;
+        // Machine disks are scanned too, in directories their VMMs own: no
+        // link followed at the name, no FIFO blocked on, a regular file only.
+        let mut file = crate::disk_utils::open_disk(path, false).ok()?;
         let mut header = [0u8; 20];
         file.read_exact(&mut header).ok()?;
         if header[..4] != *b"QFI\xfb" {
@@ -2113,6 +2164,36 @@ mod tests {
             Some(PathBuf::from("/seeds/k/storage.qcow2"))
         );
         assert_eq!(qcow2_backing(&dir.path().join("b.raw")), None);
+    }
+
+    /// The builder's storage disk becomes a seed only as its own regular
+    /// file: a link its user left there (to a host file, another machine's
+    /// disk), a FIFO or a second name for another file is refused.
+    #[test]
+    fn a_builder_disk_swapped_for_a_link_fifo_or_hard_link_is_refused() {
+        use crate::storage::DiskFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let builder = dir.path().join("builder");
+        std::fs::create_dir(&builder).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let disk = builder.join("storage.raw");
+        std::os::unix::fs::symlink(&victim, &disk).unwrap();
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_err());
+
+        std::fs::remove_file(&disk).unwrap();
+        let fifo = std::ffi::CString::new(disk.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_err());
+
+        std::fs::remove_file(&disk).unwrap();
+        std::fs::hard_link(&victim, &disk).unwrap();
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_err());
+
+        std::fs::remove_file(&disk).unwrap();
+        std::fs::write(&disk, vec![0u8; 4096]).unwrap();
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_ok());
     }
 
     #[test]

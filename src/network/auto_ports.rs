@@ -111,9 +111,12 @@ pub struct SkippedPort {
 /// What auto ports published for the running machine whose directory is
 /// `vm_dir`, if it runs with them. Only meaningful while the machine runs:
 /// the file outlives a stopped VMM until its next start replaces it.
+///
+/// The VMM writes it into the machine's directory, which is its own user's:
+/// read without following a link or blocking on a FIFO, at most 1 MiB.
 pub fn read_state(vm_dir: &Path) -> Option<AutoPortsState> {
-    let text = std::fs::read_to_string(vm_dir.join(AUTO_PORTS_FILE)).ok()?;
-    serde_json::from_str(&text).ok()
+    let text = crate::nofollow::read(vm_dir, &[AUTO_PORTS_FILE], 1024 * 1024).ok()?;
+    serde_json::from_slice(&text).ok()
 }
 
 /// Something that publishes exactly a set of TCP mappings, all or nothing:
@@ -373,6 +376,20 @@ fn write_state(path: &Path, state: &AutoPortsState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The state file is never read through a link.
+    #[cfg(unix)]
+    #[test]
+    fn state_is_never_read_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("elsewhere"), b"{}").unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("elsewhere"),
+            dir.path().join(AUTO_PORTS_FILE),
+        )
+        .unwrap();
+        assert!(read_state(dir.path()).is_none());
+    }
 
     /// A port no listener holds, for a test that must publish that exact
     /// number (host P to guest P). Not one the kernel picks with bind(0): that

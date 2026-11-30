@@ -323,10 +323,14 @@ impl EmbeddedRuntime {
                     "a previous pause needs recovery; use resume",
                 ));
             }
-            let output = crate::agent::vm_data_dir(name).join(format!(
-                "pause-{}.smolcheckpoint",
-                crate::db::SmolvmDb::create_reservation_token()
-            ));
+            // Beside the machine's directory, not in it: its VMM still runs
+            // while the artifact is written.
+            let output =
+                crate::portable_checkpoint::pause_artifact_dir(&crate::agent::vm_data_dir(name))?
+                    .join(format!(
+                        "pause-{}.smolcheckpoint",
+                        crate::db::SmolvmDb::create_reservation_token()
+                    ));
             // A paused machine resumes on this host, so its host mounts come along.
             let pause_options = crate::portable_checkpoint::CaptureOptions {
                 host_mounts: true,

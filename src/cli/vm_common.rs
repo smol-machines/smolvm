@@ -2777,12 +2777,10 @@ fn kill_orphaned_boot_process(name: &str) {
     let pid_file = data_dir.join("agent.pid");
     let boot_config = data_dir.join("boot-config.json");
 
-    let content = match std::fs::read_to_string(&pid_file) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let pid: i32 = match content.lines().next().and_then(|l| l.trim().parse().ok()) {
-        Some(p) => p,
+    // Read without following a link, and only a pid running as the
+    // machine's own user is taken (the machine's user may rewrite the file).
+    let pid = match smolvm::process::read_machine_pid_file(&pid_file) {
+        Some((pid, _)) => pid,
         None => return,
     };
 

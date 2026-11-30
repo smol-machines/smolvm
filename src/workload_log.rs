@@ -110,7 +110,7 @@ pub fn tail(log: &Path, lines: usize) -> io::Result<Vec<u8>> {
     // Newest first; prepend older content until enough lines are collected.
     let mut collected: Vec<u8> = Vec::new();
     for path in files {
-        let content = match std::fs::read(&path) {
+        let content = match read_log_file(&path) {
             Ok(content) => content,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
@@ -129,13 +129,13 @@ pub fn tail(log: &Path, lines: usize) -> io::Result<Vec<u8>> {
 pub fn read_all(log: &Path) -> io::Result<Vec<u8>> {
     let mut all = Vec::new();
     for n in (1..=crate::log_rotation::MAX_LOG_FILES).rev() {
-        match std::fs::read(format!("{}.{n}", log.display())) {
+        match read_log_file(Path::new(&format!("{}.{n}", log.display()))) {
             Ok(content) => all.extend_from_slice(&content),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
-    match std::fs::read(log) {
+    match read_log_file(log) {
         Ok(content) => all.extend_from_slice(&content),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -156,12 +156,16 @@ pub fn follow(
     use std::io::{Seek, SeekFrom};
     let mut buffer = vec![0u8; 64 * 1024];
     while !done() {
-        let len = std::fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+        // the log itself, never what a link left at its name names
+        let len = std::fs::symlink_metadata(log)
+            .ok()
+            .filter(|m| m.is_file())
+            .map_or(0, |m| m.len());
         if len < offset {
             offset = 0;
         }
         if len > offset {
-            let mut file = File::open(log)?;
+            let mut file = crate::nofollow::open_read_file(log)?;
             file.seek(SeekFrom::Start(offset))?;
             loop {
                 let read = file.read(&mut buffer)?;
@@ -176,6 +180,18 @@ pub fn follow(
         std::thread::sleep(poll);
     }
     Ok(())
+}
+
+/// Most of one workload log file read at once: well past what rotation lets
+/// it grow to, and the end of it when the machine wrote more.
+const MAX_LOG_FILE_READ: u64 = 64 * 1024 * 1024;
+
+/// Read a workload log file. It is in the machine's directory, which the
+/// machine's own user controls under per-VM uid isolation while the reader
+/// may be root: never through a link, never blocking on a FIFO, never more
+/// than its last [`MAX_LOG_FILE_READ`] bytes.
+fn read_log_file(path: &Path) -> io::Result<Vec<u8>> {
+    crate::nofollow::read_file_tail(path, MAX_LOG_FILE_READ)
 }
 
 fn count_lines(bytes: &[u8]) -> usize {
@@ -202,6 +218,18 @@ fn last_lines(bytes: &[u8], lines: usize) -> &[u8] {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// The workload log is never read through a link left at its name.
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_never_read_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret"), b"ROOT-ONLY\n").unwrap();
+        let log = dir.path().join("workload.log");
+        std::os::unix::fs::symlink(dir.path().join("secret"), &log).unwrap();
+        assert!(tail(&log, 5).is_err());
+        assert!(read_all(&log).is_err());
+    }
 
     fn wait_for(path: &Path, expected: &str) {
         let started = Instant::now();

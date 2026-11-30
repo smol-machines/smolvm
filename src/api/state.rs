@@ -1043,10 +1043,11 @@ impl ApiState {
 
         for (pid_opt, storage, overlay) in pid_and_paths {
             // Disk: stat the storage + overlay files. Cheap (one stat() each).
-            if let Ok(meta) = std::fs::metadata(&storage) {
+            // The files themselves, never what a link left at their names names.
+            if let Ok(meta) = std::fs::symlink_metadata(&storage) {
                 total_disk_bytes = total_disk_bytes.saturating_add(meta.len());
             }
-            if let Ok(meta) = std::fs::metadata(&overlay) {
+            if let Ok(meta) = std::fs::symlink_metadata(&overlay) {
                 total_disk_bytes = total_disk_bytes.saturating_add(meta.len());
             }
 

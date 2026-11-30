@@ -218,8 +218,29 @@ pub fn create_disk_overlays(specs: &[DiskOverlaySpec]) -> Result<()> {
     })?;
 
     for (overlay, base, base_format) in specs {
-        let overlay_c = path_to_cstring(overlay)?;
+        // libkrun opens the base (and what its header names, an external data
+        // file included) as this process: a base in a machine's directory must
+        // be a chain smolvm attached.
+        crate::disk_grants::admit_chain(base, None, "disk overlay")?;
         let base_c = path_to_cstring(base)?;
+        let failed = |rc: i32| {
+            Error::agent(
+                "create disk overlay",
+                format!(
+                    "krun_create_disk_overlay failed (rc={rc}) for {} <- {}",
+                    overlay.display(),
+                    base.display()
+                ),
+            )
+        };
+        // The overlay is created in a machine's directory, which the machine's
+        // own user may control, and libkrun creates it by path (following a
+        // link left at the name). So it is made in a new directory private to
+        // this process, reached through the held directories, then renamed
+        // over whatever is at the name: never written through a link there.
+        let staged = OverlayStaging::new(overlay)
+            .map_err(|e| Error::agent("create disk overlay", e.to_string()))?;
+        let overlay_c = path_to_cstring(&staged.path())?;
         let rc = unsafe {
             create(
                 overlay_c.as_ptr(),
@@ -228,18 +249,79 @@ pub fn create_disk_overlays(specs: &[DiskOverlaySpec]) -> Result<()> {
             )
         };
         if rc < 0 {
-            return Err(Error::agent(
-                "create disk overlay",
-                format!(
-                    "krun_create_disk_overlay failed (rc={rc}) for {} <- {}",
-                    overlay.display(),
-                    base.display()
-                ),
-            ));
+            return Err(failed(rc));
         }
+        staged
+            .publish()
+            .map_err(|e| Error::agent("create disk overlay", e.to_string()))?;
         crate::disk_grants::record(overlay, base);
     }
     Ok(())
+}
+
+/// A new disk overlay made in a private directory beside its final name
+/// ([`create_disk_overlays`]).
+struct OverlayStaging {
+    parent: crate::nofollow::PinnedDir,
+    stage: crate::nofollow::PinnedDir,
+    stage_name: String,
+    name: String,
+}
+
+impl OverlayStaging {
+    fn new(overlay: &Path) -> std::io::Result<Self> {
+        let (dir, name) = match (
+            overlay.parent(),
+            overlay.file_name().and_then(|name| name.to_str()),
+        ) {
+            (Some(dir), Some(name)) => (dir, name.to_string()),
+            _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+        };
+        let parent = crate::nofollow::pin_dir(dir, &[], false)?;
+        let stage_dir = tempfile::Builder::new()
+            .prefix(".overlay-")
+            .tempdir_in(parent.path())?
+            .keep();
+        let stage_name = stage_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?
+            .to_string();
+        let stage = match parent.pin(&stage_name, false) {
+            Ok(stage) => stage,
+            Err(e) => {
+                let _ = parent.remove_tree(&stage_name);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            parent,
+            stage,
+            stage_name,
+            name,
+        })
+    }
+
+    /// Where libkrun creates the overlay: inside the held private directory.
+    fn path(&self) -> PathBuf {
+        self.stage.join(&self.name)
+    }
+
+    /// Move the made overlay to its name, replacing what is there.
+    fn publish(self) -> std::io::Result<()> {
+        if !self.stage.is_file(&self.name) {
+            return Err(std::io::Error::other(
+                "the created overlay is not a regular file",
+            ));
+        }
+        std::fs::rename(self.stage.join(&self.name), self.parent.join(&self.name))
+    }
+}
+
+impl Drop for OverlayStaging {
+    fn drop(&mut self) {
+        let _ = self.parent.remove_tree(&self.stage_name);
+    }
 }
 
 /// Launch the agent VM (call in the forked child process).
@@ -3444,6 +3526,31 @@ fn repair_layer_owners_before_launch(cache_dir: &Path) {
 
 #[cfg(test)]
 mod tests {
+    /// A new overlay is made in a private directory and renamed over its
+    /// name: a link the machine left there is replaced, never written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_overlay_replaces_a_link_at_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let overlay = dir.path().join("storage.qcow2");
+        std::os::unix::fs::symlink(&victim, &overlay).unwrap();
+        let staged = super::OverlayStaging::new(&overlay).unwrap();
+        std::fs::write(staged.path(), b"qcow2").unwrap();
+        staged.publish().unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        assert!(std::fs::symlink_metadata(&overlay).unwrap().is_file());
+        assert_eq!(std::fs::read(&overlay).unwrap(), b"qcow2");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(".overlay-"))
+            .collect();
+        assert!(left.is_empty(), "staging left behind: {left:?}");
+    }
+
     /// A VM-mode pack has no image layers, so launching its machines must not
     /// treat the empty `layers/` as evicted and re-extract the pack (#1454).
     #[test]

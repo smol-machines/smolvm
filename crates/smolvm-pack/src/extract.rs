@@ -95,7 +95,13 @@ pub(crate) fn lock_file_exclusive(lock_file: &fs::File) -> std::io::Result<()> {
 /// tar sets on an entry archived without it.
 #[inline]
 fn set_mode(path: &Path, mode: u32) {
-    #[cfg(unix)]
+    // Never the mode of what a link at `path` names: an extraction directory
+    // may belong to a machine's own user, which could swap an entry for one.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = crate::beneath::set_mode(path, mode);
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
     }
@@ -538,8 +544,7 @@ const LAYER_NAMES_MARKER: &str = ".smolvm-layer-names";
 /// The tars of a cache entry never change, so the answer is computed once and
 /// kept beside them.
 fn layers_windows_cannot_hold(cache_dir: &Path) -> Option<String> {
-    let marker = cache_dir.join(LAYER_NAMES_MARKER);
-    if let Ok(recorded) = fs::read_to_string(&marker) {
+    if let Ok(recorded) = crate::beneath::read_to_string(cache_dir, &[LAYER_NAMES_MARKER]) {
         return (!recorded.is_empty()).then_some(recorded);
     }
     let mut tars: Vec<PathBuf> = fs::read_dir(cache_dir.join("layers"))
@@ -551,7 +556,11 @@ fn layers_windows_cannot_hold(cache_dir: &Path) -> Option<String> {
     let found = tars
         .iter()
         .find_map(|tar| layer_entry_windows_cannot_hold(tar));
-    let _ = fs::write(&marker, found.as_deref().unwrap_or(""));
+    let _ = crate::beneath::write(
+        cache_dir,
+        &[LAYER_NAMES_MARKER],
+        found.as_deref().unwrap_or("").as_bytes(),
+    );
     if let Some(entry) = &found {
         eprintln!(
             "note: this image has a file Windows cannot store under its own name ({entry});              its layers are unpacked inside the machine instead of on this host."
@@ -1944,7 +1953,7 @@ pub fn get_cache_dir(checksum: u32) -> std::io::Result<PathBuf> {
 /// Mark a directory the caller filled with an artifact's complete payload as
 /// extracted, so later restores of the same artifact reuse it as is.
 pub fn mark_extracted(cache_dir: &Path) -> std::io::Result<()> {
-    fs::write(cache_dir.join(EXTRACTION_MARKER), "")?;
+    crate::beneath::write(cache_dir, &[EXTRACTION_MARKER], b"")?;
     // A directory entry is made durable through the directory on Unix; Windows
     // cannot open a directory as a file (nor needs to).
     #[cfg(unix)]
@@ -1958,7 +1967,10 @@ pub fn mark_extracted(cache_dir: &Path) -> std::io::Result<()> {
 /// inside the tree, and `remove_dir_all` may reach it after the files a
 /// restore needs.
 pub fn invalidate_extraction(cache_dir: &Path) -> std::io::Result<()> {
-    match fs::remove_file(cache_dir.join(EXTRACTION_MARKER)) {
+    if !crate::beneath::is_file(cache_dir, &[EXTRACTION_MARKER]) {
+        return Ok(());
+    }
+    match crate::beneath::remove(cache_dir, &[EXTRACTION_MARKER]) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -1974,8 +1986,12 @@ pub fn invalidate_extraction(cache_dir: &Path) -> std::io::Result<()> {
 ///
 /// An extraction whose checkpoint RAM was still only in the page cache when
 /// the host last restarted is not: the restart may have lost it.
+///
+/// A machine's own extraction is in its data directory, which its user may
+/// control: the marker counts only as a regular file reached without
+/// following a link ([`crate::beneath`]).
 pub fn is_extracted(cache_dir: &Path) -> bool {
-    cache_dir.join(EXTRACTION_MARKER).exists()
+    crate::beneath::is_file(cache_dir, &[EXTRACTION_MARKER])
         && !unsynced_before_this_boot(&unsynced_marker_path(cache_dir))
 }
 
@@ -2033,7 +2049,7 @@ pub fn extracted_from(
     digest: impl FnOnce() -> std::io::Result<String>,
 ) -> std::io::Result<(bool, String)> {
     let identity = file_identity(source)?;
-    let recorded = fs::read_to_string(cache_dir.join(EXTRACTED_FROM)).unwrap_or_default();
+    let recorded = crate::beneath::read_to_string(cache_dir, &[EXTRACTED_FROM]).unwrap_or_default();
     let mut lines = recorded.lines();
     let (recorded_digest, recorded_identity) = (lines.next(), lines.next());
     let complete = is_extracted(cache_dir);
@@ -2049,9 +2065,10 @@ pub fn extracted_from(
 /// Record that `cache_dir` holds the extraction of the artifact `sha256` names,
 /// read from `source`.
 pub fn record_extracted_from(cache_dir: &Path, sha256: &str, source: &Path) -> std::io::Result<()> {
-    fs::write(
-        cache_dir.join(EXTRACTED_FROM),
-        format!("{sha256}\n{}\n", file_identity(source)?),
+    crate::beneath::write(
+        cache_dir,
+        &[EXTRACTED_FROM],
+        format!("{sha256}\n{}\n", file_identity(source)?).as_bytes(),
     )
 }
 
@@ -2125,8 +2142,11 @@ pub fn mark_unsynced(marker: &Path) -> std::io::Result<()> {
 /// Whether `marker` says its data was left unsynced by an earlier boot, so a
 /// host restart may have lost it. A marker that cannot be read counts as that.
 pub fn unsynced_before_this_boot(marker: &Path) -> bool {
-    match fs::read_to_string(marker) {
-        Ok(recorded) => host_boot_id().is_none_or(|boot| recorded.trim() != boot),
+    // never read through a link left at the marker's name, nor from a FIFO
+    match crate::beneath::read_path(marker, crate::beneath::MAX_MARKER_BYTES) {
+        Ok(recorded) => {
+            host_boot_id().is_none_or(|boot| String::from_utf8_lossy(&recorded).trim() != boot)
+        }
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
 }
@@ -2183,7 +2203,7 @@ pub fn write_back_paced(file: &File) -> std::io::Result<()> {
 
 /// Whether a shared extraction's checkpoint RAM is still being made durable.
 pub fn memory_sync_pending(cache_dir: &Path) -> bool {
-    unsynced_marker_path(cache_dir).exists()
+    fs::symlink_metadata(unsynced_marker_path(cache_dir)).is_ok()
 }
 
 /// Make a shared extraction's checkpoint RAM durable, then clear its marker.
@@ -2194,16 +2214,12 @@ pub fn sync_extracted_memory(cache_dir: &Path) -> std::io::Result<()> {
         write_back_paced(&file)?;
         file.sync_all()
     });
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(cache_dir.with_extension("lock"))?;
+    let lock_file = crate::beneath::open_lock(&cache_dir.with_extension("lock"))?;
     lock_file_exclusive(&lock_file)?;
     match synced {
         Ok(()) => clear_unsynced(&unsynced_marker_path(cache_dir)),
         Err(error) => {
-            let _ = fs::remove_file(cache_dir.join(EXTRACTION_MARKER));
+            let _ = crate::beneath::remove(cache_dir, &[EXTRACTION_MARKER]);
             Err(error)
         }
     }
@@ -2220,7 +2236,7 @@ pub fn cached_layers_usable(cache_dir: &Path) -> bool {
     let layers_dir = cache_dir.join("layers");
     let has_form =
         |id: &str| layers_dir.join(id).is_dir() || layers_dir.join(format!("{id}.tar")).is_file();
-    if let Ok(contents) = fs::read_to_string(layers_dir.join("layer-order")) {
+    if let Ok(contents) = crate::beneath::read_to_string(cache_dir, &["layers", LAYER_ORDER_FILE]) {
         let ids: Vec<&str> = contents
             .lines()
             .map(str::trim)
@@ -2599,11 +2615,7 @@ fn extract_via_template(
     extract_sidecar_into_pack_cache(sidecar_path, &template, footer, false, false)?;
     // Hold the same lock while cloning, so a concurrent extract or repair of
     // this template cannot mount or change it mid-clone.
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(template.with_extension("lock"))?;
+    let lock_file = crate::beneath::open_lock(&template.with_extension("lock"))?;
     lock_file_exclusive(&lock_file)?;
     if !is_extracted(&template) {
         return Err(std::io::Error::other("the template was evicted"));
@@ -2723,11 +2735,9 @@ fn extract_sidecar_capped(
     let lock_path = cache_dir.with_extension("lock");
     // Held open for the function's duration: backs the advisory lock below
     // (flock on Unix, LockFileEx on Windows) and releases on drop.
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
+    // Beside the extraction, which may be a machine's own: never through a
+    // link, never blocking on a FIFO at the name.
+    let lock_file = crate::beneath::open_lock(&lock_path)?;
 
     lock_file_exclusive(&lock_file)?;
 
@@ -2740,18 +2750,20 @@ fn extract_sidecar_capped(
         if debug {
             eprintln!("debug: extracted entry lost its image layers; re-extracting");
         }
-        fs::remove_file(cache_dir.join(EXTRACTION_MARKER))?;
+        crate::beneath::remove(cache_dir, &[EXTRACTION_MARKER])?;
     }
 
     // RAM left unsynced by an earlier boot may not have survived the restart.
     // Extract over the entry in place, as for evicted layers above.
     let unsynced = unsynced_marker_path(cache_dir);
-    if !force && cache_dir.join(EXTRACTION_MARKER).exists() && unsynced_before_this_boot(&unsynced)
+    if !force
+        && crate::beneath::is_file(cache_dir, &[EXTRACTION_MARKER])
+        && unsynced_before_this_boot(&unsynced)
     {
         if debug {
             eprintln!("debug: extracted entry was not synced before a host restart; re-extracting");
         }
-        fs::remove_file(cache_dir.join(EXTRACTION_MARKER))?;
+        crate::beneath::remove(cache_dir, &[EXTRACTION_MARKER])?;
     }
 
     // Double-check inside the lock: another process may have completed
@@ -3962,12 +3974,43 @@ fn restrict_to_owner(dir: &Path) {
 /// (host copies never carry setuid bits; the xattr does). Only root can chown,
 /// and only a root extraction could have left another owner behind.
 fn repair_host_layer_owners(cache_dir: &Path, debug: bool) -> std::io::Result<()> {
-    if !cache_dir.join(HOST_LAYERS_MARKER).exists()
-        || cache_dir.join(HOST_LAYER_OWNERS_MARKER).exists()
+    if !crate::beneath::is_file(cache_dir, &[HOST_LAYERS_MARKER])
+        || crate::beneath::is_file(cache_dir, &[HOST_LAYER_OWNERS_MARKER])
     {
         return Ok(());
     }
-    #[cfg(unix)]
+    // The entry may be a machine's own extraction, whose user could swap a
+    // directory in it for a link: walk it through descriptors, never by path.
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::geteuid() } == 0 {
+        use std::os::unix::fs::MetadataExt;
+        let mut repaired = 0u64;
+        let mut first = true;
+        let walked = crate::beneath::walk(
+            cache_dir,
+            &["layers"],
+            &mut |path, meta| {
+                // `layers` itself keeps its owner, as before
+                if std::mem::take(&mut first) {
+                    return Ok(());
+                }
+                if meta.uid() != 0 || meta.gid() != 0 {
+                    set_owner(path, 0, 0);
+                    repaired += 1;
+                }
+                Ok(())
+            },
+            &mut |_, _| Ok(()),
+        );
+        match walked {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+        if debug && repaired > 0 {
+            eprintln!("debug: gave {repaired} host-extracted layer entries back to root");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     if unsafe { libc::geteuid() } == 0 {
         use std::os::unix::fs::MetadataExt;
         let mut repaired = 0u64;
@@ -3995,7 +4038,7 @@ fn repair_host_layer_owners(cache_dir: &Path, debug: bool) -> std::io::Result<()
         }
     }
     let _ = debug;
-    fs::write(cache_dir.join(HOST_LAYER_OWNERS_MARKER), "")
+    crate::beneath::write(cache_dir, &[HOST_LAYER_OWNERS_MARKER], b"")
 }
 
 /// Record the symlink owners of a Linux host-extracted layer cache made before
@@ -4007,26 +4050,28 @@ fn repair_host_layer_owners(cache_dir: &Path, debug: bool) -> std::io::Result<()
 /// unpacked trees, and only their headers are needed, so this seeks past every
 /// file body instead of re-reading the image.
 fn repair_host_layer_symlink_owners(cache_dir: &Path) -> std::io::Result<()> {
-    if !cache_dir.join(HOST_LAYERS_MARKER).exists()
-        || cache_dir.join(HOST_LAYER_SYMLINKS_MARKER).exists()
+    if !crate::beneath::is_file(cache_dir, &[HOST_LAYERS_MARKER])
+        || crate::beneath::is_file(cache_dir, &[HOST_LAYER_SYMLINKS_MARKER])
     {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
-        let layers = cache_dir.join("layers");
+        // Held through a descriptor: `layers` swapped for a link meanwhile
+        // leads nowhere else ([`crate::beneath::pin`]).
+        let (_held, layers) = crate::beneath::pin(cache_dir, &["layers"])?;
         for entry in fs::read_dir(&layers)? {
             let tar = entry?.path();
             if !tar.extension().is_some_and(|ext| ext == "tar") {
                 continue;
             }
             let layer_dir = layers.join(tar.file_stem().unwrap_or_default());
-            if !layer_dir.is_dir() {
+            if !fs::symlink_metadata(&layer_dir).is_ok_and(|meta| meta.is_dir()) {
                 continue;
             }
             let canonical = normalize_path(&layer_dir);
             let mut owners = PendingSymlinkOwners::default();
-            let mut archive = tar::Archive::new(File::open(&tar)?);
+            let mut archive = tar::Archive::new(crate::beneath::open_path(&tar)?);
             for entry in archive.entries_with_seek()? {
                 let entry = entry?;
                 let header = entry.header();
@@ -4046,7 +4091,7 @@ fn repair_host_layer_symlink_owners(cache_dir: &Path) -> std::io::Result<()> {
             owners.write();
         }
     }
-    fs::write(cache_dir.join(HOST_LAYER_SYMLINKS_MARKER), "")
+    crate::beneath::write(cache_dir, &[HOST_LAYER_SYMLINKS_MARKER], b"")
 }
 
 /// Whether `path` itself (never a link's target) carries the user xattr `name`.
@@ -4101,8 +4146,8 @@ fn legacy_layer_owners_unrecorded(cache_dir: &Path) -> bool {
     #[cfg(not(target_os = "linux"))]
     let uid_drop = false;
     uid_drop
-        && !cache_dir.join(HOST_LAYERS_MARKER).exists()
-        && !cache_dir.join("layers").join(OWNER_XATTR_MARKER).exists()
+        && !crate::beneath::is_file(cache_dir, &[HOST_LAYERS_MARKER])
+        && !crate::beneath::is_file(cache_dir, &["layers", OWNER_XATTR_MARKER])
         && unpacked_layer_dirs(cache_dir).is_ok_and(|dirs| !dirs.is_empty())
 }
 
@@ -4136,60 +4181,77 @@ fn repair_legacy_layer_owners(cache_dir: &Path, debug: bool) -> std::io::Result<
     {
         use std::os::unix::fs::MetadataExt;
         let layer_dirs = unpacked_layer_dirs(cache_dir)?;
-        let recorded = cache_dir.join(LEGACY_OWNERS_RECORDED_MARKER);
-        let walk = |visit: &mut dyn FnMut(&Path, &fs::Metadata) -> std::io::Result<()>| {
+        // The entry may be a machine's own extraction, whose user could swap
+        // a directory in it for a link: every layer is walked through
+        // descriptors ([`crate::beneath::walk`]), never by path, and each
+        // directory's symlink owners are recorded while it is held.
+        let walk = |visit: &mut crate::beneath::Visit<'_>,
+                    dir_done: &mut crate::beneath::DirDone<'_>| {
             for root in &layer_dirs {
-                let mut pending = vec![root.clone()];
-                while let Some(path) = pending.pop() {
-                    let meta = fs::symlink_metadata(&path)?;
-                    if meta.is_dir() {
-                        for entry in fs::read_dir(&path)? {
-                            pending.push(entry?.path());
-                        }
-                    }
-                    visit(&path, &meta)?;
-                }
+                let Some(name) = root.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                crate::beneath::walk(cache_dir, &["layers", name], visit, dir_done)?;
             }
             Ok::<(), std::io::Error>(())
         };
-        if !recorded.exists() {
-            let mut links = PendingSymlinkOwners::default();
-            walk(&mut |path, meta| {
-                let kind = meta.file_type();
-                if kind.is_symlink() {
-                    links.set(path, (u64::from(meta.uid()), u64::from(meta.gid())));
-                } else if (kind.is_file() || kind.is_dir())
-                    && !has_user_xattr(path, OVERRIDE_STAT_XATTR)
-                {
-                    record_override_stat(
-                        path,
-                        u64::from(meta.uid()),
-                        u64::from(meta.gid()),
-                        meta.mode() & 0o7777,
-                    )?;
-                }
-                Ok(())
-            })?;
-            links.write();
-            fs::write(&recorded, "")?;
+        if !crate::beneath::is_file(cache_dir, &[LEGACY_OWNERS_RECORDED_MARKER]) {
+            walk(
+                &mut |path, meta| {
+                    let kind = meta.file_type();
+                    if (kind.is_file() || kind.is_dir())
+                        && !has_user_xattr(path, OVERRIDE_STAT_XATTR)
+                    {
+                        record_override_stat(
+                            path,
+                            u64::from(meta.uid()),
+                            u64::from(meta.gid()),
+                            meta.mode() & 0o7777,
+                        )?;
+                    }
+                    Ok(())
+                },
+                &mut |dir, entries| {
+                    let names: std::collections::BTreeMap<_, _> = entries
+                        .iter()
+                        .filter(|(_, meta)| meta.file_type().is_symlink())
+                        .map(|(name, meta)| {
+                            (name.clone(), (u64::from(meta.uid()), u64::from(meta.gid())))
+                        })
+                        .filter(|(_, owner)| *owner != (0, 0))
+                        .collect();
+                    if !names.is_empty() {
+                        let _ = set_user_xattr(
+                            dir,
+                            SYMLINK_OWNERS_XATTR,
+                            &symlink_owners_record(&names),
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
+            crate::beneath::write(cache_dir, &[LEGACY_OWNERS_RECORDED_MARKER], b"")?;
         }
         let mut handed = 0u64;
-        walk(&mut |path, meta| {
-            let kind = meta.file_type();
-            if kind.is_file() || kind.is_dir() {
-                let owner_bits = if kind.is_dir() { 0o700 } else { 0o600 };
-                if meta.mode() & owner_bits != owner_bits {
-                    set_mode(path, (meta.mode() & 0o777) | owner_bits);
+        walk(
+            &mut |path, meta| {
+                let kind = meta.file_type();
+                if kind.is_file() || kind.is_dir() {
+                    let owner_bits = if kind.is_dir() { 0o700 } else { 0o600 };
+                    if meta.mode() & owner_bits != owner_bits {
+                        set_mode(path, (meta.mode() & 0o777) | owner_bits);
+                    }
                 }
-            }
-            if meta.uid() != 0 || meta.gid() != 0 {
-                set_owner(path, 0, 0);
-                handed += 1;
-            }
-            Ok(())
-        })?;
-        fs::write(cache_dir.join("layers").join(OWNER_XATTR_MARKER), "")?;
-        let _ = fs::remove_file(&recorded);
+                if meta.uid() != 0 || meta.gid() != 0 {
+                    set_owner(path, 0, 0);
+                    handed += 1;
+                }
+                Ok(())
+            },
+            &mut |_, _| Ok(()),
+        )?;
+        crate::beneath::write(cache_dir, &["layers", OWNER_XATTR_MARKER], b"")?;
+        let _ = crate::beneath::remove(cache_dir, &[LEGACY_OWNERS_RECORDED_MARKER]);
         if debug || handed > 0 {
             eprintln!(
                 "Recorded the image's file owners for this host's per-machine users \
@@ -4212,11 +4274,7 @@ pub fn ensure_layer_owner_records(cache_dir: &Path) -> std::io::Result<()> {
     if !legacy_layer_owners_unrecorded(cache_dir) {
         return Ok(());
     }
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(cache_dir.with_extension("lock"))?;
+    let lock_file = crate::beneath::open_lock(&cache_dir.with_extension("lock"))?;
     lock_file_exclusive(&lock_file)?;
     repair_legacy_layer_owners(cache_dir, false)
 }
@@ -4244,7 +4302,7 @@ fn upgrade_staged_layers(
     agent_version: Option<&str>,
     debug: bool,
 ) -> std::io::Result<bool> {
-    if cache_dir.join(HOST_LAYERS_MARKER).exists() || !has_layer_tars(cache_dir) {
+    if crate::beneath::is_file(cache_dir, &[HOST_LAYERS_MARKER]) || !has_layer_tars(cache_dir) {
         return Ok(false);
     }
     let manifest = crate::packer::read_manifest_from_sidecar(sidecar_path).ok();
@@ -4261,7 +4319,7 @@ fn upgrade_staged_layers(
             .iter()
             .filter_map(|l| layer_id_from_asset_path(&l.path))
             .collect(),
-        _ => fs::read_to_string(cache_dir.join("layers").join(LAYER_ORDER_FILE))
+        _ => crate::beneath::read_to_string(cache_dir, &["layers", LAYER_ORDER_FILE])
             .map(|s| {
                 s.lines()
                     .map(str::trim)
@@ -5364,9 +5422,9 @@ fn post_process_extraction(
 
         if owner_xattr {
             fs::write(extract_dir.join(OPAQUE_XATTR_MARKER), "user\n")?;
-            fs::write(cache_dir.join(HOST_LAYER_OWNERS_MARKER), "")?;
-            fs::write(cache_dir.join(HOST_LAYER_SYMLINKS_MARKER), "")?;
-            fs::write(cache_dir.join(HOST_LAYERS_MARKER), "")?;
+            crate::beneath::write(cache_dir, &[HOST_LAYER_OWNERS_MARKER], b"")?;
+            crate::beneath::write(cache_dir, &[HOST_LAYER_SYMLINKS_MARKER], b"")?;
+            crate::beneath::write(cache_dir, &[HOST_LAYERS_MARKER], b"")?;
         } else if record_owners && layer_tars > 0 && pending.len() == layer_tars {
             // Every layer was unpacked just now with its owners recorded. A
             // layer already in place predates this and is left to the repair.
@@ -5393,21 +5451,26 @@ fn post_process_extraction(
     }
 
     // Write marker file
-    fs::write(cache_dir.join(EXTRACTION_MARKER), "")?;
+    crate::beneath::write(cache_dir, &[EXTRACTION_MARKER], b"")?;
 
     // Make libraries executable (they need to be loadable).
     let lib_dir = cache_dir.join("lib");
     if lib_dir.exists() {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             for entry in fs::read_dir(&lib_dir)? {
                 let entry = entry?;
                 let path = entry.path();
-                if path.is_file() {
-                    let mut perms = fs::metadata(&path)?.permissions();
-                    perms.set_mode(0o755);
-                    fs::set_permissions(&path, perms)?;
+                // the library itself, never what a link in its place names
+                if entry.file_type()?.is_file() {
+                    #[cfg(target_os = "linux")]
+                    crate::beneath::set_mode(&path, 0o755)?;
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let mut perms = fs::symlink_metadata(&path)?.permissions();
+                        perms.set_mode(0o755);
+                        fs::set_permissions(&path, perms)?;
+                    }
                 }
             }
         }

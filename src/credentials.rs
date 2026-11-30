@@ -1186,22 +1186,20 @@ pub fn stage_extra_roots(
     pem: Option<&str>,
     keep_mount: bool,
 ) -> Result<Option<HostMount>> {
+    // The machine's directory belongs to its VMM's user under per-VM uid
+    // isolation, so the directory and file are reached without following a
+    // link that user left: a linked directory is refused (or, when removed,
+    // only the link goes), and the file is replaced, never written through.
     let dir = vm_dir.join(EXTRA_ROOTS_DIR_NAME);
-    let file = dir.join(GUEST_EXTRA_ROOTS_FILE);
+    let components = [EXTRA_ROOTS_DIR_NAME, GUEST_EXTRA_ROOTS_FILE];
     let staged = match pem {
-        Some(pem) => std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, pem)),
-        None if keep_mount => {
-            std::fs::create_dir_all(&dir).and_then(|()| match std::fs::remove_file(&file) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            })
-        }
+        Some(pem) => crate::nofollow::write_replacing(vm_dir, &components, pem.as_bytes(), 0o644),
+        None if keep_mount => crate::nofollow::pin_dir(vm_dir, &[EXTRA_ROOTS_DIR_NAME], true)
+            .and_then(|pinned| pinned.remove(GUEST_EXTRA_ROOTS_FILE)),
         None => {
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir).map_err(|e| {
-                    Error::config("extra CA roots", format!("remove {}: {e}", dir.display()))
-                })?;
-            }
+            crate::nofollow::remove_tree(vm_dir, &[EXTRA_ROOTS_DIR_NAME]).map_err(|e| {
+                Error::config("extra CA roots", format!("remove {}: {e}", dir.display()))
+            })?;
             return Ok(None);
         }
     };
@@ -2869,6 +2867,39 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(!mount.source.exists());
+    }
+
+    /// The machine's user swapping the roots directory or file for a link gets
+    /// nothing written, removed or mounted through it.
+    #[cfg(unix)]
+    #[test]
+    fn extra_roots_are_never_staged_through_a_link() {
+        let vm_dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let victim = elsewhere.path().join(GUEST_EXTRA_ROOTS_FILE);
+        std::fs::write(&victim, b"host file").unwrap();
+        let dir = vm_dir.path().join(EXTRA_ROOTS_DIR_NAME);
+        std::os::unix::fs::symlink(elsewhere.path(), &dir).unwrap();
+        assert!(stage_extra_roots(vm_dir.path(), Some("PEM\n"), false).is_err());
+        assert!(stage_extra_roots(vm_dir.path(), None, true).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        // removing them removes the link alone
+        assert!(stage_extra_roots(vm_dir.path(), None, false)
+            .unwrap()
+            .is_none());
+        assert!(std::fs::symlink_metadata(&dir).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(GUEST_EXTRA_ROOTS_FILE)).unwrap();
+        let mount = stage_extra_roots(vm_dir.path(), Some("PEM\n"), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        assert_eq!(
+            std::fs::read_to_string(mount.source.join(GUEST_EXTRA_ROOTS_FILE)).unwrap(),
+            "PEM\n"
+        );
     }
 
     /// Extra CA roots alone give the trust variables (Node's among them naming the whole bundle, so it trusts the

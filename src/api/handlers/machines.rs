@@ -2948,12 +2948,11 @@ fn shutdown_machine_process(
 /// without becoming the recorded process, so only the scope reaches it; left
 /// alone it outlives the machine. An empty or missing scope is left as is.
 fn sweep_machine_scope(name: &str) {
-    let Some(left) = crate::systemd_scope::scope_process_count(name).filter(|&n| n > 0) else {
-        return;
-    };
-    tracing::warn!(%name, processes = left, "killing processes left in the machine's scope after its VM exited");
-    if let Err(error) = crate::systemd_scope::kill_scope(name) {
-        tracing::warn!(%name, %error, "could not sweep the machine's scope after teardown");
+    match crate::db::SmolvmDb::open() {
+        Ok(db) => crate::agent::sweep_machine_leftovers(name, &db, &vm_data_dir(name)),
+        Err(error) => {
+            tracing::warn!(%name, %error, "could not open the database to sweep the machine")
+        }
     }
 }
 

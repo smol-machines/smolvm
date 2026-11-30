@@ -1497,8 +1497,32 @@ impl AgentClient {
     }
 
     /// Connect to the agent socket and configure read/write timeouts (in milliseconds).
+    ///
+    /// The socket is in the machine's directory, which the machine's own user
+    /// controls under per-VM uid isolation: a link there to another machine's
+    /// socket would run this machine's requests in that machine's guest. So it
+    /// is connected only as the directory's own socket, served by its own
+    /// process ([`super::manager::connect_socket_in`]), never by its path alone.
     fn connect_with_timeouts_ms(socket_path: &Path, read_ms: u64, write_ms: u64) -> Result<Self> {
-        let stream = UdsStream::connect_timeout(socket_path, Duration::from_millis(read_ms.max(1)))
+        let timeout = Duration::from_millis(read_ms.max(1));
+        let (dir, name) = match (
+            socket_path.parent(),
+            socket_path.file_name().and_then(|name| name.to_str()),
+        ) {
+            (Some(dir), Some(name)) => (dir, name),
+            _ => {
+                return Err(Error::agent(
+                    "connect to agent",
+                    format!("{} names no socket in a directory", socket_path.display()),
+                ))
+            }
+        };
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let stream = super::manager::connect_socket_in(dir, name, timeout)
             .map_err(|e| Error::agent("connect to agent", e.to_string()))?;
         Self::over_stream(stream, read_ms, write_ms)
     }

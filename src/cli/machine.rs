@@ -7281,7 +7281,11 @@ impl LogsCmd {
         stdout.write_all(&shown).map_err(read_err)?;
         stdout.flush().map_err(read_err)?;
         if self.follow {
-            let offset = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+            // the log itself, never what a link the machine left at its name names
+            let offset = std::fs::symlink_metadata(&log)
+                .ok()
+                .filter(|m| m.is_file())
+                .map_or(0, |m| m.len());
             smolvm::workload_log::follow(
                 &log,
                 offset,

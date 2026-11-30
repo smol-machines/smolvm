@@ -39,15 +39,104 @@ mod inherited_lock;
 
 type ForkDisk = (&'static str, PathBuf, crate::data::disk::DiskFormat);
 
+/// Set the modes of a snapshot or disk-generation index `root` (`<machine>/s`
+/// or `<machine>/d`, held open) and of its generation `generation`.
+///
+/// The machine's directory belongs to its VMM's uid, which could swap either
+/// for a link to a host directory: both modes are set by descriptor, on the
+/// directories reached without following a link ([`crate::nofollow::PinnedDir`]).
 #[cfg(target_os = "linux")]
-fn prepare_isolated_snapshot_permissions(root: &Path, snapshot: &Path) -> std::io::Result<()> {
+fn prepare_isolated_snapshot_permissions(
+    root: &crate::nofollow::PinnedDir,
+    generation: &str,
+) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     // The service owns the index directory; the VMM owns only its generation.
     // Explicit modes avoid a restrictive service umask blocking the VMM's path
     // traversal, without exposing other generations' names or contents.
-    std::fs::set_permissions(snapshot, std::fs::Permissions::from_mode(0o700))?;
-    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o711))
+    root.set_mode(generation, 0o700)?;
+    root.open()?
+        .set_permissions(std::fs::Permissions::from_mode(0o711))
 }
+
+/// Hold `name`, a directory directly in the machine directory `machine` (its
+/// trusted path), without following a link at it; with `create`, root makes
+/// it first when missing (left root's, as an index of generations is).
+fn pin_machine_subdir(
+    machine: &Path,
+    name: &str,
+    create: bool,
+) -> std::io::Result<crate::nofollow::PinnedDir> {
+    match crate::nofollow::pin_dir(machine, &[name], false) {
+        Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::create_dir(machine.join(name)) {
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(error)
+                }
+                _ => {}
+            }
+            crate::nofollow::pin_dir(machine, &[name], false)
+        }
+        pinned => pinned,
+    }
+}
+
+/// Remove a snapshot or disk generation `<machine>/<root>/<id>` (a path as
+/// smolvm names it, never a held one) with everything in it, no link on the
+/// way or inside followed: a machine's `s` swapped for a link to another
+/// machine's must not get that one's generations removed. Missing is fine.
+fn remove_snapshot_tree(dir: &Path) -> std::io::Result<()> {
+    match snapshot_parts(dir) {
+        Some((machine, root, id)) => crate::nofollow::remove_tree(machine, &[root, id]),
+        None => match std::fs::remove_dir_all(dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Whether `<snapshot>/<name>` is a regular file, reached without following
+/// a link on the way ([`snapshot_parts`]).
+fn snapshot_has(snapshot: &Path, name: &str) -> bool {
+    match snapshot_parts(snapshot) {
+        Some((machine, root, id)) => crate::nofollow::is_file(machine, &[root, id, name]),
+        None => crate::nofollow::is_file(snapshot, &[name]),
+    }
+}
+
+/// Read `<snapshot>/<name>`, at most `max` bytes, as [`crate::nofollow::read`]
+/// does from the machine's directory down.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_snapshot_file(snapshot: &Path, name: &str, max: u64) -> std::io::Result<Vec<u8>> {
+    match snapshot_parts(snapshot) {
+        Some((machine, root, id)) => crate::nofollow::read(machine, &[root, id, name], max),
+        None => crate::nofollow::read(snapshot, &[name], max),
+    }
+}
+
+/// The generation directories in a snapshot index `<machine>/s` (as paths
+/// smolvm names), listed without following a link at the index or at an
+/// entry: an entry that is a link or a file is left out.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn list_snapshot_dirs(snapshot_root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let pinned = match (
+        snapshot_root.parent(),
+        snapshot_root.file_name().and_then(|name| name.to_str()),
+    ) {
+        (Some(machine), Some(root)) => crate::nofollow::pin_dir(machine, &[root], false)?,
+        _ => crate::nofollow::pin_dir(snapshot_root, &[], false)?,
+    };
+    Ok(pinned
+        .list()?
+        .into_iter()
+        .filter(|name| pinned.is_dir(name))
+        .map(|name| snapshot_root.join(name))
+        .collect())
+}
+
+/// Largest generation disk manifest read: three short lines.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_GENERATION_MANIFEST_BYTES: u64 = 64 * 1024;
 
 /// Cross-process guard for one source machine's fork or checkpoint transaction.
 ///
@@ -382,8 +471,6 @@ pub fn control_socket_cmd_with_timeout(
     cmd: &str,
     timeout: std::time::Duration,
 ) -> Result<String> {
-    #[cfg(not(target_os = "windows"))]
-    use crate::platform::uds::UdsStream;
     use std::io::Write;
 
     let started = std::time::Instant::now();
@@ -417,9 +504,25 @@ pub fn control_socket_cmd_with_timeout(
         )
         .map_err(|e| Error::agent("connect control socket", e.to_string()))?
     };
+    // The control socket is in the machine's directory, which the machine's
+    // own user controls under per-VM uid isolation: a link there to another
+    // machine's control socket would send it this machine's FORK, ROLLBACK or
+    // SHARE commands. It is connected only as the directory's own socket,
+    // served by the machine's own process ([`crate::agent::connect_socket_in`]).
     #[cfg(not(target_os = "windows"))]
-    let mut stream = UdsStream::connect_timeout(sock, remaining()?)
-        .map_err(|e| Error::agent("connect control socket", e.to_string()))?;
+    let mut stream = {
+        let (dir, name) = match (sock.parent(), sock.file_name().and_then(|n| n.to_str())) {
+            (Some(dir), Some(name)) => (dir, name),
+            _ => {
+                return Err(Error::agent(
+                    "connect control socket",
+                    format!("{} names no socket in a directory", sock.display()),
+                ))
+            }
+        };
+        crate::agent::connect_socket_in(dir, name, remaining()?)
+            .map_err(|e| Error::agent("connect control socket", e.to_string()))?
+    };
     stream
         .set_write_timeout(Some(remaining()?))
         .map_err(|e| Error::agent("write control socket", e.to_string()))?;
@@ -1079,7 +1182,7 @@ fn admit_branch_memory(
 }
 
 pub(crate) fn retained_snapshot_source_continues(snapshot: &RetainedForkSnapshot) -> bool {
-    snapshot.path.join("source-continues-v1").is_file()
+    snapshot_has(&snapshot.path, "source-continues-v1")
 }
 
 pub(super) fn restart_blocking_dependent_clones_in(
@@ -1096,10 +1199,7 @@ pub(super) fn restart_blocking_dependent_clones_in(
             }
             let safe_live_generation =
                 record.fork_generation.as_deref().is_some_and(|generation| {
-                    snapshot_root
-                        .join(generation)
-                        .join("source-continues-v1")
-                        .is_file()
+                    snapshot_has(&snapshot_root.join(generation), "source-continues-v1")
                 });
             (!safe_live_generation).then_some(name)
         })
@@ -1149,7 +1249,7 @@ pub(super) fn stop_blocking_dependent_clones_in(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn fork_continue_snapshot(snapshot_dir: &Path) -> bool {
-    snapshot_dir.join("generation-disks.tsv").is_file()
+    snapshot_has(snapshot_dir, "generation-disks.tsv")
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1157,50 +1257,71 @@ fn fork_continue_snapshot(_snapshot_dir: &Path) -> bool {
     false
 }
 
+/// Publish `contents` at `path`, a file in a snapshot generation
+/// `<machine>/s/<id>`, whole and once (an existing file fails it).
+///
+/// The generation belongs to the machine's VMM uid, which could swap the
+/// generation or its index for a link: the generation is held open without
+/// following one ([`crate::nofollow::pin_dir`]), the partial file is created
+/// in it no-follow and handed to the generation's owner by descriptor, and
+/// published by a hard link inside that same directory.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn atomic_write_snapshot_file(path: &Path, contents: &[u8]) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
     let parent = path
         .parent()
         .ok_or_else(|| Error::agent("publish snapshot metadata", "metadata path has no parent"))?;
-    let partial = path.with_extension(format!(
-        "{}.partial",
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("tmp")
-    ));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::agent("publish snapshot metadata", "metadata path has no name"))?;
+    let directory = match snapshot_parts(parent) {
+        Some((machine, root, id)) => crate::nofollow::pin_dir(machine, &[root, id], false),
+        None => crate::nofollow::pin_dir(parent, &[], false),
+    }
+    .map_err(|error| Error::agent("open snapshot directory", error.to_string()))?;
+    let partial = Path::new(name)
+        .with_extension(format!(
+            "{}.partial",
+            Path::new(name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("tmp")
+        ))
+        .to_string_lossy()
+        .into_owned();
     let mut published = false;
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&partial)
+        let mut file = directory
+            .create_new(&partial, 0o600)
             .map_err(|error| Error::agent("create snapshot metadata", error.to_string()))?;
         // The service writes metadata after handing the generation to the VMM.
-        // Keep it private, but readable by that generation's owner.
-        let owner = std::fs::metadata(parent)
+        // Keep it private, but readable by that generation's owner (read off
+        // the held directory itself).
+        let owner = directory
+            .open()
+            .and_then(|directory| directory.metadata())
             .map_err(|error| Error::agent("inspect snapshot owner", error.to_string()))?;
-        crate::process::chown_tree(&partial, owner.uid(), owner.gid())
+        use std::os::unix::fs::MetadataExt;
+        std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()))
             .map_err(|error| Error::agent("hand snapshot metadata to VMM", error.to_string()))?;
         file.write_all(contents)
             .map_err(|error| Error::agent("write snapshot metadata", error.to_string()))?;
         file.sync_all()
             .map_err(|error| Error::agent("sync snapshot metadata", error.to_string()))?;
-        std::fs::hard_link(&partial, path)
+        std::fs::hard_link(directory.join(&partial), directory.join(name))
             .map_err(|error| Error::agent("publish snapshot metadata", error.to_string()))?;
         published = true;
-        let _ = std::fs::remove_file(&partial);
-        File::open(parent)
+        let _ = directory.remove(&partial);
+        directory
+            .open()
             .and_then(|directory| directory.sync_all())
             .map_err(|error| Error::agent("sync snapshot directory", error.to_string()))
     })();
     if result.is_err() {
         if published {
-            let _ = std::fs::remove_file(path);
+            let _ = directory.remove(name);
         }
-        let _ = std::fs::remove_file(partial);
+        let _ = directory.remove(&partial);
     }
     result
 }
@@ -1210,12 +1331,48 @@ const GUARDIAN_MANIFEST_MAGIC: u64 = 0x534d4f4c4752444e;
 #[cfg(target_os = "linux")]
 const GUARDIAN_SOCKET_NAME: &str = "g";
 
+/// A fork snapshot directory `<machine>/s/<generation>` as the machine's
+/// directory, its trusted path, and the two names below it, so what is in it
+/// is reached without following a link the machine left on the way
+/// ([`crate::nofollow`]).
+fn snapshot_parts(snapshot_dir: &Path) -> Option<(&Path, &str, &str)> {
+    let generation = snapshot_dir.file_name()?.to_str()?;
+    let root = snapshot_dir.parent()?;
+    Some((root.parent()?, root.file_name()?.to_str()?, generation))
+}
+
+/// Largest snapshot manifest read: a RAM guardian manifest is a fixed header
+/// and a socket path, but a fork manifest at the same name lists every memfd
+/// region with its path.
+#[cfg(target_os = "linux")]
+const MAX_GUARDIAN_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
 #[cfg(target_os = "linux")]
 fn snapshot_guardian_identity(snapshot_dir: &Path) -> Result<Option<(i32, u64, PathBuf)>> {
-    let manifest_path = snapshot_dir.join("manifest.bin");
-    let bytes = match std::fs::read(&manifest_path) {
+    let read = match snapshot_parts(snapshot_dir) {
+        Some((machine, root, generation)) => crate::nofollow::read(
+            machine,
+            &[root, generation, "manifest.bin"],
+            MAX_GUARDIAN_MANIFEST_BYTES,
+        ),
+        None => crate::nofollow::read_file(
+            &snapshot_dir.join("manifest.bin"),
+            MAX_GUARDIAN_MANIFEST_BYTES,
+        ),
+    };
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // a link or a file where the snapshot directory should be: no guardian of ours
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ) =>
+        {
+            tracing::warn!(path = %snapshot_dir.display(), %error, "ignoring a fork snapshot that is not a directory");
+            return Ok(None);
+        }
         Err(error) => {
             return Err(Error::agent(
                 "read RAM guardian manifest",
@@ -1272,13 +1429,26 @@ fn stop_snapshot_guardian(snapshot_dir: &Path) -> Result<()> {
     let Some((pid, start_time, socket_path)) = snapshot_guardian_identity(snapshot_dir)? else {
         return Ok(());
     };
-    if crate::process::is_our_process_strict(pid, Some(start_time)) {
+    // The manifest is in the machine's directory, which its VMM's user may
+    // write: a pid named there is signalled only when that process runs as
+    // the machine's own user, so a planted manifest gets no other process
+    // killed ([`crate::process::kill_machine_named_pid`]).
+    let machine_dir = snapshot_parts(snapshot_dir).map_or(snapshot_dir, |(machine, _, _)| machine);
+    if crate::process::is_our_process_strict(pid, Some(start_time))
+        && !crate::process::machine_named_pid_trusted(machine_dir, pid)
+    {
+        tracing::warn!(
+            pid,
+            path = %snapshot_dir.display(),
+            "not signalling a RAM guardian manifest's process: it does not run as the machine's own user"
+        );
+    } else if crate::process::is_our_process_strict(pid, Some(start_time)) {
         // The guardian inherits libkrun's SIGTERM handler from its source VMM,
         // so graceful termination can be consumed without exiting. The
         // versioned manifest, exact private socket path, executable identity,
-        // PID, and process start time jointly authenticate the target; use
-        // SIGKILL directly so generation cleanup is deterministic.
-        if !crate::process::kill_verified(pid, Some(start_time)) {
+        // PID, process start time and its user jointly authenticate the
+        // target; use SIGKILL directly so generation cleanup is deterministic.
+        if !crate::process::kill_machine_named_pid(machine_dir, pid, start_time) {
             return Err(Error::agent(
                 "stop RAM guardian",
                 format!("failed to terminate verified guardian PID {pid}"),
@@ -1297,17 +1467,16 @@ fn stop_snapshot_guardian(snapshot_dir: &Path) -> Result<()> {
             ));
         }
     }
-    match std::fs::remove_file(&socket_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(Error::agent(
-                "remove RAM guardian socket",
-                error.to_string(),
-            ))
+    let removed = match snapshot_parts(snapshot_dir) {
+        Some((machine, root, generation)) => {
+            crate::nofollow::remove(machine, &[root, generation, GUARDIAN_SOCKET_NAME])
         }
-    }
-    Ok(())
+        None => match std::fs::remove_file(&socket_path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        },
+    };
+    removed.map_err(|error| Error::agent("remove RAM guardian socket", error.to_string()))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1316,20 +1485,23 @@ fn stop_snapshot_guardian(_snapshot_dir: &Path) -> Result<()> {
 }
 
 fn stop_snapshot_guardians(snapshot_root: &Path) -> Result<()> {
-    let entries = match std::fs::read_dir(snapshot_root) {
+    // Listed without following a link at the root: a machine's `s` swapped
+    // for a link to another machine's must not reach that one's guardians.
+    let listed = match (
+        snapshot_root.parent(),
+        snapshot_root.file_name().and_then(|name| name.to_str()),
+    ) {
+        (Some(machine), Some(root)) => crate::nofollow::list(machine, &[root]),
+        _ => crate::nofollow::list(snapshot_root, &[]),
+    };
+    let entries = match listed {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(Error::agent("list RAM guardians", error.to_string())),
     };
     for entry in entries {
-        let entry = entry.map_err(|error| Error::agent("list RAM guardians", error.to_string()))?;
-        if entry
-            .file_type()
-            .map_err(|error| Error::agent("inspect RAM guardian", error.to_string()))?
-            .is_dir()
-        {
-            stop_snapshot_guardian(&entry.path())?;
-        }
+        // A name that is not a directory has no manifest to read and is skipped there.
+        stop_snapshot_guardian(&snapshot_root.join(entry))?;
     }
     Ok(())
 }
@@ -1357,9 +1529,18 @@ fn prepare_running_disk_generation(
             "snapshot directory has no generation id",
         )
     })?;
-    let generation_disk_dir = gdir.join("d").join(generation_id);
-    std::fs::create_dir_all(gdir.join("d"))
+    let generation_name = generation_id.to_str().ok_or_else(|| {
+        Error::agent(
+            "fork-continue disk generation",
+            "generation id is not UTF-8",
+        )
+    })?;
+    // `d` is held without following a link at it, and the generation is named
+    // through it: the source's VMM owns its directory and could swap `d` for a
+    // link to a host directory between root's create, rename and chown.
+    let disk_root = pin_machine_subdir(gdir, "d", true)
         .map_err(|error| Error::agent("create disk generation root", error.to_string()))?;
+    let generation_disk_dir = disk_root.join(generation_name);
     std::fs::create_dir(&generation_disk_dir)
         .map_err(|error| Error::agent("create disk generation", error.to_string()))?;
     let mut overlays = Vec::new();
@@ -1395,6 +1576,22 @@ fn prepare_running_disk_generation(
         } else {
             base
         };
+        // A raw base is the source's own disk file, which its VMM could have
+        // swapped for a link to any host file: it must be the file itself and
+        // admitted before its real path becomes every branch's backing.
+        let admitted = if format == DiskFormat::Raw {
+            match refuse_linked_disk(&base)
+                .and_then(|()| crate::disk_grants::admit_raw(&base, owner, "branch generation"))
+            {
+                Ok(admitted) => Some(admitted),
+                Err(error) => {
+                    rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let base = match base.canonicalize() {
             Ok(base) => base,
             Err(error) => {
@@ -1402,6 +1599,10 @@ fn prepare_running_disk_generation(
                 return Err(Error::agent("fork-continue disk base", error.to_string()));
             }
         };
+        if let Some(Err(error)) = admitted.map(|admitted| admitted.check_path(&base)) {
+            rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
+            return Err(error);
+        }
         if format == DiskFormat::Qcow2 {
             compacted.push((id, base.clone()));
         }
@@ -1423,9 +1624,8 @@ fn prepare_running_disk_generation(
     }
     if let Some((uid, gid)) = vm_ids {
         #[cfg(target_os = "linux")]
-        if let Err(error) =
-            prepare_isolated_snapshot_permissions(&gdir.join("d"), &generation_disk_dir)
-                .and_then(|()| crate::process::chown_tree(&generation_disk_dir, uid, gid))
+        if let Err(error) = prepare_isolated_snapshot_permissions(&disk_root, generation_name)
+            .and_then(|()| crate::process::chown_tree(&generation_disk_dir, uid, gid))
         {
             rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
             return Err(Error::agent(
@@ -1665,11 +1865,11 @@ fn disk_chain_depth_at(directory: &Path) -> Result<Option<usize>> {
     let mut maximum = None;
     for (_, raw) in FORK_DISK_ROLES {
         let (disk, format) = resolve_disk_image(directory, raw);
-        if !disk
-            .try_exists()
-            .map_err(|error| Error::agent("inspect fork disk chain", error.to_string()))?
-        {
-            continue;
+        // the name itself: a link there is refused when its header is read
+        match std::fs::symlink_metadata(&disk) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(Error::agent("inspect fork disk chain", error.to_string())),
         }
         let depth = match format {
             crate::data::disk::DiskFormat::Raw => 0,
@@ -1702,7 +1902,7 @@ pub(crate) fn disk_chain_depth(name: &str) -> Option<usize> {
 fn qcow2_backing_name(path: &Path) -> Result<Option<PathBuf>> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file = File::open(path).map_err(|error| {
+    let mut file = open_disk_header(path).map_err(|error| {
         Error::agent(
             "inspect fork disk chain",
             format!("{}: {error}", path.display()),
@@ -1773,7 +1973,7 @@ fn qcow2_backing_format(path: &Path) -> Result<Option<crate::data::disk::DiskFor
             format!("{}: {reason}", path.display()),
         )
     };
-    let mut file = File::open(path).map_err(|error| fail(error.to_string()))?;
+    let mut file = open_disk_header(path).map_err(|error| fail(error.to_string()))?;
     let mut header = Vec::with_capacity(104);
     (&mut file)
         .take(104)
@@ -1835,6 +2035,34 @@ fn qcow2_backing_format(path: &Path) -> Result<Option<crate::data::disk::DiskFor
         offset += 8 + padded;
     }
     Ok(None)
+}
+
+/// Refuse a disk that is a link, or not a regular file: a machine's own disks
+/// are files in its directory, and a link there is one its VMM made.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn refuse_linked_disk(disk: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(disk) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(Error::storage(
+            "fork disk",
+            format!("{} is a link or not a regular file", disk.display()),
+        )),
+        Err(error) => Err(Error::storage(
+            "fork disk",
+            format!("{}: {error}", disk.display()),
+        )),
+    }
+}
+
+/// Open a disk layer to read its header: never through a link at its name,
+/// never blocking on a FIFO, only a regular file.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_disk_header(path: &Path) -> std::io::Result<File> {
+    let file = crate::nofollow::open_file(path, false)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
 }
 
 /// Mark a clone's disk formatted when its golden's is. A marker says so only
@@ -1992,7 +2220,8 @@ fn stage_relocated_qcow2_backings(
 fn ensure_fork_disk_chain_is_bounded(gdir: &Path) -> Result<()> {
     for (_, raw) in FORK_DISK_ROLES {
         let (disk, format) = resolve_disk_image(gdir, raw);
-        if !disk.is_file() || format != crate::data::disk::DiskFormat::Qcow2 {
+        let is_file = std::fs::symlink_metadata(&disk).is_ok_and(|metadata| metadata.is_file());
+        if !is_file || format != crate::data::disk::DiskFormat::Qcow2 {
             continue;
         }
         let depth = qcow2_backing_depth(&disk)?;
@@ -2031,9 +2260,24 @@ fn rollback_uncommitted_disk_generation(gdir: &Path, snapshot_dir: &Path) -> Res
             "snapshot directory has no generation id",
         )
     })?;
-    let generation_disk_dir = gdir.join("d").join(generation_id);
-    let contents = std::fs::read_to_string(snapshot_dir.join("generation-disks.tsv"))
-        .map_err(|error| Error::agent("recover disk generation", error.to_string()))?;
+    let generation_name = generation_id
+        .to_str()
+        .ok_or_else(|| Error::agent("recover disk generation", "generation id is not UTF-8"))?;
+    // The generation is named through its held directory: the VMM owns `d`
+    // and could swap it for a link to another machine's generations.
+    let generation_disk_dir = match crate::nofollow::pin_dir(gdir, &["d", generation_name], false) {
+        Ok(pinned) => Some(pinned),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(Error::agent("recover disk generation", error.to_string())),
+    };
+    let contents = read_snapshot_file(
+        snapshot_dir,
+        "generation-disks.tsv",
+        MAX_GENERATION_MANIFEST_BYTES,
+    )
+    .map_err(|error| Error::agent("recover disk generation", error.to_string()))?;
+    let contents = String::from_utf8(contents)
+        .map_err(|_| Error::agent("recover disk generation", "manifest is not UTF-8"))?;
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     for (line_number, line) in contents.lines().enumerate() {
@@ -2098,8 +2342,12 @@ fn rollback_uncommitted_disk_generation(gdir: &Path, snapshot_dir: &Path) -> Res
                 }
             },
             DiskFormat::Qcow2 => {
-                let base = generation_disk_dir.join(format!("{role}.base.qcow2"));
-                if base.exists() {
+                let base_name = format!("{role}.base.qcow2");
+                let base = generation_disk_dir
+                    .as_ref()
+                    .filter(|directory| directory.is_file(&base_name))
+                    .map(|directory| directory.join(&base_name));
+                if let Some(base) = base {
                     match std::fs::remove_file(&active) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2110,12 +2358,11 @@ fn rollback_uncommitted_disk_generation(gdir: &Path, snapshot_dir: &Path) -> Res
                     std::fs::rename(&base, &active).map_err(|error| {
                         Error::agent("recover disk generation", error.to_string())
                     })?;
-                } else if !active.exists() {
+                } else if std::fs::symlink_metadata(&active).is_err() {
                     return Err(Error::agent(
                         "recover disk generation",
                         format!(
-                            "both rotated base {} and active disk {} are missing",
-                            base.display(),
+                            "both rotated base {base_name} and active disk {} are missing",
                             active.display()
                         ),
                     ));
@@ -2123,18 +2370,12 @@ fn rollback_uncommitted_disk_generation(gdir: &Path, snapshot_dir: &Path) -> Res
             }
         }
     }
-    match std::fs::remove_dir_all(&generation_disk_dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(Error::agent(
-                "recover disk generation",
-                format!(
-                    "remove {} after rollback: {error}",
-                    generation_disk_dir.display()
-                ),
-            ));
-        }
+    drop(generation_disk_dir);
+    if let Err(error) = crate::nofollow::remove_tree(gdir, &["d", generation_name]) {
+        return Err(Error::agent(
+            "recover disk generation",
+            format!("remove disk generation {generation_name} after rollback: {error}"),
+        ));
     }
     File::open(gdir)
         .and_then(|directory| directory.sync_all())
@@ -2148,7 +2389,7 @@ fn recover_uncommitted_generations(
     gdir: &Path,
     snapshot_root: &Path,
 ) -> Result<()> {
-    let entries = match std::fs::read_dir(snapshot_root) {
+    let entries = match list_snapshot_dirs(snapshot_root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -2156,23 +2397,13 @@ fn recover_uncommitted_generations(
         }
     };
     let retained = db.retained_fork_snapshot(golden)?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| Error::agent("recover fork generations", error.to_string()))?;
-        if !entry
-            .file_type()
-            .map_err(|error| Error::agent("recover fork generations", error.to_string()))?
-            .is_dir()
-        {
-            continue;
-        }
-        let snapshot = entry.path();
-        if !fork_continue_snapshot(&snapshot) || snapshot.join("source-continues-v1").is_file() {
+    for snapshot in entries {
+        if !fork_continue_snapshot(&snapshot) || snapshot_has(&snapshot, "source-continues-v1") {
             continue;
         }
         rollback_uncommitted_disk_generation(gdir, &snapshot)?;
         stop_snapshot_guardian(&snapshot)?;
-        std::fs::remove_dir_all(&snapshot)
+        remove_snapshot_tree(&snapshot)
             .map_err(|error| Error::agent("recover fork generation", error.to_string()))?;
         if retained
             .as_ref()
@@ -2207,35 +2438,25 @@ fn gc_unreferenced_fork_generations(
                 .flatten()
         })
         .collect::<HashSet<_>>();
-    let entries = match std::fs::read_dir(snapshot_root) {
+    let entries = match list_snapshot_dirs(snapshot_root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(Error::agent("collect fork generations", error.to_string()));
         }
     };
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| Error::agent("collect fork generations", error.to_string()))?;
-        if !entry
-            .file_type()
-            .map_err(|error| Error::agent("collect fork generations", error.to_string()))?
-            .is_dir()
-        {
-            continue;
-        }
-        let snapshot = entry.path();
+    for snapshot in entries {
         let Some(generation) = snapshot_generation_id(&snapshot) else {
             continue;
         };
-        if !snapshot.join("source-continues-v1").is_file()
+        if !snapshot_has(&snapshot, "source-continues-v1")
             || retained.is_some_and(|retained| retained.path == snapshot)
             || live_generations.contains(generation)
         {
             continue;
         }
         stop_snapshot_guardian(&snapshot)?;
-        std::fs::remove_dir_all(&snapshot)
+        remove_snapshot_tree(&snapshot)
             .map_err(|error| Error::agent("collect fork generation", error.to_string()))?;
     }
     Ok(())
@@ -2259,10 +2480,7 @@ fn referenced_fork_generation_count(
         .filter(|generation| {
             generation.len() == 8
                 && generation.as_bytes().iter().all(u8::is_ascii_hexdigit)
-                && snapshot_root
-                    .join(generation)
-                    .join("source-continues-v1")
-                    .is_file()
+                && snapshot_has(&snapshot_root.join(generation), "source-continues-v1")
         })
         .collect::<HashSet<_>>();
     if let Some(retained) = retained {
@@ -2528,7 +2746,7 @@ impl Drop for ForkLineageMemoryReservation {
         // A published commit marker means the new generation really can retain
         // one guest's worth of charged pages. Keep its bounded reservation;
         // DB-backed reconciliation after publication and GC makes it exact.
-        if self.snapshot_dir.join("source-continues-v1").is_file() {
+        if snapshot_has(&self.snapshot_dir, "source-continues-v1") {
             return;
         }
         let rollback_units = self.previous_ram_units.saturating_add(u64::from(
@@ -2640,12 +2858,21 @@ fn rollback_prepared_disk_generation(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn read_generation_fork_disks(snapshot_dir: &Path) -> Result<Option<Vec<ForkDisk>>> {
+///
+/// The manifest is in the golden's snapshot generation, which its VMM's uid
+/// owns and could rewrite: a base it names is taken only when it is the file
+/// the branch itself recorded there, the golden's own raw disk or a rotated
+/// base in the golden's own disk generation, by real path.
+fn read_generation_fork_disks(gdir: &Path, snapshot_dir: &Path) -> Result<Option<Vec<ForkDisk>>> {
     use crate::data::disk::DiskFormat;
 
-    let path = snapshot_dir.join("generation-disks.tsv");
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(contents) => contents,
+    let contents = match read_snapshot_file(
+        snapshot_dir,
+        "generation-disks.tsv",
+        MAX_GENERATION_MANIFEST_BYTES,
+    ) {
+        Ok(contents) => String::from_utf8(contents)
+            .map_err(|_| Error::agent("read generation disk manifest", "manifest is not UTF-8"))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(Error::agent(
@@ -2654,6 +2881,13 @@ fn read_generation_fork_disks(snapshot_dir: &Path) -> Result<Option<Vec<ForkDisk
             ));
         }
     };
+    let golden_dir = gdir
+        .canonicalize()
+        .map_err(|error| Error::agent("read generation disk manifest", error.to_string()))?;
+    let generation = snapshot_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::agent("read generation disk manifest", "no generation id"))?;
     let mut disks = Vec::new();
     let mut seen = HashSet::new();
     for (line_number, line) in contents.lines().enumerate() {
@@ -2704,6 +2938,30 @@ fn read_generation_fork_disks(snapshot_dir: &Path) -> Result<Option<Vec<ForkDisk
                 format!("line {}: {error}", line_number + 1),
             )
         })?;
+        let expected = match format {
+            DiskFormat::Raw => golden_dir.join(raw),
+            DiskFormat::Qcow2 => {
+                let id = FORK_DISK_ROLES
+                    .iter()
+                    .find(|(_, role)| *role == raw)
+                    .map(|(id, _)| *id)
+                    .unwrap_or_default();
+                golden_dir
+                    .join("d")
+                    .join(generation)
+                    .join(format!("{id}.base.qcow2"))
+            }
+        };
+        if base != expected {
+            return Err(Error::storage(
+                "read generation disk manifest",
+                format!(
+                    "line {} names {}, not the golden's own disk",
+                    line_number + 1,
+                    base.display()
+                ),
+            ));
+        }
         disks.push((raw, base, format));
     }
     if disks.is_empty() {
@@ -2901,9 +3159,15 @@ pub(crate) fn discard_retained_snapshots_at(
     match std::fs::symlink_metadata(snapshot_root) {
         Ok(metadata) if metadata.file_type().is_dir() => {
             stop_snapshot_guardians(snapshot_root)?;
-            std::fs::remove_dir_all(snapshot_root).map_err(|error| {
-                Error::agent("remove retained fork snapshots", error.to_string())
-            })?;
+            // the index itself, never a directory a link swapped in names
+            match (
+                snapshot_root.parent(),
+                snapshot_root.file_name().and_then(|name| name.to_str()),
+            ) {
+                (Some(machine), Some(root)) => crate::nofollow::remove_tree(machine, &[root]),
+                _ => std::fs::remove_dir_all(snapshot_root),
+            }
+            .map_err(|error| Error::agent("remove retained fork snapshots", error.to_string()))?;
         }
         Ok(_) => {
             return Err(Error::agent(
@@ -3322,7 +3586,9 @@ pub(crate) fn prepare_forks_reusing(
         );
         (snapshot.path.clone(), true)
     } else {
-        std::fs::create_dir_all(&snapshot_root)
+        // `s` is held without following a link at it: the golden's VMM owns
+        // its directory and could swap `s` for a link to a host directory.
+        let pinned_root = pin_machine_subdir(&gdir, "s", true)
             .map_err(|e| Error::agent("create snapshot root", e.to_string()))?;
         let snapshot_dir = (0..128)
             .find_map(|_| {
@@ -3330,8 +3596,8 @@ pub(crate) fn prepare_forks_reusing(
                     Ok(suffix) => suffix,
                     Err(error) => return Some(Err(std::io::Error::other(error.to_string()))),
                 };
-                let candidate = snapshot_root.join(suffix);
-                match std::fs::create_dir(&candidate) {
+                let candidate = snapshot_root.join(&suffix);
+                match std::fs::create_dir(pinned_root.join(&suffix)) {
                     Ok(()) => Some(Ok(candidate)),
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
                     Err(error) => Some(Err(error)),
@@ -3351,15 +3617,21 @@ pub(crate) fn prepare_forks_reusing(
         .transpose()
         .map_err(|e| Error::agent("fork: resolve golden uid", e.to_string()))?;
         if let Some((uid, gid)) = vm_ids {
+            let generation = snapshot_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error::agent("create snapshot dir", "generation id is not UTF-8"))?;
             #[cfg(target_os = "linux")]
-            prepare_isolated_snapshot_permissions(&snapshot_root, &snapshot_dir)
+            prepare_isolated_snapshot_permissions(&pinned_root, generation)
                 .map_err(|e| Error::agent("fork: prepare snapshot permissions", e.to_string()))?;
-            crate::process::chown_tree(&snapshot_dir, uid, gid)
+            // through the held index, so the walk starts in the real generation
+            crate::process::chown_tree(&pinned_root.join(generation), uid, gid)
                 .map_err(|e| Error::agent("fork: chown snapshot dir", e.to_string()))?;
         }
+        drop(pinned_root);
 
         if let Err(error) = sync_fork_source(golden) {
-            let _ = std::fs::remove_dir_all(&snapshot_dir);
+            let _ = remove_snapshot_tree(&snapshot_dir);
             return Err(error);
         }
         tracing::info!(%golden, phase = "guest_synced", elapsed_ms = preparation_started.elapsed().as_millis() as u64, "fork preparation progress");
@@ -3371,7 +3643,7 @@ pub(crate) fn prepare_forks_reusing(
                 // its capture loop. Best-effort parking keeps a failed capture
                 // from turning into a permanent host-CPU leak.
                 let _ = park_forkpoint_after_capture(golden);
-                let _ = std::fs::remove_dir_all(&snapshot_dir);
+                let _ = remove_snapshot_tree(&snapshot_dir);
                 return Err(error);
             }
         };
@@ -3382,7 +3654,7 @@ pub(crate) fn prepare_forks_reusing(
                 if forkpoint_armed {
                     let _ = park_forkpoint_after_capture(golden);
                 }
-                let _ = std::fs::remove_dir_all(&snapshot_dir);
+                let _ = remove_snapshot_tree(&snapshot_dir);
                 return Err(error);
             }
         }
@@ -3409,7 +3681,7 @@ pub(crate) fn prepare_forks_reusing(
                     if forkpoint_armed {
                         let _ = park_forkpoint_after_capture(golden);
                     }
-                    let _ = std::fs::remove_dir_all(&snapshot_dir);
+                    let _ = remove_snapshot_tree(&snapshot_dir);
                     return Err(error);
                 }
             }
@@ -3665,7 +3937,7 @@ pub(crate) fn rollback_retained_fork_snapshot(
                 ),
             ));
         }
-        if !snapshot_dir.join("source-continues-v1").is_file() {
+        if !snapshot_has(snapshot_dir, "source-continues-v1") {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             rollback_uncommitted_disk_generation(&vm_data_dir(golden), snapshot_dir)?;
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -3691,7 +3963,7 @@ pub(crate) fn rollback_retained_fork_snapshot(
     if let Err(stop_error) = stop_snapshot_guardian(snapshot_dir) {
         tracing::warn!(path = %snapshot_dir.display(), %stop_error, "failed to stop rolled-back RAM guardian");
         rollback_errors.push(format!("RAM guardian cleanup failed: {stop_error}"));
-    } else if let Err(remove_error) = std::fs::remove_dir_all(snapshot_dir) {
+    } else if let Err(remove_error) = remove_snapshot_tree(snapshot_dir) {
         tracing::warn!(path = %snapshot_dir.display(), %remove_error, "failed to remove rolled-back fork snapshot");
         if remove_error.kind() != std::io::ErrorKind::NotFound {
             rollback_errors.push(format!("snapshot cleanup failed: {remove_error}"));
@@ -3941,7 +4213,7 @@ fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Resul
             .collect()
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let (disks, _gc_guards) = match read_generation_fork_disks(snapshot_dir)? {
+    let (disks, _gc_guards) = match read_generation_fork_disks(gdir, snapshot_dir)? {
         Some(disks) => (disks, Vec::new()),
         // A frozen source's active disks are the clone's base. Nothing may
         // replace them while branches read them, so a base whose chain has
@@ -3974,10 +4246,24 @@ fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Resul
         // header), then copy the `.formatted` markers so the clone never
         // reformats and wipes the inherited filesystem.
         let mut specs = Vec::with_capacity(disks.len());
+        // The golden's VMM owns the files these name: each base becomes the
+        // clone's recorded backing only once admitted as the golden's own
+        // disk (no link, a chain root attached), by the real path checked.
+        let owner = crate::disk_grants::machine_owner(gdir);
         for (raw, src, fmt) in &disks {
+            refuse_linked_disk(src)?;
+            let admitted = match fmt {
+                crate::data::disk::DiskFormat::Raw => {
+                    crate::disk_grants::admit_raw(src, owner, "branch")?
+                }
+                crate::data::disk::DiskFormat::Qcow2 => {
+                    crate::disk_grants::admit_chain(src, owner, "branch")?
+                }
+            };
             let base = src
                 .canonicalize()
                 .map_err(|e| Error::agent("clone disk", format!("{}: {e}", src.display())))?;
+            admitted.check_path(&base)?;
             let overlay = clone_dir.join(Path::new(raw).with_extension("qcow2"));
             specs.push((overlay, base, *fmt));
         }
@@ -5304,7 +5590,8 @@ tmpfs /tmp tmpfs rw 0 0
                 .unwrap();
             std::fs::set_permissions(&snapshot, std::fs::Permissions::from_mode(original_mode))
                 .unwrap();
-            prepare_isolated_snapshot_permissions(&root, &snapshot).unwrap();
+            let pinned = crate::nofollow::pin_dir(temp.path(), &["s"], false).unwrap();
+            prepare_isolated_snapshot_permissions(&pinned, "generation").unwrap();
             assert_eq!(
                 std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
                 0o711
@@ -5318,6 +5605,140 @@ tmpfs /tmp tmpfs rw 0 0
                 0o600
             );
         }
+    }
+
+    /// The modes are set on the directories themselves: an index swapped
+    /// for a link to a host directory is refused, never chmodded through.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_permissions_never_follow_a_linked_index_or_generation() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let host = temp.path().join("host");
+        std::fs::create_dir(&host).unwrap();
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let machine = temp.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        std::os::unix::fs::symlink(&host, machine.join("s")).unwrap();
+        assert!(pin_machine_subdir(&machine, "s", true).is_err());
+        std::fs::remove_file(machine.join("s")).unwrap();
+        let root = pin_machine_subdir(&machine, "s", true).unwrap();
+        std::os::unix::fs::symlink(&host, machine.join("s").join("generation")).unwrap();
+        assert!(prepare_isolated_snapshot_permissions(&root, "generation").is_err());
+        assert_eq!(
+            std::fs::metadata(&host).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+    }
+
+    /// Removing a generation, listing generations and reading their markers
+    /// never go through a machine's `s` swapped for a link to another
+    /// machine's: the other machine's generation survives.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_linked_snapshot_index_reaches_no_other_machines_generations() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("other");
+        let victim = other.join("s").join("0123abcd");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("source-continues-v1"), b"").unwrap();
+        std::fs::write(victim.join("generation-disks.tsv"), b"x").unwrap();
+        let machine = temp.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        std::os::unix::fs::symlink(other.join("s"), machine.join("s")).unwrap();
+        let named = machine.join("s").join("0123abcd");
+
+        assert!(!snapshot_has(&named, "source-continues-v1"));
+        assert!(!fork_continue_snapshot(&named));
+        assert!(read_snapshot_file(&named, "generation-disks.tsv", 64).is_err());
+        assert!(list_snapshot_dirs(&machine.join("s")).is_err());
+        assert!(remove_snapshot_tree(&named).is_err());
+        assert!(victim.join("source-continues-v1").exists());
+
+        // a generation that is itself a link is listed as nothing
+        std::fs::remove_file(machine.join("s")).unwrap();
+        std::fs::create_dir(machine.join("s")).unwrap();
+        std::os::unix::fs::symlink(&victim, machine.join("s").join("0123abcd")).unwrap();
+        assert!(list_snapshot_dirs(&machine.join("s")).unwrap().is_empty());
+        remove_snapshot_tree(&named).unwrap();
+        assert!(
+            victim.join("source-continues-v1").exists(),
+            "only the link went"
+        );
+    }
+
+    /// Snapshot metadata is never published through a generation swapped for
+    /// a link, and a link left at the partial's name fails the write.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn snapshot_metadata_is_never_written_through_a_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = temp.path().join("host");
+        std::fs::create_dir(&host).unwrap();
+        let machine = temp.path().join("machine");
+        std::fs::create_dir_all(machine.join("s")).unwrap();
+        std::os::unix::fs::symlink(&host, machine.join("s").join("0123abcd")).unwrap();
+        let path = machine.join("s").join("0123abcd").join("block-pivots.tsv");
+        assert!(atomic_write_snapshot_file(&path, b"x").is_err());
+        assert_eq!(std::fs::read_dir(&host).unwrap().count(), 0);
+
+        std::fs::remove_file(machine.join("s").join("0123abcd")).unwrap();
+        std::fs::create_dir(machine.join("s").join("0123abcd")).unwrap();
+        let victim = host.join("victim");
+        std::fs::write(&victim, b"host").unwrap();
+        std::os::unix::fs::symlink(
+            &victim,
+            machine
+                .join("s")
+                .join("0123abcd")
+                .join("block-pivots.tsv.partial"),
+        )
+        .unwrap();
+        assert!(atomic_write_snapshot_file(&path, b"x").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host");
+    }
+
+    /// A generation manifest naming any file but the golden's own disk (a
+    /// host file, another machine's disk) is refused, so it never becomes a
+    /// clone's backing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_generation_manifest_naming_a_foreign_base_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let golden = temp.path().join("golden");
+        let generation = golden.join("s").join("0123abcd");
+        std::fs::create_dir_all(&generation).unwrap();
+        std::fs::create_dir_all(golden.join("d").join("0123abcd")).unwrap();
+        let own = golden.join(crate::data::storage::STORAGE_DISK_FILENAME);
+        std::fs::write(&own, b"disk").unwrap();
+        let foreign = temp.path().join("secret");
+        std::fs::write(&foreign, b"secret").unwrap();
+        let manifest = |base: &Path| {
+            std::fs::write(
+                generation.join("generation-disks.tsv"),
+                format!(
+                    "{}\t{}\traw\n",
+                    crate::data::storage::STORAGE_DISK_FILENAME,
+                    base.display()
+                ),
+            )
+            .unwrap()
+        };
+        manifest(&foreign);
+        let error = read_generation_fork_disks(&golden, &generation).unwrap_err();
+        assert!(
+            error.to_string().contains("not the golden's own disk"),
+            "{error}"
+        );
+        manifest(&own);
+        let disks = read_generation_fork_disks(&golden, &generation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(disks[0].1, own.canonicalize().unwrap());
+        // the golden's raw disk swapped for a link is refused before it is admitted
+        std::fs::remove_file(&own).unwrap();
+        std::os::unix::fs::symlink(&foreign, &own).unwrap();
+        assert!(refuse_linked_disk(&own).is_err());
     }
 
     #[test]
@@ -5866,14 +6287,45 @@ tmpfs /tmp tmpfs rw 0 0
         std::fs::write(snapshot_dir.join("manifest.bin"), bytes).unwrap();
     }
 
+    /// A machine's control socket swapped for a link to another machine's
+    /// is refused: no command reaches the other machine.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_control_socket_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(other.join("control.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let machine = temp.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        std::os::unix::fs::symlink(other.join("control.sock"), machine.join("control.sock"))
+            .unwrap();
+        let error = control_socket_cmd_with_timeout(
+            &machine.join("control.sock"),
+            "STATUS",
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("connect control socket"),
+            "{error}"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "nothing connected to the other socket"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn snapshot_cleanup_terminates_only_the_recorded_guardian_generation() {
         use std::process::Command;
 
         let temp = tempfile::tempdir().unwrap();
-        let snapshot = temp.path().join("generation");
-        std::fs::create_dir(&snapshot).unwrap();
+        // in a machine directory of this user's, as smolvm lays snapshots out
+        let snapshot = temp.path().join("machine").join("s").join("generation");
+        std::fs::create_dir_all(&snapshot).unwrap();
         let mut child = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = child.id() as i32;
         let start_time = crate::process::process_start_time(pid).unwrap();
@@ -6585,7 +7037,8 @@ tmpfs /tmp tmpfs rw 0 0
         let root = temp.path().join("s");
         let generation = root.join("generation");
         std::fs::create_dir_all(&generation).unwrap();
-        prepare_isolated_snapshot_permissions(&root, &generation).unwrap();
+        let pinned = crate::nofollow::pin_dir(temp.path(), &["s"], false).unwrap();
+        prepare_isolated_snapshot_permissions(&pinned, "generation").unwrap();
         crate::process::chown_tree(&generation, 2_000_000, 2_000_000).unwrap();
         let metadata = generation.join("block-pivots.tsv");
         atomic_write_snapshot_file(&metadata, b"storage\t/private/disk\n").unwrap();
