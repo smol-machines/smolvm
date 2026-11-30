@@ -213,6 +213,7 @@ pub struct ResourceSpec {
     /// Allowed egress hostnames. When set, DNS answers for these names (and their
     /// subdomains) are learned into the egress allow-list so the machine can reach
     /// them by name. Combine with `allowed_cidrs` to also permit fixed ranges.
+    /// Empty list denies all DNS lookups (except internal gateway/network names).
     #[serde(default)]
     pub allowed_hosts: Option<Vec<String>>,
     /// Credential bindings substituted by the host: the workload receives a
@@ -528,6 +529,12 @@ pub struct UpdateEgressRequest {
     /// combined with removals. Mirrors `--reset-allow-list` on `machine update`.
     #[serde(default)]
     pub reset_allow_list: bool,
+    /// Deny all DNS hostname lookups (except internal gateway/network names),
+    /// replacing any allowed hosts with an empty allow list. Cannot be combined
+    /// with host additions or removals. Mirrors `--deny-all-hosts` on `machine
+    /// update`.
+    #[serde(default)]
+    pub deny_all_hosts: bool,
     #[allow(missing_docs)]
     #[serde(default)]
     pub allow_udp: Vec<String>,
@@ -1334,7 +1341,8 @@ pub struct CreateMachineRequest {
     #[schema(value_type = Vec<Object>)]
     pub egress_rules: Vec<smolvm_protocol::EgressRule>,
     /// Allowed egress hostnames (and their subdomains); DNS answers for these
-    /// names are learned into the egress allow-list.
+    /// names are learned into the egress allow-list. An empty list denies all
+    /// DNS lookups (except internal gateway/network names).
     #[serde(default)]
     pub allowed_hosts: Option<Vec<String>>,
     /// Credential bindings substituted by the host on the way out (see
@@ -3036,5 +3044,16 @@ mod registry_auth_tests {
             serde_json::json!({"network": {"mode": "wide"}})
         )
         .is_err());
+    }
+
+    #[test]
+    fn api_egress_types_parse_deny_all_hosts_and_empty_allowed_hosts() {
+        let create: CreateMachineRequest =
+            serde_json::from_value(serde_json::json!({"allowedHosts": []})).unwrap();
+        assert_eq!(create.allowed_hosts, Some(vec![]));
+
+        let update: UpdateEgressRequest =
+            serde_json::from_value(serde_json::json!({"denyAllHosts": true})).unwrap();
+        assert!(update.deny_all_hosts);
     }
 }

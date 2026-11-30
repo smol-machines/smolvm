@@ -2368,3 +2368,71 @@ fn packed_private_network_restrictions_survive_import_and_cli_overrides() {
     )
     .is_err());
 }
+
+#[test]
+fn empty_allowed_hosts_denies_all_names_and_enforces_virtio_net() {
+    use crate::network::EffectiveNetworkBackend;
+
+    // Direct CreateSpec, API allowedHosts: [], and CLI --deny-all-hosts all
+    // resolve to network=true, dns_filter_hosts=Some([]), and VirtioNet.
+    let direct = fresh(
+        CreateSpec {
+            allowed_hosts: Some(Vec::new()),
+            ..Default::default()
+        },
+        Src::Image,
+    );
+    assert!(direct.network);
+    assert_eq!(direct.dns_filter_hosts, Some(Vec::new()));
+    assert_eq!(
+        direct.launch_network_plan().backend,
+        EffectiveNetworkBackend::VirtioNet
+    );
+
+    let request: crate::api::types::CreateMachineRequest =
+        serde_json::from_value(serde_json::json!({
+            "name": "m",
+            "allowedHosts": []
+        }))
+        .unwrap();
+    let api_spec =
+        crate::api::handlers::machines::create_spec_from_request(&request, None).unwrap();
+    let api_record = resolve_from(Src::Image, api_spec, Caller::Api).unwrap();
+    assert!(api_record.network);
+    assert_eq!(api_record.dns_filter_hosts, Some(Vec::new()));
+    assert_eq!(
+        api_record.launch_network_plan().backend,
+        EffectiveNetworkBackend::VirtioNet
+    );
+
+    let (cli_spec, cli_caller) = cli_spec(&["--deny-all-hosts".to_string()]).unwrap();
+    let cli_record = resolve_from(Src::Image, cli_spec, cli_caller).unwrap();
+    assert!(cli_record.network);
+    assert_eq!(cli_record.dns_filter_hosts, Some(Vec::new()));
+    assert_eq!(
+        cli_record.launch_network_plan().backend,
+        EffectiveNetworkBackend::VirtioNet
+    );
+
+    // Explicit TSI cannot enforce an empty host allow list.
+    let err = refusal(
+        CreateSpec {
+            allowed_hosts: Some(Vec::new()),
+            network_backend: Some(crate::network::NetworkBackend::Tsi),
+            ..Default::default()
+        },
+        Src::Image,
+    );
+    assert!(err.contains("virtio-net"), "{err}");
+
+    // Credential bindings cannot be combined with an empty host allow list.
+    let err = refusal(
+        CreateSpec {
+            allowed_hosts: Some(Vec::new()),
+            credentials: Some(policy("GH_TOKEN")),
+            ..Default::default()
+        },
+        Src::Image,
+    );
+    assert!(err.contains("allow_hosts"), "{err}");
+}

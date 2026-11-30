@@ -155,7 +155,7 @@ pub struct CreateSpec {
     pub auto_ports: Option<AutoPorts>,
     /// Egress CIDR allow-list (`Some([])` denies everything).
     pub allowed_cidrs: Option<Vec<String>>,
-    /// Egress hostname allow-list.
+    /// Egress hostname allow-list (`Some([])` denies all names).
     pub allowed_hosts: Option<Vec<String>>,
     /// Block private destinations, with these exceptions.
     pub block_private: Option<Vec<String>>,
@@ -1046,9 +1046,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
         || allowed_cidrs
             .as_ref()
             .is_some_and(|cidrs| !cidrs.is_empty())
-        || allowed_hosts
-            .as_ref()
-            .is_some_and(|hosts| !hosts.is_empty());
+        || allowed_hosts.is_some();
 
     let restart_from =
         |policy: Option<RestartPolicy>, retries: Option<u32>, backoff: Option<u64>| RestartConfig {
