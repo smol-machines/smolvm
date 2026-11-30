@@ -4882,11 +4882,13 @@ fn install_credential_ca(
 
 fn checkpoint_network(vm: &VmRecord) -> CheckpointNetwork {
     let effective = vm.launch_network_plan();
-    let backend = match effective.backend {
+    // The backend the saved guest runs on, as launched; a plan made here could
+    // differ (a machine started from the CLI runs TSI, but this may be `serve`,
+    // which defaults to virtio-net), and a restore on the wrong backend leaves
+    // every socket in the guest pointing at a relay that is not there.
+    let backend = match vm.running_network_backend() {
         crate::network::EffectiveNetworkBackend::None => None,
-        crate::network::EffectiveNetworkBackend::Host => Some("host".to_string()),
-        crate::network::EffectiveNetworkBackend::Tsi => Some("tsi".to_string()),
-        crate::network::EffectiveNetworkBackend::VirtioNet => Some("virtio-net".to_string()),
+        running => Some(running.label().to_string()),
     };
     CheckpointNetwork {
         enabled: effective.has_network(),
@@ -8260,6 +8262,50 @@ pub(crate) fn test_checkpoint_manifest() -> PortableCheckpointManifest {
         agent_rootfs_digest: None,
         nested_virt: false,
         settings: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod launched_backend_tests {
+    use crate::config::VmRecord;
+
+    /// A machine launched on TSI (started from the CLI) keeps TSI in its
+    /// checkpoint even where this process would plan virtio-net for it (here
+    /// its ports force that plan), so a restore boots the backend its saved
+    /// guest's sockets are wired to.
+    #[test]
+    fn a_checkpoint_carries_the_backend_the_guest_was_launched_with() {
+        let mut vm = VmRecord::new("m".into(), 1, 512, vec![], vec![(8080, 80)], true);
+        assert_eq!(
+            vm.launch_network_plan().backend,
+            crate::network::EffectiveNetworkBackend::VirtioNet,
+            "ports plan virtio-net"
+        );
+        vm.launched_network_backend = Some("tsi".into());
+        assert_eq!(
+            vm.running_network_backend(),
+            crate::network::EffectiveNetworkBackend::Tsi
+        );
+        assert_eq!(
+            super::checkpoint_network(&vm).backend.as_deref(),
+            Some("tsi")
+        );
+
+        // A record no engine recorded a launch for falls back to the plan.
+        vm.launched_network_backend = None;
+        assert_eq!(
+            super::checkpoint_network(&vm).backend.as_deref(),
+            Some("virtio-net")
+        );
+    }
+
+    #[test]
+    fn every_backend_label_round_trips() {
+        use crate::network::EffectiveNetworkBackend as B;
+        for b in [B::None, B::Tsi, B::VirtioNet, B::Host] {
+            assert_eq!(B::from_label(b.label()), Some(b));
+        }
+        assert_eq!(B::from_label("bogus"), None);
     }
 }
 

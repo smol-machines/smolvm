@@ -5405,7 +5405,7 @@ fn check_pinned_ports_keep_network_backend(
     if pinned_ports.is_empty() {
         return Ok(());
     }
-    let golden_backend = golden_rec.launch_network_plan().backend;
+    let golden_backend = golden_rec.running_network_backend();
     let mut clone_rec = golden_rec.clone();
     clone_rec.ports = pinned_ports.to_vec();
     if clone_rec.launch_network_plan().backend == golden_backend {

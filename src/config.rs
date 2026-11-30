@@ -956,6 +956,15 @@ pub struct VmRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_window_mib: Option<u32>,
 
+    /// The network backend this machine's running VM was launched with
+    /// (`"tsi"`, `"virtio-net"`, `"host"`), recorded at boot by the process
+    /// that launched it. The default backend depends on that process: a
+    /// machine started under `serve` defaults to virtio-net, one started from
+    /// the CLI to TSI. A checkpoint or branch of the live VM must carry the
+    /// backend its saved guest actually runs on, not one replanned elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_network_backend: Option<String>,
+
     /// Persistent container-overlay owner inherited from the root of a fork
     /// lineage. A clone's live overlay keeps its original on-disk name across
     /// every generation; descendants must continue addressing that root name.
@@ -1176,6 +1185,7 @@ impl VmRecord {
             agent_rootfs_digest: None,
             agent_rootfs_path: None,
             gpu_window_mib: None,
+            launched_network_backend: None,
             fork_generation: None,
             fork_lineage_pid_start_time: None,
             fork_overlay_owner: None,
@@ -1295,6 +1305,7 @@ impl VmRecord {
             agent_rootfs_digest: None,
             agent_rootfs_path: None,
             gpu_window_mib: None,
+            launched_network_backend: None,
             fork_generation: None,
             fork_lineage_pid_start_time: None,
             fork_overlay_owner: None,
@@ -1974,10 +1985,21 @@ impl VmRecord {
         !self.credentials_supplied_by_api && !self.credentials_supplied_bindings.contains(binding)
     }
 
+    /// The network backend the running VM was launched with, as recorded at
+    /// its boot, or else the one this process would plan for the record (a
+    /// record written by an engine that did not record it).
+    pub fn running_network_backend(&self) -> crate::network::EffectiveNetworkBackend {
+        self.launched_network_backend
+            .as_deref()
+            .and_then(crate::network::EffectiveNetworkBackend::from_label)
+            .unwrap_or_else(|| self.launch_network_plan().backend)
+    }
+
     /// The network this machine launches with. A credential policy steers the
-    /// default backend to virtio-net, so anything that records or checks the
-    /// backend (validation, checkpoint capture) must plan it the same way the
-    /// launcher does, or a restore rebuilds a different device set.
+    /// default backend to virtio-net, so anything that checks the backend
+    /// before a launch must plan it the same way the launcher does. The default
+    /// also depends on the planning process (`serve` picks virtio-net), so what
+    /// a running VM actually uses is [`VmRecord::running_network_backend`].
     pub fn launch_network_plan(&self) -> crate::network::LaunchNetworkPlan {
         crate::network::plan_launch_network_with(
             &self.vm_resources(),
