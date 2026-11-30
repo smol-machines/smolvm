@@ -69,6 +69,29 @@ pub enum EffectiveNetworkBackend {
     Host,
 }
 
+impl EffectiveNetworkBackend {
+    /// The label a record and a checkpoint manifest store for this backend.
+    pub fn label(self) -> &'static str {
+        match self {
+            EffectiveNetworkBackend::None => "none",
+            EffectiveNetworkBackend::Tsi => "tsi",
+            EffectiveNetworkBackend::VirtioNet => "virtio-net",
+            EffectiveNetworkBackend::Host => "host",
+        }
+    }
+
+    /// The backend a [`EffectiveNetworkBackend::label`] names.
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "none" => Some(EffectiveNetworkBackend::None),
+            "tsi" => Some(EffectiveNetworkBackend::Tsi),
+            "virtio-net" => Some(EffectiveNetworkBackend::VirtioNet),
+            "host" => Some(EffectiveNetworkBackend::Host),
+            _ => None,
+        }
+    }
+}
+
 /// Network launch decision for a VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchNetworkPlan {

@@ -4076,14 +4076,31 @@ impl AgentManager {
                 // checkpoint to size the RAM image by (see `gpu_window_mib`).
                 let gpu_window_mib = (resources.gpu || super::requested_display().is_some())
                     .then(|| resources.effective_gpu_vram_mib());
+                // The backend this boot launches with, planned in this process
+                // as the launcher plans it: under `serve` the default is
+                // virtio-net, from the CLI it is TSI. A later checkpoint or
+                // branch of the live VM must use this, not replan it.
+                let launched_backend = Some(
+                    crate::network::plan_launch_network_with(
+                        &resources,
+                        record.dns_filter_hosts.as_deref(),
+                        record.ports.len() + record.udp_ports.len(),
+                        record.credential_policy.is_some(),
+                    )
+                    .backend
+                    .label()
+                    .to_string(),
+                );
                 if record.agent_rootfs_digest.as_deref() != Some(rootfs_digest.as_str())
                     || record.agent_rootfs_path.as_deref() != Some(rootfs_path.as_path())
                     || record.gpu_window_mib != gpu_window_mib
+                    || record.launched_network_backend != launched_backend
                 {
                     db.update_reviewed_vm(&review, name, |r| {
                         r.agent_rootfs_digest = Some(rootfs_digest.clone());
                         r.agent_rootfs_path = Some(rootfs_path.clone());
                         r.gpu_window_mib = gpu_window_mib;
+                        r.launched_network_backend = launched_backend.clone();
                     })?;
                 }
                 if record.mediated_egress_required {

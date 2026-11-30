@@ -1905,6 +1905,7 @@ impl ResolvedSpec {
             nested_virt: nested_virt.then_some(true),
             gpu_vram_mib,
             gpu_window_mib: None,
+            launched_network_backend: None,
             rosetta: rosetta.then_some(true),
             restart,
             last_exit_code: None,
