@@ -1276,19 +1276,35 @@ fn image_bakeable(image: Option<&str>) -> bool {
 }
 
 /// Whether a run's registry image must be fetched on the host because the
-/// run's egress policy keeps the guest from pulling it, by the rule
-/// `machine start` applies: a hostname list must name every registry host
-/// the pull talks to, and a CIDR-only list cannot be checked against
-/// hostnames. Without any policy the guest pulls.
+/// guest's own network cannot reach the registry, matching
+/// [`smolvm::config::VmRecord::image_needs_host_fetch`]: either the run has
+/// no outbound network (`!params.net`), or it has an egress policy whose
+/// hostname list does not cover every registry host the pull talks to.
+/// A CIDR-only list cannot be checked against hostnames, so it fetches on
+/// the host too.
 fn run_needs_host_fetch(reference: &str, params: &vm_common::CreateVmParams) -> bool {
-    let has_policy = params.dns_filter_hosts.is_some()
-        || params.allowed_cidrs.is_some()
-        || !params.egress_rules.is_empty();
-    has_policy
-        && !smolvm::registry::hosts_cover_pull(
-            reference,
-            params.dns_filter_hosts.as_deref().unwrap_or(&[]),
-        )
+    run_egress_needs_host_fetch(
+        reference,
+        params.net,
+        params.dns_filter_hosts.as_deref(),
+        params.allowed_cidrs.as_deref(),
+        &params.egress_rules,
+    )
+}
+
+fn run_egress_needs_host_fetch(
+    reference: &str,
+    net: bool,
+    dns_filter_hosts: Option<&[String]>,
+    allowed_cidrs: Option<&[String]>,
+    egress_rules: &[smolvm_protocol::EgressRule],
+) -> bool {
+    if !net {
+        return true;
+    }
+    let has_policy =
+        dns_filter_hosts.is_some() || allowed_cidrs.is_some() || !egress_rules.is_empty();
+    has_policy && !smolvm::registry::hosts_cover_pull(reference, dns_filter_hosts.unwrap_or(&[]))
 }
 
 /// Build the bake's `machine start` argv, forwarding the run's `--proxy` /
@@ -2940,6 +2956,57 @@ impl RunCmd {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_needs_host_fetch_matches_machine_start_for_no_net_and_egress_policies() {
+        // No --net: the guest has no outbound network, so the host must fetch.
+        assert!(super::run_egress_needs_host_fetch(
+            "alpine",
+            false,
+            None,
+            None,
+            &[],
+        ));
+
+        // Open --net with no policy: the guest can pull directly.
+        assert!(!super::run_egress_needs_host_fetch(
+            "alpine",
+            true,
+            None,
+            None,
+            &[],
+        ));
+
+        // --net with an allow list that does not cover the registry: host fetches.
+        let other = vec!["example.com".to_string()];
+        assert!(super::run_egress_needs_host_fetch(
+            "alpine",
+            true,
+            Some(&other),
+            None,
+            &[],
+        ));
+
+        // --net with an allow list covering Docker Hub: guest pulls directly.
+        let docker_hub = vec!["*.docker.io".to_string(), "*.docker.com".to_string()];
+        assert!(!super::run_egress_needs_host_fetch(
+            "alpine",
+            true,
+            Some(&docker_hub),
+            None,
+            &[],
+        ));
+
+        // --net with a CIDR-only policy: cannot verify hostnames, so host fetches.
+        let cidrs = vec!["1.1.1.1/32".to_string()];
+        assert!(super::run_egress_needs_host_fetch(
+            "alpine",
+            true,
+            None,
+            Some(&cidrs),
+            &[],
+        ));
+    }
+
     #[test]
     fn every_udp_allow_and_plain_deny_round_trips_through_its_create_flag() {
         for spec in [
