@@ -180,23 +180,36 @@ pub fn render_live_rules(rules: &[EgressRule]) -> Result<String, String> {
     Ok(format!("rules {json}\n"))
 }
 
+/// Render the live-policy directive that denies every DNS hostname lookup
+/// (except internal gateway/network names), even alongside allowed CIDRs.
+pub fn render_live_deny_all_hosts() -> &'static str {
+    "deny-all-hosts\n"
+}
+
 struct LivePolicy {
     allow_list: Rules,
     rules: Option<Vec<CompiledRule>>,
 }
 
 /// Parse a rendered allow list. An absent kind of entry means none of it, and a
-/// list with no entries at all admits nothing. An optional `rules <json>` line
+/// list with no entries at all admits nothing. An optional `deny-all-hosts`
+/// line (see [`render_live_deny_all_hosts`]) activates an empty hostname allow
+/// list even when CIDRs are present. An optional `rules <json>` line
 /// (see [`render_live_rules`]) carries a replacement ordered rule list; without
 /// it the rules are left as they are.
 fn parse_live_policy(bytes: &[u8]) -> Result<LivePolicy, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())?;
     let mut cidrs = Vec::new();
     let mut hosts = Vec::new();
+    let mut deny_all_hosts = false;
     let mut rules = None;
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "deny-all-hosts" && !deny_all_hosts {
+            deny_all_hosts = true;
             continue;
         }
         match line.split_once(char::is_whitespace) {
@@ -213,18 +226,25 @@ fn parse_live_policy(bytes: &[u8]) -> Result<LivePolicy, String> {
             }
             _ => {
                 return Err(format!(
-                    "line {}: expected `cidr <range>`, `host <name>` or `rules <list>`",
+                    "line {}: expected `cidr <range>`, `host <name>`, `deny-all-hosts` or `rules <list>`",
                     index + 1
                 ))
             }
         }
+    }
+    if deny_all_hosts && !hosts.is_empty() {
+        return Err("cannot combine `deny-all-hosts` with `host` entries".to_string());
     }
     let allow_list = if cidrs.is_empty() && hosts.is_empty() {
         Rules::build(Some(&[]), Some(&[]))
     } else {
         Rules::build(
             (!cidrs.is_empty()).then_some(cidrs.as_slice()),
-            (!hosts.is_empty()).then_some(hosts.as_slice()),
+            if deny_all_hosts {
+                Some(&[])
+            } else {
+                (!hosts.is_empty()).then_some(hosts.as_slice())
+            },
         )
     };
     Ok(LivePolicy { allow_list, rules })
@@ -1384,6 +1404,61 @@ mod tests {
             .replace_allow_list(&render_live_policy(&[], &["pypi.org".into()]))
             .is_err());
         assert!(!open.is_restricted());
+    }
+
+    #[test]
+    fn deny_all_hosts_blocks_dns_while_keeping_cidrs_and_redirect_rules() {
+        use smolvm_protocol::{EgressRule, FlowTransport, RuleAction};
+        let policy = EgressPolicy::new(Some(&["198.51.100.0/24".into()]), Some(&[]))
+            .with_rules(&[EgressRule {
+                transport: Some(FlowTransport::Tcp),
+                cidr: None,
+                ports: None,
+                action: RuleAction::Redirect,
+            }])
+            .unwrap();
+        assert!(policy.dns_filter_active());
+        assert!(!policy.hostname_allowed("attacker.example"));
+        assert!(policy.allows_v4(Ipv4Addr::new(198, 51, 100, 10)));
+        assert!(policy.allows_flow(
+            FlowTransport::Tcp,
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            Some(443),
+        ));
+    }
+
+    #[test]
+    fn live_deny_all_hosts_keeps_cidrs_denies_names_and_evicts_learned_ips() {
+        let policy = EgressPolicy::new(
+            Some(&["198.51.100.0/24".into()]),
+            Some(&["api.github.com".into()]),
+        );
+        let learned = IpAddr::V4(Ipv4Addr::new(140, 82, 112, 6));
+        policy.learn(Some("api.github.com".into()), &[(learned, 300)]);
+        assert!(policy.allows(learned));
+        assert!(policy.hostname_allowed("api.github.com"));
+
+        let mut rendered = render_live_policy(&["198.51.100.0/24".into()], &[]);
+        rendered.push_str(render_live_deny_all_hosts());
+        policy.replace_allow_list(&rendered).unwrap();
+
+        assert!(policy.dns_filter_active());
+        assert!(!policy.hostname_allowed("api.github.com"));
+        assert!(!policy.hostname_allowed("example.com"));
+        assert!(!policy.allows(learned));
+        assert!(policy.allows_v4(Ipv4Addr::new(198, 51, 100, 7)));
+
+        // Contradictory or duplicate deny-all-hosts directives are rejected.
+        let mut bad = render_live_policy(&[], &["api.github.com".into()]);
+        bad.push_str(render_live_deny_all_hosts());
+        assert!(policy.replace_allow_list(&bad).is_err());
+        assert!(policy
+            .replace_allow_list(&format!(
+                "{}{}",
+                render_live_deny_all_hosts(),
+                render_live_deny_all_hosts()
+            ))
+            .is_err());
     }
 
     #[test]

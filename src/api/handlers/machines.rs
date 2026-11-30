@@ -7758,6 +7758,7 @@ pub async fn update_machine_egress(
         outbound_localhost_only: req.outbound_localhost_only,
         allow_all: req.allow_all,
         reset_allow_list: req.reset_allow_list,
+        deny_all_hosts: req.deny_all_hosts,
         allow_udp: parse_udp(&req.allow_udp)?,
         remove_allow_udp: parse_udp(&req.remove_allow_udp)?,
     };

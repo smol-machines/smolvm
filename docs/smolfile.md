@@ -63,6 +63,7 @@ init = ["pip install -r requirements.txt"]  # run once as root, on the machine's
 [network]
 allow_hosts = ["api.stripe.com"]      # resolved at VM start; the host and its subdomains (implies net)
 allow_host_patterns = ["api.example.com", "*.files.example.com"]  # exact name, or subdomains only
+deny_all_hosts = false                # true denies all DNS hostname lookups except internal gateway/network names (implies net)
 allow_cidrs = ["10.0.0.0/8"]          # IP/CIDR ranges (implies net)
 block_private = true                  # public internet open; LAN, metadata, CGNAT, host loopback blocked
 allow_private = ["10.20.0.0/16"]      # private ranges re-opened under block_private (implies it)

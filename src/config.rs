@@ -395,6 +395,11 @@ pub struct EgressUpdate {
     /// egress; it cannot be combined with removals, which would have nothing
     /// to remove.
     pub reset_allow_list: bool,
+    /// Deny all DNS hostname lookups (except internal gateway/network names),
+    /// replacing any allowed hosts with an empty allow list (`--deny-all-hosts`
+    /// on the CLI, `denyAllHosts` on the API). Cannot be combined with host
+    /// additions or removals.
+    pub deny_all_hosts: bool,
     #[allow(missing_docs)]
     pub allow_udp: Vec<smolvm_protocol::EgressRule>,
     #[allow(missing_docs)]
@@ -416,6 +421,7 @@ impl EgressUpdate {
             && self.remove_allow_hosts.is_empty()
             && self.remove_allow_cidrs.is_empty()
             && !self.reset_allow_list
+            && !self.deny_all_hosts
             && !self.changes_udp_rules()
     }
 }
@@ -1655,20 +1661,20 @@ impl VmRecord {
         } else {
             Vec::new()
         };
-        self.replace_egress_and_rules(network, cidrs, hosts, rules)
+        self.replace_egress_and_rules(network, cidrs, (!hosts.is_empty()).then_some(hosts), rules)
     }
 
     fn replace_egress_and_rules(
         &mut self,
         network: bool,
         cidrs: Vec<String>,
-        hosts: Vec<String>,
+        hosts: Option<Vec<String>>,
         rules: Vec<smolvm_protocol::EgressRule>,
     ) -> Result<()> {
         let mut next = self.clone();
         next.network = network;
         next.allowed_cidrs = (!cidrs.is_empty()).then_some(cidrs);
-        next.dns_filter_hosts = (!hosts.is_empty()).then_some(hosts);
+        next.dns_filter_hosts = hosts;
         let adds_rules = !rules.is_empty() && rules != self.egress_rules;
         next.egress_rules = rules;
         if let Some(credentials) = next.credential_policy.as_ref() {
@@ -1806,9 +1812,20 @@ impl VmRecord {
         if update.is_empty() {
             return Ok(None);
         }
+        if update.deny_all_hosts
+            && (!update.allow_hosts.is_empty()
+                || !update.allow_host_patterns.is_empty()
+                || !update.remove_allow_hosts.is_empty())
+        {
+            return Err(crate::Error::config(
+                "update",
+                "cannot combine --deny-all-hosts / denyAllHosts with host allow-list additions or removals",
+            ));
+        }
         let mut hosts = self.dns_filter_hosts.clone().unwrap_or_default();
         let mut cidrs = self.allowed_cidrs.clone().unwrap_or_default();
-        let was_restricted = !hosts.is_empty() || !cidrs.is_empty();
+        let mut deny_all_hosts = self.dns_filter_hosts.as_deref() == Some(&[]);
+        let was_restricted = self.dns_filter_hosts.is_some() || self.allowed_cidrs.is_some();
 
         if update.reset_allow_list {
             if !update.remove_allow_hosts.is_empty() || !update.remove_allow_cidrs.is_empty() {
@@ -1820,6 +1837,11 @@ impl VmRecord {
             }
             hosts.clear();
             cidrs.clear();
+            deny_all_hosts = false;
+        }
+        if update.deny_all_hosts {
+            hosts.clear();
+            deny_all_hosts = true;
         }
 
         for host in &update.remove_allow_hosts {
@@ -1905,7 +1927,15 @@ impl VmRecord {
             }
         }
 
-        if was_restricted && hosts.is_empty() && cidrs.is_empty() && !update.allow_all {
+        let next_hosts = if !hosts.is_empty() {
+            Some(hosts)
+        } else if deny_all_hosts {
+            Some(Vec::new())
+        } else {
+            None
+        };
+
+        if was_restricted && next_hosts.is_none() && cidrs.is_empty() && !update.allow_all {
             return Err(crate::Error::config(
                 "update",
                 "removing the last allowed host or CIDR would allow egress to every host; \
@@ -1914,7 +1944,7 @@ impl VmRecord {
             ));
         }
         let mut next = self.clone();
-        next.replace_egress_and_rules(true, cidrs, hosts, rules)?;
+        next.replace_egress_and_rules(true, cidrs, next_hosts, rules)?;
         Ok(Some(next))
     }
 
@@ -2165,6 +2195,96 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("replaces"), "{err}");
+    }
+
+    #[test]
+    fn updated_egress_deny_all_hosts_sets_preserves_and_guards_empty_host_list() {
+        let mut record = VmRecord::new("m".to_string(), 1, 512, vec![], vec![], true);
+        record.allowed_cidrs = Some(vec!["198.51.100.0/24".to_string()]);
+        record.dns_filter_hosts = Some(vec!["old.example".to_string()]);
+
+        // Contradicts host additions or removals.
+        assert!(record
+            .updated_egress(&EgressUpdate {
+                deny_all_hosts: true,
+                allow_hosts: vec!["pypi.org".to_string()],
+                ..Default::default()
+            })
+            .is_err());
+        assert!(record
+            .updated_egress(&EgressUpdate {
+                deny_all_hosts: true,
+                remove_allow_hosts: vec!["old.example".to_string()],
+                ..Default::default()
+            })
+            .is_err());
+
+        // Replaces allowed hosts with Some([]) while keeping allowed CIDRs.
+        let denied = record
+            .updated_egress(&EgressUpdate {
+                deny_all_hosts: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(denied.dns_filter_hosts, Some(vec![]));
+        assert_eq!(
+            denied.allowed_cidrs,
+            Some(vec!["198.51.100.0/24".to_string()])
+        );
+        assert!(record.check_live_egress(&denied).is_ok());
+
+        // Subsequent CIDR-only update preserves deny-all-hosts (does not turn into None).
+        let with_cidr = denied
+            .updated_egress(&EgressUpdate {
+                allow_cidrs: vec!["203.0.113.0/24".to_string()],
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(with_cidr.dns_filter_hosts, Some(vec![]));
+        assert_eq!(
+            with_cidr.allowed_cidrs,
+            Some(vec![
+                "198.51.100.0/24".to_string(),
+                "203.0.113.0/24".to_string()
+            ])
+        );
+
+        // Reset + deny-all-hosts drops CIDRs and keeps empty host allow list.
+        let names_only_denied = with_cidr
+            .updated_egress(&EgressUpdate {
+                reset_allow_list: true,
+                deny_all_hosts: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(names_only_denied.allowed_cidrs, None);
+        assert_eq!(names_only_denied.dns_filter_hosts, Some(vec![]));
+
+        // Plain reset without allow_all refuses to lift deny-all-hosts.
+        let err = names_only_denied
+            .updated_egress(&EgressUpdate {
+                reset_allow_list: true,
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("every host"), "{err}");
+
+        // Adding a host transitions cleanly from Some([]) to Some([host]).
+        let reopened = names_only_denied
+            .updated_egress(&EgressUpdate {
+                allow_host_patterns: vec!["api.example.com".to_string()],
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reopened.dns_filter_hosts,
+            Some(vec!["=api.example.com".to_string()])
+        );
     }
 
     fn udp_allow(spec: &str) -> smolvm_protocol::EgressRule {
