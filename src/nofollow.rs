@@ -1494,6 +1494,7 @@ mod tests {
         // modes and owners change by descriptor, never through a link
         std::fs::write(other.path().join("victim"), b"x").unwrap();
         std::os::unix::fs::symlink(other.path().join("victim"), pinned.join("partial")).unwrap();
+        #[cfg(target_os = "linux")]
         assert!(pinned.set_mode("partial", 0o777).is_err());
         use std::os::unix::fs::PermissionsExt;
         assert_ne!(

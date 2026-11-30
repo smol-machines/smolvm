@@ -110,6 +110,8 @@ pub use launcher::{
     create_disk_overlays, find_lib_dir, launch_agent_vm, validate_external_interceptor,
     DiskOverlaySpec, LaunchConfig, LaunchFeatures, VmDisks,
 };
+#[cfg(unix)]
+pub(crate) use manager::SocketRefusal;
 pub(crate) use manager::{allocate_live_port, cleanup_dead_vm_runtime_at};
 pub use manager::{
     apply_live_credential_bindings, apply_live_credential_values, apply_live_egress_policy,
@@ -126,8 +128,6 @@ pub use manager::{
     EGRESS_TELEMETRY_FILE, SHARED_PACK_POINTER,
 };
 pub(crate) use manager::{connect_socket_in, sweep_machine_leftovers};
-#[cfg(unix)]
-pub(crate) use manager::SocketRefusal;
 
 /// Agent VM name.
 pub const AGENT_VM_NAME: &str = "smolvm-agent";
