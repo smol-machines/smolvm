@@ -1013,6 +1013,7 @@ pub(crate) fn connect_machine_socket(
         SocketRefusal::Unreachable(e) => {
             format!("{e}; a machine started before live changes were supported needs a restart")
         }
+        #[cfg(unix)]
         SocketRefusal::Refused(reason) => reason,
     })
 }
@@ -1024,6 +1025,7 @@ pub(crate) enum SocketRefusal {
     Unreachable(std::io::Error),
     /// Something is there, but it is not the directory's own socket: a link,
     /// a second name for a socket elsewhere, or a socket another user serves.
+    #[cfg(unix)]
     Refused(String),
 }
 
@@ -1031,6 +1033,7 @@ impl std::fmt::Display for SocketRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SocketRefusal::Unreachable(e) => write!(f, "{e}"),
+            #[cfg(unix)]
             SocketRefusal::Refused(reason) => write!(f, "{reason}"),
         }
     }

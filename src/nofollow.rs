@@ -258,7 +258,7 @@ pub(crate) fn remove_tree(base: &Path, components: &[&str]) -> std::io::Result<(
 /// blocks, not their lengths: disks are sparse), walked without following a
 /// link, entered no deeper than [`MAX_TREE_DEPTH`] directories. What cannot be
 /// read counts nothing.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn tree_blocks(base: &Path) -> u64 {
     match unix::open_dirs(base, &[], false) {
         Ok((dir, _)) => unix::tree_blocks_at(&dir, MAX_TREE_DEPTH),
@@ -267,7 +267,7 @@ pub(crate) fn tree_blocks(base: &Path) -> u64 {
 }
 
 /// How deep [`tree_blocks`] walks.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const MAX_TREE_DEPTH: usize = 16;
 
 /// Replace `base/<components…>` with `bytes`, mode `mode` from its creation:
@@ -419,6 +419,7 @@ impl PinnedDir {
     }
 
     /// The held directory, opened as a file (to sync it, or `fstat` it).
+    #[cfg(unix)]
     pub(crate) fn open(&self) -> std::io::Result<std::fs::File> {
         #[cfg(unix)]
         {
@@ -454,6 +455,7 @@ impl PinnedDir {
 
     /// Create `name` in the held directory, which must not exist yet (a link
     /// left there fails the create, never redirects it), mode `mode`.
+    #[cfg(unix)]
     pub(crate) fn create_new(&self, name: &str, mode: u32) -> std::io::Result<std::fs::File> {
         #[cfg(unix)]
         {
@@ -477,6 +479,7 @@ impl PinnedDir {
 
     /// Read `name` in the held directory as [`read`] does: regular, one
     /// name, an allowed owner, at most `max` bytes.
+    #[cfg(unix)]
     pub(crate) fn read(&self, name: &str, max: u64) -> std::io::Result<Vec<u8>> {
         #[cfg(unix)]
         {
@@ -509,6 +512,7 @@ impl PinnedDir {
     }
 
     /// Whether `name` in the held directory is a directory (not a link).
+    #[cfg(unix)]
     pub(crate) fn is_dir(&self, name: &str) -> bool {
         #[cfg(unix)]
         {
@@ -522,6 +526,7 @@ impl PinnedDir {
     }
 
     /// The names in the held directory.
+    #[cfg(unix)]
     pub(crate) fn list(&self) -> std::io::Result<Vec<String>> {
         #[cfg(unix)]
         {
@@ -559,6 +564,7 @@ impl PinnedDir {
     }
 
     /// Rename `from` to `to`, both in the held directory.
+    #[cfg(unix)]
     pub(crate) fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
         #[cfg(unix)]
         {
@@ -572,6 +578,7 @@ impl PinnedDir {
 
     /// Set the mode of `name` in the held directory, a file or directory
     /// that is not a link (a link is refused), by descriptor.
+    #[cfg(target_os = "linux")]
     pub(crate) fn set_mode(&self, name: &str, mode: u32) -> std::io::Result<()> {
         #[cfg(unix)]
         {
@@ -1042,6 +1049,7 @@ mod unix {
     }
 
     /// [`super::tree_blocks`] of the open directory `dir`.
+    #[cfg(target_os = "linux")]
     pub(super) fn tree_blocks_at(dir: &OwnedFd, depth: usize) -> u64 {
         let Ok(names) = dir.try_clone().and_then(list) else {
             return 0;
@@ -1433,6 +1441,7 @@ mod tests {
 
     /// The blocks below a directory are counted without entering a linked
     /// directory.
+    #[cfg(target_os = "linux")]
     #[test]
     fn tree_blocks_count_the_tree_not_what_links_name() {
         let dir = tempfile::tempdir().unwrap();

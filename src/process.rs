@@ -4240,6 +4240,7 @@ pub fn read_machine_pid_file(path: &std::path::Path) -> Option<(Pid, Option<u64>
 /// ([`machine_named_pid_trusted`]). On Linux the process is pinned by a pidfd
 /// across the checks and the signal, so a pid reused in between is never
 /// signalled. Returns whether the signal was sent.
+#[cfg(target_os = "linux")]
 pub(crate) fn kill_machine_named_pid(dir: &std::path::Path, pid: Pid, start_time: u64) -> bool {
     let owner = machine_dir_untrusted_owner(dir);
     #[cfg(target_os = "linux")]
@@ -5522,7 +5523,7 @@ mod tests {
 
     /// A pid named by a machine's file is signalled only when it is still the
     /// process started then: another start time leaves it alone.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_machine_named_pid_with_another_start_time_is_not_signalled() {
         let dir = tempfile::tempdir().unwrap();
