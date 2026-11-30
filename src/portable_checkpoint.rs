@@ -7717,8 +7717,14 @@ fn install_with(
                 "the staged checkpoint directory was replaced while it was staged",
             ));
         }
-        // From here on the published directory is reached through the held one.
-        let destination = staging.path();
+        // From here on the published directory is reached through the held
+        // one where its path follows the rename (Linux), elsewhere by the
+        // name just checked to be it.
+        let destination = if staging.path_follows_renames() {
+            staging.path()
+        } else {
+            destination.as_path()
+        };
 
         // The machine's disks now belong to this resume, kept or replaced.
         remove_paused_disks_marker(vm_data_dir)?;

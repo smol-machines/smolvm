@@ -406,6 +406,12 @@ impl PinnedDir {
         &self.path
     }
 
+    /// Whether [`PinnedDir::path`] keeps naming the held directory after it
+    /// is renamed (`/proc/self/fd/N`), rather than the name it was opened by.
+    pub(crate) fn path_follows_renames(&self) -> bool {
+        self.path.starts_with("/proc/self/fd")
+    }
+
     /// `name` in the held directory.
     pub(crate) fn join(&self, name: impl AsRef<Path>) -> std::path::PathBuf {
         self.path.join(name)
@@ -1474,6 +1480,8 @@ mod tests {
         std::os::unix::fs::symlink(other.path(), dir.path().join("s")).unwrap();
 
         assert_eq!(pinned.read("manifest.bin", 64).unwrap(), b"ours");
+        // only /proc/self/fd/N names the held directory itself
+        #[cfg(target_os = "linux")]
         assert_eq!(
             std::fs::read(pinned.join("manifest.bin")).unwrap(),
             b"ours",
