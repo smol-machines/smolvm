@@ -138,7 +138,7 @@ fn compact_dir(gdir: &Path) -> PathBuf {
 fn pin_merge_dir(gdir: &Path) -> Result<(crate::nofollow::PinnedDir, crate::nofollow::PinnedDir)> {
     let disk_root = super::pin_machine_subdir(gdir, "d", true)
         .map_err(|e| compact_err("create merge dir", e))?;
-    let merge_dir = super::pin_machine_subdir(disk_root.path(), "c", true)
+    let merge_dir = super::pin_machine_subdir(&disk_root.path(), "c", true)
         .map_err(|e| compact_err("create merge dir", e))?;
     Ok((disk_root, merge_dir))
 }

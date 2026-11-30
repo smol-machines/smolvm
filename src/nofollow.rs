@@ -210,7 +210,7 @@ pub(crate) fn list(base: &Path, components: &[&str]) -> std::io::Result<Vec<Stri
 /// Remove `base/<components…>`, a file, socket or link (never what a link
 /// names), no directory on the way followed if it is a link. Missing is not
 /// an error.
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "linux", test)))]
 pub(crate) fn remove(base: &Path, components: &[&str]) -> std::io::Result<()> {
     let (name, dirs) = split(components)?;
     let dir = match unix::open_dirs(base, dirs, false) {
@@ -368,24 +368,10 @@ pub(crate) fn pin_dir(
     #[cfg(unix)]
     {
         let (fd, owner) = unix::open_dirs(base, components, create)?;
-        #[cfg(target_os = "linux")]
-        let path = {
-            use std::os::fd::AsRawFd;
-            let pinned = std::path::PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
-            if pinned.is_dir() {
-                pinned
-            } else {
-                // no /proc: the checked path, as on other systems
-                components
-                    .iter()
-                    .fold(base.to_path_buf(), |path, name| path.join(name))
-            }
-        };
-        #[cfg(not(target_os = "linux"))]
-        let path = components
+        let checked = components
             .iter()
             .fold(base.to_path_buf(), |path, name| path.join(name));
-        Ok(PinnedDir { fd, owner, path })
+        Ok(PinnedDir::held(fd, owner, checked))
     }
     #[cfg(not(unix))]
     {
@@ -401,20 +387,72 @@ pub(crate) fn pin_dir(
 }
 
 impl PinnedDir {
-    /// A path naming the held directory itself, for this process only.
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+    /// Hold the open directory `fd`, last reached at `checked`. On Linux its
+    /// path names the descriptor itself through `/proc/self/fd`.
+    #[cfg(unix)]
+    fn held(fd: std::os::fd::OwnedFd, owner: unix::Owner, checked: std::path::PathBuf) -> Self {
+        #[cfg(target_os = "linux")]
+        let path = {
+            use std::os::fd::AsRawFd;
+            let pinned = std::path::PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+            // no /proc: the checked path, as on other systems
+            if pinned.is_dir() {
+                pinned
+            } else {
+                checked
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let path = checked;
+        PinnedDir { fd, owner, path }
     }
 
     /// Whether [`PinnedDir::path`] keeps naming the held directory after it
-    /// is renamed (`/proc/self/fd/N`), rather than the name it was opened by.
+    /// is renamed: through `/proc/self/fd/N` on Linux, or where its
+    /// descriptor is now on macOS, rather than the name it was opened by.
     pub(crate) fn path_follows_renames(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.current_path().is_some() {
+            return true;
+        }
         self.path.starts_with("/proc/self/fd")
     }
 
-    /// `name` in the held directory.
+    /// A path naming the held directory itself, for this process only.
+    ///
+    /// On Linux it names the open directory through `/proc/self/fd`. On macOS
+    /// it is where the open directory is now, asked of the kernel each time
+    /// (`F_GETPATH`), so a directory moved away and replaced by a link is
+    /// still the one named, not the link's target.
+    pub(crate) fn path(&self) -> std::path::PathBuf {
+        #[cfg(target_os = "macos")]
+        if let Some(current) = self.current_path() {
+            return current;
+        }
+        self.path.clone()
+    }
+
+    /// `name` in the held directory (see [`PinnedDir::path`]).
     pub(crate) fn join(&self, name: impl AsRef<Path>) -> std::path::PathBuf {
-        self.path.join(name)
+        self.path().join(name)
+    }
+
+    /// Where the held directory is now, from its descriptor.
+    #[cfg(target_os = "macos")]
+    fn current_path(&self) -> Option<std::path::PathBuf> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let mut buffer = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: F_GETPATH writes at most PATH_MAX bytes into the buffer.
+        let result =
+            unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) };
+        if result == -1 {
+            return None;
+        }
+        let end = buffer.iter().position(|&b| b == 0)?;
+        Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+            &buffer[..end],
+        )))
     }
 
     /// The held directory's owner: the machine's own user, below a machine's
@@ -547,13 +585,32 @@ impl PinnedDir {
     /// The directory `name` in the held one, held in turn; with `create`,
     /// made first when missing.
     pub(crate) fn pin(&self, name: &str, create: bool) -> std::io::Result<PinnedDir> {
-        pin_dir(&self.path, &[name], create)
+        #[cfg(unix)]
+        {
+            let (fd, owner) =
+                unix::open_dirs_from(self.fd.try_clone()?, self.owner, &[name], create)?;
+            Ok(PinnedDir::held(fd, owner, self.join(name)))
+        }
+        #[cfg(not(unix))]
+        {
+            pin_dir(&self.path, &[name], create)
+        }
     }
 
     /// Remove `name` (a file, socket or link) from the held directory;
     /// missing is not an error.
     pub(crate) fn remove(&self, name: &str) -> std::io::Result<()> {
-        remove(&self.path, &[name])
+        #[cfg(unix)]
+        {
+            match unix::unlink_at(&self.fd, name) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            remove(&self.path, &[name])
+        }
     }
 
     /// Remove `name` and everything below it from the held directory, no link
@@ -831,7 +888,7 @@ mod unix {
     ) -> std::io::Result<(OwnedFd, Owner)> {
         let path = c_name(base.as_os_str().as_bytes())?;
         // SAFETY: a NUL-terminated path.
-        let mut dir = owned(unsafe {
+        let dir = owned(unsafe {
             libc::open(
                 path.as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
@@ -842,6 +899,17 @@ mod unix {
             uid: meta.uid(),
             gid: meta.gid(),
         };
+        open_dirs_from(dir, owner, dirs, create)
+    }
+
+    /// [`open_dirs`] from the open directory `dir`, whose owner is `owner`:
+    /// each of `dirs` is entered without following a link, never by path.
+    pub(super) fn open_dirs_from(
+        mut dir: OwnedFd,
+        owner: Owner,
+        dirs: &[&str],
+        create: bool,
+    ) -> std::io::Result<(OwnedFd, Owner)> {
         let open =
             |dir: &OwnedFd, name: &str| open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0);
         for name in dirs {
@@ -1480,8 +1548,6 @@ mod tests {
         std::os::unix::fs::symlink(other.path(), dir.path().join("s")).unwrap();
 
         assert_eq!(pinned.read("manifest.bin", 64).unwrap(), b"ours");
-        // only /proc/self/fd/N names the held directory itself
-        #[cfg(target_os = "linux")]
         assert_eq!(
             std::fs::read(pinned.join("manifest.bin")).unwrap(),
             b"ours",

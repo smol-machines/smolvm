@@ -7723,8 +7723,9 @@ fn install_with(
         let destination = if staging.path_follows_renames() {
             staging.path()
         } else {
-            destination.as_path()
+            destination.clone()
         };
+        let destination = destination.as_path();
 
         // The machine's disks now belong to this resume, kept or replaced.
         remove_paused_disks_marker(vm_data_dir)?;
