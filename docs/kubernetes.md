@@ -41,7 +41,10 @@ on the pod network at L2. The shim checks every frame the guest sends and drops:
 - IPv6, VLAN-tagged frames and every EtherType but IPv4 and ARP; IPv4 source
   routes; IP-in-IP, GRE and other tunnel protocols; headers that do not parse.
 
-The pod is IPv4-only inside the VM. Frames toward the guest pass unchanged.
+The pod is IPv4-only inside the VM. Frames toward the guest pass unchanged. No
+smolvm egress policy runs on the pod network, so a machine with one
+(`--allow-cidr`, `--allow-host`, `--deny-cidr`, `--block-private`) is refused
+there rather than started without it: use a Kubernetes NetworkPolicy.
 
 ## Shim child-process ownership
 

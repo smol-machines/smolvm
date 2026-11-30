@@ -312,23 +312,210 @@ fn connect(socket: &Path) -> Result<AgentClient, String> {
     AgentClient::connect_with_retry(socket).map_err(|e| format!("connect to sandbox agent: {e}"))
 }
 
+/// The longest one Pod* control exchange may take once connected. The guest
+/// answers these, and the socket's own read timeout only bounds each wait for
+/// a byte: a guest that keeps sending `Progress` frames, or a byte at a time,
+/// would otherwise hold the request, and the blocking thread serving it,
+/// forever.
+const POD_REQUEST_DEADLINE: Duration = Duration::from_secs(120);
+
+/// Pod* control exchanges in flight at once to one sandbox. Each holds a
+/// blocking thread of the shim's runtime for up to [`POD_REQUEST_DEADLINE`];
+/// past this, a request fails at once instead of queuing another thread
+/// behind a guest that does not answer.
+const MAX_POD_REQUESTS_IN_FLIGHT: usize = 32;
+
 /// One-shot request/response on a fresh agent connection. All Pod* control
 /// requests (create/exec/signal/pids/delete) are single-frame exchanges, so a
 /// short-lived connection per request keeps them independent of the per-process
 /// streaming connections.
 fn pod_request(socket: &Path, req: &AgentRequest) -> Result<AgentResponse, String> {
+    pod_request_within(
+        socket,
+        req,
+        POD_REQUEST_DEADLINE,
+        MAX_POD_REQUESTS_IN_FLIGHT,
+    )
+}
+
+fn pod_request_within(
+    socket: &Path,
+    req: &AgentRequest,
+    deadline: Duration,
+    max_in_flight: usize,
+) -> Result<AgentResponse, String> {
+    let _in_flight = InFlight::enter(socket, max_in_flight).ok_or_else(|| {
+        format!(
+            "{}: the sandbox agent already has {max_in_flight} requests outstanding",
+            req.log_summary()
+        )
+    })?;
     let mut client = connect(socket)?;
+    let watch = deadlines().watch(
+        client
+            .clone_stream()
+            .map_err(|e| format!("clone agent connection: {e}"))?,
+        std::time::Instant::now() + deadline,
+    );
+    let late = |e: String| {
+        if watch.fired() {
+            format!(
+                "{}: the sandbox agent did not answer within {deadline:?}",
+                req.log_summary()
+            )
+        } else {
+            e
+        }
+    };
     client
         .send_raw(req)
-        .map_err(|e| format!("send {}: {e}", req.log_summary()))?;
+        .map_err(|e| late(format!("send {}: {e}", req.log_summary())))?;
     // Skip Progress-style frames; return the first terminal response.
     loop {
         match client
             .recv_raw()
-            .map_err(|e| format!("recv {}: {e}", req.log_summary()))?
+            .map_err(|e| late(format!("recv {}: {e}", req.log_summary())))?
         {
             AgentResponse::Progress { .. } => continue,
             resp => return Ok(resp),
+        }
+    }
+}
+
+/// Counts the requests in flight to each sandbox socket.
+struct InFlight {
+    socket: PathBuf,
+}
+
+fn in_flight() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static IN_FLIGHT: std::sync::OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+        std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(Default::default)
+}
+
+impl InFlight {
+    fn enter(socket: &Path, max: usize) -> Option<Self> {
+        let mut counts = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(socket.to_path_buf()).or_insert(0);
+        if *count >= max {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            socket: socket.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut counts = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.socket) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.socket);
+            }
+        }
+    }
+}
+
+/// One thread that shuts each watched connection once its deadline passes,
+/// so a blocked read on it returns. One thread for every request, rather than
+/// a timer thread per request.
+struct Deadlines {
+    watched: Mutex<Vec<Watched>>,
+    changed: std::sync::Condvar,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+struct Watched {
+    id: u64,
+    at: std::time::Instant,
+    stream: smolvm::platform::uds::UdsStream,
+    fired: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A connection under watch; dropping it stops the watch.
+struct Watch {
+    id: u64,
+    fired: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Watch {
+    /// Whether the deadline passed and the connection was shut.
+    fn fired(&self) -> bool {
+        self.fired.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        deadlines()
+            .watched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|w| w.id != self.id);
+    }
+}
+
+fn deadlines() -> &'static Deadlines {
+    static DEADLINES: std::sync::OnceLock<&'static Deadlines> = std::sync::OnceLock::new();
+    DEADLINES.get_or_init(|| {
+        let deadlines: &'static Deadlines = Box::leak(Box::new(Deadlines {
+            watched: Mutex::new(Vec::new()),
+            changed: std::sync::Condvar::new(),
+            next_id: std::sync::atomic::AtomicU64::new(0),
+        }));
+        let spawned = std::thread::Builder::new()
+            .name("pod-request-deadlines".into())
+            .spawn(move || deadlines.run());
+        if let Err(e) = spawned {
+            // Requests still get the socket's per-read timeout.
+            warn!("pod request deadlines unavailable: {e}");
+        }
+        deadlines
+    })
+}
+
+impl Deadlines {
+    fn watch(&self, stream: smolvm::platform::uds::UdsStream, at: std::time::Instant) -> Watch {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.watched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Watched {
+                id,
+                at,
+                stream,
+                fired: Arc::clone(&fired),
+            });
+        self.changed.notify_one();
+        Watch { id, fired }
+    }
+
+    fn run(&self) {
+        let mut watched = self.watched.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = std::time::Instant::now();
+            watched.retain(|w| {
+                if w.at > now {
+                    return true;
+                }
+                w.fired.store(true, Ordering::SeqCst);
+                let _ = w.stream.shutdown(std::net::Shutdown::Both);
+                false
+            });
+            let wait = watched
+                .iter()
+                .map(|w| w.at.saturating_duration_since(now))
+                .min()
+                .unwrap_or(Duration::from_secs(3600));
+            watched = self
+                .changed
+                .wait_timeout(watched, wait)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 }
@@ -1431,6 +1618,146 @@ impl PodBackend for ShimBackend {
             Self::Mock(b) => b.stats(id).await,
             Self::Engine(b) => b.stats(id).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod pod_request_tests {
+    //! A hostile guest agent answering the shim's Pod* requests, served on a
+    //! real Unix socket and driven through the real `pod_request` path.
+    use super::*;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Instant;
+
+    #[derive(Clone, Copy)]
+    enum Agent {
+        /// Reads the request and never answers.
+        Silent,
+        /// Sends a `Progress` frame every 20 ms, forever.
+        ProgressForever,
+        /// Sends a frame header, then one body byte every 20 ms.
+        Drip,
+        /// Answers properly, after one `Progress` frame.
+        Honest,
+    }
+
+    fn frame(response: &AgentResponse) -> Vec<u8> {
+        smolvm_protocol::encode_message(response).unwrap()
+    }
+
+    fn serve(mut stream: UnixStream, agent: Agent) {
+        let mut header = [0u8; 4];
+        if stream.read_exact(&mut header).is_err() {
+            return;
+        }
+        let mut body = vec![0u8; u32::from_be_bytes(header) as usize];
+        if stream.read_exact(&mut body).is_err() {
+            return;
+        }
+        let progress = frame(&AgentResponse::Progress {
+            message: "working".into(),
+            percent: None,
+            layer: None,
+        });
+        let tick = || std::thread::sleep(Duration::from_millis(20));
+        match agent {
+            Agent::Silent => {
+                // Hold the connection until the shim shuts it.
+                let _ = stream.read(&mut [0u8; 1]);
+            }
+            Agent::ProgressForever => {
+                while stream.write_all(&progress).is_ok() {
+                    tick();
+                }
+            }
+            Agent::Drip => {
+                let pids = frame(&AgentResponse::Pids { pids: vec![1] });
+                let _ = stream.write_all(&(1_000_000u32).to_be_bytes());
+                for byte in pids[4..].iter().cycle() {
+                    if stream.write_all(&[*byte]).is_err() {
+                        return;
+                    }
+                    tick();
+                }
+            }
+            Agent::Honest => {
+                let _ = stream.write_all(&progress);
+                let _ = stream.write_all(&frame(&AgentResponse::Pids { pids: vec![7] }));
+            }
+        }
+    }
+
+    fn agent(agent: Agent) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || serve(stream, agent));
+            }
+        });
+        (dir, socket)
+    }
+
+    fn pids() -> AgentRequest {
+        AgentRequest::PodPids { id: "c".into() }
+    }
+
+    #[test]
+    fn a_guest_that_never_finishes_answering_is_cut_off_at_the_deadline() {
+        for kind in [Agent::Silent, Agent::ProgressForever, Agent::Drip] {
+            let (_dir, socket) = agent(kind);
+            let started = Instant::now();
+            let error = pod_request_within(&socket, &pids(), Duration::from_millis(300), 8)
+                .expect_err("a stalled agent must not answer");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "returned after {elapsed:?}"
+            );
+            assert!(error.contains("did not answer within"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_honest_agent_is_still_answered() {
+        let (_dir, socket) = agent(Agent::Honest);
+        match pod_request_within(&socket, &pids(), Duration::from_secs(10), 8).unwrap() {
+            AgentResponse::Pids { pids } => assert_eq!(pids, [7]),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn requests_past_the_in_flight_limit_fail_at_once() {
+        let (_dir, socket) = agent(Agent::Silent);
+        let stalled: Vec<_> = (0..2)
+            .map(|_| {
+                let socket = socket.clone();
+                std::thread::spawn(move || {
+                    pod_request_within(&socket, &pids(), Duration::from_millis(800), 2)
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        let error = pod_request_within(&socket, &pids(), Duration::from_millis(800), 2)
+            .expect_err("over the limit");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(error.contains("requests outstanding"), "{error}");
+        for request in stalled {
+            assert!(request.join().unwrap().is_err());
+        }
+        // The slots come back once the stalled requests end.
+        assert_eq!(
+            in_flight()
+                .lock()
+                .unwrap()
+                .get(&socket)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
     }
 }
 

@@ -3077,16 +3077,16 @@ mod tests {
     #[test]
     fn allow_host_addresses_are_kept_apart_from_the_stored_cidrs() {
         let egress =
-            super::resolve_egress_flags(vec![], vec!["localhost".into()], vec![], false, false)
+            super::resolve_egress_flags(vec![], vec!["198.51.100.7".into()], vec![], false, false)
                 .unwrap();
         assert!(egress.allow_cidrs.is_empty());
         assert!(!egress.host_cidrs.is_empty());
         assert!(egress.net, "--allow-host implies --net");
-        assert_eq!(egress.dns_filter_hosts.unwrap(), ["localhost"]);
+        assert_eq!(egress.dns_filter_hosts.unwrap(), ["198.51.100.7"]);
 
         let egress = super::resolve_egress_flags(
             vec!["192.0.2.0/24".into()],
-            vec!["localhost".into()],
+            vec!["198.51.100.7".into()],
             vec![],
             false,
             false,
@@ -3094,6 +3094,23 @@ mod tests {
         .unwrap();
         assert_eq!(egress.allow_cidrs, ["192.0.2.0/24"]);
         assert!(!egress.host_cidrs.contains(&"192.0.2.0/24".to_string()));
+    }
+
+    // A name that resolves only to the host itself never becomes an allow
+    // CIDR (DNS rebinding to host loopback); --allow-cidr is the way to it.
+    #[test]
+    fn an_allowed_host_that_resolves_only_to_loopback_is_refused() {
+        let Err(error) =
+            super::resolve_egress_flags(vec![], vec!["localhost".into()], vec![], false, false)
+        else {
+            panic!("an allowed host resolving only to loopback was accepted");
+        };
+        let error = error.to_string();
+        assert!(error.contains("host-local"), "{error}");
+        let egress =
+            super::resolve_egress_flags(vec!["127.0.0.1/32".into()], vec![], vec![], false, false)
+                .unwrap();
+        assert_eq!(egress.allow_cidrs, ["127.0.0.1/32"]);
     }
 
     #[test]

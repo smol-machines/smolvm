@@ -1056,24 +1056,39 @@ const EGRESS_DENIAL_SCAN_BYTES: u64 = 256 * 1024;
 /// booted, or built before the log existed) — absence of the file is
 /// "no denials observed", not an error.
 pub fn read_egress_denials(name: &str, limit: usize) -> Vec<EgressDenial> {
-    let path = egress_denials_log_file(name);
-    let Ok(mut file) = std::fs::File::open(&path) else {
+    let Some(tail) = read_log_tail(&egress_denials_log_file(name), EGRESS_DENIAL_SCAN_BYTES) else {
         return Vec::new();
     };
-    use std::io::{Read, Seek, SeekFrom};
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > EGRESS_DENIAL_SCAN_BYTES {
-        let _ = file.seek(SeekFrom::End(-(EGRESS_DENIAL_SCAN_BYTES as i64)));
-    }
-    let mut tail = String::new();
-    if file.read_to_string(&mut tail).is_err() {
-        return Vec::new();
-    }
     let mut events: Vec<EgressDenial> = tail.lines().filter_map(parse_egress_denial_line).collect();
     if events.len() > limit {
         events.drain(..events.len() - limit);
     }
     events
+}
+
+/// The last `max_bytes` of a line-oriented log, or `None` when it cannot be
+/// opened. The guest chooses what these logs hold (a DNS name it asked for),
+/// so the bytes are decoded lossily: a window that starts inside a multi-byte
+/// character, or an invalid byte anywhere, costs that one line rather than the
+/// whole read. A window that starts mid-file drops its first, partial line.
+pub fn read_log_tail(path: &std::path::Path, max_bytes: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut bytes = Vec::with_capacity(len.min(max_bytes) as usize);
+    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    let mut text = &bytes[..];
+    if start > 0 {
+        text = match text.iter().position(|b| *b == b'\n') {
+            Some(newline) => &text[newline + 1..],
+            None => &[],
+        };
+    }
+    Some(String::from_utf8_lossy(text).into_owned())
 }
 
 /// Parse one boot-log line into a denial event, or `None` for any other line.
@@ -1164,14 +1179,7 @@ pub fn read_egress_signals(name: &str) -> Option<Vec<EgressSignal>> {
 }
 
 fn read_egress_signals_at(path: &std::path::Path) -> Option<Vec<EgressSignal>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > EGRESS_DENIAL_SCAN_BYTES {
-        let _ = file.seek(SeekFrom::End(-(EGRESS_DENIAL_SCAN_BYTES as i64)));
-    }
-    let mut tail = String::new();
-    file.read_to_string(&mut tail).ok()?;
+    let tail = read_log_tail(path, EGRESS_DENIAL_SCAN_BYTES)?;
     const MARKER: &str = "egress watch ";
     let mut signals: Vec<EgressSignal> = Vec::new();
     for line in tail.lines() {
@@ -3635,7 +3643,8 @@ impl AgentManager {
         // Clean up old socket and this VM's stale (per-VM) readiness marker.
         let _ = std::fs::remove_file(&self.vsock_socket);
         let _ = std::fs::remove_file(self.ready_marker_path());
-        let _ = std::fs::remove_file(&self.startup_error_log);
+        // With the files a long previous run rotated aside.
+        let _ = crate::log_rotation::cleanup_logs(&self.startup_error_log);
         // The egress counter restarts with the VMM; never report the last
         // run's total under the process about to be spawned.
         if let Some(dir) = self.vsock_socket.parent() {
@@ -4005,14 +4014,43 @@ impl AgentManager {
                 }
             }
         }
+        // A `--disk` record written before smolvm recorded disk formats carries
+        // no format. Decide it once, safely (the disk's current bytes are read
+        // only to migrate, never to follow a backing), and persist it so later
+        // starts attach from the record and never re-derive the format from the
+        // guest-writable disk. New records already carry a format pinned at
+        // attach, so this is a no-op for them.
+        if let Some(name) = self.name() {
+            if resources.disks.iter().any(|disk| disk.format.is_none()) {
+                let mut pinned = Vec::with_capacity(resources.disks.len());
+                for disk in &resources.disks {
+                    pinned.push(
+                        disk.boot_format()
+                            .map_err(|e| crate::Error::agent("attach disk", e))?,
+                    );
+                }
+                for (disk, format) in resources.disks.iter_mut().zip(&pinned) {
+                    disk.format = Some(*format);
+                }
+                let db = crate::db::SmolvmDb::open()?;
+                db.update_reviewed_vm(&review, name, |record| {
+                    for (disk, format) in record.disks.iter_mut().zip(&pinned) {
+                        if disk.format.is_none() {
+                            disk.format = Some(*format);
+                        }
+                    }
+                })?;
+            }
+        }
         let resources_for_config = resources.clone();
         let extra_disks = {
             let mut __d = features.extra_disks;
-            // `--disk` values recorded on the machine, re-attached on every
-            // start in the order given. Format is read from the file's magic
-            // rather than assumed: a block device and a raw image are both
-            // `Raw`, but an attached qcow2 must be declared qcow2 or libkrun
-            // exposes its header as the whole device.
+            // `--disk` values recorded on the machine, re-attached on every start
+            // in the order given, each in the format pinned when it was attached
+            // ([`AttachedDisk::boot_format`]). The format is never re-derived from
+            // the disk's now guest-written bytes: a raw disk the guest filled with
+            // a qcow2 header is still attached raw, and a qcow2 disk is re-checked
+            // for self-containment so a guest-added backing is refused.
             for disk in &resources_for_config.disks {
                 __d.push((
                     disk.path.clone(),
@@ -6879,6 +6917,65 @@ mod tests {
         assert_eq!(events.len(), 3, "capped to limit");
         assert_eq!(events[0].dest, "10.0.0.7:443", "oldest of the kept tail");
         assert_eq!(events[2].dest, "10.0.0.9:443", "newest kept last");
+    }
+
+    #[test]
+    fn a_log_tail_starting_mid_character_keeps_every_whole_line() {
+        // A guest names the hosts it is denied, so it can fill the denial log
+        // with 4-byte characters and pick where the scan window starts.
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("egress-denials.log");
+        let emoji = "\u{1F600}".repeat(15);
+        let mut contents = String::new();
+        let mut i = 0;
+        while contents.len() < EGRESS_DENIAL_SCAN_BYTES as usize * 2 {
+            contents.push_str(&format!(
+                "[2026-08-13T02:31:05Z]: egress policy denied resolve {emoji}.{i}.evil\n"
+            ));
+            i += 1;
+        }
+        // Shift the end until the window starts on a continuation byte.
+        let mut padded = contents.clone();
+        let mut pad = 0;
+        loop {
+            let start = padded.len() - EGRESS_DENIAL_SCAN_BYTES as usize;
+            if !padded.is_char_boundary(start) {
+                break;
+            }
+            pad += 1;
+            padded = format!(
+                "{contents}[2026-08-13T02:31:06Z]: egress policy denied resolve {}.evil\n",
+                "p".repeat(pad)
+            );
+        }
+        std::fs::write(&log, &padded).unwrap();
+
+        let tail = read_log_tail(&log, EGRESS_DENIAL_SCAN_BYTES).unwrap();
+        let events: Vec<_> = tail.lines().filter_map(parse_egress_denial_line).collect();
+        assert!(events.len() > 100, "got {} events", events.len());
+        assert!(
+            events.iter().all(|e| !e.dest.contains('\u{FFFD}')),
+            "the partial first line is dropped, not half-decoded"
+        );
+        assert_eq!(
+            events.last().unwrap().dest,
+            format!("{}.evil", "p".repeat(pad))
+        );
+
+        // An invalid byte in one line costs that line, not the read.
+        std::fs::write(
+            &log,
+            b"[t]: egress policy denied connect to 1.1.1.1:1\n\xff\xfe\n[t]: egress policy denied connect to 2.2.2.2:2\n",
+        )
+        .unwrap();
+        let tail = read_log_tail(&log, EGRESS_DENIAL_SCAN_BYTES).unwrap();
+        let dests: Vec<_> = tail
+            .lines()
+            .filter_map(parse_egress_denial_line)
+            .map(|e| e.dest)
+            .collect();
+        assert_eq!(dests, ["1.1.1.1:1", "2.2.2.2:2"]);
+        assert!(read_log_tail(&dir.path().join("absent"), 10).is_none());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

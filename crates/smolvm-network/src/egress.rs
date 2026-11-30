@@ -446,6 +446,90 @@ fn is_floored(ip: IpAddr, mode: FloorMode) -> bool {
     }
 }
 
+/// What a deny rule needs from a raw IP packet between network members.
+#[derive(Debug, PartialEq, Eq)]
+struct PeerPacket {
+    destination: IpAddr,
+    transport: Option<FlowTransport>,
+    /// Destination port, when the packet carries the transport header.
+    port: Option<u16>,
+    /// A TCP SYN, a UDP datagram or an ICMP echo request.
+    opens_flow: bool,
+}
+
+impl PeerPacket {
+    fn parse(packet: &[u8]) -> Option<Self> {
+        let (destination, protocol, transport_header) = match packet.first()? >> 4 {
+            4 => {
+                let header = usize::from(packet[0] & 0x0f) * 4;
+                if header < 20 || packet.len() < header {
+                    return None;
+                }
+                let destination = IpAddr::V4(Ipv4Addr::new(
+                    packet[16], packet[17], packet[18], packet[19],
+                ));
+                let fragment_offset = u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff;
+                let transport_header = (fragment_offset == 0).then(|| &packet[header..]);
+                (destination, packet[9], transport_header)
+            }
+            6 => {
+                if packet.len() < 40 {
+                    return None;
+                }
+                let octets: [u8; 16] = packet[24..40].try_into().ok()?;
+                let destination = IpAddr::V6(Ipv6Addr::from(octets));
+                let (protocol, transport_header) = if packet[6] == 44 {
+                    // Fragment header: the transport header is in the first
+                    // fragment only.
+                    if packet.len() < 48 {
+                        return Some(Self {
+                            destination,
+                            transport: None,
+                            port: None,
+                            opens_flow: false,
+                        });
+                    }
+                    let offset = u16::from_be_bytes([packet[42], packet[43]]) >> 3;
+                    (packet[40], (offset == 0).then(|| &packet[48..]))
+                } else {
+                    (packet[6], Some(&packet[40..]))
+                };
+                (destination, protocol, transport_header)
+            }
+            _ => return None,
+        };
+        let header = transport_header.unwrap_or(&[]);
+        let port =
+            |header: &[u8]| (header.len() >= 4).then(|| u16::from_be_bytes([header[2], header[3]]));
+        let (transport, port, opens_flow) = match protocol {
+            6 => (
+                Some(FlowTransport::Tcp),
+                port(header),
+                // SYN without ACK.
+                header.get(13).is_some_and(|flags| flags & 0x12 == 0x02),
+            ),
+            17 => (
+                Some(FlowTransport::Udp),
+                port(header),
+                transport_header.is_some(),
+            ),
+            1 => (Some(FlowTransport::Icmp), None, header.first() == Some(&8)),
+            58 => (
+                Some(FlowTransport::Icmp),
+                None,
+                header.first() == Some(&128),
+            ),
+            _ => (None, None, false),
+        };
+        Some(Self {
+            destination,
+            transport,
+            port,
+            opens_flow,
+        })
+    }
+}
+
 /// Outbound egress policy enforced by the gateway before opening a host
 /// connection. `unrestricted` allows everything EXCEPT the platform hard-floor
 /// (`is_floored`), whose scope is set once by `FloorMode`.
@@ -690,6 +774,58 @@ impl EgressPolicy {
             return action;
         }
         Some(RuleAction::Deny)
+    }
+
+    /// Whether a deny rule covers traffic to `ip`, for a path that skips the
+    /// allow list: a named network's members, whose membership is the grant.
+    /// A deny wins over that grant as over every other. `transport` is `None`
+    /// for a protocol no rule names; `port` is `None` when the packet does not
+    /// carry it (a later fragment), and a port-scoped deny then still covers it.
+    pub fn deny_rule_covers(
+        &self,
+        transport: Option<FlowTransport>,
+        ip: IpAddr,
+        port: Option<u16>,
+    ) -> bool {
+        let mapped = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4),
+            IpAddr::V4(_) => None,
+        };
+        self.compiled_rules().iter().any(|rule| {
+            rule.action == RuleAction::Deny
+                && rule.transport.is_none_or(|value| transport == Some(value))
+                && rule.cidr.is_none_or(|cidr| {
+                    cidr.contains(ip) || mapped.is_some_and(|v4| cidr.contains(v4))
+                })
+                && rule.ports.is_none_or(|ports| {
+                    port.is_none_or(|port| (ports.start..=ports.end).contains(&port))
+                })
+        })
+    }
+
+    /// [`Self::deny_rule_covers`] for a raw IP packet a guest sends to another
+    /// member of its network. A denied packet that would open a flow (a TCP
+    /// SYN, a UDP datagram, an ICMP echo request) is recorded as a denial.
+    pub fn denies_peer_packet(&self, packet: &[u8]) -> bool {
+        let Some(peer) = PeerPacket::parse(packet) else {
+            return false;
+        };
+        if !self.deny_rule_covers(peer.transport, peer.destination, peer.port) {
+            return false;
+        }
+        if peer.opens_flow {
+            match (peer.transport, peer.port) {
+                (Some(FlowTransport::Tcp), Some(port)) => self.record_denial(
+                    "connect",
+                    &format_args!("to {}", std::net::SocketAddr::new(peer.destination, port)),
+                ),
+                (Some(FlowTransport::Udp), Some(port)) => {
+                    self.record_denial("sendto", &std::net::SocketAddr::new(peer.destination, port))
+                }
+                _ => self.record_denial("icmp", &peer.destination),
+            }
+        }
+        true
     }
 
     pub fn allows_flow(&self, transport: FlowTransport, ip: IpAddr, port: Option<u16>) -> bool {
@@ -1375,6 +1511,103 @@ mod tests {
             ports: None,
             action: RuleAction::Deny,
         }
+    }
+
+    /// An IPv4 packet to `dst` carrying `protocol` and `transport` bytes.
+    fn ipv4_packet(dst: [u8; 4], protocol: u8, fragment: u16, transport: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        packet[6..8].copy_from_slice(&fragment.to_be_bytes());
+        packet[9] = protocol;
+        packet[12..16].copy_from_slice(&[100, 96, 2, 2]);
+        packet[16..20].copy_from_slice(&dst);
+        packet.extend_from_slice(transport);
+        packet
+    }
+
+    fn tcp_header(port: u16, flags: u8) -> Vec<u8> {
+        let mut header = vec![0u8; 20];
+        header[0..2].copy_from_slice(&40_000u16.to_be_bytes());
+        header[2..4].copy_from_slice(&port.to_be_bytes());
+        header[13] = flags;
+        header
+    }
+
+    #[test]
+    fn a_deny_rule_covers_named_network_members_whatever_allows_them() {
+        let member = [100, 96, 1, 2];
+        let other = [100, 96, 3, 2];
+        // Unrestricted (named networks imply --net) with one deny.
+        let policy = EgressPolicy::unrestricted()
+            .with_rules(&[deny_cidr("100.96.1.2/32")])
+            .unwrap();
+        let syn = ipv4_packet(member, 6, 0, &tcp_header(8080, 0x02));
+        assert!(policy.denies_peer_packet(&syn));
+        // Every later segment of a flow is dropped too, not only its SYN.
+        let ack = ipv4_packet(member, 6, 0, &tcp_header(8080, 0x10));
+        assert!(policy.denies_peer_packet(&ack));
+        assert!(policy.denies_peer_packet(&ipv4_packet(member, 17, 0, &[0, 1, 0, 53, 0, 8, 0, 0])));
+        assert!(policy.denies_peer_packet(&ipv4_packet(member, 1, 0, &[8, 0, 0, 0])));
+        // A protocol no rule names is still covered by a CIDR-only deny.
+        assert!(policy.denies_peer_packet(&ipv4_packet(member, 47, 0, &[0; 4])));
+        assert!(!policy.denies_peer_packet(&ipv4_packet(other, 6, 0, &tcp_header(8080, 0x02))));
+        // An allow list never limits members; only a deny does.
+        let allow_only = EgressPolicy::new(Some(&["8.8.8.8/32".to_string()]), None);
+        assert!(!allow_only.denies_peer_packet(&syn));
+        // The IPv6 form of a member, and an IPv4-mapped one.
+        let v6 = EgressPolicy::unrestricted()
+            .with_rules(&[deny_cidr("fd00:1::/64"), deny_cidr("100.96.1.2/32")])
+            .unwrap();
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x60;
+        packet[6] = 6;
+        packet[24..40].copy_from_slice(&"fd00:1::2".parse::<Ipv6Addr>().unwrap().octets());
+        packet.extend_from_slice(&tcp_header(80, 0x02));
+        assert!(v6.denies_peer_packet(&packet));
+        packet[24..40].copy_from_slice(&"::ffff:100.96.1.2".parse::<Ipv6Addr>().unwrap().octets());
+        assert!(v6.denies_peer_packet(&packet));
+        packet[24..40].copy_from_slice(&"fd00:2::2".parse::<Ipv6Addr>().unwrap().octets());
+        assert!(!v6.denies_peer_packet(&packet));
+    }
+
+    #[test]
+    fn a_scoped_deny_covers_only_its_transport_and_ports_but_every_later_fragment() {
+        let member = [100, 96, 1, 2];
+        let policy = EgressPolicy::unrestricted()
+            .with_rules(&[EgressRule {
+                transport: Some(FlowTransport::Tcp),
+                cidr: Some("100.96.1.0/24".to_string()),
+                ports: Some(smolvm_protocol::PortRange {
+                    start: 5432,
+                    end: 5432,
+                }),
+                action: RuleAction::Deny,
+            }])
+            .unwrap();
+        assert!(policy.denies_peer_packet(&ipv4_packet(member, 6, 0, &tcp_header(5432, 0x02))));
+        assert!(!policy.denies_peer_packet(&ipv4_packet(member, 6, 0, &tcp_header(80, 0x02))));
+        assert!(!policy.denies_peer_packet(&ipv4_packet(
+            member,
+            17,
+            0,
+            &[0, 1, 0x15, 0x38, 0, 8, 0, 0]
+        )));
+        // A later fragment carries no port: the deny holds rather than guess.
+        assert!(policy.denies_peer_packet(&ipv4_packet(member, 6, 185, &[0; 8])));
+    }
+
+    #[test]
+    fn peer_packets_that_open_a_flow_are_told_apart() {
+        let dst = [100, 96, 1, 2];
+        let opens = |packet: &[u8]| PeerPacket::parse(packet).unwrap().opens_flow;
+        assert!(opens(&ipv4_packet(dst, 6, 0, &tcp_header(80, 0x02))));
+        assert!(!opens(&ipv4_packet(dst, 6, 0, &tcp_header(80, 0x12))));
+        assert!(!opens(&ipv4_packet(dst, 6, 0, &tcp_header(80, 0x10))));
+        assert!(opens(&ipv4_packet(dst, 17, 0, &[0, 1, 0, 53, 0, 8, 0, 0])));
+        assert!(opens(&ipv4_packet(dst, 1, 0, &[8, 0, 0, 0])));
+        assert!(!opens(&ipv4_packet(dst, 1, 0, &[0, 0, 0, 0])));
+        assert_eq!(PeerPacket::parse(&[0x45, 0, 0]), None);
+        assert_eq!(PeerPacket::parse(&[]), None);
     }
 
     #[test]

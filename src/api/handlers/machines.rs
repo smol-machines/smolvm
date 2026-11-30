@@ -3987,25 +3987,14 @@ pub async fn get_machine_mediation_events(
         .ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
     let events = tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Seek, SeekFrom};
         let path = vm_data_dir(&name).join(smolvm_network::EGRESS_DECISIONS_LOG);
         let mut events: Vec<crate::api::types::MediationDecisionEvent> = Vec::new();
         for path in [path.with_extension("jsonl.1"), path] {
-            let mut file = match std::fs::File::open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+            // Decoded lossily: a destination the guest named may put a
+            // multi-byte character where the window starts.
+            let Some(bytes) = crate::agent::read_log_tail(&path, 512 * 1024) else {
+                continue;
             };
-            let len = file.metadata()?.len();
-            let start = len.saturating_sub(512 * 1024);
-            file.seek(SeekFrom::Start(start))?;
-            let mut bytes = String::new();
-            file.read_to_string(&mut bytes)?;
-            if start > 0 {
-                bytes = bytes
-                    .split_once('\n')
-                    .map_or(String::new(), |(_, rest)| rest.to_owned());
-            }
             events.extend(
                 bytes
                     .lines()

@@ -100,6 +100,7 @@ pub mod embedded;
 #[cfg(unix)]
 pub mod engine;
 pub mod engine_cli;
+pub mod guest_connections;
 /// Local image archives shared with managed Kubernetes clusters.
 pub mod image_feed;
 pub mod image_seed;
