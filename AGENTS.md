@@ -578,6 +578,11 @@ can create and run machines. A `--listen` address that is not loopback
 (`SMOLVM_SERVE_TLS_CERT`, `_KEY` and `_CLIENT_CA`) or `--insecure-no-auth` is
 passed. Machines that ask for nested virtualization
 (`nestedVirt`) are refused with 403 unless the server runs with `--allow-nested-virt`.
+A guest cannot stall or exhaust the server: a machine whose agent does not
+answer within 4 s lists as `unreachable`, file downloads stream (no
+`Content-Length`) and an interactive WebSocket queues at most 4 MiB of unread
+output, and `DELETE /api/v1/machines/:name?force=true` gives staged mounts 30 s
+to synchronize and then ends the guest without its shutdown handshake.
 `smolvm serve openapi` prints the spec; the endpoints, field names and traps:
 `docs/local-api/`.
 

@@ -592,6 +592,69 @@ const STDIN_CHUNK_BYTES: usize = 64 * 1024;
 /// WebSocket is no longer read, which pushes back on the client.
 const INPUT_QUEUE_EVENTS: usize = 64;
 
+/// Largest output chunk queued for the WebSocket. [`send_output`] splits a
+/// larger agent frame (a guest may send up to the protocol's frame limit), so
+/// the queue's memory is counted in bytes, not in frames of any size.
+const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Output chunks that may wait for the WebSocket: at most
+/// `OUTPUT_QUEUE_CHUNKS * OUTPUT_CHUNK_BYTES` (4 MiB) per session. Beyond it
+/// the session stops reading the agent, which pushes back on the guest.
+const OUTPUT_QUEUE_CHUNKS: usize = 64;
+
+/// How long a terminal whose client went away waits for its session to wind
+/// down before it stops waiting. Its agent connection is closed first, so the
+/// session ends at once whatever the guest does.
+const SESSION_END_GRACE: Duration = Duration::from_secs(10);
+
+/// Queue one session output event for the WebSocket, in chunks of at most
+/// [`OUTPUT_CHUNK_BYTES`], waiting while the queue is full. Returns `false`
+/// once the WebSocket side is gone. Call from a blocking thread.
+fn send_output(
+    out_tx: &tokio::sync::mpsc::Sender<crate::agent::InteractiveOutput>,
+    output: crate::agent::InteractiveOutput,
+) -> bool {
+    use crate::agent::InteractiveOutput;
+    let (data, stderr) = match output {
+        InteractiveOutput::Stdout(data) => (data, false),
+        InteractiveOutput::Stderr(data) => (data, true),
+    };
+    if data.len() <= OUTPUT_CHUNK_BYTES {
+        let event = if stderr {
+            InteractiveOutput::Stderr(data)
+        } else {
+            InteractiveOutput::Stdout(data)
+        };
+        return out_tx.blocking_send(event).is_ok();
+    }
+    data.chunks(OUTPUT_CHUNK_BYTES).all(|chunk| {
+        let chunk = chunk.to_vec();
+        let event = if stderr {
+            InteractiveOutput::Stderr(chunk)
+        } else {
+            InteractiveOutput::Stdout(chunk)
+        };
+        out_tx.blocking_send(event).is_ok()
+    })
+}
+
+/// Close `stream` (a session's dedicated agent connection) when the terminal's
+/// output queue closes, which [`bridge_interactive`] does once the client is
+/// gone. That ends the session at once, even while it waits on a guest that
+/// stalls a reply. Abort the returned task when the session has ended.
+fn close_agent_on_disconnect(
+    out_tx: &tokio::sync::mpsc::Sender<crate::agent::InteractiveOutput>,
+    stream: Option<crate::platform::uds::UdsStream>,
+) -> tokio::task::JoinHandle<()> {
+    let watch = out_tx.clone();
+    tokio::spawn(async move {
+        watch.closed().await;
+        if let Some(stream) = stream {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    })
+}
+
 /// The command an interactive session runs: the program, then every `arg`
 /// query parameter in the order given (an empty argument is an argument).
 fn interactive_command(
@@ -713,10 +776,12 @@ pub async fn exec_interactive(
                         return -1;
                     }
                 };
-                tokio::task::spawn_blocking(move || {
+                let watcher = close_agent_on_disconnect(&out_tx, client.clone_stream().ok());
+                let code = tokio::task::spawn_blocking(move || {
                     let on_output = move |o| {
-                        // If the WS side is gone, the receiver is dropped; ignore.
-                        let _ = out_tx.blocking_send(o);
+                        // If the WS side is gone, the receiver is dropped and
+                        // the watcher has closed the agent connection.
+                        send_output(&out_tx, o);
                     };
                     if let Some(image) = machine_image {
                         match client.query(&image) {
@@ -754,7 +819,9 @@ pub async fn exec_interactive(
                     }
                 })
                 .await
-                .unwrap_or(-1)
+                .unwrap_or(-1);
+                watcher.abort();
+                code
             }
         })
     }))
@@ -793,7 +860,11 @@ pub(crate) async fn bridge_interactive<S, F>(
         }
     };
     // Output channel: blocking session -> WS task (the session blocks in send).
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<InteractiveOutput>(256);
+    // Bounded in bytes: every queued chunk is at most OUTPUT_CHUNK_BYTES.
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<InteractiveOutput>(OUTPUT_QUEUE_CHUNKS);
+    // Cancelled once the client is gone (its socket ended or a send to it
+    // failed), which stops both pumps and the session.
+    let client_gone = tokio_util::sync::CancellationToken::new();
 
     // Seed the initial PTY size before any input.
     if tty {
@@ -809,6 +880,7 @@ pub(crate) async fn bridge_interactive<S, F>(
 
     // Pump WS -> session input. Dropping `in_tx` (when this task ends) tells the
     // session its peer is gone.
+    let gone = client_gone.clone();
     let input_pump = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws_rx.next().await {
             let sent = match msg {
@@ -859,10 +931,21 @@ pub(crate) async fn bridge_interactive<S, F>(
                 return;
             }
         }
+        // The socket ended without a close frame, or failed: the client is gone.
+        gone.cancel();
     });
 
-    // Pump session output -> WS. Ends when the session drops `out_tx` (command exit).
-    while let Some(o) = out_rx.recv().await {
+    // Pump session output -> WS. Ends when the session drops `out_tx` (command
+    // exit), or when the client is gone, even while a send to it is stuck.
+    loop {
+        let o = tokio::select! {
+            biased;
+            _ = client_gone.cancelled() => break,
+            o = out_rx.recv() => match o {
+                Some(o) => o,
+                None => break,
+            },
+        };
         let message = match o {
             InteractiveOutput::Stdout(d) => Message::Binary(d.into()),
             // A PTY has one output stream, which the agent reports as stdout. On
@@ -874,9 +957,30 @@ pub(crate) async fn bridge_interactive<S, F>(
                     .into(),
             ),
         };
-        if ws_tx.send(message).await.is_err() {
+        let sent = tokio::select! {
+            _ = client_gone.cancelled() => false,
+            sent = ws_tx.send(message) => sent.is_ok(),
+        };
+        if !sent {
+            client_gone.cancel();
             break;
         }
+    }
+
+    if client_gone.is_cancelled() {
+        // Nobody reads the output any more. Closing the queue frees a session
+        // blocked on a full one (and makes the session's owner close its agent
+        // connection); ending the input pump drops the session's input, which
+        // it takes as the peer hanging up. Neither waits on the guest.
+        drop(out_rx);
+        input_pump.abort();
+        match tokio::time::timeout(SESSION_END_GRACE, session).await {
+            Ok(_) => {}
+            Err(_) => tracing::warn!(
+                "interactive: session did not end within {SESSION_END_GRACE:?} of its client leaving"
+            ),
+        }
+        return;
     }
 
     // Report the exit code and close.
@@ -1430,6 +1534,28 @@ mod interactive_tests {
     #[derive(Default)]
     struct Guests {
         resizes: std::sync::Mutex<Vec<Arc<AtomicUsize>>>,
+        /// Sessions whose guest saw the host hang up or the command end.
+        ended: Arc<AtomicUsize>,
+    }
+
+    /// A guest that starts the command, sends five bytes of a frame and then
+    /// nothing more, until the host closes the connection.
+    fn stalling_guest(mut stream: UdsStream, ended: Arc<AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        std::thread::spawn(move || {
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).unwrap();
+            let mut request = vec![0u8; u32::from_be_bytes(header) as usize];
+            stream.read_exact(&mut request).unwrap();
+            let started =
+                smolvm_protocol::encode_message(&smolvm_protocol::AgentResponse::Started).unwrap();
+            stream.write_all(&started).unwrap();
+            stream.write_all(&100u32.to_be_bytes()).unwrap();
+            stream.write_all(b"{").unwrap();
+            let mut sink = [0u8; 4096];
+            while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+            ended.fetch_add(1, Ordering::SeqCst);
+        });
     }
 
     /// Parses the same query as [`exec_interactive`] and bridges to a stand-in
@@ -1440,16 +1566,26 @@ mod interactive_tests {
         Query(parameters): Query<Vec<(String, String)>>,
         ws: WebSocketUpgrade,
     ) -> Result<axum::response::Response, ApiError> {
+        let stall = parameters.iter().any(|(k, v)| k == "guest" && v == "stall");
         let command = interactive_command(q.cmd, parameters)?;
         let tty = q.tty.unwrap_or(true);
         let (client_stream, guest_stream) = UdsStream::pair().unwrap();
-        let guest = FakeGuest::spawn(guest_stream);
-        guests.resizes.lock().unwrap().push(guest.resizes.clone());
+        let ended = guests.ended.clone();
+        let guest = if stall {
+            stalling_guest(guest_stream, ended.clone());
+            None
+        } else {
+            let guest = FakeGuest::spawn(guest_stream);
+            guests.resizes.lock().unwrap().push(guest.resizes.clone());
+            Some(guest)
+        };
         Ok(ws.on_upgrade(move |socket| {
             bridge_interactive(socket, tty, (100, 40), move |input, out_tx| async move {
+                // As in `exec_interactive`.
+                let watcher = close_agent_on_disconnect(&out_tx, client_stream.try_clone().ok());
                 let code = tokio::task::spawn_blocking(move || {
                     let on_output = move |o| {
-                        let _ = out_tx.blocking_send(o);
+                        send_output(&out_tx, o);
                     };
                     AgentClient::from_stream(client_stream)
                         .vm_exec_interactive_io(command, Vec::new(), None, tty, input, on_output)
@@ -1457,7 +1593,11 @@ mod interactive_tests {
                 })
                 .await
                 .unwrap_or(-1);
-                let _ = tokio::task::spawn_blocking(move || guest.finish()).await;
+                watcher.abort();
+                if let Some(guest) = guest {
+                    let _ = tokio::task::spawn_blocking(move || guest.finish()).await;
+                    ended.fetch_add(1, Ordering::SeqCst);
+                }
                 code
             })
         }))
@@ -1677,6 +1817,91 @@ mod interactive_tests {
         assert_eq!(all.stdout, b"out");
         assert_eq!(all.stderr, "err");
         assert_eq!(all.exit, Some(7));
+    }
+
+    async fn wait_for_ended(guests: &Guests, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            if guests.ended.load(Ordering::SeqCst) > 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_while_the_output_queue_is_full_ends_the_session() {
+        // `yes` fills the socket to the client and then the output queue, so
+        // the session is blocked queueing output when the client goes. It
+        // used to stay blocked for good, with the command still running.
+        let (address, guests) = server().await;
+        let client = connect(&address, "cmd=yes&tty=false").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(client);
+        assert!(
+            wait_for_ended(&guests, Duration::from_secs(10)).await,
+            "the session outlived its client"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_while_the_guest_stalls_a_reply_ends_the_session() {
+        // The guest stops in the middle of a frame, which the session waits
+        // on; the client leaving must still end it, promptly.
+        let (address, guests) = server().await;
+        let client = connect(&address, "cmd=sleep&arg=600&tty=false&guest=stall").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let left = std::time::Instant::now();
+        drop(client);
+        assert!(
+            wait_for_ended(&guests, Duration::from_secs(5)).await,
+            "a stalled guest kept the session of a departed client alive"
+        );
+        assert!(left.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn output_is_queued_in_bounded_chunks() {
+        // A guest may send one frame of up to the protocol limit; the queue
+        // must hold it in chunks, so its capacity bounds bytes, not frames.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(OUTPUT_QUEUE_CHUNKS);
+        let big = pattern(3 * OUTPUT_CHUNK_BYTES + 5, 7);
+        let sender = std::thread::spawn({
+            let big = big.clone();
+            move || {
+                assert!(send_output(
+                    &tx,
+                    crate::agent::InteractiveOutput::Stderr(big)
+                ));
+                assert!(send_output(
+                    &tx,
+                    crate::agent::InteractiveOutput::Stdout(b"tail".to_vec())
+                ));
+            }
+        });
+        sender.join().unwrap();
+        let mut stderr = Vec::new();
+        let mut chunks = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                crate::agent::InteractiveOutput::Stderr(data) => {
+                    assert!(data.len() <= OUTPUT_CHUNK_BYTES);
+                    stderr.extend(data);
+                    chunks += 1;
+                }
+                crate::agent::InteractiveOutput::Stdout(data) => assert_eq!(data, b"tail"),
+            }
+        }
+        assert_eq!(chunks, 4);
+        assert_eq!(stderr, big);
+        // Closed queue: the sender learns the reader is gone.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        assert!(!send_output(
+            &tx,
+            crate::agent::InteractiveOutput::Stdout(vec![0; 10])
+        ));
     }
 
     #[tokio::test]

@@ -57,7 +57,13 @@ SSE `id`, and `?after=` (or `Last-Event-ID`) resumes from it.
 Machines that ask for nested virtualization (`nestedVirt`) are refused unless the server is started
 with `--allow-nested-virt`; turning it off again also keeps existing nested machines from starting.
 A `GET` on the files route for a directory returns a listing, `{"entries":[{"kind":..., "name":...,
-"size":...}]}`. Pause on macOS before v1.20.0 needs a machine started with `?branchable=true` on the start call,
+"size":...}]}`. A file download streams as the guest sends it (no `Content-Length`; a guest error
+after the first bytes aborts the response, so check the length you received), with at most 4 MiB
+waiting on a slow client. An interactive WebSocket holds at most 4 MiB of output its client has not
+read, and a client that disconnects ends its command even while the guest stalls. A machine whose
+agent does not answer within 4 s lists as `unreachable`. `DELETE ...?force=true` does not wait on a
+running guest: its staged mounts get 30 s to synchronize (later changes are lost) and it is ended
+without the shutdown handshake. Pause on macOS before v1.20.0 needs a machine started with `?branchable=true` on the start call,
 and this packet's pause steps always start it that way.
 
 ## A 200 is not a result

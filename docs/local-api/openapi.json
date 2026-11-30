@@ -1314,6 +1314,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "description": "Do not let a running guest hold up the delete: its staged mounts get at most 30 s to synchronize (changes not synchronized by then are lost) and it is ended without the shutdown handshake",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -5561,7 +5570,7 @@
           },
           "force": {
             "type": "boolean",
-            "description": "If true, force delete even if stop fails and VM is still running.\nThis may orphan the VM process. Default: false."
+            "description": "If true, a running guest cannot hold up the delete: its staged mounts\nget at most 30 s to synchronize (changes not synchronized by then are\nlost) and it is ended without the shutdown handshake. Default: false."
           }
         }
       },

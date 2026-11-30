@@ -11,6 +11,21 @@ pub fn delete_machine_locked(
     stop_if_running: bool,
     allow_held: bool,
 ) -> Result<()> {
+    delete_machine_locked_with(db, record, manager, stop_if_running, allow_held, false)
+}
+
+/// [`delete_machine_locked`], where `force` keeps a running guest from holding
+/// up the delete: its staged mounts get a bounded attempt to synchronize and
+/// it is ended without the shutdown handshake (see
+/// `AgentManager::stop_for_deletion`).
+pub fn delete_machine_locked_with(
+    db: &SmolvmDb,
+    record: &VmRecord,
+    manager: Option<&AgentManager>,
+    stop_if_running: bool,
+    allow_held: bool,
+    force: bool,
+) -> Result<()> {
     crate::db::launch_admission::LaunchReview::from_record(record)?.validate(db)?;
     // A runtime root is owned storage, never an alias into another directory.
     // Check the unresolved leaf before the ownership guard canonicalizes paths.
@@ -44,7 +59,7 @@ pub fn delete_machine_locked(
         None
     };
     let mut ownership = if let Some(manager) = manager {
-        manager.stop_for_deletion(record)?
+        manager.stop_for_deletion(record, force)?
     } else {
         db.reserve_vm_deletion_at(record, &crate::agent::vm_data_dir(&record.name))?
     };
