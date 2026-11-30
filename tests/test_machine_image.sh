@@ -345,7 +345,7 @@ test_exec_join_timeout_does_not_kill_main_container() {
 
     # Run a command with a short timeout — it will time out
     local output exit_code=0
-    output=$($SMOLVM machine exec --timeout 1 -- sleep 30 2>&1) || exit_code=$?
+    output=$($SMOLVM machine exec --timeout 1s -- sleep 30 2>&1) || exit_code=$?
 
     # Exit code 124 = timeout (expected)
     [[ $exit_code -eq 124 ]] || [[ "$output" == *"timed out"* ]] || {
