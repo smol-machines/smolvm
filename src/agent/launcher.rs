@@ -218,8 +218,29 @@ pub fn create_disk_overlays(specs: &[DiskOverlaySpec]) -> Result<()> {
     })?;
 
     for (overlay, base, base_format) in specs {
-        let overlay_c = path_to_cstring(overlay)?;
+        // libkrun opens the base (and what its header names, an external data
+        // file included) as this process: a base in a machine's directory must
+        // be a chain smolvm attached.
+        crate::disk_grants::admit_chain(base, None, "disk overlay")?;
         let base_c = path_to_cstring(base)?;
+        let failed = |rc: i32| {
+            Error::agent(
+                "create disk overlay",
+                format!(
+                    "krun_create_disk_overlay failed (rc={rc}) for {} <- {}",
+                    overlay.display(),
+                    base.display()
+                ),
+            )
+        };
+        // The overlay is created in a machine's directory, which the machine's
+        // own user may control, and libkrun creates it by path (following a
+        // link left at the name). So it is made in a new directory private to
+        // this process, reached through the held directories, then renamed
+        // over whatever is at the name: never written through a link there.
+        let staged = OverlayStaging::new(overlay)
+            .map_err(|e| Error::agent("create disk overlay", e.to_string()))?;
+        let overlay_c = path_to_cstring(&staged.path())?;
         let rc = unsafe {
             create(
                 overlay_c.as_ptr(),
@@ -228,18 +249,79 @@ pub fn create_disk_overlays(specs: &[DiskOverlaySpec]) -> Result<()> {
             )
         };
         if rc < 0 {
-            return Err(Error::agent(
-                "create disk overlay",
-                format!(
-                    "krun_create_disk_overlay failed (rc={rc}) for {} <- {}",
-                    overlay.display(),
-                    base.display()
-                ),
-            ));
+            return Err(failed(rc));
         }
+        staged
+            .publish()
+            .map_err(|e| Error::agent("create disk overlay", e.to_string()))?;
         crate::disk_grants::record(overlay, base);
     }
     Ok(())
+}
+
+/// A new disk overlay made in a private directory beside its final name
+/// ([`create_disk_overlays`]).
+struct OverlayStaging {
+    parent: crate::nofollow::PinnedDir,
+    stage: crate::nofollow::PinnedDir,
+    stage_name: String,
+    name: String,
+}
+
+impl OverlayStaging {
+    fn new(overlay: &Path) -> std::io::Result<Self> {
+        let (dir, name) = match (
+            overlay.parent(),
+            overlay.file_name().and_then(|name| name.to_str()),
+        ) {
+            (Some(dir), Some(name)) => (dir, name.to_string()),
+            _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+        };
+        let parent = crate::nofollow::pin_dir(dir, &[], false)?;
+        let stage_dir = tempfile::Builder::new()
+            .prefix(".overlay-")
+            .tempdir_in(parent.path())?
+            .keep();
+        let stage_name = stage_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?
+            .to_string();
+        let stage = match parent.pin(&stage_name, false) {
+            Ok(stage) => stage,
+            Err(e) => {
+                let _ = parent.remove_tree(&stage_name);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            parent,
+            stage,
+            stage_name,
+            name,
+        })
+    }
+
+    /// Where libkrun creates the overlay: inside the held private directory.
+    fn path(&self) -> PathBuf {
+        self.stage.join(&self.name)
+    }
+
+    /// Move the made overlay to its name, replacing what is there.
+    fn publish(self) -> std::io::Result<()> {
+        if !self.stage.is_file(&self.name) {
+            return Err(std::io::Error::other(
+                "the created overlay is not a regular file",
+            ));
+        }
+        std::fs::rename(self.stage.join(&self.name), self.parent.join(&self.name))
+    }
+}
+
+impl Drop for OverlayStaging {
+    fn drop(&mut self) {
+        let _ = self.parent.remove_tree(&self.stage_name);
+    }
 }
 
 /// Launch the agent VM (call in the forked child process).
@@ -347,6 +429,12 @@ pub struct LaunchFeatures {
     /// them, so the helper boot would fail configuring virtio-blk. Same trust
     /// domain, same uid, mirroring how a fork clone shares its golden's uid.
     pub uid_share_dir: Option<std::path::PathBuf>,
+    /// Extra CA roots (validated PEM) for a launch with no machine record yet
+    /// (`machine run`). A named machine's come from its record when this is
+    /// unset. The manager writes them to the data dir, mounts them read-only
+    /// for the guest's CA bundle and hands them to the credential interceptor,
+    /// so the VM process never reads a file of the caller's choosing.
+    pub extra_ca_roots: Option<String>,
 }
 
 /// Whether a shared-pack-store `layers/` dir actually holds image layers — i.e.
@@ -487,6 +575,7 @@ impl LaunchFeatures {
             if !has_image_layers {
                 return Ok(self);
             }
+            repair_layer_owners_before_launch(&shared);
             self.packed_layers_dir = Some(layers_cache_dir.to_path_buf());
             self.pack_idmap_source = Some(if layers.is_dir() { layers } else { shared });
             return Ok(self);
@@ -532,6 +621,9 @@ impl LaunchFeatures {
             .map_err(|e| Error::agent("extract sidecar", e.to_string()))?;
         }
 
+        if has_image_layers {
+            repair_layer_owners_before_launch(layers_cache_dir);
+        }
         if !has_image_layers {
             // On macOS a fallback extraction may have mounted the private
             // case-sensitive layers volume; no VM-mode device needs that mount.
@@ -707,6 +799,11 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
     {
         return Err(Error::config("host network", "host networking cannot use automatic port publishing, credentials, interception or pod networks"));
     }
+    refuse_policy_on_pod_network(
+        resources,
+        egress_refresh_hosts.as_deref(),
+        pod_net.is_some(),
+    )?;
     if let Some(endpoint) = external_interceptor {
         validate_external_interceptor(
             endpoint,
@@ -936,7 +1033,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             tracing::info!("nested virtualization enabled for the guest");
         }
 
-        // Enable GPU if requested (virgl for OpenGL + Venus for Vulkan via virtio-gpu).
+        // Enable GPU if requested (Venus for Vulkan, and on Linux virgl for OpenGL, via virtio-gpu).
         // Requires libkrun built with `gpu` feature and host virglrenderer.
         // On macOS, also requires MoltenVK (Vulkan → Metal translation).
         //
@@ -1475,14 +1572,25 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     //     pod netns (opened + tc-redirected while privileged in
                     //     internal_boot), so the pod is reachable at its CNI IP.
                     //   * Otherwise: run the smoltcp NAT gateway (outbound + ports).
+                    // The pod bridge passes only frames sent as the pod's own MAC
+                    // (`guest_mac`, given to libkrun below) and IPv4 address, and
+                    // none to cloud metadata.
                     #[cfg(target_os = "linux")]
-                    let pod_tap_fd: Option<i32> = pod_net.as_ref().map(|p| p.tap_fd);
+                    let pod_tap_fd = pod_net.as_ref().map(|p| {
+                        (
+                            p.tap_fd,
+                            smolvm_network::netns_tap::GuestIdentity {
+                                mac: guest_mac,
+                                ipv4: p.ip,
+                            },
+                        )
+                    });
                     #[cfg(not(target_os = "linux"))]
                     let pod_tap_fd: Option<i32> = None;
 
                     match pod_tap_fd {
                         #[cfg(target_os = "linux")]
-                        Some(tap_fd) => {
+                        Some((tap_fd, guest_identity)) => {
                             use std::os::fd::{FromRawFd, OwnedFd};
                             use std::os::unix::net::UnixStream;
                             // Dup so the bridge owns an independent fd; internal_boot's
@@ -1504,6 +1612,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                             match smolvm_network::netns_tap::start_netns_tap_bridge(
                                 host_unixstream,
                                 tap_owned,
+                                guest_identity,
                             ) {
                                 Ok(bridge) => netns_bridge = Some(bridge),
                                 Err(err) => {
@@ -1919,6 +2028,10 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         } else if auto_ports.is_some() {
             tracing::warn!("auto ports disabled: no port forwarding socket for this machine");
         }
+        // The guest reaches the host agent only through the filter, which
+        // forwards list and sign and refuses requests that change the agent.
+        let ssh_agent_socket =
+            super::ssh_agent_filter::guard(ssh_agent_socket.as_deref(), vsock_socket);
         let vsock_inputs = vsock_service::VsockServiceInputs {
             ssh_agent_socket: ssh_agent_socket.as_deref(),
             cuda_socket: cuda_socket.as_deref(),
@@ -2886,6 +2999,28 @@ pub fn validate_external_interceptor(
     }
 }
 
+/// A pod-network machine's guest is bridged straight onto the pod's network,
+/// where no smolvm egress policy runs, so a policy it carries would be ignored
+/// silently: refuse it rather than launch with less isolation than asked for.
+fn refuse_policy_on_pod_network(
+    resources: &VmResources,
+    allowed_hosts: Option<&[String]>,
+    pod_network: bool,
+) -> Result<()> {
+    let has_policy = resources.allowed_cidrs.is_some()
+        || allowed_hosts.is_some()
+        || !resources.egress_rules.is_empty()
+        || resources.block_private.is_some();
+    if pod_network && has_policy {
+        return Err(Error::config(
+            "pod network",
+            "an egress policy (--allow-cidr, --allow-host, --deny-cidr, --block-private) is not \
+             enforced on a pod network; use a Kubernetes NetworkPolicy instead",
+        ));
+    }
+    Ok(())
+}
+
 fn select_network_plan(
     resources: &VmResources,
     dns_filter_enabled: bool,
@@ -2932,15 +3067,13 @@ fn resolve_host_subprocess(host: &str) -> std::result::Result<Vec<String>, Strin
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     // `+short` emits CNAMEs (ending in '.') interleaved with IPs; parse::<IpAddr>
-    // silently skips the CNAME lines, leaving only valid addresses.
+    // silently skips the CNAME lines, leaving only valid addresses. A host-local
+    // answer never becomes an allow CIDR (DNS rebinding to the host's loopback).
     let cidrs: Vec<String> = stdout
         .lines()
-        .filter_map(|line| {
-            line.trim()
-                .parse::<std::net::IpAddr>()
-                .ok()
-                .map(|ip| format!("{}/32", ip))
-        })
+        .filter_map(|line| line.trim().parse::<std::net::IpAddr>().ok())
+        .filter(|ip| !crate::smolfile::is_host_local_answer(*ip))
+        .map(|ip| ipnet::IpNet::from(ip).to_string())
         .collect();
 
     if cidrs.is_empty() {
@@ -3377,8 +3510,47 @@ fn set_mount_owner(
     Ok(())
 }
 
+/// Record, before a machine boots, the owners of layers an older engine
+/// unpacked with their archived owners, which the per-VM uid cannot read
+/// (see `smolvm_pack::extract::ensure_layer_owner_records`). Best effort: a
+/// failure leaves the layers as they were and the launch proceeds.
+fn repair_layer_owners_before_launch(cache_dir: &Path) {
+    if let Err(error) = smolvm_pack::extract::ensure_layer_owner_records(cache_dir) {
+        tracing::warn!(
+            cache = %cache_dir.display(),
+            %error,
+            "could not record packed layer owners; files owned by other users stay unreadable to this machine"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A new overlay is made in a private directory and renamed over its
+    /// name: a link the machine left there is replaced, never written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_overlay_replaces_a_link_at_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let overlay = dir.path().join("storage.qcow2");
+        std::os::unix::fs::symlink(&victim, &overlay).unwrap();
+        let staged = super::OverlayStaging::new(&overlay).unwrap();
+        std::fs::write(staged.path(), b"qcow2").unwrap();
+        staged.publish().unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        assert!(std::fs::symlink_metadata(&overlay).unwrap().is_file());
+        assert_eq!(std::fs::read(&overlay).unwrap(), b"qcow2");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(".overlay-"))
+            .collect();
+        assert!(left.is_empty(), "staging left behind: {left:?}");
+    }
+
     /// A VM-mode pack has no image layers, so launching its machines must not
     /// treat the empty `layers/` as evicted and re-extract the pack (#1454).
     #[test]
@@ -3403,6 +3575,39 @@ mod tests {
 
     use super::*;
     use std::fs;
+
+    // The pod bridge runs no egress policy, so one would be ignored silently.
+    #[test]
+    fn a_pod_network_refuses_an_egress_policy_it_cannot_enforce() {
+        let open = VmResources {
+            network: true,
+            ..VmResources::default()
+        };
+        assert!(refuse_policy_on_pod_network(&open, None, true).is_ok());
+        let deny = VmResources {
+            egress_rules: vec![smolvm_protocol::EgressRule {
+                transport: None,
+                cidr: Some("10.0.0.0/8".into()),
+                ports: None,
+                action: smolvm_protocol::RuleAction::Deny,
+            }],
+            ..open.clone()
+        };
+        let allow = VmResources {
+            allowed_cidrs: Some(vec!["192.0.2.0/24".into()]),
+            ..open.clone()
+        };
+        let private = VmResources {
+            block_private: Some(vec![]),
+            ..open.clone()
+        };
+        for resources in [&deny, &allow, &private] {
+            assert!(refuse_policy_on_pod_network(resources, None, true).is_err());
+            assert!(refuse_policy_on_pod_network(resources, None, false).is_ok());
+        }
+        let hosts = ["example.com".to_string()];
+        assert!(refuse_policy_on_pod_network(&open, Some(&hosts), true).is_err());
+    }
 
     #[test]
     fn external_interceptor_requires_an_exclusive_host_binding() {

@@ -130,6 +130,27 @@ fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 fn publish(root: &Path, name: &str, bytes: &[u8], replace: bool) -> Result<()> {
+    // The SSH directory sits in the machine's directory, which the machine's
+    // user may own and could swap the directory for a link in: it is held
+    // open and checked, and the key is staged and published through that.
+    let held = crate::nofollow::pin_dir(
+        root.parent().context("SSH directory has no parent")?,
+        &[root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("SSH directory has no name")?],
+        false,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = held.open()?.metadata()?;
+        ensure!(
+            metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() },
+            "SSH storage must belong only to this user"
+        );
+    }
+    let root = held.path();
     let path = root.join(name);
     if fs::symlink_metadata(&path).is_ok() {
         protect(&path)?;

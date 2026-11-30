@@ -1490,10 +1490,13 @@ pub fn run(sock: &Path) -> io::Result<()> {
                                         // are rejected; a golden's reconnect (token, no
                                         // preamble) falls through to in-daemon serving.
                                         let mut policy = consume_policy_preamble(s.as_raw_fd());
-                                        let rdir = consume_ring_dir_preamble(s.as_raw_fd());
+                                        // A ring dir names a directory on the
+                                        // advertiser's host and this peer has no
+                                        // verified identity: consumed, never honored.
+                                        let _ = consume_ring_dir_preamble(s.as_raw_fd());
                                         if route_clone_connection(
                                             s.as_raw_fd(),
-                                            rdir.as_deref(),
+                                            None,
                                             None,
                                             &mut policy,
                                         ) {
@@ -1541,12 +1544,19 @@ pub fn run(sock: &Path) -> io::Result<()> {
                 let (guest_ram, ring_dir, policy, golden_connection) = {
                     use std::os::unix::io::AsRawFd;
                     let mut policy = consume_policy_preamble(stream.as_raw_fd());
-                    let ram = consume_ram_preamble(stream.as_raw_fd());
-                    let rdir = consume_ring_dir_preamble(stream.as_raw_fd());
-                    let procmem = consume_procmem_preamble(stream.as_raw_fd());
+                    // Every pid and directory a client advertises is bound to
+                    // the peer the kernel reports for this connection: its
+                    // VMM's own pid, and ring files only its own user owns.
+                    let peer = peer_credentials(stream.as_raw_fd());
+                    let ram = consume_ram_preamble(stream.as_raw_fd())
+                        .filter(|(pid, _)| advert_pid_is_peer(*pid, peer, "guest-RAM"));
+                    let rdir = consume_ring_dir_preamble(stream.as_raw_fd())
+                        .and_then(|path| RingDir::bind(path, peer));
+                    let procmem = consume_procmem_preamble(stream.as_raw_fd())
+                        .filter(|(pid, _)| advert_pid_is_peer(*pid, peer, "clone live-RAM"));
                     if route_clone_connection(
                         stream.as_raw_fd(),
-                        rdir.as_deref(),
+                        rdir.as_ref(),
                         procmem,
                         &mut policy,
                     ) {
@@ -1561,7 +1571,7 @@ pub fn run(sock: &Path) -> io::Result<()> {
                 };
                 #[cfg(not(unix))]
                 let (guest_ram, ring_dir, policy, golden_connection) =
-                    (None, None::<String>, ServeOptions::default(), None);
+                    (None, None::<RingDir>, ServeOptions::default(), None);
                 spawn_serve(
                     stream,
                     &active,
@@ -1587,7 +1597,7 @@ fn spawn_serve<S>(
     stream: S,
     active: &Arc<AtomicUsize>,
     guest_ram: Option<GuestRamAdvert>,
-    ring_dir: Option<String>,
+    ring_dir: Option<RingDir>,
     options: ServeOptions,
     #[cfg(unix)] golden_connection: Option<(u32, u64, std::os::unix::io::RawFd)>,
     #[cfg(not(unix))] _golden_connection: Option<(u32, u64, i32)>,
@@ -1611,7 +1621,7 @@ fn spawn_serve<S>(
                     tracing::info!(pid, count, "guest-RAM reachable via /proc/<pid>/mem");
                 }
             }
-            smolvm_cuda::host::ring_dir_set(ring_dir);
+            install_ring_dir(ring_dir);
             if let Err(e) = serve_with_options(stream, backend.as_mut(), options) {
                 tracing::debug!(error = %e, "CUDA daemon connection ended");
             }
@@ -1771,6 +1781,114 @@ fn consume_procmem_preamble(fd: std::os::unix::io::RawFd) -> Option<ProcMemAdver
         regions.push((gpa, hva, len));
     }
     Some((pid, regions))
+}
+
+/// A host ring directory a client advertised, with the only user whose ring
+/// files may be opened in it: the connection's peer, when this daemon is root
+/// and the peer is not. The daemon opens what the guest names there read and
+/// write, so a ring file of any other owner (a link or a directory naming a
+/// host file) is refused at open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct RingDir {
+    path: String,
+    owner: Option<u32>,
+}
+
+#[cfg(unix)]
+impl RingDir {
+    /// Bind `path`, advertised on a connection whose peer is `peer`
+    /// (`(pid, uid)` from the kernel), or `None` when it cannot be bound:
+    /// a root daemon whose peer's identity is unknown honors no ring dir.
+    fn bind(path: String, peer: Option<(u32, u32)>) -> Option<Self> {
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        Self::bind_as(path, peer, me)
+    }
+
+    fn bind_as(path: String, peer: Option<(u32, u32)>, me: u32) -> Option<Self> {
+        match peer {
+            Some((_, uid)) if me == 0 && uid != 0 => Some(Self {
+                path,
+                owner: Some(uid),
+            }),
+            Some(_) => Some(Self { path, owner: None }),
+            None if me != 0 => Some(Self { path, owner: None }),
+            None => {
+                tracing::warn!("ignoring a CUDA ring dir advertised by a peer of unknown identity");
+                None
+            }
+        }
+    }
+}
+
+/// Install `ring_dir` (and the owner its files must have) for this serve thread.
+fn install_ring_dir(ring_dir: Option<RingDir>) {
+    smolvm_cuda::host::ring_owner_set(ring_dir.as_ref().and_then(|dir| dir.owner));
+    smolvm_cuda::host::ring_dir_set(ring_dir.map(|dir| dir.path));
+}
+
+/// The ring dir a clone worker was handed by its daemon ([`spawn_clone_worker`]).
+#[cfg(unix)]
+fn ring_dir_from_env() -> Option<RingDir> {
+    let path = std::env::var("SMOLVM_CUDA_CLONE_RING_DIR").ok()?;
+    let owner = match std::env::var("SMOLVM_CUDA_CLONE_RING_OWNER") {
+        Ok(owner) => Some(owner.parse().ok()?),
+        Err(_) => None,
+    };
+    Some(RingDir { path, owner })
+}
+
+/// The pid and uid of the process at the other end of unix socket `fd`, as
+/// the kernel recorded them at connect.
+#[cfg(target_os = "linux")]
+fn peer_credentials(fd: std::os::unix::io::RawFd) -> Option<(u32, u32)> {
+    // SAFETY: plain data the call fills in.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: a live socket and a buffer of the length passed.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && cred.pid > 0).then_some((cred.pid as u32, cred.uid))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn peer_credentials(_fd: std::os::unix::io::RawFd) -> Option<(u32, u32)> {
+    None
+}
+
+/// Whether a pid a client advertised (whose memory the daemon will read and
+/// write through `/proc/<pid>/mem`) is the client itself: the peer the kernel
+/// reports for the connection. A root daemon whose peer is unknown trusts
+/// none; an unprivileged one can reach only its own user's processes anyway.
+#[cfg(unix)]
+fn advert_pid_is_peer(pid: u32, peer: Option<(u32, u32)>, what: &str) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let ok = advert_pid_matches(pid, peer, me);
+    if !ok {
+        tracing::warn!(
+            pid,
+            ?peer,
+            "ignoring a {what} advertisement naming a process other than the connection's peer"
+        );
+    }
+    ok
+}
+
+#[cfg(unix)]
+fn advert_pid_matches(pid: u32, peer: Option<(u32, u32)>, me: u32) -> bool {
+    match peer {
+        Some((peer_pid, _)) => peer_pid == pid,
+        None => me != 0,
+    }
 }
 
 /// Consume a ring-dir advertisement (`SMVRDIR1` + u16 len + host path) if
@@ -2079,7 +2197,7 @@ pub fn run_clone_worker(fd: std::os::unix::io::RawFd) -> io::Result<()> {
     use std::os::unix::io::FromRawFd;
     install_crash_handler("cuda-clone-worker");
     // File-ring transport (per-worker: one worker == one clone VM == one dir).
-    smolvm_cuda::host::ring_dir_set(std::env::var("SMOLVM_CUDA_CLONE_RING_DIR").ok());
+    install_ring_dir(ring_dir_from_env());
     let clone_procmem = procmem_from_env();
     let clone_vm_pid = clone_procmem.as_ref().map(|(pid, _)| *pid);
     let mut readiness = CloneWorkerReadiness::new(clone_vm_pid);
@@ -2515,7 +2633,7 @@ fn serve_attached_channel(
     }
     // File-ring transport: attached channels serve on their own threads, and
     // the ring dir is per-worker (thread-local install per serve thread).
-    smolvm_cuda::host::ring_dir_set(std::env::var("SMOLVM_CUDA_CLONE_RING_DIR").ok());
+    install_ring_dir(ring_dir_from_env());
     let (vmm, alloc) = seed;
     if let Some(v) = vmm {
         smolvm_cuda::host::set_vmm_trans(v.clone());
@@ -3967,7 +4085,7 @@ fn disabled_worker_route(flags: u8, workers: bool, isolate: bool) -> Option<bool
 #[cfg(unix)]
 fn route_clone_connection(
     fd: std::os::unix::io::RawFd,
-    ring_dir: Option<&str>,
+    ring_dir: Option<&RingDir>,
     procmem: Option<ProcMemAdvert>,
     options: &mut ServeOptions,
 ) -> bool {
@@ -5350,7 +5468,7 @@ fn spawn_clone_worker(
     token: u64,
     share_weights: bool,
     preload_modules: bool,
-    ring_dir: Option<&str>,
+    ring_dir: Option<&RingDir>,
     procmem: Option<ProcMemAdvert>,
     options: ServeOptions,
 ) -> io::Result<(u32, std::os::unix::io::RawFd)> {
@@ -5909,11 +6027,18 @@ fn spawn_clone_worker(
     }
     if let Some(rd) = ring_dir {
         // File-ring transport: the worker resolves RingSetupFile names
-        // against the clone VM's advertised host ring dir.
+        // against the clone VM's advertised host ring dir, opening only ring
+        // files its peer's user owns.
         worker_env.push((
             std::ffi::OsString::from("SMOLVM_CUDA_CLONE_RING_DIR"),
-            std::ffi::OsString::from(rd),
+            std::ffi::OsString::from(&rd.path),
         ));
+        if let Some(owner) = rd.owner {
+            worker_env.push((
+                std::ffi::OsString::from("SMOLVM_CUDA_CLONE_RING_OWNER"),
+                std::ffi::OsString::from(owner.to_string()),
+            ));
+        }
     }
     // Per-fork density: --share-weights requests sharing, but the documented
     // daemon kill switch remains authoritative. This is needed for safe
@@ -7114,5 +7239,43 @@ mod mps_tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(pipe.join("owner-sentinel")).unwrap(), b"keep");
         assert!(!logs.exists());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod advert_binding_tests {
+    use super::*;
+
+    /// Every pid and ring dir a client advertises is bound to the kernel's
+    /// view of the connection's peer: a root daemon serves another process's
+    /// memory to nobody, and opens ring files only the peer's user owns.
+    #[test]
+    fn advertised_pids_and_ring_dirs_are_bound_to_the_peer() {
+        assert!(advert_pid_matches(42, Some((42, 2_000_000)), 0));
+        assert!(!advert_pid_matches(1, Some((42, 2_000_000)), 0));
+        assert!(
+            !advert_pid_matches(42, None, 0),
+            "root trusts no unknown peer"
+        );
+        assert!(advert_pid_matches(42, None, 1000));
+
+        let dir = || "/var/cache/smolvm/vms/x/cuda-ring".to_string();
+        assert_eq!(
+            RingDir::bind_as(dir(), Some((42, 2_000_000)), 0),
+            Some(RingDir {
+                path: dir(),
+                owner: Some(2_000_000)
+            })
+        );
+        assert_eq!(
+            RingDir::bind_as(dir(), Some((42, 0)), 0).and_then(|d| d.owner),
+            None,
+            "a root VMM's ring is root's to begin with"
+        );
+        assert_eq!(RingDir::bind_as(dir(), None, 0), None);
+        assert_eq!(
+            RingDir::bind_as(dir(), None, 1000).and_then(|d| d.owner),
+            None
+        );
     }
 }

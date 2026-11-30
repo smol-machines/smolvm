@@ -55,7 +55,7 @@ storage = 40                          # storage disk GiB (default: 20)
 overlay = 4                           # overlay disk GiB (default: 10)
 
 # Mounts, ports and provisioning ([dev] lists below replace these when set)
-volumes = ["./src:/app"]              # host bind mounts; a guest path alone ("/var/lib/docker") is a directory on the machine's disk
+volumes = ["$HOME/src:/app"]          # host paths expand $VAR/${VAR} ($$ is a literal $); a guest path alone is a directory on the machine's disk
 ports = ["8080:8080", "27015:27015/udp"]  # host:guest forwarding; /udp for UDP
 init = ["pip install -r requirements.txt"]  # run once as root, on the machine's first start
 
@@ -68,6 +68,7 @@ block_private = true                  # public internet open; LAN, metadata, CGN
 allow_private = ["10.20.0.0/16"]      # private ranges re-opened under block_private (implies it)
 deny_cidrs = ["169.254.169.254"]      # denied before any allow (implies net)
 allow_udp = ["1.1.1.1:123", "192.0.2.0/24:3478-3480"]  # UDP to CIDR[:PORT[-END]], also under an egress interceptor (implies net)
+extra_ca_roots = ["corp-root.pem"]    # PEM CA files (relative to the Smolfile) trusted by the guest's CA bundle and the credential interceptor; read at create, never packed
 
 # Dev profile (used by `machine run` and `machine create`)
 [dev]

@@ -7,6 +7,7 @@
 //! the file by size, so the log outlives the machine's process and is readable
 //! while the machine is stopped.
 
+use crate::guest_connections::{serve_bounded, ConnectionSlots, WhenFull};
 use crate::platform::uds::{UdsListener, UdsStream};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -26,9 +27,6 @@ pub fn workload_log_path(dir: &Path) -> PathBuf {
 /// thread, and a guest must not be able to open them without bound.
 const MAX_CONNECTIONS: usize = 8;
 
-/// The connections being served, oldest first, each with a handle to close it.
-type Open = Arc<Mutex<std::collections::VecDeque<(u64, UdsStream)>>>;
-
 /// Listen on `socket_path` and append everything the guest sends to `log`.
 pub fn start(socket_path: &Path, log: &Path) -> io::Result<()> {
     start_with_limit(socket_path, log, MAX_CONNECTIONS)
@@ -38,57 +36,26 @@ fn start_with_limit(socket_path: &Path, log: &Path, limit: usize) -> io::Result<
     let _ = std::fs::remove_file(socket_path);
     let listener = UdsListener::bind(socket_path)?;
     let writer = Arc::new(Mutex::new(LogWriter::open(log)?));
-    let open: Open = Arc::default();
+    // At the limit the OLDEST connection is closed rather than the new one
+    // refused: the newest is the guest's live one, while an old one may be a
+    // connection from before a restore that the host never saw end.
+    let slots = ConnectionSlots::new("workload log", limit, WhenFull::CloseOldest);
     std::thread::Builder::new()
         .name("workload-log".into())
         .spawn(move || {
-            let mut next_id = 0u64;
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
-                        next_id += 1;
-                        serve(stream, next_id, &writer, &open, limit);
+                        let writer = Arc::clone(&writer);
+                        serve_bounded(&slots, stream, "workload-log-conn", move |stream| {
+                            copy_into(stream, &writer)
+                        });
                     }
                     Err(e) => tracing::debug!(error = %e, "workload log accept failed"),
                 }
             }
         })?;
     Ok(())
-}
-
-/// Serve one connection on its own thread. At the limit the OLDEST connection
-/// is closed rather than this one refused: the newest is the guest's live
-/// one, while an old one may be a connection from before a restore that the
-/// host never saw end.
-fn serve(stream: UdsStream, id: u64, writer: &Arc<Mutex<LogWriter>>, open: &Open, limit: usize) {
-    let Ok(handle) = stream.try_clone() else {
-        tracing::warn!("could not serve a workload log connection");
-        return;
-    };
-    {
-        let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
-        while open.len() >= limit {
-            if let Some((_, oldest)) = open.pop_front() {
-                let _ = oldest.shutdown(std::net::Shutdown::Both);
-                tracing::warn!("workload log: closed the oldest connection to stay within {limit}");
-            }
-        }
-        open.push_back((id, handle));
-    }
-    let (thread_writer, thread_open) = (Arc::clone(writer), Arc::clone(open));
-    let spawned = std::thread::Builder::new()
-        .name("workload-log-conn".into())
-        .spawn(move || {
-            copy_into(stream, &thread_writer);
-            let mut open = thread_open.lock().unwrap_or_else(|e| e.into_inner());
-            open.retain(|(other, _)| *other != id);
-        });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "could not serve a workload log connection");
-        open.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(other, _)| *other != id);
-    }
 }
 
 fn copy_into(mut stream: UdsStream, writer: &Mutex<LogWriter>) {
@@ -143,7 +110,7 @@ pub fn tail(log: &Path, lines: usize) -> io::Result<Vec<u8>> {
     // Newest first; prepend older content until enough lines are collected.
     let mut collected: Vec<u8> = Vec::new();
     for path in files {
-        let content = match std::fs::read(&path) {
+        let content = match read_log_file(&path) {
             Ok(content) => content,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
@@ -162,13 +129,13 @@ pub fn tail(log: &Path, lines: usize) -> io::Result<Vec<u8>> {
 pub fn read_all(log: &Path) -> io::Result<Vec<u8>> {
     let mut all = Vec::new();
     for n in (1..=crate::log_rotation::MAX_LOG_FILES).rev() {
-        match std::fs::read(format!("{}.{n}", log.display())) {
+        match read_log_file(Path::new(&format!("{}.{n}", log.display()))) {
             Ok(content) => all.extend_from_slice(&content),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
-    match std::fs::read(log) {
+    match read_log_file(log) {
         Ok(content) => all.extend_from_slice(&content),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -189,12 +156,16 @@ pub fn follow(
     use std::io::{Seek, SeekFrom};
     let mut buffer = vec![0u8; 64 * 1024];
     while !done() {
-        let len = std::fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+        // the log itself, never what a link left at its name names
+        let len = std::fs::symlink_metadata(log)
+            .ok()
+            .filter(|m| m.is_file())
+            .map_or(0, |m| m.len());
         if len < offset {
             offset = 0;
         }
         if len > offset {
-            let mut file = File::open(log)?;
+            let mut file = crate::nofollow::open_read_file(log)?;
             file.seek(SeekFrom::Start(offset))?;
             loop {
                 let read = file.read(&mut buffer)?;
@@ -209,6 +180,18 @@ pub fn follow(
         std::thread::sleep(poll);
     }
     Ok(())
+}
+
+/// Most of one workload log file read at once: well past what rotation lets
+/// it grow to, and the end of it when the machine wrote more.
+const MAX_LOG_FILE_READ: u64 = 64 * 1024 * 1024;
+
+/// Read a workload log file. It is in the machine's directory, which the
+/// machine's own user controls under per-VM uid isolation while the reader
+/// may be root: never through a link, never blocking on a FIFO, never more
+/// than its last [`MAX_LOG_FILE_READ`] bytes.
+fn read_log_file(path: &Path) -> io::Result<Vec<u8>> {
+    crate::nofollow::read_file_tail(path, MAX_LOG_FILE_READ)
 }
 
 fn count_lines(bytes: &[u8]) -> usize {
@@ -235,6 +218,18 @@ fn last_lines(bytes: &[u8], lines: usize) -> &[u8] {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// The workload log is never read through a link left at its name.
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_never_read_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret"), b"ROOT-ONLY\n").unwrap();
+        let log = dir.path().join("workload.log");
+        std::os::unix::fs::symlink(dir.path().join("secret"), &log).unwrap();
+        assert!(tail(&log, 5).is_err());
+        assert!(read_all(&log).is_err());
+    }
 
     fn wait_for(path: &Path, expected: &str) {
         let started = Instant::now();

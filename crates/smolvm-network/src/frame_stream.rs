@@ -134,13 +134,22 @@ fn run_reader(reader: Arc<Socket>, queues: Arc<NetworkFrameQueues>) {
     // Reader thread:
     // libkrun -> Unix stream -> guest_to_host queue -> smoltcp poll loop
     let mut sock = io::BufReader::with_capacity(STREAM_BATCH_BYTES, &*reader);
+    let mut dropped: u64 = 0;
     loop {
         match read_frame(&mut sock) {
             Ok(frame) => {
                 if queues.guest_to_host.push(frame).is_ok() {
                     queues.guest_wake.wake();
                 } else {
-                    tracing::warn!("dropping guest ethernet frame because the host queue is full");
+                    dropped += 1;
+                    // The guest sets how often this happens, and the warning
+                    // lands in a host file: log the 1st, 2nd, 4th, 8th, ... drop.
+                    if dropped.is_power_of_two() {
+                        tracing::warn!(
+                            dropped,
+                            "dropping guest ethernet frame because the host queue is full"
+                        );
+                    }
                 }
             }
             Err(err) => {

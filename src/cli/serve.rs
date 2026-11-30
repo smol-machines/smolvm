@@ -35,7 +35,7 @@ API ENDPOINTS:
 
 EXAMPLES:
   smolvm serve start                                Listen on the default address (shown under --listen)
-  smolvm serve start -l 0.0.0.0:9000                Listen on all interfaces, port 9000
+  smolvm serve start -l 127.0.0.1:9000              Listen on loopback TCP, port 9000
   smolvm serve start -l unix:///tmp/smol.sock       Listen on a Unix domain socket
   smolvm serve start -v                             Enable verbose logging")]
     // Boxed: the server flags dwarf the other variant.
@@ -68,6 +68,13 @@ pub struct ServeStartCmd {
     /// Enable debug logging (or set RUST_LOG=debug)
     #[arg(short, long)]
     verbose: bool,
+
+    /// Serve the API on a non-loopback TCP address without authentication.
+    /// Without it, such an address is refused unless mutual TLS is configured
+    /// (SMOLVM_SERVE_TLS_CERT/_KEY/_CLIENT_CA): anyone who reaches the port can
+    /// create machines and run commands in them.
+    #[arg(long = "insecure-no-auth")]
+    insecure_no_auth: bool,
 
     /// Origins whose web pages may call the API (repeatable). Defaults to
     /// localhost:8080 and localhost:3000. Requests from other pages are refused.
@@ -143,6 +150,15 @@ pub struct ServeStartCmd {
     #[arg(long = "egress-watchlist", value_name = "PATH")]
     egress_watchlist: Option<std::path::PathBuf>,
 
+    /// Seconds to trust the digest an image tag resolved to when attaching an
+    /// image seed to a new machine. Within the window, creates and starts of
+    /// the same image with the same credentials skip the registry round trip;
+    /// a moved tag or a revoked credential is noticed once it expires. A
+    /// request that brings its own registry credentials is cached under those
+    /// credentials only. 0 (the default) resolves on every create and start.
+    #[arg(long = "seed-digest-ttl", value_name = "SECONDS", default_value_t = 0)]
+    seed_digest_ttl: u64,
+
     /// Require the mTLS client certificate's subject CN to equal this value
     /// for API access. Only applies when serve TLS is configured
     /// (SMOLVM_SERVE_TLS_CERT/_KEY/_CLIENT_CA). Unset (the default), every
@@ -198,6 +214,14 @@ pub struct ServeStartCmd {
     /// the background. Needs the libkrun bundled with this smolvm.
     #[arg(long = "lazy-disks")]
     lazy_disks: bool,
+
+    /// With --lazy-disks, on a Linux node that drops each VM to its own uid,
+    /// also rebuild restored RAM from the checkpoint store as the guest
+    /// touches it. Each such machine holds its own copy of the checkpoint's
+    /// RAM that the host cannot evict, where an ordinary restore shares one
+    /// the page cache can drop: use it only with memory to spare.
+    #[arg(long = "lazy-ram", requires = "lazy_disks")]
+    lazy_ram: bool,
 
     /// Space for captured checkpoints kept beside the machine's host, in GiB, so
     /// restoring one here skips the download. SMOLVM_PREPARED_CHECKPOINT_CACHE_MAX_BYTES,
@@ -284,6 +308,23 @@ impl ServeStartCmd {
 
         let listen_target = ListenTarget::parse(&self.listen)?;
 
+        // Resolve the serve API's TLS posture before anything else starts. In
+        // fleet mode this is fail-closed: a missing/partial mTLS config aborts
+        // startup rather than silently serving plain HTTP. TLS here always
+        // requires and verifies a client certificate (see serve_tls), so it is
+        // what authenticates a network client.
+        let tls = super::serve_tls::resolve_tls(super::serve_tls::ClientIdentityPolicy {
+            client_cn: self.mtls_client_cn.clone(),
+            allow_peer_blobs: self.mtls_allow_peer_blobs,
+        })
+        .map_err(|e| smolvm::error::Error::Config {
+            operation: "serve tls".to_string(),
+            reason: e.to_string(),
+        })?;
+        // An unauthenticated API on a network address hands every client that
+        // reaches it command execution in the VMs: refuse it before binding.
+        let exposure = check_listen_auth(&listen_target, tls.is_some(), self.insecure_no_auth)?;
+
         // Set up verbose logging if requested
         if self.verbose {
             // Re-initialize logging at debug level
@@ -300,8 +341,14 @@ impl ServeStartCmd {
         if self.lazy_disks {
             smolvm::lazy_disk::enable();
         }
+        #[cfg(unix)]
+        if self.lazy_ram {
+            smolvm::lazy_disk::enable_memory();
+        }
+        #[cfg(unix)]
+        smolvm::checkpoint_delta::resume_interrupted_imports();
         #[cfg(not(unix))]
-        let _ = self.lazy_disks;
+        let _ = (self.lazy_disks, self.lazy_ram);
 
         // Per-VM resource isolation + lossless-restart placement. Two paths:
         //
@@ -462,7 +509,8 @@ impl ServeStartCmd {
             .build()
             .map_err(smolvm::error::Error::Io)?;
 
-        let result = runtime.block_on(async move { self.run_server(listen_target).await });
+        let result =
+            runtime.block_on(async move { self.run_server(listen_target, tls, exposure).await });
         // A request dropped at the end of the grace can leave its agent call
         // running on a blocking thread: a buffered exec waits there for its
         // command to finish. Dropping the runtime waits for every such thread
@@ -473,19 +521,23 @@ impl ServeStartCmd {
         result
     }
 
-    async fn run_server(self, listen_target: ListenTarget) -> Result<()> {
-        // On Windows `ListenTarget` has only the `Tcp` variant (Unix-socket
-        // listening is unix-gated), making this match irrefutable there.
-        #[cfg_attr(not(unix), allow(irrefutable_let_patterns))]
-        if let ListenTarget::Tcp(addr) = &listen_target {
-            if addr.ip().is_unspecified() {
-                eprintln!(
-                    "WARNING: Server is listening on all interfaces ({}).",
-                    addr.ip()
-                );
-                eprintln!("         The API has no authentication - any network client can control this host.");
-                eprintln!("         Consider using the default Unix socket or --listen 127.0.0.1:8080 for local-only access.");
-            }
+    async fn run_server(
+        self,
+        listen_target: ListenTarget,
+        tls: Option<super::serve_tls::ServeTls>,
+        exposure: ListenExposure,
+    ) -> Result<()> {
+        if let ListenExposure::NetworkWithoutAuth(addr) = exposure {
+            eprintln!(
+                "WARNING: --insecure-no-auth: the API on {addr} has NO authentication and is reachable from the network."
+            );
+            eprintln!(
+                "         Any client that reaches it can create machines, run commands in them and read their files."
+            );
+            eprintln!(
+                "         Configure mutual TLS (SMOLVM_SERVE_TLS_CERT/_KEY/_CLIENT_CA), or listen on the default Unix socket or 127.0.0.1."
+            );
+            tracing::warn!(address = %addr, "serving the API on a network address without authentication (--insecure-no-auth)");
         }
 
         // VM boot subprocesses are detached and would zombie on exit; they are
@@ -537,6 +589,8 @@ impl ServeStartCmd {
             println!("Local images enabled from {}", dir.display());
             state.set_local_image_dir(Some(dir));
         }
+        smolvm::image_seed::set_api_digest_ttl(self.seed_digest_ttl);
+        smolvm::image_seed::prune_in_background();
         if let Some(path) = &self.egress_watchlist {
             smolvm::agent::egress_watchlist::enable(path.clone())
                 .map_err(|e| smolvm::error::Error::config("load egress watchlist", e))?;
@@ -612,18 +666,6 @@ impl ServeStartCmd {
             }
             result
         });
-
-        // Resolve the serve API's TLS posture before binding. In fleet mode this
-        // is fail-closed: a missing/partial mTLS config aborts startup rather
-        // than silently serving plain HTTP (control↔node mTLS, increment 3).
-        let tls = super::serve_tls::resolve_tls(super::serve_tls::ClientIdentityPolicy {
-            client_cn: self.mtls_client_cn.clone(),
-            allow_peer_blobs: self.mtls_allow_peer_blobs,
-        })
-        .map_err(|e| smolvm::error::Error::Config {
-            operation: "serve tls".to_string(),
-            reason: e.to_string(),
-        })?;
 
         // The service outlives its machines when the host is out of memory.
         #[cfg(target_os = "linux")]
@@ -805,7 +847,7 @@ impl ServeStartCmd {
 
         // A browser page can reach a loopback listener; refuse names it could
         // have re-pointed at 127.0.0.1.
-        let app = if addr.ip().is_loopback() {
+        let app = if is_loopback_ip(addr.ip()) {
             smolvm::api::guard_loopback_listener(app, &self.cors_origins)
         } else {
             app
@@ -996,6 +1038,59 @@ impl ListenTarget {
                 format!("invalid address '{}': expected ADDR:PORT", value),
             ))
         }
+    }
+}
+
+/// True for an address only this host can reach: 127.0.0.0/8, `::1`, and
+/// their IPv4-mapped IPv6 forms (`::ffff:127.0.0.1`).
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
+/// Who can reach the API a server is about to serve, once
+/// [`check_listen_auth`] has allowed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenExposure {
+    /// A Unix socket or a loopback TCP address: reachable from this host only.
+    Local,
+    /// A network address whose clients must present a verified certificate.
+    NetworkMtls,
+    /// A network address with no authentication, allowed by `--insecure-no-auth`.
+    NetworkWithoutAuth(SocketAddr),
+}
+
+/// Refuse to serve the API unauthenticated on an address other hosts can
+/// reach. Any TCP address that is not loopback counts, the unspecified
+/// `0.0.0.0` and `::` included. Mutual TLS (`mtls`) authenticates clients;
+/// `insecure_no_auth` is the operator's explicit acceptance of the risk.
+fn check_listen_auth(
+    target: &ListenTarget,
+    mtls: bool,
+    insecure_no_auth: bool,
+) -> Result<ListenExposure> {
+    let addr = match target {
+        ListenTarget::Tcp(addr) => *addr,
+        #[cfg(unix)]
+        ListenTarget::Unix(_) => return Ok(ListenExposure::Local),
+    };
+    if is_loopback_ip(addr.ip()) {
+        Ok(ListenExposure::Local)
+    } else if mtls {
+        Ok(ListenExposure::NetworkMtls)
+    } else if insecure_no_auth {
+        Ok(ListenExposure::NetworkWithoutAuth(addr))
+    } else {
+        Err(smolvm::error::Error::config(
+            "serve listen address",
+            format!(
+                "refusing to serve the API on {addr} without authentication: it is not a \
+                 loopback address, and anyone who reaches it could create machines and run \
+                 commands in them. Configure mutual TLS by setting SMOLVM_SERVE_TLS_CERT, \
+                 SMOLVM_SERVE_TLS_KEY and SMOLVM_SERVE_TLS_CLIENT_CA, or pass \
+                 --insecure-no-auth to serve it unauthenticated anyway. For local use, \
+                 listen on the default Unix socket or 127.0.0.1"
+            ),
+        ))
     }
 }
 
@@ -1615,5 +1710,128 @@ mod tests {
             }
             ListenTarget::Tcp(addr) => panic!("expected unix, got tcp address {addr}"),
         }
+    }
+
+    fn exposure(listen: &str, mtls: bool, insecure_no_auth: bool) -> super::ListenExposure {
+        let target = ListenTarget::parse(listen).expect("listen target should parse");
+        super::check_listen_auth(&target, mtls, insecure_no_auth)
+            .unwrap_or_else(|e| panic!("{listen} (mtls={mtls}, insecure={insecure_no_auth}): {e}"))
+    }
+
+    fn refusal(listen: &str) -> String {
+        let target = ListenTarget::parse(listen).expect("listen target should parse");
+        super::check_listen_auth(&target, false, false)
+            .expect_err(&format!("{listen} without auth should be refused"))
+            .to_string()
+    }
+
+    /// Every address only this host can reach, unauthenticated or not.
+    const LOOPBACK: &[&str] = &[
+        "127.0.0.1:8080",
+        "127.0.0.2:8080",
+        "127.255.255.254:8080",
+        "[::1]:8080",
+        "[::ffff:127.0.0.1]:8080",
+        "[::ffff:127.1.2.3]:8080",
+    ];
+
+    /// Addresses other hosts can reach, the unspecified ones included.
+    const NETWORK: &[&str] = &[
+        "0.0.0.0:9000",
+        "[::]:9000",
+        "[::ffff:0.0.0.0]:9000",
+        "192.168.1.10:9000",
+        "10.0.0.5:9000",
+        "172.16.0.1:9000",
+        "100.64.0.1:9000",
+        "203.0.113.7:9000",
+        "[fe80::1]:9000",
+        "[fd00::1]:9000",
+        "[2001:db8::1]:9000",
+        "[::ffff:192.168.1.10]:9000",
+        "[::2]:9000",
+        "[::127.0.0.1]:9000",
+    ];
+
+    #[test]
+    fn loopback_tcp_is_served_without_auth() {
+        use super::ListenExposure::Local;
+        for listen in LOOPBACK {
+            assert_eq!(exposure(listen, false, false), Local, "{listen}");
+            assert_eq!(exposure(listen, true, false), Local, "{listen}");
+            assert_eq!(exposure(listen, false, true), Local, "{listen}");
+        }
+    }
+
+    #[test]
+    fn the_default_listen_address_is_served_without_auth() {
+        let listen = super::default_listen_value();
+        assert_eq!(
+            exposure(&listen, false, false),
+            super::ListenExposure::Local
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_is_served_without_auth() {
+        for listen in ["unix:///tmp/smol.sock", "/tmp/smol.sock"] {
+            assert_eq!(exposure(listen, false, false), super::ListenExposure::Local);
+        }
+    }
+
+    #[test]
+    fn a_network_address_without_auth_is_refused_naming_both_ways_forward() {
+        for listen in NETWORK {
+            let message = refusal(listen);
+            assert!(message.contains("without authentication"), "{message}");
+            assert!(message.contains("SMOLVM_SERVE_TLS_CERT"), "{message}");
+            assert!(message.contains("SMOLVM_SERVE_TLS_KEY"), "{message}");
+            assert!(message.contains("SMOLVM_SERVE_TLS_CLIENT_CA"), "{message}");
+            assert!(message.contains("--insecure-no-auth"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_network_address_is_served_with_mtls() {
+        for listen in NETWORK {
+            assert_eq!(
+                exposure(listen, true, false),
+                super::ListenExposure::NetworkMtls,
+                "{listen}"
+            );
+            assert_eq!(
+                exposure(listen, true, true),
+                super::ListenExposure::NetworkMtls,
+                "{listen}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_network_address_is_served_unauthenticated_only_with_the_opt_in() {
+        for listen in NETWORK {
+            let addr = listen.parse().unwrap();
+            assert_eq!(
+                exposure(listen, false, true),
+                super::ListenExposure::NetworkWithoutAuth(addr),
+                "{listen}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_opt_in_is_off_by_default() {
+        use clap::Parser;
+        let defaults = super::ServeStartCmd::try_parse_from(["serve"]).unwrap();
+        assert!(!defaults.insecure_no_auth);
+        let opted = super::ServeStartCmd::try_parse_from([
+            "serve",
+            "--listen",
+            "0.0.0.0:9000",
+            "--insecure-no-auth",
+        ])
+        .unwrap();
+        assert!(opted.insecure_no_auth);
     }
 }

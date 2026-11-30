@@ -268,8 +268,12 @@ impl Interceptor {
         let upstream_roots = config
             .upstream_roots_pem
             .iter()
-            .map(|pem| reqwest::Certificate::from_pem(pem).context("upstream root"))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|pem| reqwest::Certificate::from_pem_bundle(pem).context("upstream root"))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        warn_unreadable_native_roots(&config.machine);
         let cas = std::iter::once(config.ca)
             .chain(config.extra_cas)
             .map(Arc::new)
@@ -556,22 +560,10 @@ async fn handle_flow(state: Arc<State>, mut stream: TcpStream) -> Result<()> {
     let upstream = upstream.context("upstream connect")?;
 
     let mut buffered = Vec::with_capacity(2048);
-    let peek = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        loop {
-            match peek_client_hello(&buffered) {
-                Peek::Incomplete if buffered.len() < MAX_CLIENT_HELLO => {
-                    let mut chunk = [0u8; 4096];
-                    let n = stream.read(&mut chunk).await?;
-                    if n == 0 {
-                        return Ok::<_, anyhow::Error>(Peek::NoServerName);
-                    }
-                    buffered.extend_from_slice(&chunk[..n]);
-                }
-                Peek::Incomplete => return Ok(Peek::NoServerName),
-                decided => return Ok(decided),
-            }
-        }
-    })
+    let peek = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        read_client_hello(&mut stream, &mut buffered),
+    )
     .await
     .context("client hello timeout")??;
 
@@ -618,6 +610,30 @@ async fn handle_flow(state: Arc<State>, mut stream: TcpStream) -> Result<()> {
         (guard, _) => {
             let guard = guard.context("only a named host is intercepted")?;
             passthrough(stream, upstream, buffered, guard).await
+        }
+    }
+}
+
+/// Reads the guest's first bytes into `buffered` until they show whether the
+/// flow opens with a ClientHello and which server it names. A stream that
+/// closes first, or a hello larger than the parser accepts, names none.
+async fn read_client_hello<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    buffered: &mut Vec<u8>,
+) -> Result<Peek> {
+    loop {
+        match peek_client_hello(buffered) {
+            // The record header comes on top of the largest body the parser takes.
+            Peek::Incomplete if buffered.len() < 5 + MAX_CLIENT_HELLO => {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await?;
+                if n == 0 {
+                    return Ok(Peek::NoServerName);
+                }
+                buffered.extend_from_slice(&chunk[..n]);
+            }
+            Peek::Incomplete => return Ok(Peek::NoServerName),
+            decided => return Ok(decided),
         }
     }
 }
@@ -681,10 +697,11 @@ async fn terminate(
             let reply = match state.forward(&host, destination, request).await {
                 Ok(reply) => reply,
                 Err(e) => {
-                    tracing::warn!(machine = %state.machine, host = %host, error = %e, "credential forward failed");
+                    let cause = forward_failure_cause(&e);
+                    tracing::warn!(machine = %state.machine, host = %host, cause = %cause, error = %format!("{e:#}"), "credential forward failed");
                     text(
                         StatusCode::BAD_GATEWAY,
-                        "smolvm credentials: upstream request failed",
+                        format!("smolvm credentials: upstream request failed: {cause}"),
                     )
                 }
             };
@@ -1701,9 +1718,78 @@ fn strip_hop_headers(headers: &mut header::HeaderMap) {
     headers.remove("proxy-connection");
 }
 
-fn text(status: StatusCode, message: &'static str) -> Reply {
+/// Why forwarding a request upstream failed, in words that name the cause: a refused upstream certificate says so
+/// and how to trust its CA, anything else gives its innermost error. reqwest's own message stops at "error sending
+/// request", which leaves an operator guessing. Safe to hand the guest: it names no value.
+fn forward_failure_cause(error: &anyhow::Error) -> String {
+    for cause in error.chain() {
+        // hyper-rustls hands a TLS failure up as an io::Error wrapping the rustls error, whose `source` skips it
+        let tls = cause.downcast_ref::<rustls::Error>().or_else(|| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(|io| io.get_ref())
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        });
+        match tls {
+            Some(rustls::Error::InvalidCertificate(reason)) => {
+                return format!(
+                    "the upstream certificate was refused ({reason:?}); if the host uses a private CA, add it to the \
+                     machine's extra CA roots"
+                )
+            }
+            Some(other) => return format!("TLS with the upstream failed: {other}"),
+            None => {}
+        }
+    }
+    // reqwest's TLS stack can wrap the rustls error where it cannot be downcast (another rustls build, a boxed
+    // connector error): its text still says what it was
+    let innermost = error
+        .chain()
+        .last()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    if innermost.starts_with("invalid peer certificate") {
+        return format!(
+            "the upstream certificate was refused ({innermost}); if the host uses a private CA, add it to the \
+             machine's extra CA roots"
+        );
+    }
+    let top = error.to_string();
+    if innermost.is_empty() || innermost == top {
+        top
+    } else {
+        format!("{top}: {innermost}")
+    }
+}
+
+/// Upstream connections also trust this host's own store, which `SSL_CERT_FILE` and `SSL_CERT_DIR` select. One this
+/// process cannot read (outside its sandbox, or not readable by the machine's uid) is skipped without a word by the
+/// store loader, and every host it was meant for then fails its certificate check: say so once, at start.
+fn warn_unreadable_native_roots(machine: &str) {
+    for var in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        let Some(path) = std::env::var_os(var) else {
+            continue;
+        };
+        let readable = if var == "SSL_CERT_FILE" {
+            std::fs::File::open(&path).map(drop)
+        } else {
+            std::fs::read_dir(&path).map(drop)
+        };
+        if let Err(e) = readable {
+            tracing::warn!(
+                machine,
+                path = %std::path::Path::new(&path).display(),
+                error = %e,
+                "{var} is not readable by this machine's process, so the credential interceptor does not trust its \
+                 roots; give them to the machine as extra CA roots instead"
+            );
+        }
+    }
+}
+
+fn text(status: StatusCode, message: impl Into<Bytes>) -> Reply {
     let mut reply = Response::new(
-        Full::new(Bytes::from_static(message.as_bytes()))
+        Full::new(message.into())
             .map_err(|never| match never {})
             .boxed(),
     );
@@ -2069,7 +2155,21 @@ mod tests {
         ca_subtree: &str,
         resolver: StaticResolver,
     ) -> Fixture {
+        fixture_trusting(policy, ca_subtree, resolver, |upstream| {
+            vec![upstream.cert_pem.clone()]
+        })
+        .await
+    }
+
+    /// A fixture whose interceptor trusts the extra upstream roots `roots` picks for the upstream.
+    async fn fixture_trusting(
+        policy: CredentialPolicy,
+        ca_subtree: &str,
+        resolver: StaticResolver,
+        roots: impl FnOnce(&Upstream) -> Vec<Vec<u8>>,
+    ) -> Fixture {
         let upstream = start_upstream().await;
+        let upstream_roots_pem = roots(&upstream);
         let placeholders = crate::policy::generate_placeholders(&policy);
         let placeholder = placeholders.values().next().cloned().unwrap_or_default();
         let ca = MachineCa::generate("test-machine", &[ca_subtree.to_string()]).unwrap();
@@ -2081,7 +2181,7 @@ mod tests {
                 placeholders,
                 ca,
                 extra_cas: Vec::new(),
-                upstream_roots_pem: vec![upstream.cert_pem.clone()],
+                upstream_roots_pem,
             },
             Arc::new(resolver),
         )
@@ -2678,6 +2778,96 @@ mod tests {
             seen,
             vec![("Bearer real-secret".to_string(), "/v1/me".to_string())]
         );
+    }
+
+    fn svc_policy() -> CredentialPolicy {
+        CredentialPolicy {
+            credentials: vec![CredentialBinding {
+                name: "svc".into(),
+                environment_variable: "SVC_TOKEN".into(),
+                allowed_hosts: vec![CRED_HOST.into()],
+                injection_location: InjectionLocation::default(),
+                methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
+                set_header: None,
+            }],
+        }
+    }
+
+    /// A host on a private CA is reached once the machine's extra roots hold that CA, among others in one bundle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upstream_on_a_private_ca_is_trusted_through_a_bundle_of_extra_roots() {
+        let other = rcgen::CertificateParams::new(vec!["unrelated.test".to_string()])
+            .unwrap()
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap()
+            .pem();
+        let f = fixture_trusting(
+            svc_policy(),
+            CRED_HOST,
+            StaticResolver::new().with("svc", "real-secret"),
+            |upstream| {
+                vec![crate::roots::validate_extra_roots(&format!(
+                    "{other}{}",
+                    String::from_utf8_lossy(&upstream.cert_pem)
+                ))
+                .unwrap()
+                .into_bytes()]
+            },
+        )
+        .await;
+        let request = format!(
+            "GET /v1/me HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            f.placeholder
+        );
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    /// Without the CA among its roots the request fails, and the reply names the refused certificate rather than a
+    /// bare "error sending request"; the value is never sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_upstream_certificate_is_named_as_the_cause() {
+        let f = fixture_trusting(
+            svc_policy(),
+            CRED_HOST,
+            StaticResolver::new().with("svc", "real-secret"),
+            |_| Vec::new(),
+        )
+        .await;
+        let request = format!(
+            "GET /v1/me HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            f.placeholder
+        );
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+        let body = response_body(&response);
+        assert!(
+            body.contains("upstream certificate was refused") && body.contains("extra CA roots"),
+            "{body}"
+        );
+        assert!(f.upstream.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failure_that_is_not_tls_gives_its_innermost_error() {
+        let error = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ))
+        .context("error sending request");
+        assert_eq!(
+            forward_failure_cause(&error),
+            "error sending request: refused"
+        );
+        let tls = anyhow::Error::new(std::io::Error::other(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        )))
+        .context("error sending request");
+        assert!(forward_failure_cause(&tls).contains("UnknownIssuer"));
     }
 
     /// Bindings change while the machine runs (Capy adds and removes variables in place, 2026-11-18): a binding
@@ -3328,5 +3518,44 @@ mod tests {
             ),
             b"Bearer real trailing".to_vec()
         );
+    }
+
+    /// A ClientHello record naming `host`, with a padding extension of `pad`
+    /// bytes after the server name.
+    fn padded_client_hello(host: &str, pad: usize) -> Vec<u8> {
+        let mut list = vec![0x00];
+        list.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        list.extend_from_slice(host.as_bytes());
+        let mut exts = vec![0x00, 0x00];
+        exts.extend_from_slice(&(list.len() as u16 + 2).to_be_bytes());
+        exts.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&list);
+        exts.extend_from_slice(&[0x00, 0x15]);
+        exts.extend_from_slice(&(pad as u16).to_be_bytes());
+        exts.resize(exts.len() + pad, 0);
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[0u8; 32]);
+        body.extend_from_slice(&[0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00]);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(body.len() as u16 + 4).to_be_bytes());
+        record.push(0x01);
+        record.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        record.extend_from_slice(&body);
+        record
+    }
+
+    #[tokio::test]
+    async fn reads_a_client_hello_of_the_largest_accepted_size_whole() {
+        // Each padding byte adds one to the record: fill it to the limit.
+        let unpadded = padded_client_hello(CRED_HOST, 0).len();
+        let hello = padded_client_hello(CRED_HOST, 5 + MAX_CLIENT_HELLO - unpadded);
+        let mut buffered = Vec::new();
+        let peek = read_client_hello(&mut &hello[..], &mut buffered)
+            .await
+            .unwrap();
+        assert_eq!(peek, Peek::ServerName(CRED_HOST.into()));
+        assert_eq!(buffered, hello);
     }
 }

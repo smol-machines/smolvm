@@ -25,6 +25,27 @@ kubectl logs smolvm-hello    # prints the guest's own kernel, so it is a real VM
 
 Any pod opts in with `runtimeClassName: smolvm`.
 
+## Pod network
+
+The VM takes the pod's CNI IP and MAC: the shim opens a tap in the pod's network
+namespace and redirects it against the CNI interface with `tc`, so the guest sits
+on the pod network at L2. The shim checks every frame the guest sends and drops:
+
+- a frame whose source MAC is not the pod's, an IPv4 packet whose source is not
+  the pod IP, and ARP whose sender MAC or IP is not the pod's, so a guest cannot
+  take over another pod's MAC on the node's bridge or its IP in a neighbour's
+  ARP cache;
+- anything to cloud metadata (`169.254.169.0/24`, `169.254.170.0/24`,
+  `100.100.100.200`), over any protocol and in every fragment. Other link-local
+  addresses, such as NodeLocal DNSCache's `169.254.20.10`, stay reachable;
+- IPv6, VLAN-tagged frames and every EtherType but IPv4 and ARP; IPv4 source
+  routes; IP-in-IP, GRE and other tunnel protocols; headers that do not parse.
+
+The pod is IPv4-only inside the VM. Frames toward the guest pass unchanged. No
+smolvm egress policy runs on the pod network, so a machine with one
+(`--allow-cidr`, `--allow-host`, `--deny-cidr`, `--block-private`) is refused
+there rather than started without it: use a Kubernetes NetworkPolicy.
+
 ## Shim child-process ownership
 
 The embedded engine waits for foreground helpers such as `cp`, `chmod` and

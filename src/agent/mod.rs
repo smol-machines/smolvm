@@ -23,6 +23,7 @@ mod manager;
 pub(crate) use manager::{ensure_vm_dir_at, ControlOperation};
 pub mod pod_net;
 pub mod rootfs_store;
+pub mod serial_bridge;
 #[cfg(unix)]
 pub(crate) mod startup_transaction;
 pub mod state_probe;
@@ -89,6 +90,7 @@ pub mod video {
         ))
     }
 }
+mod ssh_agent_filter;
 pub mod vnc;
 mod vsock_service;
 mod websocket;
@@ -108,6 +110,8 @@ pub use launcher::{
     create_disk_overlays, find_lib_dir, launch_agent_vm, validate_external_interceptor,
     DiskOverlaySpec, LaunchConfig, LaunchFeatures, VmDisks,
 };
+#[cfg(unix)]
+pub(crate) use manager::SocketRefusal;
 pub(crate) use manager::{allocate_live_port, cleanup_dead_vm_runtime_at};
 pub use manager::{
     apply_live_credential_bindings, apply_live_credential_values, apply_live_egress_policy,
@@ -117,11 +121,13 @@ pub use manager::{
     bind_ready_listener, branchable_now, disk_used_mb, docker_config_dir, docker_config_mount,
     ensure_vm_dir, machine_layers_cache_dir, prune_orphaned_ready_markers, read_egress_denials,
     read_egress_flows, read_egress_signals, read_egress_telemetry, read_guest_pressure,
-    read_mediation_machine_id, read_shared_pack_pointer, resolve_disk_image, restore_base_dir,
-    running_forkable, shared_pack_cache_root, shared_pack_pointer_path, vm_cache_root, vm_data_dir,
-    vm_dir_hash, vm_uid_registry_dir, AgentManager, AgentState, EgressDenial, EgressFlowSummary,
-    EgressSignal, GuestPressure, PressureStall, EGRESS_TELEMETRY_FILE, SHARED_PACK_POINTER,
+    read_log_tail, read_mediation_machine_id, read_shared_pack_pointer, resolve_disk_image,
+    restore_base_dir, running_forkable, shared_pack_cache_root, shared_pack_pointer_path,
+    vm_cache_root, vm_data_dir, vm_dir_hash, vm_uid_registry_dir, AgentManager, AgentState,
+    EgressDenial, EgressFlowSummary, EgressSignal, GuestPressure, PressureStall,
+    EGRESS_TELEMETRY_FILE, SHARED_PACK_POINTER,
 };
+pub(crate) use manager::{connect_socket_in, sweep_machine_leftovers};
 
 /// Agent VM name.
 pub const AGENT_VM_NAME: &str = "smolvm-agent";
@@ -232,25 +238,35 @@ pub(crate) fn select_gpu_backend(device: GpuDevice, display: bool) {
 /// launchers so they can never silently diverge.
 ///
 /// Flag values from `libkrun/include/libkrun.h` virglrenderer bindings:
-///   bit 0  — VIRGLRENDERER_USE_EGL         (Linux): EGL context for GPU rendering
+///   bit 0  — VIRGLRENDERER_USE_EGL         (Linux): EGL context for OpenGL rendering
 ///   bit 3  — VIRGLRENDERER_USE_SURFACELESS  (Linux): no display server required
-///   bit 6  — VIRGLRENDERER_VENUS           (both): Vulkan-over-virtio-gpu (Venus ICD)
-///   bit 7  — VIRGLRENDERER_NO_VIRGL        (macOS): skip OpenGL (vrend) init — without
-///             EGL, vrend_renderer_init crashes on null platform function pointers
+///   bit 6  — VIRGLRENDERER_VENUS           (all): Vulkan-over-virtio-gpu (Venus ICD)
+///   bit 7  — VIRGLRENDERER_NO_VIRGL        (macOS): skip OpenGL (vrend) init
 ///   bit 9  — VIRGLRENDERER_RENDER_SERVER   (Linux): REQUIRED for render-server mode.
 ///             Enables virglrenderer to call the get_server_fd callback and use an
 ///             external render server.  Without this bit, virglrenderer attempts
 ///             in-process Venus which fails (version stays 0).  With get_server_fd
 ///             provided in the callbacks struct, virglrenderer uses the externally
 ///             spawned virgl_render_server instead of fork/exec-ing its own process.
+///
+/// On Linux `--gpu` gives the guest both Vulkan (Venus, in the separate
+/// `virgl_render_server` process) and OpenGL (virgl), so a stock guest Mesa
+/// renders OpenGL on the host GPU. The OpenGL renderer runs the host OpenGL
+/// driver inside the VM process; libkrun drops the one guest request NVIDIA's
+/// driver crashes on (a dma-buf import with no non-linear format modifier).
+/// On macOS the bundled virglrenderer has no OpenGL support, so the guest gets
+/// Vulkan only.
 fn gpu_virgl_flags() -> u32 {
-    #[cfg(target_os = "linux")]
-    {
-        (1 << 0) | (1 << 3) | (1 << 6) | (1 << 9)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        (1 << 6) | (1 << 7)
+    const USE_EGL: u32 = 1 << 0;
+    const USE_SURFACELESS: u32 = 1 << 3;
+    const VENUS: u32 = 1 << 6;
+    const NO_VIRGL: u32 = 1 << 7;
+    const RENDER_SERVER: u32 = 1 << 9;
+
+    if cfg!(target_os = "linux") {
+        USE_EGL | USE_SURFACELESS | VENUS | RENDER_SERVER
+    } else {
+        VENUS | NO_VIRGL
     }
 }
 
@@ -490,5 +506,36 @@ mod gpu_device_tests {
         use super::virgl_flags_for;
         assert_eq!(virgl_flags_for(GpuDevice::SoftwareDisplay), 0);
         assert_ne!(virgl_flags_for(GpuDevice::Accelerated), 0);
+    }
+
+    /// A stock Linux guest renders OpenGL on the host GPU only when the
+    /// OpenGL renderer is on; macOS has none to turn on.
+    #[test]
+    fn accelerated_gpu_offers_opengl_where_the_host_renderer_has_it() {
+        use super::virgl_flags_for;
+        const USE_EGL: u32 = 1 << 0;
+        const VENUS: u32 = 1 << 6;
+        const NO_VIRGL: u32 = 1 << 7;
+
+        let flags = virgl_flags_for(GpuDevice::Accelerated);
+        assert_eq!(flags & VENUS, VENUS);
+        if cfg!(target_os = "linux") {
+            assert_eq!(flags & NO_VIRGL, 0);
+            assert_eq!(flags & USE_EGL, USE_EGL);
+        } else {
+            assert_eq!(flags & NO_VIRGL, NO_VIRGL);
+        }
+    }
+
+    /// Vulkan runs in the render server process on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn accelerated_gpu_uses_the_render_server_on_linux() {
+        use super::virgl_flags_for;
+        const RENDER_SERVER: u32 = 1 << 9;
+        assert_eq!(
+            virgl_flags_for(GpuDevice::Accelerated) & RENDER_SERVER,
+            RENDER_SERVER
+        );
     }
 }

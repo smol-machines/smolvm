@@ -167,6 +167,10 @@ pub struct CreateSpec {
     /// this host's environment. Always so for the API and for bindings a
     /// checkpoint brings.
     pub credentials_supplied_only: bool,
+    /// Extra CA roots, PEM content (never a host path, so no caller makes the
+    /// host read a file): trusted by the guest's CA bundle and the credential
+    /// interceptor. Validated by [`resolve`].
+    pub extra_ca_roots: Option<String>,
     /// Unix-socket bridges between host and guest.
     pub published_sockets: Vec<PublishedSocketConfig>,
 
@@ -288,6 +292,7 @@ impl CreateSpec {
             egress_rules,
             credentials,
             credentials_supplied_only,
+            extra_ca_roots,
             published_sockets,
             gpu,
             gpu_vram_mib,
@@ -367,6 +372,12 @@ impl CreateSpec {
                 (base, top) => top.or(base),
             },
             credentials_supplied_only: credentials_supplied_only || self.credentials_supplied_only,
+            extra_ca_roots: match (self.extra_ca_roots, extra_ca_roots) {
+                (Some(base), Some(top)) => {
+                    Some(smolvm_credentials::join_pem([base.as_str(), top.as_str()]))
+                }
+                (base, top) => top.or(base),
+            },
             published_sockets: list(self.published_sockets, published_sockets),
             gpu: gpu || self.gpu,
             gpu_vram_mib: gpu_vram_mib.or(self.gpu_vram_mib),
@@ -460,6 +471,9 @@ pub struct RestoredState {
     /// The captured machine keeps a `local:` image on its storage disk rather
     /// than mounting host-backed layers.
     pub packed_image_on_storage: bool,
+    /// The captured guest had the extra CA roots mounted, so the restored
+    /// machine boots with that mount, empty when no roots were named again.
+    pub extra_ca_roots_mount: bool,
 }
 
 /// A [`CreateSpec`] with every rule applied: the machine's settings, ready to
@@ -561,6 +575,8 @@ pub struct ResolvedSpec {
     pub credentials: Option<CredentialPolicy>,
     /// Credential values come only from the caller.
     pub credentials_supplied_only: bool,
+    /// Extra CA roots, validated PEM.
+    pub extra_ca_roots: Option<String>,
     /// Socket bridges.
     pub published_sockets: Vec<PublishedSocketConfig>,
     /// Vulkan GPU.
@@ -881,6 +897,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
         egress_rules,
         credentials,
         credentials_supplied_only,
+        extra_ca_roots,
         published_sockets,
         gpu,
         gpu_vram_mib,
@@ -900,6 +917,12 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
     } = spec;
 
     // Input checks that hold for every source.
+    let extra_ca_roots = extra_ca_roots
+        .map(|pem| {
+            smolvm_credentials::validate_extra_roots(&pem)
+                .map_err(|error| Error::config("create machine", error))
+        })
+        .transpose()?;
     for (name, reference) in &secret_refs {
         crate::secrets::validate_ref(reference, caller.secret_scope()).map_err(|error| {
             Error::config("create machine", format!("secret '{name}': {error}"))
@@ -1089,6 +1112,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 egress_rules,
                 credentials,
                 credentials_supplied_only,
+                extra_ca_roots,
                 published_sockets,
                 gpu,
                 gpu_vram_mib,
@@ -1218,6 +1242,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 egress_rules,
                 credentials,
                 credentials_supplied_only,
+                extra_ca_roots,
                 published_sockets,
                 gpu: gpu || pack.gpu,
                 gpu_vram_mib,
@@ -1479,6 +1504,15 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             let mounts = crate::portable_checkpoint::restored_host_mounts_at(checkpoint, &mounts)?;
 
             let captured_settings = &checkpoint.settings;
+            // The resumed guest keeps the devices it was captured with: roots
+            // can be named again only where it had the mount for them.
+            if extra_ca_roots.is_some() && !captured_settings.extra_ca_roots_mount {
+                return Err(fixed(
+                    "extra CA roots",
+                    "this checkpoint was captured without them and the guest resumes with the devices it was \
+                     captured with; add them with `machine update` after its first stop",
+                ));
+            }
             ResolvedSpec {
                 caller,
                 image_from_artifact: true,
@@ -1558,6 +1592,9 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 // Bindings a checkpoint brings read this host's environment
                 // only once the host user has re-authorized them.
                 credentials_supplied_only: !host_values,
+                // A checkpoint carries none (an artifact never chooses what this host trusts); the restoring user names
+                // them again, as for host mounts, and they apply from the restored guest's next bundle.
+                extra_ca_roots,
                 published_sockets: Vec::new(),
                 gpu,
                 gpu_vram_mib: None,
@@ -1592,6 +1629,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                             .is_some_and(|policy| !policy.is_empty()),
                     packed_image_on_storage:
                         crate::portable_checkpoint::checkpoint_image_on_storage(checkpoint),
+                    extra_ca_roots_mount: captured_settings.extra_ca_roots_mount,
                 }),
             }
         }
@@ -1727,6 +1765,7 @@ impl ResolvedSpec {
         record.network_backend = self.network_backend;
         record.set_port_mappings(&self.ports);
         record.credential_policy = self.credentials.clone();
+        record.extra_ca_roots = self.extra_ca_roots.clone();
         record
     }
 
@@ -1797,6 +1836,7 @@ impl ResolvedSpec {
             credentials,
             // Read through `credentials_supplied_by_api` below.
             credentials_supplied_only: _,
+            extra_ca_roots,
             published_sockets,
             gpu,
             gpu_vram_mib,
@@ -1864,6 +1904,7 @@ impl ResolvedSpec {
             gpu: gpu.then_some(true),
             nested_virt: nested_virt.then_some(true),
             gpu_vram_mib,
+            gpu_window_mib: None,
             rosetta: rosetta.then_some(true),
             restart,
             last_exit_code: None,
@@ -1911,6 +1952,8 @@ impl ResolvedSpec {
             auto_ports,
             dns_filter_hosts: allowed_hosts,
             credential_policy: credentials,
+            extra_ca_roots,
+            extra_ca_roots_mount: restored.extra_ca_roots_mount,
             external_interceptor_required: restored.external_interceptor_required
                 || restored.mediated_egress_required,
             mediated_egress_required: restored.mediated_egress_required,

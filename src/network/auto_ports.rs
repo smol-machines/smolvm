@@ -48,6 +48,24 @@ pub const MIN_AUTO_PORT: u16 = 1024;
 /// How a skip reason for a host port that could not be bound starts.
 const UNAVAILABLE: &str = "host port unavailable";
 
+/// Guest connections served at once; a new one past this closes the oldest.
+const MAX_CONNECTIONS: usize = 4;
+
+/// Whether a warning the guest's reports cause may be written now. The guest
+/// sets how often they come, and they land in the machine's startup log, a
+/// host file, so they spend from a budget: a burst, then a few a second.
+fn guest_driven_warning_allowed() -> bool {
+    use smolvm_network::log_budget::{Admit, LogBudget};
+    static BUDGET: Mutex<LogBudget> = Mutex::new(LogBudget::new(50, 2));
+    matches!(
+        BUDGET
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(std::time::Instant::now()),
+        Admit::Write { .. }
+    )
+}
+
 /// The guest ports `-p` publishes on this machine right now, as `(host,
 /// guest)` TCP pairs. One VMM process runs one machine, so the declared set
 /// is process state: the launcher records the boot set and the ports control
@@ -93,9 +111,12 @@ pub struct SkippedPort {
 /// What auto ports published for the running machine whose directory is
 /// `vm_dir`, if it runs with them. Only meaningful while the machine runs:
 /// the file outlives a stopped VMM until its next start replaces it.
+///
+/// The VMM writes it into the machine's directory, which is its own user's:
+/// read without following a link or blocking on a FIFO, at most 1 MiB.
 pub fn read_state(vm_dir: &Path) -> Option<AutoPortsState> {
-    let text = std::fs::read_to_string(vm_dir.join(AUTO_PORTS_FILE)).ok()?;
-    serde_json::from_str(&text).ok()
+    let text = crate::nofollow::read(vm_dir, &[AUTO_PORTS_FILE], 1024 * 1024).ok()?;
+    serde_json::from_slice(&text).ok()
 }
 
 /// Something that publishes exactly a set of TCP mappings, all or nothing:
@@ -202,7 +223,9 @@ impl<P: PublishPorts> AutoPublisher<P> {
                 continue;
             }
             if reason.starts_with(UNAVAILABLE) {
-                tracing::warn!(port, reason = %reason, "auto ports: skipped");
+                if guest_driven_warning_allowed() {
+                    tracing::warn!(port, reason = %reason, "auto ports: skipped");
+                }
             } else {
                 tracing::info!(port, reason = %reason, "auto ports: not published");
             }
@@ -268,6 +291,14 @@ pub fn start(vm_dir: &Path, port_forward_socket: &Path, exclude: &[u16]) -> Opti
         declared_ports,
     )));
     write_state(&state_file, &AutoPortsState::default());
+    // One connection at a time is the norm; a restored guest opens a new one
+    // while the old one is still closing. Each costs a host thread, so a guest
+    // gets a few at once and a new one closes the oldest.
+    let slots = crate::guest_connections::ConnectionSlots::new(
+        "auto ports",
+        MAX_CONNECTIONS,
+        crate::guest_connections::WhenFull::CloseOldest,
+    );
     let spawned = std::thread::Builder::new()
         .name("auto-ports".into())
         .spawn(move || {
@@ -275,13 +306,14 @@ pub fn start(vm_dir: &Path, port_forward_socket: &Path, exclude: &[u16]) -> Opti
                 let Ok(stream) = stream else {
                     continue;
                 };
-                // One connection at a time is the norm; a restored guest
-                // opens a new one while the old one is still closing.
                 let publisher = Arc::clone(&publisher);
                 let state_file = state_file.clone();
-                let _ = std::thread::Builder::new()
-                    .name("auto-ports-conn".into())
-                    .spawn(move || serve_reports(stream, &publisher, &state_file));
+                crate::guest_connections::serve_bounded(
+                    &slots,
+                    stream,
+                    "auto-ports-conn",
+                    move |stream| serve_reports(stream, &publisher, &state_file),
+                );
             }
         });
     match spawned {
@@ -309,7 +341,9 @@ fn serve_reports<P: PublishPorts>(
         {
             Ok(0) | Err(_) => return,
             Ok(n) if n > MAX_REPORT_BYTES => {
-                tracing::warn!("auto ports: report too long; dropping the connection");
+                if guest_driven_warning_allowed() {
+                    tracing::warn!("auto ports: report too long; dropping the connection");
+                }
                 return;
             }
             Ok(_) => {}
@@ -342,6 +376,20 @@ fn write_state(path: &Path, state: &AutoPortsState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The state file is never read through a link.
+    #[cfg(unix)]
+    #[test]
+    fn state_is_never_read_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("elsewhere"), b"{}").unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("elsewhere"),
+            dir.path().join(AUTO_PORTS_FILE),
+        )
+        .unwrap();
+        assert!(read_state(dir.path()).is_none());
+    }
 
     /// A port no listener holds, for a test that must publish that exact
     /// number (host P to guest P). Not one the kernel picks with bind(0): that
