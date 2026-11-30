@@ -259,6 +259,16 @@ pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
         if dup < 0 {
             return Err(io::Error::last_os_error());
         }
+        // A duplicate shares the offset, which the last scan left at its end:
+        // start from the beginning. Not `rewinddir`, which on macOS and the
+        // BSDs returns to the offset the stream was opened at.
+        // SAFETY: plain seek on a descriptor we own.
+        if unsafe { libc::lseek(dup, 0, libc::SEEK_SET) } < 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: `dup` is still ours to close.
+            unsafe { libc::close(dup) };
+            return Err(error);
+        }
         // SAFETY: `dup` is a valid directory descriptor that the stream now owns.
         let stream = unsafe { libc::fdopendir(dup) };
         if stream.is_null() {
@@ -267,9 +277,6 @@ pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
             unsafe { libc::close(dup) };
             return Err(error);
         }
-        // A duplicate shares the offset: start from the beginning every scan.
-        // SAFETY: `stream` is a live directory stream.
-        unsafe { libc::rewinddir(stream) };
         let mut entries = Vec::new();
         let result = loop {
             if entries.len() >= BATCH {
@@ -448,12 +455,18 @@ mod remove_tree_tests {
 
     #[test]
     fn a_tree_deeper_than_any_stack_is_removed_on_a_small_one() {
-        // 50,000 levels: std's recursive removal needs a stack frame per level.
-        // Run on a 128 KiB stack to show this one needs none.
+        // std's recursive removal needs a stack frame per level. Run on a
+        // 128 KiB stack to show this one needs none. Fewer levels on macOS,
+        // where each directory made that deep costs far more.
+        let depth = if cfg!(target_os = "linux") {
+            50_000
+        } else {
+            10_000
+        };
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("vol");
         std::fs::create_dir(&root).unwrap();
-        nest(&root, 50_000);
+        nest(&root, depth);
         std::fs::write(root.join("top.txt"), b"x").unwrap();
         let target = root.clone();
         std::thread::Builder::new()

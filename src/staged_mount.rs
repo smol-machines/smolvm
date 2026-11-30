@@ -403,7 +403,12 @@ mod tests {
             let mut request = [0u8; 4096];
             let _ = guest.read(&mut request);
             let _ = guest.write_all(&4096u32.to_be_bytes());
-            while guest.write_all(b" ").is_ok() {
+            // Until the host closes its end, and never past 10 s: on macOS a
+            // shutdown alone does not fail the peer's writes.
+            for _ in 0..100 {
+                if guest.write_all(b" ").is_err() {
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         });
@@ -423,6 +428,7 @@ mod tests {
             "bounded sync took {:?}",
             started.elapsed()
         );
+        drop(client);
         server.join().unwrap();
     }
 
