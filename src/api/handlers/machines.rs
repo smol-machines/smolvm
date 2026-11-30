@@ -1119,6 +1119,13 @@ pub async fn capture_portable_checkpoint(
     })
     .await?;
     let (result, retention, incremental) = result.map_err(checkpoint_capture_error)?;
+    if incremental.is_some() {
+        // The incremental export is published unsynced so this request can
+        // answer once it is written; sync it in the background, through a
+        // descriptor that covers the cache and upload links made below.
+        crate::checkpoint_durability::begin(&artifact)
+            .map_err(|error| ApiError::internal(format!("sync checkpoint artifact: {error}")))?;
+    }
     let incremental_headers: Vec<(&'static str, String)> = match &incremental {
         Some(capture) => vec![
             (
@@ -1376,6 +1383,22 @@ pub async fn upload_held_checkpoint(
         }
         cached
     };
+    // An artifact this process did not publish may be one held from before a
+    // crash, written but never synced: verify it is whole before its bytes
+    // become the checkpoint other hosts restore.
+    if !crate::checkpoint_durability::written_here(&source) {
+        let verified = source.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::portable_checkpoint::verify_sidecar_pinned(&verified)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("verify held checkpoint: {error}")))?
+        .map_err(|error| {
+            ApiError::Conflict(format!(
+                "held checkpoint {key} failed verification: {error}"
+            ))
+        })?;
+    }
     let size = upload_checkpoint(&source, urls).await?;
     if source == held {
         let _ = std::fs::remove_file(&held);

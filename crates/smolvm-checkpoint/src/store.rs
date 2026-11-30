@@ -3127,6 +3127,29 @@ pub fn export_chunked(
     output: &Path,
     decorate: impl FnOnce(&mut PackManifest),
 ) -> io::Result<ExportStats> {
+    export_chunked_with(directory, base, output, decorate, true)
+}
+
+/// [`export_chunked`] without syncing the artifact's bytes before it is
+/// published. The bytes are whole for every reader on this host at once, but
+/// the caller owns durability: it must sync the file before relying on it
+/// across a crash, and verify a copy it did not see synced.
+pub fn export_chunked_deferred_sync(
+    directory: &Path,
+    base: Option<&Path>,
+    output: &Path,
+    decorate: impl FnOnce(&mut PackManifest),
+) -> io::Result<ExportStats> {
+    export_chunked_with(directory, base, output, decorate, false)
+}
+
+fn export_chunked_with(
+    directory: &Path,
+    base: Option<&Path>,
+    output: &Path,
+    decorate: impl FnOnce(&mut PackManifest),
+    durable: bool,
+) -> io::Result<ExportStats> {
     if output.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -3203,11 +3226,16 @@ pub fn export_chunked(
         smolvm_pack::assets::AssetCollector::new(staging).map_err(|e| invalid(e.to_string()))?;
     collector.set_object_order(order);
     let artifact = temporary.path().join("export.smolcheckpoint");
-    let info = smolvm_pack::packer::Packer::new(manifest)
-        .with_asset_collector(collector)
+    let mut packer = smolvm_pack::packer::Packer::new(manifest).with_asset_collector(collector);
+    if !durable {
+        packer = packer.with_deferred_artifact_sync();
+    }
+    let info = packer
         .pack_artifact(&artifact)
         .map_err(|e| invalid(e.to_string()))?;
-    File::open(&artifact)?.sync_all()?;
+    if durable {
+        File::open(&artifact)?.sync_all()?;
+    }
     publish(&artifact, output)?;
     stats.bytes = info.total_size;
     Ok(stats)
@@ -4812,6 +4840,55 @@ mod tests {
         let empty = root.path().join("empty");
         fs::create_dir_all(empty.join("objects")).unwrap();
         assert!(complete_from_base(&other, &empty).is_err());
+    }
+
+    /// A deferred-sync export changes only when the bytes reach the disk:
+    /// the artifact is byte-for-byte the one a synced export writes, so every
+    /// reader (other hosts, older engines) sees the same checkpoint.
+    #[test]
+    fn a_deferred_sync_export_writes_the_same_artifact() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let directory = root.path().join("stored");
+        fs::create_dir(&directory).unwrap();
+        let chunks = |base: u8, count: usize| -> Vec<u8> {
+            (0..count)
+                .flat_map(|i| vec![base + i as u8; CHUNK_SIZE])
+                .collect()
+        };
+        let disk = chunks(10, 3);
+        let memory = chunks(20, 2);
+        let mut writer = Writer::new(&cache, &directory).unwrap();
+        let stored = [
+            ("checkpoint/disks/storage/0", &disk),
+            ("checkpoint/memory.bin", &memory),
+        ]
+        .iter()
+        .map(|(path, bytes)| {
+            writer
+                .ingest(path, bytes.len() as u64, 0o600, &mut bytes.as_slice())
+                .unwrap()
+        })
+        .collect();
+        writer
+            .finish(
+                &directory,
+                lineage_manifest(&"d".repeat(32), None, "t"),
+                stored,
+            )
+            .unwrap();
+
+        let synced = root.path().join("synced.checkpoint");
+        let deferred = root.path().join("deferred.checkpoint");
+        let a = export_chunked(&directory, None, &synced, |_| {}).unwrap();
+        let b = export_chunked_deferred_sync(&directory, None, &deferred, |_| {}).unwrap();
+        assert_eq!(a.bytes, b.bytes, "the same size is reported");
+        assert_eq!(a.objects, b.objects);
+        assert_eq!(
+            fs::read(&synced).unwrap(),
+            fs::read(&deferred).unwrap(),
+            "the same bytes are written"
+        );
     }
 
     #[test]
