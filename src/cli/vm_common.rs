@@ -141,7 +141,9 @@ pub fn ensure_running_and_connect(
 /// to); CLI callers want the operator to see the zombie teardown.
 /// A failed recovery propagates: the caller must not report the
 /// machine as stopped, detach its volumes, or start over the zombie.
-fn cli_recover_if_unreachable(name: &str) -> smolvm::Result<()> {
+/// `Ok(false)` means the recheck no longer saw it unreachable, so
+/// nothing was stopped and the caller must not act as if it were.
+fn cli_recover_if_unreachable(name: &str) -> smolvm::Result<bool> {
     // Peek at the record before recovery so we can show the PID in
     // the notice. Losing the PID after recovery is fine — the DB
     // gets cleared — but we want the operator to know *which*
@@ -151,7 +153,8 @@ fn cli_recover_if_unreachable(name: &str) -> smolvm::Result<()> {
         .and_then(|db| db.get_vm(name).ok().flatten())
         .and_then(|r| r.pid);
 
-    if smolvm::agent::state_probe::recover_if_unreachable(name)? {
+    let recovered = smolvm::agent::state_probe::recover_if_unreachable(name)?;
+    if recovered {
         println!(
             "Machine '{}' is unreachable (PID {} alive but agent unresponsive); \
              cleaning up.",
@@ -159,7 +162,7 @@ fn cli_recover_if_unreachable(name: &str) -> smolvm::Result<()> {
             pid_for_notice.unwrap_or(0)
         );
     }
-    Ok(())
+    Ok(recovered)
 }
 
 /// Reconcile a missed exec probe against the latest liveness observation.
@@ -658,6 +661,9 @@ pub struct CreateVmParams {
     /// record is built, except on the ephemeral `run` path, which mints them
     /// before boot so the launch and the record agree.
     pub credential_placeholders: BTreeMap<String, String>,
+    /// Extra CA roots, PEM content read on this host (`--extra-ca-roots` /
+    /// `[network] extra_ca_roots`), validated when the spec is resolved.
+    pub extra_ca_roots: Option<String>,
     /// User-published Unix-socket bridges (`--expose-socket` / `--mount-socket`).
     pub published_sockets: Vec<smolvm::config::PublishedSocketConfig>,
     /// Absolute path to .smolmachine sidecar (for machines created with --from).
@@ -699,6 +705,8 @@ pub fn params_secret_env(params: &CreateVmParams) -> smolvm::Result<Vec<(String,
         &params.credential_placeholders,
         &params.secret_refs,
         &Default::default(),
+        params.extra_ca_roots.is_some(),
+        &smolvm::util::parse_env_list(&params.env),
     );
     let mut env = resolve_secret_refs_for_env(&refs)?;
     env.extend(credential_env);
@@ -855,6 +863,7 @@ impl CreateVmParams {
             credential_policy,
             // Minted when the record is written.
             credential_placeholders: _,
+            extra_ca_roots,
             published_sockets,
             source_smolmachine: _,
             secret_refs,
@@ -908,6 +917,7 @@ impl CreateVmParams {
             egress_rules,
             credentials: credential_policy,
             credentials_supplied_only: false,
+            extra_ca_roots,
             published_sockets,
             gpu,
             gpu_vram_mib,
@@ -948,6 +958,12 @@ pub(crate) fn print_created(record: &VmRecord) {
         for binding in &policy.credentials {
             println!("  {}", smolvm::credentials::describe_binding(binding));
         }
+    }
+    if let Some(roots) = &record.extra_ca_roots {
+        println!(
+            "  Extra CA roots: {}",
+            roots.matches("BEGIN CERTIFICATE").count()
+        );
     }
     println!(
         "\nUse 'smolvm machine start --name {}' to start the machine",
@@ -1885,7 +1901,17 @@ fn start_vm_named_locked(
             // a clean fresh start.
             // If the zombie cannot be confirmed dead, fail instead of
             // starting on top of it (socket/pid-file conflicts).
-            cli_recover_if_unreachable(name)?;
+            if !cli_recover_if_unreachable(name)? {
+                // The recheck reached the agent, or found the process gone:
+                // do not launch a second VMM over one that may be live.
+                return Err(Error::agent_conflict(
+                    "start machine",
+                    format!(
+                        "machine '{name}' changed state while unreachable recovery \
+                         was in progress; retry start"
+                    ),
+                ));
+            }
         }
         RecordState::Frozen => {
             let clones = smolvm::agent::fork::restart_blocking_dependent_clones(db, name)?;
@@ -2637,17 +2663,20 @@ pub fn stop_vm_named_with_timeout(
             // Only past this point is the zombie confirmed dead. On
             // failure we return the error without claiming the machine
             // stopped and without detaching its volumes.
-            cli_recover_if_unreachable(name)?;
-            // Process is gone — detach the layers volume unless fork children
-            // still reference it. Their pack links also pin a stopped source.
-            // macOS hdiutil detach; a no-op on Linux.
-            if record.source_smolmachine.is_some() {
-                smolvm_pack::extract::force_detach_layers_volume(
-                    &smolvm::agent::machine_layers_cache_dir(name),
-                );
+            if cli_recover_if_unreachable(name)? {
+                // Process is gone: detach the layers volume unless fork children
+                // still reference it. Their pack links also pin a stopped source.
+                // macOS hdiutil detach; a no-op on Linux.
+                if record.source_smolmachine.is_some() {
+                    smolvm_pack::extract::force_detach_layers_volume(
+                        &smolvm::agent::machine_layers_cache_dir(name),
+                    );
+                }
+                println!("Stopped machine: {}", name);
+                return Ok(());
             }
-            println!("Stopped machine: {}", name);
-            return Ok(());
+            // The recheck no longer saw it unreachable: a live agent gets the
+            // graceful stop below, and a process already gone is a no-op there.
         }
         RecordState::Running => {
             // fall through to the normal stop path
@@ -2709,7 +2738,7 @@ pub fn stop_vm_named_with_timeout(
 /// Force-stop the registered execution without contacting the guest. Admission
 /// and the fork lock keep the selected record stable; the manager verifies its
 /// PID and start time again before terminating it.
-pub fn force_stop_vm_named(name: &str) -> smolvm::Result<()> {
+pub fn force_stop_vm_named(name: &str, pid: Option<i32>) -> smolvm::Result<()> {
     let db = SmolvmDb::open()?;
     let _admission = db.admit_workload_mutation(Some(name), &[])?;
     let _fork = smolvm::agent::fork::lock_fork_source(name)?;
@@ -2724,7 +2753,7 @@ pub fn force_stop_vm_named(name: &str) -> smolvm::Result<()> {
     }
     let manager = AgentManager::for_existing_vm_record(&record)?;
     manager.detach();
-    match record.pid {
+    match pid.or(record.pid) {
         Some(pid) => manager.power_off_persisted(&record, pid)?,
         // A stopped or never-started machine has no execution to kill. Keep
         // stop idempotent and publish the intentional stop for restart policy.
@@ -2748,12 +2777,10 @@ fn kill_orphaned_boot_process(name: &str) {
     let pid_file = data_dir.join("agent.pid");
     let boot_config = data_dir.join("boot-config.json");
 
-    let content = match std::fs::read_to_string(&pid_file) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let pid: i32 = match content.lines().next().and_then(|l| l.trim().parse().ok()) {
-        Some(p) => p,
+    // Read without following a link, and only a pid running as the
+    // machine's own user is taken (the machine's user may rewrite the file).
+    let pid = match smolvm::process::read_machine_pid_file(&pid_file) {
+        Some((pid, _)) => pid,
         None => return,
     };
 

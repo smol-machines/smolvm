@@ -1058,6 +1058,22 @@ fn policy(environment_variable: &str) -> CredentialPolicy {
     .unwrap()
 }
 
+/// The CA certificate the parity matrix writes to `{tmp}/roots.pem`.
+fn roots_pem(tmp: &str) -> String {
+    std::fs::read_to_string(format!("{tmp}/roots.pem")).unwrap()
+}
+
+fn write_roots_pem(dir: &std::path::Path) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    std::fs::write(
+        dir.join("roots.pem"),
+        params.self_signed(&key).unwrap().pem(),
+    )
+    .unwrap();
+}
+
 fn test_cache_disk(tmp: &str) -> CacheDisk {
     CacheDisk::parse(&format!("{tmp}/file:/cache")).unwrap()
 }
@@ -1114,6 +1130,7 @@ fn cases() -> Vec<Case> {
         egress_rules,
         credentials,
         credentials_supplied_only,
+        extra_ca_roots,
         published_sockets,
         gpu,
         gpu_vram_mib,
@@ -1481,6 +1498,21 @@ fn cases() -> Vec<Case> {
             e.credentials = Some(policy("GH_TOKEN"));
         })
         .checkpoint(Refused("credential bindings")),
+        // PEM content on every path but the CLI's, which reads a file; a checkpoint carries none, so the restoring
+        // user names them again.
+        case!(
+            extra_ca_roots,
+            |s, tmp| s.extra_ca_roots = Some(roots_pem(tmp)),
+            |r| r
+                .extra_ca_roots
+                .as_deref()
+                .is_some_and(|pem| pem.contains("BEGIN CERTIFICATE"))
+        )
+        .cli(&["--extra-ca-roots", "{tmp}/roots.pem"])
+        .api(|tmp| json(serde_json::json!({ "extraCaRoots": roots_pem(tmp) })))
+        .embedded(|e, tmp| e.spec.extra_ca_roots = Some(roots_pem(tmp)))
+        // the matrix's checkpoint was captured without the mount
+        .checkpoint(Refused("extra ca roots cannot be set")),
         case!(
             published_sockets,
             |s, _| {
@@ -1746,6 +1778,94 @@ fn credentialed_checkpoint_manifest() -> PackManifest {
     manifest
 }
 
+/// Extra CA roots from any caller are checked: garbage and private keys are
+/// refused with the reason, certificates are stored re-encoded.
+#[test]
+fn extra_ca_roots_are_validated_for_every_caller() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_roots_pem(tmp.path());
+    let good = roots_pem(tmp.path().to_str().unwrap());
+    let key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+    for caller in [Caller::Cli, Caller::Api, Caller::Embedded] {
+        let resolve_with = |pem: &str| {
+            resolve(
+                SpecSource::Image(IMAGE),
+                CreateSpec {
+                    extra_ca_roots: Some(pem.to_string()),
+                    ..CreateSpec::default()
+                },
+                caller,
+            )
+            .and_then(|spec| spec.to_record("m"))
+        };
+        let error = resolve_with("not pem").unwrap_err().to_string();
+        assert!(error.contains("no PEM certificate"), "{caller:?}: {error}");
+        let error = resolve_with(&format!("{good}{key}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("private key"), "{caller:?}: {error}");
+        let record = resolve_with(&format!("comment\n{good}")).unwrap();
+        let stored = record.extra_ca_roots.unwrap();
+        assert!(stored.starts_with("-----BEGIN CERTIFICATE-----"));
+        assert!(!stored.contains("comment"));
+    }
+}
+
+/// A checkpoint whose guest had the extra roots mount restores with it, empty
+/// or with the roots the user names again (they never travel); one captured
+/// without it refuses roots, since the guest resumes with its devices.
+#[test]
+fn a_restore_keeps_the_extra_roots_mount_its_guest_had() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_roots_pem(tmp.path());
+    let pem = roots_pem(tmp.path().to_str().unwrap());
+    let mut with_mount = checkpoint_manifest();
+    with_mount
+        .checkpoint
+        .as_mut()
+        .unwrap()
+        .settings
+        .extra_ca_roots_mount = true;
+    let restore = |manifest: &PackManifest, roots: Option<String>| {
+        resolve(
+            SpecSource::from_manifest(manifest),
+            CreateSpec {
+                extra_ca_roots: roots,
+                ..CreateSpec::default()
+            },
+            Caller::Cli,
+        )
+        .and_then(|spec| spec.to_record("m"))
+    };
+
+    let empty = restore(&with_mount, None).unwrap();
+    assert!(empty.extra_ca_roots_mount && empty.extra_ca_roots.is_none());
+    let named = restore(&with_mount, Some(pem.clone())).unwrap();
+    assert!(named.extra_ca_roots_mount && named.extra_ca_roots.is_some());
+
+    let without = checkpoint_manifest();
+    let plain = restore(&without, None).unwrap();
+    assert!(!plain.extra_ca_roots_mount);
+    let error = restore(&without, Some(pem)).unwrap_err().to_string();
+    assert!(error.contains("captured without them"), "{error}");
+}
+
+/// A checkpoint records whether its guest had the extra roots mount, never the roots.
+#[test]
+fn a_checkpoint_records_the_extra_roots_mount_not_the_roots() {
+    let mut record = VmRecord::new("m".into(), 1, 128, vec![], vec![], false);
+    assert!(!crate::portable_checkpoint::test_checkpoint_settings(&record).extra_ca_roots_mount);
+    record.extra_ca_roots = Some("roots".into());
+    let settings = crate::portable_checkpoint::test_checkpoint_settings(&record);
+    assert!(settings.extra_ca_roots_mount);
+    assert!(!serde_json::to_string(&settings)
+        .unwrap()
+        .contains("roots\""));
+    record.extra_ca_roots = None;
+    record.extra_ca_roots_mount = true;
+    assert!(crate::portable_checkpoint::test_checkpoint_settings(&record).extra_ca_roots_mount);
+}
+
 /// A checkpoint's bindings read this host's environment only when the CLI
 /// user names each one exactly as captured; the guest keeps its placeholders.
 #[test]
@@ -1851,6 +1971,7 @@ fn every_option_is_applied_or_refused_on_every_path() {
     let tmp = tempfile::tempdir().unwrap();
     let tmp_path = tmp.path().to_str().unwrap().to_string();
     std::fs::write(tmp.path().join("file"), b"disk").unwrap();
+    write_roots_pem(tmp.path());
     let mut checked = 0;
     let mut table = Vec::new();
     for case in cases() {
@@ -1921,6 +2042,83 @@ fn the_record_carries_every_resolved_setting() {
     assert_eq!(record.name, "m");
     assert_eq!(record.state, crate::config::RecordState::Created);
     assert_eq!(record.labels["a"], "b");
+}
+
+// `machine create --allow-host` stores the name, not the addresses it resolved
+// to, so removing the name later, also from a running machine, leaves none of
+// them allowed, while an --allow-cidr stays (#2487).
+#[test]
+fn a_cli_allowed_host_leaves_no_addresses_behind_when_it_is_removed() {
+    let (spec, caller) = cli_spec(&[
+        "--allow-host".into(),
+        "198.51.100.7".into(),
+        "--allow-cidr".into(),
+        "192.0.2.0/24".into(),
+    ])
+    .unwrap();
+    let record = resolve_from(Src::Image, spec, caller).unwrap();
+    let explicit = Some(vec!["192.0.2.0/24".to_string()]);
+    assert_eq!(record.allowed_cidrs, explicit);
+    assert_eq!(
+        record.dns_filter_hosts,
+        Some(vec!["198.51.100.7".to_string()])
+    );
+
+    let removed = record
+        .updated_egress(&crate::config::EgressUpdate {
+            remove_allow_hosts: vec!["198.51.100.7".into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.allowed_cidrs, explicit);
+    assert_eq!(removed.dns_filter_hosts, None);
+    // The running machine takes the same list: `apply_live_egress_policy`
+    // sends it the record's CIDRs and hosts.
+    record.check_live_egress(&removed).unwrap();
+}
+
+// A checkpoint restored with `--allow-host` alone keeps none of the CIDRs it
+// captured, as when the name's addresses were stored as CIDRs.
+#[test]
+fn a_cli_allowed_host_replaces_a_checkpoints_captured_cidrs() {
+    use clap::Parser;
+    let argv = [
+        "smolvm",
+        "create",
+        "--name",
+        "m",
+        "--allow-host",
+        "198.51.100.7",
+    ];
+    let crate::cli::machine::MachineCmd::Create(cmd) =
+        Harness::try_parse_from(argv).unwrap().command
+    else {
+        panic!("expected machine create");
+    };
+    let (_, spec, caller) = cmd.create_spec().unwrap();
+    let mut manifest = checkpoint_manifest();
+    let network = manifest
+        .checkpoint
+        .as_mut()
+        .unwrap()
+        .network
+        .as_mut()
+        .unwrap();
+    network.allowed_cidrs = Some(vec!["192.0.2.0/24".into()]);
+    let record = resolve(
+        SpecSource::from_manifest(&manifest),
+        cmd.artifact_spec(spec),
+        caller,
+    )
+    .unwrap()
+    .to_record("m")
+    .unwrap();
+    assert_eq!(record.allowed_cidrs, Some(vec![]));
+    assert_eq!(
+        record.dns_filter_hosts,
+        Some(vec!["198.51.100.7".to_string()])
+    );
 }
 
 // Explicit policy must be resolved before any caller publishes a machine.

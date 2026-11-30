@@ -197,6 +197,7 @@ rejected with a hint to build first (`docker build … && docker save … | … 
 | `--allow-host` | | run, create, update | Hostname egress filter, resolved at VM start (implies --net) |
 | `--allow-host-pattern` | | run, create, update | Opt-in exact hostname or `*.domain` subdomains (implies --net) |
 | `--ssh-agent` | | run, create, pack run | Forward host SSH agent (git/ssh without exposing keys) |
+| `--extra-ca-roots` | | run, create, update | Trust the CA certificates in a PEM file for this machine only: added to its guest CA bundle (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …) and trusted by its credential interceptor (repeatable; `update --remove-extra-ca-roots`) |
 | `--rosetta` | | run, create | Run x86_64 Linux images on Apple Silicon through Rosetta 2. Pulls `linux/amd64` unless `--oci-platform` says otherwise. |
 | `--oci-platform` | | run, create, pack create | Image platform to pull from a multi-arch image (`os/arch`, e.g. `linux/amd64`). Recorded on the machine and used on every start. |
 | `--nested` | | run, create | Let the guest run its own VMs (nested KVM). Off by default; it exposes the host kernel's nested-KVM code to the guest, so enable it only for trusted workloads. |
@@ -232,7 +233,10 @@ Networking is off by default. `--net` opens full outbound TCP, UDP and DNS;
 `--allow-host` (a host and its subdomains), `--allow-host-pattern` (an exact
 host, or `'*.domain'` for subdomains only) and `--allow-cidr` limit it, can be
 combined and repeated, and imply `--net`, as do `--outbound-localhost-only`
-and `--guest-subnet`. `-p HOST:GUEST` publishes a TCP port and
+and `--guest-subnet`. A name never opens the host itself: an answer in
+loopback, `0.0.0.0/8` or link-local is dropped, and a name with no other
+answer is refused, so only `--allow-cidr` or `--outbound-localhost-only`
+reaches the host's loopback. `-p HOST:GUEST` publishes a TCP port and
 `-p HOST:GUEST/udp` a UDP one (each client gets its own session, answered from
 the same host port; datagrams up to 1472 bytes); the server inside must listen
 on `0.0.0.0`, and a published port alone gives no outbound access. Published
@@ -265,7 +269,8 @@ host resolves only to blocked addresses. Both imply `--net` and use the
 virtio-net backend; the Smolfile form is `[network] block_private = true` and
 `allow_private = ["10.20.0.0/16"]`.
 `--deny-cidr CIDR` refuses a range even where an allow would admit it,
-including the host's loopback reached through the gateway. It implies `--net`;
+including the host's loopback reached through the gateway and a member of a
+named network. It implies `--net`;
 the Smolfile form is `[network] deny_cidrs`.
 `--allow-udp CIDR[:PORT[-END]]` admits UDP to a range, optionally one port
 or a port range (`1.1.1.1:123`, `192.0.2.0/24:3478-3480`; write an IPv6 range
@@ -321,9 +326,11 @@ smolvm machine run --use-host-proxy --trust-host-certs --image python:3.12 -- pi
 ```
 
 - `--use-host-proxy` — the host's `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` (or, on macOS, the system proxy when none is set) become the workload's proxy env, in both cases. A proxy on the host's `localhost` is rewritten to an address the machine can reach; the machine's own loopback is always in `NO_PROXY`. Implies `--net`. A PAC-file-only Mac gets an error asking for `HTTPS_PROXY`.
-- `--trust-host-certs` — the certificates the host trusts (macOS: system roots + System keychain, where a corporate TLS-inspection root is installed; Linux: the system bundle) are mounted read-only at `/etc/smolvm-host-trust/ca-bundle.pem`, and `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `PIP_CERT`, `AWS_CA_BUNDLE`, `CARGO_HTTP_CAINFO`, `DENO_CERT` point at it. `SMOLVM_HOST_CA_BUNDLE=/path` reads a different bundle (Nix, custom stores). Not combinable with `--credential` yet. Tools with their own trust store (Java keystores, `apt` over HTTPS) still need it configured in the image.
+- `--trust-host-certs` — the certificates the host trusts (macOS: system roots + System keychain, where a corporate TLS-inspection root is installed; Linux: the system bundle) are mounted read-only at `/etc/smolvm-host-trust/ca-bundle.pem`, and `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `PIP_CERT`, `AWS_CA_BUNDLE`, `CARGO_HTTP_CAINFO`, `DENO_CERT` point at it. `SMOLVM_HOST_CA_BUNDLE=/path` reads a different bundle (Nix, custom stores). With `--credential` (or Smolfile credentials) the host's certificates become the machine's extra CA roots instead (below). Tools with their own trust store (Java keystores, `apt` over HTTPS) still need it configured in the image.
 
 Values passed with `-e` win over both flags, and `machine create` persists them.
+
+For a CA of your own rather than the host's whole store, `--extra-ca-roots ./corp-root.pem` (Smolfile `[network] extra_ca_roots`, API `extraCaRoots` as PEM text) trusts it for that machine alone (change it with `machine update` or `PUT /api/v1/machines/{name}/extra-ca-roots` while stopped): the file is read at create and stored in the machine, the guest agent appends it to `/run/smolvm/ca-bundle.pem` at each boot and `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, `DENO_CERT`, `AWS_CA_BUNDLE`, `PIP_CERT` and `CARGO_HTTP_CAINFO` name that bundle (a machine with neither extra roots nor credentials gets none of them), and the credential interceptor trusts it for the hosts it forwards to. Not carried in packs or checkpoints (a restore keeps the mount; name the roots again with `--extra-ca-roots`). Details: `docs/credential-substitution.md#extra-ca-roots`.
 
 ## SSH Agent Forwarding
 
@@ -566,8 +573,16 @@ metadata and the traps: `docs/pack/`.
 `smolvm serve start` serves the machine lifecycle over local HTTP, on a Unix
 socket by default (loopback TCP on Windows) or on `--listen 127.0.0.1:8080`.
 A plain server has no authentication: whoever reaches the socket or the port
-can create and run machines. Machines that ask for nested virtualization
+can create and run machines. A `--listen` address that is not loopback
+(`0.0.0.0`, `::`, a LAN or public IP) is refused unless mutual TLS is configured
+(`SMOLVM_SERVE_TLS_CERT`, `_KEY` and `_CLIENT_CA`) or `--insecure-no-auth` is
+passed. Machines that ask for nested virtualization
 (`nestedVirt`) are refused with 403 unless the server runs with `--allow-nested-virt`.
+A guest cannot stall or exhaust the server: a machine whose agent does not
+answer within 4 s lists as `unreachable`, file downloads stream (no
+`Content-Length`) and an interactive WebSocket queues at most 4 MiB of unread
+output, and `DELETE /api/v1/machines/:name?force=true` gives staged mounts 30 s
+to synchronize and then ends the guest without its shutdown handshake.
 `smolvm serve openapi` prints the spec; the endpoints, field names and traps:
 `docs/local-api/`.
 
@@ -589,4 +604,4 @@ can create and run machines. Machines that ask for nested virtualization
 - **`machine prune` works on a running VM.** Regular prune only removes unreferenced layers and is safe while containers are active. `prune --all` requires the VM to be stopped first since it deletes manifests for layers that may be in use.
 - **`machine mount add` mounts into a running machine.** The host directory appears at the guest path at once, in the machine and in every workload container, with no restart; `:ro` is enforced by the host. It lasts until the machine stops (use `machine update -v` to keep a mount), a branch inherits it, and `mount rm` revokes the guest's access, open files included. `POST/GET/DELETE /api/v1/machines/:name/mounts` does the same over the API.
 - **A mounted host directory belongs to the workload user.** When an image-based machine runs as a non-root user (image `USER`, Smolfile `user`, or `-u`), each `-v` directory appears owned by that user inside the machine, so it is writable without `chown`; on the host the files stay owned by the host user. Root workloads, bare machines and host directories owned by root see the host's ownership unchanged.
-- **`machine update` modifies a machine.** Add/remove mounts, ports, env vars, or change CPU/memory without recreating the VM. Changes take effect on next `machine start`. Requires the machine to be stopped, except for allow-list changes (`--allow-host`, `--allow-host-pattern`, `--allow-cidr`, `--remove-allow-host`, `--remove-allow-cidr`, `--allow-udp`, `--remove-allow-udp`) on a machine started with an allow list: those apply to its next connection, datagram or DNS lookup and persist across restarts. Lifting the allow list entirely still needs a stop. Env vars (`-e KEY=VALUE`, `--remove-env KEY`, or `PUT /api/v1/machines/:name/env` to replace them all) also change on a running machine: every command started afterwards gets the new environment, while a process already running keeps the one it started with until it restarts. Published ports change live too. Each live kind is applied in an update of its own. Labels (`--label KEY=VALUE`, `--remove-label KEY`) are host-side metadata and change in any state.
+- **`machine update` modifies a machine.** Add/remove mounts, ports, env vars, or change CPU/memory without recreating the VM. Changes take effect on next `machine start`. Requires the machine to be stopped, except for allow-list changes (`--allow-host`, `--allow-host-pattern`, `--allow-cidr`, `--remove-allow-host`, `--remove-allow-cidr`, `--allow-udp`, `--remove-allow-udp`) on a machine started with an allow list: those apply to its next connection, datagram or DNS lookup, and to a connection whose handshake is still in progress, and persist across restarts. Lifting the allow list entirely still needs a stop. Env vars (`-e KEY=VALUE`, `--remove-env KEY`, or `PUT /api/v1/machines/:name/env` to replace them all) also change on a running machine: every command started afterwards gets the new environment, while a process already running keeps the one it started with until it restarts. Published ports change live too. Each live kind is applied in an update of its own. Labels (`--label KEY=VALUE`, `--remove-label KEY`) are host-side metadata and change in any state. The private ranges a machine reopens under `--block-private` change on a stopped machine with `--allow-private`, `--remove-allow-private` and `--reset-allow-private` (replace the list in one step), taking effect on the next start.

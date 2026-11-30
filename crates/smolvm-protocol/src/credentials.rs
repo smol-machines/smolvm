@@ -38,20 +38,35 @@ pub const PLACEHOLDER_PREFIX: &str = "SMOL_PLACEHOLDER_";
 pub const GUEST_CA_DIR: &str = "/run/smol/credentials";
 /// File name of the public CA certificate inside [`GUEST_CA_DIR`].
 pub const GUEST_CA_FILE: &str = "ca.pem";
+/// Guest directory the machine's extra CA roots are mounted at, read-only.
+pub const GUEST_EXTRA_ROOTS_DIR: &str = "/run/smol/trust";
+/// File name of the extra roots inside [`GUEST_EXTRA_ROOTS_DIR`].
+pub const GUEST_EXTRA_ROOTS_FILE: &str = "roots.pem";
 /// Bundle the guest agent assembles from the image's own trust roots plus the
-/// machine CA, so clients whose CA variable *replaces* the system store
-/// (OpenSSL, curl, Python `requests`, Git) keep trusting public hosts.
+/// machine CA and the machine's extra CA roots, so clients whose CA variable
+/// *replaces* the system store (OpenSSL, curl, Python `requests`, Git) keep
+/// trusting public hosts.
 pub const GUEST_CA_BUNDLE: &str = "/run/smolvm/ca-bundle.pem";
 
-/// Environment the guest receives so common HTTP clients trust the machine CA.
+/// Environment the guest receives so common HTTP clients trust the machine CA
+/// and the extra roots. Every variable names the whole bundle: Node and Deno
+/// add it to their own roots, the others use it in place of the system store.
 pub const GUEST_TRUST_ENV: &[(&str, &str)] = &[
     ("SSL_CERT_FILE", GUEST_CA_BUNDLE),
     ("CURL_CA_BUNDLE", GUEST_CA_BUNDLE),
     ("REQUESTS_CA_BUNDLE", GUEST_CA_BUNDLE),
     ("GIT_SSL_CAINFO", GUEST_CA_BUNDLE),
-    ("NODE_EXTRA_CA_CERTS", "/run/smol/credentials/ca.pem"),
-    ("DENO_CERT", "/run/smol/credentials/ca.pem"),
+    ("NODE_EXTRA_CA_CERTS", GUEST_CA_BUNDLE),
+    ("DENO_CERT", GUEST_CA_BUNDLE),
+    ("AWS_CA_BUNDLE", GUEST_CA_BUNDLE),
+    ("PIP_CERT", GUEST_CA_BUNDLE),
+    ("CARGO_HTTP_CAINFO", GUEST_CA_BUNDLE),
 ];
+
+/// Whether `name` is one of the [`GUEST_TRUST_ENV`] variables.
+pub fn is_guest_trust_var(name: &str) -> bool {
+    GUEST_TRUST_ENV.iter().any(|(var, _)| *var == name)
+}
 
 /// HTTP methods a binding may be used with unless it says otherwise.
 pub const DEFAULT_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];

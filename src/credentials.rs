@@ -15,7 +15,8 @@ use smolvm_credentials::{
     CredentialRequest, CredentialResolver, Interceptor, InterceptorConfig, MachineCa, ResolveError,
 };
 pub use smolvm_protocol::credentials::{
-    CredentialBinding, CredentialPolicy, GUEST_CA_DIR, GUEST_TRUST_ENV,
+    CredentialBinding, CredentialPolicy, GUEST_CA_BUNDLE, GUEST_CA_DIR, GUEST_EXTRA_ROOTS_DIR,
+    GUEST_EXTRA_ROOTS_FILE, GUEST_TRUST_ENV,
 };
 use smolvm_protocol::SecretRef;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1169,6 +1170,50 @@ pub fn set_bindings_in(
     })
 }
 
+/// Directory in a machine's data dir holding its extra CA roots for the guest.
+const EXTRA_ROOTS_DIR_NAME: &str = "extra-ca-roots";
+
+/// Write a machine's extra CA roots (validated PEM) into its data dir `vm_dir`
+/// and return the read-only mount that shows them to the guest agent at
+/// [`GUEST_EXTRA_ROOTS_DIR`]; with none, remove a copy an earlier boot left and
+/// return `None`, or, when `keep_mount` (a guest restored from a checkpoint
+/// that had the mount needs the same devices), return the mount of an empty
+/// directory. Called by the privileged manager before the VM process starts,
+/// so the directory is owned like the rest of the data dir and the VM process
+/// only serves it.
+pub fn stage_extra_roots(
+    vm_dir: &Path,
+    pem: Option<&str>,
+    keep_mount: bool,
+) -> Result<Option<HostMount>> {
+    // The machine's directory belongs to its VMM's user under per-VM uid
+    // isolation, so the directory and file are reached without following a
+    // link that user left: a linked directory is refused (or, when removed,
+    // only the link goes), and the file is replaced, never written through.
+    let dir = vm_dir.join(EXTRA_ROOTS_DIR_NAME);
+    let components = [EXTRA_ROOTS_DIR_NAME, GUEST_EXTRA_ROOTS_FILE];
+    let staged = match pem {
+        Some(pem) => crate::nofollow::write_replacing(vm_dir, &components, pem.as_bytes(), 0o644),
+        None if keep_mount => crate::nofollow::pin_dir(vm_dir, &[EXTRA_ROOTS_DIR_NAME], true)
+            .and_then(|pinned| pinned.remove(GUEST_EXTRA_ROOTS_FILE)),
+        None => {
+            crate::nofollow::remove_tree(vm_dir, &[EXTRA_ROOTS_DIR_NAME]).map_err(|e| {
+                Error::config("extra CA roots", format!("remove {}: {e}", dir.display()))
+            })?;
+            return Ok(None);
+        }
+    };
+    staged.map_err(|e| Error::config("extra CA roots", format!("write {}: {e}", dir.display())))?;
+    Ok(Some(HostMount {
+        source: dir,
+        target: PathBuf::from(GUEST_EXTRA_ROOTS_DIR),
+        read_only: true,
+        staged: false,
+        recorded_ownership: false,
+        owner: None,
+    }))
+}
+
 /// Per-machine directory holding the credential CA (`ca.key` + `guest/ca.pem`).
 pub fn ca_dir(machine: &str) -> PathBuf {
     crate::agent::vm_data_dir(machine).join(CA_DIR_NAME)
@@ -1214,11 +1259,20 @@ pub fn require_host_sources(policy: &CredentialPolicy) -> Result<()> {
 /// `withheld` (one that backed a binding an untrusted caller later changed)
 /// never carries plaintext either. Returns the refs to resolve into the
 /// environment and the credential variables to add.
+///
+/// The trust variables ([`GUEST_TRUST_ENV`], all naming the guest's CA bundle)
+/// are added for a machine with bindings or with `extra_ca_roots`, the only
+/// machines whose guest builds that bundle; a machine with neither keeps its
+/// image's own defaults. A trust variable named in `explicit_env` (the
+/// machine's own environment, which the caller layers underneath) is left out,
+/// so a value set with `-e` wins.
 pub fn workload_env(
     policy: Option<&CredentialPolicy>,
     placeholders: &BTreeMap<String, String>,
     secret_refs: &BTreeMap<String, SecretRef>,
     withheld: &BTreeSet<String>,
+    extra_ca_roots: bool,
+    explicit_env: &[(String, String)],
 ) -> (BTreeMap<String, SecretRef>, Vec<(String, String)>) {
     let policy = policy.filter(|p| !p.is_empty());
     let refs = secret_refs
@@ -1234,15 +1288,17 @@ pub fn workload_env(
         })
         .map(|(name, r)| (name.clone(), r.clone()))
         .collect();
-    let Some(policy) = policy else {
-        return (refs, Vec::new());
-    };
-    let mut env: Vec<(String, String)> = policy.guest_env(placeholders).collect();
-    env.extend(
-        GUEST_TRUST_ENV
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string())),
-    );
+    let mut env: Vec<(String, String)> = policy
+        .map(|policy| policy.guest_env(placeholders).collect())
+        .unwrap_or_default();
+    if policy.is_some() || extra_ca_roots {
+        env.extend(
+            GUEST_TRUST_ENV
+                .iter()
+                .filter(|(k, _)| !explicit_env.iter().any(|(name, _)| name == k))
+                .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+    }
     (refs, env)
 }
 
@@ -1273,6 +1329,11 @@ pub struct CredentialLaunch {
     /// no binding names them now ([`VmRecord::credential_withheld_variables`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub withheld_variables: BTreeSet<String>,
+    /// The machine's extra CA roots (validated PEM), trusted for upstream
+    /// connections beside the public roots and this host's store. Carried as
+    /// bytes in the boot config, filled by the manager from the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_roots_pem: Option<String>,
 }
 
 impl CredentialLaunch {
@@ -1335,6 +1396,7 @@ impl CredentialLaunch {
             sources,
             supplied_only: false,
             withheld_variables: BTreeSet::new(),
+            upstream_roots_pem: None,
         })
     }
 
@@ -1396,7 +1458,11 @@ impl CredentialLaunch {
                 placeholders: self.placeholders.clone(),
                 ca,
                 extra_cas: load_extra_cas(&self.ca_dir, &self.ca_owner),
-                upstream_roots_pem: Vec::new(),
+                upstream_roots_pem: self
+                    .upstream_roots_pem
+                    .iter()
+                    .map(|pem| pem.as_bytes().to_vec())
+                    .collect(),
             },
             Arc::new(SecretRefResolver {
                 sources: sources.clone(),
@@ -2761,7 +2827,14 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let (refs, env) = workload_env(Some(&policy), &placeholders, &refs, &BTreeSet::new());
+        let (refs, env) = workload_env(
+            Some(&policy),
+            &placeholders,
+            &refs,
+            &BTreeSet::new(),
+            false,
+            &[],
+        );
         assert_eq!(refs.keys().collect::<Vec<_>>(), vec!["OTHER"]);
         assert_eq!(env[0], ("N_KEY".to_string(), placeholders["n"].clone()));
         assert!(env
@@ -2769,6 +2842,98 @@ mod tests {
             .any(|(k, v)| k == "SSL_CERT_FILE" && v == "/run/smolvm/ca-bundle.pem"));
         assert!(env.iter().all(|(_, v)| !v.contains("secret")));
         assert!(prepare_policy(&policy, Some(&["github.com".to_string()])).is_err());
+    }
+
+    /// The roots are written where the mount reads them, and a later boot without them removes the copy.
+    #[test]
+    fn extra_roots_are_staged_for_the_guest_and_removed_when_gone() {
+        let vm_dir = tempfile::tempdir().unwrap();
+        let mount = stage_extra_roots(vm_dir.path(), Some("PEM\n"), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mount.target, Path::new(GUEST_EXTRA_ROOTS_DIR));
+        assert!(mount.read_only);
+        assert_eq!(
+            std::fs::read_to_string(mount.source.join(GUEST_EXTRA_ROOTS_FILE)).unwrap(),
+            "PEM\n"
+        );
+        // A restored guest that had the mount keeps it, empty.
+        let kept = stage_extra_roots(vm_dir.path(), None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.source, mount.source);
+        assert!(!kept.source.join(GUEST_EXTRA_ROOTS_FILE).exists());
+        assert!(stage_extra_roots(vm_dir.path(), None, false)
+            .unwrap()
+            .is_none());
+        assert!(!mount.source.exists());
+    }
+
+    /// The machine's user swapping the roots directory or file for a link gets
+    /// nothing written, removed or mounted through it.
+    #[cfg(unix)]
+    #[test]
+    fn extra_roots_are_never_staged_through_a_link() {
+        let vm_dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let victim = elsewhere.path().join(GUEST_EXTRA_ROOTS_FILE);
+        std::fs::write(&victim, b"host file").unwrap();
+        let dir = vm_dir.path().join(EXTRA_ROOTS_DIR_NAME);
+        std::os::unix::fs::symlink(elsewhere.path(), &dir).unwrap();
+        assert!(stage_extra_roots(vm_dir.path(), Some("PEM\n"), false).is_err());
+        assert!(stage_extra_roots(vm_dir.path(), None, true).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        // removing them removes the link alone
+        assert!(stage_extra_roots(vm_dir.path(), None, false)
+            .unwrap()
+            .is_none());
+        assert!(std::fs::symlink_metadata(&dir).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(GUEST_EXTRA_ROOTS_FILE)).unwrap();
+        let mount = stage_extra_roots(vm_dir.path(), Some("PEM\n"), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        assert_eq!(
+            std::fs::read_to_string(mount.source.join(GUEST_EXTRA_ROOTS_FILE)).unwrap(),
+            "PEM\n"
+        );
+    }
+
+    /// Extra CA roots alone give the trust variables (Node's among them naming the whole bundle, so it trusts the
+    /// extra roots too); a machine with neither keeps its image's defaults; a variable the machine sets wins.
+    #[test]
+    fn trust_variables_follow_extra_roots_and_yield_to_the_machines_own() {
+        let none = BTreeMap::new();
+        let (_, env) = workload_env(None, &none, &BTreeMap::new(), &BTreeSet::new(), false, &[]);
+        assert!(env.is_empty());
+
+        let (_, env) = workload_env(None, &none, &BTreeMap::new(), &BTreeSet::new(), true, &[]);
+        let get = |env: &[(String, String)], key: &str| {
+            env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+        for var in [
+            "SSL_CERT_FILE",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+        ] {
+            assert_eq!(get(&env, var).as_deref(), Some(GUEST_CA_BUNDLE), "{var}");
+        }
+        assert_eq!(
+            get(&env, "NODE_EXTRA_CA_CERTS").as_deref(),
+            Some(GUEST_CA_BUNDLE)
+        );
+
+        let own = [("SSL_CERT_FILE".to_string(), "/etc/mine.pem".to_string())];
+        let (_, env) = workload_env(None, &none, &BTreeMap::new(), &BTreeSet::new(), true, &own);
+        assert_eq!(get(&env, "SSL_CERT_FILE"), None);
+        assert_eq!(
+            get(&env, "CURL_CA_BUNDLE").as_deref(),
+            Some(GUEST_CA_BUNDLE)
+        );
     }
 
     /// A running machine's credentials socket, as its boot process serves it, booted with `policy` and `sources`.

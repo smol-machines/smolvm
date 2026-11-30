@@ -278,21 +278,22 @@ fn read_lease_from_machine_dir(
 /// The shared extraction a machine directory's pointer names, if it has one.
 fn read_leased_shared_dir(machine_dir: &Path, shared_root: &Path) -> io::Result<Option<PathBuf>> {
     let pointer = machine_dir.join(SHARED_PACK_POINTER);
-    let metadata = match fs::symlink_metadata(&pointer) {
-        Ok(metadata) => metadata,
+    // In a directory the machine's user owns: read in one open that follows
+    // no link, never blocks on a FIFO and stops at a pointer's size.
+    let raw = match crate::nofollow::read_file(&pointer, 4096) {
+        Ok(raw) => raw,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "shared pack pointer is not a small regular file: {}: {error}",
+                    pointer.display()
+                ),
+            ))
+        }
     };
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "shared pack pointer is not a regular file: {}",
-                pointer.display()
-            ),
-        ));
-    }
-    let raw = fs::read_to_string(&pointer)?;
+    let raw = String::from_utf8_lossy(&raw);
     let target = raw.trim();
     if target.is_empty() {
         return Err(io::Error::new(

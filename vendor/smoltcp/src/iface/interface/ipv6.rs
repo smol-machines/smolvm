@@ -543,6 +543,14 @@ impl InterfaceInner {
         let src_addr = ipv6_repr.dst_addr;
         let dst_addr = ipv6_repr.src_addr;
 
+        // smolvm: never answer a source no reply can reach (RFC 4443 2.4(e)).
+        // An unspecified source would also make `get_source_address_ipv6`
+        // or `dispatch_ip` panic on a packet a guest chose.
+        if dst_addr.is_unspecified() || dst_addr.is_multicast() {
+            net_debug!("not replying to an unspecified or multicast source");
+            return None;
+        }
+
         let src_addr = if src_addr.x_is_unicast() {
             src_addr
         } else {

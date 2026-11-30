@@ -2363,9 +2363,22 @@ thread_local! {
     static RING_DIR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    static RING_OWNER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// Install (or clear) the file-ring host directory for THIS serve thread.
 pub fn ring_dir_set(dir: Option<String>) {
     RING_DIR.with(|r| *r.borrow_mut() = dir);
+}
+
+/// Install (or clear) the only user whose ring files THIS serve thread opens:
+/// the connection's peer, when a root daemon serves an unprivileged VMM. The
+/// ring directory and the names in it come from that VMM, so a ring file it
+/// does not own (one it named through a link or a directory it does not
+/// control) is never opened read-write by root.
+pub fn ring_owner_set(owner: Option<u32>) {
+    RING_OWNER.with(|r| r.set(owner));
 }
 
 #[cfg(unix)]
@@ -2398,7 +2411,18 @@ pub(crate) fn open_ring_file(fname: &[u8], minimum_len: usize) -> Result<std::fs
     if !metadata.file_type().is_file() || metadata.len() < minimum_len as u64 {
         return Err(CUDA_ERROR_INVALID_VALUE);
     }
+    if !ring_file_owner_allowed(&metadata, RING_OWNER.with(|r| r.get())) {
+        return Err(CUDA_ERROR_INVALID_VALUE);
+    }
     Ok(file)
+}
+
+/// Whether an opened ring file may be used by a thread whose ring files must
+/// belong to `owner` (when set).
+#[cfg(unix)]
+fn ring_file_owner_allowed(metadata: &std::fs::Metadata, owner: Option<u32>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    owner.is_none_or(|owner| metadata.uid() == owner)
 }
 
 fn xlat_stream(h: u64) -> u64 {
@@ -6939,6 +6963,17 @@ mod tests {
         assert!(open_ring_file(b"ring.bin", 64).is_ok());
         assert!(open_ring_file(b"link.bin", 64).is_err());
         assert!(open_ring_file(b"../ring.bin", 64).is_err());
+        // A thread bound to its peer's user opens only that user's ring files.
+        use std::os::unix::fs::MetadataExt;
+        let mine = std::fs::metadata(dir.join("ring.bin")).unwrap().uid();
+        ring_owner_set(Some(mine));
+        assert!(open_ring_file(b"ring.bin", 64).is_ok());
+        ring_owner_set(Some(mine.wrapping_add(1)));
+        assert!(
+            open_ring_file(b"ring.bin", 64).is_err(),
+            "a ring file another user owns is refused"
+        );
+        ring_owner_set(None);
         ring_dir_set(None);
         std::fs::remove_dir_all(dir).unwrap();
     }

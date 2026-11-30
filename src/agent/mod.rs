@@ -90,6 +90,7 @@ pub mod video {
         ))
     }
 }
+mod ssh_agent_filter;
 pub mod vnc;
 mod vsock_service;
 mod websocket;
@@ -109,6 +110,8 @@ pub use launcher::{
     create_disk_overlays, find_lib_dir, launch_agent_vm, validate_external_interceptor,
     DiskOverlaySpec, LaunchConfig, LaunchFeatures, VmDisks,
 };
+#[cfg(unix)]
+pub(crate) use manager::SocketRefusal;
 pub(crate) use manager::{allocate_live_port, cleanup_dead_vm_runtime_at};
 pub use manager::{
     apply_live_credential_bindings, apply_live_credential_values, apply_live_egress_policy,
@@ -118,11 +121,13 @@ pub use manager::{
     bind_ready_listener, branchable_now, disk_used_mb, docker_config_dir, docker_config_mount,
     ensure_vm_dir, machine_layers_cache_dir, prune_orphaned_ready_markers, read_egress_denials,
     read_egress_flows, read_egress_signals, read_egress_telemetry, read_guest_pressure,
-    read_mediation_machine_id, read_shared_pack_pointer, resolve_disk_image, restore_base_dir,
-    running_forkable, shared_pack_cache_root, shared_pack_pointer_path, vm_cache_root, vm_data_dir,
-    vm_dir_hash, vm_uid_registry_dir, AgentManager, AgentState, EgressDenial, EgressFlowSummary,
-    EgressSignal, GuestPressure, PressureStall, EGRESS_TELEMETRY_FILE, SHARED_PACK_POINTER,
+    read_log_tail, read_mediation_machine_id, read_shared_pack_pointer, resolve_disk_image,
+    restore_base_dir, running_forkable, shared_pack_cache_root, shared_pack_pointer_path,
+    vm_cache_root, vm_data_dir, vm_dir_hash, vm_uid_registry_dir, AgentManager, AgentState,
+    EgressDenial, EgressFlowSummary, EgressSignal, GuestPressure, PressureStall,
+    EGRESS_TELEMETRY_FILE, SHARED_PACK_POINTER,
 };
+pub(crate) use manager::{connect_socket_in, sweep_machine_leftovers};
 
 /// Agent VM name.
 pub const AGENT_VM_NAME: &str = "smolvm-agent";

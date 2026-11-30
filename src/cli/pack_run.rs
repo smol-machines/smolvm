@@ -465,7 +465,8 @@ pub struct ResolvedEgressPolicy {
     /// manifest fallback — a user-supplied `.smolmachine`'s manifest is the
     /// packaged intent.
     pub network_override: Option<bool>,
-    /// Outbound CIDR allow-list, with `--allow-host` names already resolved.
+    /// Outbound CIDR allow-list. The `--allow-host` names are not in it: the
+    /// boot resolves `dns_filter_hosts` itself (`resolve_pack_allow_list_hosts`).
     pub allowed_cidrs: Option<Vec<String>>,
     /// Hostnames the guest DNS filter permits resolving.
     pub dns_filter_hosts: Option<Vec<String>>,
@@ -669,6 +670,10 @@ impl PackRunCmd {
         // 6. Extract assets to cache (locked to prevent concurrent extraction races)
         let cache_dir = extract::get_cache_dir(footer.checksum)
             .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
+        // Before extracting: another pack's extraction may evict this entry
+        // until this run holds it.
+        let in_use = extract::mark_in_use(&cache_dir)
+            .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
 
         // The cache is named by the CRC-32 anyone can forge: only an extraction
         // of this very sidecar is reused.
@@ -1034,6 +1039,7 @@ impl PackRunCmd {
         // std::process::exit skips destructors, so drop explicitly first.
         drop(child_guard);
         drop(layers_lease); // releases layers volume lease (detaches if last)
+        drop(in_use);
         std::process::exit(exit_code);
     }
 }
@@ -1917,6 +1923,8 @@ fn run_section_mode(
 ) -> smolvm::Result<()> {
     let cache_dir = extract::get_cache_dir(checksum)
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
+    let in_use = extract::mark_in_use(&cache_dir)
+        .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
 
     let exe =
         std::env::current_exe().map_err(|e| Error::agent("locate executable", e.to_string()))?;
@@ -1939,7 +1947,7 @@ fn run_section_mode(
             .map_err(|e| Error::agent("record extracted assets", e.to_string()))?;
     }
 
-    run_from_cache(&cache_dir, &manifest, args, debug)
+    run_from_cache(&cache_dir, in_use, &manifest, args, debug)
 }
 
 /// Run from binary-appended assets.
@@ -1956,6 +1964,8 @@ fn run_embedded_mode(
 
     let cache_dir = extract::get_cache_dir(footer.checksum)
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
+    let in_use = extract::mark_in_use(&cache_dir)
+        .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
 
     let (reusable, digest) =
         extract::extracted_from(&cache_dir, &exe_path, || extract::file_sha256(&exe_path))
@@ -1970,7 +1980,7 @@ fn run_embedded_mode(
             .map_err(|e| Error::agent("record extracted assets", e.to_string()))?;
     }
 
-    run_from_cache(&cache_dir, &manifest, args, debug)
+    run_from_cache(&cache_dir, in_use, &manifest, args, debug)
 }
 
 /// Shared launch path for section and embedded modes.
@@ -1978,6 +1988,7 @@ fn run_embedded_mode(
 /// Assets are already extracted to `cache_dir`. Boot VM and run the command.
 fn run_from_cache(
     cache_dir: &Path,
+    in_use: extract::PackInUse,
     manifest: &smolvm_pack::PackManifest,
     args: PackedRunArgs,
     debug: bool,
@@ -2251,6 +2262,7 @@ fn run_from_cache(
 
     drop(child_guard);
     drop(layers_lease);
+    drop(in_use);
     std::process::exit(exit_code);
 }
 
@@ -2428,8 +2440,14 @@ fn ensure_extracted(mode: &PackedMode, force: bool, debug: bool) -> smolvm::Resu
                 footer,
                 ..
             } => {
-                extract::extract_sidecar(sidecar_path, &cache_dir, footer, true, debug)
-                    .map_err(|e| Error::agent("extract sidecar assets", e.to_string()))?;
+                extract::extract_sidecar_into_pack_cache(
+                    sidecar_path,
+                    &cache_dir,
+                    footer,
+                    true,
+                    debug,
+                )
+                .map_err(|e| Error::agent("extract sidecar assets", e.to_string()))?;
             }
         }
         extract::record_extracted_from(&cache_dir, &digest, &source)
@@ -2486,6 +2504,11 @@ fn daemon_start(
         println!("Daemon already running (PID: {})", pid);
         return Ok(());
     }
+
+    // Held from before extracting until the VM process's own lease replaces it.
+    let in_use = extract::get_cache_dir(checksum)
+        .and_then(|cache_dir| extract::mark_in_use(&cache_dir))
+        .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
 
     // Extract assets to cache
     let cache_dir = ensure_extracted(mode, force_extract, debug)?;
@@ -2773,6 +2796,9 @@ fn daemon_start(
     // volume would be detached between Drop and this call.
     extract::acquire_daemon_lease(&cache_dir, child_pid, debug)
         .map_err(|e| Error::agent("acquire daemon lease", e.to_string()))?;
+    extract::mark_daemon_in_use(&cache_dir, child_pid as u32)
+        .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
+    drop(in_use);
 
     if debug {
         eprintln!("debug: forked VM process with PID {}", child_pid);
@@ -2892,6 +2918,7 @@ fn daemon_stop(checksum: u32, debug: bool) -> smolvm::Result<()> {
     let cache_dir = extract::get_cache_dir(checksum)
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
     extract::release_daemon_lease(&cache_dir);
+    extract::clear_daemon_in_use(&cache_dir);
 
     println!("Daemon stopped");
     Ok(())

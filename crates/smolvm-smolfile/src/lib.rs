@@ -408,6 +408,12 @@ pub struct NetworkConfig {
     /// real value on HTTPS requests to the binding's `allowed_hosts` only.
     #[serde(default)]
     pub credentials: Vec<smolvm_protocol::CredentialBinding>,
+    /// PEM files of extra CA roots the machine trusts beside the public ones,
+    /// absolute or relative to the Smolfile's directory: read on the host at
+    /// create, stored in the machine, added to the guest's CA bundle and
+    /// trusted by the credential interceptor. Never packed.
+    #[serde(default)]
+    pub extra_ca_roots: Vec<String>,
 }
 
 /// Branchable launch and CUDA branch-capacity policy.

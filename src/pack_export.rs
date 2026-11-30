@@ -216,7 +216,9 @@ pub fn collect_from_vm_assets(
             // from the template; a default-size overlay is a qcow2 CoW image and
             // must be flattened to a raw before it can be a template.
             let overlay_for_pack = match overlay_fmt {
-                DiskFormat::Raw => overlay_disk.clone(),
+                DiskFormat::Raw => {
+                    admitted_raw_disk(&vm_dir, &overlay_disk, staging_dir, "overlay-own.raw")?
+                }
                 DiskFormat::Qcow2 => {
                     let flat = staging_dir.join("overlay-flat.raw");
                     flatten_qcow2_to_raw(&overlay_disk, &flat)?;
@@ -235,7 +237,9 @@ pub fn collect_from_vm_assets(
                 ));
             }
             let storage_for_pack = match storage_fmt {
-                DiskFormat::Raw => storage_disk.clone(),
+                DiskFormat::Raw => {
+                    admitted_raw_disk(&vm_dir, &storage_disk, staging_dir, "storage-own.raw")?
+                }
                 DiskFormat::Qcow2 => {
                     let flat = staging_dir.join("storage-flat.raw");
                     flatten_qcow2_to_raw(&storage_disk, &flat)?;
@@ -903,7 +907,11 @@ const SOURCE_DISK_DEVICE: &str = "/dev/vdc";
 /// filesystem it is about to read, which is its own way of running out of space.
 fn disk_virtual_size(path: &Path, format: DiskFormat) -> Option<u64> {
     match format {
-        DiskFormat::Raw => std::fs::metadata(path).ok().map(|m| m.len()),
+        // the machine's own disk, never a link or FIFO left at its name
+        DiskFormat::Raw => crate::disk_utils::open_disk(path, false)
+            .and_then(|file| file.metadata())
+            .ok()
+            .map(|m| m.len()),
         DiskFormat::Qcow2 => read_qcow2_virtual_size(path).ok(),
     }
 }
@@ -931,7 +939,14 @@ fn process_definitely_gone(pid: crate::process::Pid) -> bool {
 
 #[cfg(unix)]
 fn reap_stale_export_scratch_in(root: &Path) {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    use std::os::fd::AsRawFd;
+    // Every file here is in a machine directory its VMM's user may own: read
+    // and locked never through a link, never blocking on a FIFO, capped.
+    let read_small = |path: &Path| {
+        crate::nofollow::read_file(path, 4096)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    };
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -940,7 +955,7 @@ fn reap_stale_export_scratch_in(root: &Path) {
             continue;
         }
         let dir = entry.path();
-        let Ok(name) = std::fs::read_to_string(dir.join("name")) else {
+        let Some(name) = read_small(&dir.join("name")) else {
             continue;
         };
         let Some(pid) = name
@@ -953,19 +968,12 @@ fn reap_stale_export_scratch_in(root: &Path) {
         };
         // Names alone do not identify internal scratch: users can choose the
         // same prefix. Old, unmarked directories require manual cleanup.
-        if std::fs::read_to_string(dir.join(EXPORT_SCRATCH_MARKER))
-            .ok()
-            .as_deref()
-            != Some(name.trim_end())
+        if read_small(&dir.join(EXPORT_SCRATCH_MARKER)).as_deref() != Some(name.trim_end())
             || !process_definitely_gone(pid)
         {
             continue;
         }
-        let Ok(lock) = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join("vm.lock"))
-        else {
+        let Ok(lock) = crate::nofollow::lock_file(&dir.join("vm.lock")) else {
             continue;
         };
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -973,15 +981,19 @@ fn reap_stale_export_scratch_in(root: &Path) {
         }
         // The launch lock belongs to the creator, not the helper. Check the
         // recorded helper too, under the lock, and retain ambiguous state.
-        let helper_pid = std::fs::read_to_string(dir.join("agent.pid"))
-            .ok()
+        let helper_pid = read_small(&dir.join("agent.pid"))
             .and_then(|text| text.lines().next()?.trim().parse().ok());
         match helper_pid {
             Some(helper) if process_definitely_gone(helper) => {}
             // Its creator is gone and nothing else uses an export helper, so
             // one still running was orphaned when the creator died and keeps
             // its RAM until stopped here.
-            Some(helper) if helper_runs_from(helper, &dir) => {
+            // A pid from a file the helper's user writes: signalled only as a
+            // process of that user's ([`crate::process::machine_named_pid_trusted`]).
+            Some(helper)
+                if helper_runs_from(helper, &dir)
+                    && crate::process::machine_named_pid_trusted(&dir, helper) =>
+            {
                 warn!(path = %dir.display(), helper, "stopping an export helper whose creator is gone");
                 unsafe { libc::kill(helper, libc::SIGKILL) };
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1678,10 +1690,10 @@ fn ordered_cached_layer_ids(pack_content_dir: &Path) -> Option<Vec<String>> {
         return ids.iter().map(|id| cached_form(id)).collect();
     }
     // No order file: only unambiguous for a single cached layer.
-    let mut entries: Vec<String> = std::fs::read_dir(&layers_dir)
+    // listed without following a link at `layers` (a machine's pack is its user's)
+    let mut entries: Vec<String> = crate::nofollow::list(pack_content_dir, &["layers"])
         .ok()?
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .into_iter()
         .filter_map(|name| cached_form(name.strip_suffix(".tar").unwrap_or(&name)))
         .collect();
     entries.sort();
@@ -1693,7 +1705,11 @@ fn ordered_cached_layer_ids(pack_content_dir: &Path) -> Option<Vec<String>> {
 }
 
 fn cached_layer_order(pack_content_dir: &Path) -> Option<String> {
-    if let Ok(order) = std::fs::read_to_string(pack_content_dir.join("layers/layer-order")) {
+    // In a pack a machine's user may own: never through a link, never
+    // blocking on a FIFO, capped.
+    if let Ok(order) = crate::nofollow::read(pack_content_dir, &["layers", "layer-order"], 1 << 20)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    {
         return Some(order);
     }
     // Older macOS caches recorded order only on their case-sensitive volume.
@@ -1844,6 +1860,37 @@ fn export_workspace_seed(
     Ok(())
 }
 
+/// The raw disk at `path` of the machine in `vm_dir`, as root may pack it.
+/// Under the uid drop the machine's VMM owns that directory and could have
+/// left a link to any host file at the disk's name, so the disk is read
+/// through a descriptor whose identity was checked and staged as a private
+/// copy under `staging` named `name`. Elsewhere the disk itself is packed.
+fn admitted_raw_disk(
+    vm_dir: &Path,
+    path: &Path,
+    staging: &Path,
+    name: &str,
+) -> crate::Result<PathBuf> {
+    let owner = crate::disk_grants::machine_owner(vm_dir);
+    let admitted = crate::disk_grants::admit_raw(path, owner, "pack from VM")?;
+    if !admitted.is_checked() {
+        return Ok(path.to_path_buf());
+    }
+    let file = admitted.open(path)?;
+    let staged = staging.join(name);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        crate::disk_utils::clone_or_copy_file(
+            Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd())),
+            &staged,
+        )?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+    Ok(staged)
+}
+
 /// Flatten a qcow2 disk (and its backing chain) into a sparse raw image on
 /// the host. Only the ranges the chain holds are read and only non-zero data
 /// is written, so a mostly empty 20 GiB disk costs its data, not its size.
@@ -1967,7 +2014,9 @@ fn flatten_qcow2_to_raw(qcow2_path: &Path, dest_raw: &Path) -> crate::Result<()>
 /// Read a qcow2 header's virtual size (big-endian u64 at offset 24).
 fn read_qcow2_virtual_size(path: &Path) -> crate::Result<u64> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).map_err(|e| Error::agent("open qcow2", e.to_string()))?;
+    // A disk in a machine directory: never through a link, never blocking.
+    let mut f = crate::disk_utils::open_disk(path, false)
+        .map_err(|e| Error::agent("open qcow2", e.to_string()))?;
     let mut header = [0u8; 32];
     f.read_exact(&mut header)
         .map_err(|e| Error::agent("read qcow2 header", e.to_string()))?;
