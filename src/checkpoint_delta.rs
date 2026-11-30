@@ -111,16 +111,19 @@ pub fn capture(
         _ => None,
     };
     let started = std::time::Instant::now();
-    let export = store::export_chunked(&output, base.as_deref(), artifact, |manifest| {
-        if let Some(checkpoint) = manifest.checkpoint.as_mut() {
-            checkpoint.version = if checkpoint.base.is_some() {
-                crate::portable_checkpoint::DELTA_FORMAT_VERSION
-            } else {
-                crate::portable_checkpoint::HISTORY_FORMAT_VERSION
-            };
-        }
-    })
-    .map_err(io("export checkpoint"))?;
+    // Published unsynced: the caller syncs it off the request with
+    // `checkpoint_durability::begin` before anything relies on it across a crash.
+    let export =
+        store::export_chunked_deferred_sync(&output, base.as_deref(), artifact, |manifest| {
+            if let Some(checkpoint) = manifest.checkpoint.as_mut() {
+                checkpoint.version = if checkpoint.base.is_some() {
+                    crate::portable_checkpoint::DELTA_FORMAT_VERSION
+                } else {
+                    crate::portable_checkpoint::HISTORY_FORMAT_VERSION
+                };
+            }
+        })
+        .map_err(io("export checkpoint"))?;
     let export_elapsed = started.elapsed();
     tracing::info!(
         machine = name,
