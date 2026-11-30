@@ -109,6 +109,15 @@ pub(crate) fn open_file(path: &Path, write: bool) -> std::io::Result<std::fs::Fi
         .open(path)
 }
 
+#[cfg(not(unix))]
+pub(crate) fn open_file(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    let (base, name) = base_and_name(path)?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(write)
+        .open(windows::checked_path(base, &[name], false)?)
+}
+
 /// Create a new file at `path`, dropping whatever name was there first, and
 /// never through a link: a name recreated in between fails the create.
 #[cfg(unix)]
