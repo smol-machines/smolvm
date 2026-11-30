@@ -120,8 +120,22 @@ jobs:
           key: macos-arm64-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
           restore-keys: macos-arm64-cargo-
 
+      # A Mac newly added as a runner may have no git-lfs, which failed every
+      # macOS job at this step. Install it from Homebrew, saying which runner
+      # lacked it, rather than fail with "'lfs' is not a git command".
       - name: Setup Git LFS
         run: |
+          if ! git lfs version >/dev/null 2>&1; then
+            BREW=$(command -v brew || true)
+            [ -n "$BREW" ] || [ ! -x /opt/homebrew/bin/brew ] || BREW=/opt/homebrew/bin/brew
+            if [ -z "$BREW" ]; then
+              echo "::error::runner $RUNNER_NAME has no git-lfs and no Homebrew to install it"
+              exit 1
+            fi
+            echo "::warning::runner $RUNNER_NAME had no git-lfs; installing it with Homebrew"
+            "$BREW" install git-lfs
+            export PATH="$(dirname "$BREW"):$PATH"
+          fi
           git lfs install
           git lfs pull
 
