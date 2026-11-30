@@ -11400,6 +11400,23 @@ mod tests {
 mod in_use_tests {
     use super::*;
 
+    /// Retry `done` for up to 2 s. A lock released by dropping its file can
+    /// stay held for a moment by a child another test thread just forked:
+    /// the child inherits the descriptor until it execs. Eviction then sees
+    /// the entry as busy and skips it, which the next eviction corrects.
+    fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if done() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn entry(root: &Path, name: &str) -> PathBuf {
         let d = root.join(name);
         fs::create_dir_all(&d).unwrap();
@@ -11440,9 +11457,11 @@ mod in_use_tests {
 
         drop(lease);
         clear_daemon_in_use(&daemon);
-        evict_cache_to_size(root, 0);
         assert!(
-            !running.exists() && !daemon.exists(),
+            eventually(|| {
+                evict_cache_to_size(root, 0);
+                !running.exists() && !daemon.exists()
+            }),
             "released entries are evicted"
         );
     }
@@ -11480,7 +11499,7 @@ mod in_use_tests {
         assert!(!remove_unused_cache_entry(&busy).unwrap());
         assert!(busy.join("data").exists());
         drop(lock);
-        assert!(remove_unused_cache_entry(&busy).unwrap());
+        assert!(eventually(|| remove_unused_cache_entry(&busy).unwrap()));
         assert!(!busy.exists());
     }
 }
