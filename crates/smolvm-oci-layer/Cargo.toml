@@ -13,11 +13,11 @@ path = "src/lib.rs"
 # Kept intentionally dependency-light and free of any C-linked crate so the musl
 # guest agent can depend on it (the C-backed `zstd` crate can't link static
 # musl — see crates/smolvm-agent/Cargo.toml). Decompression is pure-Rust:
-# gzip via flate2's miniz_oxide backend, zstd via ruzstd.
+# gzip via flate2's miniz_oxide backend, zstd via zrip.
 [dependencies]
 tar = { workspace = true }
 flate2 = "1"
-ruzstd = "0.9.1"
+zrip = "0.8.31"
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

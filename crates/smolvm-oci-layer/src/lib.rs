@@ -16,7 +16,7 @@
 //! the cache once, at pull time) and the guest agent (which extracts on its own
 //! in-VM pull path). Because a musl guest can't link the C-backed `zstd` crate,
 //! decompression stays pure-Rust (gzip via `flate2`/miniz_oxide, zstd via
-//! `ruzstd`), so both callers share this one copy.
+//! `zrip`), so both callers share this one copy.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -201,9 +201,11 @@ pub fn decompress_layer_reader<'a>(
         Ok(Box::new(flate2::read::MultiGzDecoder::new(stream)))
     } else if n >= 4 && magic[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
         // Pure-Rust zstd decoder — the C `zstd` crate can't link against musl.
-        let dec = ruzstd::decoding::StreamingDecoder::new(stream)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-        Ok(Box::new(dec))
+        // It reads every frame of the stream and skips skippable frames:
+        // zstd:chunked layers hold one frame per file plus skippable metadata
+        // frames, and a decoder that stops after the first frame unpacks only
+        // the start of the layer.
+        Ok(Box::new(zrip::FrameDecoder::new(stream)))
     } else {
         // Uncompressed tar (or unrecognized) — pass through untouched.
         Ok(Box::new(stream))
@@ -699,11 +701,25 @@ mod tests {
             out
         };
 
+        // Two zstd frames with a skippable frame between them — the shape of a
+        // zstd:chunked layer (a frame per file plus skippable metadata frames).
+        // A decoder that stops after the first frame would truncate the layer.
+        let zstd_multi = {
+            let mid = tar_bytes.len() / 2;
+            let mut out = zstd::stream::encode_all(&tar_bytes[..mid], 1).unwrap();
+            out.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(b"skip");
+            out.extend_from_slice(&zstd::stream::encode_all(&tar_bytes[mid..], 1).unwrap());
+            out
+        };
+
         for (label, blob) in [
             ("plain", tar_bytes.clone()),
             ("gzip", gzip),
             ("gzip-multimember", gzip_multi),
             ("zstd", zstd),
+            ("zstd-multiframe", zstd_multi),
         ] {
             let mut out = Vec::new();
             decompress_layer_reader(&blob[..])

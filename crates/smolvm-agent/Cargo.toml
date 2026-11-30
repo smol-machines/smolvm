@@ -32,11 +32,10 @@ tempfile = "3"
 # tool — so the old external `gunzip`-only path silently broke every zstd layer.
 tar = { workspace = true }
 # gzip via `flate2` (defaults to the pure-Rust `miniz_oxide` backend) and zstd
-# via the pure-Rust `ruzstd` decoder. The C-backed `zstd` crate can't link
+# via the pure-Rust `zrip` decoder. The C-backed `zstd` crate can't link
 # against musl (its zstd-sys references glibc's `__memcpy_chk`) and the agent is
 # a static-musl binary, so runtime decompression must be pure Rust.
 flate2 = "1"
-ruzstd = "0.9.1"
 
 # `zstd` (C-backed) is used ONLY to encode fixtures in unit tests; dev-deps are
 # excluded from the musl release binary, so it never hits the link issue above.
