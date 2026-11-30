@@ -204,3 +204,9 @@ lto = true
 codegen-units = 1
 panic = "abort"      # No unwinding - saves ~10% binary size
 strip = true
+
+# Keep the agent's zstd layer decoder fast: at opt-level "z" its short copies
+# turn into calls to musl's memcpy, and an x86_64 agent decodes layers 3.6x
+# slower.
+[profile.release-small.package.zrip-decode]
+opt-level = 3
