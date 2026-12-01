@@ -441,6 +441,11 @@ impl SmolvmDb {
         })
     }
 
+    /// The database file this handle opened.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Get the default database path.
     pub fn default_path() -> Result<PathBuf> {
         let data_dir = smolvm_paths::data_local_dir().ok_or_else(|| {
