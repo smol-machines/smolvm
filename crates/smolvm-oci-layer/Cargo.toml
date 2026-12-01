@@ -2,7 +2,7 @@
 name = "smolvm-oci-layer"
 version = "1.37.2"
 edition = "2021"
-description = "Pure-Rust OCI image-layer extraction: decompress a layer blob and unpack it into an overlayfs lowerdir, translating OCI whiteouts"
+description = "OCI image-layer extraction: decompress a layer blob and unpack it into an overlayfs lowerdir, translating OCI whiteouts"
 license = "Apache-2.0"
 repository = "https://github.com/smol-machines/smolvm"
 
@@ -10,14 +10,15 @@ repository = "https://github.com/smol-machines/smolvm"
 name = "smolvm_oci_layer"
 path = "src/lib.rs"
 
-# Kept intentionally dependency-light and free of any C-linked crate so the musl
-# guest agent can depend on it (the C-backed `zstd` crate can't link static
-# musl — see crates/smolvm-agent/Cargo.toml). Decompression is pure-Rust:
-# gzip via flate2's miniz_oxide backend, zstd via ruzstd.
+# Kept dependency-light: the musl guest agent depends on it. gzip is decoded by
+# flate2's pure-Rust miniz_oxide backend; zstd by the reference libzstd, which
+# reads every frame of a zstd:chunked layer and decodes several times faster
+# than a pure-Rust decoder. Built for static musl with C fortification off
+# (`.cargo/config.toml`), since musl has no `__memcpy_chk`.
 [dependencies]
 tar = { workspace = true }
 flate2 = "1"
-ruzstd = "0.9.1"
+zstd = { version = "0.14.3", default-features = false }
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -27,5 +28,3 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
-# C-backed zstd is fine in tests (host-only, no musl link) for encoding fixtures.
-zstd = "0.14.3"
