@@ -38,7 +38,6 @@ pub fn host() -> Store {
     )
 }
 
-/// The digest of the host's installed rootfs, `None` when it cannot be read.
 /// How long a tree installed or used in the store is kept even when no
 /// machine record names it yet.
 const PRUNE_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -67,6 +66,7 @@ pub fn prune_unreferenced(db: &crate::db::SmolvmDb) {
     host().prune(&referenced, installed_default_digest().as_deref());
 }
 
+/// The digest of the host's installed rootfs, `None` when it cannot be read.
 pub fn installed_default_digest() -> Option<String> {
     let dir = super::AgentManager::default_rootfs_path().ok()?;
     smolvm_pack::assets::cached_agent_rootfs_digest(&dir).ok()
