@@ -92,9 +92,12 @@ fn is_cni_netns(path: &str) -> bool {
     ["/run/netns", "/var/run/netns"]
         .iter()
         .any(|dir| path.starts_with(dir) && path != Path::new(dir))
-        && path
-            .components()
-            .all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)))
+        && path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        })
 }
 
 /// If this bundle is a workload container (not the pod sandbox), return its
@@ -167,9 +170,8 @@ mod tests {
         let info = load(dir.path().to_str().unwrap()).unwrap();
         assert_eq!(info.netns.as_deref(), Some("/var/run/netns/cni-1"));
         // without one, the annotation may only name a CNI namespace
-        let dir = bundle(
-            r#"{"annotations":{"io.kubernetes.cri.sandbox-network-ns":"/proc/1/ns/net"}}"#,
-        );
+        let dir =
+            bundle(r#"{"annotations":{"io.kubernetes.cri.sandbox-network-ns":"/proc/1/ns/net"}}"#);
         assert_eq!(load(dir.path().to_str().unwrap()).unwrap().netns, None);
         let dir = bundle(
             r#"{"annotations":{"io.kubernetes.cri.sandbox-network-ns":"/run/netns/../../proc/1/ns/net"}}"#,
