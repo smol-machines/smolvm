@@ -1656,8 +1656,10 @@ pub struct MachineInfo {
     pub egress_bytes: Option<u64>,
     /// Matches against the operator's egress watchlist (`smolvm serve
     /// --egress-watchlist`), and stratum handshakes under the built-in label
-    /// `stratum` (a miner logging in to its pool, whatever the pool), grouped
-    /// by label and destination, latest first. Omitted when there are none. Recorded by the host-side network stack the
+    /// `stratum` (a miner logging in to its pool, whatever the pool), and
+    /// `tls-unreadable` for a TLS opening whose server name cannot be read
+    /// while a watchlist is attached, grouped by label and destination, latest
+    /// first. Omitted when there are none. Recorded by the host-side network stack the
     /// guest cannot reach, for virtio-net machines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub egress_signals: Option<Vec<crate::agent::EgressSignal>>,

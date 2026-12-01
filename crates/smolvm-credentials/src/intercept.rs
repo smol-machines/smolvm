@@ -569,7 +569,7 @@ async fn handle_flow(state: Arc<State>, mut stream: TcpStream) -> Result<()> {
 
     let host = match peek {
         Peek::ServerName(host) => Some(host),
-        Peek::NoServerName | Peek::Incomplete => None,
+        Peek::NoServerName | Peek::Unreadable | Peek::Incomplete => None,
     };
     // Chosen under the spliced-flow lock, which a change of bindings takes to pick the flows it ends: a flow
     // spliced here is one that change sees. A host a pending change will cover waits for it.

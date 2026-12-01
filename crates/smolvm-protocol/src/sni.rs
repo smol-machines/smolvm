@@ -17,39 +17,66 @@ pub enum Peek {
     ServerName(String),
     /// Not a TLS ClientHello, or one without a usable SNI.
     NoServerName,
+    /// Opens as a TLS handshake but cannot be read as a ClientHello: a record
+    /// version or length outside TLS, another message first, or a malformed
+    /// hello. A lenient server may still read a server name from it, so a
+    /// caller that checks names must not take it as naming none.
+    Unreadable,
 }
 
+/// Largest TLS plaintext record (RFC 8446 §5.1).
+const MAX_RECORD: usize = 16 * 1024;
+
 /// Inspect `buf` for a TLS ClientHello and extract its SNI.
+///
+/// The hello may span several handshake records, as TLS allows and servers
+/// accept (RFC 8446 §5.1), so their fragments are joined before parsing:
+/// reading only the first record let a guest hide the name it asks for by
+/// splitting its hello.
 pub fn peek_client_hello(buf: &[u8]) -> Peek {
-    // TLS record header: type(1) version(2) length(2)
-    if buf.len() < 5 {
-        return if buf.is_empty() || buf[0] == 0x16 {
-            Peek::Incomplete
-        } else {
-            Peek::NoServerName
-        };
+    match buf.first() {
+        None => return Peek::Incomplete,
+        Some(0x16) => {}
+        Some(_) => return Peek::NoServerName,
     }
-    if buf[0] != 0x16 || buf[1] != 0x03 {
-        return Peek::NoServerName;
+    let mut handshake: Vec<u8> = Vec::new();
+    let mut rest = buf;
+    loop {
+        // TLS record header: type(1) version(2) length(2)
+        if rest.len() < 5 {
+            return if rest.is_empty() || rest[0] == 0x16 {
+                Peek::Incomplete
+            } else {
+                Peek::Unreadable
+            };
+        }
+        if rest[0] != 0x16 || rest[1] != 0x03 {
+            return Peek::Unreadable;
+        }
+        let record_len = u16::from_be_bytes([rest[3], rest[4]]) as usize;
+        if record_len > MAX_RECORD {
+            return Peek::Unreadable;
+        }
+        if rest.len() < 5 + record_len {
+            return Peek::Incomplete;
+        }
+        handshake.extend_from_slice(&rest[5..5 + record_len]);
+        rest = &rest[5 + record_len..];
+        // Handshake header: type(1) length(3)
+        if handshake.len() < 4 {
+            continue;
+        }
+        if handshake[0] != 0x01 {
+            return Peek::Unreadable;
+        }
+        let hs_len = u32::from_be_bytes([0, handshake[1], handshake[2], handshake[3]]) as usize;
+        if hs_len > MAX_CLIENT_HELLO {
+            return Peek::Unreadable;
+        }
+        if handshake.len() >= 4 + hs_len {
+            return parse_client_hello(&handshake[4..4 + hs_len]).unwrap_or(Peek::Unreadable);
+        }
     }
-    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if record_len == 0 || record_len > MAX_CLIENT_HELLO {
-        return Peek::NoServerName;
-    }
-    if buf.len() < 5 + record_len {
-        return Peek::Incomplete;
-    }
-    let hs = &buf[5..5 + record_len];
-    // Handshake header: type(1) length(3)
-    if hs.len() < 4 || hs[0] != 0x01 {
-        return Peek::NoServerName;
-    }
-    let hs_len = u32::from_be_bytes([0, hs[1], hs[2], hs[3]]) as usize;
-    if hs.len() < 4 + hs_len {
-        // A ClientHello split across records is rare; treat it as opaque.
-        return Peek::NoServerName;
-    }
-    parse_client_hello(&hs[4..4 + hs_len]).unwrap_or(Peek::NoServerName)
 }
 
 fn parse_client_hello(mut body: &[u8]) -> Option<Peek> {
@@ -157,5 +184,61 @@ mod tests {
         assert_eq!(peek_client_hello(b"GET / HTTP/1.1\r\n"), Peek::NoServerName);
         assert_eq!(peek_client_hello(&client_hello(None)), Peek::NoServerName);
         assert_eq!(peek_client_hello(&[]), Peek::Incomplete);
+    }
+
+    /// `hello`'s handshake bytes re-framed as records of at most `size` bytes,
+    /// after `empty` zero-length records.
+    fn reframed(hello: &[u8], size: usize, empty: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..empty {
+            out.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x00]);
+        }
+        for chunk in hello[5..].chunks(size) {
+            out.extend_from_slice(&[0x16, 0x03, 0x01]);
+            out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn a_hello_split_across_records_still_names_its_server() {
+        let hello = client_hello(Some("pool.blocked.example"));
+        for (size, empty) in [(1, 0), (2, 0), (7, 0), (40, 0), (40, 3)] {
+            let split = reframed(&hello, size, empty);
+            assert_eq!(
+                peek_client_hello(&split),
+                Peek::ServerName("pool.blocked.example".into()),
+                "size {size} empty {empty}"
+            );
+            // every prefix is still waiting, never a verdict of no name
+            for end in 0..split.len() {
+                assert_eq!(peek_client_hello(&split[..end]), Peek::Incomplete);
+            }
+        }
+    }
+
+    #[test]
+    fn a_handshake_opening_outside_tls_framing_is_unreadable() {
+        let hello = client_hello(Some("pool.blocked.example"));
+        // record version that is not TLS
+        for version in [[0xfe, 0xff], [0xfe, 0xfd], [0x00, 0x02]] {
+            let mut odd = hello.clone();
+            odd[1..3].copy_from_slice(&version);
+            assert_eq!(peek_client_hello(&odd), Peek::Unreadable);
+        }
+        // a record longer than TLS allows
+        let mut long = vec![0x16, 0x03, 0x01, 0x40, 0x01];
+        long.extend_from_slice(&[0u8; 16385]);
+        assert_eq!(peek_client_hello(&long), Peek::Unreadable);
+        // another record type before the hello is complete
+        let mut cut = reframed(&hello, 10, 0);
+        cut.truncate(15);
+        cut.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x01, 0x00]);
+        assert_eq!(peek_client_hello(&cut), Peek::Unreadable);
+        // a handshake message other than ClientHello
+        let mut server_hello = hello.clone();
+        server_hello[5] = 0x02;
+        assert_eq!(peek_client_hello(&server_hello), Peek::Unreadable);
     }
 }
