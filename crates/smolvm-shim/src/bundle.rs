@@ -61,22 +61,40 @@ pub fn load(bundle: &str) -> Result<BundleInfo, String> {
         // sandbox so a bare container still gets a VM.
         .unwrap_or(true);
 
-    // Netns: prefer the CRI annotation, else the OCI network namespace path.
+    // Netns: the OCI network namespace path containerd wrote. The CRI
+    // annotation is only a fallback: a pod's own annotations can reach the
+    // spec, so it may name only a CNI namespace, never another process's
+    // (`/proc/1/ns/net` is the node's own network).
     let netns = spec
-        .annotations
-        .get(ANN_SANDBOX_NETNS)
-        .cloned()
+        .linux
+        .as_ref()
+        .and_then(|l| {
+            l.namespaces
+                .iter()
+                .find(|n| n.ns_type == "network")
+                .and_then(|n| n.path.clone())
+                .filter(|p| !p.is_empty())
+        })
         .or_else(|| {
-            spec.linux.as_ref().and_then(|l| {
-                l.namespaces
-                    .iter()
-                    .find(|n| n.ns_type == "network")
-                    .and_then(|n| n.path.clone())
-                    .filter(|p| !p.is_empty())
-            })
+            spec.annotations
+                .get(ANN_SANDBOX_NETNS)
+                .filter(|path| is_cni_netns(path))
+                .cloned()
         });
 
     Ok(BundleInfo { is_sandbox, netns })
+}
+
+/// Whether `path` names a network namespace CNI created (bind-mounted under
+/// `/run/netns` or `/var/run/netns`), with no `..` to climb out of it.
+fn is_cni_netns(path: &str) -> bool {
+    let path = Path::new(path);
+    ["/run/netns", "/var/run/netns"]
+        .iter()
+        .any(|dir| path.starts_with(dir) && path != Path::new(dir))
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)))
 }
 
 /// If this bundle is a workload container (not the pod sandbox), return its
@@ -125,5 +143,44 @@ pub async fn unmount_rootfs(bundle: &str) {
     let target = Path::new(bundle).join("rootfs");
     if let Err(e) = containerd_shim::mount::umount_recursive(target.to_str(), 0) {
         warn!("umount {}: {e}", target.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundle(config: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_pod_annotation_cannot_pick_the_node_network() {
+        // containerd's own path wins over the annotation
+        let dir = bundle(
+            r#"{"annotations":{"io.kubernetes.cri.container-type":"sandbox",
+                "io.kubernetes.cri.sandbox-network-ns":"/proc/1/ns/net"},
+               "linux":{"namespaces":[{"type":"network","path":"/var/run/netns/cni-1"}]}}"#,
+        );
+        let info = load(dir.path().to_str().unwrap()).unwrap();
+        assert_eq!(info.netns.as_deref(), Some("/var/run/netns/cni-1"));
+        // without one, the annotation may only name a CNI namespace
+        let dir = bundle(
+            r#"{"annotations":{"io.kubernetes.cri.sandbox-network-ns":"/proc/1/ns/net"}}"#,
+        );
+        assert_eq!(load(dir.path().to_str().unwrap()).unwrap().netns, None);
+        let dir = bundle(
+            r#"{"annotations":{"io.kubernetes.cri.sandbox-network-ns":"/run/netns/../../proc/1/ns/net"}}"#,
+        );
+        assert_eq!(load(dir.path().to_str().unwrap()).unwrap().netns, None);
+        let dir = bundle(
+            r#"{"annotations":{"io.kubernetes.cri.sandbox-network-ns":"/run/netns/cni-2"}}"#,
+        );
+        assert_eq!(
+            load(dir.path().to_str().unwrap()).unwrap().netns.as_deref(),
+            Some("/run/netns/cni-2")
+        );
     }
 }

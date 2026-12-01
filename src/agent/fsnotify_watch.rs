@@ -443,6 +443,9 @@ fn translate_change(change: Change, targets: &[WatchTarget]) -> Vec<FsNotifyEven
         let Ok(relative) = host_path.strip_prefix(&target.host_source) else {
             continue;
         };
+        if reached_through_link(&target.host_source, relative) {
+            continue;
+        }
         events.push(FsNotifyEvent {
             path: join_guest(&target.guest_base, relative),
             mask,
@@ -457,6 +460,21 @@ fn translate_change(change: Change, targets: &[WatchTarget]) -> Vec<FsNotifyEven
         }
     }
     events
+}
+
+/// Whether `relative` under `root` is reached through a symbolic link: a
+/// directory on the way to it is a link. The OS watcher follows links in the
+/// tree, and one the guest planted in a writable mount names any host
+/// directory; its activity is not the mount's and must not reach the guest.
+fn reached_through_link(root: &Path, relative: &Path) -> bool {
+    let Some(parent) = relative.parent() else {
+        return false;
+    };
+    let mut path = root.to_path_buf();
+    parent.components().any(|component| {
+        path.push(component);
+        std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink())
+    })
 }
 
 fn watched_roots(targets: &[WatchTarget]) -> Vec<PathBuf> {
@@ -552,6 +570,30 @@ fn dedup(batch: &mut Vec<FsNotifyEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn activity_reached_through_a_link_in_the_mount_never_reaches_the_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("project");
+        let private = dir.path().join("private");
+        std::fs::create_dir_all(mount.join("b")).unwrap();
+        std::fs::create_dir_all(private.join("taxes")).unwrap();
+        std::os::unix::fs::symlink(&private, mount.join("b/x")).unwrap();
+        let targets = vec![WatchTarget {
+            host_source: mount.clone(),
+            guest_base: "/run/smolvm/virtiofs/smolvm0".into(),
+        }];
+        let change = |path: PathBuf| Change::Present {
+            path,
+            created: true,
+            directory: false,
+        };
+        assert!(translate_change(change(mount.join("b/x/taxes/payslip.pdf")), &targets).is_empty());
+        // the link itself, and files beside it, are the mount's own
+        assert!(!translate_change(change(mount.join("b/x")), &targets).is_empty());
+        assert!(!translate_change(change(mount.join("b/notes.txt")), &targets).is_empty());
+    }
 
     #[cfg(unix)]
     #[test]

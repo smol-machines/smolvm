@@ -3960,7 +3960,12 @@ impl AgentClient {
         // An existing destination (including a symlink) must keep its previous
         // contents if the guest fails mid-stream. Stage those downloads until
         // the complete stream arrives; new paths still stream straight to disk.
-        let destination_existed = std::fs::symlink_metadata(local_path).is_ok();
+        let existing = std::fs::symlink_metadata(local_path).ok();
+        let destination_existed = existing.is_some();
+        // A link at the destination is replaced, never written through: the
+        // destination may be in a directory a guest shares and can plant a
+        // link in, which would aim the write at any file the user can write.
+        let replace_link = existing.is_some_and(|meta| meta.file_type().is_symlink());
         let mut file = if destination_existed {
             // Keep large downloads on the destination filesystem when possible;
             // a writable file in a read-only directory still works via /tmp.
@@ -3970,7 +3975,11 @@ impl AgentClient {
                 .unwrap_or(std::path::Path::new("."));
             tempfile::tempfile_in(parent).or_else(|_| tempfile::tempfile())
         } else {
-            std::fs::File::create(local_path)
+            // Never follows a link that appeared since the check.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(local_path)
         }
         .map_err(|e| {
             Error::agent(
@@ -4022,9 +4031,13 @@ impl AgentClient {
                 use std::io::Seek;
                 file.rewind()
                     .map_err(|e| Error::agent("read staged file", e.to_string()))?;
-                // Write through existing symlinks and hard links as File::create
-                // did before; only the guest's incomplete stream is staged.
-                let mut destination = std::fs::File::create(local_path).map_err(|e| {
+                if replace_link {
+                    replace_link_with(local_path, &mut file)?;
+                    return Ok(total);
+                }
+                // An existing file is rewritten in place, keeping its hard
+                // links; only the guest's incomplete stream is staged.
+                let mut destination = open_existing_nofollow(local_path).map_err(|e| {
                     Error::agent(
                         "write local file",
                         format!("{}: {}", local_path.display(), e),
@@ -4612,6 +4625,34 @@ fn relay_output(out: &mut impl std::io::Write, data: &[u8]) -> std::io::Result<b
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Put the staged download `staged` at `path` in place of the link there,
+/// through a new file in the link's own directory renamed over it.
+fn replace_link_with(path: &std::path::Path, staged: &mut std::fs::File) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let write =
+        |e: std::io::Error| Error::agent("write local file", format!("{}: {}", path.display(), e));
+    let mut replacement = tempfile::NamedTempFile::new_in(parent).map_err(write)?;
+    std::io::copy(staged, replacement.as_file_mut()).map_err(write)?;
+    replacement.persist(path).map_err(|e| write(e.error))?;
+    Ok(())
+}
+
+/// Open the existing regular file at `path` for rewriting, refusing a link
+/// that replaced it since it was checked.
+fn open_existing_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
 }
 
 #[cfg(test)]
@@ -7008,6 +7049,36 @@ mod streamed_path_cleanup_tests {
         );
         assert_eq!(std::fs::read(&output).unwrap(), b"new content");
         assert_eq!(std::fs::read(&alias).unwrap(), b"new content");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_at_the_destination_is_replaced_not_written_through() {
+        let (client_stream, mut peer) = UdsStream::pair().unwrap();
+        send_response(
+            &mut peer,
+            AgentResponse::DataChunk {
+                data: b"guest key".to_vec(),
+                done: true,
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("authorized_keys");
+        std::fs::write(&outside, b"user key").unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let output = shared.join("result.txt");
+        std::os::unix::fs::symlink(&outside, &output).unwrap();
+        let mut client = AgentClient::from_stream(client_stream);
+        client
+            .receive_stream_to_path(&output, 1024, |_| {}, "read file")
+            .unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"user key");
+        assert!(!std::fs::symlink_metadata(&output)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&output).unwrap(), b"guest key");
     }
 
     #[test]

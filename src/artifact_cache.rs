@@ -695,11 +695,32 @@ fn allocated_usage(path: &Path) -> io::Result<u64> {
     };
     let mut bytes = metadata.blocks().saturating_mul(512);
     if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
-        for entry in fs::read_dir(path)? {
+        for entry in read_own_dir(path, &metadata)? {
             bytes = bytes.saturating_add(allocated_usage(&entry?.path())?);
         }
     }
     Ok(bytes)
+}
+
+/// List a directory of the cache, giving one this user owns back the owner's
+/// read and search bits when an artifact's mode took them away: a single
+/// mode-000 directory otherwise fails every size check, and with it every
+/// trim of the whole store. A VMM running as this user could not serve such a
+/// directory anyway.
+fn read_own_dir(path: &Path, metadata: &fs::Metadata) -> io::Result<fs::ReadDir> {
+    match fs::read_dir(path) {
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && metadata.uid() == unsafe { libc::geteuid() } =>
+        {
+            fs::set_permissions(
+                path,
+                fs::Permissions::from_mode((metadata.mode() & 0o7777) | 0o700),
+            )?;
+            fs::read_dir(path)
+        }
+        other => other,
+    }
 }
 
 fn path_modified(path: &Path) -> io::Result<SystemTime> {
@@ -1223,8 +1244,24 @@ fn trim_unleased_shared_packs_with(
 }
 
 /// Allocated bytes under `path` held only by this tree: a file also linked
-/// elsewhere frees nothing when the tree is removed.
+/// elsewhere frees nothing when the tree is removed, but one whose every
+/// name is inside the tree does, and counts once.
 fn unshared_usage(path: &Path) -> io::Result<u64> {
+    // (device, inode) -> (names found in the tree, links, allocated bytes)
+    let mut linked: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
+    let mut bytes = unshared_usage_in(path, &mut linked)?;
+    for (seen, links, allocated) in linked.into_values() {
+        if seen >= links {
+            bytes = bytes.saturating_add(allocated);
+        }
+    }
+    Ok(bytes)
+}
+
+fn unshared_usage_in(
+    path: &Path,
+    linked: &mut HashMap<(u64, u64), (u64, u64, u64)>,
+) -> io::Result<u64> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -1233,12 +1270,20 @@ fn unshared_usage(path: &Path) -> io::Result<u64> {
     let own = metadata.blocks().saturating_mul(512);
     if metadata.file_type().is_dir() {
         let mut bytes = own;
-        for entry in fs::read_dir(path)? {
-            bytes = bytes.saturating_add(unshared_usage(&entry?.path())?);
+        for entry in read_own_dir(path, &metadata)? {
+            bytes = bytes.saturating_add(unshared_usage_in(&entry?.path(), linked)?);
         }
         return Ok(bytes);
     }
-    Ok(if metadata.nlink() > 1 { 0 } else { own })
+    if metadata.nlink() > 1 {
+        let entry =
+            linked
+                .entry((metadata.dev(), metadata.ino()))
+                .or_insert((0, metadata.nlink(), own));
+        entry.0 += 1;
+        return Ok(0);
+    }
+    Ok(own)
 }
 
 /// Bound unused prepared state without removing inputs leased by machines.
@@ -1877,8 +1922,8 @@ mod tests {
     }
 
     #[test]
-    fn a_sizing_failure_removes_nothing() {
-        // Root reads through the mode that makes sizing fail here.
+    fn an_artifacts_unreadable_directory_does_not_stop_the_trim() {
+        // Root reads through the mode this is about.
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
@@ -1893,15 +1938,30 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now())
             .unwrap();
+        // A pack can carry a mode-000 directory; it used to fail every size
+        // check and with it every trim of the store.
         let unreadable = shared_a.join("layers");
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
 
-        let report = prune_artifact_caches_in(&root, 0, false);
-        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755)).unwrap();
+        let report = prune_artifact_caches_in(&root, 0, false).unwrap();
+        assert_eq!(report.entries.len(), 2);
+        assert!(!shared_a.exists());
+        assert!(!shared_b.exists());
+    }
 
-        assert!(report.is_err());
-        assert!(shared_a.exists());
-        assert!(shared_b.exists());
+    #[test]
+    fn hard_links_inside_a_tree_count_once_and_outside_ones_not_at_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("big"), vec![1u8; 1 << 20]).unwrap();
+        let alone = unshared_usage(&tree).unwrap();
+        // a second name inside the tree: still freed by removing it, once
+        fs::hard_link(tree.join("big"), tree.join("again")).unwrap();
+        assert_eq!(unshared_usage(&tree).unwrap(), alone);
+        // a name outside the tree keeps the file alive
+        fs::hard_link(tree.join("big"), temp.path().join("outside")).unwrap();
+        assert!(unshared_usage(&tree).unwrap() < alone);
     }
 
     #[test]
