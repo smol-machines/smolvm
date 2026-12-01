@@ -1821,7 +1821,11 @@ mod tests {
         {
             use std::os::unix::fs::MetadataExt;
             let flattened = std::fs::metadata(&target).unwrap();
-            assert_ne!(flattened.ino(), replaced.ino(), "the flatten replaced the file");
+            assert_ne!(
+                flattened.ino(),
+                replaced.ino(),
+                "the flatten replaced the file"
+            );
         }
         after.unwrap();
     }

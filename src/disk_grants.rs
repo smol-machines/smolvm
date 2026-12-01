@@ -599,7 +599,11 @@ mod imp {
         };
         let mut rebound = 0;
         for entry in entries.flatten() {
-            if entry.file_name().to_str().is_none_or(|name| name.starts_with('.')) {
+            if entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| name.starts_with('.'))
+            {
                 continue;
             }
             let Ok(body) = std::fs::read(entry.path()) else {
