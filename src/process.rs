@@ -80,7 +80,8 @@ mod win {
     }
 
     pub fn process_wait(pid: u32) -> i32 {
-        let Some(handle) = open(pid, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION) else {
+        let Some(handle) = open(pid, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)
+        else {
             return -1;
         };
         // SAFETY: handle is valid; INFINITE blocks until the process exits.
