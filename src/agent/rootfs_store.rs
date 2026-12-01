@@ -39,6 +39,34 @@ pub fn host() -> Store {
 }
 
 /// The digest of the host's installed rootfs, `None` when it cannot be read.
+/// How long a tree installed or used in the store is kept even when no
+/// machine record names it yet.
+const PRUNE_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Remove the trees in the host store that no machine needs: none of the
+/// machines' records or pending restores names their digest and they are not
+/// the installed rootfs. A restored checkpoint carries its rootfs, so a tree
+/// removed here comes back if one is restored again. Best effort; nothing is
+/// removed when the machines cannot be listed.
+pub fn prune_unreferenced(db: &crate::db::SmolvmDb) {
+    // The host store serves the machines of the host's own database; one
+    // opened elsewhere (an embedder's or a test's) does not list them all.
+    if crate::db::SmolvmDb::default_path().ok().as_deref() != Some(db.path()) {
+        return;
+    }
+    let Ok(records) = db.list_vms() else {
+        return;
+    };
+    let mut referenced = HashSet::new();
+    for (name, record) in &records {
+        referenced.extend(record.agent_rootfs_digest.clone());
+        referenced.extend(crate::portable_checkpoint::pinned_rootfs_digest(
+            &super::vm_data_dir(name),
+        ));
+    }
+    host().prune(&referenced, installed_default_digest().as_deref());
+}
+
 pub fn installed_default_digest() -> Option<String> {
     let dir = super::AgentManager::default_rootfs_path().ok()?;
     smolvm_pack::assets::cached_agent_rootfs_digest(&dir).ok()
@@ -113,9 +141,15 @@ impl Store {
     /// The installed tree with `digest`, if the store has one.
     pub fn installed(&self, digest: &str) -> Option<PathBuf> {
         let dir = self.path_for(digest).ok()?;
-        std::fs::symlink_metadata(dir.join("sbin/init"))
-            .is_ok()
-            .then_some(dir)
+        let present = std::fs::symlink_metadata(dir.join("sbin/init")).is_ok();
+        if present {
+            // In use now: [`Store::prune`] leaves a recently used tree alone,
+            // so one a restore just picked is not removed before its machine
+            // records it.
+            let _ = std::fs::File::open(&dir)
+                .and_then(|tree| tree.set_modified(std::time::SystemTime::now()));
+        }
+        present.then_some(dir)
     }
 
     /// The rootfs a machine pinned to `digest` boots: `default` when its digest
@@ -297,6 +331,17 @@ impl Store {
             }
             let digest = format!("sha256:{name}");
             if referenced.contains(&digest) || keep == Some(digest.as_str()) {
+                continue;
+            }
+            // installed or used within the hour: a restore may hold it before
+            // its machine's record names it
+            let recent = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_none_or(|age| age < PRUNE_GRACE);
+            if recent {
                 continue;
             }
             let _ = std::fs::remove_dir_all(entry.path());
@@ -550,7 +595,15 @@ mod tests {
             "no staging directories remain"
         );
 
-        // pruning keeps the referenced tree and drops the other
+        // a tree installed or used within the grace stays even unreferenced
+        store.prune(&HashSet::from([digest.clone()]), None);
+        assert!(store.installed(&other_digest).is_some());
+        // pruning keeps the referenced tree and drops the other once it aged
+        let aged = std::time::SystemTime::now() - 2 * PRUNE_GRACE;
+        std::fs::File::open(store.path_for(&other_digest).unwrap())
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
         store.prune(&HashSet::from([digest.clone()]), None);
         assert!(store.installed(&digest).is_some());
         assert!(store.installed(&other_digest).is_none());

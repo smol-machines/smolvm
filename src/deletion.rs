@@ -121,7 +121,11 @@ pub(crate) fn remove_owned_data_and_record(
     if let Err(error) = crate::portable_checkpoint::remove_paused_resume(runtime) {
         tracing::warn!(machine = name, %error, "could not remove kept resume inputs");
     }
-    ownership.finish_delete()
+    let record = ownership.finish_delete()?;
+    // A restored checkpoint's rootfs stays in the store only while a machine
+    // needs it.
+    crate::agent::rootfs_store::prune_unreferenced(db);
+    Ok(record)
 }
 
 fn refuse_dependents(db: &SmolvmDb, name: &str) -> Result<()> {
