@@ -1,4 +1,4 @@
-//! Pure-Rust extraction of a single OCI image layer into an overlayfs lowerdir.
+//! Extraction of a single OCI image layer into an overlayfs lowerdir.
 //!
 //! This crate owns exactly one slice of image assembly — *extracting one layer* —
 //! and nothing about the container runtime. It decompresses a layer blob (gzip,
@@ -14,9 +14,10 @@
 //!
 //! It is the single implementation shared by the host image cache (which fills
 //! the cache once, at pull time) and the guest agent (which extracts on its own
-//! in-VM pull path). Because a musl guest can't link the C-backed `zstd` crate,
-//! decompression stays pure-Rust (gzip via `flate2`/miniz_oxide, zstd via
-//! `ruzstd`), so both callers share this one copy.
+//! in-VM pull path), so both callers share this one copy. gzip is decoded by
+//! `flate2` (pure-Rust miniz_oxide), zstd by the reference libzstd through the
+//! `zstd` crate, which the static-musl agent links with C fortification off
+//! (see `.cargo/config.toml`).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -199,11 +200,17 @@ pub fn decompress_layer_reader<'a>(
         // single-member decoder stops at the first boundary — silently truncating
         // the layer so tar then fails mid-entry.
         Ok(Box::new(flate2::read::MultiGzDecoder::new(stream)))
-    } else if n >= 4 && magic[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
-        // Pure-Rust zstd decoder — the C `zstd` crate can't link against musl.
-        let dec = ruzstd::decoding::StreamingDecoder::new(stream)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-        Ok(Box::new(dec))
+    } else if n >= 4
+        && (magic[..4] == [0x28, 0xb5, 0x2f, 0xfd]
+            // A skippable frame (0x184D2A50..=0x184D2A5F, little-endian) may
+            // lead a zstd stream, e.g. zstd:chunked metadata.
+            || (magic[0] & 0xf0 == 0x50 && magic[1..4] == [0x2a, 0x4d, 0x18]))
+    {
+        // The reference libzstd decoder reads every frame and skips skippable
+        // frames, so a zstd:chunked layer (one frame per file, metadata in
+        // skippable frames) is decoded whole rather than ending after its first
+        // frame. It also decodes several times faster than a pure-Rust decoder.
+        Ok(Box::new(zstd::stream::read::Decoder::new(stream)?))
     } else {
         // Uncompressed tar (or unrecognized) — pass through untouched.
         Ok(Box::new(stream))

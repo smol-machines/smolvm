@@ -31,15 +31,11 @@ tempfile = "3"
 # (`skopeo`/`smolvm pack` default to zstd), and the guest rootfs ships no zstd
 # tool — so the old external `gunzip`-only path silently broke every zstd layer.
 tar = { workspace = true }
-# gzip via `flate2` (defaults to the pure-Rust `miniz_oxide` backend) and zstd
-# via the pure-Rust `ruzstd` decoder. The C-backed `zstd` crate can't link
-# against musl (its zstd-sys references glibc's `__memcpy_chk`) and the agent is
-# a static-musl binary, so runtime decompression must be pure Rust.
+# gzip via `flate2` (the pure-Rust `miniz_oxide` backend); zstd layers are
+# decoded through `smolvm-oci-layer` with the reference libzstd.
 flate2 = "1"
-ruzstd = "0.9.1"
 
-# `zstd` (C-backed) is used ONLY to encode fixtures in unit tests; dev-deps are
-# excluded from the musl release binary, so it never hits the link issue above.
+# `zstd` encodes test fixtures here.
 [dev-dependencies]
 zstd = "0.14.3"
 
