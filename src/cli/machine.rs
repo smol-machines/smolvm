@@ -895,8 +895,9 @@ pub struct RunCmd {
     pub outbound_localhost_only: bool,
 
     /// Block private, internal and link-local destinations (the LAN, cloud
-    /// metadata, CGNAT, the host's loopback) while the public internet stays
-    /// open. Implies --net.
+    /// metadata, CGNAT, the host's loopback, and every address the host itself
+    /// holds, such as a public IPv6 or a VPN address) while the public
+    /// internet stays open. Implies --net.
     #[arg(long, help_heading = "Network")]
     pub block_private: bool,
 
@@ -5554,8 +5555,9 @@ pub struct CreateCmd {
     pub outbound_localhost_only: bool,
 
     /// Block private, internal and link-local destinations (the LAN, cloud
-    /// metadata, CGNAT, the host's loopback) while the public internet stays
-    /// open. Implies --net.
+    /// metadata, CGNAT, the host's loopback, and every address the host itself
+    /// holds, such as a public IPv6 or a VPN address) while the public
+    /// internet stays open. Implies --net.
     #[arg(long)]
     pub block_private: bool,
 
