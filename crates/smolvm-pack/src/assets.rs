@@ -2424,6 +2424,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_hard_link_digests_as_its_content_and_is_read_once() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
@@ -2447,6 +2448,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_rootfs_nested_past_the_limit_is_refused() {
         let temp = tempfile::tempdir().unwrap();
         let mut path = temp.path().to_path_buf();
