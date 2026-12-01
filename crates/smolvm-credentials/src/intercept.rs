@@ -37,7 +37,7 @@ use crate::sni::{peek_client_hello, Peek, MAX_CLIENT_HELLO};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt};
-use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
+use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::{
     header, server::conn::http1, service::service_fn, Method, Request, Response, StatusCode,
@@ -63,6 +63,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SESSIONS: usize = 256;
 const MAX_CACHED_CLIENTS: usize = 64;
+/// Leaf configs kept per machine. A wildcard binding admits any name under
+/// it and the guest picks the name, so the cache is bounded like the client
+/// cache: past this many it starts over, and a dropped leaf is reissued.
+const MAX_CACHED_LEAVES: usize = 256;
 /// Values remembered per binding for scrubbing: a rotated credential's old
 /// value may still be stored upstream.
 const MAX_REMEMBERED_VALUES: usize = 4;
@@ -977,10 +981,11 @@ impl State {
         .with_single_cert(chain, key)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let config = Arc::new(config);
-        self.leaves
-            .lock()
-            .expect("leaf cache")
-            .insert(host.to_string(), config.clone());
+        let mut leaves = self.leaves.lock().expect("leaf cache");
+        if leaves.len() >= MAX_CACHED_LEAVES {
+            leaves.clear();
+        }
+        leaves.insert(host.to_string(), config.clone());
         Ok(config)
     }
 
@@ -1095,9 +1100,9 @@ impl State {
             Ok(found) => found,
             Err(reason) => return Ok(text(StatusCode::FORBIDDEN, reason)),
         };
-        let body = match Limited::new(body, REQUEST_LIMIT).collect().await {
-            Ok(collected) => collected.to_bytes(),
-            Err(_) => {
+        let body = match read_body_capped(body, REQUEST_LIMIT).await {
+            Ok(Some(body)) => body,
+            Ok(None) | Err(_) => {
                 return Ok(text(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "smolvm credentials: request body exceeds 8 MiB",
@@ -1330,15 +1335,14 @@ impl State {
         let body: BoxBody<Bytes, BoxError> = if let Some(encoding) = decode {
             // The server compressed despite being asked not to: decode the
             // whole body, scrub it, and send it uncompressed.
-            let compressed = match Limited::new(
+            let compressed = match read_body_capped(
                 StreamBody::new(upstream.bytes_stream().map_ok(Frame::data)),
                 ENCODED_LIMIT,
             )
-            .collect()
             .await
             {
-                Ok(collected) => collected.to_bytes(),
-                Err(_) => {
+                Ok(Some(body)) => body,
+                Ok(None) | Err(_) => {
                     return Ok(text(
                         StatusCode::BAD_GATEWAY,
                         "smolvm credentials: the compressed response was too large to check for credentials",
@@ -1721,6 +1725,27 @@ fn strip_hop_headers(headers: &mut header::HeaderMap) {
 /// Why forwarding a request upstream failed, in words that name the cause: a refused upstream certificate says so
 /// and how to trust its CA, anything else gives its innermost error. reqwest's own message stops at "error sending
 /// request", which leaves an operator guessing. Safe to hand the guest: it names no value.
+/// `body` as one contiguous buffer, or `None` once it passes `limit` bytes.
+/// Each frame is copied out as it arrives: collecting the frames kept every
+/// chunk's own allocation, and the read buffer it was sliced from, alive, so a
+/// body sent in one-byte chunks held many times its length in host memory.
+async fn read_body_capped<B>(body: B, limit: usize) -> std::result::Result<Option<Bytes>, B::Error>
+where
+    B: hyper::body::Body<Data = Bytes>,
+{
+    let mut body = std::pin::pin!(body);
+    let mut out = bytes::BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame?.into_data() {
+            if data.len() > limit - out.len() {
+                return Ok(None);
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(Some(out.freeze()))
+}
+
 fn forward_failure_cause(error: &anyhow::Error) -> String {
     for cause in error.chain() {
         // hyper-rustls hands a TLS failure up as an io::Error wrapping the rustls error, whose `source` skips it
@@ -2123,6 +2148,33 @@ mod tests {
             bodies,
             held,
         }
+    }
+
+    #[tokio::test]
+    async fn the_leaf_cache_stays_bounded_whatever_names_the_guest_asks_for() {
+        let f = fixture().await;
+        for i in 0..MAX_CACHED_LEAVES + 8 {
+            f.interceptor
+                .state
+                .leaf_config(&format!("h{i}.{CRED_HOST}"))
+                .unwrap();
+        }
+        assert!(f.interceptor.state.leaves.lock().unwrap().len() <= MAX_CACHED_LEAVES);
+    }
+
+    #[tokio::test]
+    async fn a_body_in_one_byte_chunks_is_held_once_and_refused_past_the_limit() {
+        let chunks = |n: usize| {
+            StreamBody::new(futures_util::stream::iter((0..n).map(|_| {
+                Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from_static(b"x")))
+            })))
+        };
+        let body = read_body_capped(chunks(4096), 4096).await.unwrap().unwrap();
+        assert_eq!(body.len(), 4096);
+        assert!(read_body_capped(chunks(4097), 4096)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     struct Fixture {

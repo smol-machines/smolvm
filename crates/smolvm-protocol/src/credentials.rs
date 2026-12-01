@@ -149,6 +149,14 @@ impl CredentialBinding {
     }
 }
 
+/// Most bindings one policy may declare. A policy can come from a checkpoint
+/// someone else wrote, and validation compares bindings pairwise.
+pub const MAX_CREDENTIALS: usize = 128;
+
+/// Most `allowed_hosts` patterns across all of a policy's bindings, which
+/// bounds the pairwise `set_header` overlap check to well under a second.
+pub const MAX_CREDENTIAL_HOSTS: usize = 1024;
+
 /// The complete credential section of a machine's network policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -184,6 +192,22 @@ impl CredentialPolicy {
     /// allow-list. `network_allowed_hosts = None` means the machine's network is
     /// not hostname-restricted; the credential's own list still applies.
     pub fn validate(&self, network_allowed_hosts: Option<&[String]>) -> Result<(), PolicyError> {
+        if self.credentials.len() > MAX_CREDENTIALS {
+            return refuse(format!(
+                "a policy may declare at most {MAX_CREDENTIALS} credentials, not {}",
+                self.credentials.len()
+            ));
+        }
+        let hosts: usize = self
+            .credentials
+            .iter()
+            .map(|binding| binding.allowed_hosts.len())
+            .sum();
+        if hosts > MAX_CREDENTIAL_HOSTS {
+            return refuse(format!(
+                "a policy may list at most {MAX_CREDENTIAL_HOSTS} allowed_hosts across its credentials, not {hosts}"
+            ));
+        }
         let mut names = BTreeSet::new();
         let mut env_vars = BTreeSet::new();
         for binding in &self.credentials {
@@ -668,6 +692,44 @@ mod tests {
             methods: default_methods(),
             set_header: Some(header.into()),
         }
+    }
+
+    #[test]
+    fn a_policy_past_the_binding_or_host_limit_is_refused_quickly() {
+        let hosts: Vec<String> = (0..MAX_CREDENTIAL_HOSTS / 2)
+            .map(|i| format!("*.h{i}.example.com"))
+            .collect();
+        let others: Vec<String> = hosts
+            .iter()
+            .map(|h| h.replace(".example.", ".other."))
+            .collect();
+        let refs: Vec<&str> = hosts.iter().map(String::as_str).collect();
+        let other_refs: Vec<&str> = others.iter().map(String::as_str).collect();
+        // at the limit, two disjoint setters of one header validate fast
+        let at_limit = CredentialPolicy {
+            credentials: vec![
+                header_setter("a", "x-token", &refs),
+                header_setter("b", "x-token", &other_refs),
+            ],
+        };
+        let started = std::time::Instant::now();
+        at_limit.validate(None).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let mut over = at_limit.clone();
+        over.credentials[1]
+            .allowed_hosts
+            .push("*.one.more.com".into());
+        let error = over.validate(None).unwrap_err().to_string();
+        assert!(error.contains("allowed_hosts"), "{error}");
+
+        let many = CredentialPolicy {
+            credentials: (0..=MAX_CREDENTIALS)
+                .map(|i| header_setter(&format!("c{i}"), "x-token", &["a.example.com"]))
+                .collect(),
+        };
+        let error = many.validate(None).unwrap_err().to_string();
+        assert!(error.contains("at most"), "{error}");
     }
 
     #[test]
