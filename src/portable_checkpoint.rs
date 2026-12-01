@@ -597,7 +597,9 @@ fn pin_last(path: &Path) -> std::io::Result<crate::nofollow::PinnedDir> {
 /// Open `name` the VMM saved in the checkpoint directory of the held capture
 /// directory `capture`: never through a link at either, never blocking on a
 /// FIFO, and only a regular file with one name owned by the capture
-/// directory's owner (the VMM's user) or this process's.
+/// directory's owner (the VMM's user) or this process's. That owner is the
+/// held directory's own, not its parent's: a capture on tmpfs sits
+/// under root's `/dev/shm/smolvm-capture`, not under the machine's directory.
 fn runtime_snapshot_file(
     capture: &crate::nofollow::PinnedDir,
     name: &str,
@@ -612,10 +614,14 @@ fn runtime_snapshot_file(
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
-        if meta.nlink() != 1 || !(meta.uid() == me || meta.uid() == capture.owner().0) {
-            return Err(std::io::Error::other(
-                "not a file of the machine's own with one name",
-            ));
+        let vmm = capture.open()?.metadata()?.uid();
+        if meta.nlink() != 1 || !(meta.uid() == me || meta.uid() == vmm) {
+            return Err(std::io::Error::other(format!(
+                "{name}: not a file of the machine's own with one name \
+                 (links {}, owner {}, capture directory's owner {vmm})",
+                meta.nlink(),
+                meta.uid()
+            )));
         }
     }
     Ok(file)
@@ -11221,6 +11227,38 @@ mod tests {
         std::fs::write(elsewhere.join("checkpoint.bin"), b"other").unwrap();
         std::os::unix::fs::symlink(&elsewhere, &saved).unwrap();
         assert!(runtime_snapshot_file(&held, "checkpoint.bin").is_err());
+    }
+
+    /// A capture on tmpfs is a VMM-owned directory under a root-owned one: what
+    /// the VMM saved there is its own file and is read; a file of another user
+    /// is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runtime_snapshot_files_of_a_capture_under_a_root_directory_are_the_vmms() {
+        use std::os::unix::fs::chown;
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let (vmm, other) = (2_999_000_u32, 2_999_001_u32);
+        let root_owned = tempfile::tempdir().unwrap();
+        let capture = root_owned.path().join("checkpoint-capture-x");
+        let saved = capture.join(ASSET_DIR);
+        std::fs::create_dir_all(&saved).unwrap();
+        for (path, uid) in [(&capture, vmm), (&saved, vmm)] {
+            chown(path, Some(uid), Some(uid)).unwrap();
+        }
+        let held = pin_last(&capture).unwrap();
+        {
+            use std::os::unix::fs::MetadataExt;
+            let parent = std::fs::metadata(root_owned.path()).unwrap();
+            assert_eq!(parent.uid(), 0, "the capture's parent is root's");
+        }
+        for (name, uid) in [("memory.bin", vmm), ("manifest.bin", other)] {
+            std::fs::write(saved.join(name), b"saved").unwrap();
+            chown(saved.join(name), Some(uid), Some(uid)).unwrap();
+        }
+        assert!(runtime_snapshot_file(&held, "memory.bin").is_ok());
+        assert!(runtime_snapshot_file(&held, "manifest.bin").is_err());
     }
 
     /// A disk probe never blocks on a FIFO put at a disk's name.

@@ -455,13 +455,6 @@ impl PinnedDir {
         )))
     }
 
-    /// The held directory's owner: the machine's own user, below a machine's
-    /// directory.
-    #[cfg(unix)]
-    pub(crate) fn owner(&self) -> (u32, u32) {
-        (self.owner.uid, self.owner.gid)
-    }
-
     /// The held directory, opened as a file (to sync it, or `fstat` it).
     #[cfg(unix)]
     pub(crate) fn open(&self) -> std::io::Result<std::fs::File> {
