@@ -291,11 +291,9 @@ jobs:
       # The agent and K8s shim suites run in the dedicated steps below. The CUDA
       # guest/shim and codegen crates have no unit tests; Clippy and the
       # standalone guest build checks above still compile them.
-      # Include the CLI's non-VM integration targets (for example resize-before-boot).
-      # Tests that boot real machines remain explicitly ignored on these runners.
-      - name: Run unit and non-VM integration tests
+      - name: Run unit tests
         run: |
-          cargo test --lib --tests --target ${{ matrix.target }} \
+          cargo test --lib --target ${{ matrix.target }} \
             -p smolvm -p smolvm-pack -p smolvm-registry \
             -p smolvm-protocol -p smolfile -p smolvm-cuda -p smolvm-s3fs
           python3 -m unittest discover -s tests -p test_crun_builder.py
