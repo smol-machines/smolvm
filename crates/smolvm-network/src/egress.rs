@@ -1052,6 +1052,16 @@ impl EgressPolicy {
                 false
             }
             crate::opening::Opening::ServerName(name) => self.observe_dns(name),
+            crate::opening::Opening::UnreadableHello => {
+                let Some(watchlist) = self.watchlist.as_deref() else {
+                    return false;
+                };
+                let verdict = watchlist.observe_unreadable_hello(&destination.to_string());
+                if let Some(label) = &verdict.record {
+                    self.record_signal(label, &destination);
+                }
+                verdict.block
+            }
             crate::opening::Opening::Other => false,
         }
     }

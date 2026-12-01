@@ -7161,7 +7161,7 @@
             "items": {
               "$ref": "#/components/schemas/EgressSignal"
             },
-            "description": "Matches against the operator's egress watchlist (`smolvm serve\n--egress-watchlist`), and stratum handshakes under the built-in label\n`stratum` (a miner logging in to its pool, whatever the pool), grouped\nby label and destination, latest first. Omitted when there are none. Recorded by the host-side network stack the\nguest cannot reach, for virtio-net machines."
+            "description": "Matches against the operator's egress watchlist (`smolvm serve\n--egress-watchlist`), and stratum handshakes under the built-in label\n`stratum` (a miner logging in to its pool, whatever the pool), and\n`tls-unreadable` for a TLS opening whose server name cannot be read\nwhile a watchlist is attached, grouped by label and destination, latest\nfirst. Omitted when there are none. Recorded by the host-side network stack the\nguest cannot reach, for virtio-net machines."
           },
           "forkable": {
             "type": "boolean",
