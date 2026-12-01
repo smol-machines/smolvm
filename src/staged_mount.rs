@@ -179,6 +179,10 @@ fn sync_one(host_source: &Path, guest_target: &Path, client: &mut AgentClient) -
     apply_archive(&archive_path, host_source)
 }
 
+/// Deepest path a staged tree synced back from a guest may have. Checking and
+/// placing an entry costs in proportion to its depth.
+const MAX_STAGED_DEPTH: usize = 256;
+
 fn apply_archive(archive_path: &Path, destination: &Path) -> Result<()> {
     std::fs::create_dir_all(destination)
         .map_err(|error| Error::agent("create sync destination", error.to_string()))?;
@@ -227,11 +231,23 @@ fn apply_archive(archive_path: &Path, destination: &Path) -> Result<()> {
                 })?;
             refuse_link_leaving_mount(&relative, &target)?;
         }
+        if relative.components().count() > MAX_STAGED_DEPTH {
+            return Err(Error::agent(
+                "sync staged mount",
+                format!(
+                    "staged tree nests deeper than {MAX_STAGED_DEPTH} directories: {}",
+                    raw_path.display()
+                ),
+            ));
+        }
         desired_types.push((relative.clone(), entry_type));
+        // An ancestor already recorded had its own ancestors recorded with
+        // it, so stop there: recording all of them for every entry cost the
+        // square of a path's depth per entry.
         let mut ancestor = Some(relative.as_path());
         while let Some(path) = ancestor {
-            if !path.as_os_str().is_empty() {
-                wanted.insert(path.to_path_buf());
+            if path.as_os_str().is_empty() || !wanted.insert(path.to_path_buf()) {
+                break;
             }
             ancestor = path.parent();
         }
@@ -444,6 +460,55 @@ fn remove_path(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_staged_tree_nested_past_the_limit_is_refused_before_anything_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(host.path().join("kept"), b"host").unwrap();
+        let archive_path = dir.path().join("staged.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+        let deep = vec!["d"; MAX_STAGED_DEPTH + 1].join("/");
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, format!("{deep}/f"), &b"x"[..])
+            .unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        let error = apply_archive(&archive_path, host.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nests deeper"), "{error}");
+        assert_eq!(std::fs::read(host.path().join("kept")).unwrap(), b"host");
+        assert!(!host.path().join("d").exists());
+    }
+
+    #[test]
+    fn every_ancestor_of_every_entry_is_wanted() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        // stale paths beside the synced ones are pruned, ancestors are not
+        std::fs::create_dir_all(host.path().join("a/b/stale")).unwrap();
+        let archive_path = dir.path().join("staged.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+        for name in ["a/b/c/one", "a/b/two", "a/x/three"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(1);
+            header.set_mode(0o644);
+            builder.append_data(&mut header, name, &b"x"[..]).unwrap();
+        }
+        builder.finish().unwrap();
+        drop(builder);
+        apply_archive(&archive_path, host.path()).unwrap();
+        for name in ["a/b/c/one", "a/b/two", "a/x/three"] {
+            assert!(host.path().join(name).is_file(), "{name}");
+        }
+        assert!(!host.path().join("a/b/stale").exists());
+    }
 
     /// The reported case: the guest replaced `result.json` with a link to a
     /// host file and deleted `important/`. The sync refuses before touching
