@@ -161,6 +161,16 @@ mod tests {
         };
         let path = std::path::PathBuf::from(std::env::var_os(PATH).unwrap());
         match mode.as_str() {
+            "owner" => {
+                let guard = ForkSourceLock::acquire_at(&path).unwrap();
+                let mut command = child("borrow", &path);
+                command.process_group(0);
+                configure(&mut command, [&guard._file].into_iter()).unwrap();
+                finish(command.spawn().unwrap());
+                assert!(ForkSourceLock::try_acquire_at(&path).unwrap().is_none());
+                drop(guard);
+                assert!(ForkSourceLock::try_acquire_at(&path).unwrap().is_some());
+            }
             "borrow" => {
                 let guard = ForkSourceLock::acquire_at(&path).unwrap();
                 drop(guard);
@@ -177,13 +187,10 @@ mod tests {
     fn child_borrows_lock_without_releasing_parent_or_leaking_to_helpers() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("operation.lock");
-        let guard = ForkSourceLock::acquire_at(&path).unwrap();
-        let mut command = child("borrow", &path);
-        command.process_group(0);
-        configure(&mut command, [&guard._file].into_iter()).unwrap();
-        finish(command.spawn().unwrap());
-        assert!(ForkSourceLock::try_acquire_at(&path).unwrap().is_none());
-        drop(guard);
-        assert!(ForkSourceLock::try_acquire_at(&path).unwrap().is_some());
+        // Keep the entire ownership scenario out of the parallel test process:
+        // an unrelated test's fork can retain our lock descriptor until exec
+        // or exit, even with CLOEXEC set. The isolated owner can strictly check
+        // immediate release without mistaking that extra reference for a leak.
+        finish(child("owner", &path).process_group(0).spawn().unwrap());
     }
 }

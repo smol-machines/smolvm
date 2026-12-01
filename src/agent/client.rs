@@ -7195,7 +7195,6 @@ mod state_probe_retry_tests {
     //! and a state probe's connect then fails ("no error set after POLLHUP").
     //! One such failure made a healthy machine read as not running.
     use super::*;
-    use std::os::unix::net::UnixListener;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -7260,9 +7259,15 @@ mod state_probe_retry_tests {
     fn a_probe_of_a_socket_nobody_listens_on_fails_without_retrying() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("agent.sock");
-        // Bound, then closed: connecting is refused, as for a VMM that exited
-        // and left its socket file behind.
-        drop(UnixListener::bind(&socket).unwrap());
+        // Leave a bound socket file without ever listening on it. If another
+        // test thread forks before close, its inherited descriptor must not
+        // keep accepting connections until exec.
+        let bound =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        bound
+            .bind(&socket2::SockAddr::unix(&socket).unwrap())
+            .unwrap();
+        drop(bound);
         let started = Instant::now();
         assert!(AgentClient::connect_for_state_probe(&socket).is_err());
         assert!(

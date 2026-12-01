@@ -82,6 +82,23 @@ impl Fixture {
             .join("smolvm/vms")
             .join(smolvm::agent::vm_dir_hash(NAME))
     }
+    fn assert_disks_unallocated(&self) {
+        // Creation may record the machine's name here before any disk exists.
+        for filename in [
+            smolvm::storage::STORAGE_DISK_FILENAME,
+            smolvm::storage::OVERLAY_DISK_FILENAME,
+            "storage.qcow2",
+            "overlay.qcow2",
+        ] {
+            let path = self.disks().join(filename);
+            assert_eq!(
+                std::fs::symlink_metadata(&path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound,
+                "{} must not be allocated before first boot",
+                path.display()
+            );
+        }
+    }
     fn sizes(&self) -> (Option<u64>, Option<u64>) {
         let record = self.db().get_vm(NAME).unwrap().unwrap();
         (record.storage_gb, record.overlay_gb)
@@ -110,7 +127,7 @@ impl Drop for Fixture {
 #[test]
 fn create_update_and_resize_plan_disks_without_allocating_them() {
     let f = Fixture::new();
-    assert!(!f.disks().exists());
+    f.assert_disks_unallocated();
     let output = f.update("2", "3");
     assert!(
         output.status.success(),
@@ -119,10 +136,7 @@ fn create_update_and_resize_plan_disks_without_allocating_them() {
     );
     assert_eq!(f.sizes(), (Some(2), Some(3)));
     assert_eq!(f.db().get_vm(NAME).unwrap().unwrap().mem, 768);
-    assert!(
-        !f.disks().exists(),
-        "editing a fresh machine must not allocate disks"
-    );
+    f.assert_disks_unallocated();
     f.ok(&[
         "machine",
         "resize",
@@ -151,7 +165,7 @@ fn create_update_and_resize_plan_disks_without_allocating_them() {
         (Some(3), Some(4)),
         "invalid combined resize must not partially save"
     );
-    assert!(!f.disks().exists());
+    f.assert_disks_unallocated();
 }
 
 #[test]
@@ -238,7 +252,7 @@ fn first_boot_uses_planned_sizes_and_later_growth_preserves_data() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(!f.disks().exists());
+    f.assert_disks_unallocated();
     f.ok(&["machine", "start", "--name", NAME]);
     assert_eq!(
         std::fs::metadata(f.disks().join(smolvm::storage::STORAGE_DISK_FILENAME))
