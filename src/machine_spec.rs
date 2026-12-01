@@ -214,7 +214,8 @@ impl CreateSpec {
     /// list or map in `top` adds to this one (environment variables and keys
     /// by name), and a flag is on when either turns it on. Ordered lists whose
     /// order is their meaning (resolver options, egress rules) are replaced
-    /// whole.
+    /// whole. An explicit empty `allowed_hosts` (`Some([])`) denies all
+    /// hostnames and replaces `self.allowed_hosts` rather than unioning.
     pub fn overlay(self, top: CreateSpec) -> CreateSpec {
         fn list<T>(mut base: Vec<T>, top: Vec<T>) -> Vec<T> {
             base.extend(top);
@@ -361,7 +362,11 @@ impl CreateSpec {
                 (base, top) => top.or(base),
             },
             allowed_cidrs: opt_list(self.allowed_cidrs, allowed_cidrs),
-            allowed_hosts: opt_list(self.allowed_hosts, allowed_hosts),
+            allowed_hosts: match allowed_hosts {
+                // `Some([])` explicitly denies all hostnames; do not union it with `self`.
+                Some(top) if top.is_empty() => Some(top),
+                top => opt_list(self.allowed_hosts, top),
+            },
             block_private: opt_list(self.block_private, block_private),
             egress_rules: replace(self.egress_rules, egress_rules),
             credentials: match (self.credentials, credentials) {
