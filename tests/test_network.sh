@@ -721,7 +721,8 @@ class S(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-S(("127.0.0.1", port), P).serve_forever()
+# The guest reaches this host via its outbound address, not host loopback.
+S(("0.0.0.0", port), P).serve_forever()
 PYEOF
     proxy_pid=$!
 
