@@ -982,6 +982,37 @@ fn normalize_metrics_path(path: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct TraceId(pub String);
 
+/// The metrics `method` label: the standard methods by name, any other token
+/// folded into one label.
+fn metrics_method_label(method: &axum::http::Method) -> &'static str {
+    match *method {
+        axum::http::Method::GET => "GET",
+        axum::http::Method::POST => "POST",
+        axum::http::Method::PUT => "PUT",
+        axum::http::Method::PATCH => "PATCH",
+        axum::http::Method::DELETE => "DELETE",
+        axum::http::Method::HEAD => "HEAD",
+        axum::http::Method::OPTIONS => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+/// The metrics `path` label. Paths the existing normalization folds (machine,
+/// pool and executor ids) keep their labels; any other matched route is
+/// labelled by its template, so a parameter (a blob digest, a name) never
+/// reaches it; an unmatched request gets one label whatever its path.
+fn metrics_path_label(matched: Option<&str>, raw: &str) -> String {
+    let Some(template) = matched else {
+        return "unmatched".to_string();
+    };
+    let normalized = normalize_metrics_path(raw);
+    if normalized == raw {
+        template.to_string()
+    } else {
+        normalized
+    }
+}
+
 /// Middleware that generates a unique trace ID for each request and returns it
 /// in the `X-Trace-Id` response header.
 async fn trace_id_middleware(mut req: Request, next: Next) -> Response {
@@ -994,9 +1025,17 @@ async fn trace_id_middleware(mut req: Request, next: Next) -> Response {
 
     req.extensions_mut().insert(TraceId(trace_id.clone()));
 
-    let method = req.method().to_string();
-    // Normalize path to template to avoid cardinality explosion from machine IDs
-    let path_template = normalize_metrics_path(req.uri().path());
+    // Labels come from what the router knows, never from the raw request: a
+    // series is kept for each distinct label set, so a caller sending a new
+    // path (or method token) per request would otherwise grow serve's memory
+    // until it restarts.
+    let method = metrics_method_label(req.method()).to_string();
+    let path_template = metrics_path_label(
+        req.extensions()
+            .get::<axum::extract::MatchedPath>()
+            .map(|m| m.as_str()),
+        req.uri().path(),
+    );
 
     // Attach the machine id to the span so every line emitted while handling the
     // request — including the trace layer's response-failure log — is attributable.
@@ -1017,6 +1056,29 @@ async fn trace_id_middleware(mut req: Request, next: Next) -> Response {
 
 #[cfg(test)]
 mod tests {
+
+    /// A request's path or method token never becomes a label of its own: a
+    /// peer sending a new one per request would otherwise grow serve's memory.
+    #[test]
+    fn metrics_labels_are_bounded_by_the_router() {
+        use super::{metrics_method_label, metrics_path_label};
+        assert_eq!(metrics_path_label(None, "/anything/a1b2c3"), "unmatched");
+        assert_eq!(
+            metrics_path_label(Some("/p2p/blob/{digest}"), "/p2p/blob/sha256:abc"),
+            "/p2p/blob/{digest}"
+        );
+        // Machine ids keep the label existing dashboards use.
+        assert_eq!(
+            metrics_path_label(
+                Some("/api/v1/machines/{id}/exec"),
+                "/api/v1/machines/m-1/exec"
+            ),
+            "/api/v1/machines/:id/exec"
+        );
+        assert_eq!(metrics_method_label(&axum::http::Method::GET), "GET");
+        let odd = axum::http::Method::from_bytes(b"XFOO123").unwrap();
+        assert_eq!(metrics_method_label(&odd), "OTHER");
+    }
 
     /// Machine routes the router serves but the spec does not describe yet.
     /// Describing one removes its entry.

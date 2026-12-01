@@ -203,9 +203,15 @@ async fn pull_unrecorded(
     //    no-op there.
     if vouched && !blob_peers.is_empty() {
         if let Some(peer_client) = crate::peer::peer_client() {
-            if let Some(result) =
-                crate::peer::fetch_blob_from_peers(peer_client, blob_peers, digest, output, cache)
-                    .await
+            if let Some(result) = crate::peer::fetch_blob_from_peers(
+                peer_client,
+                blob_peers,
+                digest,
+                size,
+                output,
+                cache,
+            )
+            .await
             {
                 record_origin(cache, client, repo, digest);
                 return Ok(result);
@@ -396,6 +402,18 @@ async fn download_blob(
     plan: RangedPlan,
     on_progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PullResult> {
+    // The size comes from the manifest, which the registry writes: a ceiling
+    // keeps a declared size of 2^64 from sizing the ranged part list (an
+    // allocation that aborts the process) or a sparse file before anything
+    // is fetched.
+    if size > MAX_BLOB_BYTES {
+        return Err(RegistryError::ApiError {
+            status: 200,
+            body: format!(
+                "blob {digest} declares {size} bytes, over the {MAX_BLOB_BYTES}-byte limit"
+            ),
+        });
+    }
     let partial_path = cache.blob_path_for(digest).with_extension("partial");
     // Parts land at their offsets in a file sized up front, so until the last
     // part arrives it has holes: it gets its own name, renamed to the resumable
@@ -703,9 +721,17 @@ async fn fetch_into_partial(
     };
 
     let mut written = resumed_at;
+    let mut stall = StallGuard::new();
     let mut stream = std::pin::pin!(stream);
     while let Some(chunk_result) = stream.next().await {
         let chunk: bytes::Bytes = chunk_result.map_err(RegistryError::Http)?;
+        stall.note(chunk.len(), digest, expected_size)?;
+        // The size is known before the body starts: a registry that keeps
+        // sending past it is refused at the first byte too many, not written
+        // to disk until the digest check at the end.
+        if expected_size > 0 && written + chunk.len() as u64 > expected_size {
+            return Err(over_long(digest, expected_size));
+        }
         file.write_all(&chunk).await?;
         written += chunk.len() as u64;
         on_progress(written, expected_size);
@@ -725,6 +751,66 @@ async fn fetch_into_partial(
     }
 
     Ok(written)
+}
+
+/// A transfer delivering less than [`STALL_MIN_BYTES`] in a [`STALL_WINDOW`] is
+/// treated as stalled. The read timeout only bounds the gap between reads, so a
+/// sender trickling a byte every few seconds would otherwise hold the pull (and
+/// the blob's download lock, which every other pull of that blob waits on)
+/// forever. About 1 KiB/s: far below any real link.
+pub(crate) const STALL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const STALL_MIN_BYTES: u64 = 64 * 1024;
+
+/// Tracks a transfer's progress against the stall floor.
+pub(crate) struct StallGuard {
+    window: std::time::Duration,
+    min_bytes: u64,
+    started: std::time::Instant,
+    bytes: u64,
+}
+
+impl StallGuard {
+    pub(crate) fn new() -> Self {
+        Self::with(STALL_WINDOW, STALL_MIN_BYTES)
+    }
+
+    pub(crate) fn with(window: std::time::Duration, min_bytes: u64) -> Self {
+        Self {
+            window,
+            min_bytes,
+            started: std::time::Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    /// Note `n` bytes received; an error once a whole window delivered too little.
+    pub(crate) fn note(&mut self, n: usize, digest: &str, total: u64) -> Result<()> {
+        self.bytes += n as u64;
+        if self.started.elapsed() >= self.window {
+            if self.bytes < self.min_bytes {
+                return Err(RegistryError::DownloadStalled {
+                    digest: digest.to_string(),
+                    received: self.bytes,
+                    total,
+                });
+            }
+            self.started = std::time::Instant::now();
+            self.bytes = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Largest blob a manifest may declare: far beyond any real pack layer, small
+/// enough that the ranged part list stays at most 16384 entries.
+pub(crate) const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+
+/// A blob body longer than the size declared for it: refused, not retried.
+fn over_long(digest: &str, expected: u64) -> RegistryError {
+    RegistryError::ApiError {
+        status: 200,
+        body: format!("blob {digest} ran past its declared {expected} bytes"),
+    }
 }
 
 /// SHA-256 of a file on disk, read in chunks so a large layer is never buffered.
@@ -773,6 +859,7 @@ fn is_retryable(err: &RegistryError) -> bool {
 pub(crate) async fn stream_verify_adopt<S>(
     stream: S,
     digest: &str,
+    expected_size: u64,
     output: Option<&Path>,
     cache: &BlobCache,
 ) -> Result<PullResult>
@@ -783,10 +870,17 @@ where
     let mut file = tokio::fs::File::create(&partial_path).await?;
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
+    let mut stall = StallGuard::new();
 
     let mut stream = std::pin::pin!(stream);
     while let Some(chunk_result) = stream.next().await {
         let chunk: bytes::Bytes = chunk_result.map_err(RegistryError::Http)?;
+        stall.note(chunk.len(), digest, expected_size)?;
+        // A peer sends no more than the blob's declared size: past it the
+        // transfer is refused, not written until the digest check at the end.
+        if expected_size > 0 && total_bytes + chunk.len() as u64 > expected_size {
+            return Err(over_long(digest, expected_size));
+        }
         hasher.update(&chunk);
         file.write_all(&chunk).await?;
         total_bytes += chunk.len() as u64;
@@ -1309,6 +1403,131 @@ mod tests {
             .unwrap();
         assert!(result.cached);
         assert!(cache.has_origin(&server.uri(), "myrepo", &digest));
+    }
+
+    /// A sender trickling bytes never trips the read timeout (it bounds only
+    /// the gap between reads); the stall floor ends the transfer once a whole
+    /// window delivered too little, and leaves a healthy one alone.
+    #[test]
+    fn a_trickle_is_stalled_and_a_steady_transfer_is_not() {
+        let window = std::time::Duration::from_millis(50);
+        let mut trickle = StallGuard::with(window, 100);
+        trickle.note(1, "sha256:x", 1000).unwrap();
+        std::thread::sleep(window + std::time::Duration::from_millis(10));
+        let err = trickle.note(1, "sha256:x", 1000).unwrap_err();
+        assert!(
+            matches!(err, RegistryError::DownloadStalled { .. }),
+            "{err:?}"
+        );
+
+        let mut steady = StallGuard::with(window, 100);
+        steady.note(80, "sha256:x", 1000).unwrap();
+        std::thread::sleep(window + std::time::Duration::from_millis(10));
+        steady.note(80, "sha256:x", 1000).unwrap();
+        // A fresh window starts once the floor was met.
+        steady.note(1, "sha256:x", 1000).unwrap();
+    }
+
+    async fn serve_manifest(server: &MockServer, digest: &str, size: usize) {
+        Mock::given(method("GET"))
+            .and(path("/v2/myrepo/manifests/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                serde_json::to_vec(&manifest_for(digest, size)).unwrap(),
+                MANIFEST_MEDIA_TYPE,
+            ))
+            .mount(server)
+            .await;
+    }
+
+    /// A manifest's declared size sizes the ranged part list and the file; one
+    /// of 2^64 used to abort the process. It is refused before any blob request.
+    #[tokio::test]
+    async fn a_declared_size_past_the_ceiling_is_refused_before_any_fetch() {
+        let digest = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+        let server = MockServer::start().await;
+        serve_manifest(&server, digest, usize::MAX).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let err = pull(&client_for(&server), "myrepo", "latest", None, &cache, &[])
+            .await
+            .expect_err("a 2^64-byte layer must be refused");
+        assert!(err.to_string().contains("over the"), "{err}");
+    }
+
+    /// A registry that keeps sending past the declared size is refused at the
+    /// first byte too many instead of filling the disk until the digest check.
+    #[tokio::test]
+    async fn a_blob_longer_than_declared_is_refused() {
+        let digest = "sha256:4444444444444444444444444444444444444444444444444444444444444444";
+        let server = MockServer::start().await;
+        serve_manifest(&server, digest, 64).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 64 * 1024]))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let err = pull(&client_for(&server), "myrepo", "latest", None, &cache, &[])
+            .await
+            .expect_err("an over-long body must fail");
+        assert!(
+            err.to_string().contains("ran past its declared 64 bytes"),
+            "{err}"
+        );
+    }
+
+    /// An error answer's body is kept to 64 KiB, so an endless one cannot grow
+    /// the host's memory.
+    #[tokio::test]
+    async fn an_error_body_is_kept_to_64_kib() {
+        let digest = "sha256:5555555555555555555555555555555555555555555555555555555555555555";
+        let server = MockServer::start().await;
+        serve_manifest(&server, digest, 64).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(403).set_body_bytes(vec![b'x'; 4 * 1024 * 1024]))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let err = pull(&client_for(&server), "myrepo", "latest", None, &cache, &[])
+            .await
+            .expect_err("a 403 must fail");
+        match err {
+            RegistryError::ApiError { status, body } => {
+                assert_eq!(status, 403);
+                assert!(body.len() <= 64 * 1024, "kept {} bytes", body.len());
+            }
+            other => panic!("expected ApiError, got {other:?}"),
+        }
+    }
+
+    /// A ranged part longer than the range asked for is refused, not buffered.
+    #[tokio::test]
+    async fn a_ranged_part_longer_than_asked_is_refused() {
+        let digest = "sha256:6666666666666666666666666666666666666666666666666666666666666666";
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 0-9/10")
+                    .set_body_bytes(vec![1u8; 1024 * 1024]),
+            )
+            .mount(&server)
+            .await;
+        let err = client_for(&server)
+            .pull_blob_range("myrepo", digest, 0, 9)
+            .await
+            .expect_err("an over-long part must fail");
+        assert!(err.to_string().contains("more than the 10 bytes"), "{err}");
     }
 
     fn client_for(server: &MockServer) -> RegistryClient {
