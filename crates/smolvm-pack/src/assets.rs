@@ -338,19 +338,43 @@ pub fn legacy_agent_rootfs_digest(rootfs_dir: &Path) -> std::io::Result<String> 
 #[cfg(unix)]
 const SYMLINK_DIGEST_MODE: u32 = 0o777;
 
+/// Deepest directory nesting an agent rootfs may have. A real one is a few
+/// dozen levels; the tree may come from a checkpoint someone else wrote.
+pub const MAX_ROOTFS_DEPTH: usize = 256;
+
+/// The names in `dir`, sorted, with the directory closed again before the
+/// caller descends: a `DirEntry` keeps its directory open, so walks that held
+/// entries across their recursion needed one descriptor per level.
+fn sorted_names(dir: &Path, depth: usize) -> std::io::Result<Vec<std::ffi::OsString>> {
+    if depth > MAX_ROOTFS_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("agent rootfs nests deeper than {MAX_ROOTFS_DEPTH} directories"),
+        ));
+    }
+    let mut names: Vec<std::ffi::OsString> = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    names.sort();
+    Ok(names)
+}
+
 fn rootfs_digest(rootfs_dir: &Path, symlink_own_mode: bool) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
+    /// Content digests already taken, by (device, inode): a file with many
+    /// hard links is read once, not once per name.
+    type Seen = std::collections::HashMap<(u64, u64), [u8; 32]>;
+
     fn walk(
         dir: &Path,
         relative: &Path,
-        top: bool,
+        depth: usize,
         symlink_own_mode: bool,
         hash: &mut Sha256,
+        seen: &mut Seen,
     ) -> std::io::Result<()> {
-        let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name();
+        let top = depth == 0;
+        for name in sorted_names(dir, depth)? {
             if top
                 && name
                     .to_string_lossy()
@@ -358,7 +382,7 @@ fn rootfs_digest(rootfs_dir: &Path, symlink_own_mode: bool) -> std::io::Result<S
             {
                 continue;
             }
-            let path = entry.path();
+            let path = dir.join(&name);
             let metadata = fs::symlink_metadata(&path)?;
             let relative = relative.join(&name);
             hash.update(relative.to_string_lossy().as_bytes());
@@ -381,14 +405,31 @@ fn rootfs_digest(rootfs_dir: &Path, symlink_own_mode: bool) -> std::io::Result<S
                 hash.update(fs::read_link(&path)?.to_string_lossy().as_bytes());
             } else if kind.is_dir() {
                 hash.update(b"d");
-                walk(&path, &relative, false, symlink_own_mode, hash)?;
+                walk(&path, &relative, depth + 1, symlink_own_mode, hash, seen)?;
             } else if kind.is_file() {
                 hash.update(b"f");
                 hash.update(metadata.len().to_le_bytes());
-                let mut file = File::open(&path)?;
-                let mut content = Sha256::new();
-                std::io::copy(&mut file, &mut content)?;
-                hash.update(content.finalize());
+                #[cfg(unix)]
+                let key = {
+                    use std::os::unix::fs::MetadataExt;
+                    (metadata.nlink() > 1).then(|| (metadata.dev(), metadata.ino()))
+                };
+                #[cfg(not(unix))]
+                let key: Option<(u64, u64)> = None;
+                let digest = match key.and_then(|key| seen.get(&key).copied()) {
+                    Some(digest) => digest,
+                    None => {
+                        let mut file = File::open(&path)?;
+                        let mut content = Sha256::new();
+                        std::io::copy(&mut file, &mut content)?;
+                        let digest: [u8; 32] = content.finalize().into();
+                        if let Some(key) = key {
+                            seen.insert(key, digest);
+                        }
+                        digest
+                    }
+                };
+                hash.update(digest);
             } else {
                 // a device node or fifo in the tree: its kind and name count
                 hash.update(b"o");
@@ -399,7 +440,14 @@ fn rootfs_digest(rootfs_dir: &Path, symlink_own_mode: bool) -> std::io::Result<S
     }
     let mut hash = Sha256::new();
     hash.update(b"smolvm-agent-rootfs-v1\0");
-    walk(rootfs_dir, Path::new(""), true, symlink_own_mode, &mut hash)?;
+    walk(
+        rootfs_dir,
+        Path::new(""),
+        0,
+        symlink_own_mode,
+        &mut hash,
+        &mut Seen::new(),
+    )?;
     Ok(format!("sha256:{:x}", hash.finalize()))
 }
 
@@ -442,11 +490,9 @@ fn rootfs_metadata_hash(rootfs_dir: &Path) -> Option<String> {
     use sha2::{Digest, Sha256};
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    fn walk(dir: &Path, relative: &Path, top: bool, hash: &mut Sha256) -> std::io::Result<()> {
-        let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name();
+    fn walk(dir: &Path, relative: &Path, depth: usize, hash: &mut Sha256) -> std::io::Result<()> {
+        let top = depth == 0;
+        for name in sorted_names(dir, depth)? {
             // Skipped by the tar too: host-side readiness markers.
             if top
                 && name
@@ -455,7 +501,7 @@ fn rootfs_metadata_hash(rootfs_dir: &Path) -> Option<String> {
             {
                 continue;
             }
-            let path = entry.path();
+            let path = dir.join(&name);
             let metadata = fs::symlink_metadata(&path)?;
             let relative = relative.join(&name);
             hash.update(relative.to_string_lossy().as_bytes());
@@ -488,14 +534,14 @@ fn rootfs_metadata_hash(rootfs_dir: &Path) -> Option<String> {
             if metadata.file_type().is_symlink() {
                 hash.update(fs::read_link(&path)?.to_string_lossy().as_bytes());
             } else if metadata.is_dir() {
-                walk(&path, &relative, false, hash)?;
+                walk(&path, &relative, depth + 1, hash)?;
             }
         }
         Ok(())
     }
     let mut hash = Sha256::new();
     hash.update(b"agent-rootfs-tar-v1\0");
-    walk(rootfs_dir, Path::new(""), true, &mut hash).ok()?;
+    walk(rootfs_dir, Path::new(""), 0, &mut hash).ok()?;
     Some(format!("{:x}", hash.finalize()))
 }
 
@@ -1969,7 +2015,7 @@ pub fn decompress_assets(compressed: &[u8], output_dir: &Path) -> Result<()> {
 
     let decoder = zstd::stream::Decoder::new(compressed)
         .map_err(|e| PackError::Compression(e.to_string()))?;
-    let mut archive = tar::Archive::new(decoder);
+    let mut archive = crate::meta_guard::guarded_archive(decoder);
 
     archive
         .unpack(output_dir)
@@ -1985,7 +2031,7 @@ pub fn decompress_assets_from_file(compressed_path: &Path, output_dir: &Path) ->
     let file = File::open(compressed_path)?;
     let decoder =
         zstd::stream::Decoder::new(file).map_err(|e| PackError::Compression(e.to_string()))?;
-    let mut archive = tar::Archive::new(decoder);
+    let mut archive = crate::meta_guard::guarded_archive(decoder);
 
     archive
         .unpack(output_dir)
@@ -2375,6 +2421,49 @@ mod tests {
         archive.set_preserve_permissions(true);
         archive.unpack(&unpacked).unwrap();
         assert_eq!(agent_rootfs_digest(&unpacked).unwrap(), digest);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_hard_link_digests_as_its_content_and_is_read_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let linked = temp.path().join("linked");
+        let copied = temp.path().join("copied");
+        for root in [&linked, &copied] {
+            fs::create_dir_all(root.join("d")).unwrap();
+            fs::write(root.join("big"), vec![3u8; 8192]).unwrap();
+            fs::set_permissions(root.join("big"), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        for i in 0..4 {
+            let name = format!("d/{i}");
+            fs::hard_link(linked.join("big"), linked.join(&name)).unwrap();
+            fs::copy(copied.join("big"), copied.join(&name)).unwrap();
+            fs::set_permissions(copied.join(&name), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(
+            agent_rootfs_digest(&linked).unwrap(),
+            agent_rootfs_digest(&copied).unwrap()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_rootfs_nested_past_the_limit_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut path = temp.path().to_path_buf();
+        for _ in 0..MAX_ROOTFS_DEPTH {
+            path.push("d");
+        }
+        fs::create_dir_all(&path).unwrap();
+        // at the limit: fine
+        agent_rootfs_digest(temp.path()).unwrap();
+        assert!(rootfs_metadata_hash(temp.path()).is_some());
+        path.push("d");
+        fs::create_dir_all(&path).unwrap();
+        let error = agent_rootfs_digest(temp.path()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(rootfs_metadata_hash(temp.path()).is_none());
     }
 
     #[test]

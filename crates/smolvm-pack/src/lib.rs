@@ -17,6 +17,7 @@ pub mod extract;
 pub mod format;
 #[cfg(target_os = "macos")]
 pub mod macho;
+mod meta_guard;
 pub mod packer;
 pub mod signing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
