@@ -215,6 +215,18 @@ fn apply_archive(archive_path: &Path, destination: &Path) -> Result<()> {
                 ),
             ));
         }
+        if entry_type.is_symlink() {
+            let target = entry
+                .link_name()
+                .map_err(|error| Error::agent("read staged archive link", error.to_string()))?
+                .ok_or_else(|| {
+                    Error::agent(
+                        "sync staged mount",
+                        format!("symlink without a target: {}", raw_path.display()),
+                    )
+                })?;
+            refuse_link_leaving_mount(&relative, &target)?;
+        }
         desired_types.push((relative.clone(), entry_type));
         let mut ancestor = Some(relative.as_path());
         while let Some(path) = ancestor {
@@ -282,6 +294,47 @@ fn apply_archive(archive_path: &Path, destination: &Path) -> Result<()> {
     std::fs::remove_file(archive_path)
         .map_err(|error| Error::agent("remove staged archive", error.to_string()))?;
     prune_stale_paths(destination, Path::new(""), &wanted)
+}
+
+/// Refuse a symlink the guest made whose target is absolute or climbs out of
+/// the mount. Copying it back would leave the host folder holding a pointer to
+/// any host file (an expected output replaced by a link to the user's keys),
+/// which whatever reads the output next would follow. A relative link that
+/// stays inside the mount (a repository's own links, `node_modules/.bin`) is
+/// kept; dropping it instead would delete it from the host on every sync.
+fn refuse_link_leaving_mount(relative: &Path, target: &Path) -> Result<()> {
+    let refused = || {
+        Err(Error::agent(
+            "sync staged mount",
+            format!(
+                "symlink '{}' points outside the mount ({}); staged sync copies back only links that stay inside it",
+                relative.display(),
+                target.display()
+            ),
+        ))
+    };
+    if target.is_absolute() || target.has_root() {
+        return refused();
+    }
+    // Where the link lives, then its target, resolved lexically against the
+    // mount root: a `..` that would pop past the root leaves the mount.
+    let mut depth: usize = relative
+        .parent()
+        .map_or(0, |parent| parent.components().count());
+    for component in target.components() {
+        match component {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if depth == 0 {
+                    return refused();
+                }
+                depth -= 1;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return refused(),
+        }
+    }
+    Ok(())
 }
 
 /// Refuse an entry whose parent, as it exists on the host now, resolves outside
@@ -391,6 +444,82 @@ fn remove_path(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reported case: the guest replaced `result.json` with a link to a
+    /// host file and deleted `important/`. The sync refuses before touching
+    /// the host, so the real file and the deleted directory are both still
+    /// there; a link that stays inside the mount still syncs.
+    #[test]
+    fn a_guest_link_to_a_host_file_fails_the_sync_and_changes_nothing() {
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(host.path().join("result.json"), b"{}").unwrap();
+        std::fs::create_dir(host.path().join("important")).unwrap();
+        std::fs::write(host.path().join("important/data"), b"keep").unwrap();
+        let archive_path = host.path().join(".sync.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        builder
+            .append_link(&mut link, "result.json", "/etc/passwd")
+            .unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+
+        let error = apply_archive(&archive_path, host.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("points outside the mount"), "{error}");
+        assert!(!host.path().join("result.json").is_symlink());
+        assert_eq!(
+            std::fs::read(host.path().join("result.json")).unwrap(),
+            b"{}"
+        );
+        assert!(
+            host.path().join("important/data").exists(),
+            "nothing was pruned"
+        );
+
+        // An in-tree relative link is copied back as before.
+        let inside = tempfile::tempdir().unwrap();
+        let archive_path = inside.path().join(".sync.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+        let mut file = tar::Header::new_gnu();
+        file.set_entry_type(tar::EntryType::Regular);
+        file.set_size(2);
+        file.set_mode(0o644);
+        builder.append_data(&mut file, "real", &b"ok"[..]).unwrap();
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        builder.append_link(&mut link, "alias", "real").unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        apply_archive(&archive_path, inside.path()).unwrap();
+        assert_eq!(
+            std::fs::read_link(inside.path().join("alias")).unwrap(),
+            Path::new("real")
+        );
+    }
+
+    /// A guest link out of the mount is refused before the host tree changes;
+    /// links that stay inside it are copied back as before.
+    #[test]
+    fn only_links_that_stay_inside_the_mount_are_copied_back() {
+        let ok = |rel: &str, target: &str| {
+            refuse_link_leaving_mount(Path::new(rel), Path::new(target)).is_ok()
+        };
+        assert!(!ok("result.json", "/etc/passwd"));
+        assert!(!ok("result.json", "../outside"));
+        assert!(!ok("a/b/link", "../../../x"));
+        assert!(!ok("link", "./../x"));
+        assert!(ok("a/link", "../sibling"));
+        assert!(ok("node_modules/.bin/tsc", "../typescript/bin/tsc"));
+        assert!(ok("link", "file"));
+        assert!(ok("a/b/link", "../../top"));
+    }
 
     #[cfg(unix)]
     #[test]
