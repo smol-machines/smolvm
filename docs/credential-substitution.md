@@ -280,6 +280,14 @@ builds a bundle without them. Roots named for a checkpoint captured without
 them are refused (the guest resumes with its captured devices); add them with
 `machine update` after its first stop.
 
+Extra roots arrived in smolvm 1.38.0, and so did that recorded mount. smolvm
+1.37.7 and earlier create a machine from such a checkpoint but cannot start
+it: the resumed guest expects a device the older engine does not attach, and
+the start fails with `Snapshot("no matching transport to restore device type
+26")`. Restore it with 1.38.0 or later, or, to hand a checkpoint to an older
+engine, capture it from a machine without roots: `machine update
+--remove-extra-ca-roots`, start it, then `machine checkpoint`.
+
 ## What happens to a request
 
 HTTPS connections from the guest are redirected to an interceptor running in
