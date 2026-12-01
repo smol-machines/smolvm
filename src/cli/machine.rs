@@ -6575,6 +6575,17 @@ impl CreateCmd {
         smolvm::machine_spec::CreateSpec,
         smolvm::machine_spec::Caller,
     )> {
+        self.create_spec_with_stdin(std::io::stdin())
+    }
+
+    pub(crate) fn create_spec_with_stdin(
+        &self,
+        mut stdin: impl std::io::Read,
+    ) -> smolvm::Result<(
+        Option<String>,
+        smolvm::machine_spec::CreateSpec,
+        smolvm::machine_spec::Caller,
+    )> {
         let CreateCmd {
             // How a stored checkpoint is fetched, not what the machine is.
             restore_cache: _,
@@ -6816,7 +6827,8 @@ impl CreateCmd {
         if *spec_stdin {
             // An embedder's spec, with any flags given alongside on top.
             let mut json = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut json)
+            stdin
+                .read_to_string(&mut json)
                 .map_err(|e| smolvm::Error::config("--spec-stdin", e.to_string()))?;
             let base: smolvm::machine_spec::CreateSpec = serde_json::from_str(&json)
                 .map_err(|e| smolvm::Error::config("--spec-stdin", e.to_string()))?;
