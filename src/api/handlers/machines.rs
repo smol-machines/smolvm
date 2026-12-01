@@ -6159,6 +6159,9 @@ async fn saved_execution_operation(
                 .get_vm(&name)
                 .map_err(ApiError::database)?
                 .ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
+            // A resume boots a VMM from the record like a start does, so it
+            // answers to the same gate.
+            state.ensure_nested_virt_allowed(record.nested_virt.unwrap_or(false))?;
             if !record.is_process_alive() {
                 if let Ok(entry) = state.get_machine(&name) {
                     entry.lock().manager.mark_stopped();

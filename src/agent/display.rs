@@ -403,11 +403,24 @@ unsafe extern "C" fn display_destroy(_instance: *mut c_void) -> i32 {
     0
 }
 
+/// Whether a guest scanout of `width`x`height` fits the display the machine
+/// was configured with (`display_width`x`display_height`): the host keeps
+/// `width * height * 4` bytes per copy of the frame, so the guest, which owns
+/// its mode, may go up to that display or 4K, whichever is larger, and no
+/// further. Per axis alone, 16384x16384 held a gibibyte per copy.
+fn scanout_fits(display_width: u32, display_height: u32, width: u32, height: u32) -> bool {
+    let limit = |configured: u32, floor: u32| configured.max(floor).min(MAX_DIM);
+    width != 0
+        && height != 0
+        && width <= limit(display_width, 3840)
+        && height <= limit(display_height, 2160)
+}
+
 unsafe extern "C" fn display_configure_scanout(
     instance: *mut c_void,
     scanout_id: u32,
-    _display_width: u32,
-    _display_height: u32,
+    display_width: u32,
+    display_height: u32,
     width: u32,
     height: u32,
     format: u32,
@@ -416,7 +429,7 @@ unsafe extern "C" fn display_configure_scanout(
     if scanout_id != 0 {
         return ERR_INVALID_SCANOUT_ID;
     }
-    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+    if !scanout_fits(display_width, display_height, width, height) {
         return ERR_INVALID_PARAM;
     }
     let Some(fb) = (unsafe { fb(instance) }) else {
@@ -427,6 +440,8 @@ unsafe extern "C" fn display_configure_scanout(
     let len = width as usize * height as usize * BYTES_PER_PIXEL;
     staging.buf.clear();
     staging.buf.resize(len, 0);
+    // A smaller mode gives back what a larger one held.
+    staging.buf.shrink_to(len);
     staging.width = width;
     staging.height = height;
     staging.format = format;
@@ -515,6 +530,7 @@ unsafe extern "C" fn display_present_frame(
         // stale pixels outside the damaged area.
         front.buf.clear();
         front.buf.extend_from_slice(&staging.buf);
+        front.buf.shrink_to(staging.buf.len());
         front.width = staging.width;
         front.height = staging.height;
         front.format = staging.format;
@@ -741,6 +757,18 @@ pub fn to_bgrx(frame: &Frame) -> std::borrow::Cow<'_, [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scanout_is_held_to_the_configured_display_or_4k() {
+        assert!(scanout_fits(1280, 800, 1280, 800));
+        assert!(scanout_fits(1280, 800, 3840, 2160));
+        assert!(!scanout_fits(1280, 800, 16384, 16384));
+        assert!(!scanout_fits(1280, 800, 3841, 800));
+        assert!(scanout_fits(7680, 4320, 7680, 4320));
+        assert!(!scanout_fits(7680, 4320, 7681, 4320));
+        assert!(!scanout_fits(0, 0, 0, 600));
+        assert!(!scanout_fits(u32::MAX, u32::MAX, MAX_DIM + 1, 600));
+    }
 
     fn frame(format: u32, buf: Vec<u8>) -> Frame {
         Frame {

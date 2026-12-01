@@ -1322,6 +1322,10 @@ mod nested_virt_gate_test {
         let (status, body) = send(router(), "POST", "/api/v1/machines/nest/start", "{}").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("--allow-nested-virt"), "{body}");
+        // A resume boots a VMM from the record too.
+        let (status, body) = send(router(), "POST", "/api/v1/machines/nest/resume", "{}").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("--allow-nested-virt"), "{body}");
     }
 
     #[tokio::test]
