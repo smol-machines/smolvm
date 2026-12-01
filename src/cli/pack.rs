@@ -2439,13 +2439,11 @@ fn dir_size(path: &std::path::Path) -> u64 {
         .map(|entries| {
             entries
                 .filter_map(|e| e.ok())
-                .map(|e| {
-                    let meta = e.metadata().ok();
-                    if e.path().is_dir() {
-                        dir_size(&e.path())
-                    } else {
-                        meta.map(|m| m.len()).unwrap_or(0)
-                    }
+                .map(|e| match e.file_type() {
+                    // A link is counted as itself, never followed: one in a
+                    // pack's tree may point at its own parent, or anywhere.
+                    Ok(kind) if kind.is_dir() => dir_size(&e.path()),
+                    _ => e.metadata().map(|m| m.len()).unwrap_or(0),
                 })
                 .sum()
         })
@@ -2455,6 +2453,19 @@ fn dir_size(path: &std::path::Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn dir_size_counts_a_link_without_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/file"), vec![0u8; 100]).unwrap();
+        // a loop back to the top, and a link to a large tree elsewhere
+        std::os::unix::fs::symlink("..", dir.path().join("sub/up")).unwrap();
+        std::os::unix::fs::symlink("/usr", dir.path().join("usr")).unwrap();
+        let size = dir_size(dir.path());
+        assert!((100..1000).contains(&size), "{size}");
+    }
 
     #[test]
     fn a_windows_stub_is_written_under_a_name_windows_will_run() {
