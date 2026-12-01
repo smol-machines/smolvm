@@ -2617,6 +2617,9 @@ pub async fn restore_portable_checkpoint(
         None => verified,
     };
 
+    // The shared tree a chunked restore materialized, if any.
+    #[cfg(target_os = "linux")]
+    let mut chunked_tree: Option<std::path::PathBuf> = None;
     // A chunked checkpoint, complete or a delta, is imported into the node's
     // store and materialized once into the shared extraction its footer
     // names; creation then reuses that tree like any extracted checkpoint.
@@ -2659,6 +2662,10 @@ pub async fn restore_portable_checkpoint(
             crate::portable_checkpoint::log_phase(&name, "api_restore_chunked_prepare", &mut {
                 started
             });
+        }
+        #[cfg(target_os = "linux")]
+        if !import_only {
+            chunked_tree = prepared.as_deref().map(std::path::PathBuf::from);
         }
         if import_only {
             let Some(id) = prepared else {
@@ -2710,6 +2717,22 @@ pub async fn restore_portable_checkpoint(
     #[cfg(target_os = "linux")]
     if result.is_ok() {
         crate::artifact_cache::trim_unleased_shared_packs_soon();
+    }
+    // A refused restore starts no RAM write-back for the tree it
+    // materialized, and a tree still marked unsynced is never trimmed: make
+    // the RAM durable (clearing the mark) so the cache limits apply to it.
+    #[cfg(target_os = "linux")]
+    if result.is_err() {
+        if let Some(tree) =
+            chunked_tree.filter(|tree| smolvm_pack::extract::memory_sync_pending(tree))
+        {
+            drop(tokio::task::spawn_blocking(move || {
+                if let Err(error) = smolvm_pack::extract::sync_extracted_memory(&tree) {
+                    tracing::warn!(%error, tree = %tree.display(), "checkpoint RAM write-back after a refused restore failed");
+                }
+                crate::artifact_cache::trim_unleased_shared_packs_soon();
+            }));
+        }
     }
     // A hit is already cached; re-linking it would only change the inode's
     // ctime under the restores still sharing it.

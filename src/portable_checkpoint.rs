@@ -1005,6 +1005,8 @@ pub fn unpack_verified_history_file(artifact: &Path) -> Result<Option<tempfile::
             "the file's payload is not a checkpoint store",
         ));
     }
+    crate::checkpoint_store::check_import_budget(directory.path())
+        .map_err(|error| Error::agent("unpack checkpoint history", error.to_string()))?;
     Ok(Some(directory))
 }
 
@@ -5031,6 +5033,22 @@ fn inspect_qcow2(path: &Path) -> Result<(Option<String>, Option<String>)> {
     ))
 }
 
+/// Largest disk a restored checkpoint may declare. The size in a qcow2
+/// header is the checkpoint author's, and later work on the disk (a branch
+/// compacting its chain) costs in proportion to it.
+const MAX_RESTORED_DISK_BYTES: u64 = 16 << 40;
+
+/// The virtual size a qcow2 header declares.
+fn qcow2_declared_size(path: &Path) -> Result<u64> {
+    use imago::format::drivers::FormatDriverInstance;
+    let qcow = Qcow2::<ImagoFile>::builder_path(path)
+        .backing(None)
+        .data_file(None)
+        .open_sync(crate::disk_grants::RegularFileGate)
+        .map_err(|error| Error::agent("inspect checkpoint qcow2", error.to_string()))?;
+    Ok(qcow.size())
+}
+
 fn detect_disk_format(path: &Path, declared: Option<&str>) -> Result<&'static str> {
     match declared {
         Some("raw" | "file") => return Ok("raw"),
@@ -6733,13 +6751,27 @@ pub fn validate_compatibility(checkpoint: &PortableCheckpointManifest) -> Result
             )
         })?;
         let backend = restored_network_backend(checkpoint)?;
-        let mut hosts = std::collections::HashSet::new();
-        for port in &network.ports {
-            if port.host == 0 || port.guest == 0 || !hosts.insert(port.host) {
-                return Err(Error::agent(
-                    "restore checkpoint",
-                    "checkpoint contains an invalid or duplicate port mapping",
-                ));
+        // The file chooses these host ports, so it is held to the cap `-p`
+        // has: each mapping is a listener the restoring host keeps open.
+        let mappings = network.ports.len() + network.udp_ports.len();
+        if mappings > crate::data::network::MAX_PORT_MAPPINGS {
+            return Err(Error::agent(
+                "restore checkpoint",
+                format!(
+                    "checkpoint maps {mappings} ports; the maximum per machine is {}",
+                    crate::data::network::MAX_PORT_MAPPINGS
+                ),
+            ));
+        }
+        for ports in [&network.ports, &network.udp_ports] {
+            let mut hosts = std::collections::HashSet::new();
+            for port in ports {
+                if port.host == 0 || port.guest == 0 || !hosts.insert(port.host) {
+                    return Err(Error::agent(
+                        "restore checkpoint",
+                        "checkpoint contains an invalid or duplicate port mapping",
+                    ));
+                }
             }
         }
         if !network.ports.is_empty() && backend != Some(crate::network::NetworkBackend::VirtioNet) {
@@ -6783,6 +6815,19 @@ pub fn validate_compatibility(checkpoint: &PortableCheckpointManifest) -> Result
         return Err(Error::agent(
             "restore checkpoint",
             "checkpoint has invalid zero CPU or memory resources",
+        ));
+    }
+    if [checkpoint.storage_gib, checkpoint.overlay_gib]
+        .into_iter()
+        .flatten()
+        .any(|gib| gib.saturating_mul(1 << 30) > MAX_RESTORED_DISK_BYTES)
+    {
+        return Err(Error::agent(
+            "restore checkpoint",
+            format!(
+                "checkpoint disk sizes exceed the {} GiB limit for a restored disk",
+                MAX_RESTORED_DISK_BYTES >> 30
+            ),
         ));
     }
     // Reject resource-exhaustion artifacts before extracting or mapping their
@@ -6898,6 +6943,14 @@ fn copy_verified(
                 format!("{} is missing its SHA-256 digest", source.display()),
             ));
         }
+    } else if writable {
+        // The RAM image is sparse and as long as the manifest says, so a
+        // digest over it reads every hole: hours for a file of kilobytes.
+        // Captures leave it empty and rely on the container, as for disks.
+        return Err(Error::agent(
+            "verify checkpoint payload",
+            "the RAM image must use container-level integrity, not a SHA-256 digest",
+        ));
     } else {
         let mut input = std::fs::File::open(source)
             .map_err(|error| Error::agent("open checkpoint payload", error.to_string()))?;
@@ -7265,6 +7318,16 @@ fn refuse_qcow2_listed_as_raw(path: &Path, target: &str) -> Result<()> {
 /// the next file of the captured chain.
 fn verify_qcow2_backing(staged: &Path, disk: &CheckpointDisk, index: usize) -> Result<()> {
     let (backing, _) = inspect_qcow2(staged)?;
+    let declared = qcow2_declared_size(staged)?;
+    if declared > MAX_RESTORED_DISK_BYTES {
+        return Err(Error::agent(
+            "install checkpoint",
+            format!(
+                "qcow2 '{}' declares {declared} bytes, past the {MAX_RESTORED_DISK_BYTES}-byte limit for a restored disk",
+                disk.files[index].target
+            ),
+        ));
+    }
     let expected = match disk.files.get(index + 1) {
         Some(next) => Some(next.target.as_str()),
         // A cache chain's deepest layer sits on the base it was captured over.
@@ -11412,6 +11475,121 @@ mod tests {
         validate_capture_profile(&record, false).unwrap();
         record.source_smolmachine = Some("/tmp/source.smolmachine".to_string());
         validate_capture_profile(&record, false).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_ram_image_with_a_digest_is_refused_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("memory.bin");
+        let file = std::fs::File::create(&source).unwrap();
+        // sparse: reading it in full would hash a terabyte of holes
+        file.set_len(1 << 40).unwrap();
+        let asset = CheckpointAsset {
+            path: "checkpoint/memory.bin".into(),
+            size: 1 << 40,
+            sha256: "0".repeat(64),
+        };
+        let started = std::time::Instant::now();
+        let error = copy_verified(&source, &dir.path().join("out"), &asset, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("container-level integrity"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_restored_disk_may_not_declare_more_than_the_limit() {
+        use imago::FormatCreateBuilder;
+        let dir = tempfile::tempdir().unwrap();
+        let create = |name: &str, size: u64| {
+            let path = dir.path().join(name);
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            let builder =
+                Qcow2::<ImagoFile>::create_builder(ImagoFile::try_from(file).unwrap()).size(size);
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(builder.create())
+                .unwrap();
+            path
+        };
+        let disk = CheckpointDisk {
+            role: "storage".into(),
+            files: vec![smolvm_pack::format::CheckpointDiskFile {
+                asset: smolvm_pack::format::CheckpointAsset {
+                    path: "checkpoint/disks/storage/0".into(),
+                    size: 0,
+                    sha256: String::new(),
+                },
+                target: "storage.qcow2".into(),
+                format: "qcow2".into(),
+            }],
+        };
+        verify_qcow2_backing(&create("fits", MAX_RESTORED_DISK_BYTES), &disk, 0).unwrap();
+        let error = verify_qcow2_backing(&create("huge", 512 << 40), &disk, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("limit for a restored disk"), "{error}");
+        // the manifest's own sizes are held to the same limit
+        let mut checkpoint = minimal_checkpoint_manifest();
+        checkpoint.storage_gib = Some((MAX_RESTORED_DISK_BYTES >> 30) + 1);
+        assert!(validate_compatibility(&checkpoint).is_err());
+        checkpoint.storage_gib = Some(20);
+        checkpoint.overlay_gib = Some(u64::MAX);
+        assert!(validate_compatibility(&checkpoint).is_err());
+    }
+
+    #[test]
+    fn a_checkpoints_port_mappings_are_held_to_the_per_machine_cap() {
+        let mut checkpoint = minimal_checkpoint_manifest();
+        let ports = |count: usize, from: u16| -> Vec<smolvm_pack::format::CheckpointPort> {
+            (0..count)
+                .map(|i| smolvm_pack::format::CheckpointPort {
+                    host: from + i as u16,
+                    guest: from + i as u16,
+                })
+                .collect()
+        };
+        let half = crate::data::network::MAX_PORT_MAPPINGS / 2;
+        checkpoint.network = Some(CheckpointNetwork {
+            enabled: true,
+            backend: Some("virtio-net".into()),
+            ports: ports(half, 10_000),
+            udp_ports: ports(half, 10_000),
+            ..Default::default()
+        });
+        validate_compatibility(&checkpoint).expect("at the cap");
+        checkpoint
+            .network
+            .as_mut()
+            .unwrap()
+            .udp_ports
+            .push(smolvm_pack::format::CheckpointPort {
+                host: 60_000,
+                guest: 1,
+            });
+        let error = validate_compatibility(&checkpoint).unwrap_err().to_string();
+        assert!(error.contains("maximum per machine"), "{error}");
+        // A UDP mapping is checked like a TCP one.
+        let network = checkpoint.network.as_mut().unwrap();
+        network.ports.clear();
+        network.udp_ports = vec![
+            smolvm_pack::format::CheckpointPort {
+                host: 9000,
+                guest: 1,
+            },
+            smolvm_pack::format::CheckpointPort {
+                host: 9000,
+                guest: 2,
+            },
+        ];
+        let error = validate_compatibility(&checkpoint).unwrap_err().to_string();
+        assert!(error.contains("duplicate port mapping"), "{error}");
     }
 
     #[test]
