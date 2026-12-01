@@ -19,7 +19,7 @@
 //! [`VmRecord::agent_rootfs_digest`]: crate::config::VmRecord::agent_rootfs_digest
 
 use crate::{Error, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The store at one root directory.
@@ -306,21 +306,64 @@ impl Store {
 
 /// Copy a tree with its symlinks and permission bits.
 fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
+    copy_tree_in(source, destination, 0, &mut HashMap::new())
+}
+
+/// [`copy_tree`] at `depth`, with the first copy made of every multiply
+/// linked file by (device, inode): a later name for the same file becomes a
+/// hard link to that copy, so a tree with many names for one large file is
+/// stored once, as the extraction that produced it charged it.
+fn copy_tree_in(
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    copied: &mut HashMap<(u64, u64), PathBuf>,
+) -> Result<()> {
+    if depth > smolvm_pack::assets::MAX_ROOTFS_DEPTH {
+        return Err(Error::agent(
+            "agent rootfs store",
+            format!(
+                "the rootfs nests deeper than {} directories",
+                smolvm_pack::assets::MAX_ROOTFS_DEPTH
+            ),
+        ));
+    }
     std::fs::create_dir_all(destination)?;
     std::fs::set_permissions(destination, std::fs::metadata(source)?.permissions())?;
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let target = destination.join(entry.file_name());
-        let kind = entry.file_type()?;
+    // Names only, so the directory is closed before descending: holding its
+    // entries across the recursion held one descriptor per level.
+    let names: Vec<std::ffi::OsString> = std::fs::read_dir(source)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    for name in names {
+        let from = source.join(&name);
+        let target = destination.join(&name);
+        let metadata = std::fs::symlink_metadata(&from)?;
+        let kind = metadata.file_type();
         if kind.is_symlink() {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &target)?;
+            std::os::unix::fs::symlink(std::fs::read_link(&from)?, &target)?;
             #[cfg(not(unix))]
-            std::fs::copy(entry.path(), &target)?;
+            std::fs::copy(&from, &target)?;
         } else if kind.is_dir() {
-            copy_tree(&entry.path(), &target)?;
+            copy_tree_in(&from, &target, depth + 1, copied)?;
         } else {
-            std::fs::copy(entry.path(), &target)?;
+            #[cfg(unix)]
+            let key = {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.nlink() > 1).then(|| (metadata.dev(), metadata.ino()))
+            };
+            #[cfg(not(unix))]
+            let key: Option<(u64, u64)> = None;
+            match key.and_then(|key| copied.get(&key)) {
+                Some(first) => std::fs::hard_link(first, &target)?,
+                None => {
+                    std::fs::copy(&from, &target)?;
+                    if let Some(key) = key {
+                        copied.insert(key, target);
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -362,6 +405,64 @@ mod tests {
             digest
         );
         assert_eq!(store.installed(&digest), Some(held));
+    }
+
+    #[test]
+    fn hard_links_stay_links_in_the_store() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::at(temp.path().join("store"));
+        let source = temp.path().join("rootfs");
+        rootfs(&source, b"agent v1");
+        std::fs::write(source.join("big"), vec![7u8; 4096]).unwrap();
+        for i in 0..8 {
+            std::fs::hard_link(source.join("big"), source.join(format!("0link{i}"))).unwrap();
+        }
+        let digest = smolvm_pack::assets::agent_rootfs_digest(&source).unwrap();
+        let held = store.install_from_dir(&digest, &source).unwrap();
+        let inode = std::fs::metadata(held.join("big")).unwrap().ino();
+        for i in 0..8 {
+            assert_eq!(
+                std::fs::metadata(held.join(format!("0link{i}")))
+                    .unwrap()
+                    .ino(),
+                inode
+            );
+        }
+        assert_eq!(std::fs::metadata(held.join("big")).unwrap().nlink(), 9);
+        assert_eq!(
+            smolvm_pack::assets::agent_rootfs_digest(&held).unwrap(),
+            digest
+        );
+    }
+
+    #[test]
+    fn a_rootfs_nested_past_the_limit_is_refused_and_cleaned_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::at(temp.path().join("store"));
+        let source = temp.path().join("rootfs");
+        rootfs(&source, b"agent v1");
+        let mut deep = source.clone();
+        for _ in 0..=smolvm_pack::assets::MAX_ROOTFS_DEPTH {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let tar_path = temp.path().join("agent-rootfs.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+        builder.follow_symlinks(false);
+        builder.append_dir_all(".", &source).unwrap();
+        builder.finish().unwrap();
+        let error = store.install_tar(&tar_path).unwrap_err().to_string();
+        assert!(error.contains("nests deeper"), "{error}");
+        // nothing staged is left behind to block the next install
+        let left: Vec<_> = std::fs::read_dir(temp.path().join("store"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(source.join("d")).unwrap();
+        let digest = smolvm_pack::assets::agent_rootfs_digest(&source).unwrap();
+        assert!(store.install_from_dir(&digest, &source).unwrap().is_dir());
     }
 
     #[test]

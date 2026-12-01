@@ -497,7 +497,7 @@ fn windows_cannot_hold_path(path: &[u8], device_stems: bool) -> Option<&'static 
 /// entry fits, and also when the tar cannot be read: the extraction that
 /// follows reports that.
 fn layer_entry_windows_cannot_hold(tar: &Path) -> Option<String> {
-    let mut archive = tar::Archive::new(File::open(tar).ok()?);
+    let mut archive = crate::meta_guard::guarded_archive(File::open(tar).ok()?);
     // Every directory and file path seen, by its case-folded form.
     let mut seen: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
     // Seeking past each file's data keeps this to the headers.
@@ -1200,6 +1200,11 @@ fn safe_unpack_with_policy<R: Read>(
     )
 }
 
+/// Largest logical length a checkpoint's RAM or disk image may declare. These
+/// are written sparse and charged only the bytes they store, so this is what
+/// keeps a few-KiB entry from claiming a hole the host then hashes for hours.
+const MAX_RUNTIME_IMAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+
 /// [`safe_unpack_with_policy`], leaving out the archive paths in `skip` and
 /// everything under them.
 #[allow(clippy::too_many_arguments)]
@@ -1333,11 +1338,36 @@ fn safe_unpack_skipping<R: Read>(
                 format!("tar archive exceeds max entry count ({max_entries})"),
             ));
         }
-        // Charge what extraction writes: the bytes the entry stores. For a GNU
-        // sparse entry `size()` is its logical length, holes included, so a
-        // checkpoint of a 64 GiB disk holding 2 GiB was charged 64 GiB and a
-        // large machine's checkpoint was refused outright.
-        total_bytes = total_bytes.saturating_add(entry.header().entry_size().unwrap_or(0));
+        // Charge what extraction writes. `entry.size()` is the length the tar
+        // crate will write, which honors a PAX `size` record; the header field
+        // alone can say 0 under one, and the entry was then written uncharged.
+        // A GNU sparse entry's `size()` is its logical length, holes included:
+        // checkpoint RAM and disk images are written sparse and hashed as such,
+        // so they are charged the bytes they store (a 64 GiB disk holding 2 GiB
+        // costs 2 GiB), with their logical length capped on its own. Any other
+        // entry is charged its full length, so a hole in an agent rootfs or a
+        // pack layer is not free.
+        let stored = entry.header().entry_size().unwrap_or(0);
+        let logical = entry.size();
+        // By path, not by the caller's `checkpoint` flag: checkpoint history and
+        // deltas are unpacked without it and carry the same sparse images.
+        let sparse_image = normalized_entry == Path::new("checkpoint/memory.bin")
+            || normalized_entry.starts_with(Path::new("checkpoint/disks"));
+        let charged = if sparse_image && entry_type == tar::EntryType::GNUSparse {
+            if logical > MAX_RUNTIME_IMAGE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "'{}' is {logical} bytes, over the {MAX_RUNTIME_IMAGE_BYTES}-byte limit for a checkpoint image",
+                        entry_path.display()
+                    ),
+                ));
+            }
+            stored
+        } else {
+            logical.max(stored)
+        };
+        total_bytes = total_bytes.saturating_add(charged);
         if total_bytes > max_total_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -4071,7 +4101,7 @@ fn repair_host_layer_symlink_owners(cache_dir: &Path) -> std::io::Result<()> {
             }
             let canonical = normalize_path(&layer_dir);
             let mut owners = PendingSymlinkOwners::default();
-            let mut archive = tar::Archive::new(crate::beneath::open_path(&tar)?);
+            let mut archive = crate::meta_guard::guarded_archive(crate::beneath::open_path(&tar)?);
             for entry in archive.entries_with_seek()? {
                 let entry = entry?;
                 let header = entry.header();
@@ -4360,7 +4390,7 @@ pub fn unpack_checkpoint_history(
     let payload = File::open(sidecar_path)?.take(footer.assets_size);
     let decoder = zstd::stream::Decoder::new(payload)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut archive = tar::Archive::new(decoder);
+    let mut archive = crate::meta_guard::guarded_archive(decoder);
     safe_unpack_with_policy(
         &mut archive,
         dest,
@@ -4390,7 +4420,7 @@ pub fn extract_checkpoint_sidecar(
     fs::create_dir_all(dest)?;
     let decoder = zstd::stream::Decoder::new(File::open(sidecar_path)?.take(footer.assets_size))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut archive = tar::Archive::new(decoder);
+    let mut archive = crate::meta_guard::guarded_archive(decoder);
     let skip: Vec<PathBuf> = skip.iter().map(|path| normalize_path(path)).collect();
     safe_unpack_skipping(
         &mut archive,
@@ -4462,7 +4492,7 @@ fn extract_checkpoint_sidecar_checked(
         let assets = (&mut reader).take(footer.assets_size);
         let decoder = zstd::stream::Decoder::new(assets)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        let mut archive = tar::Archive::new(decoder);
+        let mut archive = crate::meta_guard::guarded_archive(decoder);
         let skip: Vec<PathBuf> = skip.iter().map(|path| normalize_path(path)).collect();
         safe_unpack_skipping(
             &mut archive,
@@ -4943,7 +4973,7 @@ fn extract_sidecar_inner(
         let limited_reader = (&mut sidecar_file).take(footer.assets_size);
         let decoder = zstd::stream::Decoder::new(limited_reader)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let mut archive = tar::Archive::new(decoder);
+        let mut archive = crate::meta_guard::guarded_archive(decoder);
         safe_unpack_with_policy(
             &mut archive,
             cache_dir,
@@ -5055,7 +5085,7 @@ pub fn extract_from_binary(
         let decoder = zstd::stream::Decoder::new(limited_reader)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        let mut archive = tar::Archive::new(decoder);
+        let mut archive = crate::meta_guard::guarded_archive(decoder);
         safe_unpack(&mut archive, cache_dir)?;
 
         if debug {
@@ -5099,7 +5129,7 @@ pub unsafe fn extract_from_section(
     let decoder = zstd::stream::Decoder::new(cursor)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-    let mut archive = tar::Archive::new(decoder);
+    let mut archive = crate::meta_guard::guarded_archive(decoder);
     safe_unpack(&mut archive, cache_dir)?;
 
     if debug {
@@ -5175,7 +5205,7 @@ fn materialize_tar_dir(
     fs::create_dir_all(&staging)?;
     let unpacked = (|| {
         let tar_file = File::open(tar)?;
-        let mut archive = tar::Archive::new(tar_file);
+        let mut archive = crate::meta_guard::guarded_archive(tar_file);
         safe_unpack_skipping(
             &mut archive,
             &staging,
@@ -6649,7 +6679,7 @@ pub fn extract_libs_from_binary(exe_path: &Path, debug: bool) -> std::io::Result
     let limited_reader = (&mut file).take(footer.libs_size);
     let decoder = zstd::stream::Decoder::new(limited_reader)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut archive = tar::Archive::new(decoder);
+    let mut archive = crate::meta_guard::guarded_archive(decoder);
     safe_unpack(&mut archive, &libs_cache_dir)?;
 
     // Make libs executable
@@ -8735,6 +8765,78 @@ mod tests {
     /// A sparse disk is charged the bytes it stores, not its logical length:
     /// a large machine's checkpoint (here 64 MiB declared, 4 KiB stored) must
     /// extract under a ceiling far below its declared size.
+    /// A sparse entry built with `write_sparse_header`, `logical` bytes long
+    /// with 4 KiB stored, at `path`.
+    fn sparse_archive(path: &str, logical: u64) -> Vec<u8> {
+        let mut archive_bytes = Vec::new();
+        let mut header = tar::Header::new_gnu();
+        header.set_path(path).unwrap();
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        crate::assets::write_sparse_header(&mut archive_bytes, header, logical, &[(0, 4096)])
+            .unwrap();
+        archive_bytes.extend_from_slice(&[9u8; 4096]);
+        archive_bytes.extend(std::iter::repeat_n(0u8, 1024 * 2));
+        archive_bytes
+    }
+
+    fn small_limits() -> SafeUnpackLimits {
+        SafeUnpackLimits {
+            max_entries: 1_000,
+            max_total_bytes: 1024 * 1024,
+            sparse_threshold: SPARSE_WRITE_THRESHOLD,
+        }
+    }
+
+    /// Only checkpoint RAM and disk images are charged what they store: a hole
+    /// anywhere else (an agent rootfs, a pack layer) is charged its length.
+    #[test]
+    fn a_sparse_entry_outside_checkpoint_images_is_charged_its_length() {
+        let dest = tempfile::tempdir().unwrap();
+        let bytes = sparse_archive("agent-rootfs/usr/lib/huge", 64 * 1024 * 1024);
+        let mut archive = crate::meta_guard::guarded_archive(bytes.as_slice());
+        let err = safe_unpack_with_limits(&mut archive, dest.path(), &small_limits()).unwrap_err();
+        assert!(err.to_string().contains("exceeds max total size"), "{err}");
+    }
+
+    /// A checkpoint image may be sparse, but not claim a hole the host would
+    /// hash for hours.
+    #[test]
+    fn a_checkpoint_image_past_the_logical_ceiling_is_refused() {
+        let dest = tempfile::tempdir().unwrap();
+        let bytes = sparse_archive("checkpoint/memory.bin", MAX_RUNTIME_IMAGE_BYTES + 1);
+        let mut archive = crate::meta_guard::guarded_archive(bytes.as_slice());
+        let err = safe_unpack_with_limits(&mut archive, dest.path(), &small_limits()).unwrap_err();
+        assert!(
+            err.to_string().contains("limit for a checkpoint image"),
+            "{err}"
+        );
+    }
+
+    /// The bytes a PAX `size` record makes the tar crate write are charged,
+    /// though the header's own size field says 0.
+    #[test]
+    fn a_pax_size_record_is_charged() {
+        let dest = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("size", b"2097152".as_slice())])
+            .unwrap();
+        let mut bytes = builder.into_inner().unwrap();
+        bytes.truncate(bytes.len() - 1024);
+        let mut header = tar::Header::new_ustar();
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_path("big").unwrap();
+        header.set_cksum();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend(std::iter::repeat_n(1u8, 2 * 1024 * 1024));
+        bytes.extend(std::iter::repeat_n(0u8, 1024));
+        let mut archive = crate::meta_guard::guarded_archive(bytes.as_slice());
+        let err = safe_unpack_with_limits(&mut archive, dest.path(), &small_limits()).unwrap_err();
+        assert!(err.to_string().contains("exceeds max total size"), "{err}");
+    }
+
     #[test]
     fn a_sparse_entry_is_charged_what_it_stores() {
         let temp_dir = tempfile::tempdir().unwrap();
