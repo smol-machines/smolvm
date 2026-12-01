@@ -1248,7 +1248,16 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 gpu_vram_mib,
                 rosetta,
                 nested_virt,
-                cuda: cuda || pack.cuda,
+                // The pack's author asking for CUDA is not the user granting
+                // the guest a bridge to this host's CUDA service.
+                cuda: {
+                    if pack.cuda && !cuda {
+                        tracing::warn!(
+                            "this pack asks for CUDA; pass --cuda to give it the host's GPU"
+                        );
+                    }
+                    cuda
+                },
                 docker_socket,
                 ssh_agent,
                 forkable: forkable || cuda_fork_pool_size.is_some(),

@@ -425,8 +425,8 @@ pub struct PackRunCmd {
     pub local_bake: bool,
 
     /// Enable CUDA-over-vsock: run a host CUDA server and bridge the guest's
-    /// CUDA client to it. Also enabled automatically when the packed machine
-    /// was created with CUDA, or via `SMOLVM_CUDA=1`.
+    /// CUDA client to it. Also via `SMOLVM_CUDA=1`. A pack made with CUDA only
+    /// asks for it; the bridge opens when you pass this.
     #[arg(long)]
     pub cuda: bool,
 
@@ -722,11 +722,16 @@ impl PackRunCmd {
         let storage_path = runtime_dir.path().join("storage.ext4");
         let vsock_path = runtime_dir.path().join("agent.sock");
 
-        // CUDA-over-vsock: enabled by the packed machine's manifest flag, the
-        // `--cuda` override, or `SMOLVM_CUDA=1`. When on, the parent runs a host
-        // CUDA server on `cuda_sock` and the launcher bridges the guest's vsock
-        // CUDA port to it (the guest's LD_PRELOADed shims connect out).
-        let cuda_enabled = manifest.cuda || self.cuda || self.auto_graph || env_flag("SMOLVM_CUDA");
+        // CUDA-over-vsock: enabled by `--cuda` (or `--auto-graph`) or
+        // `SMOLVM_CUDA=1`. When on, the parent runs a host CUDA server on
+        // `cuda_sock` and the launcher bridges the guest's vsock CUDA port to it
+        // (the guest's LD_PRELOADed shims connect out). The manifest's own flag
+        // is only a request: whoever wrote the pack does not decide that this
+        // host's CUDA service is reachable from its guest.
+        let cuda_enabled = self.cuda || self.auto_graph || env_flag("SMOLVM_CUDA");
+        if manifest.cuda && !cuda_enabled {
+            eprintln!("note: this pack asks for CUDA; pass --cuda to give it the host's GPU");
+        }
         let cuda_sock = runtime_dir.path().join("cuda.sock");
 
         // Compute auto-sized storage before creating the disk so both the

@@ -138,8 +138,21 @@ fn a_pack_turns_on_the_devices_and_network_it_was_made_with() {
     .unwrap();
     assert!(record.network);
     assert_eq!(record.gpu, Some(true));
-    assert!(record.cuda);
+    // The pack only asks for CUDA; the caller grants the host bridge.
+    assert!(!record.cuda);
     assert_eq!(record.user.as_deref(), Some("1000:1000"));
+    let granted = resolve(
+        SpecSource::Pack(&manifest),
+        CreateSpec {
+            cuda: true,
+            ..Default::default()
+        },
+        Caller::Api,
+    )
+    .unwrap()
+    .to_record("m")
+    .unwrap();
+    assert!(granted.cuda);
 }
 
 #[test]
