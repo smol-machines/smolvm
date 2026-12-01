@@ -574,8 +574,15 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
     // Landlock-confined clone can never open the memfd (EACCES → can't boot).
     // Clones therefore skip Landlock; they stay confined by seccomp, the per-VM
     // uid drop, and the cgroup. Goldens and normal VMs are unaffected.
+    //
+    // A machine's own pending restore (a checkpoint restore or a resume, which
+    // the launcher hands over as `<data dir>/portable-checkpoint`) maps no
+    // golden memfd: its RAM is a file in its own directory, a descriptor opened
+    // above, or the store's lazy objects granted below. It is confined like
+    // any boot.
     #[cfg(target_os = "linux")]
-    let is_fork_clone = std::env::var_os("SMOLVM_SNAPSHOT_DIR").is_some();
+    let is_fork_clone = std::env::var_os("SMOLVM_SNAPSHOT_DIR")
+        .is_some_and(|snapshot| !is_own_restore(std::path::Path::new(&snapshot), &config));
 
     // Confine the VMM's filesystem view via Landlock — BEFORE seccomp (whose
     // allowlist omits the landlock_* syscalls) and before libkrun loads. Granted:
@@ -1057,6 +1064,63 @@ fn boot_seed_dirs(chains: &[Vec<PathBuf>]) -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// Whether `snapshot` is this machine's own pending restore directory rather
+/// than a live fork's snapshot, which sits in its golden's data directory.
+#[cfg(target_os = "linux")]
+fn is_own_restore(
+    snapshot: &std::path::Path,
+    config: &crate::agent::boot_config::BootConfig,
+) -> bool {
+    snapshot_is_pending_restore(snapshot, config.storage_disk_path.parent())
+}
+
+/// [`is_own_restore`] for the machine directory `machine`.
+#[cfg(target_os = "linux")]
+fn snapshot_is_pending_restore(
+    snapshot: &std::path::Path,
+    machine: Option<&std::path::Path>,
+) -> bool {
+    machine.is_some_and(|machine| {
+        snapshot.parent() == Some(machine)
+            && snapshot.file_name()
+                == Some(std::ffi::OsStr::new(
+                    crate::portable_checkpoint::INSTALLED_DIR,
+                ))
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod restore_confinement_tests {
+    use super::snapshot_is_pending_restore;
+    use std::path::Path;
+
+    #[test]
+    fn only_a_machines_own_pending_restore_is_not_a_fork_clone() {
+        let machine = Path::new("/state/vms/aaaa");
+        assert!(snapshot_is_pending_restore(
+            &machine.join("portable-checkpoint"),
+            Some(machine)
+        ));
+        // a live fork's snapshot sits in its golden's directory
+        assert!(!snapshot_is_pending_restore(
+            Path::new("/state/vms/golden/fork-snapshots/g1"),
+            Some(machine)
+        ));
+        assert!(!snapshot_is_pending_restore(
+            Path::new("/state/vms/other/portable-checkpoint"),
+            Some(machine)
+        ));
+        assert!(!snapshot_is_pending_restore(
+            &machine.join("portable-checkpoint/inner"),
+            Some(machine)
+        ));
+        assert!(!snapshot_is_pending_restore(
+            &machine.join("portable-checkpoint"),
+            None
+        ));
+    }
 }
 
 /// The stored checkpoint this machine's lazy disks read, by smolvm's own record

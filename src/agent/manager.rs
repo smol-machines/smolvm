@@ -547,6 +547,38 @@ pub(crate) fn sweep_machine_leftovers(name: &str, db: &crate::db::SmolvmDb, dir:
     let _ = (db, dir);
 }
 
+/// When `source` is a node volume (a directory directly under the node's
+/// volumes base), make it and everything in it `uid`'s, mode 0700 at its
+/// root, so only the machine it is attached to can reach it. A volume already
+/// handed to `uid` is left as it is.
+#[cfg(target_os = "linux")]
+fn give_node_volume(source: &Path, uid: u32, gid: u32) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(base) = crate::api::handlers::volumes::volumes_base().canonicalize() else {
+        return Ok(());
+    };
+    let Ok(volume) = source.canonicalize() else {
+        return Ok(());
+    };
+    if volume.parent() != Some(base.as_path()) {
+        return Ok(());
+    }
+    let metadata = std::fs::symlink_metadata(&volume)
+        .map_err(|e| Error::agent("hand node volume to the machine", e.to_string()))?;
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    if metadata.uid() != uid {
+        crate::process::chown_tree_except(&volume, uid, gid, &[])
+            .map_err(|e| Error::agent("hand node volume to the machine", e.to_string()))?;
+    }
+    if metadata.mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| Error::agent("hand node volume to the machine", e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// Hand a machine's `ssh/` (the host's own ssh identity for it) back to this
 /// process's user when an earlier engine gave it to the machine's uid, walked
 /// without following a link and through the held machine directory.
@@ -4546,6 +4578,12 @@ impl AgentManager {
                     ],
                 )
                 .map_err(|e| Error::agent("chown vm data dir for uid drop", e.to_string()))?;
+                // A node volume the machine mounts is the machine's: hand it to
+                // the uid that writes it, private to that uid.
+                #[cfg(target_os = "linux")]
+                for mount in &mounts {
+                    give_node_volume(&mount.source, uid, gid)?;
+                }
                 // An earlier engine handed `ssh/` to the machine's uid too, after
                 // which the host refuses its own keys there: take it back.
                 #[cfg(target_os = "linux")]
