@@ -1277,19 +1277,28 @@ fn image_bakeable(image: Option<&str>) -> bool {
 }
 
 /// Whether a run's registry image must be fetched on the host because the
-/// run's egress policy keeps the guest from pulling it, by the rule
-/// `machine start` applies: a hostname list must name every registry host
-/// the pull talks to, and a CIDR-only list cannot be checked against
-/// hostnames. Without any policy the guest pulls.
-fn run_needs_host_fetch(reference: &str, params: &vm_common::CreateVmParams) -> bool {
-    let has_policy = params.dns_filter_hosts.is_some()
-        || params.allowed_cidrs.is_some()
-        || !params.egress_rules.is_empty();
-    has_policy
-        && !smolvm::registry::hosts_cover_pull(
-            reference,
-            params.dns_filter_hosts.as_deref().unwrap_or(&[]),
-        )
+/// guest cannot reach the registry (no outbound network, or an egress policy
+/// that does not cover every registry host the pull talks to), matching the
+/// rule `machine start` applies in [`smolvm::config::VmRecord::image_needs_host_fetch`].
+fn run_needs_host_fetch(
+    reference: &str,
+    resources: &smolvm::agent::VmResources,
+    params: &vm_common::CreateVmParams,
+) -> bool {
+    let outbound = smolvm::network::plan_launch_network_with(
+        resources,
+        params.dns_filter_hosts.as_deref(),
+        params.port.len(),
+        params.credential_policy.is_some(),
+    )
+    .outbound;
+    !smolvm::network::guest_can_pull_image(
+        reference,
+        outbound,
+        params.dns_filter_hosts.as_deref(),
+        params.allowed_cidrs.as_deref(),
+        &params.egress_rules,
+    )
 }
 
 /// Build the bake's `machine start` argv, forwarding the run's `--proxy` /
@@ -2268,12 +2277,13 @@ impl RunCmd {
             Some(img) => {
                 use smolvm::data::image_source::{classify, resolve, ResolvedImage};
                 match resolve(classify(img))? {
-                    // The guest pulls under the run's own egress policy. When
-                    // that policy does not let it reach the registry, fetch
-                    // the image on the host, as `machine start` does, instead
-                    // of opening the registry's domain to the workload.
+                    // The guest pulls only when its launch plan grants outbound
+                    // access that covers the registry. Otherwise (no `--net`, or
+                    // an egress policy missing a registry host) fetch the image
+                    // on the host, matching `machine start` instead of stalling
+                    // in-guest or opening the registry domain to the workload.
                     ResolvedImage::Registry(reference)
-                        if run_needs_host_fetch(&reference, &params) =>
+                        if run_needs_host_fetch(&reference, &resources, &params) =>
                     {
                         let platform = smolvm::vm::rosetta::image_platform(
                             params.oci_platform.as_deref(),
@@ -4923,6 +4933,113 @@ mod tests {
         assert!(hot.exists(), "the just-baked entry is always kept");
         assert!(cold.exists(), "a touched (recently-used) entry survives");
         assert!(!mid.exists(), "the least-recently-used entry is evicted");
+    }
+
+    fn make_run_fetch_inputs(
+        net: bool,
+        ports: Vec<smolvm::data::network::PortMappingSpec>,
+        dns_filter_hosts: Option<Vec<String>>,
+        allowed_cidrs: Vec<String>,
+    ) -> (
+        smolvm::agent::VmResources,
+        crate::cli::vm_common::CreateVmParams,
+    ) {
+        let mut params = crate::cli::smolfile::build_create_params(
+            "run-fetch-test".to_string(),
+            Some("alpine".to_string()),
+            None,
+            vec!["echo".into(), "hi".into()],
+            None,
+            None,
+            vec![],
+            ports,
+            net,
+            None,
+            None,
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            allowed_cidrs,
+            Default::default(),
+        )
+        .expect("build test CreateVmParams");
+        params.dns_filter_hosts = dns_filter_hosts;
+        let resources = smolvm::agent::VmResources {
+            cpus: params.cpus,
+            memory_mib: params.mem,
+            network: params.net,
+            network_backend: params.network_backend,
+            allowed_cidrs: params.allowed_cidrs.clone(),
+            egress_rules: params.egress_rules.clone(),
+            ..Default::default()
+        };
+        (resources, params)
+    }
+
+    #[test]
+    fn run_without_outbound_network_fetches_registry_image_on_host() {
+        // Offline `machine run --image alpine` (no `--net`) has no outbound
+        // network, so the host must fetch the image instead of letting the
+        // guest stall on DNS retries (especially on platforms without image seeds).
+        let (resources, params) = make_run_fetch_inputs(false, vec![], None, vec![]);
+        assert!(super::run_needs_host_fetch("alpine", &resources, &params));
+
+        // Inbound port forwards alone do not enable outbound egress.
+        let (port_only_res, port_only_params) = make_run_fetch_inputs(
+            false,
+            vec![smolvm::data::network::PortMappingSpec::parse("8080:80").expect("valid port spec")],
+            None,
+            vec![],
+        );
+        assert!(super::run_needs_host_fetch(
+            "alpine",
+            &port_only_res,
+            &port_only_params
+        ));
+
+        // With `--net` and no egress policy, the guest can pull directly.
+        let (net_res, net_params) = make_run_fetch_inputs(true, vec![], None, vec![]);
+        assert!(!super::run_needs_host_fetch(
+            "alpine",
+            &net_res,
+            &net_params
+        ));
+
+        // Allow-list covering Docker Hub lets the guest pull; unrelated host or
+        // CIDR-only allow-list triggers host fetch.
+        let (covered_res, covered_params) = make_run_fetch_inputs(
+            true,
+            vec![],
+            Some(vec!["docker.io".into(), "docker.com".into()]),
+            vec![],
+        );
+        assert!(!super::run_needs_host_fetch(
+            "alpine",
+            &covered_res,
+            &covered_params
+        ));
+
+        let (uncovered_res, uncovered_params) =
+            make_run_fetch_inputs(true, vec![], Some(vec!["example.com".into()]), vec![]);
+        assert!(super::run_needs_host_fetch(
+            "alpine",
+            &uncovered_res,
+            &uncovered_params
+        ));
+
+        let (cidr_res, cidr_params) =
+            make_run_fetch_inputs(true, vec![], None, vec!["1.1.1.1/32".into()]);
+        assert!(super::run_needs_host_fetch(
+            "alpine",
+            &cidr_res,
+            &cidr_params
+        ));
     }
 }
 
