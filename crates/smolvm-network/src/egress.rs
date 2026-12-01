@@ -432,17 +432,26 @@ fn is_floored(ip: IpAddr, mode: FloorMode) -> bool {
         FloorMode::Off => false,
         FloorMode::MetadataOnly => is_link_local(ip),
         FloorMode::MetadataAndLoopback => is_link_local(ip) || is_host_loopback(ip),
-        FloorMode::Strict | FloorMode::Private => match ip {
-            IpAddr::V4(v4) => is_reserved_v4(v4),
-            IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
-                    || v6.is_multicast() // ff00::/8, delivered on the host's LAN
-                    || v6.to_ipv4_mapped().is_some_and(is_reserved_v4)
-            }
-        },
+        FloorMode::Strict => is_reserved(ip),
+        // `--block-private` also keeps the host's own addresses closed: a
+        // public IPv6 address on its LAN interface or a tunnel's global
+        // address reaches the host's services just as loopback does.
+        FloorMode::Private => is_reserved(ip) || crate::host_addresses::host_owns(ip),
+    }
+}
+
+/// Private, internal, link-local, loopback and multicast addresses, v4 or v6.
+fn is_reserved(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_reserved_v4(v4),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+                || v6.is_multicast() // ff00::/8, delivered on the host's LAN
+                || v6.to_ipv4_mapped().is_some_and(is_reserved_v4)
+        }
     }
 }
 
@@ -1755,6 +1764,46 @@ mod tests {
                 assert!(!udp("169.254.169.254:123"));
                 assert!(udp("203.0.113.5:443"));
             }
+        }
+    }
+
+    /// The host's own addresses outside the private classes (a public IPv6
+    /// address, a tunnel's global address) are closed by `--block-private`,
+    /// reopenable like any private range, and left alone without the flag.
+    #[test]
+    fn the_private_floor_covers_the_hosts_own_public_addresses() {
+        // A documentation address stands in for the host's public IPv6, so
+        // the check runs on a host that has none.
+        let own: IpAddr = "2001:db8:feed::7".parse().unwrap();
+        assert!(!is_reserved(own));
+        crate::host_addresses::seed_for_test(&[own]);
+        let open = EgressPolicy::new(None, None);
+        assert!(open.allows_flow(FlowTransport::Tcp, own, Some(22)));
+
+        let blocked = open.clone().with_private_floor(&[]).unwrap();
+        assert!(
+            !blocked.allows_flow(FlowTransport::Tcp, own, Some(22)),
+            "{own}"
+        );
+        assert!(
+            !blocked.allows_flow(FlowTransport::Udp, own, Some(53)),
+            "{own}"
+        );
+        assert!(blocked.private_floor_blocks(own));
+        let public: IpAddr = "203.0.113.5".parse().unwrap();
+        assert!(blocked.allows_flow(FlowTransport::Tcp, public, Some(443)));
+
+        let reopened = open.with_private_floor(&[ipnet_of(own)]).unwrap();
+        assert!(
+            reopened.allows_flow(FlowTransport::Tcp, own, Some(22)),
+            "{own}"
+        );
+    }
+
+    fn ipnet_of(addr: IpAddr) -> String {
+        match addr {
+            IpAddr::V4(v4) => format!("{v4}/32"),
+            IpAddr::V6(v6) => format!("{v6}/128"),
         }
     }
 
