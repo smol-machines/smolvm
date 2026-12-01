@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 /// record shows up as a refusal from the next walk, never as a failure here.
 pub fn record(layer: &Path, backing: &Path) {
     #[cfg(target_os = "linux")]
-    if crate::process::vm_uid_drop_active() {
-        if let Err(error) = imp::record_in(&grants_root(), layer, backing) {
+    if let Some(root) = enforced_grants() {
+        if let Err(error) = imp::record_in(&root, layer, backing) {
             tracing::warn!(
                 layer = %layer.display(),
                 backing = %backing.display(),
@@ -39,16 +39,42 @@ pub fn record(layer: &Path, backing: &Path) {
 /// just written or rebased.
 pub fn record_named(layer: &Path) {
     #[cfg(target_os = "linux")]
-    if crate::process::vm_uid_drop_active() {
+    if let Some(root) = enforced_grants() {
         // One descriptor for the name it reads and the identity it records,
         // never through a link left at the layer's name: a grant is minted
         // for exactly the file whose header was read.
-        if let Err(error) = imp::record_named_in(&grants_root(), layer) {
+        if let Err(error) = imp::record_named_in(&root, layer) {
             tracing::warn!(layer = %layer.display(), %error, "could not record disk backing grant");
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = layer;
+}
+
+/// Carry the grants naming a layer over to `replacement`, a file root wrote and
+/// has just renamed over it (a flatten in place: the same guest bytes in a new
+/// file). Grants are keyed by identity, so without this every layer above it,
+/// the live top and every branch on it, would be refused at its next walk.
+/// `previous` is the replaced layer's metadata, taken before the rename.
+pub fn rebind_backing(previous: &std::fs::Metadata, replacement: &Path) {
+    #[cfg(target_os = "linux")]
+    if let Some(root) = enforced_grants() {
+        match imp::rebind_in(&root, previous, replacement) {
+            Ok(0) => {}
+            Ok(rebound) => tracing::debug!(
+                layer = %replacement.display(),
+                rebound,
+                "disk backing grants moved to a replaced layer"
+            ),
+            Err(error) => tracing::warn!(
+                layer = %replacement.display(),
+                %error,
+                "could not move disk backing grants to a replaced layer"
+            ),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (previous, replacement);
 }
 
 /// The files a walk of one chain admitted, its top included.
@@ -549,6 +575,48 @@ mod imp {
 
     pub(super) fn record_in(root: &Path, layer: &Path, backing: &Path) -> std::io::Result<()> {
         record_file(root, &open_layer(layer)?, layer, backing)
+    }
+
+    /// Point every grant whose backing is the file `previous` described at
+    /// `replacement`, the file now at its path. Matched by identity, so only
+    /// layers root granted the replaced file move, and returns how many did.
+    pub(super) fn rebind_in(
+        root: &Path,
+        previous: &std::fs::Metadata,
+        replacement: &Path,
+    ) -> std::io::Result<usize> {
+        let previous = Identity::of(previous);
+        let file = open_layer(replacement)?;
+        let backing = Identity::of(&file.metadata()?);
+        if backing == previous {
+            return Ok(0);
+        }
+        let backing_path = replacement.canonicalize()?;
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let mut rebound = 0;
+        for entry in entries.flatten() {
+            if entry.file_name().to_str().is_none_or(|name| name.starts_with('.')) {
+                continue;
+            }
+            let Ok(body) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let Ok(mut grant) = serde_json::from_slice::<Grant>(&body) else {
+                continue;
+            };
+            if grant.backing != previous {
+                continue;
+            }
+            grant.backing = backing;
+            grant.backing_path = backing_path.clone();
+            write_grant(root, &grant)?;
+            rebound += 1;
+        }
+        Ok(rebound)
     }
 
     fn record_file(

@@ -1114,6 +1114,9 @@ fn flatten_in_place(
         #[cfg(test)]
         pause_publication_for_qa(gdir, "before-rename");
         std::fs::rename(&partial, target).map_err(|e| compact_err("publish flat layer", e))?;
+        // The layers above name the target by path but hold grants for the
+        // file just replaced: move them to the flattened one.
+        crate::disk_grants::rebind_backing(&meta, target);
         #[cfg(test)]
         pause_publication_for_qa(gdir, "after-rename");
         if let Some(parent) = target.parent() {
@@ -1788,6 +1791,39 @@ mod tests {
             swapped.contains("not a file of the disk chain"),
             "{swapped}"
         );
+    }
+
+    /// A flatten in place renames a new file over a layer the live top and its
+    /// branches name, and their grants recorded the old file: the live chain must
+    /// still be admitted afterwards, or the source is refused its next fork.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_flatten_in_place_keeps_the_layers_above_it_admitted() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        // A uid that owns none of the layers, as a VMM's does not own the
+        // generations root made: every backing must be admitted by its grant.
+        let vmm = u32::MAX - 1;
+        let dir = tempfile::tempdir().unwrap();
+        crate::disk_grants::enforce_on_this_thread(Some(dir.path().join("grants")));
+        let (gdir, live, _) = branched_machine(dir.path(), 20);
+        let before = crate::disk_grants::admit_chain(&live, Some(vmm), "test").map(drop);
+        let (target, root) = flatten_target(&gdir, "storage", &live, COMPACT_AT_DEPTH)
+            .unwrap()
+            .unwrap();
+        let replaced = std::fs::metadata(&target).unwrap();
+        flatten_in_place(&gdir, "storage", &target, root.as_deref(), None).unwrap();
+        let after = crate::disk_grants::admit_chain(&live, Some(vmm), "test").map(drop);
+        crate::disk_grants::enforce_on_this_thread(None);
+
+        before.unwrap();
+        {
+            use std::os::unix::fs::MetadataExt;
+            let flattened = std::fs::metadata(&target).unwrap();
+            assert_ne!(flattened.ino(), replaced.ino(), "the flatten replaced the file");
+        }
+        after.unwrap();
     }
 
     /// A publish flattens with many readers at once: the result must read exactly
