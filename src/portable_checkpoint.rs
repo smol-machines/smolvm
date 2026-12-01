@@ -616,9 +616,12 @@ fn runtime_snapshot_file(
         let me = unsafe { libc::geteuid() };
         let vmm = capture.open()?.metadata()?.uid();
         if meta.nlink() != 1 || !(meta.uid() == me || meta.uid() == vmm) {
-            return Err(std::io::Error::other(
-                "not a file of the machine's own with one name",
-            ));
+            return Err(std::io::Error::other(format!(
+                "{name}: not a file of the machine's own with one name \
+                 (links {}, owner {}, capture directory's owner {vmm})",
+                meta.nlink(),
+                meta.uid()
+            )));
         }
     }
     Ok(file)
