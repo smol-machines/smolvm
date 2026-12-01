@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// One persisted token: the challenge it answers and when it stops being valid.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PersistedToken {
     pub realm: String,
     pub service: Option<String>,
@@ -98,6 +98,14 @@ pub(crate) fn scope_is_pull_only(scope: &str) -> bool {
 
 /// Best-effort write. Pull-only scopes; the caller has already checked that.
 pub(crate) fn save(base_url: &str, identity_fingerprint: &str, entry: &PersistedToken) {
+    // The registry chooses the token and its lifetime. A huge token, or one
+    // set to expire in a century, would sit on disk for good and be read on
+    // every later pull: past the size cap it is not kept at all, and its
+    // stored lifetime is clamped, since bearer tokens live for minutes.
+    let Some(bounded) = bounded(entry, now_unix()) else {
+        return;
+    };
+    let entry = &bounded;
     let Some(path) = entry_path(
         base_url,
         &entry.realm,
@@ -157,6 +165,9 @@ pub(crate) fn load_any(base_url: &str, identity_fingerprint: &str) -> Option<Per
     let mut best: Option<PersistedToken> = None;
     for item in std::fs::read_dir(dir).ok()? {
         let Ok(item) = item else { continue };
+        if !small_enough(&item) {
+            continue;
+        }
         let Ok(body) = std::fs::read(item.path()) else {
             continue;
         };
@@ -188,6 +199,38 @@ pub(crate) fn load_any(base_url: &str, identity_fingerprint: &str) -> Option<Per
     best
 }
 
+/// Largest token kept on disk. Real bearer tokens are a few KiB.
+const MAX_TOKEN_BYTES: usize = 16 * 1024;
+
+/// Longest a stored token is trusted, whatever the registry said.
+const MAX_TOKEN_LIFETIME_SECS: u64 = 24 * 60 * 60;
+
+/// `entry` as it may be stored: `None` past [`MAX_TOKEN_BYTES`], its expiry
+/// clamped to [`MAX_TOKEN_LIFETIME_SECS`] from `now`.
+fn bounded(entry: &PersistedToken, now: u64) -> Option<PersistedToken> {
+    if entry.token.len() > MAX_TOKEN_BYTES {
+        return None;
+    }
+    Some(PersistedToken {
+        expires_at_unix: entry
+            .expires_at_unix
+            .min(now.saturating_add(MAX_TOKEN_LIFETIME_SECS)),
+        ..entry.clone()
+    })
+}
+
+/// Whether a store file is small enough to be a token entry worth reading.
+fn small_enough(item: &std::fs::DirEntry) -> bool {
+    item.metadata()
+        .is_ok_and(|m| m.len() <= (MAX_TOKEN_BYTES as u64) * 2)
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Drop expired files so the directory never grows without bound. Tokens are
 /// minutes-lived, so this keeps the store at a handful of entries.
 fn prune_stale() {
@@ -197,10 +240,13 @@ fn prune_stale() {
     };
     for item in items.flatten() {
         let path = item.path();
-        let stale = std::fs::read(&path)
-            .ok()
-            .and_then(|body| serde_json::from_slice::<PersistedToken>(&body).ok())
-            .is_none_or(|entry| entry.expires_at_instant().is_none());
+        // A file past the cap is junk a registry left (or a stale format): it
+        // is removed without being read.
+        let stale = !small_enough(&item)
+            || std::fs::read(&path)
+                .ok()
+                .and_then(|body| serde_json::from_slice::<PersistedToken>(&body).ok())
+                .is_none_or(|entry| entry.expires_at_instant().is_none());
         if stale {
             let _ = std::fs::remove_file(&path);
         }
@@ -251,6 +297,28 @@ mod tests {
             token: "tok".into(),
             expires_at_unix: now + expires_in,
         }
+    }
+
+    /// A registry chooses the token and its lifetime: an oversized token is
+    /// not kept, and a century-long expiry is clamped to a day.
+    #[test]
+    fn a_huge_or_century_long_token_is_bounded() {
+        let now = now_unix();
+        let mut huge = entry("r", 300);
+        huge.token = "x".repeat(MAX_TOKEN_BYTES + 1);
+        assert!(bounded(&huge, now).is_none());
+
+        let mut forever = entry("r", 300);
+        forever.expires_at_unix = u64::MAX;
+        assert_eq!(
+            bounded(&forever, now).unwrap().expires_at_unix,
+            now + MAX_TOKEN_LIFETIME_SECS
+        );
+        let short = entry("r", 300);
+        assert_eq!(
+            bounded(&short, now).unwrap().expires_at_unix,
+            short.expires_at_unix
+        );
     }
 
     #[test]

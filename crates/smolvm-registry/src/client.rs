@@ -173,6 +173,26 @@ fn is_internal_url(url: &reqwest::Url) -> bool {
 /// private network, and never from HTTPS down to plain HTTP: a registry on a
 /// public address must not turn a pull into a request to the node's own
 /// services.
+/// Most of a registry's error response kept. Enough to say why a request
+/// failed; past it the body is dropped unread, so a registry that answers an
+/// error with an endless body cannot grow the host's memory.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// A registry's error response body, at most [`MAX_ERROR_BODY_BYTES`] of it.
+pub(crate) async fn error_body(mut resp: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = MAX_ERROR_BODY_BYTES - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 fn registry_redirects() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let Some(first) = attempt.previous().first().cloned() else {
@@ -404,7 +424,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
         Ok(())
@@ -444,7 +464,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::ACCEPTED {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -478,7 +498,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::CREATED {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -503,7 +523,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -565,7 +585,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::ACCEPTED {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -598,7 +618,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::CREATED {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -702,7 +722,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::ACCEPTED {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
         let mut location = self.upload_location(&resp)?;
@@ -739,7 +759,7 @@ impl RegistryClient {
             if resp.status() != reqwest::StatusCode::ACCEPTED {
                 return Err(RegistryError::ApiError {
                     status: resp.status().as_u16(),
-                    body: resp.text().await.unwrap_or_default(),
+                    body: error_body(resp).await,
                 });
             }
             location = self.upload_location(&resp)?;
@@ -760,7 +780,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::CREATED {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
         Ok(())
@@ -819,7 +839,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -861,7 +881,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -878,15 +898,30 @@ impl RegistryClient {
                 body: format!("asked for bytes from {start}, registry served {served_start:?}"),
             });
         }
-        let body = resp.bytes().await?;
-        if body.len() as u64 != end - start + 1 {
+        // Read only the bytes asked for: a registry that keeps sending past the
+        // range is refused at the first byte too many, never buffered.
+        let wanted = end - start + 1;
+        let mut resp = resp;
+        let mut body = bytes::BytesMut::with_capacity(wanted.min(64 * 1024 * 1024) as usize);
+        let mut stall = crate::pull::StallGuard::new();
+        while let Some(chunk) = resp.chunk().await? {
+            stall.note(chunk.len(), digest, wanted)?;
+            if body.len() as u64 + chunk.len() as u64 > wanted {
+                return Err(RegistryError::ApiError {
+                    status: 206,
+                    body: format!("registry sent more than the {wanted} bytes asked for"),
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if body.len() as u64 != wanted {
             return Err(RegistryError::DownloadStalled {
                 digest: digest.to_string(),
                 received: body.len() as u64,
-                total: end - start + 1,
+                total: wanted,
             });
         }
-        Ok(Some(body))
+        Ok(Some(body.freeze()))
     }
 
     /// Download a blob as a byte stream from the beginning.
@@ -911,7 +946,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -942,7 +977,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
         Ok(())
@@ -968,7 +1003,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -1061,7 +1096,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -1213,7 +1248,7 @@ impl RegistryClient {
             if !resp.status().is_success() {
                 return Err(RegistryError::ApiError {
                     status: resp.status().as_u16(),
-                    body: resp.text().await.unwrap_or_default(),
+                    body: error_body(resp).await,
                 });
             }
             next = resp
@@ -1251,7 +1286,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -1617,7 +1652,7 @@ impl RegistryClient {
                 message: format!(
                     "token service returned {}: {}",
                     resp.status(),
-                    resp.text().await.unwrap_or_default()
+                    error_body(resp).await
                 ),
             });
         }

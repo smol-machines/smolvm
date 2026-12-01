@@ -342,7 +342,7 @@ pub async fn fetch_image_archive_for_platform(
     }
     let manifest: OciManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| Error::agent("fetch image", format!("parse manifest: {e}")))?;
-    let total = manifest.config.size + manifest.layers.iter().map(|l| l.size).sum::<u64>();
+    let total = declared_total(&manifest);
     let limit = crate::data::image_source::max_archive_bytes();
     if total > limit {
         return Err(Error::config(
@@ -359,14 +359,24 @@ pub async fn fetch_image_archive_for_platform(
     let blobs = std::iter::once(&manifest.config)
         .chain(manifest.layers.iter())
         .filter(|blob| seen.insert(blob.digest.clone()));
-    futures_util::future::try_join_all(
-        blobs.map(|blob| download_blob(&client, &repo, blob, staging.path().join(blob_file(blob)))),
-    )
-    .await?;
+    // A bounded number at a time: the registry writes the manifest, and one
+    // listing thousands of layers it never answers would otherwise open a
+    // connection per layer at once and run serve out of file descriptors.
+    {
+        use futures_util::{StreamExt, TryStreamExt};
+        let downloads: Vec<_> = blobs
+            .map(|blob| download_blob(&client, &repo, blob, staging.path().join(blob_file(blob))))
+            .collect();
+        futures_util::stream::iter(downloads)
+            .buffer_unordered(MAX_CONCURRENT_BLOB_DOWNLOADS)
+            .try_collect::<Vec<_>>()
+            .await?;
+    }
 
     let dir = staging.path().to_path_buf();
     let OciManifest { config, layers, .. } = manifest;
     let mtime = archive_mtime_for(&digest);
+    let fetch_started = std::time::SystemTime::now();
     let local = tokio::task::spawn_blocking(move || -> Result<String> {
         let archive = dir.join("image.tar");
         write_save_archive(&dir, &archive, &config, &layers)?;
@@ -377,8 +387,15 @@ pub async fn fetch_image_archive_for_platform(
                 // The guest keys its flattened copy on the archive's size and
                 // time, so the same image gets the same time on every host: a
                 // checkpoint then restores onto a fresh fetch without a copy.
+                // Only an archive this fetch staged gets it. One already cached
+                // is shared read-only into running machines, and changing its
+                // time (a second manifest for the same layers names a different
+                // time) makes every one of their guests discard and rebuild its
+                // image under a mounted container.
                 if let Some(staged) = crate::data::image_source::archive_file_for_ref(&reference) {
-                    crate::data::image_source::set_archive_mtime(&staged, mtime)?;
+                    if staged_by_this_fetch(&staged, fetch_started) {
+                        crate::data::image_source::set_archive_mtime(&staged, mtime)?;
+                    }
                 }
                 Ok(reference)
             }
@@ -648,8 +665,80 @@ fn repo_for(host: &str, r: &Reference) -> String {
     }
 }
 
+/// Whether `staged` was written by the fetch that started at `started`. A
+/// freshly staged archive has a write time from this fetch; one already cached
+/// carries the canonical time it was given when first staged, a value derived
+/// from a digest and nowhere near the present.
+fn staged_by_this_fetch(staged: &std::path::Path, started: std::time::SystemTime) -> bool {
+    let since = started
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    std::fs::metadata(staged)
+        .and_then(|m| m.modified())
+        .is_ok_and(|written| written >= since)
+}
+
+/// Blobs of one image fetched at once.
+const MAX_CONCURRENT_BLOB_DOWNLOADS: usize = 8;
+
+/// The image's size as its manifest declares it: the config plus every layer.
+/// The sizes are the registry's to declare: summed unchecked, two layers of
+/// 2^63 bytes wrap to 0 and pass the image limit. An overflowing sum is as far
+/// over the limit as a sum can be.
+fn declared_total(manifest: &OciManifest) -> u64 {
+    manifest
+        .layers
+        .iter()
+        .try_fold(manifest.config.size, |sum, layer| {
+            sum.checked_add(layer.size)
+        })
+        .unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
+    /// An archive already cached keeps its time when another fetch resolves
+    /// to it; only one staged now is given the canonical time.
+    #[test]
+    fn only_a_freshly_staged_archive_is_retimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("image.tar");
+        std::fs::write(&archive, b"x").unwrap();
+        let started = std::time::SystemTime::now();
+        assert!(
+            super::staged_by_this_fetch(&archive, started),
+            "just written"
+        );
+        crate::data::image_source::set_archive_mtime(&archive, 1_234_567).unwrap();
+        assert!(
+            !super::staged_by_this_fetch(&archive, std::time::SystemTime::now()),
+            "an archive carrying its canonical time is left alone"
+        );
+    }
+
+    #[test]
+    fn declared_sizes_that_overflow_count_as_the_largest_image() {
+        let manifest = |layers: &[u64]| -> OciManifest {
+            serde_json::from_value(serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                           "digest": format!("sha256:{}", "0".repeat(64)), "size": 37},
+                "layers": layers.iter().map(|size| serde_json::json!({
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": format!("sha256:{}", "1".repeat(64)), "size": size})).collect::<Vec<_>>()
+            }))
+            .unwrap()
+        };
+        assert_eq!(declared_total(&manifest(&[100, 200])), 337);
+        // Two layers of 2^63 wrapped to 0 and passed the 8 GiB check.
+        assert_eq!(declared_total(&manifest(&[1 << 63, 1 << 63])), u64::MAX);
+        assert_eq!(declared_total(&manifest(&[u64::MAX - 36])), u64::MAX);
+        assert!(
+            declared_total(&manifest(&[1 << 63, 1 << 63]))
+                > crate::data::image_source::max_archive_bytes()
+        );
+    }
     use super::*;
 
     fn descriptor(bytes: &[u8]) -> smolvm_registry::OciDescriptor {
