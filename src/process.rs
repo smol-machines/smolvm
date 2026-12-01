@@ -29,15 +29,11 @@ pub type Pid = i32;
 /// process APIs.
 #[cfg(windows)]
 mod win {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
-
-    // `GetExitCodeProcess` writes `STILL_ACTIVE` (= STATUS_PENDING, 0x103) while
-    // the process is running.
-    const STILL_RUNNING: u32 = STILL_ACTIVE as u32;
 
     /// Open a process handle, returning `None` if it cannot be opened.
     fn open(pid: u32, access: u32) -> Option<HANDLE> {
@@ -62,31 +58,30 @@ mod win {
     }
 
     pub fn process_is_alive(pid: u32) -> bool {
-        match open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
-            Some(handle) => {
-                let alive = exit_code(handle)
-                    .map(|c| c == STILL_RUNNING)
-                    .unwrap_or(false);
-                unsafe { CloseHandle(handle) };
-                alive
-            }
-            None => false,
-        }
+        let Some(handle) = open(pid, PROCESS_SYNCHRONIZE) else {
+            return false;
+        };
+        // TerminateProcess is asynchronous. The process object becomes signaled
+        // only after its threads have exited and outstanding I/O has completed.
+        let running = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+        unsafe { CloseHandle(handle) };
+        running
     }
 
     pub fn process_try_wait(pid: u32) -> Option<i32> {
-        let handle = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-        let result = match exit_code(handle) {
-            Some(code) if code == STILL_RUNNING => None,
-            Some(code) => Some(code as i32),
-            None => None,
+        let handle = open(pid, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let result = if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+            exit_code(handle).map(|code| code as i32)
+        } else {
+            None
         };
         unsafe { CloseHandle(handle) };
         result
     }
 
     pub fn process_wait(pid: u32) -> i32 {
-        let Some(handle) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        let Some(handle) = open(pid, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)
+        else {
             return -1;
         };
         // SAFETY: handle is valid; INFINITE blocks until the process exits.
@@ -3100,8 +3095,7 @@ fn linux_stat_has_exited(stat: &str) -> bool {
 
 /// Check if a process is alive (Windows).
 ///
-/// Opens the process with minimal rights and checks its exit code; a process
-/// that is still running reports `STILL_ACTIVE`. Falls back to `false` if the
+/// Polls the process object with SYNCHRONIZE access. Falls back to `false` if the
 /// handle cannot be opened (process gone or access denied).
 #[cfg(windows)]
 pub fn is_alive(pid: Pid) -> bool {
@@ -5661,6 +5655,21 @@ mod tests {
         event.flags = 0;
         event.fflags = 0;
         assert!(!super::mac_process_exit_event(&event));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_exited_process_can_return_still_active_as_its_exit_code() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 259"])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as Pid;
+        // Retain Child's handle so Windows keeps the process object available.
+        assert_eq!(child.wait().unwrap().code(), Some(259));
+        assert!(!is_alive(pid));
+        assert_eq!(try_wait(pid), Some(259));
+        assert_eq!(wait(pid), 259);
     }
 
     #[cfg(unix)]
