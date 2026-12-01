@@ -598,7 +598,7 @@ fn pin_last(path: &Path) -> std::io::Result<crate::nofollow::PinnedDir> {
 /// directory `capture`: never through a link at either, never blocking on a
 /// FIFO, and only a regular file with one name owned by the capture
 /// directory's owner (the VMM's user) or this process's. That owner is the
-/// held directory's own, not [`PinnedDir::owner`]'s: a capture on tmpfs sits
+/// held directory's own, not its parent's: a capture on tmpfs sits
 /// under root's `/dev/shm/smolvm-capture`, not under the machine's directory.
 fn runtime_snapshot_file(
     capture: &crate::nofollow::PinnedDir,
@@ -11248,7 +11248,11 @@ mod tests {
             chown(path, Some(uid), Some(uid)).unwrap();
         }
         let held = pin_last(&capture).unwrap();
-        assert_eq!(held.owner().0, 0, "the capture's parent is root's");
+        {
+            use std::os::unix::fs::MetadataExt;
+            let parent = std::fs::metadata(root_owned.path()).unwrap();
+            assert_eq!(parent.uid(), 0, "the capture's parent is root's");
+        }
         for (name, uid) in [("memory.bin", vmm), ("manifest.bin", other)] {
             std::fs::write(saved.join(name), b"saved").unwrap();
             chown(saved.join(name), Some(uid), Some(uid)).unwrap();
