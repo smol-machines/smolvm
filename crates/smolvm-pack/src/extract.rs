@@ -2360,6 +2360,12 @@ fn max_extract_entries() -> u64 {
         .unwrap_or(DEFAULT)
 }
 
+/// The extraction byte limit ([`max_extract_total_bytes`]), for unpackers
+/// outside this crate that write what an artifact describes.
+pub fn max_extract_bytes() -> u64 {
+    max_extract_total_bytes()
+}
+
 /// Maximum total apparent (header-declared) size `safe_unpack` will extract from
 /// a single archive before erroring (disk-exhaustion / decompression-bomb
 /// guard). Override with `SMOLVM_PACK_MAX_EXTRACT_BYTES`; default 128 GiB —

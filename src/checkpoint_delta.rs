@@ -399,6 +399,7 @@ fn import_with(artifact: &Path, streamed: bool) -> Result<Option<Imported>> {
     let unpacked = staging.path().join("checkpoint");
     smolvm_pack::extract::unpack_checkpoint_history(artifact, &footer, &unpacked)
         .map_err(io("unpack checkpoint"))?;
+    store::check_import_budget(&unpacked).map_err(io("unpack checkpoint"))?;
     #[cfg(unix)]
     own_unpacked_checkpoint(&unpacked).map_err(io("take ownership of checkpoint"))?;
     let base_objects = match &base {
@@ -1045,7 +1046,11 @@ pub fn prepare_restore_with_digest(
             return Err(io("write checkpoint memory")(error));
         }
     }
-    smolvm_pack::extract::mark_extracted(&partial).map_err(io("mark checkpoint extracted"))?;
+    // The tree's paths are the checkpoint's: one may name the marker itself.
+    smolvm_pack::extract::mark_extracted(&partial).map_err(|error| {
+        let _ = std::fs::remove_dir_all(&partial);
+        io("mark checkpoint extracted")(error)
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

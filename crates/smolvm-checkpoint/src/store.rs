@@ -1890,6 +1890,55 @@ pub fn prune(_cache: &Path) -> io::Result<u64> {
     ))
 }
 
+/// Bytes materializing `index` writes: every stored chunk, holes excluded.
+/// Every entry may name the same object, so this can be far more than the
+/// objects a checkpoint file carries.
+fn written_bytes(index: &Index) -> u64 {
+    let chunk = CHUNK_SIZE as u64;
+    index
+        .files
+        .iter()
+        .map(|file| {
+            file.chunks
+                .iter()
+                .enumerate()
+                .filter(|(_, hash)| hash.is_some())
+                .map(|(i, _)| chunk.min(file.size.saturating_sub(i as u64 * chunk)))
+                .sum::<u64>()
+        })
+        .sum()
+}
+
+/// Refuse an index whose materialization would write more than the
+/// extraction limit an artifact's payload is held to.
+fn within_import_budget(index: &Index) -> io::Result<()> {
+    let written = written_bytes(index);
+    let limit = smolvm_pack::extract::max_extract_bytes();
+    if written > limit {
+        return Err(invalid(format!(
+            "checkpoint would write {written} bytes, over the extraction limit of {limit} \
+             (SMOLVM_PACK_MAX_EXTRACT_BYTES)"
+        )));
+    }
+    Ok(())
+}
+
+/// Hold a checkpoint unpacked from a file someone else wrote, its own index
+/// and every retained generation's, to the extraction limit: what restoring
+/// any of them writes is decided by the index, not by the objects carried.
+pub fn check_import_budget(directory: &Path) -> io::Result<()> {
+    within_import_budget(&read_index(directory)?)?;
+    if let Ok(generations) = fs::read_dir(directory.join(GENERATIONS)) {
+        for generation in generations {
+            let index = generation?.path().join(INDEX);
+            if index.is_file() {
+                within_import_budget(&read_index_from(&index)?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_index(index: &Index) -> io::Result<()> {
     if index.version != VERSION || index.chunk_size != CHUNK_SIZE || index.files.len() > 100_000 {
         return Err(invalid("unsupported or oversized checkpoint index"));
@@ -3036,6 +3085,7 @@ fn unpack_streamed_into(
         let target = directory.join(&name);
         let part = target.with_extension("json.part");
         write_entry(&mut entry, &part)?;
+        within_import_budget(&read_index_from(&part)?)?;
         fs::rename(&part, &target)?;
         if name == INDEX {
             let index = read_index(directory)?;
@@ -6145,6 +6195,30 @@ mod tests {
             }
         });
         assert_eq!(fs::read_dir(cache.join("objects")).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn an_index_repeating_one_object_is_held_to_the_extraction_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let saved = root.path().join("saved");
+        capture(&root.path().join("cache"), &saved, b"test");
+        let mut index = read_index(&saved).unwrap();
+        let object = index.files[0].chunks[0].clone().unwrap();
+        // holes are free; a short tail counts its own length
+        index.files[0].size = 3 * CHUNK_SIZE as u64 + 10;
+        index.files[0].chunks = vec![Some(object.clone()), None, None, Some(object.clone())];
+        assert_eq!(written_bytes(&index), CHUNK_SIZE as u64 + 10);
+        within_import_budget(&index).unwrap();
+        // one stored object named for every chunk of a file past the limit
+        let chunks = smolvm_pack::extract::max_extract_bytes() / CHUNK_SIZE as u64 + 1;
+        index.files[0].size = chunks * CHUNK_SIZE as u64;
+        index.files[0].chunks = vec![Some(object); chunks as usize];
+        validate_index(&index).unwrap();
+        let error = within_import_budget(&index).unwrap_err().to_string();
+        assert!(error.contains("extraction limit"), "{error}");
+        // and the same index unpacked from a file is refused
+        fs::write(saved.join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
+        assert!(check_import_budget(&saved).is_err());
     }
 
     #[test]

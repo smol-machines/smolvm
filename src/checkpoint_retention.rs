@@ -545,6 +545,10 @@ fn scan(store: &Path, keep: &Keep) -> io::Result<(Vec<Entry>, Vec<String>)> {
                 .map(str::to_string)
         });
         let path = item.path();
+        // A time past now is not a use: an imported checkpoint.json keeps the
+        // time its file's tar header gave it, which the file's author chose,
+        // and a future one would count as used on every run.
+        let now = SystemTime::now();
         let last_used = [
             modified(&path.join("checkpoint.json")),
             modified(&path),
@@ -552,6 +556,7 @@ fn scan(store: &Path, keep: &Keep) -> io::Result<(Vec<Entry>, Vec<String>)> {
         ]
         .into_iter()
         .flatten()
+        .filter(|time| *time <= now)
         .max()
         .unwrap_or(SystemTime::UNIX_EPOCH);
         entries.push(Entry {
@@ -872,6 +877,26 @@ mod tests {
             .into_iter()
             .map(|index| entries[index].dir.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn a_future_checkpoint_time_does_not_count_as_use() {
+        let store = tempfile::tempdir().unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let dir = published_dir(store.path()).join(format!("{id}.checkpoint"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("checkpoint.json");
+        std::fs::write(&index, b"{}").unwrap();
+        let future = SystemTime::now() + Duration::from_secs(100 * 365 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&index)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        let (entries, _) = scan(store.path(), &Keep::default()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].last_used <= SystemTime::now());
     }
 
     #[test]
