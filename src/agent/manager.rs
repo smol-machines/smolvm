@@ -4302,7 +4302,23 @@ impl AgentManager {
                 })?;
             }
         }
-        let resources_for_config = resources.clone();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut resources_for_config = resources.clone();
+        // The machine's named volumes, attached when the launch began: their
+        // devices go last among the disks, and the guest is told where each
+        // is mounted.
+        #[cfg(unix)]
+        let volume_devices = match self.storage_disk.path().parent() {
+            Some(dir) => crate::mighty_volume::mount_devices(dir)?,
+            None => Vec::new(),
+        };
+        #[cfg(unix)]
+        {
+            resources_for_config.volume_mounts = volume_devices
+                .iter()
+                .map(|(_, target, read_only)| (target.clone(), *read_only))
+                .collect();
+        }
         let extra_disks = {
             let mut __d = features.extra_disks;
             // `--disk` values recorded on the machine, re-attached on every start
@@ -4331,6 +4347,10 @@ impl AgentManager {
                         crate::data::disk::DiskFormat::Raw,
                     ));
                 }
+            }
+            #[cfg(unix)]
+            for (device, _, read_only) in volume_devices {
+                __d.push((device, read_only, crate::data::disk::DiskFormat::Raw));
             }
             __d
         };

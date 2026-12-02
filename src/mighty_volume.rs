@@ -301,8 +301,24 @@ impl StorageVolume {
     /// that is already attached (the machine exited without a stop) is used
     /// as it is.
     pub fn attach(&self) -> Result<PathBuf> {
-        let reply = self
-            .command(format!("attach {} {}", self.name, self.attach_flags.join(" ")).trim_end())?;
+        // The daemon is root's and so is a device it makes. An engine that is
+        // not root asks for the device to be its own, to open it and to give
+        // it a filesystem.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let owner = if uid == 0 {
+            String::new()
+        } else {
+            format!(" --owner {uid}")
+        };
+        let reply = self.command(
+            format!(
+                "attach {} {}{owner}",
+                self.name,
+                self.attach_flags.join(" ")
+            )
+            .trim_end(),
+        )?;
         if !reply.starts_with("ok") && !reply.contains("is already attached") {
             return Err(Error::agent(
                 "storage volume",
@@ -369,6 +385,7 @@ pub fn on_volumes(vm_dir: &Path) -> bool {
     Disk::ALL
         .iter()
         .any(|disk| matches!(StorageVolume::recorded(vm_dir, *disk), Ok(Some(_))))
+        || recorded_mounts(vm_dir).is_ok_and(|mounts| !mounts.is_empty())
 }
 
 /// Refuse an operation that reads a machine's disks as files on this host.
@@ -381,7 +398,7 @@ pub fn refuse_file_operation(vm_dir: &Path, machine: &str, operation: &str) -> R
         return Err(Error::agent_conflict(
             operation.to_string(),
             format!(
-                "machine '{machine}' keeps its disks on mighty volumes, and {operation} is not available for such machines yet"
+                "machine '{machine}' has disks on mighty volumes, and {operation} is not available for such machines yet"
             ),
         ));
     }
@@ -397,7 +414,7 @@ pub fn prepare_for_launch(vm_dir: &Path) -> Result<()> {
             prepare_disk(vm_dir, disk, &volume)?;
         }
     }
-    Ok(())
+    prepare_mounts(vm_dir)
 }
 
 fn prepare_disk(vm_dir: &Path, disk: Disk, volume: &StorageVolume) -> Result<()> {
@@ -436,51 +453,265 @@ fn prepare_disk(vm_dir: &Path, disk: Disk, volume: &StorageVolume) -> Result<()>
     }
     let marker = vm_dir.join(disk.marker());
     if !marker.exists() {
-        // A volume that already holds a filesystem (the machine moved here from
-        // another node) is used as it is; only a blank one is formatted.
-        let blank = std::process::Command::new("blkid")
-            .arg(&device)
-            .output()
-            .map(|out| !out.status.success())
-            .unwrap_or(true);
-        if blank {
-            // The guest mounts a managed disk as whichever filesystem it holds.
-            let (mkfs, args): (&str, &[&str]) = match volume.filesystem {
-                Filesystem::Xfs => ("mkfs.xfs", &["-q", "-f", "-K"]),
-                Filesystem::Ext4 => (
-                    "mkfs.ext4",
-                    &[
-                        "-q",
-                        "-F",
-                        "-E",
-                        "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
-                    ],
-                ),
-            };
-            let made = std::process::Command::new(mkfs)
-                .args(args)
-                .arg(&device)
-                .output()
-                .map_err(|e| {
-                    Error::agent(
-                        "storage volume",
-                        format!("{mkfs} could not run on this host: {e}"),
-                    )
-                })?;
-            if !made.status.success() {
-                return Err(Error::agent(
-                    "storage volume",
-                    format!(
-                        "formatting {}: {}",
-                        device.display(),
-                        String::from_utf8_lossy(&made.stderr).trim()
-                    ),
-                ));
-            }
-        }
+        format_if_blank(&device, volume.filesystem)?;
         std::fs::write(&marker, "1")?;
     }
     Ok(())
+}
+
+/// Give a volume a filesystem if it holds none. A volume that holds one (the
+/// machine moved here from another node, or the volume was used before) is
+/// left as it is. Only a probe that ran and found nothing counts as blank: a
+/// probe that could not run or could not read the device formats nothing.
+fn format_if_blank(device: &Path, filesystem: Filesystem) -> Result<()> {
+    let fail = |what: String| Error::agent("storage volume", what);
+    let probe = std::process::Command::new("blkid")
+        .args(["-p", "-o", "value", "-s", "TYPE"])
+        .arg(device)
+        .output()
+        .map_err(|e| fail(format!("blkid could not run on this host: {e}")))?;
+    match probe.status.code() {
+        Some(0) => return Ok(()),
+        // blkid's own code for "nothing recognised on the device".
+        Some(2) => {}
+        _ => {
+            return Err(fail(format!(
+                "could not tell whether {} holds a filesystem, so it was not formatted: {}",
+                device.display(),
+                String::from_utf8_lossy(&probe.stderr).trim()
+            )))
+        }
+    }
+    // The guest mounts a disk as whichever filesystem it holds.
+    let (mkfs, args): (&str, &[&str]) = match filesystem {
+        Filesystem::Xfs => ("mkfs.xfs", &["-q", "-f", "-K"]),
+        Filesystem::Ext4 => (
+            "mkfs.ext4",
+            &[
+                "-q",
+                "-F",
+                "-E",
+                "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
+            ],
+        ),
+    };
+    let made = std::process::Command::new(mkfs)
+        .args(args)
+        .arg(device)
+        .output()
+        .map_err(|e| fail(format!("{mkfs} could not run on this host: {e}")))?;
+    if !made.status.success() {
+        return Err(fail(format!(
+            "formatting {}: {}",
+            device.display(),
+            String::from_utf8_lossy(&made.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// A volume mounted in the machine at a path: `-v NAME:/path[:ro]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    /// The volume and the daemon that serves it.
+    pub volume: StorageVolume,
+    /// Where the machine sees it.
+    pub target: String,
+    /// Mounted read-only.
+    pub read_only: bool,
+}
+
+/// The file, among a machine's records, that lists its mounted volumes.
+const MOUNTS_FILE: &str = "mounts";
+
+/// Take the named volumes out of `-v` values: `NAME:/path[:ro|rw]`, where NAME
+/// has no `/` in it and is not a directory here (`./NAME` always names a
+/// directory). Returns the other values untouched, and each named volume as
+/// its name, guest path and whether it is read-only.
+pub fn split_specs(specs: &[String]) -> Result<(Vec<String>, Vec<(String, String, bool)>)> {
+    let mut rest = Vec::new();
+    let mut named: Vec<(String, String, bool)> = Vec::new();
+    for spec in specs {
+        let (body, mode) = match spec.rsplit_once(':') {
+            Some((body, mode @ ("ro" | "rw"))) => (body, Some(mode)),
+            _ => (spec.as_str(), None),
+        };
+        let is_name = |name: &str| {
+            !name.is_empty()
+                && !name.starts_with('.')
+                && !name.starts_with('~')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        let Some((name, target)) = body
+            .split_once(':')
+            // One colon only: `s3://bucket:/path` is a remote mount, not a
+            // volume named `s3`.
+            .filter(|(_, target)| !target.contains(':'))
+            .filter(|(name, target)| is_name(name) && target.starts_with('/'))
+            .filter(|(name, _)| !Path::new(name).exists())
+        else {
+            rest.push(spec.clone());
+            continue;
+        };
+        let fail = |what: String| Error::mount("validate volume", what);
+        if cfg!(not(target_os = "linux")) {
+            return Err(fail(format!(
+                "'{name}' is not a directory here, and a named volume needs a Linux host"
+            )));
+        }
+        let plain = target.len() > 1
+            && !target
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | ','))
+            && !target.split('/').any(|part| part == "." || part == "..");
+        if !plain {
+            return Err(fail(format!(
+                "'{target}' is not a path a volume can be mounted at"
+            )));
+        }
+        let target = target.trim_end_matches('/').to_string();
+        if named.iter().any(|(n, t, _)| n == name || *t == target) {
+            return Err(fail(format!(
+                "volume '{name}' or its path {target} is given more than once"
+            )));
+        }
+        named.push((name.to_string(), target, mode == Some("ro")));
+    }
+    Ok((rest, named))
+}
+
+/// Record the volumes the machine in `vm_dir` mounts.
+pub fn record_mounts(vm_dir: &Path, mounts: &[Mount]) -> Result<()> {
+    let text: String = mounts
+        .iter()
+        .map(|m| {
+            format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                m.volume.name,
+                m.volume.daemon_dir.display(),
+                m.volume
+                    .size_gib
+                    .map(|gib| gib.to_string())
+                    .unwrap_or_default(),
+                m.volume.attach_flags.join(" "),
+                m.volume.filesystem.name(),
+                m.target,
+                if m.read_only { "ro" } else { "rw" }
+            )
+        })
+        .collect();
+    std::fs::write(ensure_records_dir(vm_dir)?.join(MOUNTS_FILE), text)?;
+    Ok(())
+}
+
+/// The volumes the machine in `vm_dir` mounts, in the order given.
+pub fn recorded_mounts(vm_dir: &Path) -> Result<Vec<Mount>> {
+    let text = match std::fs::read_to_string(records_dir(vm_dir).join(MOUNTS_FILE)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    text.lines()
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let [name, dir, size, flags, filesystem, target, mode] = fields[..] else {
+                return Err(Error::agent(
+                    "storage volume",
+                    "a machine's record of its volumes is damaged".to_string(),
+                ));
+            };
+            let mut volume = StorageVolume::new(name, Some(Path::new(dir)), size.parse().ok())?
+                .with_filesystem(filesystem.parse()?);
+            volume.attach_flags = flags.split_whitespace().map(str::to_string).collect();
+            Ok(Mount {
+                volume,
+                target: target.to_string(),
+                read_only: mode == "ro",
+            })
+        })
+        .collect()
+}
+
+/// Where it is written which machine has a volume attached: one file a
+/// volume, beside the machines' records.
+fn holder_file(vm_dir: &Path, volume: &str) -> PathBuf {
+    let records = records_dir(vm_dir);
+    records
+        .parent()
+        .unwrap_or(&records)
+        .join(".holders")
+        .join(volume)
+}
+
+/// Take `volume` for the machine in `vm_dir`, or refuse when another machine
+/// on this host has it: a volume has one writer, and two machines given the
+/// same device would each write it as if alone.
+fn hold(vm_dir: &Path, volume: &str) -> Result<()> {
+    let me = vm_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let file = holder_file(vm_dir, volume);
+    if let Ok(holder) = std::fs::read_to_string(&file) {
+        let holder = holder.trim();
+        let theirs = records_dir(vm_dir).with_file_name(holder);
+        if !holder.is_empty() && holder != me && theirs.exists() {
+            return Err(Error::agent_conflict(
+                "attach volume".to_string(),
+                format!(
+                    "volume '{volume}' is mounted by another machine on this host (its data directory is '{holder}'); stop that machine first"
+                ),
+            ));
+        }
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&file, me)?;
+    Ok(())
+}
+
+fn release_hold(vm_dir: &Path, volume: &str) {
+    let me = vm_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let file = holder_file(vm_dir, volume);
+    if std::fs::read_to_string(&file).is_ok_and(|holder| holder.trim() == me) {
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+/// Attach each volume the machine mounts, giving a blank one its filesystem.
+fn prepare_mounts(vm_dir: &Path) -> Result<()> {
+    for mount in recorded_mounts(vm_dir)? {
+        hold(vm_dir, &mount.volume.name)?;
+        // No size: the daemon's own default, which is a limit and not space taken.
+        let size = mount
+            .volume
+            .size_gib
+            .map(|gib| format!("{gib}G"))
+            .unwrap_or_default();
+        mount.volume.ensure(&size)?;
+        let device = mount.volume.attach()?;
+        if !mount.read_only {
+            format_if_blank(&device, mount.volume.filesystem)?;
+        }
+    }
+    Ok(())
+}
+
+/// The devices of the volumes the machine mounts, each with its guest path and
+/// whether it is read-only, in the order they are attached to the machine.
+pub fn mount_devices(vm_dir: &Path) -> Result<Vec<(PathBuf, String, bool)>> {
+    recorded_mounts(vm_dir)?
+        .into_iter()
+        .map(|mount| Ok((mount.volume.device()?, mount.target, mount.read_only)))
+        .collect()
 }
 
 /// Give each volume's device to the uid the machine runs as. The device is
@@ -492,6 +723,14 @@ pub fn hand_device_to(vm_dir: &Path, uid: u32, gid: u32) -> Result<()> {
             continue;
         };
         let device = volume.device()?;
+        std::os::unix::fs::chown(&device, Some(uid), Some(gid)).map_err(|e| {
+            Error::agent(
+                "storage volume",
+                format!("giving {} to the machine's uid: {e}", device.display()),
+            )
+        })?;
+    }
+    for (device, _, _) in mount_devices(vm_dir)? {
         std::os::unix::fs::chown(&device, Some(uid), Some(gid)).map_err(|e| {
             Error::agent(
                 "storage volume",
@@ -518,6 +757,10 @@ pub fn release_after_stop(vm_dir: &Path) {
         if let Ok(Some(volume)) = StorageVolume::recorded(vm_dir, disk) {
             volume.detach();
         }
+    }
+    for mount in recorded_mounts(vm_dir).unwrap_or_default() {
+        mount.volume.detach();
+        release_hold(vm_dir, &mount.volume.name);
     }
 }
 
@@ -548,6 +791,88 @@ pub fn delete_made_volumes(vm_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_volumes_are_told_from_directories_and_other_mounts() {
+        let specs: Vec<String> = [
+            "/tmp:/data",
+            "./db:/data",
+            "s3://bucket/p:/s3",
+            "/var/lib/docker",
+            "no-such-dir-here:/x/y/",
+            "second.vol:/ro:ro",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if cfg!(target_os = "linux") {
+            let (rest, named) = split_specs(&specs).unwrap();
+            assert_eq!(rest, specs[..4]);
+            assert_eq!(
+                named,
+                vec![
+                    ("no-such-dir-here".to_string(), "/x/y".to_string(), false),
+                    ("second.vol".to_string(), "/ro".to_string(), true),
+                ]
+            );
+            for bad in ["a:/", "a:/x/../y", "a:/p,q"] {
+                assert!(split_specs(&[bad.to_string()]).is_err(), "{bad}");
+            }
+            let twice = ["a:/x".to_string(), "a:/y".to_string()];
+            assert!(split_specs(&twice).is_err());
+        } else {
+            assert!(split_specs(&specs).is_err(), "a named volume needs Linux");
+            assert_eq!(split_specs(&specs[..4]).unwrap().0, specs[..4]);
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_a_directory_here_stays_a_directory() {
+        // The crate's own `src` directory: `-v src:/app` meant it before
+        // volumes had names, and still does.
+        let spec = vec!["src:/app".to_string()];
+        let (rest, named) = split_specs(&spec).unwrap();
+        assert_eq!(rest, spec);
+        assert!(named.is_empty());
+    }
+
+    #[test]
+    fn mounts_read_back_and_a_volume_has_one_machine_at_a_time() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            root.path().join("machines").join("a"),
+            root.path().join("machines").join("b"),
+        );
+        let mount = |name: &str, target: &str, read_only| Mount {
+            volume: StorageVolume::new(name, None, Some(50))
+                .unwrap()
+                .with_filesystem(Filesystem::Ext4),
+            target: target.to_string(),
+            read_only,
+        };
+        let mounts = vec![mount("db", "/data", false), mount("ref", "/ref", true)];
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir).unwrap();
+            record_mounts(dir, &mounts).unwrap();
+        }
+        assert_eq!(recorded_mounts(&a).unwrap(), mounts);
+        assert!(on_volumes(&a));
+        assert!(recorded_mounts(&root.path().join("machines").join("c"))
+            .unwrap()
+            .is_empty());
+
+        hold(&a, "db").unwrap();
+        hold(&a, "db").unwrap();
+        let refused = hold(&b, "db").unwrap_err().to_string();
+        assert!(refused.contains("stop that machine first"), "{refused}");
+        release_hold(&b, "db");
+        assert!(hold(&b, "db").is_err(), "only the holder lets go");
+        release_hold(&a, "db");
+        hold(&b, "db").unwrap();
+        // A machine that is gone holds nothing.
+        forget(&b);
+        hold(&a, "db").unwrap();
+    }
 
     #[test]
     fn a_volume_is_xfs_unless_told_and_its_filesystem_is_recorded() {

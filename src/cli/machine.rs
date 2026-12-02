@@ -2249,6 +2249,7 @@ impl RunCmd {
             disks: params.disks.clone(),
             cache_disk: params.cache_disk.clone(),
             disk_volumes: disk_volumes.clone(),
+            volume_mounts: Vec::new(),
             block_private: params.block_private.clone(),
         };
         // This launch also allows what the `--allow-host` names resolve to now,
@@ -5486,10 +5487,16 @@ pub struct CreateCmd {
     /// A container path alone (`-v /var/lib/docker`) is a directory on the
     /// machine's own disk instead of its overlay root, which nested container
     /// runtimes need; it persists across stop and start.
+    /// A name before the colon (`-v db:/data[:ro]`) is a named volume: a disk
+    /// kept in an object store by this host's volume daemon, made the first
+    /// time it is used, that outlives the machine and can be mounted on any
+    /// host that reaches the same store. One machine has it at a time. A
+    /// directory of that name here is still a directory; write `./db` to be
+    /// sure of one. Linux hosts only.
     #[arg(
         short = 'v',
         long = "volume",
-        value_name = "HOST|REMOTE:GUEST[:ro|rw|staged]"
+        value_name = "HOST|REMOTE|NAME:GUEST[:ro|rw|staged]"
     )]
     pub volume: Vec<String>,
 
@@ -5879,6 +5886,11 @@ impl CreateCmd {
             .chain(std::mem::take(&mut self.env))
             .collect();
         self.volume.extend(host.volumes);
+        // `-v NAME:/path`: a named volume, mounted in the machine from a disk
+        // the host's volume daemon serves. The rest are host directories,
+        // remote mounts and paths on the machine's own disk, as before.
+        let (other_volumes, named_volumes) = smolvm::mighty_volume::split_specs(&self.volume)?;
+        self.volume = other_volumes;
         self.net |= self.use_host_proxy;
         // Everything after `--` is the workload, so machine options written
         // there are handed to the guest command and quietly do not configure the
@@ -5966,7 +5978,9 @@ impl CreateCmd {
         // unless the engine was chosen, such a machine gets the queued one.
         #[cfg(unix)]
         if self.block_io.is_none()
-            && (self.storage_volume.is_some() || self.overlay_volume.is_some())
+            && (self.storage_volume.is_some()
+                || self.overlay_volume.is_some()
+                || !named_volumes.is_empty())
         {
             record.block_io = smolvm::data::resources::BlockIoEngine::Async;
         }
@@ -6009,15 +6023,48 @@ impl CreateCmd {
                 ));
             }
         }
+        #[cfg(unix)]
+        let volume_mounts = named_volumes
+            .into_iter()
+            .map(|(volume, target, read_only)| {
+                if disk_volumes.iter().any(|(_, disk)| disk.name == volume) {
+                    return Err(smolvm::Error::config(
+                        "storage volume",
+                        format!("volume '{volume}' is one of the machine's own disks and cannot also be mounted in it"),
+                    ));
+                }
+                let volume = smolvm::mighty_volume::StorageVolume::new(
+                    &volume,
+                    self.volume_daemon.as_deref(),
+                    None,
+                )?
+                .with_attach_flags(
+                    self.volume_data_key_file.as_deref(),
+                    self.volume_iops_cap,
+                    self.volume_mbps_cap,
+                )?
+                .with_filesystem(self.volume_fs.parse()?);
+                Ok(smolvm::mighty_volume::Mount {
+                    volume,
+                    target,
+                    read_only,
+                })
+            })
+            .collect::<smolvm::Result<Vec<_>>>()?;
+        #[cfg(not(unix))]
+        let _ = named_volumes;
         let reservation = vm_common::CreateVmReservation::reserve(&name)?;
         // Written before the machine is published, so its first launch already
         // finds its storage on the volume and never makes a local disk.
         #[cfg(unix)]
-        if !disk_volumes.is_empty() {
+        if !disk_volumes.is_empty() || !volume_mounts.is_empty() {
             let dir = smolvm::agent::vm_data_dir(&name);
             std::fs::create_dir_all(&dir)?;
             for (disk, volume) in &disk_volumes {
                 volume.record(&dir, *disk)?;
+            }
+            if !volume_mounts.is_empty() {
+                smolvm::mighty_volume::record_mounts(&dir, &volume_mounts)?;
             }
         }
         reservation.commit(&record)?;

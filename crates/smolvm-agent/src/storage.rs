@@ -653,6 +653,18 @@ pub fn init_volume_mounts() -> &'static [(String, String, bool)] {
             }
             mounts.push(volume);
         }
+        // Named volumes: disks the host attached, each mounted at its path.
+        // One that cannot be mounted fails the machine's mounts as a host
+        // directory that cannot be mounted does: a workload must not write
+        // what it meant for a volume into the machine's own disk.
+        match mount_volume_disks() {
+            Ok(volumes) => mounts.extend(volumes),
+            Err(error) => {
+                BOOT_VOLUME_MOUNTS_FAILED.store(true, std::sync::atomic::Ordering::Release);
+                warn!(error = %error, "a volume could not be mounted");
+                return mounts;
+            }
+        }
 
         // Mount using existing logic with empty rootfs prefix so bind mounts
         // go to absolute guest paths (e.g., "/data"), visible to VmExec.
@@ -665,6 +677,115 @@ pub fn init_volume_mounts() -> &'static [(String, String, bool)] {
 
         mounts
     })
+}
+
+/// The staging tag a named volume's filesystem is mounted under, followed by
+/// its place among the machine's volumes.
+const VOLUME_DISK_TAG_PREFIX: &str = "smolvm_volume";
+
+/// The named volumes the host attached, from `SMOLVM_VOLUME_DISKS`: each a
+/// virtio disk, the guest path it is mounted at and whether it is read-only.
+/// `None` when the value is not one the host writes.
+fn parse_volume_disks_env(value: &str) -> Option<Vec<(String, String, bool)>> {
+    value
+        .split(',')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (entry, read_only) = match entry.strip_suffix(":ro") {
+                Some(entry) => (entry, true),
+                None => (entry, false),
+            };
+            let (device, target) = entry.split_once(':')?;
+            let letter = device.strip_prefix("/dev/vd")?;
+            let known = letter.len() == 1 && letter.bytes().all(|b| b.is_ascii_lowercase());
+            let plain = target.starts_with('/')
+                && target.len() > 1
+                && !target.contains(':')
+                && !target.split('/').any(|part| part == "." || part == "..");
+            (known && plain).then(|| (device.to_string(), target.to_string(), read_only))
+        })
+        .collect()
+}
+
+/// Mount each named volume at a staging path, as the filesystem it holds, and
+/// return its boot mount. The host gave a blank volume its filesystem before
+/// it attached it, so nothing is formatted here: a disk that holds none, or
+/// one that will not mount, is an error and is left as it is.
+#[cfg(target_os = "linux")]
+fn mount_volume_disks() -> std::io::Result<Vec<(String, String, bool)>> {
+    let Ok(value) = std::env::var(guest_env::VOLUME_DISKS) else {
+        return Ok(Vec::new());
+    };
+    let volumes = parse_volume_disks_env(&value).ok_or_else(|| {
+        std::io::Error::other(format!(
+            "{} is not understood: {value}",
+            guest_env::VOLUME_DISKS
+        ))
+    })?;
+    let mut mounts = Vec::new();
+    for (index, (device, target, read_only)) in volumes.into_iter().enumerate() {
+        let tag = format!("{VOLUME_DISK_TAG_PREFIX}{index}");
+        let staging = Path::new(paths::VIRTIOFS_MOUNT_ROOT).join(&tag);
+        if !is_mountpoint(&staging) {
+            std::fs::create_dir_all(&staging)?;
+            let path = std::ffi::CString::new(device.as_bytes())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            if !Path::new(&device).exists() {
+                // virtio-blk is major 253, sixteen minors per disk.
+                let disk = u32::from(device.as_bytes()[device.len() - 1] - b'a');
+                // SAFETY: a block device node for a disk the host attached.
+                unsafe {
+                    libc::mknod(
+                        path.as_ptr(),
+                        libc::S_IFBLK | 0o660,
+                        libc::makedev(253, disk * 16),
+                    );
+                }
+            }
+            let fstype = if crate::holds_xfs(&device)? {
+                "xfs"
+            } else if has_ext_superblock(Path::new(&device))? {
+                "ext4"
+            } else {
+                return Err(std::io::Error::other(format!(
+                    "the volume at {target} ({device}) holds no filesystem this machine can mount"
+                )));
+            };
+            let to_c = |text: &[u8]| {
+                std::ffi::CString::new(text)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+            };
+            let (mount_point, fstype_c) = (
+                to_c(staging.as_os_str().as_encoded_bytes())?,
+                to_c(fstype.as_bytes())?,
+            );
+            let flags = libc::MS_NOATIME | if read_only { libc::MS_RDONLY } else { 0 };
+            // SAFETY: valid NUL-terminated strings, and no mount data.
+            let rc = unsafe {
+                libc::mount(
+                    path.as_ptr(),
+                    mount_point.as_ptr(),
+                    fstype_c.as_ptr(),
+                    flags,
+                    std::ptr::null(),
+                )
+            };
+            if rc != 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(std::io::Error::other(format!(
+                    "the volume at {target} ({device}, {fstype}) did not mount: {error}"
+                )));
+            }
+            info!(device = %device, guest_path = %target, fstype, read_only, "volume mounted");
+        }
+        mounts.push((tag, target, read_only));
+    }
+    Ok(mounts)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_volume_disks() -> std::io::Result<Vec<(String, String, bool)>> {
+    Ok(Vec::new())
 }
 
 /// The staging tag the cache disk's filesystem is mounted under, beside the
@@ -7404,6 +7525,29 @@ mod tests {
         let layout = temp.path().join(".pull-layout-test");
         assert!(failed_pull(&layout).is_err());
         assert!(!layout.exists());
+    }
+
+    #[test]
+    fn volume_disks_env_names_virtio_disks_and_absolute_paths() {
+        assert_eq!(
+            super::parse_volume_disks_env("/dev/vdc:/data,/dev/vdd:/ref/x:ro"),
+            Some(vec![
+                ("/dev/vdc".to_string(), "/data".to_string(), false),
+                ("/dev/vdd".to_string(), "/ref/x".to_string(), true),
+            ])
+        );
+        assert_eq!(super::parse_volume_disks_env(""), Some(Vec::new()));
+        for bad in [
+            "/dev/sda:/data",
+            "/dev/vdc1:/data",
+            "/dev/vdc:data",
+            "/dev/vdc:/",
+            "/dev/vdc:/a/../b",
+            "/dev/vdc",
+            "/dev/vdc:/data,junk",
+        ] {
+            assert_eq!(super::parse_volume_disks_env(bad), None, "{bad}");
+        }
     }
 
     #[test]

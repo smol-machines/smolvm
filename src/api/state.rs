@@ -1927,6 +1927,7 @@ pub fn resource_spec_to_vm_resources(spec: &ResourceSpec, network: bool) -> VmRe
         disks: Vec::new(),
         cache_disk: None,
         disk_volumes: spec.disk_volumes.clone(),
+        volume_mounts: Vec::new(),
         block_private: None,
         allowed_cidrs: spec.allowed_cidrs.clone(),
         egress_rules: spec.egress_rules.clone(),

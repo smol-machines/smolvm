@@ -704,6 +704,7 @@ impl ExportVm {
                 disks: Vec::new(),
                 cache_disk: None,
                 disk_volumes: Vec::new(),
+                volume_mounts: Vec::new(),
                 block_private: None,
                 allowed_cidrs: None,
                 egress_rules: Vec::new(),

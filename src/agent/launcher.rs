@@ -1934,6 +1934,39 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             tracing::debug!(disk = i, path = %disk_path.display(), read_only, "added extra disk");
         }
 
+        // The named volumes are the last of the extra disks. Disks get their
+        // letters in the order attached: storage, the overlay and the cache
+        // disk when there is one, then the extra disks.
+        let mut volume_disks_env = None;
+        if !resources.volume_mounts.is_empty() {
+            let before = 1
+                + usize::from(disks.overlay.is_some())
+                + usize::from(cache_disk_env.is_some())
+                + extra_disks
+                    .len()
+                    .saturating_sub(resources.volume_mounts.len());
+            if before + resources.volume_mounts.len() > 26 {
+                krun_free_ctx(ctx);
+                return Err(Error::agent(
+                    "add volume disks",
+                    "more disks than there are device letters",
+                ));
+            }
+            let entries: Vec<String> = resources
+                .volume_mounts
+                .iter()
+                .enumerate()
+                .map(|(i, (target, read_only))| {
+                    format!(
+                        "/dev/vd{}:{target}{}",
+                        char::from(b'a' + (before + i) as u8),
+                        if *read_only { ":ro" } else { "" }
+                    )
+                })
+                .collect();
+            volume_disks_env = Some(format!("{}={}", guest_env::VOLUME_DISKS, entries.join(",")));
+        }
+
         // Add vsock port for control channel (critical - host-guest communication)
         if let Err(e) = super::launcher_dynamic::check_socket_path_len(vsock_socket) {
             krun_free_ctx(ctx);
@@ -2662,6 +2695,9 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         }
 
         if let Some(env) = &cache_disk_env {
+            env_strings.push(cstr(env));
+        }
+        if let Some(env) = &volume_disks_env {
             env_strings.push(cstr(env));
         }
         if !resources.disk_volumes.is_empty() {
