@@ -156,14 +156,18 @@ impl StorageVolume {
             if !key.is_absolute() || text.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err(Error::config(
                     "storage volume",
-                    format!("the data key file must be an absolute path without spaces, not '{text}'"),
+                    format!(
+                        "the data key file must be an absolute path without spaces, not '{text}'"
+                    ),
                 ));
             }
-            self.attach_flags.extend(["--data-key-file".to_string(), text.into_owned()]);
+            self.attach_flags
+                .extend(["--data-key-file".to_string(), text.into_owned()]);
         }
         for (flag, value) in [("--iops-cap", iops), ("--mbps-cap", mbps)] {
             if let Some(value) = value.filter(|v| *v > 0) {
-                self.attach_flags.extend([flag.to_string(), value.to_string()]);
+                self.attach_flags
+                    .extend([flag.to_string(), value.to_string()]);
             }
         }
         Ok(self)
@@ -242,9 +246,8 @@ impl StorageVolume {
     /// that is already attached (the machine exited without a stop) is used
     /// as it is.
     pub fn attach(&self) -> Result<PathBuf> {
-        let reply = self.command(
-            format!("attach {} {}", self.name, self.attach_flags.join(" ")).trim_end(),
-        )?;
+        let reply = self
+            .command(format!("attach {} {}", self.name, self.attach_flags.join(" ")).trim_end())?;
         if !reply.starts_with("ok") && !reply.contains("is already attached") {
             return Err(Error::agent(
                 "storage volume",
@@ -504,11 +507,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let volume = StorageVolume::new("keyed", None, Some(10))
             .unwrap()
-            .with_attach_flags(Some(Path::new("/etc/mighty/tenant.key")), Some(5000), Some(0))
+            .with_attach_flags(
+                Some(Path::new("/etc/mighty/tenant.key")),
+                Some(5000),
+                Some(0),
+            )
             .unwrap();
         assert_eq!(
             volume.attach_flags,
-            ["--data-key-file", "/etc/mighty/tenant.key", "--iops-cap", "5000"]
+            [
+                "--data-key-file",
+                "/etc/mighty/tenant.key",
+                "--iops-cap",
+                "5000"
+            ]
         );
         for bad in ["relative.key", "/has space/key", "/new\nline"] {
             assert!(
@@ -521,7 +533,10 @@ mod tests {
         }
         // The record is kept under the cache directory, not the machine's own.
         if volume.record(&dir, Disk::Storage).is_ok() {
-            assert_eq!(StorageVolume::recorded(&dir, Disk::Storage).unwrap(), Some(volume));
+            assert_eq!(
+                StorageVolume::recorded(&dir, Disk::Storage).unwrap(),
+                Some(volume)
+            );
             forget(&dir);
         }
     }

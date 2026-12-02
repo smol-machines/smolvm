@@ -116,6 +116,8 @@ pub mod lazy_disk;
 pub mod log_rotation;
 /// One machine description, resolved the same way by every creation path.
 pub mod machine_spec;
+#[cfg(unix)]
+pub mod mighty_volume;
 pub mod network;
 pub(crate) mod nofollow;
 /// Shared from-VM pack export used by every `pack create --from-vm` front-end.
@@ -130,8 +132,6 @@ pub mod registry;
 pub mod remote_volume;
 pub mod secrets;
 pub mod settings;
-#[cfg(unix)]
-pub mod mighty_volume;
 pub mod smolfile;
 /// Guest-local staged mount synchronization.
 pub mod staged_mount;
