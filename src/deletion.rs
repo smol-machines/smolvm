@@ -118,9 +118,9 @@ pub(crate) fn remove_owned_data_and_record(
     #[cfg(unix)]
     {
         // A machine that was created and never stopped still holds its devices.
-        crate::smol_volume::release_after_stop(runtime);
-        crate::smol_volume::delete_made_volumes(runtime);
-        crate::smol_volume::forget(runtime);
+        crate::mighty_volume::release_after_stop(runtime);
+        crate::mighty_volume::delete_made_volumes(runtime);
+        crate::mighty_volume::forget(runtime);
     }
     remove_data_dir(name, runtime)?;
     crate::credentials::remove_bindings_lock(runtime);

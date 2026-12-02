@@ -140,7 +140,7 @@ pub fn collect_from_vm_assets(
 
     let vm_dir = vm_data_dir(vm_name);
     #[cfg(unix)]
-    crate::smol_volume::refuse_file_operation(&vm_dir, vm_name, "packing")?;
+    crate::mighty_volume::refuse_file_operation(&vm_dir, vm_name, "packing")?;
     #[cfg(unix)]
     crate::lazy_disk::settle(&vm_dir)?;
     let (overlay_disk, overlay_fmt) = resolve_disk_image(&vm_dir, OVERLAY_DISK_FILENAME);

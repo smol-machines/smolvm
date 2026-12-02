@@ -4707,11 +4707,11 @@ pub fn validate_capture_profile(vm: &VmRecord, host_mounts: bool) -> Result<()> 
     if !vm.secret_refs.is_empty() {
         unsupported.push("host secret references");
     }
-    // A checkpoint copies the machine's disk files; a disk on a smol volume
+    // A checkpoint copies the machine's disk files; a disk on a mighty volume
     // is a device over a store, to be captured there as a snapshot.
     #[cfg(unix)]
-    if crate::smol_volume::on_volumes(&crate::agent::vm_data_dir(&vm.name)) {
-        unsupported.push("disks on smol volumes");
+    if crate::mighty_volume::on_volumes(&crate::agent::vm_data_dir(&vm.name)) {
+        unsupported.push("disks on mighty volumes");
     }
     // A `.smolmachine` source is recorded in the checkpoint and attached again
     // on restore, and so is a registry image the host fetched for a machine

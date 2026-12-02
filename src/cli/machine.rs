@@ -5414,7 +5414,7 @@ pub struct CreateCmd {
     #[arg(long = "disk", value_name = "PATH[:ro]")]
     pub disk: Vec<String>,
 
-    /// Keep the machine's storage disk on a smol volume instead of a file on
+    /// Keep the machine's storage disk on a mighty volume instead of a file on
     /// this host: the disk can be far larger than the host, and the machine
     /// can start on a host that has never held it. NAME is a volume of the
     /// host's volume daemon, made at the machine's first start if it does
@@ -5423,7 +5423,7 @@ pub struct CreateCmd {
     pub storage_volume: Option<String>,
 
     /// Keep the machine's root overlay disk (what it installs and changes
-    /// outside /workspace) on a smol volume. With --storage-volume as well,
+    /// outside /workspace) on a mighty volume. With --storage-volume as well,
     /// nothing of the machine's disks stays on this host. Fixed at creation.
     #[arg(long = "overlay-volume", value_name = "NAME")]
     pub overlay_volume: Option<String>,
@@ -5963,12 +5963,12 @@ impl CreateCmd {
         let disk_volumes = [
             // The sizes the machine was resolved with (flags over a Smolfile).
             (
-                smolvm::smol_volume::Disk::Storage,
+                smolvm::mighty_volume::Disk::Storage,
                 &self.storage_volume,
                 record.storage_gb,
             ),
             (
-                smolvm::smol_volume::Disk::Overlay,
+                smolvm::mighty_volume::Disk::Overlay,
                 &self.overlay_volume,
                 record.overlay_gb,
             ),
@@ -5976,7 +5976,7 @@ impl CreateCmd {
         .into_iter()
         .filter_map(|(disk, volume, gib)| volume.as_deref().map(|volume| (disk, volume, gib)))
         .map(|(disk, volume, gib)| {
-            smolvm::smol_volume::StorageVolume::new(volume, self.volume_daemon.as_deref(), gib)
+            smolvm::mighty_volume::StorageVolume::new(volume, self.volume_daemon.as_deref(), gib)
                 .and_then(|volume| {
                     volume.with_attach_flags(
                         self.volume_data_key_file.as_deref(),

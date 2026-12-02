@@ -2500,14 +2500,14 @@ impl AgentManager {
         creation: &crate::db::VmCreationLease,
         storage_gb: Option<u64>,
         overlay_gb: Option<u64>,
-        #[cfg(unix)] storage_volume: Option<&crate::smol_volume::StorageVolume>,
+        #[cfg(unix)] storage_volume: Option<&crate::mighty_volume::StorageVolume>,
     ) -> Result<Self> {
         creation.prepare_directory()?;
         #[cfg(unix)]
         if let Some(volume) = storage_volume {
             volume.record(
                 &vm_data_dir(creation.name()),
-                crate::smol_volume::Disk::Storage,
+                crate::mighty_volume::Disk::Storage,
             )?;
         }
         Self::open_with_creation(
@@ -2549,13 +2549,13 @@ impl AgentManager {
             DiskAccess::Observe => None,
         };
         let storage_dir = vm_data_dir(&name);
-        // A machine whose storage disk is a smol volume: attach it and point
+        // A machine whose storage disk is a mighty volume: attach it and point
         // the storage path at its device before anything resolves that path.
         // While the machine is stopped the volume is detached and the path
         // leads nowhere.
         #[cfg(unix)]
         if matches!(access, DiskAccess::Launch { .. }) {
-            crate::smol_volume::prepare_for_launch(&storage_dir)?;
+            crate::mighty_volume::prepare_for_launch(&storage_dir)?;
         }
         let (storage_path, storage_format) =
             resolve_disk_image(&storage_dir, crate::storage::STORAGE_DISK_FILENAME);
@@ -4626,7 +4626,7 @@ impl AgentManager {
                 // The ownership change above reaches the storage link, not a
                 // volume's device behind it.
                 #[cfg(unix)]
-                crate::smol_volume::hand_device_to(d, uid, gid)?;
+                crate::mighty_volume::hand_device_to(d, uid, gid)?;
                 #[cfg(target_os = "linux")]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -5870,7 +5870,7 @@ impl AgentManager {
     fn release_storage_volume(&self) {
         #[cfg(unix)]
         if let Some(dir) = self.storage_disk.path().parent() {
-            crate::smol_volume::release_after_stop(dir);
+            crate::mighty_volume::release_after_stop(dir);
         }
     }
 

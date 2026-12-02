@@ -1,7 +1,7 @@
-//! A machine's disks on smol volumes.
+//! A machine's disks on mighty volumes.
 //!
-//! A smol volume is a block device served by the node's volume daemon
-//! (`smolvold`), with its data in an object store and only a cache on the
+//! A mighty volume is a block device served by the node's volume daemon
+//! (`mighty node`), with its data in an object store and only a cache on the
 //! node. A machine created with `--storage-volume NAME` keeps its storage
 //! disk there instead of in a file in its data directory, and one created
 //! with `--overlay-volume NAME` its root overlay disk: a disk can be far
@@ -98,7 +98,7 @@ fn ensure_records_dir(vm_dir: &Path) -> Result<PathBuf> {
 /// The volume daemon's directory by default: its control socket, each
 /// volume's device record, and the volumes' local data (unsent writes and
 /// cache). It must be on a real disk, which is why it is not under /run.
-pub const DEFAULT_DAEMON_DIR: &str = "/var/lib/smolvol";
+pub const DEFAULT_DAEMON_DIR: &str = "/var/lib/mighty";
 
 /// Which volume holds a machine's storage disk, and the daemon that serves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,7 +323,7 @@ pub fn refuse_file_operation(vm_dir: &Path, machine: &str, operation: &str) -> R
         return Err(Error::agent_conflict(
             operation.to_string(),
             format!(
-                "machine '{machine}' keeps its disks on smol volumes, and {operation} is not available for such machines yet"
+                "machine '{machine}' keeps its disks on mighty volumes, and {operation} is not available for such machines yet"
             ),
         ));
     }
@@ -504,11 +504,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let volume = StorageVolume::new("keyed", None, Some(10))
             .unwrap()
-            .with_attach_flags(Some(Path::new("/etc/smolvol/tenant.key")), Some(5000), Some(0))
+            .with_attach_flags(Some(Path::new("/etc/mighty/tenant.key")), Some(5000), Some(0))
             .unwrap();
         assert_eq!(
             volume.attach_flags,
-            ["--data-key-file", "/etc/smolvol/tenant.key", "--iops-cap", "5000"]
+            ["--data-key-file", "/etc/mighty/tenant.key", "--iops-cap", "5000"]
         );
         for bad in ["relative.key", "/has space/key", "/new\nline"] {
             assert!(
@@ -544,7 +544,7 @@ mod tests {
         // cannot name another machine's volume as its own disk.
         std::fs::write(
             dir.join("overlay.volume"),
-            "someone-elses\n/var/lib/smolvol\n\n",
+            "someone-elses\n/var/lib/mighty\n\n",
         )
         .unwrap();
         assert_eq!(StorageVolume::recorded(&dir, Disk::Overlay).unwrap(), None);

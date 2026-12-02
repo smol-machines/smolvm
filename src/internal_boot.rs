@@ -656,7 +656,7 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
                 read_write.push(parent.to_path_buf());
             }
         }
-        // A disk on a smol volume is a link in the machine's directory to a
+        // A disk on a mighty volume is a link in the machine's directory to a
         // device outside it. The engine wrote the link just before this
         // process started; grant the device it leads to, as an attached raw
         // device is granted below.

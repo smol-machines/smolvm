@@ -3085,7 +3085,7 @@ async fn create_machine_to_end(
             "storageVolume and overlayVolume need a Linux host".to_string(),
         ));
     }
-    // A disk on a smol volume can be waiting on the store for a block; unless
+    // A disk on a mighty volume can be waiting on the store for a block; unless
     // the engine was chosen, such a machine gets the one that queues requests
     // instead of serving them one at a time.
     if req.block_io.is_none() && (req.storage_volume.is_some() || req.overlay_volume.is_some()) {
@@ -3399,10 +3399,10 @@ async fn create_machine_to_end(
         .then(|| crate::image_seed::seedable_image(&name, image.as_deref(), restored_storage_gb))
         .flatten();
 
-    // Disks on smol volumes: checked here, recorded once the directory exists.
+    // Disks on mighty volumes: checked here, recorded once the directory exists.
     #[cfg(unix)]
     let disk_volumes = {
-        use crate::smol_volume::{Disk, StorageVolume};
+        use crate::mighty_volume::{Disk, StorageVolume};
         let volumes = [
             (
                 Disk::Storage,
@@ -3441,7 +3441,7 @@ async fn create_machine_to_end(
     let seed_image = seed_image.filter(|_| {
         !disk_volumes
             .iter()
-            .any(|(disk, _)| *disk == crate::smol_volume::Disk::Storage)
+            .any(|(disk, _)| *disk == crate::mighty_volume::Disk::Storage)
     });
 
     // Create manager (does not boot the VM)
@@ -4905,12 +4905,12 @@ fn classify_fork_error(e: SmolvmError) -> ApiError {
     }
 }
 
-/// Refuse to branch a machine whose disks are on smol volumes. Called by the
+/// Refuse to branch a machine whose disks are on mighty volumes. Called by the
 /// branch handlers only: the source lock below is also taken by start, stop
 /// and resize, which such a machine must be able to do.
 fn refuse_branch_of_volume_machine(source: &str) -> Result<(), ApiError> {
     #[cfg(unix)]
-    crate::smol_volume::refuse_file_operation(&vm_data_dir(source), source, "branching")
+    crate::mighty_volume::refuse_file_operation(&vm_data_dir(source), source, "branching")
         .map_err(classify_fork_error)?;
     #[cfg(not(unix))]
     let _ = source;

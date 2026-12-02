@@ -5277,7 +5277,7 @@
               "string",
               "null"
             ],
-            "description": "Keep the root overlay disk on this smol volume. With `storageVolume`\nas well, none of the machine's disks stay on the host."
+            "description": "Keep the root overlay disk on this mighty volume. With `storageVolume`\nas well, none of the machine's disks stay on the host."
           },
           "ports": {
             "type": "array",
@@ -5369,7 +5369,7 @@
               "string",
               "null"
             ],
-            "description": "Keep the storage disk on this smol volume instead of a file on the\nhost. The host's volume daemon makes it at the machine's first start\nif it does not exist, at `storageGb`. Fixed at creation."
+            "description": "Keep the storage disk on this mighty volume instead of a file on the\nhost. The host's volume daemon makes it at the machine's first start\nif it does not exist, at `storageGb`. Fixed at creation."
           },
           "workdir": {
             "type": [

@@ -131,7 +131,7 @@ pub mod remote_volume;
 pub mod secrets;
 pub mod settings;
 #[cfg(unix)]
-pub mod smol_volume;
+pub mod mighty_volume;
 pub mod smolfile;
 /// Guest-local staged mount synchronization.
 pub mod staged_mount;

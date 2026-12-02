@@ -1251,12 +1251,12 @@ pub struct CreateMachineRequest {
     /// Overlay disk size in GiB (default: 10).
     #[serde(default)]
     pub overlay_gb: Option<u64>,
-    /// Keep the storage disk on this smol volume instead of a file on the
+    /// Keep the storage disk on this mighty volume instead of a file on the
     /// host. The host's volume daemon makes it at the machine's first start
     /// if it does not exist, at `storageGb`. Fixed at creation.
     #[serde(default)]
     pub storage_volume: Option<String>,
-    /// Keep the root overlay disk on this smol volume. With `storageVolume`
+    /// Keep the root overlay disk on this mighty volume. With `storageVolume`
     /// as well, none of the machine's disks stay on the host.
     #[serde(default)]
     pub overlay_volume: Option<String>,
