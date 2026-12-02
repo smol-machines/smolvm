@@ -389,16 +389,20 @@ fn prepare_disk(vm_dir: &Path, disk: Disk, volume: &StorageVolume) -> Result<()>
             .map(|out| !out.status.success())
             .unwrap_or(true);
         if blank {
-            let made = std::process::Command::new("mkfs.ext4")
-                .args([
-                    "-q",
-                    "-F",
-                    "-E",
-                    "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
-                ])
+            // xfs, not the ext4 of a disk in a file: it is made in about a
+            // second at any size (ext4 takes minutes on a volume of hundreds
+            // of TiB) and lays out its structures as space is used. The
+            // guest mounts a managed disk as whichever of the two it holds.
+            let made = std::process::Command::new("mkfs.xfs")
+                .args(["-q", "-f", "-K"])
                 .arg(&device)
                 .output()
-                .map_err(|e| Error::agent("storage volume", format!("mkfs.ext4: {e}")))?;
+                .map_err(|e| {
+                    Error::agent(
+                        "storage volume",
+                        format!("mkfs.xfs (from xfsprogs) could not run on this host: {e}"),
+                    )
+                })?;
             if !made.status.success() {
                 return Err(Error::agent(
                     "storage volume",

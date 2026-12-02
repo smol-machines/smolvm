@@ -1383,7 +1383,8 @@ fn setup_persistent_rootfs() {
             // online growth below.
             // If resize fails (e.g. macOS-created template with incompatible features),
             // skip mount — mount_storage_disk() will handle mkfs fallback.
-            let growth = ext4_growth_of_device(STORAGE_DEVICE);
+            let fstype = managed_fstype(STORAGE_DEVICE);
+            let growth = growth_of_device(STORAGE_DEVICE, fstype);
             if matches!(growth, Ext4Growth::Offline | Ext4Growth::Unknown)
                 && !resize_ext4_if_needed(STORAGE_DEVICE, "storage")
             {
@@ -1396,8 +1397,8 @@ fn setup_persistent_rootfs() {
 
             let dev = cstr(STORAGE_DEVICE);
             let mnt = cstr(STORAGE_TEMP_MOUNT);
-            let ext4 = cstr("ext4");
-            // SAFETY: mount /dev/vda as ext4 at /mnt/storage with noatime
+            let ext4 = cstr(fstype);
+            // SAFETY: mount /dev/vda at /mnt/storage with noatime
             let mounted = unsafe {
                 libc::mount(
                     dev.as_ptr(),
@@ -1431,7 +1432,8 @@ fn setup_persistent_rootfs() {
     // Skip if filesystem already fills the device (subsequent boots), and
     // grow a disk the host grew after it was mounted once it is mounted.
     // If resize fails (macOS-created template), the mount+mkfs fallback below handles it.
-    let overlay_growth = ext4_growth_of_device(OVERLAY_DEVICE);
+    let overlay_fstype = managed_fstype(OVERLAY_DEVICE);
+    let overlay_growth = growth_of_device(OVERLAY_DEVICE, overlay_fstype);
     if matches!(overlay_growth, Ext4Growth::Offline | Ext4Growth::Unknown) {
         let _ = resize_ext4_if_needed(OVERLAY_DEVICE, "overlay");
     }
@@ -1439,8 +1441,8 @@ fn setup_persistent_rootfs() {
     // Try to mount overlay disk (should be pre-formatted ext4)
     let dev = cstr(OVERLAY_DEVICE);
     let mnt = cstr(OVERLAY_MOUNT);
-    let ext4 = cstr("ext4");
-    // SAFETY: mount /dev/vdb as ext4 at /mnt/overlay with noatime
+    let ext4 = cstr(overlay_fstype);
+    // SAFETY: mount /dev/vdb at /mnt/overlay with noatime
     let mounted = unsafe {
         libc::mount(
             dev.as_ptr(),
@@ -1997,13 +1999,14 @@ fn create_shared_workspace(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-/// Mount ext4 /dev/vda at /storage using direct syscall (avoids ~3-5ms fork+exec).
+/// Mount /dev/vda at /storage, as the filesystem it holds, using direct
+/// syscall (avoids ~3-5ms fork+exec).
 #[cfg(target_os = "linux")]
 fn try_mount_storage_ext4() -> bool {
     let dev = cstr("/dev/vda");
     let mnt = cstr("/storage");
-    let ext4 = cstr("ext4");
-    // SAFETY: mount /dev/vda as ext4 at /storage with noatime
+    let ext4 = cstr(managed_fstype("/dev/vda"));
+    // SAFETY: mount /dev/vda at /storage with noatime
     unsafe {
         libc::mount(
             dev.as_ptr(),
@@ -2054,7 +2057,8 @@ fn mount_storage_disk() -> bool {
     // A clean filesystem the host grew after it was mounted is grown once
     // mounted: resize2fs refuses it unmounted, and that refusal must never
     // lead to the format below.
-    let growth = ext4_growth_of_device(STORAGE_DEVICE);
+    let fstype = managed_fstype(STORAGE_DEVICE);
+    let growth = growth_of_device(STORAGE_DEVICE, fstype);
     let resized = match growth {
         Ext4Growth::Full | Ext4Growth::Online => true,
         Ext4Growth::Offline | Ext4Growth::Unknown => {
@@ -2068,6 +2072,14 @@ fn mount_storage_disk() -> bool {
         info!("storage disk mounted after resize");
         create_storage_dirs(STORAGE_MOUNT);
         return true;
+    }
+
+    // An xfs filesystem replays its own log when it is mounted. One that will
+    // not mount is left as it is: the ext4 tools below have nothing to offer
+    // it, and it is never formatted.
+    if fstype == "xfs" {
+        error!("CRITICAL: the storage disk holds an xfs filesystem that could not be mounted");
+        return false;
     }
 
     // --- Attempt 2: fsck + resize + mount ---
@@ -2156,11 +2168,66 @@ fn holds_ext4(device: &str) -> std::io::Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
+/// Whether a device holds an xfs filesystem: the superblock magic `XFSB` in
+/// its first four bytes. A device too short to hold one holds none.
+fn holds_xfs(device: &str) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+
+    let mut magic = [0u8; 4];
+    match std::fs::File::open(device)?.read_exact_at(&mut magic, 0) {
+        Ok(()) => Ok(&magic == b"XFSB"),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// The filesystem a managed disk is mounted as: xfs when it holds one (a disk
+/// on a mighty volume, formatted by the host), ext4 otherwise.
+fn managed_fstype(device: &str) -> &'static str {
+    match holds_xfs(device) {
+        Ok(true) => "xfs",
+        _ => "ext4",
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// How a managed disk's filesystem reaches the size of its device. An xfs
+/// filesystem is made at the size of its volume and is never grown here.
+fn growth_of_device(device: &str, fstype: &str) -> Ext4Growth {
+    if fstype == "xfs" {
+        Ext4Growth::Full
+    } else {
+        ext4_growth_of_device(device)
+    }
+}
+
+#[cfg(target_os = "linux")]
 /// Format a managed disk as ext4, but only a blank one (first boot). A disk
 /// that holds an ext4 filesystem holds the machine's data, so it is never
 /// formatted, whatever made it unmountable: it is left unmounted with an
 /// error instead. Returns whether the disk was formatted.
 fn format_blank_ext4(mkfs: &str, device: &str, options: &[&str], label: &str) -> bool {
+    match holds_xfs(device) {
+        Ok(false) => {}
+        Ok(true) => {
+            boot_log(
+                "ERROR",
+                &format!(
+                    "{label} disk holds an xfs filesystem that could not be mounted; \
+                     refusing to format it, leaving it unmounted with its data intact"
+                ),
+            );
+            return false;
+        }
+        Err(error) => {
+            boot_log(
+                "ERROR",
+                &format!("{label} disk could not be read ({error}); refusing to format it"),
+            );
+            return false;
+        }
+    }
     match holds_ext4(device) {
         Ok(false) => {}
         Ok(true) => {
@@ -10069,6 +10136,52 @@ mod format_guard_tests {
         std::fs::write(&path, format!("#!/bin/sh\nexit {code}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path.to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_disk_that_holds_xfs_is_mounted_as_xfs_and_never_formatted() {
+        use std::os::unix::fs::{FileExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let disk = blank(dir.path(), "storage.raw");
+        assert_eq!(
+            managed_fstype(&disk),
+            "ext4",
+            "a blank disk is ext4's to make"
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&disk)
+            .unwrap()
+            .write_all_at(b"XFSB", 0)
+            .unwrap();
+        assert!(holds_xfs(&disk).unwrap());
+        assert_eq!(managed_fstype(&disk), "xfs");
+        assert_eq!(growth_of_device(&disk, "xfs"), Ext4Growth::Full);
+
+        // A format that would leave a mark if it ran at all.
+        let ran = dir.path().join("mkfs-ran");
+        let mkfs = dir.path().join("mkfs");
+        std::fs::write(&mkfs, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+        std::fs::set_permissions(&mkfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = std::fs::read(&disk).unwrap();
+        assert!(!format_blank_ext4(
+            mkfs.to_str().unwrap(),
+            &disk,
+            &[],
+            "storage"
+        ));
+        let mounted = recover_storage_disk(
+            &disk,
+            "/nonexistent/fsck.ext4",
+            mkfs.to_str().unwrap(),
+            || false,
+        );
+        assert!(!mounted);
+        assert!(!ran.exists(), "the format was never run");
+        assert!(
+            std::fs::read(&disk).unwrap() == before,
+            "the disk is as it was"
+        );
     }
 
     #[test]

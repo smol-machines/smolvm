@@ -18,7 +18,10 @@ fn internal_mounts(mountinfo: &str) -> io::Result<Vec<Mount>> {
         let Some(separator) = fields.iter().position(|s| *s == "-") else {
             continue;
         };
-        if separator < 6 || fields.len() <= separator + 3 || fields[separator + 1] != "ext4" {
+        if separator < 6
+            || fields.len() <= separator + 3
+            || !matches!(fields[separator + 1], "ext4" | "xfs")
+        {
             continue;
         }
         let source = fields[separator + 2];
