@@ -5433,6 +5433,18 @@ pub struct CreateCmd {
     #[arg(long = "volume-daemon", value_name = "DIR")]
     pub volume_daemon: Option<std::path::PathBuf>,
 
+    /// The filesystem a volume is given when the machine's first start finds
+    /// it blank: xfs is made in about a second at any size, ext4 takes
+    /// minutes on a very large volume. A volume that already holds a
+    /// filesystem keeps it. Fixed at creation.
+    #[arg(
+        long = "volume-fs",
+        value_name = "FS",
+        default_value = "xfs",
+        value_parser = smolvm::mighty_volume::Filesystem::NAMES
+    )]
+    pub volume_fs: String,
+
     /// Encrypt what --storage-volume and --overlay-volume keep in the store
     /// with the key in this file (32 bytes or more, on this host). The same
     /// key is needed wherever the machine starts; without it the disks
@@ -5984,6 +5996,7 @@ impl CreateCmd {
                         self.volume_mbps_cap,
                     )
                 })
+                .and_then(|volume| Ok(volume.with_filesystem(self.volume_fs.parse()?)))
                 .map(|volume| (disk, volume))
         })
         .collect::<smolvm::Result<Vec<_>>>()?;
@@ -6050,6 +6063,7 @@ impl CreateCmd {
             storage_volume: _,
             overlay_volume: _,
             volume_daemon: _,
+            volume_fs: _,
             volume_data_key_file: _,
             volume_iops_cap: _,
             volume_mbps_cap: _,

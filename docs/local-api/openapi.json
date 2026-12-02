@@ -5371,6 +5371,13 @@
             ],
             "description": "Keep the storage disk on this mighty volume instead of a file on the\nhost. The host's volume daemon makes it at the machine's first start\nif it does not exist, at `storageGb`. Fixed at creation."
           },
+          "volumeFilesystem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The filesystem a volume is given when the machine's first start finds\nit blank: `xfs` (the default) or `ext4`. A volume that already holds\na filesystem keeps it."
+          },
           "workdir": {
             "type": [
               "string",

@@ -100,6 +100,47 @@ fn ensure_records_dir(vm_dir: &Path) -> Result<PathBuf> {
 /// cache). It must be on a real disk, which is why it is not under /run.
 pub const DEFAULT_DAEMON_DIR: &str = "/var/lib/mighty";
 
+/// The filesystem a volume is given when the machine's first start finds it
+/// blank. A volume that already holds a filesystem keeps the one it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filesystem {
+    /// Made in about a second at any size, and lays out its structures as
+    /// space is used. It cannot be shrunk.
+    #[default]
+    Xfs,
+    /// What a disk in a file is. Making it takes minutes on a volume of
+    /// hundreds of TiB.
+    Ext4,
+}
+
+impl Filesystem {
+    /// The names `--volume-fs` and the API take.
+    pub const NAMES: [&'static str; 2] = ["xfs", "ext4"];
+
+    /// The name it is chosen and recorded by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Filesystem::Xfs => "xfs",
+            Filesystem::Ext4 => "ext4",
+        }
+    }
+}
+
+impl std::str::FromStr for Filesystem {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "xfs" => Ok(Filesystem::Xfs),
+            "ext4" => Ok(Filesystem::Ext4),
+            other => Err(Error::config(
+                "storage volume",
+                format!("'{other}' is not a filesystem a volume can be given (xfs, ext4)"),
+            )),
+        }
+    }
+}
+
 /// Which volume holds a machine's storage disk, and the daemon that serves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageVolume {
@@ -116,6 +157,8 @@ pub struct StorageVolume {
     /// caps. Set from this host's command line only, never by an API caller
     /// (a key file is a path on this host).
     pub attach_flags: Vec<String>,
+    /// The filesystem to give the volume if it is blank.
+    pub filesystem: Filesystem,
 }
 
 impl StorageVolume {
@@ -139,7 +182,15 @@ impl StorageVolume {
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_DIR)),
             size_gib: size_gib.filter(|gib| *gib > 0),
             attach_flags: Vec::new(),
+            filesystem: Filesystem::default(),
         })
+    }
+
+    /// Give the volume this filesystem if the machine's first start finds it
+    /// blank.
+    pub fn with_filesystem(mut self, filesystem: Filesystem) -> Self {
+        self.filesystem = filesystem;
+        self
     }
 
     /// Have the daemon encrypt what the volume stores with the key in
@@ -178,11 +229,12 @@ impl StorageVolume {
         std::fs::write(
             ensure_records_dir(vm_dir)?.join(disk.config_file()),
             format!(
-                "{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n",
                 self.name,
                 self.daemon_dir.display(),
                 self.size_gib.map(|gib| gib.to_string()).unwrap_or_default(),
-                self.attach_flags.join(" ")
+                self.attach_flags.join(" "),
+                self.filesystem.name()
             ),
         )?;
         Ok(())
@@ -207,6 +259,9 @@ impl StorageVolume {
             .split_whitespace()
             .map(str::to_string)
             .collect();
+        if let Some(filesystem) = lines.next().filter(|name| !name.is_empty()) {
+            volume.filesystem = filesystem.parse()?;
+        }
         Ok(Some(volume))
     }
 
@@ -389,18 +444,27 @@ fn prepare_disk(vm_dir: &Path, disk: Disk, volume: &StorageVolume) -> Result<()>
             .map(|out| !out.status.success())
             .unwrap_or(true);
         if blank {
-            // xfs, not the ext4 of a disk in a file: it is made in about a
-            // second at any size (ext4 takes minutes on a volume of hundreds
-            // of TiB) and lays out its structures as space is used. The
-            // guest mounts a managed disk as whichever of the two it holds.
-            let made = std::process::Command::new("mkfs.xfs")
-                .args(["-q", "-f", "-K"])
+            // The guest mounts a managed disk as whichever filesystem it holds.
+            let (mkfs, args): (&str, &[&str]) = match volume.filesystem {
+                Filesystem::Xfs => ("mkfs.xfs", &["-q", "-f", "-K"]),
+                Filesystem::Ext4 => (
+                    "mkfs.ext4",
+                    &[
+                        "-q",
+                        "-F",
+                        "-E",
+                        "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
+                    ],
+                ),
+            };
+            let made = std::process::Command::new(mkfs)
+                .args(args)
                 .arg(&device)
                 .output()
                 .map_err(|e| {
                     Error::agent(
                         "storage volume",
-                        format!("mkfs.xfs (from xfsprogs) could not run on this host: {e}"),
+                        format!("{mkfs} could not run on this host: {e}"),
                     )
                 })?;
             if !made.status.success() {
@@ -484,6 +548,29 @@ pub fn delete_made_volumes(vm_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_is_xfs_unless_told_and_its_filesystem_is_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let vm_dir = root.path().join("machines").join("m1");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let chosen = StorageVolume::new("data", None, None).unwrap();
+        assert_eq!(chosen.filesystem, Filesystem::Xfs);
+        chosen.record(&vm_dir, Disk::Storage).unwrap();
+        let read = StorageVolume::recorded(&vm_dir, Disk::Storage)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.filesystem, Filesystem::Xfs);
+
+        let ext4 = chosen.with_filesystem("ext4".parse().unwrap());
+        ext4.record(&vm_dir, Disk::Overlay).unwrap();
+        let read = StorageVolume::recorded(&vm_dir, Disk::Overlay)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.filesystem, Filesystem::Ext4);
+
+        assert!("btrfs".parse::<Filesystem>().is_err());
+    }
 
     #[test]
     fn a_recorded_volume_reads_back() {

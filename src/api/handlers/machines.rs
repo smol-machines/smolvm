@@ -3402,7 +3402,14 @@ async fn create_machine_to_end(
     // Disks on mighty volumes: checked here, recorded once the directory exists.
     #[cfg(unix)]
     let disk_volumes = {
-        use crate::mighty_volume::{Disk, StorageVolume};
+        use crate::mighty_volume::{Disk, Filesystem, StorageVolume};
+        let filesystem = req
+            .volume_filesystem
+            .as_deref()
+            .map(str::parse::<Filesystem>)
+            .transpose()
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?
+            .unwrap_or_default();
         let volumes = [
             (
                 Disk::Storage,
@@ -3418,7 +3425,8 @@ async fn create_machine_to_end(
         .into_iter()
         .filter_map(|(disk, volume, gib)| volume.map(|volume| (disk, volume, gib)))
         .map(|(disk, volume, gib)| {
-            StorageVolume::new(volume, None, gib).map(|volume| (disk, volume))
+            StorageVolume::new(volume, None, gib)
+                .map(|volume| (disk, volume.with_filesystem(filesystem)))
         })
         .collect::<crate::Result<Vec<_>>>()
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
@@ -8598,6 +8606,7 @@ pub(crate) fn create_spec_from_request(
         // create handler, not in its spec.
         storage_volume: _,
         overlay_volume: _,
+        volume_filesystem: _,
         block_io,
         disk_durability,
         // Resolved by the caller into `cache_disk`.
