@@ -423,6 +423,21 @@ pub(crate) fn walk(
 mod tests {
     use super::*;
 
+    /// An artifact's index file (`layers/layer-order`) is read whole, so a
+    /// pack carrying a huge one must be refused, not loaded into memory.
+    #[test]
+    fn an_index_past_the_marker_limit_is_refused_not_loaded() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("layers")).unwrap();
+        let index = root.path().join("layers/layer-order");
+        std::fs::write(&index, "x\n".repeat(16)).unwrap();
+        assert!(read_to_string(root.path(), &["layers", "layer-order"]).is_ok());
+        let file = std::fs::File::create(&index).unwrap();
+        file.set_len(MAX_MARKER_BYTES + 1).unwrap();
+        let error = read_to_string(root.path(), &["layers", "layer-order"]).unwrap_err();
+        assert!(error.to_string().contains("larger than"), "{error}");
+    }
+
     /// A link at an extraction, a directory in it or a marker is never read,
     /// written or locked through; a FIFO never blocks the reader.
     #[test]
