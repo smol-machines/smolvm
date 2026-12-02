@@ -148,11 +148,12 @@ pub fn seed_ephemeral_run(
     digest_ttl: Option<u64>,
     proxy: Option<&str>,
     no_proxy: Option<&str>,
-) {
-    seed_ephemeral_run_with_trust(name, image, storage_gb, digest_ttl, proxy, no_proxy, false);
+) -> bool {
+    seed_ephemeral_run_with_trust(name, image, storage_gb, digest_ttl, proxy, no_proxy, false)
 }
 
 /// Seed an ephemeral run whose workload also trusts the host's certificates.
+/// Returns `true` when a seeded storage disk was placed for `name`.
 #[allow(clippy::too_many_arguments)]
 pub fn seed_ephemeral_run_with_trust(
     name: &str,
@@ -162,9 +163,9 @@ pub fn seed_ephemeral_run_with_trust(
     proxy: Option<&str>,
     no_proxy: Option<&str>,
     trust_host_certs: bool,
-) {
+) -> bool {
     let Some(image) = seedable_image(name, image, storage_gb) else {
-        return;
+        return false;
     };
     let seeded = builder_exe()
         .map_err(|e| crate::Error::config("image seed", e.to_string()))
@@ -181,8 +182,12 @@ pub fn seed_ephemeral_run_with_trust(
                 trust_host_certs,
             )
         });
-    if let Err(error) = seeded {
-        report_no_seed(name, &error);
+    match seeded {
+        Ok(placed) => placed,
+        Err(error) => {
+            report_no_seed(name, &error);
+            false
+        }
     }
 }
 
