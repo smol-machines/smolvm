@@ -1053,6 +1053,28 @@ fn default_branch_reserve_mib(total_mib: u64, host_reserved_mib: u64) -> u64 {
         .max(host_reserved_mib)
 }
 
+/// The memory a branch may count on (MiB): the host's available memory, or
+/// the VM slice's room with the reserve added back when that is less (the cap
+/// already leaves the reserve out), less the growth promised to running
+/// children and the tmpfs that captures in flight have claimed but may not
+/// have written yet. A capture's RAM image on tmpfs is charged to the slice:
+/// on 2026-12-03 four captures of 32 GiB branches each wrote 35 GB to tmpfs
+/// after their branches were admitted against the same free memory, and the
+/// slice hit its cap.
+fn branch_available_mib(
+    host_mib: u64,
+    slice_free_mib: Option<u64>,
+    reserve_mib: u64,
+    owed_mib: u64,
+    capture_tmpfs_mib: u64,
+) -> u64 {
+    slice_free_mib
+        .map(|slice| host_mib.min(slice.saturating_add(reserve_mib)))
+        .unwrap_or(host_mib)
+        .saturating_sub(owed_mib)
+        .saturating_sub(capture_tmpfs_mib)
+}
+
 fn branch_admission_required_mib(
     children: usize,
     per_child_mib: u64,
@@ -1085,7 +1107,7 @@ pub(crate) fn slice_free_bytes(max: &str, current: &str, stat: &str) -> Option<u
 
 /// [`slice_free_bytes`] for the running VM slice; `None` without one (macOS,
 /// a host whose VMs run outside the slice, a slice not created yet).
-fn vm_slice_free_bytes() -> Option<u64> {
+pub(crate) fn vm_slice_free_bytes() -> Option<u64> {
     let dir = std::path::Path::new("/sys/fs/cgroup").join(crate::systemd_scope::VM_SLICE);
     let read = |n: &str| std::fs::read_to_string(dir.join(n)).ok();
     slice_free_bytes(
@@ -1132,11 +1154,13 @@ fn admit_branch_memory(
     // 2026-11-17 x86-metal-worker-0 OOM-killed 27 VMs at its 710 GiB
     // `memory.max` while host memory was free. The cap already leaves the host
     // reserve out, so the slice's room counts with the reserve added back.
-    let host_mib = memory.available_bytes / MIB;
-    let available_mib = vm_slice_free_bytes()
-        .map(|b| host_mib.min((b / MIB).saturating_add(reserve_mib)))
-        .unwrap_or(host_mib)
-        .saturating_sub(owed_mib);
+    let available_mib = branch_available_mib(
+        memory.available_bytes / MIB,
+        vm_slice_free_bytes().map(|b| b / MIB),
+        reserve_mib,
+        owed_mib,
+        crate::portable_checkpoint::capture_tmpfs_reserved_bytes() / MIB,
+    );
     let materialized_generation_mib = if materializes_shared_generation {
         record
             .pid
@@ -5769,6 +5793,26 @@ tmpfs /tmp tmpfs rw 0 0
         );
         assert!(select_live_branch_ram_mode(false, Some("paged")).is_err());
         assert!(select_live_branch_ram_mode(true, Some("copy-everything")).is_err());
+    }
+
+    #[test]
+    fn captures_in_flight_count_against_branch_headroom() {
+        // Host 100 GiB available, slice room 40 GiB plus a 4 GiB reserve.
+        assert_eq!(
+            branch_available_mib(102_400, Some(40_960), 4096, 0, 0),
+            45_056
+        );
+        // Promised growth and a capture's unwritten tmpfs both come off.
+        assert_eq!(
+            branch_available_mib(102_400, Some(40_960), 4096, 1024, 0),
+            44_032
+        );
+        assert_eq!(
+            branch_available_mib(102_400, Some(40_960), 4096, 1024, 41_984),
+            2048
+        );
+        // Without a slice the host decides; never below zero.
+        assert_eq!(branch_available_mib(8192, None, 4096, 0, 41_984), 0);
     }
 
     #[test]
