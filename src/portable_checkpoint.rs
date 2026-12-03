@@ -193,8 +193,8 @@ fn staged_by_root_only(_dir: &Path, _error: &std::io::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn readonly_restore_supported() -> bool {
-    if !crate::process::vm_uid_drop_active()
+fn readonly_restore_supported(own_input: bool) -> bool {
+    if !(crate::process::vm_uid_drop_active() || own_input)
         || std::env::var_os("SMOLVM_DISABLE_READONLY_RESTORE").is_some()
     {
         return false;
@@ -223,19 +223,27 @@ fn stage_readonly_memory(
     asset: &CheckpointAsset,
     sync_pending: bool,
     deferred: Option<&mut DeferredRestoreSync>,
+    own_input: bool,
 ) -> Result<bool> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if !asset.sha256.is_empty() || !readonly_restore_supported() {
+    // Without the per-VM uid drop the VMM runs as this user, so this user's
+    // own file adds no reader or writer the machine does not already have.
+    let own_input = own_input && !crate::process::vm_uid_drop_active();
+    if !asset.sha256.is_empty() || !readonly_restore_supported(own_input) {
         return Ok(false);
     }
-    let metadata = std::fs::symlink_metadata(source)?;
+    // Checked through the opened file, never a link at the name, and the link
+    // made below must turn out to be this very file.
+    let checked = crate::nofollow::open_read_file(source)?;
+    let metadata = checked.metadata()?;
     if !metadata.is_file() || metadata.len() != asset.size {
         return Err(Error::agent(
             "retain restore RAM",
             "RAM image type or size mismatch",
         ));
     }
-    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+    let owner_ok = metadata.uid() == 0 || (own_input && readonly_input_owner(metadata.uid()));
+    if !owner_ok || metadata.mode() & 0o022 != 0 {
         return Ok(false);
     }
     // An image extracted onto the restore tmpfs stays there: linking it into
@@ -256,8 +264,14 @@ fn stage_readonly_memory(
     let input = staging.path().join("memory.bin");
     match std::fs::hard_link(source, &input) {
         Ok(()) => {}
+        // Another filesystem: the caller installs a private copy as before.
         Err(error) if error.raw_os_error() == Some(libc::EXDEV) => return Ok(false),
         Err(error) => return Err(error.into()),
+    }
+    let linked = std::fs::symlink_metadata(&input)?;
+    if (linked.dev(), linked.ino()) != (metadata.dev(), metadata.ino()) {
+        // The name now holds another file than the one checked.
+        return Ok(false);
     }
     // Durability still matters: the retained image must survive a service/host
     // restart between import and start. Subsequent cache hits sync clean pages.
@@ -297,6 +311,7 @@ fn stage_readonly_memory(
     _: &CheckpointAsset,
     _: bool,
     _: Option<&mut DeferredRestoreSync>,
+    _: bool,
 ) -> Result<bool> {
     Ok(false)
 }
@@ -503,13 +518,32 @@ pub(crate) fn open_readonly_memory(vm_dir: &Path) -> Result<std::fs::File> {
     }
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+    if !metadata.is_file() || !readonly_input_owner(metadata.uid()) || metadata.mode() & 0o022 != 0
+    {
         return Err(Error::agent(
             "open restore RAM",
             "input must be a protected regular file",
         ));
     }
     Ok(file)
+}
+
+/// Whether a read-only restore input owned by `uid` can be trusted not to
+/// change under the machine mapping it: root's, or, without the per-VM uid
+/// drop (the VMM then runs as this user anyway), this user's own.
+#[cfg(target_os = "linux")]
+fn readonly_input_owner(uid: u32) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    input_owner_trusted(uid, crate::process::vm_uid_drop_active(), unsafe {
+        libc::geteuid()
+    })
+}
+
+/// [`readonly_input_owner`] for a process running as `euid`, with the per-VM
+/// uid drop on or off.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn input_owner_trusted(uid: u32, uid_drop: bool, euid: u32) -> bool {
+    uid == 0 || (!uid_drop && uid == euid)
 }
 
 pub(crate) fn has_readonly_memory(snapshot: &Path) -> bool {
@@ -524,7 +558,7 @@ pub(crate) fn prepare_memory_backend(snapshot: &Path, branchable: bool) -> Resul
     }
     #[cfg(target_os = "linux")]
     {
-        if branchable && readonly_restore_supported() {
+        if branchable && readonly_restore_supported(!crate::process::vm_uid_drop_active()) {
             return Ok(());
         }
         let vm_dir = snapshot
@@ -7532,7 +7566,31 @@ fn install_with(
     checkpoint: &PortableCheckpointManifest,
     keep_disks: bool,
     cache_base: Option<&Path>,
+    deferred: Option<&mut DeferredRestoreSync>,
+) -> Result<()> {
+    install_with_input(
+        extracted,
+        vm_data_dir,
+        checkpoint,
+        keep_disks,
+        cache_base,
+        deferred,
+        false,
+    )
+}
+
+/// [`install_with`]; with `own_readonly`, a RAM image this user owns may serve
+/// as the machine's read-only restore input when its launch is branchable, so
+/// the VMM maps it and faults pages in as the guest touches them instead of
+/// copying all of it first.
+fn install_with_input(
+    extracted: &Path,
+    vm_data_dir: &Path,
+    checkpoint: &PortableCheckpointManifest,
+    keep_disks: bool,
+    cache_base: Option<&Path>,
     mut deferred: Option<&mut DeferredRestoreSync>,
+    own_readonly: bool,
 ) -> Result<()> {
     validate_compatibility(checkpoint)?;
     validate_disk_manifest(&checkpoint.disks, checkpoint.cache_disk.is_some())?;
@@ -7633,6 +7691,7 @@ fn install_with(
                     asset,
                     smolvm_pack::extract::memory_sync_pending(extracted),
                     deferred.as_deref_mut(),
+                    own_readonly,
                 )?
             {
                 std::fs::write(partial.join(READONLY_INPUT_MARKER), b"1\n")?;
@@ -7991,13 +8050,14 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
         if let Some(kept) = kept_resume_inputs(&vm_data, artifact, checkpoint) {
             tracing::info!(machine = %record.name, phase = "extract", kept = true, elapsed_ms = 0, "paused resume phase completed");
             clear_stale_restore_state(&vm_data)?;
-            install_with(
+            install_with_input(
                 &kept,
                 &vm_data,
                 checkpoint,
                 keep_disks,
                 cache_base.as_deref(),
                 None,
+                record.forkable_on_start(),
             )?;
             return if checkpoint
                 .host_image
@@ -8042,13 +8102,14 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
         }
         tracing::info!(machine = %record.name, phase = "extract", staging = %parent.display(), elapsed_ms = extract_started.elapsed().as_millis(), "paused resume phase completed");
         clear_stale_restore_state(&vm_data)?;
-        install_with(
+        install_with_input(
             staged.path(),
             &vm_data,
             checkpoint,
             keep_disks,
             cache_base.as_deref(),
             None,
+            record.forkable_on_start(),
         )?;
         if checkpoint
             .host_image
@@ -8407,6 +8468,32 @@ mod launched_backend_tests {
             assert_eq!(B::from_label(b.label()), Some(b));
         }
         assert_eq!(B::from_label("bogus"), None);
+    }
+}
+
+#[cfg(test)]
+mod readonly_input_owner_tests {
+    use super::input_owner_trusted;
+
+    #[test]
+    fn root_owned_input_is_trusted_either_way() {
+        assert!(input_owner_trusted(0, true, 0));
+        assert!(input_owner_trusted(0, false, 1000));
+    }
+
+    #[test]
+    fn own_input_is_trusted_only_without_the_uid_drop() {
+        // Without the drop the VMM runs as this user, so their own file adds
+        // nothing; under the drop only root's file is immutable to the VMM.
+        assert!(input_owner_trusted(1000, false, 1000));
+        assert!(!input_owner_trusted(1000, true, 1000));
+        assert!(!input_owner_trusted(2000000, true, 0));
+    }
+
+    #[test]
+    fn another_users_input_is_never_trusted() {
+        assert!(!input_owner_trusted(1001, false, 1000));
+        assert!(!input_owner_trusted(1001, true, 1000));
     }
 }
 
