@@ -5879,21 +5879,34 @@ impl AgentManager {
                 }
                 if self.vsock_socket.exists() {
                     socket_observations += 1;
-                    match super::AgentClient::connect_with_clone_ready_timeout(&self.vsock_socket) {
+                    let probe = Instant::now();
+                    let outcome = match super::AgentClient::connect_with_clone_ready_timeout(
+                        &self.vsock_socket,
+                    ) {
                         Ok(mut client) => {
                             connect_successes += 1;
-                            match client.ping() {
-                                Ok(_) => {
-                                    tracing::info!(
-                                        elapsed_ms = start.elapsed().as_millis(),
-                                        "clone agent ready (ping)"
-                                    );
-                                    return Ok(());
-                                }
-                                Err(error) => last_probe_error = Some(error.to_string()),
-                            }
+                            client.ping().map(|_| ())
                         }
-                        Err(error) => last_probe_error = Some(error.to_string()),
+                        Err(error) => Err(error),
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            tracing::info!(
+                                elapsed_ms = start.elapsed().as_millis(),
+                                probes = socket_observations,
+                                "clone agent ready (ping)"
+                            );
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                attempt = socket_observations,
+                                probe_ms = probe.elapsed().as_millis(),
+                                %error,
+                                "clone agent not ready yet"
+                            );
+                            last_probe_error = Some(error.to_string());
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(20));
