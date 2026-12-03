@@ -753,12 +753,9 @@ fn prepare_mounts(vm_dir: &Path) -> Result<()> {
                 let descriptor = serde_json::json!({
                     "version": 1,
                     "socket": socket,
-                    "volume": mount.volume.name,
+                    "export": mount.volume.name,
                 });
-                std::fs::write(
-                    format!("{}.voldisk", disk.display()),
-                    descriptor.to_string(),
-                )?;
+                std::fs::write(format!("{}.nbd", disk.display()), descriptor.to_string())?;
             }
         }
     }
