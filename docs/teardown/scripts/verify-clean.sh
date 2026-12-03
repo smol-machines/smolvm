@@ -128,7 +128,7 @@ if [ -d "$cache_dir/vms/_restore-base" ]; then
 fi
 check vm_dirs "$left" 0
 if [ "$left" != 0 ]; then
-    printf 'note=a boot that timed out or was killed leaves its VM directory; run smolvm serve start once to reclaim it, then check again\n'
+    printf 'note=a boot that timed out or was killed leaves its VM directory; run smolvm serve start once to reclaim it, then check again. A machine still listed as stopped (eph) after that goes with smolvm machine delete --name <it> --force, or with the first machine command 630 seconds after its run started\n'
 fi
 
 procs="$(list_vm_processes | grep -c . )"
