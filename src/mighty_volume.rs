@@ -141,6 +141,17 @@ impl std::str::FromStr for Filesystem {
     }
 }
 
+/// How the daemon serves an attached volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Served {
+    /// A block device of the host's kernel (a daemon run with `--ublk`, which
+    /// needs root).
+    Device(PathBuf),
+    /// The daemon's socket for the volume. The machine's VMM is its client;
+    /// nothing of the host's kernel is involved, and nothing needs root.
+    Socket(PathBuf),
+}
+
 /// Which volume holds a machine's storage disk, and the daemon that serves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageVolume {
@@ -301,6 +312,42 @@ impl StorageVolume {
     /// that is already attached (the machine exited without a stop) is used
     /// as it is.
     pub fn attach(&self) -> Result<PathBuf> {
+        match self.attach_served()? {
+            Served::Device(device) => Ok(device),
+            Served::Socket(_) => Err(Error::agent(
+                "storage volume",
+                format!(
+                    "volume '{}' is served over a socket, and a machine's own disks need a daemon that serves block devices (`mighty node --ublk`)",
+                    self.name
+                ),
+            )),
+        }
+    }
+
+    /// How the daemon is serving the volume now, from the daemon's own record.
+    fn served(&self) -> Result<Served> {
+        let dir = self.daemon_dir.join(&self.name);
+        let socket = dir.join("nbd.sock");
+        if socket.exists() {
+            return Ok(Served::Socket(socket));
+        }
+        let record = dir.join("dev");
+        let device = std::fs::read_to_string(&record).map_err(|e| {
+            Error::agent(
+                "storage volume",
+                format!(
+                    "volume '{}' is not being served: no socket, and no device at {}: {e}",
+                    self.name,
+                    record.display()
+                ),
+            )
+        })?;
+        Ok(Served::Device(PathBuf::from(device.trim())))
+    }
+
+    /// Have the daemon serve the volume, as a block device or over a socket,
+    /// whichever the daemon does.
+    fn attach_served(&self) -> Result<Served> {
         // The daemon is root's and so is a device it makes. An engine that is
         // not root asks for the device to be its own, to open it and to give
         // it a filesystem.
@@ -325,18 +372,7 @@ impl StorageVolume {
                 format!("attaching volume '{}': {reply}", self.name),
             ));
         }
-        let record = self.daemon_dir.join(&self.name).join("dev");
-        let device = std::fs::read_to_string(&record).map_err(|e| {
-            Error::agent(
-                "storage volume",
-                format!(
-                    "volume '{}' has no device at {}: {e}",
-                    self.name,
-                    record.display()
-                ),
-            )
-        })?;
-        Ok(PathBuf::from(device.trim()))
+        self.served()
     }
 
     /// The device the daemon is serving the volume as, from the daemon's own
@@ -700,22 +736,232 @@ fn prepare_mounts(vm_dir: &Path) -> Result<()> {
             .size_gib
             .map(|gib| format!("{gib}G"))
             .unwrap_or_default();
+        ensure_daemon(&mount.volume.daemon_dir)?;
         mount.volume.ensure(&size)?;
-        let device = mount.volume.attach()?;
-        if !mount.read_only {
-            format_if_blank(&device, mount.volume.filesystem)?;
+        match mount.volume.attach_served()? {
+            Served::Device(device) => {
+                if !mount.read_only {
+                    format_if_blank(&device, mount.volume.filesystem)?;
+                }
+            }
+            // The VMM finds the volume by a descriptor beside the disk's
+            // path. Written at every launch from the machine's records: the
+            // machine's directory is the machine's to write.
+            Served::Socket(socket) => {
+                let disk = socket_disk_path(vm_dir, &mount.volume.name);
+                std::fs::write(&disk, b"")?;
+                let descriptor = serde_json::json!({
+                    "version": 1,
+                    "socket": socket,
+                    "volume": mount.volume.name,
+                });
+                std::fs::write(
+                    format!("{}.voldisk", disk.display()),
+                    descriptor.to_string(),
+                )?;
+            }
         }
     }
     Ok(())
 }
 
+/// The path, in the machine's directory, a volume served over a socket is
+/// attached by.
+fn socket_disk_path(vm_dir: &Path, volume: &str) -> PathBuf {
+    vm_dir.join(format!("volume-{volume}.raw"))
+}
+
+/// The volume engine's directory when none is given: the one in the
+/// settings, else `/var/lib/mighty` for root and a directory of the user's
+/// own otherwise.
+pub fn default_daemon_dir() -> PathBuf {
+    if let Some(dir) = crate::settings::SmolSettings::load()
+        .ok()
+        .and_then(|settings| settings.volumes.dir)
+    {
+        return dir;
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return PathBuf::from(DEFAULT_DAEMON_DIR);
+    }
+    smolvm_paths::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("/var/tmp"))
+        .join("smolvm")
+        .join("volumes")
+}
+
+/// What the engine is told of the store, from the setting: `gs://BUCKET`,
+/// `s3://BUCKET?region=REGION`, or a directory.
+pub fn store_environment(store: &str) -> Result<Vec<(&'static str, String)>> {
+    let fail = |what: &str| {
+        Error::config(
+            "volume store",
+            format!("'{store}' {what} (gs://BUCKET, s3://BUCKET?region=REGION, or a directory's absolute path)"),
+        )
+    };
+    let named = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if let Some(bucket) = store.strip_prefix("gs://") {
+        let bucket = bucket.trim_end_matches('/');
+        if !named(bucket) {
+            return Err(fail("does not name a bucket"));
+        }
+        return Ok(vec![("MIGHTY_GCS_BUCKET", bucket.to_string())]);
+    }
+    if let Some(rest) = store.strip_prefix("s3://") {
+        let (bucket, region) = rest
+            .split_once("?region=")
+            .ok_or_else(|| fail("needs its region"))?;
+        let bucket = bucket.trim_end_matches('/');
+        if !named(bucket) || !named(region) {
+            return Err(fail("does not name a bucket and a region"));
+        }
+        return Ok(vec![
+            ("MIGHTY_S3_BUCKET", bucket.to_string()),
+            ("MIGHTY_S3_REGION", region.to_string()),
+        ]);
+    }
+    if store.starts_with('/') {
+        return Ok(vec![("MIGHTY_STORE_DIR", store.to_string())]);
+    }
+    Err(fail("is not a store"))
+}
+
+/// The engine's binary: the one in the settings, else `mighty` beside this
+/// program, else the first on the PATH.
+fn engine_binary(settings: &crate::settings::SmolSettings) -> Result<PathBuf> {
+    if let Some(engine) = &settings.volumes.engine {
+        return Ok(engine.clone());
+    }
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("mighty")));
+    let on_path = std::env::var_os("PATH").into_iter().flat_map(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("mighty"))
+            .collect::<Vec<_>>()
+    });
+    beside
+        .into_iter()
+        .chain(on_path)
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| {
+            Error::config(
+                "volume engine",
+                "named volumes are served by `mighty`, which was not found beside smolvm or on the PATH; install it, or name it with `smolvm config volumes --engine PATH`",
+            )
+        })
+}
+
+/// Have a volume daemon running in `dir`, starting one if none answers there.
+/// A daemon started here serves volumes over sockets and runs as this user:
+/// it asks nothing of the host's kernel. It is left running, for the next
+/// machine and for what it has yet to send to the store.
+pub fn ensure_daemon(dir: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let answers = || std::os::unix::net::UnixStream::connect(dir.join("ctl.sock")).is_ok();
+    if answers() {
+        return Ok(());
+    }
+    let fail = |what: String| Error::agent("volume daemon", what);
+    let settings = crate::settings::SmolSettings::load().unwrap_or_default();
+    let store = settings.volumes.store.clone().ok_or_else(|| {
+        Error::config(
+            "volume store",
+            "named volumes need to be told where they are kept, once: `smolvm config volumes --store gs://BUCKET` (or s3://BUCKET?region=REGION, or a directory's absolute path)",
+        )
+    })?;
+    let environment = store_environment(&store)?;
+    let engine = engine_binary(&settings)?;
+    std::fs::create_dir_all(dir).map_err(|e| fail(format!("making {}: {e}", dir.display())))?;
+    // One starter at a time: two machines started together must not start two
+    // daemons over one directory.
+    let lock = std::fs::File::create(dir.join(".start.lock"))?;
+    // SAFETY: a valid descriptor, held until this function returns.
+    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if answers() {
+        return Ok(());
+    }
+    let log_path = dir.join("daemon.log");
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    std::process::Command::new(&engine)
+        .arg("node")
+        .arg("--dir")
+        .arg(dir)
+        .envs(environment)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        // Its own process group: it outlives this command and is not
+        // reached by a Ctrl-C meant for it.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| fail(format!("starting {}: {e}", engine.display())))?;
+    for _ in 0..150 {
+        if answers() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let said = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let last: Vec<&str> = said.lines().rev().take(3).collect();
+    Err(fail(format!(
+        "the volume daemon did not come up in {}; its log ({}) ends: {}",
+        dir.display(),
+        log_path.display(),
+        last.into_iter().rev().collect::<Vec<_>>().join(" | ")
+    )))
+}
+
 /// The devices of the volumes the machine mounts, each with its guest path and
 /// whether it is read-only, in the order they are attached to the machine.
-pub fn mount_devices(vm_dir: &Path) -> Result<Vec<(PathBuf, String, bool)>> {
+pub fn mount_devices(vm_dir: &Path) -> Result<Vec<MountDisk>> {
     recorded_mounts(vm_dir)?
         .into_iter()
-        .map(|mount| Ok((mount.volume.device()?, mount.target, mount.read_only)))
+        .map(|mount| {
+            let (path, format) = match mount.volume.served()? {
+                // The host gave a blank device its filesystem before the launch.
+                Served::Device(device) => (device, None),
+                // Nothing on the host can reach a volume served over a
+                // socket, so the guest gives a blank one its filesystem.
+                Served::Socket(_) => (
+                    socket_disk_path(vm_dir, &mount.volume.name),
+                    (!mount.read_only).then(|| mount.volume.filesystem.name()),
+                ),
+            };
+            Ok(MountDisk {
+                path,
+                target: mount.target,
+                read_only: mount.read_only,
+                format,
+            })
+        })
         .collect()
+}
+
+/// One of the machine's mounted volumes, as the launch attaches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountDisk {
+    /// What the VMM opens: a block device, or the path a socket's descriptor
+    /// lies beside.
+    pub path: PathBuf,
+    /// Where the machine sees it.
+    pub target: String,
+    /// Mounted read-only.
+    pub read_only: bool,
+    /// The filesystem the guest gives it if it is blank; `None` when that
+    /// was done on the host or the mount is read-only.
+    pub format: Option<&'static str>,
 }
 
 /// Give each volume's device to the uid the machine runs as. The device is
@@ -734,13 +980,28 @@ pub fn hand_device_to(vm_dir: &Path, uid: u32, gid: u32) -> Result<()> {
             )
         })?;
     }
-    for (device, _, _) in mount_devices(vm_dir)? {
-        std::os::unix::fs::chown(&device, Some(uid), Some(gid)).map_err(|e| {
-            Error::agent(
-                "storage volume",
-                format!("giving {} to the machine's uid: {e}", device.display()),
-            )
-        })?;
+    for mount in recorded_mounts(vm_dir)? {
+        match mount.volume.served()? {
+            Served::Device(device) => {
+                std::os::unix::fs::chown(&device, Some(uid), Some(gid)).map_err(|e| {
+                    Error::agent(
+                        "storage volume",
+                        format!("giving {} to the machine's uid: {e}", device.display()),
+                    )
+                })?;
+            }
+            // The daemon's directory is its own alone; a machine under a uid
+            // of its own has no way to a socket inside it.
+            Served::Socket(_) => {
+                return Err(Error::agent(
+                    "storage volume",
+                    format!(
+                        "volume '{}' is served over a socket, which a machine run under its own uid cannot reach; serve volumes as block devices on this host (`mighty node --ublk`)",
+                        mount.volume.name
+                    ),
+                ))
+            }
+        }
     }
     Ok(())
 }
@@ -800,6 +1061,55 @@ pub fn delete_made_volumes(vm_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_setting_becomes_what_the_engine_is_told() {
+        assert_eq!(
+            store_environment("gs://my-volumes").unwrap(),
+            vec![("MIGHTY_GCS_BUCKET", "my-volumes".to_string())]
+        );
+        assert_eq!(
+            store_environment("s3://vols?region=us-east-1").unwrap(),
+            vec![
+                ("MIGHTY_S3_BUCKET", "vols".to_string()),
+                ("MIGHTY_S3_REGION", "us-east-1".to_string()),
+            ]
+        );
+        assert_eq!(
+            store_environment("/var/tmp/store").unwrap(),
+            vec![("MIGHTY_STORE_DIR", "/var/tmp/store".to_string())]
+        );
+        for bad in [
+            "",
+            "bucket",
+            "gs://",
+            "gs://a b",
+            "s3://vols",
+            "s3://vols?region=",
+            "relative/dir",
+        ] {
+            assert!(store_environment(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_volume_is_served_as_a_socket_when_the_daemon_has_one() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = StorageVolume::new("db", Some(root.path()), None).unwrap();
+        assert!(volume.served().is_err(), "not served at all");
+        let dir = root.path().join("db");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dev"), "/dev/ublkb7\n").unwrap();
+        assert_eq!(
+            volume.served().unwrap(),
+            Served::Device(PathBuf::from("/dev/ublkb7"))
+        );
+        std::fs::write(dir.join("nbd.sock"), "").unwrap();
+        assert_eq!(
+            volume.served().unwrap(),
+            Served::Socket(dir.join("nbd.sock"))
+        );
+    }
 
     #[test]
     fn named_volumes_are_told_from_directories_and_other_mounts() {

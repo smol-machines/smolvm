@@ -4316,7 +4316,13 @@ impl AgentManager {
         {
             resources_for_config.volume_mounts = volume_devices
                 .iter()
-                .map(|(_, target, read_only)| (target.clone(), *read_only))
+                .map(|disk| {
+                    (
+                        disk.target.clone(),
+                        disk.read_only,
+                        disk.format.map(str::to_string),
+                    )
+                })
                 .collect();
         }
         let extra_disks = {
@@ -4353,8 +4359,8 @@ impl AgentManager {
             // was not unmounted has a log to replay before it can be read,
             // and it cannot replay it on a device it may not write. The
             // guest mounts it read-only.
-            for (device, _, _) in volume_devices {
-                __d.push((device, false, crate::data::disk::DiskFormat::Raw));
+            for disk in volume_devices {
+                __d.push((disk.path, false, crate::data::disk::DiskFormat::Raw));
             }
             __d
         };

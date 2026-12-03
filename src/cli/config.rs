@@ -15,6 +15,10 @@ pub enum ConfigCmd {
     /// Manage registry configuration
     #[command(subcommand)]
     Registries(RegistriesCmd),
+
+    /// Where named volumes (`-v NAME:/path`) are kept. With no flags, shows
+    /// the current setting.
+    Volumes(VolumesCmd),
 }
 
 impl ConfigCmd {
@@ -22,7 +26,78 @@ impl ConfigCmd {
         match self {
             ConfigCmd::Show(cmd) => cmd.run(),
             ConfigCmd::Registries(cmd) => cmd.run(),
+            ConfigCmd::Volumes(cmd) => cmd.run(),
         }
+    }
+}
+
+// ============================================================================
+// Volumes Command
+// ============================================================================
+
+/// Where named volumes are kept
+#[derive(Args, Debug)]
+pub struct VolumesCmd {
+    /// The object store volumes live in: `gs://BUCKET`,
+    /// `s3://BUCKET?region=REGION`, or a directory's absolute path (for one
+    /// host). The host's own identity is used for a bucket.
+    #[arg(long, value_name = "STORE")]
+    pub store: Option<String>,
+
+    /// The volume engine's directory on this host (unsent writes and cache),
+    /// on a real disk.
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<std::path::PathBuf>,
+
+    /// The engine's binary, when `mighty` is not beside smolvm or on the PATH.
+    #[arg(long, value_name = "PATH")]
+    pub engine: Option<std::path::PathBuf>,
+}
+
+impl VolumesCmd {
+    pub fn run(self) -> Result<()> {
+        let mut settings = SmolSettings::load_for_edit()?;
+        if self.store.is_some() || self.dir.is_some() || self.engine.is_some() {
+            if let Some(store) = self.store {
+                // Refused here, not at the first machine that needs it.
+                smolvm::mighty_volume::store_environment(&store)?;
+                settings.volumes.store = Some(store);
+            }
+            for (given, kept) in [
+                (self.dir, &mut settings.volumes.dir),
+                (self.engine, &mut settings.volumes.engine),
+            ] {
+                if let Some(path) = given {
+                    if !path.is_absolute() {
+                        return Err(smolvm::Error::config(
+                            "volumes",
+                            format!("'{}' is not an absolute path", path.display()),
+                        ));
+                    }
+                    *kept = Some(path);
+                }
+            }
+            settings.save()?;
+        }
+        let shown = |value: Option<String>| value.unwrap_or_else(|| "(not set)".to_string());
+        println!("Volumes:");
+        println!("  store:  {}", shown(settings.volumes.store.clone()));
+        println!(
+            "  dir:    {}",
+            smolvm::mighty_volume::default_daemon_dir().display()
+        );
+        println!(
+            "  engine: {}",
+            shown(
+                settings
+                    .volumes
+                    .engine
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+            )
+            .replace("(not set)", "mighty, beside smolvm or on the PATH")
+        );
+        Ok(())
     }
 }
 

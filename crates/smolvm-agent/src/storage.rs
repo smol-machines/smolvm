@@ -587,7 +587,7 @@ pub(crate) fn volume_disk_devices() -> Vec<String> {
         .and_then(|value| parse_volume_disks_env(&value))
         .unwrap_or_default()
         .into_iter()
-        .map(|(device, _, _)| device)
+        .map(|volume| volume.device)
         .collect()
 }
 
@@ -708,31 +708,108 @@ const VOLUME_DISK_TAG_PREFIX: &str = "smolvm_volume";
 /// The named volumes the host attached, from `SMOLVM_VOLUME_DISKS`: each a
 /// virtio disk, the guest path it is mounted at and whether it is read-only.
 /// `None` when the value is not one the host writes.
-fn parse_volume_disks_env(value: &str) -> Option<Vec<(String, String, bool)>> {
+fn parse_volume_disks_env(value: &str) -> Option<Vec<VolumeDisk>> {
     value
         .split(',')
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
-            let (entry, read_only) = match entry.strip_suffix(":ro") {
-                Some(entry) => (entry, true),
-                None => (entry, false),
-            };
-            let (device, target) = entry.split_once(':')?;
+            let mut fields = entry.split(':');
+            let (device, target) = (fields.next()?, fields.next()?);
+            let (mut read_only, mut format) = (false, None);
+            for option in fields {
+                match option {
+                    "ro" if !read_only => read_only = true,
+                    "mkfs=xfs" if format.is_none() => format = Some("xfs"),
+                    "mkfs=ext4" if format.is_none() => format = Some("ext4"),
+                    _ => return None,
+                }
+            }
             let letter = device.strip_prefix("/dev/vd")?;
             let known = letter.len() == 1 && letter.bytes().all(|b| b.is_ascii_lowercase());
             let plain = target.starts_with('/')
                 && target.len() > 1
-                && !target.contains(':')
                 && !target.split('/').any(|part| part == "." || part == "..");
-            (known && plain).then(|| (device.to_string(), target.to_string(), read_only))
+            // A volume mounted read-only is never given a filesystem.
+            (known && plain && !(read_only && format.is_some())).then(|| VolumeDisk {
+                device: device.to_string(),
+                target: target.to_string(),
+                read_only,
+                format,
+            })
         })
         .collect()
 }
 
+/// One named volume the host attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VolumeDisk {
+    /// The virtio disk it arrived as.
+    device: String,
+    /// Where it is mounted.
+    target: String,
+    /// Mounted read-only.
+    read_only: bool,
+    /// The filesystem to give it if it is blank. `None` when the host has
+    /// seen to that, or it is read-only.
+    format: Option<&'static str>,
+}
+
+/// How much of a disk's start is read to call it blank.
+const BLANK_PROBE: usize = 4 << 20;
+
+/// Whether a disk is blank: every byte of its first 4 MiB is zero. Every
+/// filesystem, partition table and volume manager this guest could meet
+/// writes something there, so a disk that passes holds none of them. A disk
+/// that cannot be read is not blank.
+#[cfg(target_os = "linux")]
+fn starts_blank(device: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(device)?;
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut left = BLANK_PROBE;
+    while left > 0 {
+        let want = buffer.len().min(left);
+        file.read_exact(&mut buffer[..want])?;
+        if buffer[..want].iter().any(|byte| *byte != 0) {
+            return Ok(false);
+        }
+        left -= want;
+    }
+    Ok(true)
+}
+
+/// Give a blank volume its filesystem. Called only for a disk
+/// [`starts_blank`] has passed.
+#[cfg(target_os = "linux")]
+fn format_volume_disk(device: &str, fstype: &str) -> std::io::Result<()> {
+    let (mkfs, args): (&str, &[&str]) = match fstype {
+        "xfs" => ("mkfs.xfs", &["-q", "-f", "-K"]),
+        _ => (
+            "mkfs.ext4",
+            &[
+                "-q",
+                "-F",
+                "-E",
+                "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
+            ],
+        ),
+    };
+    let made = Command::new(mkfs).args(args).arg(device).output()?;
+    if made.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "{mkfs} on {device}: {}",
+            String::from_utf8_lossy(&made.stderr).trim()
+        )))
+    }
+}
+
 /// Mount each named volume at a staging path, as the filesystem it holds, and
-/// return its boot mount. The host gave a blank volume its filesystem before
-/// it attached it, so nothing is formatted here: a disk that holds none, or
-/// one that will not mount, is an error and is left as it is.
+/// return its boot mount. A volume that holds no filesystem is given one only
+/// when the host asked for that (it could not reach the disk to do it
+/// itself) and the disk is blank; any other disk without one, and one that
+/// will not mount, is an error and is left as it is.
 #[cfg(target_os = "linux")]
 fn mount_volume_disks() -> std::io::Result<Vec<(String, String, bool)>> {
     let Ok(value) = std::env::var(guest_env::VOLUME_DISKS) else {
@@ -745,7 +822,13 @@ fn mount_volume_disks() -> std::io::Result<Vec<(String, String, bool)>> {
         ))
     })?;
     let mut mounts = Vec::new();
-    for (index, (device, target, read_only)) in volumes.into_iter().enumerate() {
+    for (index, volume) in volumes.into_iter().enumerate() {
+        let VolumeDisk {
+            device,
+            target,
+            read_only,
+            format,
+        } = volume;
         let tag = format!("{VOLUME_DISK_TAG_PREFIX}{index}");
         let staging = Path::new(paths::VIRTIOFS_MOUNT_ROOT).join(&tag);
         if !is_mountpoint(&staging) {
@@ -764,14 +847,31 @@ fn mount_volume_disks() -> std::io::Result<Vec<(String, String, bool)>> {
                     );
                 }
             }
-            let fstype = if crate::holds_xfs(&device)? {
-                "xfs"
-            } else if has_ext_superblock(Path::new(&device))? {
-                "ext4"
-            } else {
-                return Err(std::io::Error::other(format!(
-                    "the volume at {target} ({device}) holds no filesystem this machine can mount"
-                )));
+            let holds = |device: &str| -> std::io::Result<Option<&'static str>> {
+                Ok(if crate::holds_xfs(device)? {
+                    Some("xfs")
+                } else if has_ext_superblock(Path::new(device))? {
+                    Some("ext4")
+                } else {
+                    None
+                })
+            };
+            let fstype = match (holds(&device)?, format) {
+                (Some(fstype), _) => fstype,
+                (None, Some(fstype)) if starts_blank(Path::new(&device))? => {
+                    info!(device = %device, guest_path = %target, fstype, "volume is blank, making its filesystem");
+                    format_volume_disk(&device, fstype)?;
+                    holds(&device)?.ok_or_else(|| {
+                        std::io::Error::other(format!(
+                            "the volume at {target} ({device}) holds no filesystem after {fstype} was made on it"
+                        ))
+                    })?
+                }
+                _ => {
+                    return Err(std::io::Error::other(format!(
+                        "the volume at {target} ({device}) holds something that is not a filesystem this machine can mount; it was left as it is"
+                    )))
+                }
             };
             let to_c = |text: &[u8]| {
                 std::ffi::CString::new(text)
@@ -7551,11 +7651,20 @@ mod tests {
 
     #[test]
     fn volume_disks_env_names_virtio_disks_and_absolute_paths() {
+        let disk = |device: &str, target: &str, read_only, format| super::VolumeDisk {
+            device: device.to_string(),
+            target: target.to_string(),
+            read_only,
+            format,
+        };
         assert_eq!(
-            super::parse_volume_disks_env("/dev/vdc:/data,/dev/vdd:/ref/x:ro"),
+            super::parse_volume_disks_env(
+                "/dev/vdc:/data,/dev/vdd:/ref/x:ro,/dev/vde:/new:mkfs=xfs"
+            ),
             Some(vec![
-                ("/dev/vdc".to_string(), "/data".to_string(), false),
-                ("/dev/vdd".to_string(), "/ref/x".to_string(), true),
+                disk("/dev/vdc", "/data", false, None),
+                disk("/dev/vdd", "/ref/x", true, None),
+                disk("/dev/vde", "/new", false, Some("xfs")),
             ])
         );
         assert_eq!(super::parse_volume_disks_env(""), Some(Vec::new()));
@@ -7567,9 +7676,34 @@ mod tests {
             "/dev/vdc:/a/../b",
             "/dev/vdc",
             "/dev/vdc:/data,junk",
+            "/dev/vdc:/data:mkfs=btrfs",
+            "/dev/vdc:/data:ro:mkfs=xfs",
+            "/dev/vdc:/data:rw",
         ] {
             assert_eq!(super::parse_volume_disks_env(bad), None, "{bad}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_disk_whose_start_is_all_zero_is_blank() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(8 << 20).unwrap();
+        assert!(super::starts_blank(&path).unwrap());
+        // One byte, at the very end of what is looked at.
+        file.write_all_at(&[1], (super::BLANK_PROBE - 1) as u64)
+            .unwrap();
+        assert!(!super::starts_blank(&path).unwrap());
+        // A disk shorter than the probe cannot be shown blank.
+        let short = dir.path().join("short");
+        std::fs::File::create(&short)
+            .unwrap()
+            .set_len(1 << 20)
+            .unwrap();
+        assert!(super::starts_blank(&short).is_err());
     }
 
     #[test]

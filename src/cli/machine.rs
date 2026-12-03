@@ -6035,7 +6035,11 @@ impl CreateCmd {
                 }
                 let volume = smolvm::mighty_volume::StorageVolume::new(
                     &volume,
-                    self.volume_daemon.as_deref(),
+                    Some(
+                        self.volume_daemon
+                            .as_deref()
+                            .unwrap_or(&smolvm::mighty_volume::default_daemon_dir()),
+                    ),
                     None,
                 )?
                 .with_attach_flags(

@@ -47,6 +47,25 @@ pub struct SmolSettings {
     /// Local usage journal and optional sharing.
     #[serde(default)]
     pub usage: crate::usage::UsageSection,
+    /// Where named volumes (`-v NAME:/path`) are kept.
+    #[serde(default)]
+    pub volumes: VolumesSection,
+}
+
+/// Where named volumes are kept, and the engine that serves them.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct VolumesSection {
+    /// The object store volumes live in: `gs://BUCKET`,
+    /// `s3://BUCKET?region=REGION`, or a directory on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// The volume engine's own directory on this host: unsent writes and
+    /// cache. On a real disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// The engine's binary, when it is not beside smolvm or on the PATH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<PathBuf>,
 }
 
 /// smolfleet API configuration.
@@ -123,6 +142,13 @@ impl SmolSettings {
 
     /// Load settings purely from the config file (or a legacy-format migration),
     /// without environment overrides.
+    /// The settings as the file holds them, for a command that changes one
+    /// and writes the file back: an environment override is not written into
+    /// the file.
+    pub fn load_for_edit() -> Result<Self> {
+        Self::load_from_disk()
+    }
+
     fn load_from_disk() -> Result<Self> {
         let config_path = match Self::config_path() {
             Ok(p) => p,

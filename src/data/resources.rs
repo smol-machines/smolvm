@@ -209,11 +209,12 @@ pub struct VmResources {
     /// normalized. See `smolvm_protocol::disk_volume`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disk_volumes: Vec<String>,
-    /// The guest path, and whether it is read-only, of each named volume the
-    /// machine mounts: the last disks attached, in this order. Set for a
+    /// The guest path of each named volume the machine mounts, whether it is
+    /// read-only, and the filesystem the guest gives it if it is blank: the
+    /// last disks attached, in this order. Set for a
     /// launch from the machine's volume records and never stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub volume_mounts: Vec<(String, bool)>,
+    pub volume_mounts: Vec<(String, bool, Option<String>)>,
     /// `Some(exceptions)` blocks private, internal and link-local destinations
     /// (`--block-private`) while the public internet stays open; each exception
     /// CIDR (`--allow-private`) re-opens its range. Cloud metadata stays closed.

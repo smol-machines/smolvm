@@ -1956,11 +1956,15 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                 .volume_mounts
                 .iter()
                 .enumerate()
-                .map(|(i, (target, read_only))| {
+                .map(|(i, (target, read_only, format))| {
                     format!(
-                        "/dev/vd{}:{target}{}",
+                        "/dev/vd{}:{target}{}{}",
                         char::from(b'a' + (before + i) as u8),
-                        if *read_only { ":ro" } else { "" }
+                        if *read_only { ":ro" } else { "" },
+                        format
+                            .as_deref()
+                            .map(|fs| format!(":mkfs={fs}"))
+                            .unwrap_or_default()
                     )
                 })
                 .collect();
