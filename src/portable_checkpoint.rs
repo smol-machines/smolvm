@@ -8012,6 +8012,13 @@ pub fn finalize_live_restore(name: &str, record: &VmRecord) -> Result<()> {
     Ok(())
 }
 
+/// Whether a same-machine resume launches with branchable RAM. On Linux x86_64
+/// it does, so libkrun can map the kept RAM image as the machine's read-only
+/// restore input instead of copying it; the install and the launch must agree.
+pub(crate) fn resume_launches_branchable() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "x86_64"))
+}
+
 /// Prepare an explicit same-machine resume. The durable artifact stays intact
 /// if extraction, installation, or the subsequent boot fails.
 pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<RestoredHostImage>> {
@@ -8057,7 +8064,7 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
                 keep_disks,
                 cache_base.as_deref(),
                 None,
-                record.forkable_on_start(),
+                resume_launches_branchable(),
             )?;
             return if checkpoint
                 .host_image
@@ -8109,7 +8116,7 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
             keep_disks,
             cache_base.as_deref(),
             None,
-            record.forkable_on_start(),
+            resume_launches_branchable(),
         )?;
         if checkpoint
             .host_image
