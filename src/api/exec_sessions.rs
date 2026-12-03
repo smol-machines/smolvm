@@ -51,8 +51,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Largest stdin frame: one frame is one message to the agent, so it is
-/// applied whole or not at all.
-pub const MAX_STDIN_FRAME: usize = 64 * 1024;
+/// applied whole or not at all. Frames are applied strictly in order, one round
+/// trip each, so the frame size bounds a remote client's stdin throughput: at
+/// 64 KiB, 8 MiB took 128 round trips (33 s from a client across the internet).
+/// 512 KiB is 700 KB once base64 and JSON wrap it, under the 1 MiB request
+/// body a proxy in front (smol cloud's control) admits, and far under the
+/// protocol's 16 MiB message. Sessions report it as `maxStdinFrame`.
+pub const MAX_STDIN_FRAME: usize = 512 * 1024;
 
 /// How long a session whose exit a reader was handed stays, so a reader whose
 /// answer was lost on the way can ask again.
@@ -1262,6 +1267,43 @@ mod tests {
                 InteractiveInput::Stdin(b"b".to_vec()),
                 InteractiveInput::Eof
             ]
+        );
+    }
+
+    /// A frame of the full size reaches the command as one message, whole; one
+    /// byte more is refused and applies nothing. The largest frame, wrapped as a
+    /// stdin request (base64 in JSON), stays under the 1 MiB request body a
+    /// proxy in front of the node admits.
+    #[tokio::test]
+    async fn a_full_stdin_frame_applies_whole_and_a_larger_one_is_refused() {
+        let s = session(Limits::default(), true);
+        let (tx, mut rx) = crate::agent::interactive_input(16).unwrap();
+        s.set_input(tx).await;
+        let full = vec![7u8; MAX_STDIN_FRAME];
+        assert_eq!(s.apply_stdin(1, &full, false).await, Ok(1));
+        assert_eq!(
+            s.apply_stdin(2, &vec![7u8; MAX_STDIN_FRAME + 1], false)
+                .await,
+            Err(StdinError::TooLarge)
+        );
+        let mut got = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            got.push(event);
+        }
+        assert_eq!(got, vec![InteractiveInput::Stdin(full)]);
+
+        let request = serde_json::json!({
+            "seq": u64::MAX,
+            "data": base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                vec![0xffu8; MAX_STDIN_FRAME]
+            ),
+            "eof": true,
+        });
+        let wire = serde_json::to_vec(&request).unwrap().len();
+        assert!(
+            wire < 1024 * 1024,
+            "the largest frame is {wire} bytes on the wire"
         );
     }
 

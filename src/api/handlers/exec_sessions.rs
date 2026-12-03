@@ -20,7 +20,8 @@
 //!
 //! Client to server:
 //! - binary stdin frames: the frame's sequence number as a big-endian u64,
-//!   then at most 64 KiB of bytes;
+//!   then at most [`MAX_STDIN_FRAME`](crate::api::exec_sessions::MAX_STDIN_FRAME)
+//!   (512 KiB) of bytes;
 //! - text `{"type":"eof","seq":N}` (close stdin), `{"type":"resize","cols","rows"}`,
 //!   `{"type":"ack","offset":N}` (the client holds every byte before N; the
 //!   command may run at most one output window past it), `{"type":"terminate"}`
@@ -114,6 +115,7 @@ fn response(session: &ExecSession, batch: Batch) -> ExecSessionResponse {
         stdin_applied: batch.stdin_applied,
         tty: session.tty,
         interactive: session.interactive,
+        max_stdin_frame: crate::api::exec_sessions::MAX_STDIN_FRAME as u64,
         created_at: session
             .created_at
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -548,7 +550,7 @@ pub async fn list_exec_sessions(
         (status = 200, description = "The last frame applied", body = ExecStdinResponse),
         (status = 404, description = "No such exec on this machine", body = ApiErrorResponse),
         (status = 409, description = "Stdin is closed, or the session takes none", body = ApiErrorResponse),
-        (status = 413, description = "Frame larger than 64 KiB", body = ApiErrorResponse),
+        (status = 413, description = "Frame larger than the session's maxStdinFrame (512 KiB)", body = ApiErrorResponse),
         (status = 503, description = "The command did not take its input in time; nothing applied", body = ApiErrorResponse)
     )
 )]

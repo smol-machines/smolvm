@@ -837,7 +837,7 @@
             }
           },
           "413": {
-            "description": "Frame larger than 64 KiB",
+            "description": "Frame larger than the session's maxStdinFrame (512 KiB)",
             "content": {
               "application/json": {
                 "schema": {
@@ -6018,6 +6018,12 @@
               }
             ]
           },
+          "maxStdinFrame": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The most bytes one stdin frame may carry; a client sends frames up to\nthis size. Absent from nodes that predate it, whose frames carry at\nmost 64 KiB.",
+            "minimum": 0
+          },
           "next": {
             "type": "integer",
             "format": "int64",
@@ -6062,7 +6068,7 @@
         "properties": {
           "data": {
             "type": "string",
-            "description": "The bytes, base64-encoded, at most 64 KiB."
+            "description": "The bytes, base64-encoded, at most the session's `maxStdinFrame`\n(512 KiB)."
           },
           "eof": {
             "type": "boolean",

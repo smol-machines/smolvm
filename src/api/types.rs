@@ -720,6 +720,11 @@ pub struct ExecSessionResponse {
     pub tty: bool,
     /// Its stdin takes sequenced frames.
     pub interactive: bool,
+    /// The most bytes one stdin frame may carry; a client sends frames up to
+    /// this size. Absent from nodes that predate it, whose frames carry at
+    /// most 64 KiB.
+    #[serde(default)]
+    pub max_stdin_frame: u64,
     /// Unix milliseconds.
     pub created_at: u64,
 }
@@ -731,7 +736,8 @@ pub struct ExecStdinRequest {
     /// The frame's sequence number; the first is 1. A frame applies only after
     /// the one before it; a frame already applied is acknowledged and ignored.
     pub seq: u64,
-    /// The bytes, base64-encoded, at most 64 KiB.
+    /// The bytes, base64-encoded, at most the session's `maxStdinFrame`
+    /// (512 KiB).
     #[serde(default, with = "smolvm_protocol::base64_bytes")]
     #[schema(value_type = String)]
     pub data: Vec<u8>,
