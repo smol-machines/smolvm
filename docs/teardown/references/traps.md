@@ -49,7 +49,7 @@ good for finding.
 
 | route | child | argv[1] | carries its boot config |
 |---|---|---|---|
-| plain `machine run` | exec'd | `_boot-vm` | yes, in argv[2] |
+| plain `machine run` | exec'd | `_boot-vm`, from v1.35.5 `_boot-vm-owned` | yes, in argv[2] |
 | pack-run (`--oci-cache`, or any `init`) | **forked, never exec'd** | inherited, so `machine` | **no** |
 
 The forked child inherits the parent's whole command line, so nothing in its argv marks it as a
@@ -63,6 +63,13 @@ outcomes: a false clean.**
 does not. macOS exposes no rename, so the search is scoped by the
 executable path under this `HOME` and the parent chain separates a VM from the CLI that started
 it. Verified against a live orphan on both hosts.
+
+**From v1.35.5 the exec'd child is `_boot-vm-owned <config> <token>`**, not `_boot-vm <config>`.
+On macOS, where argv is the only marker, a match on `_boot-vm` alone found nothing. Measured on
+v1.38.2 on macOS arm64, 2026-12-02: `run.sh` printed `vm_pid=not_observed` for a run that was still
+going, `cleanup.sh --cancel` printed `cancelled=none_recorded` and `vm_processes=none` while the VM
+ran, and the run lasted its whole `sleep 300`. The scripts match both names; Linux matches by
+`comm` and was not affected.
 
 ## Asserting "no machines" immediately after `machine run` fails on a healthy system
 

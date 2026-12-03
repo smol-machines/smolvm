@@ -163,7 +163,7 @@ default.** There are two VM process shapes:
 
 | route | child | argv[1] | carries its boot config |
 |---|---|---|---|
-| plain `machine run` | exec'd | `_boot-vm` | yes, in argv[2] |
+| plain `machine run` | exec'd | `_boot-vm`, from v1.35.5 `_boot-vm-owned` | yes, in argv[2] |
 | pack-run (`--oci-cache`, or any `init`) | **forked, never exec'd** | inherited, so `machine` | **no** |
 
 The forked child inherits the parent's whole command line, so nothing in its argv says it is a VM.
@@ -186,6 +186,13 @@ observed 2026-09-29 on both hosts. On macOS it also lists that CLI, reparented t
 `orphaned-under`; `--cancel` kills only the recorded VM, and the CLI then exits with it.
 
 ## What is cache and what is residue
+**From v1.35.5 the exec'd child is `_boot-vm-owned <config> <token>`**, not `_boot-vm <config>`.
+On macOS, where argv is the only marker, a match on `_boot-vm` alone found nothing. Measured on
+v1.38.2 on macOS arm64, 2026-12-02: `run.sh` printed `vm_pid=not_observed` for a run that was still
+going, `cleanup.sh --cancel` printed `cancelled=none_recorded` and `vm_processes=none` while the VM
+ran, and the run lasted its whole `sleep 300`. The scripts match both names; Linux matches by
+`comm` and was not affected.
+
 
 `ls ~/.cache/smolvm/vms/ | wc -l` is not a leak check. A bake fills two separate caches and
 neither is residue:
