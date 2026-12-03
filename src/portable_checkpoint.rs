@@ -225,11 +225,35 @@ fn stage_readonly_memory(
     deferred: Option<&mut DeferredRestoreSync>,
     own_input: bool,
 ) -> Result<bool> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     // Without the per-VM uid drop the VMM runs as this user, so this user's
     // own file adds no reader or writer the machine does not already have.
     let own_input = own_input && !crate::process::vm_uid_drop_active();
-    if !asset.sha256.is_empty() || !readonly_restore_supported(own_input) {
+    let supported = readonly_restore_supported(own_input);
+    link_readonly_memory(
+        source,
+        vm_dir,
+        asset,
+        sync_pending,
+        deferred,
+        own_input,
+        supported,
+    )
+}
+
+/// [`stage_readonly_memory`] once it is known whether the runtime can take a
+/// read-only RAM input (`supported`).
+#[cfg(target_os = "linux")]
+fn link_readonly_memory(
+    source: &Path,
+    vm_dir: &Path,
+    asset: &CheckpointAsset,
+    sync_pending: bool,
+    deferred: Option<&mut DeferredRestoreSync>,
+    own_input: bool,
+    supported: bool,
+) -> Result<bool> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !asset.sha256.is_empty() || !supported {
         return Ok(false);
     }
     // Checked through the opened file, never a link at the name, and the link
@@ -8501,6 +8525,172 @@ mod readonly_input_owner_tests {
     fn another_users_input_is_never_trusted() {
         assert!(!input_owner_trusted(1001, false, 1000));
         assert!(!input_owner_trusted(1001, true, 1000));
+    }
+
+    /// A kept RAM image of `size` bytes, as a pause leaves one: this user's,
+    /// read-only.
+    #[cfg(target_os = "linux")]
+    fn kept_image(dir: &std::path::Path, size: usize, mode: u32) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("memory.bin");
+        let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn asset(size: u64) -> super::CheckpointAsset {
+        super::CheckpointAsset {
+            path: "checkpoint/memory.bin".into(),
+            size,
+            sha256: String::new(),
+        }
+    }
+
+    /// The machine's read-only input, if one was staged.
+    #[cfg(target_os = "linux")]
+    fn staged_input(vm_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        super::readonly_input_dirs(vm_dir)
+            .into_iter()
+            .map(|dir| dir.join("memory.bin"))
+            .find(|path| path.exists())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kept_ram_image_becomes_the_read_only_input_by_a_link_only_when_it_may() {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let uid_drop = crate::process::vm_uid_drop_active();
+        let root = tempfile::tempdir().unwrap();
+        let image = kept_image(&root.path().join("kept"), 8192, 0o400);
+        let stage = |vm: &str, source: &std::path::Path, size: u64, own: bool| {
+            let vm_dir = root.path().join(vm);
+            std::fs::create_dir_all(&vm_dir).unwrap();
+            let staged = super::link_readonly_memory(
+                source,
+                &vm_dir,
+                &asset(size),
+                false,
+                None,
+                own && !uid_drop,
+                true,
+            );
+            (vm_dir, staged)
+        };
+
+        // Not asked to take the user's own: the rule as it was, root's file only.
+        let (vm_dir, staged) = stage("as-before", &image, 8192, false);
+        assert_eq!(staged.unwrap(), euid == 0);
+        assert_eq!(staged_input(&vm_dir).is_some(), euid == 0);
+
+        // Asked to: the user's own file, unless each machine has a uid of its own.
+        // (A fresh image: one that already has a second name is refused.)
+        let image = kept_image(&root.path().join("kept-own"), 8192, 0o400);
+        let (vm_dir, staged) = stage("own", &image, 8192, true);
+        let taken = euid == 0 || !uid_drop;
+        assert_eq!(staged.unwrap(), taken);
+        if taken {
+            let input = staged_input(&vm_dir).expect("the input is in the machine");
+            let (kept, linked) = (
+                std::fs::metadata(&image).unwrap(),
+                std::fs::metadata(&input).unwrap(),
+            );
+            assert_eq!(
+                (kept.dev(), kept.ino()),
+                (linked.dev(), linked.ino()),
+                "a link, not a copy"
+            );
+            assert!(super::open_readonly_memory(&vm_dir).is_ok());
+        }
+
+        // A runtime that cannot take a read-only input: never.
+        let vm_dir = root.path().join("unable");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let staged =
+            super::link_readonly_memory(&image, &vm_dir, &asset(8192), false, None, true, false);
+        assert!(!staged.unwrap());
+        assert!(staged_input(&vm_dir).is_none());
+
+        // Anyone else may write it: never.
+        let loose = kept_image(&root.path().join("loose"), 8192, 0o464);
+        let (vm_dir, staged) = stage("loose", &loose, 8192, true);
+        assert!(!staged.unwrap());
+        assert!(staged_input(&vm_dir).is_none());
+
+        // Already under a second name: refused outright.
+        if taken {
+            let (vm_dir, staged) = stage("second-name", &image, 8192, true);
+            assert!(staged.is_err());
+            assert!(staged_input(&vm_dir).is_none());
+        }
+
+        // Not the size the checkpoint says: refused outright.
+        let image = kept_image(&root.path().join("kept-size"), 8192, 0o400);
+        let (vm_dir, staged) = stage("size", &image, 4096, true);
+        assert!(staged.is_err());
+        assert!(staged_input(&vm_dir).is_none());
+
+        // A link at the name is not followed to the file it names.
+        let link = root.path().join("link.bin");
+        std::os::unix::fs::symlink(&image, &link).unwrap();
+        let (vm_dir, staged) = stage("link", &link, 8192, true);
+        assert!(!matches!(staged, Ok(true)));
+        assert!(staged_input(&vm_dir).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_resume_that_fails_after_the_link_leaves_the_kept_image_as_it_was() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if crate::process::vm_uid_drop_active() {
+            eprintln!("skipped: each machine has a uid of its own here");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let image = kept_image(&root.path().join("kept"), 1 << 20, 0o400);
+        let before = std::fs::read(&image).unwrap();
+        let vm_dir = root.path().join("vm");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        assert!(super::link_readonly_memory(
+            &image,
+            &vm_dir,
+            &asset(1 << 20),
+            false,
+            None,
+            true,
+            true
+        )
+        .unwrap());
+        // The resume gets no further: what it staged is cleared, as the next
+        // attempt clears it.
+        super::clear_stale_restore_state(&vm_dir).unwrap();
+        assert!(
+            staged_input(&vm_dir).is_none(),
+            "the failed attempt's input is gone"
+        );
+        let kept = std::fs::metadata(&image).unwrap();
+        assert!(
+            std::fs::read(&image).unwrap() == before,
+            "the kept image is byte for byte what it was"
+        );
+        assert_eq!(kept.permissions().mode() & 0o777, 0o400);
+        assert_eq!(kept.nlink(), 1, "and nothing else names it");
+        // And it can be resumed from again.
+        assert!(super::link_readonly_memory(
+            &image,
+            &vm_dir,
+            &asset(1 << 20),
+            false,
+            None,
+            true,
+            true
+        )
+        .unwrap());
+        assert!(super::open_readonly_memory(&vm_dir).is_ok());
     }
 }
 
