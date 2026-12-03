@@ -183,6 +183,10 @@ pub struct VmResources {
     /// Enable Rosetta 2 for x86_64 binary translation on Apple Silicon.
     #[serde(default)]
     pub rosetta: bool,
+    /// Created without a workspace: nothing of the storage disk is bound or
+    /// linked at `/workspace` (see `smolvm_protocol::guest_env::NO_WORKSPACE`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_workspace: bool,
     /// Storage disk size in GiB (None = default 20 GiB).
     pub storage_gib: Option<u64>,
     /// Overlay disk size in GiB (None = default 10 GiB).
@@ -320,6 +324,7 @@ impl Default for VmResources {
             cuda: false,
             nested_virt: false,
             rosetta: false,
+            no_workspace: false,
             storage_gib: None,
             overlay_gib: None,
             block_io: BlockIoEngine::Sync,

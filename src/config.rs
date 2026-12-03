@@ -597,6 +597,11 @@ pub struct VmRecord {
     #[serde(default)]
     pub rosetta: Option<bool>,
 
+    /// Created without a workspace (`--no-workspace`): nothing of the storage
+    /// disk is bound or linked at `/workspace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_workspace: Option<bool>,
+
     /// Platform (`os/arch`) asked for the machine's image at create. `None`
     /// leaves the choice to [`VmRecord::image_platform`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1120,6 +1125,7 @@ impl VmRecord {
             gpu_vram_mib: None,
             nested_virt: None,
             rosetta: None,
+            no_workspace: None,
             oci_platform: None,
             restart: RestartConfig::default(),
             last_exit_code: None,
@@ -1240,6 +1246,7 @@ impl VmRecord {
             gpu_vram_mib: None,
             nested_virt: None,
             rosetta: None,
+            no_workspace: None,
             oci_platform: None,
             restart,
             last_exit_code: None,
@@ -2021,6 +2028,7 @@ impl VmRecord {
             cuda: self.cuda,
             nested_virt: self.nested_virt.unwrap_or(false),
             rosetta: self.rosetta.unwrap_or(false),
+            no_workspace: self.no_workspace.unwrap_or(false),
             storage_gib: self.storage_gb,
             overlay_gib: self.overlay_gb,
             block_io: self.block_io,

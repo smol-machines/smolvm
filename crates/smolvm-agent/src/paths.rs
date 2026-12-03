@@ -42,6 +42,14 @@ pub const IDMAPPED_MOUNT_ROOT: &str = "/run/smolvm/idmapped";
 /// when checking whether a user-provided volume already claims this path.
 pub const WORKSPACE_GUEST_PATH: &str = "/workspace";
 
+/// Whether the machine was created without a workspace
+/// ([`smolvm_protocol::guest_env::NO_WORKSPACE`]): then nothing of the storage
+/// disk is bound or linked at [`WORKSPACE_GUEST_PATH`].
+pub fn workspace_disabled() -> bool {
+    std::env::var(smolvm_protocol::guest_env::NO_WORKSPACE).as_deref()
+        == Ok(smolvm_protocol::guest_env::VALUE_ON)
+}
+
 // =============================================================================
 // Storage Paths
 // =============================================================================

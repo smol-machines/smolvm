@@ -5259,6 +5259,10 @@
               }
             ]
           },
+          "noWorkspace": {
+            "type": "boolean",
+            "description": "Leave `/workspace` to the image: bind no storage-disk workspace there and\nmake no `/workspace` link, for a tool that manages `/workspace` itself\n(syncs a folder into it or mounts its own disk there). The CLI's\n`--no-workspace`."
+          },
           "overlayGb": {
             "type": [
               "integer",

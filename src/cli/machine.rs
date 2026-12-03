@@ -940,6 +940,13 @@ pub struct RunCmd {
     #[arg(long, help_heading = "Resources")]
     pub rosetta: bool,
 
+    /// Leave /workspace to the image: bind no storage-disk workspace there and
+    /// make no /workspace link, for a tool that manages /workspace itself
+    /// (syncs a folder into it or mounts its own disk there). Files written to
+    /// /workspace then live in the machine's own filesystem.
+    #[arg(long, help_heading = "Container")]
+    pub no_workspace: bool,
+
     /// Maximum vCPUs the machine may use [default: 4]. Idle vCPUs cost nothing;
     /// this caps what the workload can consume, it does not reserve it.
     #[arg(long, value_name = "N", help_heading = "Resources")]
@@ -1799,6 +1806,7 @@ impl RunCmd {
         // flag has to be merged here or it never reaches the record.
         params.nested_virt = params.nested_virt || self.nested_virt;
         params.rosetta = params.rosetta || self.rosetta;
+        params.no_workspace = params.no_workspace || self.no_workspace;
         params.oci_platform = self.oci_platform.clone();
         params.guest_subnet = self.guest_subnet.clone();
         if let Some(durability) = self.disk_durability {
@@ -2231,6 +2239,7 @@ impl RunCmd {
             gpu_vram_mib: self.gpu_vram_mib.or(params.gpu_vram_mib),
             cuda: self.cuda || params.cuda,
             rosetta: self.rosetta || params.rosetta,
+            no_workspace: self.no_workspace,
             storage_gib: params.storage_gb,
             overlay_gib: params.overlay_gb,
             allowed_cidrs: params.allowed_cidrs.clone(),
@@ -5591,6 +5600,13 @@ pub struct CreateCmd {
     #[arg(long)]
     pub rosetta: bool,
 
+    /// Leave /workspace to the image: bind no storage-disk workspace there and
+    /// make no /workspace link, for a tool that manages /workspace itself
+    /// (syncs a folder into it or mounts its own disk there). Files written to
+    /// /workspace then live in the machine's own filesystem.
+    #[arg(long)]
+    pub no_workspace: bool,
+
     /// Image platform to pull for a multi-arch image, for example linux/amd64.
     /// Defaults to linux/amd64 with --rosetta, else the guest's architecture.
     #[arg(long = "oci-platform", value_name = "OS/ARCH")]
@@ -5965,6 +5981,7 @@ impl CreateCmd {
             nested_virt,
             gpu_vram_mib,
             rosetta,
+            no_workspace,
             oci_platform,
             expose_socket,
             mount_socket,
@@ -6131,6 +6148,7 @@ impl CreateCmd {
             merge_auto_ports_flags(cli.auto_ports.take(), *auto_ports, auto_ports_exclude);
         cli.gpu |= *gpu;
         cli.rosetta |= *rosetta;
+        cli.no_workspace |= *no_workspace;
         if oci_platform.is_some() {
             cli.oci_platform = oci_platform.clone();
         }

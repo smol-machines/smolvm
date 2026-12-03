@@ -1919,6 +1919,7 @@ pub fn resource_spec_to_vm_resources(spec: &ResourceSpec, network: bool) -> VmRe
         cuda: spec.cuda.unwrap_or(false),
         nested_virt: spec.nested_virt.unwrap_or(false),
         rosetta: false,
+        no_workspace: false,
         storage_gib: spec.storage_gb,
         overlay_gib: spec.overlay_gb,
         block_io: spec.block_io.unwrap_or_default(),

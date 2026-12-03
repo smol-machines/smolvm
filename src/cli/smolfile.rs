@@ -551,6 +551,7 @@ pub fn build_create_spec(
             gpu: sf_gpu.unwrap_or(false),
             gpu_vram_mib: sf_gpu_vram,
             rosetta: sf_rosetta.unwrap_or(false),
+            no_workspace: false,
             // A flag only: `[artifact].oci_platform` is what a pack is built for.
             oci_platform: None,
             nested_virt: false,
@@ -681,6 +682,7 @@ pub fn build_create_params(
         gpu,
         gpu_vram_mib,
         rosetta,
+        no_workspace,
         oci_platform,
         nested_virt,
         cuda,
@@ -750,6 +752,7 @@ pub fn build_create_params(
         gpu,
         gpu_vram_mib,
         rosetta,
+        no_workspace,
         oci_platform,
         dns_filter_hosts: allowed_hosts,
         credential_policy: credentials,

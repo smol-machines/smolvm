@@ -694,6 +694,7 @@ impl ExportVm {
                 gpu_vram_mib: None,
                 nested_virt: false,
                 rosetta: false,
+                no_workspace: false,
                 storage_gib: Some(helper_storage_gib),
                 overlay_gib: None,
                 block_io: Default::default(),

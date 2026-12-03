@@ -843,6 +843,15 @@ pub fn launch_agent_vm_dynamic(
         }
     }
 
+    // A machine created without a workspace: the agent binds and links nothing
+    // at /workspace. Keep in sync with the normal launcher.
+    if config.resources.no_workspace {
+        let env = format!("{}={}", guest_env::NO_WORKSPACE, guest_env::VALUE_ON);
+        if let Ok(cstr) = CString::new(env) {
+            env_strings.push(cstr);
+        }
+    }
+
     // Activate the guest side of each enabled vsock service. These env vars
     // come from the same registry that wired the host ports above.
     for svc in &active_vsock {

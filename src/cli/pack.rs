@@ -901,6 +901,7 @@ impl PackCreateCmd {
                 block_private: None,
                 gpu_vram_mib: None,
                 rosetta: false,
+                no_workspace: false,
                 allowed_cidrs: None,
                 egress_rules: Vec::new(),
             },

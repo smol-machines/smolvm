@@ -797,6 +797,7 @@ impl PackRunCmd {
             block_private: effective_block_private,
             gpu_vram_mib: None,
             rosetta: false,
+            no_workspace: false,
             allowed_cidrs: effective_allowed_cidrs,
             egress_rules: effective_egress_rules,
         };
@@ -2089,6 +2090,7 @@ fn run_from_cache(
         block_private: effective_block_private,
         gpu_vram_mib: None,
         rosetta: false,
+        no_workspace: false,
         allowed_cidrs: effective_allowed_cidrs,
         egress_rules: effective_egress_rules,
     };
@@ -2616,6 +2618,7 @@ fn daemon_start(
         block_private: effective_block_private,
         gpu_vram_mib: None,
         rosetta: false,
+        no_workspace: false,
         allowed_cidrs: effective_allowed_cidrs,
         egress_rules: effective_egress_rules,
     };
