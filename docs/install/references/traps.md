@@ -16,15 +16,17 @@ message points somewhere other than its cause.
 
 ## `krun_start_enter returned: -22 (EINVAL ...)` on macOS
 
-**It means your install path is too long.** The error text names disks and device options; the
-cause is the path length. The one other cause is a binary that lost its hypervisor entitlement by being
-re-signed or built locally; [known limitations](../../limitations.md) has the fix for that, and the
-release binary the installer lays down has it.
+**Before v1.35.4 it means your install path is too long.** The error text names disks and device
+options; the cause is the path length. The one other cause is a binary that lost its hypervisor
+entitlement by being re-signed or built locally; [known limitations](../../limitations.md) has the
+fix for that, and the release binary the installer lays down has it.
 
 A VM's agent socket is `$HOME/Library/Caches/smolvm/vms/<16 hex>/agent.sock`. macOS
 `sockaddr_un.sun_path` holds 104 bytes including the terminator, so once `$HOME` is deep enough
-the socket path no longer fits and **every** VM start fails immediately. Measured by installing
-into `$HOME` directories of increasing length:
+the socket path no longer fits and **every** VM start fails immediately on those releases. From
+v1.35.4 smolvm binds a longer path through a short alias in /tmp and the VM starts; a named network
+(`--network`) still binds its socket at full length and fails with `path must be shorter than
+SUN_LEN`. Measured by installing into `$HOME` directories of increasing length:
 
 | socket path bytes | result |
 |---|---|
@@ -34,7 +36,8 @@ into `$HOME` directories of increasing length:
 | 106 | `-22` |
 
 `scripts/preflight.sh` computes that path and reports `socket_path_bytes` and
-`socket_path_status` before you install anything.
+`socket_path_status` before you install anything, and from v1.35.4 says `aliased` instead of
+blocking.
 
 Of the traps here this one took longest to diagnose, and it was first concluded to be "macOS is
 broken". Everything else was ruled out by running it. The same release boots from a short `$HOME`
@@ -43,9 +46,9 @@ not a regression; the installed binary matches the tarball byte for byte; `kern.
 and an ad-hoc-signed C program linking the release's own `libkrun.dylib` runs a VM to completion
 and accepts smolvm's own `storage.raw` and `overlay.raw`.
 
-**A CI job or an agent harness that installs under a deep temporary directory will hit this and
-will not be able to tell why.** Nothing in the README or the installer mentions a path-length
-limit.
+**A CI job or an agent harness on a release before v1.35.4 that installs under a deep temporary
+directory will hit this and will not be able to tell why.** Nothing in the README or the installer
+mentions a path-length limit.
 
 ## `KVM_DENIED` on a fresh Linux box
 

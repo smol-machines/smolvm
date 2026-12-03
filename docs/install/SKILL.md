@@ -26,11 +26,13 @@ scripts/preflight.sh
 `result=not_installed` on a fresh host means the host is fit and smolvm is simply missing: go on
 to step 2 and run this again afterwards. With another smolvm first on `PATH`, it describes that one
 instead and can end `result=ready`: read `smolvm_path=` and the `note=` before trusting it. Stop on `result=blocked` and read the `note=` lines. The
-two that block a fresh host are
-`accel_access=denied` on Linux (your user cannot open `/dev/kvm`) and `socket_path_status=too_long`
-on macOS (the install path is too deep for a VM's Unix socket). Both have a fix in
-`references/traps.md`, and neither announces itself later: the installer warns about KVM and
-continues, and before v1.28.0 the path limit surfaces as an error about disks.
+one that blocks a fresh host is `accel_access=denied` on Linux (your user cannot open `/dev/kvm`);
+the installer warns about it and continues. On macOS a deep `HOME` gives
+`socket_path_status=aliased`: from v1.35.4 smolvm binds a socket path over the macOS limit through
+a short alias in /tmp and the VM starts, though a named network (`--network`) still fails there.
+With a binary older than v1.35.4 the same `HOME` gives `socket_path_status=too_long` and
+`result=blocked`, and before v1.28.0 that limit surfaces as an error about disks.
+`references/traps.md` has both fixes.
 
 **2. Install from the published release.**
 
@@ -59,8 +61,11 @@ On Linux `info: KVM access verified` appears only when your user can already ope
 
 To install without touching an existing one, point `HOME` at a scratch directory: every path
 smolvm uses moves with it on macOS, and on Linux once `XDG_DATA_HOME` and `XDG_CACHE_HOME` are
-unset, since both outrank `HOME` there. Keep that directory shallow on macOS. This does not work on
-Windows, where state cannot be relocated at all. See `references/layout.md`.
+unset, since both outrank `HOME` there. Keep that directory shallow on macOS if you use a named
+network (`--network`) or a release before v1.35.4. On Windows `HOME` does not move smolvm's state.
+`SMOLVM_DATA_DIR=<root>` moved it to `<root>\AppData\Local\smolvm` on v1.38.2, the one release
+that ran it there; `--state-dir`, which sets the same variable, was not run there. Otherwise it
+stays in `%LOCALAPPDATA%\smolvm`. See `references/layout.md`.
 
 Windows does not use this installer. See `references/windows.md`.
 
@@ -108,7 +113,7 @@ included, so read the plain report first.
 | `platform` | `darwin-aarch64`, `linux-aarch64`, `linux-x86_64` |
 | `accel`, `accel_access` | `hvf` and `kern.hv_support`, or `kvm` and whether `/dev/kvm` is readable and writable |
 | `macos_version`, `hardware_verified` | `hardware_verified=no` and `result=blocked` on an Intel Mac: no `darwin-x86_64` archive is published for v1.29.0 |
-| `socket_path_bytes`, `socket_path_status` | macOS only, and the single most common cause of "macOS is broken" |
+| `socket_path_bytes`, `socket_path_status` | macOS only: `ok`; `aliased` when a VM socket path passes the limit and the binary is v1.35.4 or later, or not installed yet, which boots; `too_long` with an older binary, which blocks |
 | `unsupported` | features this platform does not have |
 | `result` | `ready`, `not_installed` (the host is fit and smolvm is missing) or `blocked` |
 
@@ -131,9 +136,9 @@ included, so read the plain report first.
 
 ## Platform arms
 
-- **macOS arm64**: verified on v1.29.0. The path-length rule in `references/traps.md` applies to
-  every install.
-- **Linux aarch64**: verified on v1.18.2, and run once on v1.22.2. **Linux x86_64**: verified on
+- **macOS arm64**: verified on v1.29.0. The path-length rule in `references/traps.md` applies before
+  v1.35.4, and to a named network (`--network`) on every release.
+- **Linux aarch64**: verified on v1.38.2 and v1.18.2, and run once on v1.22.2. **Linux x86_64**: verified on
   v1.14.2, and installed on v1.14.6 for the gpu-cuda run. The `kvm` group check applies to every
   fresh host.
 - **Intel Mac**: the installer accepts macOS 11 or later on Intel and then stops at the download,
@@ -151,8 +156,8 @@ arm64 on v1.23.0: `result=not_installed`, the install, then `result=ready`, `gue
 `guest_kernel=Linux 6.12.95`, `is_a_vm=yes`, `result=boot_ok`.
 
 **2. "smolvm is installed but every `machine run` fails with `krun_start_enter returned: -22`.
-What is wrong?"** Reproduced on macOS on v1.22.2 by installing into a 52-character `HOME`. The
-preflight names the cause before any VM is started:
+What is wrong?"** On a release before v1.35.4: reproduced on macOS on v1.22.2 by installing into a
+52-character `HOME`. The preflight names the cause before any VM is started:
 
 ```
 socket_path_bytes=106
@@ -161,7 +166,8 @@ result=blocked
 ```
 
 and the boot then fails with `krun_start_enter returned: -22 (EINVAL ...)`, whose text blames
-disks and device options.
+disks and device options. From v1.35.4 the same `HOME` gives `socket_path_status=aliased` and the
+boot succeeds.
 
 **3. "Set up smolvm somewhere throwaway so it does not touch my existing install, then remove
 it."** Install under a scratch `HOME`, then `install.sh --uninstall`; on v1.22.2 it printed

@@ -28,7 +28,8 @@ The `teardown` packet's `references/locations.md` has the full tree, including w
 leaves behind on purpose.
 
 **To install without touching an existing copy**, point `HOME` at a scratch directory;
-`references/layout.md` has the conditions on Linux and macOS and why the directory must stay shallow.
+`references/layout.md` has the conditions on Linux and macOS and when the directory must stay
+shallow.
 
 ## Windows
 

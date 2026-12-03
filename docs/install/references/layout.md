@@ -22,8 +22,9 @@ sparse disks with 20 GiB storage and 10 GiB overlay **apparent** size; actual us
 
 On macOS, and on Linux once `XDG_DATA_HOME` and `XDG_CACHE_HOME` are unset, running the installer
 with `HOME` pointed at a scratch directory puts every path smolvm uses inside it; the runs recorded in
-this packet were isolated that way. Keep that directory shallow on macOS or you will hit the socket
-path limit in `references/traps.md`.
+this packet were isolated that way. Keep that directory shallow on macOS if you use a named network
+(`--network`) or a release before v1.35.4, or you will hit the socket path limit in
+`references/traps.md`.
 
 ```bash
 unset XDG_DATA_HOME XDG_CACHE_HOME   # Linux: these outrank HOME for the installer and smolvm
@@ -32,7 +33,9 @@ curl -sSL https://smolmachines.com/install.sh | bash -s -- --version 1.23.0
 /tmp/sk/.local/bin/smolvm --version
 ```
 
-This does not work on Windows: state there cannot be relocated at all. See
+On Windows `HOME` does not move smolvm's state. `SMOLVM_DATA_DIR=<root>` moved it to
+`<root>\AppData\Local\smolvm` on v1.38.2, the one release that ran it there; `--state-dir`, which
+sets the same variable, was not run there. Otherwise it stays in `%LOCALAPPDATA%\smolvm`. See
 `references/windows.md`.
 
 ## Upgrade
