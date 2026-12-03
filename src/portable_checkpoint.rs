@@ -1808,6 +1808,21 @@ impl Drop for TmpfsReservation {
     }
 }
 
+/// The tmpfs that runtime captures in flight have reserved (bytes).
+pub(crate) fn capture_tmpfs_reserved_bytes() -> u64 {
+    TMPFS_RESERVED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// What a capture may stage on tmpfs: the free tmpfs, but no more than the VM
+/// slice can still take, since the VMM that writes the image is in the slice
+/// and its tmpfs pages are charged there. A slice without a cap (or no slice)
+/// leaves the tmpfs as the limit.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn capture_tmpfs_room(tmpfs_free: Option<u64>, slice_free: Option<u64>) -> Option<u64> {
+    let tmpfs_free = tmpfs_free?;
+    Some(slice_free.map_or(tmpfs_free, |slice| slice.min(tmpfs_free)))
+}
+
 /// Reserve `needed` bytes of tmpfs that currently has `free`, counting what
 /// other captures have already reserved. `None` when it does not fit.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1840,7 +1855,12 @@ fn runtime_capture_dir_preferring_tmpfs(name: &str, vm: &VmRecord) -> Result<Run
         let root = capture_tmpfs_root();
         let reservation = root
             .as_ref()
-            .and_then(|_| free_bytes(Path::new("/dev/shm")))
+            .and_then(|_| {
+                capture_tmpfs_room(
+                    free_bytes(Path::new("/dev/shm")),
+                    crate::agent::fork::vm_slice_free_bytes(),
+                )
+            })
             .and_then(|free| reserve_tmpfs(needed, free));
         let usable = reservation.is_some()
             // tmpfs pages are RAM: never push the host into swap for this.
@@ -9273,6 +9293,22 @@ mod tests {
     // Concurrent captures share tmpfs: each reservation counts the others, so
     // a burst cannot promise the same free bytes twice, and a finished capture
     // gives its share back.
+    #[test]
+    fn a_capture_stages_on_tmpfs_only_within_the_vm_slice() {
+        let gib = 1u64 << 30;
+        // 362 GiB of free tmpfs but a slice with 20 GiB left: the slice decides,
+        // so a 41 GiB capture image goes to disk instead.
+        let room = capture_tmpfs_room(Some(362 * gib), Some(20 * gib)).unwrap();
+        assert_eq!(room, 20 * gib);
+        assert!(reserve_tmpfs(41 * gib, room).is_none());
+        assert_eq!(capture_tmpfs_room(Some(362 * gib), None), Some(362 * gib));
+        assert_eq!(
+            capture_tmpfs_room(Some(8 * gib), Some(20 * gib)),
+            Some(8 * gib)
+        );
+        assert_eq!(capture_tmpfs_room(None, Some(20 * gib)), None);
+    }
+
     #[test]
     fn tmpfs_reservations_cannot_oversubscribe_free_space() {
         let gib = 1u64 << 30;
