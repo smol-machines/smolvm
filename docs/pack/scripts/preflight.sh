@@ -194,15 +194,18 @@ else
     note "could not read free memory; the export helper asks for $EXPORTER_MIB MiB and the image pull VM for $IMAGE_VM_MIB MiB"
 fi
 
-# An isolated data root on Linux does not carry the agent rootfs: the variable
-# moves where it is looked up and the installer does not write it there.
+# From v1.29.0 smolvm copies the installed agent rootfs into an isolated data
+# root itself when it starts (#1667). Before it, the variable moves where the
+# rootfs is looked up and the installer does not write it there.
 if [ "$kernel" = "Linux" ] && [ -n "${SMOLVM_DATA_DIR:-}" ]; then
     if [ -d "$SMOLVM_DATA_DIR/.local/share/smolvm/agent-rootfs" ]; then
         emit data_root_rootfs present
+    elif [ -n "${version:-}" ] && [ "$(printf '%s\n%s\n' "$version" 1.29.0 | sort -V | head -1)" = "1.29.0" ]; then
+        emit data_root_rootfs copied_at_start
     else
         emit data_root_rootfs missing
         blocked=1
-        note "SMOLVM_DATA_DIR is set and holds no agent-rootfs, so the first boot fails with 'agent rootfs not found'. Copy the installer's agent-rootfs into \$SMOLVM_DATA_DIR/.local/share/smolvm/ first."
+        note "SMOLVM_DATA_DIR is set and holds no agent-rootfs, and smolvm ${version:-unknown} does not copy it there (v1.29.0 and later do), so the first boot fails with 'agent rootfs not found'. Copy the installer's agent-rootfs into \$SMOLVM_DATA_DIR/.local/share/smolvm/ first, or upgrade."
     fi
 fi
 

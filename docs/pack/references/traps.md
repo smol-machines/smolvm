@@ -189,7 +189,7 @@ takes a `.smolmachine`, documented as "Create from a `.smolmachine` pack or rest
 `.smolcheckpoint`". From v1.19.1 `machine checkpoint --help` names the file `.checkpoint` instead,
 and its error for any other name is `output must end in .checkpoint`; v1.22.2 accepts both.
 
-## An isolated data root on Linux does not carry the agent rootfs
+## Before v1.29.0 an isolated data root on Linux does not carry the agent rootfs
 
 `SMOLVM_DATA_DIR` relocates the whole data root **including where the agent rootfs is looked up**,
 and the installer does not write it there. The first boot under an isolated root fails with:
@@ -198,16 +198,16 @@ and the installer does not write it there. The first boot under an isolated root
 agent rootfs not found: <data root>/.local/share/smolvm/agent-rootfs
 ```
 
-which points at a missing file rather than at the variable that moved it. Copy the installer's
-`agent-rootfs` in first:
+which points at a missing file rather than at the variable that moved it. From v1.29.0 smolvm
+copies it in itself. Before it, copy the installer's `agent-rootfs` in first:
 
 ```bash
 mkdir -p "$SMOLVM_DATA_DIR/.local/share/smolvm"
 cp -r "$HOME/.local/share/smolvm/agent-rootfs" "$SMOLVM_DATA_DIR/.local/share/smolvm/"
 ```
 
-`scripts/preflight.sh` reports `data_root_rootfs=missing` when the variable is set and the rootfs
-is not there.
+`scripts/preflight.sh` reports `data_root_rootfs=missing` when the variable is set, the rootfs is
+not there and the binary is older than v1.29.0, and `copied_at_start` on v1.29.0 and later.
 
 ## `smolvm machine prune` needs a machine, and it starts one
 

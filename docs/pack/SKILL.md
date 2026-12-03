@@ -218,8 +218,9 @@ Full detail with the evidence in `references/traps.md`. The ones that cost the m
   its egress policy, host ports, labels, environment, stop, health and restart settings can be set.
   The same rules apply to the serve API and to the SDKs' `.smolmachine` images. Before v1.34 several
   flags were dropped on `--from` without an error.
-- **On Linux, `SMOLVM_DATA_DIR` moves where the agent rootfs is looked up and the installer does
-  not write it there**, so an isolated data root needs the rootfs copied in before the first boot.
+- **From v1.29.0 smolvm copies the installed agent rootfs into a `SMOLVM_DATA_DIR` root itself**
+  when it starts; before v1.29.0 the variable moved where the rootfs was looked up and the
+  installer did not write it there, so an isolated root needed the rootfs copied in first.
 
 ## Security defaults, and why they are the defaults
 
@@ -230,8 +231,8 @@ Full detail with the evidence in `references/traps.md`. The ones that cost the m
 - **Packing does not narrow what the artifact may do.** The recorded entrypoint, command,
   environment and network setting come from the source, so a machine created with `--net`
   produces an artifact that expects a network. Decide that on the source, not afterwards. CPUs and
-  memory do not come from the source: they are `pack create --cpus` and `--mem`, else the
-  Smolfile, else 4 and 8192 MiB.
+  memory are `pack create --cpus` and `--mem`, else the Smolfile, else, for a `--from-vm` pack from
+  v1.29.0, the source machine's, else 4 and 8192 MiB.
 - **The scripts pack only a machine they created**, named under the `smolskill-` prefix and
   recorded in a state file, and cleanup deletes only those and, through `--cascade`, any machine
   branched from one of them, whatever its name. Any other machine you or another session made by
