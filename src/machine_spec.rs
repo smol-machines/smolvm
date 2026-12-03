@@ -1343,7 +1343,11 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 return Err(fixed("GPU VRAM", TOPOLOGY));
             }
             let rosetta = same_flag("rosetta", rosetta, false)?;
-            let no_workspace = same_flag("no workspace", no_workspace, false)?;
+            // Not a property the checkpoint fixes: the restored guest keeps the
+            // setting it ran with in its RAM, and the caller (a control
+            // restoring a machine it created with it) says so, so the record
+            // carries it and later cold boots agree.
+            let no_workspace = no_workspace;
             let nested_virt =
                 same_flag("nested virtualization", nested_virt, checkpoint.nested_virt)?;
             let cuda = same_flag("cuda", cuda, false)?;

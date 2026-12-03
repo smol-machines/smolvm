@@ -1569,7 +1569,7 @@ fn cases() -> Vec<Case> {
             .cli(&["--no-workspace"])
             .api(|_| json(serde_json::json!({"noWorkspace": true})))
             .embedded(|e, _| e.spec.resources.no_workspace = true)
-            .checkpoint(Refused("no workspace")),
+            .checkpoint(Applied),
         case!(
             oci_platform,
             |s, _| s.oci_platform = Some("linux/amd64".into()),
