@@ -382,6 +382,10 @@ pub(crate) fn pin_dir(
                 _ => {}
             }
         }
+        // A missing directory fails `NotFound`, as the Unix open does; callers make it on that.
+        if !std::fs::symlink_metadata(&path)?.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
         Ok(PinnedDir { path })
     }
 }

@@ -5607,6 +5607,16 @@ tmpfs /tmp tmpfs rw 0 0
         }
     }
 
+    /// A machine's first fork makes its snapshot index: without it no
+    /// generation directory can be created and no branch is made.
+    #[test]
+    fn pinning_a_missing_snapshot_index_makes_it() {
+        let machine = tempfile::tempdir().unwrap();
+        let root = pin_machine_subdir(machine.path(), "s", true).unwrap();
+        std::fs::create_dir(root.join("generation")).unwrap();
+        assert!(machine.path().join("s").join("generation").is_dir());
+    }
+
     /// The modes are set on the directories themselves: an index swapped
     /// for a link to a host directory is refused, never chmodded through.
     #[cfg(target_os = "linux")]
