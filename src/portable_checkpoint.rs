@@ -2573,7 +2573,7 @@ fn capture_with_completion(
         log_phase(name, "capture_sync", &mut phase);
         crate::agent::fork::trim_guest_disks(name);
         log_phase(name, "capture_trim", &mut phase);
-        release_free_guest_memory(name, &control);
+        release_free_guest_memory(name, &control, stop_after_capture);
         log_phase(name, "capture_free_memory_hint", &mut phase);
     }
     if stop_after_capture {
@@ -3799,16 +3799,93 @@ fn validate_clock(checkpoint: &PortableCheckpointManifest) -> Result<()> {
 /// every free block to discard, and the capture then skips it as zeros. Best
 /// effort: a VMM without `HINT_FREE` or a guest without the feature only makes
 /// the checkpoint bigger.
-fn release_free_guest_memory(name: &str, control: &Path) {
+///
+/// The guest holds every block it hints until the host says the round is
+/// over, and then frees them from a work queue on its own schedule. Captured
+/// before that, the guest frees them after the resume instead, where its free
+/// page reporting hands gigabytes back to the host one block at a time and the
+/// first commands wait seconds for it. So the capture waits, briefly, until the
+/// guest has its free memory back.
+fn release_free_guest_memory(name: &str, control: &Path, wait_for_return: bool) {
     crate::agent::fork::compact_guest_memory(name);
+    let free_before = wait_for_return.then(|| guest_free_kib(name)).flatten();
     match crate::agent::fork::control_socket_cmd_with_timeout(
         control,
         "HINT_FREE 2000",
         std::time::Duration::from_secs(5),
     ) {
         Ok(reply) => tracing::info!(machine = name, reply = ?reply.trim(), "free page hint"),
-        Err(error) => tracing::debug!(machine = name, %error, "free page hint unavailable"),
+        Err(error) => {
+            tracing::debug!(machine = name, %error, "free page hint unavailable");
+            return;
+        }
     }
+    // Only a capture that stops the machine waits: one that leaves it running
+    // would make every checkpoint of a live machine up to three seconds longer
+    // for the sake of a copy that may never be resumed.
+    if !wait_for_return {
+        return;
+    }
+    if let Some(before) = free_before {
+        let started = std::time::Instant::now();
+        let after = wait_for_guest_free_kib(name, hinted_memory_returned_kib(before));
+        tracing::info!(machine = name, free_before_kib = before, free_after_kib = ?after, elapsed_ms = started.elapsed().as_millis() as u64, "hinted memory returned");
+    }
+}
+
+/// How long the capture waits for the guest to free what it hinted.
+const HINT_RETURN_WAIT_SECS: u32 = 3;
+
+/// The free memory, in KiB, at which the guest has freed what it held for the
+/// hint: what it had before, less a little for whatever ran meanwhile.
+fn hinted_memory_returned_kib(before_kib: u64) -> u64 {
+    before_kib.saturating_sub((before_kib / 64).max(64 * 1024))
+}
+
+fn guest_exec_stdout(name: &str, script: String) -> Option<String> {
+    let socket = crate::agent::vm_data_dir(name).join("agent.sock");
+    let mut client = crate::agent::AgentClient::connect_with_retry(&socket).ok()?;
+    match client.vm_exec(
+        vec!["/bin/sh".to_string(), "-c".to_string(), script],
+        Vec::new(),
+        None,
+        Some(std::time::Duration::from_secs(
+            u64::from(HINT_RETURN_WAIT_SECS) + 5,
+        )),
+        None,
+    ) {
+        Ok((0, stdout, _)) => Some(String::from_utf8_lossy(&stdout).into_owned()),
+        _ => None,
+    }
+}
+
+/// `MemFree` from a guest's `/proc/meminfo`, in KiB.
+fn parse_mem_free_kib(meminfo: &str) -> Option<u64> {
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemFree:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn guest_free_kib(name: &str) -> Option<u64> {
+    parse_mem_free_kib(&guest_exec_stdout(name, "cat /proc/meminfo".to_string())?)
+}
+
+/// Wait in the guest, at most [`HINT_RETURN_WAIT_SECS`], until it has
+/// `target_kib` free; returns what it then has. One exec, polling inside the
+/// guest, so the wait is not a host round trip per sample.
+fn wait_for_guest_free_kib(name: &str, target_kib: u64) -> Option<u64> {
+    let polls = HINT_RETURN_WAIT_SECS * 50;
+    let script = format!(
+        "i=0; while [ $i -lt {polls} ]; do \
+         f=$(awk '/^MemFree:/ {{print $2}}' /proc/meminfo); \
+         [ \"$f\" -ge {target_kib} ] && break; sleep 0.02; i=$((i+1)); done; \
+         cat /proc/meminfo"
+    );
+    parse_mem_free_kib(&guest_exec_stdout(name, script)?)
 }
 
 fn checkpoint_cpu_contract() -> Result<CheckpointCpuContract> {
@@ -8519,6 +8596,30 @@ mod launched_backend_tests {
             assert_eq!(B::from_label(b.label()), Some(b));
         }
         assert_eq!(B::from_label("bogus"), None);
+    }
+}
+
+#[cfg(test)]
+mod hinted_memory_tests {
+    use super::*;
+
+    #[test]
+    fn mem_free_is_read_from_meminfo() {
+        let meminfo = "MemTotal:       12288000 kB\nMemFree:        11142208 kB\nMemAvailable:   11500000 kB\n";
+        assert_eq!(parse_mem_free_kib(meminfo), Some(11_142_208));
+        assert_eq!(parse_mem_free_kib("MemTotal: 1 kB\n"), None);
+        assert_eq!(parse_mem_free_kib("MemFree: x kB\n"), None);
+    }
+
+    #[test]
+    fn the_wait_allows_for_what_ran_meanwhile() {
+        // 64 MiB at least, a sixty-fourth of what was free on bigger machines.
+        assert_eq!(
+            hinted_memory_returned_kib(1024 * 1024),
+            1024 * 1024 - 64 * 1024
+        );
+        assert_eq!(hinted_memory_returned_kib(11_142_208), 11_142_208 - 174_097);
+        assert_eq!(hinted_memory_returned_kib(1024), 0);
     }
 }
 
