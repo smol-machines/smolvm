@@ -492,7 +492,7 @@ pub(crate) fn open_readonly_memory(vm_dir: &Path) -> Result<std::fs::File> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(&input_dir)?;
     let metadata = directory.metadata()?;
-    if metadata.uid() != 0 || metadata.mode() & 0o777 != 0o700 {
+    if !readonly_input_owner(metadata.uid()) || metadata.mode() & 0o777 != 0o700 {
         return Err(Error::agent(
             "open restore RAM",
             "input directory must be service-owned mode 0700",
