@@ -68,9 +68,10 @@ printf 'result=FAILED rc=%s\n' "$rc"
 # the helper VM nor its memory, and the cause is usually one of two things.
 if printf '%s' "$out" | grep -q 'did not become ready'; then
     printf 'diagnosis: the bake runs in a helper machine (init-bake-<hash>-<pid>) which takes\n'
-    printf '  the DEFAULT memory, 8192 MiB, ignoring the --mem on your command. If this host\n'
-    printf '  cannot boot a VM that large, the bake can never succeed and the error says so\n'
-    printf '  nowhere. Control boot at 2048 MiB:\n'
+    printf '  the DEFAULT memory, ignoring the --mem on your command: from v1.34.1 half of this\n'
+    printf "  host's RAM, at most 8192 MiB, and 8192 MiB before it. If this host cannot boot a\n"
+    printf '  VM that large, the bake can never succeed and the error says so nowhere. Control\n'
+    printf '  boot at 2048 MiB:\n'
     if "$SMOLVM" machine run --mem 2048 --net --image alpine -- echo CONTROL_OK 2>&1 | grep -q CONTROL_OK; then
         printf '  control_boot_2048=ok\n'
         printf '  So small VMs boot here and the helper does not: this host cannot give the bake\n'

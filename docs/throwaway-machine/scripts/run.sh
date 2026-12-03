@@ -17,7 +17,8 @@
 #                       offline does not work: macOS before v1.20.2, where
 #                       --oci-cache with any mount never boots
 #                       (smol-machines/smolvm#1192), and any host that cannot give
-#                       the bake helper its 8192 MiB.
+#                       the bake helper its default memory (half the host's RAM up
+#                       to 8192 MiB from v1.34.1, 8192 MiB before it).
 #
 # The CLI runs in the background below so the script can record the VM's pid
 # before the workload finishes. A background command in a script starts with

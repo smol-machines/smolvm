@@ -153,8 +153,8 @@ fi
 # --- memory and disk ---------------------------------------------------------
 
 # The scripts start every machine with --mem 1024. A host that cannot boot that
-# inside smolvm's fixed 30 s readiness window fails with "agent did not become
-# ready", which names neither memory nor the host.
+# fails with "agent did not become ready" (from v1.29.0 after 30 s without boot
+# progress, or 180 s in all), which names neither memory nor the host.
 emit memory_required_mib 1024
 mkdir -p "$STORE_DIR" 2>/dev/null
 free_kb="$(df -Pk "$STORE_DIR" 2>/dev/null | awk 'NR==2{print $4}')"

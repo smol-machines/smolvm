@@ -83,13 +83,14 @@ guest kernel is not the host's. `--image <ref>` boots another image; when Docker
 failure it prints the three misreadings that cost the most time, before you clean up and lose the
 evidence.
 
-It boots a 2048 MiB guest, and a machine you create without `--mem` asks for 8192. A host can pass
-this step and still fail every default-size machine with `agent did not become ready within 30
+It boots a 2048 MiB guest, and a machine you create without `--mem` asks for the default: from
+v1.34.1 half of this host's RAM, between 1024 and 8192 MiB, and 8192 MiB before it. A host can pass
+this step and still fail every default-size machine with `agent did not become ready within N
 seconds`; if your work uses the default, boot one at that size too. `references/traps.md` has the
-measurement. From v1.22.0 the first run of each registry image also starts a seed helper at 8192
-MiB whatever `--mem` says. When that helper cannot start the run prints
-`WARN no image seed; pulling in the guest` and goes on: after the helper's 30 s timeout on a host
-that cannot boot 8192 MiB, or at once when the helper's own pull is refused, as it is under the rate
+measurement. From v1.22.0 the first run of each registry image also starts a seed helper at that
+default memory whatever `--mem` says. When that helper cannot start the run prints
+`WARN no image seed; pulling in the guest` and goes on: after the helper's readiness timeout on a
+host that cannot boot it, or at once when the helper's own pull is refused, as it is under the rate
 limit.
 
 **4. Clean up.**

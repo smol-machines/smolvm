@@ -185,7 +185,7 @@ if [ -n "${avail_mib:-}" ] && [ "${avail_mib:-0}" -gt 0 ]; then
         emit image_vm_memory_ok yes
     else
         emit image_vm_memory_ok no
-        note "free memory is below the 8192 MiB pack create --image gives the VM that pulls the image. If it fails with 'agent did not become ready within 30 seconds', that is this; no flag or variable changes that VM, and --mem sets the artifact's memory, not its."
+        note "free memory is below the 8192 MiB pack create --image gives the VM that pulls the image. If it fails with 'agent did not become ready', that is this; no flag or variable changes that VM, and --mem sets the artifact's memory, not its."
     fi
 else
     emit free_memory_mib unknown

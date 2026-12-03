@@ -83,21 +83,37 @@ guest and time out on a large one, and the message is the same. Measured on Lima
 | 2048 | booted, 33 s | booted, 36 s |
 | 2560 to 8192 | `agent did not become ready within 30 seconds` | the same at 4096 and 8192 |
 
-The default is 8192, so on such a host `machine create` without `--mem` gives a machine that never
-starts, while `scripts/verify-boot.sh` at 2048 passes. Bisect on `--mem` before designing around
-it: the same host booted 8192 on v1.14.6 on 2026-09-10, when its host was not paging.
+The default was 8192 on these releases, so on such a host `machine create` without `--mem` gives a
+machine that never starts, while `scripts/verify-boot.sh` at 2048 passes. Bisect on `--mem` before
+designing around it: the same host booted 8192 on v1.14.6 on 2026-09-10, when its host was not
+paging.
 
 **From v1.22.0 a first boot can wait out that timeout before it starts.** The first run of each
 registry image builds a shared seed of it in a helper machine, `image-seed-<hash>-<pid>`, which
-boots at 8192 MiB whatever `--mem` asks for. On Lima `linux-kvm` on 2026-10-03, which booted 2048
-and timed out at 4096 and 8192, `scripts/verify-boot.sh` printed
-`WARN no image seed; pulling in the guest ... agent did not become ready within 30 seconds`, fell
-back to pulling inside its own 2048 MiB guest, and passed in 87 s. On a host that boots 8192 the
-seed is built once and later runs of that image start in about a second.
+boots at the default memory (8192 MiB on these releases) whatever `--mem` asks for. On Lima
+`linux-kvm` on 2026-10-03, which booted 2048 and timed out at 4096 and 8192,
+`scripts/verify-boot.sh` printed `WARN no image seed; pulling in the guest ... agent did not become
+ready within 30 seconds`, fell back to pulling inside its own 2048 MiB guest, and passed in 87 s. On
+a host that boots 8192 the seed is built once and later runs of that image start in about a second.
 
-The 30 s limit is a hard-coded constant (`src/agent/manager.rs`, `AGENT_READY_TIMEOUT`) and
-**there is no flag or environment variable that raises it** for `machine run` or `machine start`.
+From v1.29.0 a cold boot fails after 30 seconds without boot progress, with `agent did not become
+ready within N seconds: no boot progress for 30 seconds`, or after 180 seconds in all, with `agent
+did not become ready within 180 seconds` (`src/agent/manager.rs`, `AGENT_READY_TIMEOUT` and
+`AGENT_READY_MAX`). **No flag or environment variable changes either** for `machine run` or
+`machine start`.
 `SMOLVM_AGENT_READY_TIMEOUT_SECS` exists but is read only by `pack run`.
+
+**The 30 seconds count from the start of the boot, and on a nested host the silent start grows
+with the guest's memory.** On v1.38.2 on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB, on a 16 GiB
+Mac), 2026-12-03, two passes on a quiet host: an alpine `machine run` reported `boot_ms` of about 2 s
+at 1024 MiB, 14 s at 2048, 21 to 22 s at 3072, 23 to 26 s at 4096 and 26 to 32 s at the default
+5464, and its console first grew at 26 to 28 s at 5464. So the default size boots with a few
+seconds to spare, and any other work on the host can end it with `no boot progress for 30
+seconds`. Three default-size starts in a row did right after the CUDA probe on 2026-12-02; the
+first boot after the Vulkan line of `gpu.md` did on 2026-12-03; and once the coding-agent
+packet's ten-minute first starts had run, 4096 MiB boots failed this way six times in seven, that
+packet's restarts and branch sources among them, while 1024 booted in 2 s and 2048 in 21 s.
+`--mem 2048` is the size that held throughout.
 
 ## `TOOMANYREQUESTS` from `crane manifest`
 

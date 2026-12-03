@@ -60,8 +60,9 @@ nothing. The error leads with `krun_start_enter returned: -22 (EINVAL` and a gue
 this at boot.
 
 `offline_shape=unavailable` means this host cannot run the shape below: macOS before v1.20.2
-(#1192), or Windows. The preflight cannot see whether the 8192 MiB bake helper fits; `bake.sh`
-finds that out in step 2 and says so.
+(#1192), or Windows. The preflight cannot see whether the bake helper fits: it takes the default
+memory, from v1.34.1 half of this host's RAM up to 8192 MiB (8192 MiB before it), or the memory of a
+Smolfile the run names. `bake.sh` finds that out in step 2 and says so.
 
 **2. Bake the image. This is the only step in which a machine has a network.**
 
