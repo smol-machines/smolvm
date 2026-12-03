@@ -13,6 +13,9 @@ struct Mount {
 
 fn internal_mounts(mountinfo: &str) -> io::Result<Vec<Mount>> {
     let mut devices = BTreeMap::<String, Mount>::new();
+    // The machine's named volumes are quiesced with its own disks: what a
+    // workload wrote to one is on its device before the machine is gone.
+    let volumes = crate::storage::volume_disk_devices();
     for line in mountinfo.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
         let Some(separator) = fields.iter().position(|s| *s == "-") else {
@@ -25,7 +28,7 @@ fn internal_mounts(mountinfo: &str) -> io::Result<Vec<Mount>> {
             continue;
         }
         let source = fields[separator + 2];
-        if !matches!(source, "/dev/vda" | "/dev/vdb")
+        if !(matches!(source, "/dev/vda" | "/dev/vdb") || volumes.iter().any(|v| v == source))
             || !fields[5].split(',').any(|s| s == "rw")
             || !fields[separator + 3].split(',').any(|s| s == "rw")
         {

@@ -4349,8 +4349,12 @@ impl AgentManager {
                 }
             }
             #[cfg(unix)]
-            for (device, _, read_only) in volume_devices {
-                __d.push((device, read_only, crate::data::disk::DiskFormat::Raw));
+            // Writable even for a volume mounted read-only: a filesystem that
+            // was not unmounted has a log to replay before it can be read,
+            // and it cannot replay it on a device it may not write. The
+            // guest mounts it read-only.
+            for (device, _, _) in volume_devices {
+                __d.push((device, false, crate::data::disk::DiskFormat::Raw));
             }
             __d
         };

@@ -569,6 +569,28 @@ pub fn staged_boot_mount_requested() -> bool {
     })
 }
 
+/// Set when a named volume the host attached could not be mounted.
+static VOLUME_DISKS_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a named volume could not be mounted. The machine does not start
+/// without it: a workload would write what it meant for the volume into the
+/// machine's own disk, and lose it with the machine.
+pub fn volume_disks_failed() -> bool {
+    VOLUME_DISKS_FAILED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The devices of the named volumes the host attached.
+pub(crate) fn volume_disk_devices() -> Vec<String> {
+    std::env::var(guest_env::VOLUME_DISKS)
+        .ok()
+        .and_then(|value| parse_volume_disks_env(&value))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(device, _, _)| device)
+        .collect()
+}
+
 pub fn boot_volume_mounts_failed() -> bool {
     BOOT_VOLUME_MOUNTS_FAILED.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -660,8 +682,8 @@ pub fn init_volume_mounts() -> &'static [(String, String, bool)] {
         match mount_volume_disks() {
             Ok(volumes) => mounts.extend(volumes),
             Err(error) => {
-                BOOT_VOLUME_MOUNTS_FAILED.store(true, std::sync::atomic::Ordering::Release);
-                warn!(error = %error, "a volume could not be mounted");
+                VOLUME_DISKS_FAILED.store(true, std::sync::atomic::Ordering::Release);
+                tracing::error!(error = %error, "a volume could not be mounted");
                 return mounts;
             }
         }

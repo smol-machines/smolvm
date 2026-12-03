@@ -625,6 +625,10 @@ fn main() {
         error!("failed to initialize disk volume");
         std::process::exit(1);
     }
+    if storage::volume_disks_failed() {
+        error!("failed to mount a volume");
+        std::process::exit(1);
+    }
     if !boot_mounts.is_empty() {
         info!(
             duration_ms = uptime_ms() - t0,
