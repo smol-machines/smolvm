@@ -5564,7 +5564,15 @@ impl KeptResume {
         let artifact = artifact.to_path_buf();
         let publish = move || {
             let result = identity.and_then(|identity| -> Result<()> {
-                std::fs::File::open(inputs.join("memory.bin"))?.sync_all()?;
+                let memory = std::fs::File::open(inputs.join("memory.bin"))?;
+                memory.sync_all()?;
+                // A resume maps this file as the machine's RAM base: nothing
+                // may write it again, the user's own tools included.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    memory.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+                }
                 std::fs::File::open(&inputs)?.sync_all()?;
                 // Written whole, then renamed into place: a resume that finds
                 // the record must never read it half-written.
@@ -5582,12 +5590,36 @@ impl KeptResume {
                 let _ = std::fs::remove_dir_all(&self.dir);
             }
         };
-        if let Err(error) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("keep-paused-resume".into())
             .spawn(publish)
         {
-            tracing::warn!(%error, "pause will resume by extracting its artifact");
+            Ok(handle) => KEPT_RESUME_PUBLISHING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(handle),
+            Err(error) => {
+                tracing::warn!(%error, "pause will resume by extracting its artifact")
+            }
         }
+    }
+}
+
+/// Publications of kept resume inputs still running on their own threads.
+static KEPT_RESUME_PUBLISHING: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Wait for every kept-resume publication this process started. A process
+/// that exits right after a pause (the CLI) calls this, or its thread dies
+/// unfinished and every resume extracts the artifact instead.
+pub fn wait_for_kept_resume_publication() {
+    let handles = std::mem::take(
+        &mut *KEPT_RESUME_PUBLISHING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    for handle in handles {
+        let _ = handle.join();
     }
 }
 
@@ -11065,12 +11097,23 @@ mod tests {
         // An unfinished directory has no record and is never used.
         assert!(kept_resume_inputs(vm, &artifact, &checkpoint).is_none());
         kept.finish(true, &staged, &artifact);
+        // A process about to exit (the CLI) waits, and the inputs are then
+        // published: no polling, and the RAM base can no longer be written.
+        wait_for_kept_resume_publication();
         let record = paused_resume_dir(vm).unwrap().join(PAUSED_RESUME_RECORD);
-        for _ in 0..500 {
-            if record.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(record.exists());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(
+                paused_resume_dir(vm)
+                    .unwrap()
+                    .join(ASSET_DIR)
+                    .join("memory.bin"),
+            )
+            .unwrap()
+            .permissions()
+            .mode();
+            assert_eq!(mode & 0o777, 0o400);
         }
         assert_eq!(
             kept_resume_inputs(vm, &artifact, &checkpoint),
