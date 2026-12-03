@@ -312,7 +312,7 @@ impl StorageVolume {
     /// that is already attached (the machine exited without a stop) is used
     /// as it is.
     pub fn attach(&self) -> Result<PathBuf> {
-        match self.attach_served()? {
+        match self.attach_served(false)? {
             Served::Device(device) => Ok(device),
             Served::Socket(_) => Err(Error::agent(
                 "storage volume",
@@ -347,7 +347,7 @@ impl StorageVolume {
 
     /// Have the daemon serve the volume, as a block device or over a socket,
     /// whichever the daemon does.
-    fn attach_served(&self) -> Result<Served> {
+    fn attach_served(&self, only_if_detached: bool) -> Result<Served> {
         // The daemon is root's and so is a device it makes. An engine that is
         // not root asks for the device to be its own, to open it and to give
         // it a filesystem.
@@ -358,18 +358,31 @@ impl StorageVolume {
         } else {
             format!(" --owner {uid}")
         };
+        // Not out from under another host: taking a volume from a host that
+        // still has it loses what that host had not sent, and the machine
+        // there finds its disk refusing writes.
+        let guard = if only_if_detached {
+            " --if-detached"
+        } else {
+            ""
+        };
         let reply = self.command(
             format!(
-                "attach {} {}{owner}",
+                "attach {} {}{owner}{guard}",
                 self.name,
                 self.attach_flags.join(" ")
             )
             .trim_end(),
         )?;
         if !reply.starts_with("ok") && !reply.contains("is already attached") {
+            let hint = if only_if_detached && !reply.contains("no such") {
+                "; if another host has this volume, stop the machine there, or if that host is gone start this machine with --take-volumes (what the other host had not sent is then lost)"
+            } else {
+                ""
+            };
             return Err(Error::agent(
                 "storage volume",
-                format!("attaching volume '{}': {reply}", self.name),
+                format!("attaching volume '{}': {reply}{hint}", self.name),
             ));
         }
         self.served()
@@ -557,6 +570,23 @@ pub struct Mount {
     pub read_only: bool,
 }
 
+/// Present, among a machine's records, when its next start may take its
+/// volumes from another host.
+const TAKE_FILE: &str = "take-volumes";
+
+/// Let the machine's next start take its volumes from a host that still has
+/// them. For a host that is gone: what it had not sent to the store is lost.
+pub fn take_volumes_at_next_start(vm_dir: &Path) -> Result<()> {
+    if recorded_mounts(vm_dir)?.is_empty() {
+        return Err(Error::config(
+            "take volumes",
+            "this machine mounts no volumes",
+        ));
+    }
+    std::fs::write(ensure_records_dir(vm_dir)?.join(TAKE_FILE), "1")?;
+    Ok(())
+}
+
 /// The file, among a machine's records, that lists its mounted volumes.
 const MOUNTS_FILE: &str = "mounts";
 
@@ -728,12 +758,15 @@ fn release_hold(vm_dir: &Path, volume: &str) {
 
 /// Attach each volume the machine mounts, giving a blank one its filesystem.
 fn prepare_mounts(vm_dir: &Path) -> Result<()> {
+    // Asked for once, for the start that follows (`machine start
+    // --take-volumes`), and not kept: the next start is careful again.
+    let take = std::fs::remove_file(records_dir(vm_dir).join(TAKE_FILE)).is_ok();
     for mount in recorded_mounts(vm_dir)? {
         // Before the volume is taken: a machine that cannot reach a daemon
         // has taken nothing, and has nothing to give back when it is deleted.
         ensure_daemon(&mount.volume.daemon_dir)?;
         hold(vm_dir, &mount.volume.name)?;
-        if let Err(error) = prepare_mount(vm_dir, &mount) {
+        if let Err(error) = prepare_mount(vm_dir, &mount, take) {
             // It has not been attached for this machine, so the machine does
             // not have it.
             release_hold(vm_dir, &mount.volume.name);
@@ -743,7 +776,7 @@ fn prepare_mounts(vm_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn prepare_mount(vm_dir: &Path, mount: &Mount) -> Result<()> {
+fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
     {
         // No size: the daemon's own default, which is a limit and not space taken.
         let size = mount
@@ -752,7 +785,7 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount) -> Result<()> {
             .map(|gib| format!("{gib}G"))
             .unwrap_or_default();
         mount.volume.ensure(&size)?;
-        match mount.volume.attach_served()? {
+        match mount.volume.attach_served(!take)? {
             Served::Device(device) => {
                 if !mount.read_only {
                     format_if_blank(&device, mount.volume.filesystem)?;

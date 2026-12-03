@@ -6664,6 +6664,14 @@ pub struct StartCmd {
     #[arg(short = 'n', long, value_name = "NAME", env = smolvm::data::consts::ENV_SMOLVM_MACHINE_NAME)]
     pub name: Option<String>,
 
+    /// Take this machine's named volumes from another host that still has
+    /// them, for this start only. For when that host is gone: what it had
+    /// not yet sent to the store is lost, and a machine still running there
+    /// finds its volume refusing writes. Without this a volume in use on
+    /// another host is refused.
+    #[arg(long = "take-volumes")]
+    pub take_volumes: bool,
+
     /// Start as a branch source: back guest RAM with a memfd (CoW-cloneable) and
     /// expose a control socket so the running machine can later be branched.
     #[arg(long = "branchable", visible_alias = "forkable")]
@@ -6735,6 +6743,10 @@ impl StartCmd {
         )?;
         let explicit_name = self.name.is_some();
         let name = self.name.unwrap_or_else(|| "default".to_string());
+        #[cfg(unix)]
+        if self.take_volumes {
+            smolvm::mighty_volume::take_volumes_at_next_start(&smolvm::agent::vm_data_dir(&name))?;
+        }
         let proxy = self.proxy_opts.resolved_proxy()?;
         let no_proxy = self.proxy_opts.no_proxy();
         let registry_auth = if self.registry_auth_stdin {
