@@ -674,15 +674,19 @@ fn hold(vm_dir: &Path, volume: &str) -> Result<()> {
     Ok(())
 }
 
-fn release_hold(vm_dir: &Path, volume: &str) {
+/// Whether the machine in `vm_dir` is the one that has `volume`.
+fn holds(vm_dir: &Path, volume: &str) -> bool {
     let me = vm_dir
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    let file = holder_file(vm_dir, volume);
-    if std::fs::read_to_string(&file).is_ok_and(|holder| holder.trim() == me) {
-        let _ = std::fs::remove_file(&file);
+    std::fs::read_to_string(holder_file(vm_dir, volume)).is_ok_and(|holder| holder.trim() == me)
+}
+
+fn release_hold(vm_dir: &Path, volume: &str) {
+    if holds(vm_dir, volume) {
+        let _ = std::fs::remove_file(holder_file(vm_dir, volume));
     }
 }
 
@@ -759,8 +763,13 @@ pub fn release_after_stop(vm_dir: &Path) {
         }
     }
     for mount in recorded_mounts(vm_dir).unwrap_or_default() {
-        mount.volume.detach();
-        release_hold(vm_dir, &mount.volume.name);
+        // Only the machine that has the volume lets it go. One that asked
+        // for it and was refused, or never started, has nothing to release:
+        // detaching here would take the disk from under the machine using it.
+        if holds(vm_dir, &mount.volume.name) {
+            mount.volume.detach();
+            release_hold(vm_dir, &mount.volume.name);
+        }
     }
 }
 
@@ -867,6 +876,13 @@ mod tests {
         assert!(refused.contains("stop that machine first"), "{refused}");
         release_hold(&b, "db");
         assert!(hold(&b, "db").is_err(), "only the holder lets go");
+        assert!(holds(&a, "db") && !holds(&b, "db"));
+        // A machine that was refused releases nothing when it is stopped or
+        // deleted: the volume stays with the machine using it. (There is no
+        // daemon here, so a detach that was sent would only be logged; what
+        // is checked is that the hold is untouched.)
+        release_after_stop(&b);
+        assert!(holds(&a, "db"));
         release_hold(&a, "db");
         hold(&b, "db").unwrap();
         // A machine that is gone holds nothing.
