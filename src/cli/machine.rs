@@ -1435,7 +1435,11 @@ fn ensure_init_layer(
     std::fs::create_dir_all(&staging)
         .map_err(|e| smolvm::Error::config("init-layer cache", e.to_string()))?;
     let staged_out = staging.join("layer").to_string_lossy().to_string();
-    let staged_sidecar = staging.join("layer.smolmachine");
+    // Where `pack` writes the sidecar for that `-o`: on Windows the stub gains `.exe`, and it follows.
+    let staged_sidecar = smolvm_pack::sidecar_path_for(super::pack::stub_output_path(
+        PathBuf::from(&staged_out),
+        smolvm::platform::Os::current(),
+    ));
 
     // Clear any temp machine left by a prior failed bake (best-effort; the common
     // case is "doesn't exist", whose error is captured and discarded by run_smolvm).
