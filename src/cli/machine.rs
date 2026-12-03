@@ -6057,6 +6057,13 @@ impl CreateCmd {
             .collect::<smolvm::Result<Vec<_>>>()?;
         #[cfg(not(unix))]
         let _ = named_volumes;
+        // Before anything is made: a machine asked for with a volume, on a
+        // host that has not been told where volumes are kept, is not created
+        // to fail at its first start.
+        #[cfg(unix)]
+        for mount in &volume_mounts {
+            smolvm::mighty_volume::ensure_daemon(&mount.volume.daemon_dir)?;
+        }
         let reservation = vm_common::CreateVmReservation::reserve(&name)?;
         // Written before the machine is published, so its first launch already
         // finds its storage on the volume and never makes a local disk.

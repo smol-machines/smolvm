@@ -729,14 +729,28 @@ fn release_hold(vm_dir: &Path, volume: &str) {
 /// Attach each volume the machine mounts, giving a blank one its filesystem.
 fn prepare_mounts(vm_dir: &Path) -> Result<()> {
     for mount in recorded_mounts(vm_dir)? {
+        // Before the volume is taken: a machine that cannot reach a daemon
+        // has taken nothing, and has nothing to give back when it is deleted.
+        ensure_daemon(&mount.volume.daemon_dir)?;
         hold(vm_dir, &mount.volume.name)?;
+        if let Err(error) = prepare_mount(vm_dir, &mount) {
+            // It has not been attached for this machine, so the machine does
+            // not have it.
+            release_hold(vm_dir, &mount.volume.name);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn prepare_mount(vm_dir: &Path, mount: &Mount) -> Result<()> {
+    {
         // No size: the daemon's own default, which is a limit and not space taken.
         let size = mount
             .volume
             .size_gib
             .map(|gib| format!("{gib}G"))
             .unwrap_or_default();
-        ensure_daemon(&mount.volume.daemon_dir)?;
         mount.volume.ensure(&size)?;
         match mount.volume.attach_served()? {
             Served::Device(device) => {
