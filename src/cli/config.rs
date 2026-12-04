@@ -92,9 +92,21 @@ impl VolumesCmd {
         let shown = |value: Option<String>| value.unwrap_or_else(|| "(not set)".to_string());
         println!("Volumes:");
         println!("  store:  {}", shown(settings.volumes.store.clone()));
+        #[cfg(unix)]
         println!(
             "  dir:    {}",
             smolvm::mighty_volume::default_daemon_dir().display()
+        );
+        #[cfg(not(unix))]
+        println!(
+            "  dir:    {}",
+            shown(
+                settings
+                    .volumes
+                    .dir
+                    .as_ref()
+                    .map(|dir| dir.display().to_string())
+            )
         );
         println!(
             "  engine: {}",

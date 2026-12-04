@@ -1908,7 +1908,10 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                 && std::fs::metadata(disk_path)
                     .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type()));
             #[cfg(not(unix))]
-            let volume_device = false;
+            let volume_device = {
+                let _ = first_volume;
+                false
+            };
             let block_id_str = format!("extra{}", i);
             let block_id = try_or_free_ctx!(
                 CString::new(block_id_str.as_str()),

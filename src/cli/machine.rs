@@ -5442,7 +5442,7 @@ pub struct CreateCmd {
         long = "volume-fs",
         value_name = "FS",
         default_value = "xfs",
-        value_parser = smolvm::mighty_volume::Filesystem::NAMES
+        value_parser = smolvm::volume_spec::Filesystem::NAMES
     )]
     pub volume_fs: String,
 
@@ -5889,7 +5889,7 @@ impl CreateCmd {
         // `-v NAME:/path`: a named volume, mounted in the machine from a disk
         // the host's volume daemon serves. The rest are host directories,
         // remote mounts and paths on the machine's own disk, as before.
-        let (other_volumes, named_volumes) = smolvm::mighty_volume::split_specs(&self.volume)?;
+        let (other_volumes, named_volumes) = smolvm::volume_spec::split_specs(&self.volume)?;
         self.volume = other_volumes;
         self.net |= self.use_host_proxy;
         // Everything after `--` is the workload, so machine options written

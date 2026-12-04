@@ -1970,6 +1970,7 @@ fn flatten_qcow2_to_raw(qcow2_path: &Path, dest_raw: &Path) -> crate::Result<()>
             disks: Vec::new(),
             cache_disk: None,
             disk_volumes: Vec::new(),
+            volume_mounts: Vec::new(),
             block_private: None,
             allowed_cidrs: None,
             egress_rules: Vec::new(),
