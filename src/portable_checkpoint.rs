@@ -2637,13 +2637,33 @@ fn capture_with_completion(
             == "OK sparse-stream-v1 ownership-v1";
     let max_memory_image =
         max_checkpoint_memory_image(vm.mem, mounts_image_layers(vm), vm.gpu_window_mib)?;
+    // A pause that will write only what has changed since the image the
+    // machine was resumed from leaves the guest's memory where it lies.
+    // Compacting it and hinting its free pages make a whole image smaller;
+    // here they made the changes larger, since every page compaction moves is
+    // a changed page (a pause straight after a resume, nothing written
+    // between, wrote 5 GB), and the hint costs its wait besides.
+    #[cfg(target_os = "linux")]
+    let writes_changes_only = stop_after_capture
+        && stored.is_none()
+        && !retain
+        && sparse_capable
+        && open_resumed_base(&crate::agent::vm_data_dir(name)).is_some_and(|(base, _, _)| {
+            crate::agent::vm_data_dir(name)
+                .parent()
+                .is_some_and(|dir| shares_blocks(&base, dir))
+        });
+    #[cfg(not(target_os = "linux"))]
+    let writes_changes_only = false;
     // A frozen guest was synced when it froze, and cannot free pages now.
     if !frozen {
         crate::agent::fork::sync_fork_source(name)?;
         log_phase(name, "capture_sync", &mut phase);
         crate::agent::fork::trim_guest_disks(name);
         log_phase(name, "capture_trim", &mut phase);
-        release_free_guest_memory(name, &control, stop_after_capture);
+        if !writes_changes_only {
+            release_free_guest_memory(name, &control, stop_after_capture);
+        }
         log_phase(name, "capture_free_memory_hint", &mut phase);
     }
     if stop_after_capture {
