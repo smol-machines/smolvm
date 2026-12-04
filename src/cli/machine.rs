@@ -7101,6 +7101,9 @@ pub struct PauseCmd {
 impl PauseCmd {
     pub fn run(self) -> smolvm::Result<()> {
         smolvm::embedded::EmbeddedRuntime::new()?.pause_machine(&self.name)?;
+        // The kept resume inputs publish on a thread of this process; without
+        // waiting, the process exits first and every resume extracts.
+        smolvm::portable_checkpoint::wait_for_kept_resume_publication();
         println!("Machine '{}' paused", self.name);
         Ok(())
     }

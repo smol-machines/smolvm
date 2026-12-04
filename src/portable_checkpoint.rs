@@ -193,8 +193,8 @@ fn staged_by_root_only(_dir: &Path, _error: &std::io::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn readonly_restore_supported() -> bool {
-    if !crate::process::vm_uid_drop_active()
+fn readonly_restore_supported(own_input: bool) -> bool {
+    if !(crate::process::vm_uid_drop_active() || own_input)
         || std::env::var_os("SMOLVM_DISABLE_READONLY_RESTORE").is_some()
     {
         return false;
@@ -223,19 +223,51 @@ fn stage_readonly_memory(
     asset: &CheckpointAsset,
     sync_pending: bool,
     deferred: Option<&mut DeferredRestoreSync>,
+    own_input: bool,
+) -> Result<bool> {
+    // Without the per-VM uid drop the VMM runs as this user, so this user's
+    // own file adds no reader or writer the machine does not already have.
+    let own_input = own_input && !crate::process::vm_uid_drop_active();
+    let supported = readonly_restore_supported(own_input);
+    link_readonly_memory(
+        source,
+        vm_dir,
+        asset,
+        sync_pending,
+        deferred,
+        own_input,
+        supported,
+    )
+}
+
+/// [`stage_readonly_memory`] once it is known whether the runtime can take a
+/// read-only RAM input (`supported`).
+#[cfg(target_os = "linux")]
+fn link_readonly_memory(
+    source: &Path,
+    vm_dir: &Path,
+    asset: &CheckpointAsset,
+    sync_pending: bool,
+    deferred: Option<&mut DeferredRestoreSync>,
+    own_input: bool,
+    supported: bool,
 ) -> Result<bool> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if !asset.sha256.is_empty() || !readonly_restore_supported() {
+    if !asset.sha256.is_empty() || !supported {
         return Ok(false);
     }
-    let metadata = std::fs::symlink_metadata(source)?;
+    // Checked through the opened file, never a link at the name, and the link
+    // made below must turn out to be this very file.
+    let checked = crate::nofollow::open_read_file(source)?;
+    let metadata = checked.metadata()?;
     if !metadata.is_file() || metadata.len() != asset.size {
         return Err(Error::agent(
             "retain restore RAM",
             "RAM image type or size mismatch",
         ));
     }
-    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+    let owner_ok = metadata.uid() == 0 || (own_input && readonly_input_owner(metadata.uid()));
+    if !owner_ok || metadata.mode() & 0o022 != 0 {
         return Ok(false);
     }
     // An image extracted onto the restore tmpfs stays there: linking it into
@@ -256,8 +288,14 @@ fn stage_readonly_memory(
     let input = staging.path().join("memory.bin");
     match std::fs::hard_link(source, &input) {
         Ok(()) => {}
+        // Another filesystem: the caller installs a private copy as before.
         Err(error) if error.raw_os_error() == Some(libc::EXDEV) => return Ok(false),
         Err(error) => return Err(error.into()),
+    }
+    let linked = std::fs::symlink_metadata(&input)?;
+    if (linked.dev(), linked.ino()) != (metadata.dev(), metadata.ino()) {
+        // The name now holds another file than the one checked.
+        return Ok(false);
     }
     // Durability still matters: the retained image must survive a service/host
     // restart between import and start. Subsequent cache hits sync clean pages.
@@ -297,6 +335,7 @@ fn stage_readonly_memory(
     _: &CheckpointAsset,
     _: bool,
     _: Option<&mut DeferredRestoreSync>,
+    _: bool,
 ) -> Result<bool> {
     Ok(false)
 }
@@ -477,7 +516,7 @@ pub(crate) fn open_readonly_memory(vm_dir: &Path) -> Result<std::fs::File> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(&input_dir)?;
     let metadata = directory.metadata()?;
-    if metadata.uid() != 0 || metadata.mode() & 0o777 != 0o700 {
+    if !readonly_input_owner(metadata.uid()) || metadata.mode() & 0o777 != 0o700 {
         return Err(Error::agent(
             "open restore RAM",
             "input directory must be service-owned mode 0700",
@@ -503,13 +542,32 @@ pub(crate) fn open_readonly_memory(vm_dir: &Path) -> Result<std::fs::File> {
     }
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+    if !metadata.is_file() || !readonly_input_owner(metadata.uid()) || metadata.mode() & 0o022 != 0
+    {
         return Err(Error::agent(
             "open restore RAM",
             "input must be a protected regular file",
         ));
     }
     Ok(file)
+}
+
+/// Whether a read-only restore input owned by `uid` can be trusted not to
+/// change under the machine mapping it: root's, or, without the per-VM uid
+/// drop (the VMM then runs as this user anyway), this user's own.
+#[cfg(target_os = "linux")]
+fn readonly_input_owner(uid: u32) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    input_owner_trusted(uid, crate::process::vm_uid_drop_active(), unsafe {
+        libc::geteuid()
+    })
+}
+
+/// [`readonly_input_owner`] for a process running as `euid`, with the per-VM
+/// uid drop on or off.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn input_owner_trusted(uid: u32, uid_drop: bool, euid: u32) -> bool {
+    uid == 0 || (!uid_drop && uid == euid)
 }
 
 pub(crate) fn has_readonly_memory(snapshot: &Path) -> bool {
@@ -524,7 +582,7 @@ pub(crate) fn prepare_memory_backend(snapshot: &Path, branchable: bool) -> Resul
     }
     #[cfg(target_os = "linux")]
     {
-        if branchable && readonly_restore_supported() {
+        if branchable && readonly_restore_supported(!crate::process::vm_uid_drop_active()) {
             return Ok(());
         }
         let vm_dir = snapshot
@@ -5584,7 +5642,15 @@ impl KeptResume {
         let artifact = artifact.to_path_buf();
         let publish = move || {
             let result = identity.and_then(|identity| -> Result<()> {
-                std::fs::File::open(inputs.join("memory.bin"))?.sync_all()?;
+                let memory = std::fs::File::open(inputs.join("memory.bin"))?;
+                memory.sync_all()?;
+                // A resume maps this file as the machine's RAM base: nothing
+                // may write it again, the user's own tools included.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    memory.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+                }
                 std::fs::File::open(&inputs)?.sync_all()?;
                 // Written whole, then renamed into place: a resume that finds
                 // the record must never read it half-written.
@@ -5602,12 +5668,36 @@ impl KeptResume {
                 let _ = std::fs::remove_dir_all(&self.dir);
             }
         };
-        if let Err(error) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("keep-paused-resume".into())
             .spawn(publish)
         {
-            tracing::warn!(%error, "pause will resume by extracting its artifact");
+            Ok(handle) => KEPT_RESUME_PUBLISHING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(handle),
+            Err(error) => {
+                tracing::warn!(%error, "pause will resume by extracting its artifact")
+            }
         }
+    }
+}
+
+/// Publications of kept resume inputs still running on their own threads.
+static KEPT_RESUME_PUBLISHING: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Wait for every kept-resume publication this process started. A process
+/// that exits right after a pause (the CLI) calls this, or its thread dies
+/// unfinished and every resume extracts the artifact instead.
+pub fn wait_for_kept_resume_publication() {
+    let handles = std::mem::take(
+        &mut *KEPT_RESUME_PUBLISHING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    for handle in handles {
+        let _ = handle.join();
     }
 }
 
@@ -7520,7 +7610,31 @@ fn install_with(
     checkpoint: &PortableCheckpointManifest,
     keep_disks: bool,
     cache_base: Option<&Path>,
+    deferred: Option<&mut DeferredRestoreSync>,
+) -> Result<()> {
+    install_with_input(
+        extracted,
+        vm_data_dir,
+        checkpoint,
+        keep_disks,
+        cache_base,
+        deferred,
+        false,
+    )
+}
+
+/// [`install_with`]; with `own_readonly`, a RAM image this user owns may serve
+/// as the machine's read-only restore input when its launch is branchable, so
+/// the VMM maps it and faults pages in as the guest touches them instead of
+/// copying all of it first.
+fn install_with_input(
+    extracted: &Path,
+    vm_data_dir: &Path,
+    checkpoint: &PortableCheckpointManifest,
+    keep_disks: bool,
+    cache_base: Option<&Path>,
     mut deferred: Option<&mut DeferredRestoreSync>,
+    own_readonly: bool,
 ) -> Result<()> {
     validate_compatibility(checkpoint)?;
     validate_disk_manifest(&checkpoint.disks, checkpoint.cache_disk.is_some())?;
@@ -7621,6 +7735,7 @@ fn install_with(
                     asset,
                     smolvm_pack::extract::memory_sync_pending(extracted),
                     deferred.as_deref_mut(),
+                    own_readonly,
                 )?
             {
                 std::fs::write(partial.join(READONLY_INPUT_MARKER), b"1\n")?;
@@ -7941,6 +8056,13 @@ pub fn finalize_live_restore(name: &str, record: &VmRecord) -> Result<()> {
     Ok(())
 }
 
+/// Whether a same-machine resume launches with branchable RAM. On Linux x86_64
+/// it does, so libkrun can map the kept RAM image as the machine's read-only
+/// restore input instead of copying it; the install and the launch must agree.
+pub(crate) fn resume_launches_branchable() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "x86_64"))
+}
+
 /// Prepare an explicit same-machine resume. The durable artifact stays intact
 /// if extraction, installation, or the subsequent boot fails.
 pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<RestoredHostImage>> {
@@ -7979,13 +8101,14 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
         if let Some(kept) = kept_resume_inputs(&vm_data, artifact, checkpoint) {
             tracing::info!(machine = %record.name, phase = "extract", kept = true, elapsed_ms = 0, "paused resume phase completed");
             clear_stale_restore_state(&vm_data)?;
-            install_with(
+            install_with_input(
                 &kept,
                 &vm_data,
                 checkpoint,
                 keep_disks,
                 cache_base.as_deref(),
                 None,
+                resume_launches_branchable(),
             )?;
             return if checkpoint
                 .host_image
@@ -8030,13 +8153,14 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
         }
         tracing::info!(machine = %record.name, phase = "extract", staging = %parent.display(), elapsed_ms = extract_started.elapsed().as_millis(), "paused resume phase completed");
         clear_stale_restore_state(&vm_data)?;
-        install_with(
+        install_with_input(
             staged.path(),
             &vm_data,
             checkpoint,
             keep_disks,
             cache_base.as_deref(),
             None,
+            resume_launches_branchable(),
         )?;
         if checkpoint
             .host_image
@@ -8395,6 +8519,198 @@ mod launched_backend_tests {
             assert_eq!(B::from_label(b.label()), Some(b));
         }
         assert_eq!(B::from_label("bogus"), None);
+    }
+}
+
+#[cfg(test)]
+mod readonly_input_owner_tests {
+    use super::input_owner_trusted;
+
+    #[test]
+    fn root_owned_input_is_trusted_either_way() {
+        assert!(input_owner_trusted(0, true, 0));
+        assert!(input_owner_trusted(0, false, 1000));
+    }
+
+    #[test]
+    fn own_input_is_trusted_only_without_the_uid_drop() {
+        // Without the drop the VMM runs as this user, so their own file adds
+        // nothing; under the drop only root's file is immutable to the VMM.
+        assert!(input_owner_trusted(1000, false, 1000));
+        assert!(!input_owner_trusted(1000, true, 1000));
+        assert!(!input_owner_trusted(2000000, true, 0));
+    }
+
+    #[test]
+    fn another_users_input_is_never_trusted() {
+        assert!(!input_owner_trusted(1001, false, 1000));
+        assert!(!input_owner_trusted(1001, true, 1000));
+    }
+
+    /// A kept RAM image of `size` bytes, as a pause leaves one: this user's,
+    /// read-only.
+    #[cfg(target_os = "linux")]
+    fn kept_image(dir: &std::path::Path, size: usize, mode: u32) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("memory.bin");
+        let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn asset(size: u64) -> super::CheckpointAsset {
+        super::CheckpointAsset {
+            path: "checkpoint/memory.bin".into(),
+            size,
+            sha256: String::new(),
+        }
+    }
+
+    /// The machine's read-only input, if one was staged.
+    #[cfg(target_os = "linux")]
+    fn staged_input(vm_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        super::readonly_input_dirs(vm_dir)
+            .into_iter()
+            .map(|dir| dir.join("memory.bin"))
+            .find(|path| path.exists())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kept_ram_image_becomes_the_read_only_input_by_a_link_only_when_it_may() {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let uid_drop = crate::process::vm_uid_drop_active();
+        let root = tempfile::tempdir().unwrap();
+        let image = kept_image(&root.path().join("kept"), 8192, 0o400);
+        let stage = |vm: &str, source: &std::path::Path, size: u64, own: bool| {
+            let vm_dir = root.path().join(vm);
+            std::fs::create_dir_all(&vm_dir).unwrap();
+            let staged = super::link_readonly_memory(
+                source,
+                &vm_dir,
+                &asset(size),
+                false,
+                None,
+                own && !uid_drop,
+                true,
+            );
+            (vm_dir, staged)
+        };
+
+        // Not asked to take the user's own: the rule as it was, root's file only.
+        let (vm_dir, staged) = stage("as-before", &image, 8192, false);
+        assert_eq!(staged.unwrap(), euid == 0);
+        assert_eq!(staged_input(&vm_dir).is_some(), euid == 0);
+
+        // Asked to: the user's own file, unless each machine has a uid of its own.
+        // (A fresh image: one that already has a second name is refused.)
+        let image = kept_image(&root.path().join("kept-own"), 8192, 0o400);
+        let (vm_dir, staged) = stage("own", &image, 8192, true);
+        let taken = euid == 0 || !uid_drop;
+        assert_eq!(staged.unwrap(), taken);
+        if taken {
+            let input = staged_input(&vm_dir).expect("the input is in the machine");
+            let (kept, linked) = (
+                std::fs::metadata(&image).unwrap(),
+                std::fs::metadata(&input).unwrap(),
+            );
+            assert_eq!(
+                (kept.dev(), kept.ino()),
+                (linked.dev(), linked.ino()),
+                "a link, not a copy"
+            );
+            assert!(super::open_readonly_memory(&vm_dir).is_ok());
+        }
+
+        // A runtime that cannot take a read-only input: never.
+        let vm_dir = root.path().join("unable");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let staged =
+            super::link_readonly_memory(&image, &vm_dir, &asset(8192), false, None, true, false);
+        assert!(!staged.unwrap());
+        assert!(staged_input(&vm_dir).is_none());
+
+        // Anyone else may write it: never.
+        let loose = kept_image(&root.path().join("loose"), 8192, 0o464);
+        let (vm_dir, staged) = stage("loose", &loose, 8192, true);
+        assert!(!staged.unwrap());
+        assert!(staged_input(&vm_dir).is_none());
+
+        // Already under a second name: refused outright.
+        if taken {
+            let (vm_dir, staged) = stage("second-name", &image, 8192, true);
+            assert!(staged.is_err());
+            assert!(staged_input(&vm_dir).is_none());
+        }
+
+        // Not the size the checkpoint says: refused outright.
+        let image = kept_image(&root.path().join("kept-size"), 8192, 0o400);
+        let (vm_dir, staged) = stage("size", &image, 4096, true);
+        assert!(staged.is_err());
+        assert!(staged_input(&vm_dir).is_none());
+
+        // A link at the name is not followed to the file it names.
+        let link = root.path().join("link.bin");
+        std::os::unix::fs::symlink(&image, &link).unwrap();
+        let (vm_dir, staged) = stage("link", &link, 8192, true);
+        assert!(!matches!(staged, Ok(true)));
+        assert!(staged_input(&vm_dir).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_resume_that_fails_after_the_link_leaves_the_kept_image_as_it_was() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if crate::process::vm_uid_drop_active() {
+            eprintln!("skipped: each machine has a uid of its own here");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let image = kept_image(&root.path().join("kept"), 1 << 20, 0o400);
+        let before = std::fs::read(&image).unwrap();
+        let vm_dir = root.path().join("vm");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        assert!(super::link_readonly_memory(
+            &image,
+            &vm_dir,
+            &asset(1 << 20),
+            false,
+            None,
+            true,
+            true
+        )
+        .unwrap());
+        // The resume gets no further: what it staged is cleared, as the next
+        // attempt clears it.
+        super::clear_stale_restore_state(&vm_dir).unwrap();
+        assert!(
+            staged_input(&vm_dir).is_none(),
+            "the failed attempt's input is gone"
+        );
+        let kept = std::fs::metadata(&image).unwrap();
+        assert!(
+            std::fs::read(&image).unwrap() == before,
+            "the kept image is byte for byte what it was"
+        );
+        assert_eq!(kept.permissions().mode() & 0o777, 0o400);
+        assert_eq!(kept.nlink(), 1, "and nothing else names it");
+        // And it can be resumed from again.
+        assert!(super::link_readonly_memory(
+            &image,
+            &vm_dir,
+            &asset(1 << 20),
+            false,
+            None,
+            true,
+            true
+        )
+        .unwrap());
+        assert!(super::open_readonly_memory(&vm_dir).is_ok());
     }
 }
 
@@ -11101,12 +11417,23 @@ mod tests {
         // An unfinished directory has no record and is never used.
         assert!(kept_resume_inputs(vm, &artifact, &checkpoint).is_none());
         kept.finish(true, &staged, &artifact);
+        // A process about to exit (the CLI) waits, and the inputs are then
+        // published: no polling, and the RAM base can no longer be written.
+        wait_for_kept_resume_publication();
         let record = paused_resume_dir(vm).unwrap().join(PAUSED_RESUME_RECORD);
-        for _ in 0..500 {
-            if record.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(record.exists());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(
+                paused_resume_dir(vm)
+                    .unwrap()
+                    .join(ASSET_DIR)
+                    .join("memory.bin"),
+            )
+            .unwrap()
+            .permissions()
+            .mode();
+            assert_eq!(mode & 0o777, 0o400);
         }
         assert_eq!(
             kept_resume_inputs(vm, &artifact, &checkpoint),
