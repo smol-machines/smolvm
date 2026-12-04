@@ -6178,6 +6178,14 @@ async fn saved_execution_operation(
             // A resume boots a VMM from the record like a start does, so it
             // answers to the same gate.
             state.ensure_nested_virt_allowed(record.nested_virt.unwrap_or(false))?;
+            // Nothing a retry or the server can mend: the caller has to
+            // choose, so it is a conflict and not a failure of the server.
+            if crate::portable_checkpoint::paused_memory_lost(&record) {
+                return Err(ApiError::Conflict(
+                    "the machine's paused RAM image is lost, so it cannot be resumed; stop gives the pause up and leaves the machine stopped with its disks as they are"
+                        .into(),
+                ));
+            }
             if !record.is_process_alive() {
                 if let Ok(entry) = state.get_machine(&name) {
                     entry.lock().manager.mark_stopped();
