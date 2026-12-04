@@ -296,7 +296,7 @@ mod imp {
 
     /// A builder machine older than this is left over from a crashed build, even
     /// when its owner's PID now names another process.
-    const STALE_BUILDER_SECS: u64 = 30 * 60;
+    pub(super) const STALE_BUILDER_SECS: u64 = 30 * 60;
 
     /// Default cap on the seed cache before unreferenced seeds are evicted;
     /// `SMOLVM_IMAGE_SEED_MAX_BYTES` overrides it.
@@ -974,7 +974,13 @@ mod imp {
     /// seed stale) does not wait for a build. Runs the builds one at a time;
     /// an image this host cannot pull without the machine's own credentials is
     /// skipped and seeds on its next machine as before.
+    ///
+    /// First it deletes the builders an earlier serve left running: a serve
+    /// stopped or killed in the middle of a build leaves its builder VM up (a VM
+    /// outlives the serve by design), and until now only the next build reaped
+    /// it, which never comes when every recent image already has its seed.
     pub fn prewarm_recent_seeds(exe: &Path) {
+        reap_stale_builders(exe);
         let root = seed_root();
         for image in prewarm_candidates(&root, now_secs()) {
             let started = std::time::Instant::now();
@@ -1656,24 +1662,38 @@ mod imp {
         Some(PathBuf::from(std::ffi::OsStr::from_bytes(&name)))
     }
 
-    /// Delete builder machines left behind by a build that crashed or was
-    /// killed: those whose owner process no longer runs, and any old enough
-    /// to be stale whatever their owner.
+    /// Of the machines `(name, created_at)`, the seed builders left behind by a
+    /// build that crashed or was killed: those whose owner process no longer
+    /// runs, and any old enough to be stale whatever their owner.
+    pub(super) fn stale_builders<'a>(
+        machines: impl Iterator<Item = (&'a str, u64)>,
+        now: u64,
+        owner_gone: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        machines
+            .filter(|(name, _)| name.starts_with(SEED_MACHINE_PREFIX))
+            .filter(|(name, created_at)| {
+                owner_gone(name) || now.saturating_sub(*created_at) >= STALE_BUILDER_SECS
+            })
+            .map(|(name, _)| name.to_string())
+            .collect()
+    }
+
+    /// Delete the seed builders [`stale_builders`] names, VM and all.
     fn reap_stale_builders(exe: &Path) {
         let Ok(config) = crate::config::SmolvmConfig::load() else {
             return;
         };
         let now = crate::util::current_timestamp();
-        let stale: Vec<String> = config
-            .list_vms()
-            .filter(|(name, _)| name.starts_with(SEED_MACHINE_PREFIX))
-            .filter(|(name, record)| {
-                builder_owner_gone(name)
-                    || now.saturating_sub(record.created_at) >= STALE_BUILDER_SECS
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
+        let stale = stale_builders(
+            config
+                .list_vms()
+                .map(|(name, record)| (name.as_str(), record.created_at)),
+            now,
+            builder_owner_gone,
+        );
         for name in stale {
+            tracing::info!(builder = %name, "deleting an image seed builder its owner left behind");
             let _ = run(exe, &["machine", "delete", "--name", &name, "-f"]);
         }
     }
@@ -2115,6 +2135,29 @@ mod tests {
         assert!(builder_owner_gone(&builder_name("0123456789abcdef", pid)));
         // A name with no owner is left to the age rule.
         assert!(!builder_owner_gone("image-seed-0123456789abcdef"));
+    }
+
+    /// The builders reaped are exactly the seed builders whose owner is gone or
+    /// that are stale; a running owner's young builder and every other machine
+    /// stay.
+    #[test]
+    fn only_orphaned_or_stale_builders_are_reaped() {
+        let now = 1_000_000;
+        let machines = [
+            ("image-seed-0123456789abcdef-111", now - 60),
+            ("image-seed-0123456789abcdef-222", now - 60),
+            ("image-seed-fedcba9876543210-222", now - STALE_BUILDER_SECS),
+            ("web", now - 10 * STALE_BUILDER_SECS),
+            ("image-seedling", now - 10 * STALE_BUILDER_SECS),
+        ];
+        let gone = |name: &str| name.ends_with("-111");
+        assert_eq!(
+            stale_builders(machines.iter().copied(), now, gone),
+            vec![
+                "image-seed-0123456789abcdef-111".to_string(),
+                "image-seed-fedcba9876543210-222".to_string(),
+            ]
+        );
     }
 
     #[test]
