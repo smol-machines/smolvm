@@ -199,14 +199,38 @@ fn keep_resumed_base(_vm_dir: &Path) {}
 /// image again to save writing the whole image: the pause then asks for all
 /// of RAM, as a first pause does.
 #[cfg(target_os = "linux")]
+///
+/// One block is tried, not the file: sharing a whole image costs time for
+/// every extent it has, and an image that has had scattered changes laid
+/// over it has hundreds of thousands (the whole-file probe took 1 to 3 s of
+/// each pause of such a machine).
+#[cfg(target_os = "linux")]
 fn shares_blocks(base: &std::fs::File, dir: &Path) -> bool {
     use std::os::fd::AsRawFd;
-    const FICLONE: libc::c_ulong = 0x4004_9409;
-    let Ok(probe) = tempfile::tempfile_in(dir) else {
+    use std::os::unix::fs::MetadataExt;
+    const FICLONERANGE: libc::c_ulong = 0x4020_940d;
+    #[repr(C)]
+    struct CloneRange {
+        src_fd: i64,
+        src_offset: u64,
+        src_length: u64,
+        dest_offset: u64,
+    }
+    let (Ok(probe), Ok(metadata)) = (tempfile::tempfile_in(dir), base.metadata()) else {
         return false;
     };
-    // SAFETY: both descriptors are live regular files held by this scope.
-    unsafe { libc::ioctl(probe.as_raw_fd(), FICLONE as _, base.as_raw_fd()) == 0 }
+    // A range must end on a block boundary or at the end of the file, which
+    // a length of zero means.
+    let block = metadata.blksize();
+    let range = CloneRange {
+        src_fd: base.as_raw_fd() as i64,
+        src_offset: 0,
+        src_length: if metadata.len() >= block { block } else { 0 },
+        dest_offset: 0,
+    };
+    // SAFETY: both descriptors are live regular files held by this scope, and
+    // `range` is the structure the request reads.
+    unsafe { libc::ioctl(probe.as_raw_fd(), FICLONERANGE as _, &range) == 0 }
 }
 
 fn remove_resumed_base(vm_dir: &Path) {
