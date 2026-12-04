@@ -164,6 +164,61 @@ fn readonly_input_dirs(vm_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Where the RAM image a machine was resumed from keeps a name while the
+/// machine runs. Its boot removes the name the boot read it by; the VMM maps
+/// the file for as long as it lives, so the name costs nothing, and the next
+/// pause needs the file: it writes only what the machine has changed since,
+/// over a copy of this image that shares its blocks.
+const RESUMED_BASE_DIR: &str = ".resumed-base";
+
+/// Give the image `vm_dir`'s machine has just been resumed from its name for
+/// the next pause. Best-effort: without it the next pause writes all of RAM.
+#[cfg(target_os = "linux")]
+fn keep_resumed_base(vm_dir: &Path) {
+    let dir = vm_dir.join(RESUMED_BASE_DIR);
+    remove_resumed_base(vm_dir);
+    let kept = readonly_input_dirs(vm_dir).into_iter().find_map(|input| {
+        let source = input.join("memory.bin");
+        std::fs::symlink_metadata(&source).ok()?;
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).ok()?;
+        // Another name for the same file; on another filesystem there is none.
+        std::fs::hard_link(&source, dir.join("memory.bin")).ok()
+    });
+    if kept.is_none() {
+        remove_resumed_base(vm_dir);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn keep_resumed_base(_vm_dir: &Path) {}
+
+fn remove_resumed_base(vm_dir: &Path) {
+    // By name: a link left at it is unlinked, never followed.
+    let _ = std::fs::remove_dir_all(vm_dir.join(RESUMED_BASE_DIR));
+}
+
+/// The image `vm_dir`'s machine was resumed from, with its device and inode,
+/// when it still has its name and is a file only this service's own user (or
+/// root) could have written. The runtime is asked for the changes since the
+/// file with that identity; if the machine's RAM is not layered over exactly
+/// that file it answers with all of RAM instead, so a file put here by
+/// anything else can cost time and never correctness.
+#[cfg(target_os = "linux")]
+fn open_resumed_base(vm_dir: &Path) -> Option<(std::fs::File, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let held = pin_last(&vm_dir.join(RESUMED_BASE_DIR)).ok()?;
+    let file = held.open_file("memory.bin", false).ok()?;
+    let metadata = file.metadata().ok()?;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    (metadata.is_file()
+        && (metadata.uid() == 0 || metadata.uid() == euid)
+        && metadata.mode() & 0o022 == 0)
+        .then(|| (file, metadata.dev(), metadata.ino()))
+}
+
 fn remove_readonly_input(vm_dir: &Path) -> std::io::Result<()> {
     for dir in readonly_input_dirs(vm_dir) {
         match std::fs::remove_dir_all(&dir) {
@@ -2749,14 +2804,43 @@ fn capture_with_completion(
         Some(deferred_backings)
     };
 
+    // A pause of a machine that was resumed here asks only for what the
+    // machine has changed since the image it was resumed from, which still
+    // has a name ([`RESUMED_BASE_DIR`]): the kept image for the next resume is
+    // then a copy of that one, sharing its blocks, with the changes written
+    // over it. Asked only when there is room for a whole image, since the
+    // answer cannot be packed and a pause that could not keep it would fail.
+    #[cfg(target_os = "linux")]
+    let resumed_base =
+        (prepared && sparse_capable && stop_after_capture && stored.is_none() && !retain)
+            .then(|| open_resumed_base(&crate::agent::vm_data_dir(name)))
+            .flatten()
+            .filter(|_| {
+                free_bytes(&crate::agent::vm_data_dir(name)).is_some_and(|free| {
+                    free >= max_memory_image.saturating_add(KEPT_RESUME_DISK_RESERVE)
+                })
+            })
+            .filter(|_| {
+                crate::agent::fork::control_socket_cmd(&pause.control, "SAVE_DELTA_CAPABILITIES")
+                    .is_ok_and(|reply| reply.trim() == "OK delta-stream-v1")
+            });
+    #[cfg(not(target_os = "linux"))]
+    let resumed_base: Option<(std::fs::File, u64, u64)> = None;
     let mut sparse_socket = if prepared && sparse_capable {
         let mut stream = connect_control(&pause.control)
             .map_err(|e| Error::agent("connect sparse checkpoint stream", e))?;
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(30 * 60)))
             .map_err(|e| Error::agent("configure sparse checkpoint stream", e.to_string()))?;
-        writeln!(stream, "FINISH_SAVE_SPARSE {}", runtime_snapshot.display())
-            .map_err(|e| Error::agent("request sparse checkpoint stream", e.to_string()))?;
+        match &resumed_base {
+            Some((_, device, inode)) => writeln!(
+                stream,
+                "FINISH_SAVE_DELTA {device} {inode} {}",
+                runtime_snapshot.display()
+            ),
+            None => writeln!(stream, "FINISH_SAVE_SPARSE {}", runtime_snapshot.display()),
+        }
+        .map_err(|e| Error::agent("request sparse checkpoint stream", e.to_string()))?;
         Some(stream)
     } else {
         None
@@ -2791,13 +2875,18 @@ fn capture_with_completion(
     };
     #[cfg(not(target_os = "linux"))]
     let room_to_keep = |_: &smolvm_pack::checkpoint_stream::CheckpointStream<'_>| false;
-    let kept_resume = match streamed_memory.as_mut() {
+    // A pause on this host writes the machine's RAM once, to the image its
+    // resume maps, and its artifact says the RAM is there and does not hold
+    // it too: written twice, a pause took twice as long as its disk needed
+    // (8 GiB in 46 s on a disk that writes 390 MB/s).
+    let mut kept_memory: Option<std::fs::File> = None;
+    let kept_resume = match streamed_memory.as_ref() {
         Some(stream)
             if stop_after_capture && stored.is_none() && !retain && room_to_keep(stream) =>
         {
             match KeptResume::begin(&crate::agent::vm_data_dir(name)) {
                 Ok((kept, memory)) => {
-                    stream.copy_memory_to(memory);
+                    kept_memory = Some(memory);
                     Some(kept)
                 }
                 Err(error) => {
@@ -2808,6 +2897,20 @@ fn capture_with_completion(
         }
         _ => None,
     };
+    // Only the changes came: they are laid over a copy of the image they
+    // were taken from, and without one there is nothing to pause to.
+    if streamed_memory
+        .as_ref()
+        .is_some_and(|stream| stream.is_delta())
+    {
+        let (Some(kept), Some((base, _, _))) = (kept_resume.as_ref(), resumed_base.as_ref()) else {
+            return Err(Error::agent(
+                "pause machine",
+                "the runtime sent only the changed RAM and the image to lay it over could not be kept",
+            ));
+        };
+        kept_memory = Some(kept.memory_from(base)?);
+    }
 
     let mut stored = stored;
     let stored_memory = if let Some((_, writer)) = stored.as_mut() {
@@ -2969,6 +3072,7 @@ fn capture_with_completion(
         Vec::new()
     };
     manifest.checkpoint = Some(PortableCheckpointManifest {
+        memory_kept_beside: streamed_memory.is_some() && kept_memory.is_some(),
         version: FORMAT_VERSION,
         runtime_abi: captured_runtime_abi(&host_platform, &snapshot_dir.join("checkpoint.bin"))?
             .to_string(),
@@ -3189,7 +3293,24 @@ fn capture_with_completion(
     let packer = Packer::new(manifest)
         .with_asset_collector(collector)
         .with_direct_artifact_io();
-    let (info, identity) = if let Some(stream) = streamed_memory.as_mut() {
+    let kept_beside = match (streamed_memory.as_mut(), kept_memory.as_ref()) {
+        (Some(stream), Some(memory)) => {
+            let written = stream
+                .write_memory_over(memory)
+                .map_err(|error| Error::agent("keep paused RAM", error.to_string()))?;
+            tracing::info!(
+                machine = name,
+                written_bytes = written,
+                changed_only = stream.is_delta(),
+                "paused RAM written to its kept image"
+            );
+            true
+        }
+        _ => false,
+    };
+    let (info, identity) = if kept_beside {
+        packer.pack_artifact(output).map(|info| (info, None))
+    } else if let Some(stream) = streamed_memory.as_mut() {
         packer
             .pack_checkpoint_stream(output, stream)
             .map(|info| (info, None))
@@ -3202,10 +3323,24 @@ fn capture_with_completion(
     }
     .map_err(|error| Error::agent("pack checkpoint", error.to_string()))?;
     if let Some(kept) = kept_resume {
-        let copied = streamed_memory
-            .as_ref()
-            .is_some_and(|stream| stream.memory_copied());
+        let copied = kept_beside
+            || streamed_memory
+                .as_ref()
+                .is_some_and(|stream| stream.memory_copied());
         kept.finish(copied, &snapshot_dir, output);
+        if kept_beside {
+            // The image is the only copy: it is on the disk, and its record
+            // with it, before the pause says the machine may stop.
+            wait_for_kept_resume_publication();
+            let record =
+                paused_resume_dir(&crate::agent::vm_data_dir(name))?.join(PAUSED_RESUME_RECORD);
+            if std::fs::symlink_metadata(&record).is_err() {
+                return Err(Error::agent(
+                    "pause machine",
+                    "the paused RAM image could not be made durable",
+                ));
+            }
+        }
     }
     // A streamed capture is retainable only once its RAM copy is complete.
     #[cfg(target_os = "linux")]
@@ -5695,6 +5830,35 @@ impl KeptResume {
         Ok((Self { dir }, memory))
     }
 
+    /// The image file again, now a copy of `base` (sharing its blocks where
+    /// the filesystem can, a plain copy where it cannot), for the changes
+    /// since `base` to be written over.
+    #[cfg(unix)]
+    fn memory_from(&self, base: &std::fs::File) -> Result<std::fs::File> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = self.dir.join(ASSET_DIR).join("memory.bin");
+        // From the checked descriptor, not a second lookup of its name.
+        crate::disk_utils::clone_or_copy_file(
+            Path::new(&format!("/proc/self/fd/{}", base.as_raw_fd())),
+            &path,
+        )?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+
+    #[cfg(not(unix))]
+    fn memory_from(&self, _base: &std::fs::File) -> Result<std::fs::File> {
+        Err(Error::agent(
+            "keep paused resume inputs",
+            "not supported on this platform",
+        ))
+    }
+
     /// Complete the directory once the artifact is packed, or remove it when
     /// the RAM copy did not finish. The small inputs are copied before the
     /// staging tree goes; flushing the RAM image runs on its own thread so the
@@ -8173,6 +8337,16 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
     // A pause leaves the machine's own disks exactly as captured unless
     // something wrote to them since; then they need not be installed again.
     let keep_disks = paused_disks_intact(&vm_data, artifact, &checkpoint.disks);
+    // The pause wrote the machine's RAM once, to the image it kept beside the
+    // machine, and this artifact does not hold it: without that image, whole
+    // and this service's own, there is no execution state to resume.
+    let kept_inputs = kept_resume_inputs(&vm_data, artifact, checkpoint);
+    if checkpoint.memory_kept_beside && kept_inputs.is_none() {
+        return Err(Error::agent(
+            "resume machine",
+            "the machine's paused RAM image is missing or is not as the pause left it; start it fresh with `machine start`",
+        ));
+    }
     // Resuming here uses this host's runtime, so the libraries and storage
     // template the artifact carries for other hosts stay packed. The agent
     // rootfs too, unless the guest booted on one this host no longer has: then
@@ -8181,11 +8355,11 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
     // The pause kept what the installer reads unpacked: install it from there
     // rather than decoding the artifact, which is only needed elsewhere.
     if keep_disks && rootfs_available {
-        if let Some(kept) = kept_resume_inputs(&vm_data, artifact, checkpoint) {
+        if let Some(kept) = kept_inputs.as_ref() {
             tracing::info!(machine = %record.name, phase = "extract", kept = true, elapsed_ms = 0, "paused resume phase completed");
             clear_stale_restore_state(&vm_data)?;
             install_with_input(
-                &kept,
+                kept,
                 &vm_data,
                 checkpoint,
                 keep_disks,
@@ -8210,13 +8384,16 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
     } else {
         paused_layers(&vm_data, artifact)?
     };
-    let (skip, required) = restore_extract_filter_with_rootfs(
+    let (skip, mut required) = restore_extract_filter_with_rootfs(
         &manifest,
         checkpoint,
         keep_disks,
         &pinned,
         rootfs_available,
     );
+    if checkpoint.memory_kept_beside {
+        required.retain(|path| path != Path::new(checkpoint.memory.path.as_str()));
+    }
     let extract_and_install = |parent: &Path| -> Result<Option<RestoredHostImage>> {
         let staged = tempfile::Builder::new()
             .prefix("resume-")
@@ -8233,6 +8410,16 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
         .map_err(|e| Error::agent("extract paused checkpoint", e.to_string()))?;
         for layer in &pinned {
             install_pinned_layer(&vm_data, layer, staged.path())?;
+        }
+        if let Some(kept) = kept_inputs
+            .as_ref()
+            .filter(|_| checkpoint.memory_kept_beside)
+        {
+            // The RAM the artifact left out, beside what was extracted.
+            crate::disk_utils::clone_or_copy_file(
+                &kept.join(&checkpoint.memory.path),
+                &staged.path().join(&checkpoint.memory.path),
+            )?;
         }
         tracing::info!(machine = %record.name, phase = "extract", staging = %parent.display(), elapsed_ms = extract_started.elapsed().as_millis(), "paused resume phase completed");
         clear_stale_restore_state(&vm_data)?;
@@ -8259,7 +8446,11 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
     // is never written to disk. Its RAM is freed once the VMM has read it.
     // Pinned layers are not in the artifact's size, and link only on disk.
     #[cfg(target_os = "linux")]
-    if let Some(root) = restore_tmpfs_root().filter(|_| pinned.is_empty()) {
+    if let Some(root) = restore_tmpfs_root()
+        .filter(|_| pinned.is_empty())
+        // The kept RAM image is on the disk already; it is not copied into memory to be read from there.
+        .filter(|_| !checkpoint.memory_kept_beside)
+    {
         let rootfs_bytes = if rootfs_available {
             0
         } else {
@@ -8320,6 +8511,7 @@ fn clear_stale_restore_state(vm_data: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     remove_readonly_input(vm_data)?;
+    remove_resumed_base(vm_data);
     match std::fs::remove_file(vm_data.join(RETAINED_MEMORY_BACKING)) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -8492,6 +8684,7 @@ fn consume_with_retained_backing(vm_data_dir: &Path, retain_memory: bool) -> Res
         Error::agent("consume checkpoint", error.to_string())
     })?;
     if readonly_input {
+        keep_resumed_base(vm_data_dir);
         if let Err(error) = remove_readonly_input(vm_data_dir) {
             tracing::warn!(%error, "checkpoint consumed but retained RAM cleanup failed");
         }
@@ -8513,6 +8706,7 @@ pub(crate) fn test_checkpoint_settings(vm: &VmRecord) -> smolvm_pack::format::Ch
 #[cfg(test)]
 pub(crate) fn test_checkpoint_manifest() -> PortableCheckpointManifest {
     PortableCheckpointManifest {
+        memory_kept_beside: false,
         host_mounts: Vec::new(),
         version: FORMAT_VERSION,
         runtime_abi: RUNTIME_ABI.to_string(),
@@ -10310,6 +10504,7 @@ mod tests {
             }],
         };
         let metadata = PortableCheckpointManifest {
+            memory_kept_beside: false,
             host_mounts: Vec::new(),
             version: FORMAT_VERSION,
             runtime_abi: RUNTIME_ABI.to_string(),
@@ -11851,6 +12046,7 @@ mod tests {
     fn a_restored_checkpoint_keeps_the_disk_durability_it_was_captured_with() {
         use crate::data::resources::DiskDurability;
         let with = |durability: Option<&str>| PortableCheckpointManifest {
+            memory_kept_beside: false,
             disk_durability: durability.map(str::to_string),
             ..minimal_checkpoint_manifest()
         };
@@ -11896,6 +12092,7 @@ mod tests {
         assert_eq!(network.backend.as_deref(), Some("virtio-net"));
         assert_eq!(
             restored_network_backend(&PortableCheckpointManifest {
+                memory_kept_beside: false,
                 network: Some(network),
                 ..minimal_checkpoint_manifest()
             })
@@ -12781,6 +12978,7 @@ mod tests {
             slot: false,
         };
         let captured = PortableCheckpointManifest {
+            memory_kept_beside: false,
             cache_disk: Some(smolvm_pack::format::CheckpointCacheDisk {
                 base: "deps-v1.raw".into(),
                 sha256: cache.base_digest().unwrap(),
@@ -12833,6 +13031,7 @@ mod tests {
         let slot_base = dir.path().join("slot.raw");
         std::fs::write(&slot_base, vec![0u8; 64]).unwrap();
         let captured = PortableCheckpointManifest {
+            memory_kept_beside: false,
             cache_disk: Some(smolvm_pack::format::CheckpointCacheDisk {
                 base: "slot.raw".into(),
                 sha256: "00".repeat(32),

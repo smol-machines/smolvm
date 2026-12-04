@@ -634,6 +634,11 @@ pub struct PortableCheckpointManifest {
     pub memory: CheckpointAsset,
     /// Guest physical-memory layout manifest.
     pub layout: CheckpointAsset,
+    /// The RAM image is not in this artifact: it is the file the pause kept
+    /// beside the machine, described by `memory`, and a resume needs that
+    /// file. Only a pause on the machine's own host writes such an artifact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory_kept_beside: bool,
     /// Exact block-image chains from the same paused boundary as RAM.
     #[serde(default)]
     pub disks: Vec<CheckpointDisk>,
