@@ -29,6 +29,13 @@ pub const GPU: &str = "SMOLVM_GPU";
 /// containers and the runtime shim uses it to enable guest-RAM zero-copy.
 pub const CUDA_ZEROCOPY: &str = "SMOLVM_CUDA_ZEROCOPY";
 
+/// The machine was created without a workspace (`--no-workspace`): the guest
+/// agent binds no storage-disk directory at `/workspace` and makes no
+/// `/workspace` link, so `/workspace` is whatever the image has there, a plain
+/// directory a tool can manage itself (one that syncs a folder in, or mounts
+/// its own disk there). A boolean sentinel, [`VALUE_ON`] when set.
+pub const NO_WORKSPACE: &str = "SMOLVM_NO_WORKSPACE";
+
 /// The VM was started as a live-fork golden.
 ///
 /// The guest agent uses this to expose the workload-facing forkpoint helper.

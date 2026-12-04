@@ -1211,6 +1211,12 @@ pub struct CreateMachineRequest {
     /// code, so enable it only for trusted workloads.
     #[serde(default)]
     pub nested_virt: bool,
+    /// Leave `/workspace` to the image: bind no storage-disk workspace there and
+    /// make no `/workspace` link, for a tool that manages `/workspace` itself
+    /// (syncs a folder into it or mounts its own disk there). The CLI's
+    /// `--no-workspace`.
+    #[serde(default)]
+    pub no_workspace: bool,
     /// Ask compatible CUDA frameworks to graph safe compiled regions.
     /// Implies CUDA; arbitrary eager CUDA calls are not captured.
     #[serde(default)]

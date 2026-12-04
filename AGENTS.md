@@ -468,7 +468,11 @@ directory — bare VMs, image-based VMs, and machines created from
 across `stop`/`start` cycles. It's a good default location for
 scripts, data, and results. Passing `-v /host/dir:/workspace` replaces
 the default storage-disk workspace with your host directory for that run; a
-mount at any other path (`/data`, `/app`) leaves `/workspace` alone:
+mount at any other path (`/data`, `/app`) leaves `/workspace` alone.
+`machine create`/`run --no-workspace` (API `noWorkspace: true`) binds and links
+nothing at `/workspace`, leaving it to the image: for a tool that syncs a folder
+into `/workspace` or mounts its own disk there. Files written there then live in
+the machine's own filesystem:
 
 ```bash
 # Typical agent workflow: copy code in, execute, extract results

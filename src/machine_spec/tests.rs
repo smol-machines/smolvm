@@ -1148,6 +1148,7 @@ fn cases() -> Vec<Case> {
         gpu,
         gpu_vram_mib,
         rosetta,
+        no_workspace,
         oci_platform,
         nested_virt,
         cuda,
@@ -1564,6 +1565,11 @@ fn cases() -> Vec<Case> {
             .cli(&["--rosetta"])
             .embedded(|e, _| e.spec.resources.rosetta = true)
             .checkpoint(Refused("rosetta")),
+        case!(no_workspace, |s, _| s.no_workspace = true, |r| r.no_workspace == Some(true))
+            .cli(&["--no-workspace"])
+            .api(|_| json(serde_json::json!({"noWorkspace": true})))
+            .embedded(|e, _| e.spec.resources.no_workspace = true)
+            .checkpoint(Applied),
         case!(
             oci_platform,
             |s, _| s.oci_platform = Some("linux/amd64".into()),

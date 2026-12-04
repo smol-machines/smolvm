@@ -1115,6 +1115,9 @@ fn claims_workspace(target: &str) -> bool {
 /// the namespace and is listed in /proc/self/mountinfo, but no longer resolves by
 /// path, so the user sees an empty directory instead of their files.
 pub fn add_workspace_fallback(spec: &mut OciSpec, mounts: &[(String, String, bool)]) {
+    if crate::paths::workspace_disabled() {
+        return;
+    }
     let workspace_src = Path::new(STORAGE_ROOT).join(WORKSPACE_DIR);
     if !workspace_src.exists() {
         return;

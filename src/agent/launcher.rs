@@ -2707,6 +2707,15 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             }
         }
 
+        // A machine created without a workspace: the agent binds and links
+        // nothing at /workspace. Keep in sync with the dynamic launcher.
+        if resources.no_workspace {
+            let env = format!("{}={}", guest_env::NO_WORKSPACE, guest_env::VALUE_ON);
+            if let Ok(cs) = CString::new(env) {
+                env_strings.push(cs);
+            }
+        }
+
         // Signal the guest agent to set up Rosetta (mount the runtime + register
         // binfmt_misc). Gated on the same host-availability check as the mount.
         if rosetta_enabled {

@@ -655,7 +655,9 @@ fn main() {
     {
         let workspace_link = std::path::Path::new("/workspace");
         let workspace_target = std::path::Path::new("/storage/workspace");
-        if !workspace_link.exists() {
+        // A machine created without a workspace keeps /workspace as the
+        // rootfs has it (see paths::workspace_disabled).
+        if !paths::workspace_disabled() && !workspace_link.exists() {
             let _ = std::os::unix::fs::symlink(workspace_target, workspace_link);
         }
     }

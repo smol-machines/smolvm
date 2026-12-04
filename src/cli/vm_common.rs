@@ -650,6 +650,8 @@ pub struct CreateVmParams {
     pub gpu_vram_mib: Option<u32>,
     /// Enable Rosetta 2 for x86_64 binary translation on Apple Silicon.
     pub rosetta: bool,
+    /// No storage-disk workspace at `/workspace` (`--no-workspace`).
+    pub no_workspace: bool,
     /// Image platform to pull (`os/arch`). None = Rosetta's when it is on,
     /// else the guest's own.
     pub oci_platform: Option<String>,
@@ -858,6 +860,7 @@ impl CreateVmParams {
             gpu,
             gpu_vram_mib,
             rosetta,
+            no_workspace,
             oci_platform,
             dns_filter_hosts,
             credential_policy,
@@ -922,6 +925,7 @@ impl CreateVmParams {
             gpu,
             gpu_vram_mib,
             rosetta,
+            no_workspace,
             oci_platform,
             nested_virt,
             cuda,

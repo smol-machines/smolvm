@@ -181,6 +181,8 @@ pub struct CreateSpec {
     pub gpu_vram_mib: Option<u32>,
     /// Rosetta x86_64 translation.
     pub rosetta: bool,
+    /// No storage-disk workspace at `/workspace` (`--no-workspace`).
+    pub no_workspace: bool,
     /// Nested virtualization.
     pub nested_virt: bool,
     /// CUDA over vsock.
@@ -297,6 +299,7 @@ impl CreateSpec {
             gpu,
             gpu_vram_mib,
             rosetta,
+            no_workspace,
             nested_virt,
             cuda,
             docker_socket,
@@ -382,6 +385,7 @@ impl CreateSpec {
             gpu: gpu || self.gpu,
             gpu_vram_mib: gpu_vram_mib.or(self.gpu_vram_mib),
             rosetta: rosetta || self.rosetta,
+            no_workspace: no_workspace || self.no_workspace,
             nested_virt: nested_virt || self.nested_virt,
             cuda: cuda || self.cuda,
             docker_socket: docker_socket || self.docker_socket,
@@ -585,6 +589,8 @@ pub struct ResolvedSpec {
     pub gpu_vram_mib: Option<u32>,
     /// Rosetta.
     pub rosetta: bool,
+    /// No storage-disk workspace at `/workspace` (`--no-workspace`).
+    pub no_workspace: bool,
     /// Nested virtualization.
     pub nested_virt: bool,
     /// CUDA.
@@ -902,6 +908,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
         gpu,
         gpu_vram_mib,
         rosetta,
+        no_workspace,
         nested_virt,
         cuda,
         docker_socket,
@@ -1117,6 +1124,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 gpu,
                 gpu_vram_mib,
                 rosetta,
+                no_workspace,
                 nested_virt,
                 cuda,
                 docker_socket,
@@ -1247,6 +1255,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 gpu: gpu || pack.gpu,
                 gpu_vram_mib,
                 rosetta,
+                no_workspace,
                 nested_virt,
                 // The pack's author asking for CUDA is not the user granting
                 // the guest a bridge to this host's CUDA service.
@@ -1334,6 +1343,10 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 return Err(fixed("GPU VRAM", TOPOLOGY));
             }
             let rosetta = same_flag("rosetta", rosetta, false)?;
+            // `no_workspace` is not a property the checkpoint fixes: the
+            // restored guest keeps the setting it ran with in its RAM, and the
+            // caller (a control restoring a machine it created with it) says
+            // so, so the record carries it as asked and later cold boots agree.
             let nested_virt =
                 same_flag("nested virtualization", nested_virt, checkpoint.nested_virt)?;
             let cuda = same_flag("cuda", cuda, false)?;
@@ -1608,6 +1621,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 gpu,
                 gpu_vram_mib: None,
                 rosetta,
+                no_workspace,
                 nested_virt,
                 cuda,
                 docker_socket,
@@ -1728,6 +1742,7 @@ impl ResolvedSpec {
             cuda: self.cuda,
             nested_virt: self.nested_virt,
             rosetta: self.rosetta,
+            no_workspace: self.no_workspace,
             storage_gib: self.storage_gb,
             overlay_gib: self.overlay_gb,
             block_io: self.block_io,
@@ -1850,6 +1865,7 @@ impl ResolvedSpec {
             gpu,
             gpu_vram_mib,
             rosetta,
+            no_workspace,
             nested_virt,
             cuda,
             docker_socket,
@@ -1916,6 +1932,7 @@ impl ResolvedSpec {
             gpu_window_mib: None,
             launched_network_backend: None,
             rosetta: rosetta.then_some(true),
+            no_workspace: no_workspace.then_some(true),
             restart,
             last_exit_code: None,
             init,
