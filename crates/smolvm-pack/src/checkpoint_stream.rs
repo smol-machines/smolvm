@@ -17,6 +17,9 @@ pub struct CheckpointStream<'a> {
     consumed: bool,
     copy: Option<std::fs::File>,
     copy_failed: bool,
+    /// The ranges are what changed since an image the reader already has,
+    /// not the whole of RAM (see [`Self::is_delta`]).
+    delta: bool,
 }
 
 fn invalid() -> io::Error {
@@ -46,7 +49,10 @@ impl<'a> CheckpointStream<'a> {
         source.read_exact(&mut sparse)?;
         let logical = u64::from_le_bytes(sparse[8..16].try_into().unwrap());
         let count = u32::from_le_bytes(sparse[16..20].try_into().unwrap()) as usize;
-        if &sparse[..8] != b"SMOLRSP1"
+        // `SMOLRSD1` lists only what changed since the image the machine was
+        // restored from; it may list nothing.
+        let delta = &sparse[..8] == b"SMOLRSD1";
+        if (&sparse[..8] != b"SMOLRSP1" && !delta)
             || logical == 0
             || logical > max_memory_bytes
             || count == 0
@@ -96,7 +102,45 @@ impl<'a> CheckpointStream<'a> {
             consumed: false,
             copy: None,
             copy_failed: false,
+            delta,
         })
+    }
+
+    /// Whether the stream holds only what changed since the image the machine
+    /// was restored from. Such a stream is never an image by itself: it cannot
+    /// be packed or read as one, only laid over that image
+    /// ([`Self::write_memory_over`]).
+    pub fn is_delta(&self) -> bool {
+        self.delta
+    }
+
+    /// Write the stream's ranges into `file` at their places and give it the
+    /// image's length: over a copy of the image a delta was taken from, or
+    /// into an empty file for a whole stream, the result is the RAM image.
+    /// The runtime's completion reply is required, as for packing. Returns
+    /// the bytes written.
+    pub fn write_memory_over(&mut self, file: &std::fs::File) -> io::Result<u64> {
+        use std::os::unix::fs::FileExt;
+        if self.consumed || self.position != 0 {
+            return Err(invalid());
+        }
+        self.consumed = true;
+        let mut buffer = vec![0; 1024 * 1024];
+        let mut written = 0;
+        for index in 0..self.ranges.len() - 1 {
+            let (mut offset, mut left) = self.ranges[index];
+            while left > 0 {
+                let chunk = left.min(buffer.len() as u64) as usize;
+                self.source.read_exact(&mut buffer[..chunk])?;
+                file.write_all_at(&buffer[..chunk], offset)?;
+                offset += chunk as u64;
+                left -= chunk as u64;
+                written += chunk as u64;
+            }
+        }
+        file.set_len(self.logical)?;
+        self.read_completion_reply()?;
+        Ok(written)
     }
 
     /// Also write the RAM image, unpacked and sparse, to `file` while packing,
@@ -135,7 +179,7 @@ impl<'a> CheckpointStream<'a> {
             .position
             .checked_add(count as u64)
             .ok_or_else(invalid)?;
-        if self.consumed || count == 0 || end > self.logical {
+        if self.delta || self.consumed || count == 0 || end > self.logical {
             return Err(invalid());
         }
         let start = self.position;
@@ -204,7 +248,7 @@ impl<'a> CheckpointStream<'a> {
     }
 
     pub(crate) fn append<W: Write>(&mut self, archive: &mut tar::Builder<W>) -> io::Result<()> {
-        if self.consumed || self.position != 0 {
+        if self.delta || self.consumed || self.position != 0 {
             return Err(invalid());
         }
         self.consumed = true;

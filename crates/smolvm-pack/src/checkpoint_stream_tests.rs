@@ -360,3 +360,83 @@ fn fragmented_ram_is_archived_as_whole_aligned_blocks() {
     assert_eq!(restored, expected);
     assert_eq!(std::fs::read(&copy).unwrap(), expected);
 }
+
+/// A stream of only what changed since an image: laid over a copy of that
+/// image it gives the new one, and it is never taken for an image itself.
+#[test]
+fn a_delta_is_laid_over_its_image_and_never_read_as_one() {
+    use std::os::unix::fs::FileExt;
+    let delta = |ranges: &[(u64, &[u8])], reply: &[u8]| {
+        let mut out = b"SMOLCKS1".to_vec();
+        out.extend_from_slice(&3_u32.to_le_bytes());
+        out.extend_from_slice(&3_u32.to_le_bytes());
+        out.extend_from_slice(b"cpumapSMOLRSD1");
+        out.extend_from_slice(&8192_u64.to_le_bytes());
+        out.extend_from_slice(&(ranges.len() as u32 + 1).to_le_bytes());
+        for (offset, data) in ranges {
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        }
+        out.extend_from_slice(&8192_u64.to_le_bytes());
+        out.extend_from_slice(&0_u64.to_le_bytes());
+        for (_, data) in ranges {
+            out.extend_from_slice(data);
+        }
+        out.extend_from_slice(reply);
+        out
+    };
+    let ok: &[u8] = b"OK saved (8192 bytes, 1 regions)\n";
+    let image: Vec<u8> = (0..8192).map(|i| (i % 251) as u8 + 1).collect();
+    let over = |wire: &[u8]| {
+        let file = tempfile::tempfile().unwrap();
+        file.write_all_at(&image, 0).unwrap();
+        let mut input = wire;
+        let mut stream = CheckpointStream::read(&mut input, 8192).unwrap();
+        assert!(stream.is_delta());
+        let written = stream.write_memory_over(&file);
+        let mut now = vec![0; 8192];
+        file.read_exact_at(&mut now, 0).unwrap();
+        (written, now)
+    };
+
+    // Two runs changed, one of them to zeros: those bytes and no others.
+    let two = delta(&[(512, &[0xaa; 512]), (4096, &[0; 1024])], ok);
+    let (written, now) = over(&two);
+    assert_eq!(written.unwrap(), 1536);
+    let mut want = image.clone();
+    want[512..1024].fill(0xaa);
+    want[4096..5120].fill(0);
+    assert!(now == want);
+
+    // Nothing changed: the image as it was.
+    let (written, now) = over(&delta(&[], ok));
+    assert_eq!(written.unwrap(), 0);
+    assert!(now == image);
+
+    // Without the runtime's word that the save finished, it is not one.
+    assert!(over(&delta(&[(512, &[0xaa; 512])], b"ERR EIO\n"))
+        .0
+        .is_err());
+    assert!(over(&two[..two.len() - 1]).0.is_err());
+
+    // Not an image: it cannot be packed, nor read a chunk at a time.
+    let mut input = two.as_slice();
+    let mut stream = CheckpointStream::read(&mut input, 8192).unwrap();
+    assert!(stream.append(&mut tar::Builder::new(Vec::new())).is_err());
+    let mut input = two.as_slice();
+    let mut stream = CheckpointStream::read(&mut input, 8192).unwrap();
+    assert!(stream.read_sparse_chunk(&mut Vec::new(), 1024).is_err());
+
+    // A whole stream laid into an empty file is the image, holes and all.
+    let whole = wire(ok);
+    let file = tempfile::tempfile().unwrap();
+    let mut input = whole.as_slice();
+    let mut stream = CheckpointStream::read(&mut input, 8192).unwrap();
+    assert!(!stream.is_delta());
+    assert_eq!(stream.write_memory_over(&file).unwrap(), 3);
+    let mut now = vec![0; 8192];
+    file.read_exact_at(&mut now, 0).unwrap();
+    let mut want = vec![0; 8192];
+    want[1024..1027].copy_from_slice(b"RAM");
+    assert!(now == want);
+}
