@@ -2522,6 +2522,14 @@ impl AgentManager {
             DiskAccess::Observe => None,
         };
         let storage_dir = vm_data_dir(&name);
+        // A machine whose storage disk is a mighty volume: attach it and point
+        // the storage path at its device before anything resolves that path.
+        // While the machine is stopped the volume is detached and the path
+        // leads nowhere.
+        #[cfg(unix)]
+        if matches!(access, DiskAccess::Launch { .. }) {
+            crate::mighty_volume::prepare_for_launch(&storage_dir)?;
+        }
         let (storage_path, storage_format) =
             resolve_disk_image(&storage_dir, crate::storage::STORAGE_DISK_FILENAME);
         let (overlay_path, overlay_format) =
@@ -4267,7 +4275,29 @@ impl AgentManager {
                 })?;
             }
         }
-        let resources_for_config = resources.clone();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut resources_for_config = resources.clone();
+        // The machine's named volumes, attached when the launch began: their
+        // devices go last among the disks, and the guest is told where each
+        // is mounted.
+        #[cfg(unix)]
+        let volume_devices = match self.storage_disk.path().parent() {
+            Some(dir) => crate::mighty_volume::mount_devices(dir)?,
+            None => Vec::new(),
+        };
+        #[cfg(unix)]
+        {
+            resources_for_config.volume_mounts = volume_devices
+                .iter()
+                .map(|disk| {
+                    (
+                        disk.target.clone(),
+                        disk.read_only,
+                        disk.format.map(str::to_string),
+                    )
+                })
+                .collect();
+        }
         let extra_disks = {
             let mut __d = features.extra_disks;
             // `--disk` values recorded on the machine, re-attached on every start
@@ -4296,6 +4326,14 @@ impl AgentManager {
                         crate::data::disk::DiskFormat::Raw,
                     ));
                 }
+            }
+            #[cfg(unix)]
+            // Writable even for a volume mounted read-only: a filesystem that
+            // was not unmounted has a log to replay before it can be read,
+            // and it cannot replay it on a device it may not write. The
+            // guest mounts it read-only.
+            for disk in volume_devices {
+                __d.push((disk.path, false, crate::data::disk::DiskFormat::Raw));
             }
             __d
         };
@@ -4588,6 +4626,10 @@ impl AgentManager {
                 // which the host refuses its own keys there: take it back.
                 #[cfg(target_os = "linux")]
                 reclaim_ssh_dir(d);
+                // The ownership change above reaches the storage link, not a
+                // volume's device behind it.
+                #[cfg(unix)]
+                crate::mighty_volume::hand_device_to(d, uid, gid)?;
                 #[cfg(target_os = "linux")]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -5754,6 +5796,7 @@ impl AgentManager {
                 self.cleanup_marker_files();
             }
             self.cleanup_dead_vm_runtime();
+            self.release_storage_volume();
             return Ok(());
         }
 
@@ -5819,9 +5862,19 @@ impl AgentManager {
 
         self.cleanup_marker_files();
         self.cleanup_dead_vm_runtime();
+        self.release_storage_volume();
         metrics::gauge!("smolvm_machines_running").decrement(1.0);
 
         Ok(())
+    }
+
+    /// The machine has stopped: have its storage volume, if it has one,
+    /// committed and its device released.
+    fn release_storage_volume(&self) {
+        #[cfg(unix)]
+        if let Some(dir) = self.storage_disk.path().parent() {
+            crate::mighty_volume::release_after_stop(dir);
+        }
     }
 
     /// Wait for the agent to be ready.

@@ -186,6 +186,12 @@ pub const CACHE_DISK: &str = "SMOLVM_CACHE_DISK";
 /// disk at each one in every workload. Absent means none.
 pub const DISK_VOLUMES: &str = "SMOLVM_DISK_VOLUMES";
 
+/// The disks the host attached for the machine's named volumes, each to be
+/// mounted at a guest path: `<device>:<guest path>[:ro]`, separated by commas
+/// (`/dev/vdc:/data,/dev/vdd:/ref:ro`). The agent mounts each as the
+/// filesystem it holds and never formats one. Absent means none.
+pub const VOLUME_DISKS: &str = "SMOLVM_VOLUME_DISKS";
+
 /// Ceiling, in microseconds, for the guest kernel's poll before it parks an
 /// idle CPU (`/proc/smolvm-idle-poll-us`). The agent writes it at boot; absent
 /// means the kernel's default, no polling. The host sets it where the wake

@@ -898,6 +898,7 @@ impl PackCreateCmd {
                 disks: Vec::new(),
                 cache_disk: None,
                 disk_volumes: Vec::new(),
+                volume_mounts: Vec::new(),
                 block_private: None,
                 gpu_vram_mib: None,
                 rosetta: false,

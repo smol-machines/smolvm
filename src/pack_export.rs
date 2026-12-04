@@ -140,6 +140,8 @@ pub fn collect_from_vm_assets(
 
     let vm_dir = vm_data_dir(vm_name);
     #[cfg(unix)]
+    crate::mighty_volume::refuse_file_operation(&vm_dir, vm_name, "packing")?;
+    #[cfg(unix)]
     crate::lazy_disk::settle(&vm_dir)?;
     let (overlay_disk, overlay_fmt) = resolve_disk_image(&vm_dir, OVERLAY_DISK_FILENAME);
     let (storage_disk, storage_fmt) = resolve_disk_image(&vm_dir, STORAGE_DISK_FILENAME);
@@ -702,6 +704,7 @@ impl ExportVm {
                 disks: Vec::new(),
                 cache_disk: None,
                 disk_volumes: Vec::new(),
+                volume_mounts: Vec::new(),
                 block_private: None,
                 allowed_cidrs: None,
                 egress_rules: Vec::new(),
@@ -1967,6 +1970,7 @@ fn flatten_qcow2_to_raw(qcow2_path: &Path, dest_raw: &Path) -> crate::Result<()>
             disks: Vec::new(),
             cache_disk: None,
             disk_volumes: Vec::new(),
+            volume_mounts: Vec::new(),
             block_private: None,
             allowed_cidrs: None,
             egress_rules: Vec::new(),

@@ -118,6 +118,7 @@ impl MachineSpec {
             disks,
             cache_disk,
             disk_volumes,
+            volume_mounts: _,
             block_private,
             allowed_cidrs,
             egress_rules,

@@ -1080,6 +1080,8 @@ pub fn fork_vm(golden: &str, clone: &str, options: ForkVmOptions<'_>) -> smolvm:
         smolvm::agent::fork::ForkSourcePolicy::PlatformDefault
     };
     let db = SmolvmDb::open()?;
+    #[cfg(unix)]
+    smolvm::mighty_volume::refuse_file_operation(&vm_data_dir(golden), golden, "branching")?;
     let _source_lock = smolvm::agent::fork::lock_fork_source(golden)?;
 
     // A live FUSE mount does not survive the freeze/restore: the restored
@@ -1239,6 +1241,8 @@ pub fn fork_vm_batch(
         smolvm::agent::fork::ForkSourcePolicy::PlatformDefault
     };
     let db = SmolvmDb::open()?;
+    #[cfg(unix)]
+    smolvm::mighty_volume::refuse_file_operation(&vm_data_dir(golden), golden, "branching")?;
     let _source_lock = smolvm::agent::fork::lock_fork_source(golden)?;
 
     // A live FUSE mount does not survive the freeze/restore: the restored

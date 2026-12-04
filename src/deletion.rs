@@ -113,6 +113,14 @@ pub(crate) fn remove_owned_data_and_record(
     crate::agent::cleanup_dead_vm_runtime_at(name, db, runtime)?;
     smolvm_pack::extract::force_detach_layers_volume(&runtime.join("pack"));
     crate::process::free_vm_uid(&crate::agent::vm_uid_registry_dir(), runtime);
+    // Volumes the machine's first start made go with it; their record is in
+    // the directory removed next.
+    #[cfg(unix)]
+    {
+        // A machine that was created and never stopped still holds its devices.
+        crate::mighty_volume::release_after_stop(runtime);
+        crate::mighty_volume::forget(runtime);
+    }
     remove_data_dir(name, runtime)?;
     crate::credentials::remove_bindings_lock(runtime);
     crate::portable_checkpoint::remove_paused_layers(runtime)?;

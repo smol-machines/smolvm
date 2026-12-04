@@ -4840,6 +4840,18 @@ fn classify_fork_error(e: SmolvmError) -> ApiError {
     }
 }
 
+/// Refuse to branch a machine whose disks are on mighty volumes. Called by the
+/// branch handlers only: the source lock below is also taken by start, stop
+/// and resize, which such a machine must be able to do.
+fn refuse_branch_of_volume_machine(source: &str) -> Result<(), ApiError> {
+    #[cfg(unix)]
+    crate::mighty_volume::refuse_file_operation(&vm_data_dir(source), source, "branching")
+        .map_err(classify_fork_error)?;
+    #[cfg(not(unix))]
+    let _ = source;
+    Ok(())
+}
+
 async fn acquire_fork_source_lock(
     source: String,
 ) -> Result<crate::agent::fork::ForkSourceLock, ApiError> {
@@ -4872,6 +4884,7 @@ pub async fn fork_machine(
     Path(golden): Path<String>,
     Json(req): Json<ForkRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    refuse_branch_of_volume_machine(&golden)?;
     fork_machine_inner(state, golden, req).await.map(Json)
 }
 
@@ -4897,6 +4910,7 @@ pub async fn branch_machine(
     Path(source): Path<String>,
     Json(req): Json<ForkRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    refuse_branch_of_volume_machine(&source)?;
     fork_machine_inner(state, source, req).await.map(Json)
 }
 
@@ -5446,6 +5460,7 @@ async fn fork_machine_transaction(
     // observe the golden between failed-clone teardown and rollback.
     let golden_lifecycle = state.lifecycle_lock(&golden);
     let _golden_guard = golden_lifecycle.lock().await;
+    refuse_branch_of_volume_machine(&golden)?;
     let _source_lock = acquire_fork_source_lock(golden.clone()).await?;
 
     if state
@@ -5609,6 +5624,7 @@ pub(crate) async fn fork_held_machines_inner(
         return Ok(ForkBatchOutcome { retained_snapshot });
     }
 
+    refuse_branch_of_volume_machine(&golden)?;
     let _source_lock = acquire_fork_source_lock(golden.clone()).await?;
 
     let golden_for_wait = golden.clone();
@@ -8513,6 +8529,8 @@ pub(crate) fn create_spec_from_request(
         stop_timeout_secs,
         storage_gb,
         overlay_gb,
+        // Where the disks live is recorded in the machine's directory by the
+        // create handler, not in its spec.
         block_io,
         disk_durability,
         // Resolved by the caller into `cache_disk`.

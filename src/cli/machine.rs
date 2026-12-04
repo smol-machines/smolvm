@@ -2249,6 +2249,7 @@ impl RunCmd {
             disks: params.disks.clone(),
             cache_disk: params.cache_disk.clone(),
             disk_volumes: disk_volumes.clone(),
+            volume_mounts: Vec::new(),
             block_private: params.block_private.clone(),
         };
         // This launch also allows what the `--allow-host` names resolve to now,
@@ -5414,6 +5415,40 @@ pub struct CreateCmd {
     #[arg(long = "disk", value_name = "PATH[:ro]")]
     pub disk: Vec<String>,
 
+    /// Directory of the volume daemon that serves the machine's volumes
+    /// (`-v NAME:/path`).
+    #[arg(long = "volume-daemon", value_name = "DIR")]
+    pub volume_daemon: Option<std::path::PathBuf>,
+
+    /// The filesystem a volume is given when the machine's first start finds
+    /// it blank: xfs is made in about a second at any size, ext4 takes
+    /// minutes on a very large volume. A volume that already holds a
+    /// filesystem keeps it. Fixed at creation.
+    #[arg(
+        long = "volume-fs",
+        value_name = "FS",
+        default_value = "xfs",
+        value_parser = smolvm::volume_spec::Filesystem::NAMES
+    )]
+    pub volume_fs: String,
+
+    /// Encrypt what the machine's volumes keep in the store
+    /// with the key in this file (32 bytes or more, on this host). The same
+    /// key is needed wherever the machine starts; without it the volumes
+    /// cannot be read. Fixed at creation.
+    #[arg(long = "volume-data-key-file", value_name = "PATH")]
+    pub volume_data_key_file: Option<std::path::PathBuf>,
+
+    /// The most requests a second each of the machine's volumes may make
+    /// (default: no cap).
+    #[arg(long = "volume-iops-cap", value_name = "N")]
+    pub volume_iops_cap: Option<u64>,
+
+    /// The most MiB a second each of the machine's volumes may read and
+    /// write (default: no cap).
+    #[arg(long = "volume-mbps-cap", value_name = "N")]
+    pub volume_mbps_cap: Option<u64>,
+
     /// Mount a shared cache disk at a guest path: `BASE:/guest/path`. BASE is
     /// a disk image (raw or qcow2) that stays read-only and can back many
     /// machines at once; this machine reads it and writes only to its own
@@ -5438,10 +5473,16 @@ pub struct CreateCmd {
     /// A container path alone (`-v /var/lib/docker`) is a directory on the
     /// machine's own disk instead of its overlay root, which nested container
     /// runtimes need; it persists across stop and start.
+    /// A name before the colon (`-v db:/data[:ro]`) is a named volume: a disk
+    /// kept in an object store by this host's volume daemon, made the first
+    /// time it is used, that outlives the machine and can be mounted on any
+    /// host that reaches the same store. One machine has it at a time. A
+    /// directory of that name here is still a directory; write `./db` to be
+    /// sure of one. Linux hosts only.
     #[arg(
         short = 'v',
         long = "volume",
-        value_name = "HOST|REMOTE:GUEST[:ro|rw|staged]"
+        value_name = "HOST|REMOTE|NAME:GUEST[:ro|rw|staged]"
     )]
     pub volume: Vec<String>,
 
@@ -5831,6 +5872,11 @@ impl CreateCmd {
             .chain(std::mem::take(&mut self.env))
             .collect();
         self.volume.extend(host.volumes);
+        // `-v NAME:/path`: a named volume, mounted in the machine from a disk
+        // the host's volume daemon serves. The rest are host directories,
+        // remote mounts and paths on the machine's own disk, as before.
+        let (other_volumes, named_volumes) = smolvm::volume_spec::split_specs(&self.volume)?;
+        self.volume = other_volumes;
         self.net |= self.use_host_proxy;
         // Everything after `--` is the workload, so machine options written
         // there are handed to the guest command and quietly do not configure the
@@ -5900,9 +5946,61 @@ impl CreateCmd {
             .name
             .clone()
             .unwrap_or_else(smolvm::util::generate_machine_name);
-        let record = resolved.to_record(&name)?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut record = resolved.to_record(&name)?;
         vm_common::warn_record_hosts_blocked_by_private_floor(&record);
+        // A disk on a volume can be waiting on the store for a block. With the
+        // synchronous engine every other request to that disk waits behind it;
+        // unless the engine was chosen, such a machine gets the queued one.
+        #[cfg(unix)]
+        if self.block_io.is_none() && !named_volumes.is_empty() {
+            record.block_io = smolvm::data::resources::BlockIoEngine::Async;
+        }
+        // Validate before anything is reserved: a bad volume name creates nothing.
+        #[cfg(unix)]
+        let volume_mounts = named_volumes
+            .into_iter()
+            .map(|(volume, target, read_only)| {
+                let volume = smolvm::mighty_volume::StorageVolume::new(
+                    &volume,
+                    Some(
+                        self.volume_daemon
+                            .as_deref()
+                            .unwrap_or(&smolvm::mighty_volume::default_daemon_dir()),
+                    ),
+                    None,
+                )?
+                .with_attach_flags(
+                    self.volume_data_key_file.as_deref(),
+                    self.volume_iops_cap,
+                    self.volume_mbps_cap,
+                )?
+                .with_filesystem(self.volume_fs.parse()?);
+                Ok(smolvm::mighty_volume::Mount {
+                    volume,
+                    target,
+                    read_only,
+                })
+            })
+            .collect::<smolvm::Result<Vec<_>>>()?;
+        #[cfg(not(unix))]
+        let _ = named_volumes;
+        // Before anything is made: a machine asked for with a volume, on a
+        // host that has not been told where volumes are kept, is not created
+        // to fail at its first start.
+        #[cfg(unix)]
+        for mount in &volume_mounts {
+            smolvm::mighty_volume::ensure_daemon(&mount.volume.daemon_dir)?;
+        }
         let reservation = vm_common::CreateVmReservation::reserve(&name)?;
+        // Written before the machine is published, so its first launch already
+        // finds its volumes.
+        #[cfg(unix)]
+        if !volume_mounts.is_empty() {
+            let dir = smolvm::agent::vm_data_dir(&name);
+            std::fs::create_dir_all(&dir)?;
+            smolvm::mighty_volume::record_mounts(&dir, &volume_mounts)?;
+        }
         reservation.commit(&record)?;
         Ok(record)
     }
@@ -5941,6 +6039,13 @@ impl CreateCmd {
             keep_identity,
             // The machine's name is not an option of it.
             name: _,
+            // Where the storage disk lives is recorded in the machine's
+            // directory by `run`, not in its spec.
+            volume_daemon: _,
+            volume_fs: _,
+            volume_data_key_file: _,
+            volume_iops_cap: _,
+            volume_mbps_cap: _,
             labels,
             image,
             // Applied by `run` for this invocation's image resolution.
@@ -6480,6 +6585,14 @@ pub struct StartCmd {
     #[arg(short = 'n', long, value_name = "NAME", env = smolvm::data::consts::ENV_SMOLVM_MACHINE_NAME)]
     pub name: Option<String>,
 
+    /// Take this machine's named volumes from another host that still has
+    /// them, for this start only. For when that host is gone: what it had
+    /// not yet sent to the store is lost, and a machine still running there
+    /// finds its volume refusing writes. Without this a volume in use on
+    /// another host is refused.
+    #[arg(long = "take-volumes")]
+    pub take_volumes: bool,
+
     /// Start as a branch source: back guest RAM with a memfd (CoW-cloneable) and
     /// expose a control socket so the running machine can later be branched.
     #[arg(long = "branchable", visible_alias = "forkable")]
@@ -6551,6 +6664,10 @@ impl StartCmd {
         )?;
         let explicit_name = self.name.is_some();
         let name = self.name.unwrap_or_else(|| "default".to_string());
+        #[cfg(unix)]
+        if self.take_volumes {
+            smolvm::mighty_volume::take_volumes_at_next_start(&smolvm::agent::vm_data_dir(&name))?;
+        }
         let proxy = self.proxy_opts.resolved_proxy()?;
         let no_proxy = self.proxy_opts.no_proxy();
         let registry_auth = if self.registry_auth_stdin {

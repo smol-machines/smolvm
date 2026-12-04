@@ -116,6 +116,8 @@ pub mod lazy_disk;
 pub mod log_rotation;
 /// One machine description, resolved the same way by every creation path.
 pub mod machine_spec;
+#[cfg(unix)]
+pub mod mighty_volume;
 pub mod network;
 pub(crate) mod nofollow;
 /// Shared from-VM pack export used by every `pack create --from-vm` front-end.
@@ -143,6 +145,8 @@ pub mod vm;
 pub mod vm_access;
 pub mod vm_exit;
 /// Shared machine-workload launch used by every machine-start front-end.
+/// How volumes are named in `-v` and `--volume-fs`, on every host.
+pub mod volume_spec;
 pub mod workload;
 pub mod workload_log;
 

@@ -81,6 +81,7 @@ smolvm machine create --name myvm --image ./myapp.tar     # persistent, from a l
 | Use git/ssh with private keys safely | Add `--ssh-agent` to run or create |
 | Inject API keys / tokens without putting them on the command line | `--secret-env`/`--secret-file` flags or Smolfile `[secrets]` |
 | Minimal VM without image | `smolvm machine run -s Smolfile` (bare VM) |
+| A disk that outlives the machine and moves between Linux hosts | `machine create -v NAME:/path` (see Named Volumes) |
 | Change mounts/ports/resources on existing VM | `machine update --name NAME -v ./src:/app -p 8080:8080` |
 | Mount a host dir into a running VM, no restart | `machine mount add --name NAME -v ./src:/app` (until it stops) |
 | Declarative VM config | Create a Smolfile, use `--smolfile`/`-s` flag |
@@ -440,6 +441,55 @@ Untrusted surfaces — HTTP API request bodies and portable `.smolmachine` packs
 are treated as untrusted callers and may carry **no** resolvable secret ref:
 `from_env` would expose the server's env and `from_file` would be an arbitrary
 host-file read, so both are rejected. Configure secrets locally instead.
+
+## Named Volumes (Linux, experimental)
+
+A named volume is a disk whose data lives in an object store. A machine mounts
+it with `-v NAME:/path`; stop the machine and any other Linux host that reaches
+the same store can mount the volume next, with nothing copied first.
+
+Volumes are served by the `mighty` engine, a separate binary that smolvm starts
+when a machine needs it. It is not bundled with smolvm yet: build it and tell
+smolvm where it is. Linux hosts only; other hosts refuse `-v NAME:/path`.
+
+```bash
+# Once per host: where volumes are kept, and the engine if it is not on PATH
+smolvm config volumes --store gs://my-volumes            # or s3://BUCKET?region=REGION
+smolvm config volumes --store /var/tmp/vols              # a directory, for one host
+smolvm config volumes --engine /usr/local/bin/mighty
+smolvm config volumes                                    # show the settings
+
+# A machine with a volume at /data (made at first start if it does not exist)
+smolvm machine create --name db --image postgres:16 -v pgdata:/data
+smolvm machine start --name db
+smolvm machine stop --name db          # the volume is released when this returns
+
+# Read-only, and ext4 instead of the default xfs for a new volume
+smolvm machine create --name ro --image alpine -v pgdata:/data:ro
+smolvm machine create --name e4 --image alpine -v scratch:/scratch --volume-fs ext4
+```
+
+How `-v` tells a volume from a directory: `NAME:/path` is a named volume when
+NAME has no `/`, does not start with `.` or `~`, and is not a directory in the
+current directory. `./NAME:/path` is always a host directory.
+
+- **One machine at a time.** A volume in use by a running machine, here or on
+  another host, is refused. `smolvm machine start --name NAME --take-volumes`
+  takes it for that start: use it only when the other host is gone, since
+  whatever that host had not yet sent to the store is lost.
+- **Set at creation.** `-v NAME:/path` is accepted by `machine create`, not by
+  `machine run` or `machine update`.
+- **Filesystem.** A blank volume is formatted by the guest at first start: xfs
+  by default, `--volume-fs ext4` to choose. A volume that holds a filesystem
+  keeps it and is never formatted again.
+- **Not available yet for machines with volumes:** branching, checkpointing,
+  pausing and packing are refused by name.
+- **As root with a uid per machine** (`smolvm serve` on a worker) the engine
+  has to serve block devices (`mighty node --ublk`); a volume served over the
+  engine's socket is refused there, because the machine's uid cannot reach it.
+- Other flags: `--volume-daemon DIR` (the engine's directory),
+  `--volume-data-key-file PATH` (encrypt what the volume stores),
+  `--volume-iops-cap N`, `--volume-mbps-cap N`.
 
 ## File Copy
 

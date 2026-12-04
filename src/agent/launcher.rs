@@ -1804,6 +1804,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                 disk_path: disk_path.as_ptr(),
                 disk_format: storage_format,
                 read_only: false,
+                direct: false,
             },
             resources.block_io,
             resources.disk_durability,
@@ -1835,6 +1836,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     disk_path: overlay_path.as_ptr(),
                     disk_format: overlay_format,
                     read_only: false,
+                    direct: false,
                 },
                 resources.block_io,
                 resources.disk_durability,
@@ -1867,6 +1869,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     disk_path: layer_path.as_ptr(),
                     disk_format: DiskFormat::Qcow2.to_krun_u32(),
                     read_only: false,
+                    direct: false,
                 },
                 resources.block_io,
                 resources.disk_durability,
@@ -1894,7 +1897,21 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
 
         // Add extra disks (e.g., source VM storage for --from-vm export)
         // These appear as /dev/vdc, /dev/vdd, ... after storage and overlay
+        // The machine's named volumes are the last of the extra disks. One the
+        // host serves as a block device is opened past the page cache.
+        let first_volume = extra_disks
+            .len()
+            .saturating_sub(resources.volume_mounts.len());
         for (i, (disk_path, read_only, format)) in extra_disks.iter().enumerate() {
+            #[cfg(unix)]
+            let volume_device = i >= first_volume
+                && std::fs::metadata(disk_path)
+                    .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type()));
+            #[cfg(not(unix))]
+            let volume_device = {
+                let _ = first_volume;
+                false
+            };
             let block_id_str = format!("extra{}", i);
             let block_id = try_or_free_ctx!(
                 CString::new(block_id_str.as_str()),
@@ -1918,6 +1935,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     disk_path: path.as_ptr(),
                     disk_format: format.to_krun_u32(),
                     read_only: *read_only,
+                    direct: volume_device,
                 },
                 resources.block_io,
                 resources.disk_durability,
@@ -1932,6 +1950,43 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                 ));
             }
             tracing::debug!(disk = i, path = %disk_path.display(), read_only, "added extra disk");
+        }
+
+        // The named volumes are the last of the extra disks. Disks get their
+        // letters in the order attached: storage, the overlay and the cache
+        // disk when there is one, then the extra disks.
+        let mut volume_disks_env = None;
+        if !resources.volume_mounts.is_empty() {
+            let before = 1
+                + usize::from(disks.overlay.is_some())
+                + usize::from(cache_disk_env.is_some())
+                + extra_disks
+                    .len()
+                    .saturating_sub(resources.volume_mounts.len());
+            if before + resources.volume_mounts.len() > 26 {
+                krun_free_ctx(ctx);
+                return Err(Error::agent(
+                    "add volume disks",
+                    "more disks than there are device letters",
+                ));
+            }
+            let entries: Vec<String> = resources
+                .volume_mounts
+                .iter()
+                .enumerate()
+                .map(|(i, (target, read_only, format))| {
+                    format!(
+                        "/dev/vd{}:{target}{}{}",
+                        char::from(b'a' + (before + i) as u8),
+                        if *read_only { ":ro" } else { "" },
+                        format
+                            .as_deref()
+                            .map(|fs| format!(":mkfs={fs}"))
+                            .unwrap_or_default()
+                    )
+                })
+                .collect();
+            volume_disks_env = Some(format!("{}={}", guest_env::VOLUME_DISKS, entries.join(",")));
         }
 
         // Add vsock port for control channel (critical - host-guest communication)
@@ -2664,6 +2719,9 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         if let Some(env) = &cache_disk_env {
             env_strings.push(cstr(env));
         }
+        if let Some(env) = &volume_disks_env {
+            env_strings.push(cstr(env));
+        }
         if !resources.disk_volumes.is_empty() {
             env_strings.push(cstr(&format!(
                 "{}={}",
@@ -3240,6 +3298,12 @@ struct BlockDisk {
     disk_path: *const libc::c_char,
     disk_format: u32,
     read_only: bool,
+    /// Open the disk past the host's page cache. For a device something on
+    /// this host serves with a cache and an account of its own (a volume):
+    /// through the page cache a guest's write is answered while it is still
+    /// in this host's memory, where what serves the device cannot see it,
+    /// cap it or pace it, and the same data is held twice.
+    direct: bool,
 }
 
 /// Add a block disk with the requested host engine and flush semantics.
@@ -3251,6 +3315,25 @@ unsafe fn add_block_disk(
     add_disk4: Option<AddDisk4>,
 ) -> i32 {
     use crate::data::resources::{BlockIoEngine, DiskDurability};
+    if disk.direct {
+        let Some(add_disk4) = add_disk4 else {
+            return KRUN_ADD_DISK4_MISSING;
+        };
+        // The synchronous engine: libkrun does not take direct I/O with its
+        // ring. A guest's flush goes to the device, which keeps its own promise.
+        return unsafe {
+            add_disk4(
+                disk.ctx,
+                disk.block_id,
+                disk.disk_path,
+                disk.disk_format,
+                disk.read_only,
+                true,
+                KRUN_SYNC_FULL,
+                KRUN_BLOCK_IO_SYNC,
+            )
+        };
+    }
     if engine == BlockIoEngine::Async || durability == DiskDurability::Deferred {
         let Some(add_disk4) = add_disk4 else {
             return KRUN_ADD_DISK4_MISSING;
