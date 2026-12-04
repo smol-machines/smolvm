@@ -6178,6 +6178,14 @@ async fn saved_execution_operation(
             // A resume boots a VMM from the record like a start does, so it
             // answers to the same gate.
             state.ensure_nested_virt_allowed(record.nested_virt.unwrap_or(false))?;
+            // Nothing a retry or the server can mend: the caller has to
+            // choose, so it is a conflict and not a failure of the server.
+            if crate::portable_checkpoint::paused_memory_lost(&record) {
+                return Err(ApiError::Conflict(
+                    "the machine's paused RAM image is lost, so it cannot be resumed; stop gives the pause up and leaves the machine stopped with its disks as they are"
+                        .into(),
+                ));
+            }
             if !record.is_process_alive() {
                 if let Ok(entry) = state.get_machine(&name) {
                     entry.lock().manager.mark_stopped();
@@ -6359,6 +6367,23 @@ async fn stop_machine_transaction(
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
 
     if record.paused_checkpoint.is_some() {
+        // A pause whose RAM image is lost can never be resumed: stopping it
+        // gives the pause up, which discards nothing that still exists, and
+        // leaves the machine stopped with its disks as they are.
+        let gave_up = tokio::task::spawn_blocking({
+            let name = name.clone();
+            move || crate::portable_checkpoint::give_up_lost_pause(&name)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("task error: {error}")))?
+        .map_err(ApiError::from)?;
+        if gave_up {
+            let record = state
+                .lookup_vm(&name)
+                .await?
+                .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+            return Ok(Json(machine_info(&name, &record).await?));
+        }
         return Err(ApiError::Conflict(
             "machine has saved execution; use resume or delete".into(),
         ));

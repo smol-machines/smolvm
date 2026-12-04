@@ -4760,6 +4760,7 @@ mod tests {
             sha256: String::new(),
         };
         manifest.checkpoint = Some(PortableCheckpointManifest {
+            memory_kept_beside: false,
             host_mounts: Vec::new(),
             version: 1,
             runtime_abi: "test".into(),

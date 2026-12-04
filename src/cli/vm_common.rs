@@ -2654,6 +2654,15 @@ pub fn stop_vm_named_with_timeout(
     };
 
     if record.paused_checkpoint.is_some() {
+        // A pause whose RAM image is lost can never be resumed: stopping it
+        // gives the pause up, which discards nothing that still exists.
+        if smolvm::portable_checkpoint::give_up_lost_pause(name)? {
+            println!(
+                "Machine '{}' stopped: its paused memory was lost, and the pause is given up",
+                name
+            );
+            return Ok(());
+        }
         return Err(smolvm::Error::agent(
             "stop",
             "machine has saved execution; use resume or delete",
