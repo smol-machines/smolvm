@@ -2643,18 +2643,35 @@ fn capture_with_completion(
     // here they made the changes larger, since every page compaction moves is
     // a changed page (a pause straight after a resume, nothing written
     // between, wrote 5 GB), and the hint costs its wait besides.
+    //
+    // The image it was resumed from still has a name ([`RESUMED_BASE_DIR`]):
+    // the kept image for the next resume is a copy of that one, sharing its
+    // blocks, with the changes written over it. Chosen only when there is
+    // room for a whole image, since the answer cannot be packed and a pause
+    // that could not keep it would fail; and chosen here, before the machine
+    // is captured, because the capture differs: one that is only written out
+    // copies the changed pages and no others.
     #[cfg(target_os = "linux")]
-    let writes_changes_only = stop_after_capture
-        && stored.is_none()
-        && !retain
-        && sparse_capable
-        && open_resumed_base(&crate::agent::vm_data_dir(name)).is_some_and(|(base, _, _)| {
+    let resumed_base = (sparse_capable && stop_after_capture && stored.is_none() && !retain)
+        .then(|| open_resumed_base(&crate::agent::vm_data_dir(name)))
+        .flatten()
+        .filter(|_| {
+            free_bytes(&crate::agent::vm_data_dir(name)).is_some_and(|free| {
+                free >= max_memory_image.saturating_add(KEPT_RESUME_DISK_RESERVE)
+            })
+        })
+        .filter(|(base, _, _)| {
             crate::agent::vm_data_dir(name)
                 .parent()
-                .is_some_and(|dir| shares_blocks(&base, dir))
+                .is_some_and(|dir| shares_blocks(base, dir))
+        })
+        .filter(|_| {
+            crate::agent::fork::control_socket_cmd(&control, "SAVE_DELTA_CAPABILITIES")
+                .is_ok_and(|reply| reply.trim() == "OK delta-stream-v1")
         });
     #[cfg(not(target_os = "linux"))]
-    let writes_changes_only = false;
+    let resumed_base: Option<(std::fs::File, u64, u64)> = None;
+    let writes_changes_only = resumed_base.is_some();
     // A frozen guest was synced when it froze, and cannot free pages now.
     if !frozen {
         crate::agent::fork::sync_fork_source(name)?;
@@ -2713,6 +2730,8 @@ fn capture_with_completion(
         "PREPARE_SAVE_LAYERED"
     } else if !use_deferred_save {
         "SAVE"
+    } else if writes_changes_only {
+        "PREPARE_SAVE_STOPPING"
     } else if stop_after_capture {
         "PREPARE_SAVE_HELD"
     } else {
@@ -2752,7 +2771,11 @@ fn capture_with_completion(
             ),
         ));
     }
-    if command == "PREPARE_SAVE_HELD"
+    // An older VMM captures a machine that will stop as it does any other.
+    if command == "PREPARE_SAVE_STOPPING" && reply.trim() == "ERR EINVAL unknown command" {
+        reply = send("PREPARE_SAVE_HELD")?;
+    }
+    if matches!(command, "PREPARE_SAVE_HELD" | "PREPARE_SAVE_STOPPING")
         && !held_in_place
         && reply.trim() == "ERR EINVAL unknown command"
     {
@@ -2839,33 +2862,9 @@ fn capture_with_completion(
         Some(deferred_backings)
     };
 
-    // A pause of a machine that was resumed here asks only for what the
-    // machine has changed since the image it was resumed from, which still
-    // has a name ([`RESUMED_BASE_DIR`]): the kept image for the next resume is
-    // then a copy of that one, sharing its blocks, with the changes written
-    // over it. Asked only when there is room for a whole image, since the
-    // answer cannot be packed and a pause that could not keep it would fail.
-    #[cfg(target_os = "linux")]
-    let resumed_base =
-        (prepared && sparse_capable && stop_after_capture && stored.is_none() && !retain)
-            .then(|| open_resumed_base(&crate::agent::vm_data_dir(name)))
-            .flatten()
-            .filter(|_| {
-                free_bytes(&crate::agent::vm_data_dir(name)).is_some_and(|free| {
-                    free >= max_memory_image.saturating_add(KEPT_RESUME_DISK_RESERVE)
-                })
-            })
-            .filter(|(base, _, _)| {
-                crate::agent::vm_data_dir(name)
-                    .parent()
-                    .is_some_and(|dir| shares_blocks(base, dir))
-            })
-            .filter(|_| {
-                crate::agent::fork::control_socket_cmd(&pause.control, "SAVE_DELTA_CAPABILITIES")
-                    .is_ok_and(|reply| reply.trim() == "OK delta-stream-v1")
-            });
-    #[cfg(not(target_os = "linux"))]
-    let resumed_base: Option<(std::fs::File, u64, u64)> = None;
+    // Only a prepared save is streamed, so only one can be asked for its
+    // changes alone.
+    let resumed_base = resumed_base.filter(|_| prepared);
     let mut sparse_socket = if prepared && sparse_capable {
         let mut stream = connect_control(&pause.control)
             .map_err(|e| Error::agent("connect sparse checkpoint stream", e))?;
