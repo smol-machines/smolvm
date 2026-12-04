@@ -794,7 +794,27 @@ fn format_volume_disk(device: &str, fstype: &str) -> std::io::Result<()> {
             ],
         ),
     };
-    let made = Command::new(mkfs).args(args).arg(device).output()?;
+    // Said on the console every few seconds while it runs: the host takes a
+    // console that grows for a boot that is getting on, and a quiet one for
+    // thirty seconds for a boot that is stuck. A blank volume in a bucket
+    // took longer than that to be given ext4, with nothing said, and the
+    // machine's first start was given up on while the format was still going.
+    let mut command = Command::new(mkfs);
+    command.args(args).arg(device);
+    let started = std::time::Instant::now();
+    let mut ticks = 0_u32;
+    let made = command_output_with_progress(&mut command, || {
+        ticks += 1;
+        if ticks % 5 == 0 {
+            crate::boot_log(
+                "INFO",
+                &format!(
+                    "volume {device}: making its {fstype} filesystem, {} s so far",
+                    started.elapsed().as_secs()
+                ),
+            );
+        }
+    })?;
     if made.status.success() {
         Ok(())
     } else {
