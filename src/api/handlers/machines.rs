@@ -3077,20 +3077,6 @@ async fn create_machine_to_end(
     cached_checkpoint: bool,
 ) -> Result<Json<MachineInfo>, ApiError> {
     req.fold_cloud_shape().map_err(ApiError::BadRequest)?;
-    // Volumes are served by a daemon that exists only on Linux. Elsewhere the
-    // fields are refused, not ignored.
-    #[cfg(not(target_os = "linux"))]
-    if req.storage_volume.is_some() || req.overlay_volume.is_some() {
-        return Err(ApiError::BadRequest(
-            "storageVolume and overlayVolume need a Linux host".to_string(),
-        ));
-    }
-    // A disk on a mighty volume can be waiting on the store for a block; unless
-    // the engine was chosen, such a machine gets the one that queues requests
-    // instead of serving them one at a time.
-    if req.block_io.is_none() && (req.storage_volume.is_some() || req.overlay_volume.is_some()) {
-        req.block_io = Some(crate::data::resources::BlockIoEngine::Async);
-    }
     for (key, value) in &req.labels {
         check_label_key(key)?;
         if value.chars().count() > MAX_LABEL_VALUE_LEN {
@@ -3399,59 +3385,6 @@ async fn create_machine_to_end(
         .then(|| crate::image_seed::seedable_image(&name, image.as_deref(), restored_storage_gb))
         .flatten();
 
-    // Disks on mighty volumes: checked here, recorded once the directory exists.
-    #[cfg(unix)]
-    let disk_volumes = {
-        use crate::mighty_volume::{Disk, Filesystem, StorageVolume};
-        let filesystem = req
-            .volume_filesystem
-            .as_deref()
-            .map(str::parse::<Filesystem>)
-            .transpose()
-            .map_err(|error| ApiError::BadRequest(error.to_string()))?
-            .unwrap_or_default();
-        let volumes = [
-            (
-                Disk::Storage,
-                req.storage_volume.as_deref(),
-                restored_storage_gb,
-            ),
-            (
-                Disk::Overlay,
-                req.overlay_volume.as_deref(),
-                restored_overlay_gb,
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(disk, volume, gib)| volume.map(|volume| (disk, volume, gib)))
-        .map(|(disk, volume, gib)| {
-            StorageVolume::new(volume, None, gib)
-                .map(|volume| (disk, volume.with_filesystem(filesystem)))
-        })
-        .collect::<crate::Result<Vec<_>>>()
-        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-        if let [(_, a), (_, b)] = volumes.as_slice() {
-            if a.name == b.name {
-                return Err(ApiError::BadRequest(
-                    "storageVolume and overlayVolume must be different volumes".to_string(),
-                ));
-            }
-        }
-        if !volumes.is_empty() && (req.from.is_some() || vm_seed.is_some()) {
-            return Err(ApiError::BadRequest(
-                "storageVolume and overlayVolume are for machines created from an image or bare, not from a packed machine or a checkpoint".to_string(),
-            ));
-        }
-        volumes
-    };
-    // A storage disk on a volume takes no local image seed.
-    #[cfg(unix)]
-    let seed_image = seed_image.filter(|_| {
-        !disk_volumes
-            .iter()
-            .any(|(disk, _)| *disk == crate::mighty_volume::Disk::Storage)
-    });
-
     // Create manager (does not boot the VM)
     let mut manager = guard.spawn_blocking({
         let name = name.clone();
@@ -3460,12 +3393,6 @@ async fn create_machine_to_end(
         let overlay_gb = restored_overlay_gb;
         move || {
             creation.prepare_directory().map_err(ApiError::from)?;
-            #[cfg(unix)]
-            for (disk, volume) in &disk_volumes {
-                volume
-                    .record(&vm_data_dir(&name), *disk)
-                    .map_err(ApiError::from)?;
-            }
             if let Some(image) = seed_image {
                 let seeded = crate::image_seed::builder_exe()
                     .map_err(|e| crate::Error::config("image seed", e.to_string()))
@@ -8604,9 +8531,6 @@ pub(crate) fn create_spec_from_request(
         overlay_gb,
         // Where the disks live is recorded in the machine's directory by the
         // create handler, not in its spec.
-        storage_volume: _,
-        overlay_volume: _,
-        volume_filesystem: _,
         block_io,
         disk_durability,
         // Resolved by the caller into `cache_disk`.

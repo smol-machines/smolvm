@@ -1251,20 +1251,6 @@ pub struct CreateMachineRequest {
     /// Overlay disk size in GiB (default: 10).
     #[serde(default)]
     pub overlay_gb: Option<u64>,
-    /// Keep the storage disk on this mighty volume instead of a file on the
-    /// host. The host's volume daemon makes it at the machine's first start
-    /// if it does not exist, at `storageGb`. Fixed at creation.
-    #[serde(default)]
-    pub storage_volume: Option<String>,
-    /// Keep the root overlay disk on this mighty volume. With `storageVolume`
-    /// as well, none of the machine's disks stay on the host.
-    #[serde(default)]
-    pub overlay_volume: Option<String>,
-    /// The filesystem a volume is given when the machine's first start finds
-    /// it blank: `xfs` (the default) or `ext4`. A volume that already holds
-    /// a filesystem keeps it.
-    #[serde(default)]
-    pub volume_filesystem: Option<String>,
     /// Host block I/O engine. `sync` is the default; `async` is opt-in.
     #[serde(default)]
     pub block_io: Option<crate::data::resources::BlockIoEngine>,

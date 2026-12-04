@@ -5415,22 +5415,8 @@ pub struct CreateCmd {
     #[arg(long = "disk", value_name = "PATH[:ro]")]
     pub disk: Vec<String>,
 
-    /// Keep the machine's storage disk on a mighty volume instead of a file on
-    /// this host: the disk can be far larger than the host, and the machine
-    /// can start on a host that has never held it. NAME is a volume of the
-    /// host's volume daemon, made at the machine's first start if it does
-    /// not exist. Fixed at creation.
-    #[arg(long = "storage-volume", value_name = "NAME")]
-    pub storage_volume: Option<String>,
-
-    /// Keep the machine's root overlay disk (what it installs and changes
-    /// outside /workspace) on a mighty volume. With --storage-volume as well,
-    /// nothing of the machine's disks stays on this host. Fixed at creation.
-    #[arg(long = "overlay-volume", value_name = "NAME")]
-    pub overlay_volume: Option<String>,
-
-    /// Directory of the volume daemon that serves --storage-volume and
-    /// --overlay-volume.
+    /// Directory of the volume daemon that serves the machine's volumes
+    /// (`-v NAME:/path`).
     #[arg(long = "volume-daemon", value_name = "DIR")]
     pub volume_daemon: Option<std::path::PathBuf>,
 
@@ -5446,9 +5432,9 @@ pub struct CreateCmd {
     )]
     pub volume_fs: String,
 
-    /// Encrypt what --storage-volume and --overlay-volume keep in the store
+    /// Encrypt what the machine's volumes keep in the store
     /// with the key in this file (32 bytes or more, on this host). The same
-    /// key is needed wherever the machine starts; without it the disks
+    /// key is needed wherever the machine starts; without it the volumes
     /// cannot be read. Fixed at creation.
     #[arg(long = "volume-data-key-file", value_name = "PATH")]
     pub volume_data_key_file: Option<std::path::PathBuf>,
@@ -5960,16 +5946,6 @@ impl CreateCmd {
             .name
             .clone()
             .unwrap_or_else(smolvm::util::generate_machine_name);
-        // Volumes are served by a daemon that exists only on Linux. Elsewhere
-        // the flags are refused, not ignored: a machine asked for on volumes
-        // must not quietly get local disks.
-        #[cfg(not(target_os = "linux"))]
-        if self.storage_volume.is_some() || self.overlay_volume.is_some() {
-            return Err(smolvm::Error::config(
-                "storage volume",
-                "--storage-volume and --overlay-volume need a Linux host; nothing was created",
-            ));
-        }
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut record = resolved.to_record(&name)?;
         vm_common::warn_record_hosts_blocked_by_private_floor(&record);
@@ -5977,62 +5953,14 @@ impl CreateCmd {
         // synchronous engine every other request to that disk waits behind it;
         // unless the engine was chosen, such a machine gets the queued one.
         #[cfg(unix)]
-        if self.block_io.is_none()
-            && (self.storage_volume.is_some()
-                || self.overlay_volume.is_some()
-                || !named_volumes.is_empty())
-        {
+        if self.block_io.is_none() && !named_volumes.is_empty() {
             record.block_io = smolvm::data::resources::BlockIoEngine::Async;
         }
         // Validate before anything is reserved: a bad volume name creates nothing.
         #[cfg(unix)]
-        let disk_volumes = [
-            // The sizes the machine was resolved with (flags over a Smolfile).
-            (
-                smolvm::mighty_volume::Disk::Storage,
-                &self.storage_volume,
-                record.storage_gb,
-            ),
-            (
-                smolvm::mighty_volume::Disk::Overlay,
-                &self.overlay_volume,
-                record.overlay_gb,
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(disk, volume, gib)| volume.as_deref().map(|volume| (disk, volume, gib)))
-        .map(|(disk, volume, gib)| {
-            smolvm::mighty_volume::StorageVolume::new(volume, self.volume_daemon.as_deref(), gib)
-                .and_then(|volume| {
-                    volume.with_attach_flags(
-                        self.volume_data_key_file.as_deref(),
-                        self.volume_iops_cap,
-                        self.volume_mbps_cap,
-                    )
-                })
-                .and_then(|volume| Ok(volume.with_filesystem(self.volume_fs.parse()?)))
-                .map(|volume| (disk, volume))
-        })
-        .collect::<smolvm::Result<Vec<_>>>()?;
-        #[cfg(unix)]
-        if let [(_, a), (_, b)] = disk_volumes.as_slice() {
-            if a.name == b.name {
-                return Err(smolvm::Error::config(
-                    "storage volume",
-                    "the storage and overlay disks need different volumes",
-                ));
-            }
-        }
-        #[cfg(unix)]
         let volume_mounts = named_volumes
             .into_iter()
             .map(|(volume, target, read_only)| {
-                if disk_volumes.iter().any(|(_, disk)| disk.name == volume) {
-                    return Err(smolvm::Error::config(
-                        "storage volume",
-                        format!("volume '{volume}' is one of the machine's own disks and cannot also be mounted in it"),
-                    ));
-                }
                 let volume = smolvm::mighty_volume::StorageVolume::new(
                     &volume,
                     Some(
@@ -6066,17 +5994,12 @@ impl CreateCmd {
         }
         let reservation = vm_common::CreateVmReservation::reserve(&name)?;
         // Written before the machine is published, so its first launch already
-        // finds its storage on the volume and never makes a local disk.
+        // finds its volumes.
         #[cfg(unix)]
-        if !disk_volumes.is_empty() || !volume_mounts.is_empty() {
+        if !volume_mounts.is_empty() {
             let dir = smolvm::agent::vm_data_dir(&name);
             std::fs::create_dir_all(&dir)?;
-            for (disk, volume) in &disk_volumes {
-                volume.record(&dir, *disk)?;
-            }
-            if !volume_mounts.is_empty() {
-                smolvm::mighty_volume::record_mounts(&dir, &volume_mounts)?;
-            }
+            smolvm::mighty_volume::record_mounts(&dir, &volume_mounts)?;
         }
         reservation.commit(&record)?;
         Ok(record)
@@ -6118,8 +6041,6 @@ impl CreateCmd {
             name: _,
             // Where the storage disk lives is recorded in the machine's
             // directory by `run`, not in its spec.
-            storage_volume: _,
-            overlay_volume: _,
             volume_daemon: _,
             volume_fs: _,
             volume_data_key_file: _,

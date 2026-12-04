@@ -2482,34 +2482,7 @@ impl AgentManager {
         storage_gb: Option<u64>,
         overlay_gb: Option<u64>,
     ) -> Result<Self> {
-        Self::for_vm_creation_on(
-            creation,
-            storage_gb,
-            overlay_gb,
-            #[cfg(unix)]
-            None,
-        )
-    }
-
-    /// As [`Self::for_vm_creation`], with the machine's storage disk on a smol
-    /// volume when one is given. The choice is written into the machine's
-    /// directory before its disks are opened, so no local storage disk is
-    /// ever made for it.
-    #[allow(dead_code)]
-    pub fn for_vm_creation_on(
-        creation: &crate::db::VmCreationLease,
-        storage_gb: Option<u64>,
-        overlay_gb: Option<u64>,
-        #[cfg(unix)] storage_volume: Option<&crate::mighty_volume::StorageVolume>,
-    ) -> Result<Self> {
         creation.prepare_directory()?;
-        #[cfg(unix)]
-        if let Some(volume) = storage_volume {
-            volume.record(
-                &vm_data_dir(creation.name()),
-                crate::mighty_volume::Disk::Storage,
-            )?;
-        }
         Self::open_with_creation(
             creation.name(),
             DiskAccess::Launch {

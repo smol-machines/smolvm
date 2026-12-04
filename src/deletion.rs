@@ -119,7 +119,6 @@ pub(crate) fn remove_owned_data_and_record(
     {
         // A machine that was created and never stopped still holds its devices.
         crate::mighty_volume::release_after_stop(runtime);
-        crate::mighty_volume::delete_made_volumes(runtime);
         crate::mighty_volume::forget(runtime);
     }
     remove_data_dir(name, runtime)?;
