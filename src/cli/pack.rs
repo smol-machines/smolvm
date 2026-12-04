@@ -626,7 +626,7 @@ fn sweep_abandoned_staging(
 /// The path the stub is written to for `--output`. Windows runs the stub only
 /// under `.exe`, so it is appended to any other name; the sidecar follows the
 /// stub's full name. The stub is a copy of this host's smolvm, so `os` is the host's.
-fn stub_output_path(output: PathBuf, os: Os) -> PathBuf {
+pub(super) fn stub_output_path(output: PathBuf, os: Os) -> PathBuf {
     if !os.is_windows()
         || output
             .extension()
