@@ -295,13 +295,25 @@ pub fn prepare_for_launch(vm_dir: &Path) -> Result<()> {
     prepare_mounts(vm_dir)
 }
 
+/// A filesystem tool of the host, by the place it is at: these live in the
+/// system directories, which a service's or an ordinary user's PATH often
+/// leaves out, and a volume served as a block device was refused for it
+/// ("blkid could not run on this host") where the tool was installed.
+fn host_tool(name: &str) -> PathBuf {
+    ["/usr/sbin", "/sbin", "/usr/local/sbin", "/usr/bin", "/bin"]
+        .iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
 /// Give a volume a filesystem if it holds none. A volume that holds one (the
 /// machine moved here from another node, or the volume was used before) is
 /// left as it is. Only a probe that ran and found nothing counts as blank: a
 /// probe that could not run or could not read the device formats nothing.
 fn format_if_blank(device: &Path, filesystem: Filesystem) -> Result<()> {
     let fail = |what: String| Error::agent("storage volume", what);
-    let probe = std::process::Command::new("blkid")
+    let probe = std::process::Command::new(host_tool("blkid"))
         .args(["-p", "-o", "value", "-s", "TYPE"])
         .arg(device)
         .output()
@@ -331,7 +343,7 @@ fn format_if_blank(device: &Path, filesystem: Filesystem) -> Result<()> {
             ],
         ),
     };
-    let made = std::process::Command::new(mkfs)
+    let made = std::process::Command::new(host_tool(mkfs))
         .args(args)
         .arg(device)
         .output()
