@@ -8312,6 +8312,63 @@ pub(crate) fn resume_launches_branchable() -> bool {
 
 /// Prepare an explicit same-machine resume. The durable artifact stays intact
 /// if extraction, installation, or the subsequent boot fails.
+/// Whether `record`'s machine is paused with its RAM kept beside it and that
+/// image gone or changed: a pause that can never be resumed. An artifact that
+/// holds its RAM, or cannot be read at all, is not such a pause.
+pub fn paused_memory_lost(record: &VmRecord) -> bool {
+    let Some(artifact) = record.paused_checkpoint.as_ref() else {
+        return false;
+    };
+    let Ok(manifest) = smolvm_pack::packer::read_manifest_from_sidecar(artifact) else {
+        return false;
+    };
+    manifest.checkpoint.as_ref().is_some_and(|checkpoint| {
+        checkpoint.memory_kept_beside
+            && kept_resume_inputs(
+                &crate::agent::vm_data_dir(&record.name),
+                artifact,
+                checkpoint,
+            )
+            .is_none()
+    })
+}
+
+/// Give up a pause whose RAM image is lost ([`paused_memory_lost`]): the
+/// machine is left stopped, with its disks as they are, and what the pause
+/// kept is removed. Returns whether there was such a pause. Nothing else lets
+/// a paused machine be started fresh, and this does only because the
+/// execution it would discard is already gone.
+pub fn give_up_lost_pause(name: &str) -> Result<bool> {
+    let db = crate::db::SmolvmDb::open()?;
+    let Some(record) = db.get_vm(name)? else {
+        return Ok(false);
+    };
+    if !paused_memory_lost(&record) {
+        return Ok(false);
+    }
+    let artifact = record.paused_checkpoint.clone();
+    db.finish_saved_execution(name, |record| {
+        record.paused_checkpoint = None;
+        record.state = RecordState::Stopped;
+    })?;
+    let vm_data = crate::agent::vm_data_dir(name);
+    if let Some(path) = artifact {
+        if let Err(error) = std::fs::remove_file(&path) {
+            tracing::warn!(%error, path = %path.display(), "could not remove a given-up pause's artifact");
+        }
+    }
+    for (what, result) in [
+        ("pinned layers", remove_paused_layers(&vm_data)),
+        ("kept resume inputs", remove_paused_resume(&vm_data)),
+        ("disks marker", remove_paused_disks_marker(&vm_data)),
+    ] {
+        if let Err(error) = result {
+            tracing::warn!(%error, what, "could not remove what a given-up pause kept");
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<RestoredHostImage>> {
     let artifact = record.paused_checkpoint.as_ref().ok_or_else(|| {
         Error::agent_conflict("resume machine", "machine has no saved execution state")
@@ -8344,7 +8401,7 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
     if checkpoint.memory_kept_beside && kept_inputs.is_none() {
         return Err(Error::agent(
             "resume machine",
-            "the machine's paused RAM image is missing or is not as the pause left it; start it fresh with `machine start`",
+            "the machine's paused RAM image is missing or is not as the pause left it, so it cannot be resumed; `machine stop` gives the pause up and leaves the machine stopped with its disks as they are",
         ));
     }
     // Resuming here uses this host's runtime, so the libraries and storage
