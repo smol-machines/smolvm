@@ -140,6 +140,28 @@ pub fn plan_launch_network(
     plan_launch_network_with(resources, dns_filter_hosts, port_count, false)
 }
 
+/// Whether a machine with `outbound` egress and the given policy can pull
+/// `image` directly from the registry inside the guest.
+///
+/// Disabled outbound networking (`!outbound`), a deny-all host list
+/// (`Some([])`), a CIDR-only allow list, or a hostname allow list missing any
+/// registry apex all require fetching on the host.
+pub fn guest_can_pull_image(
+    image: &str,
+    outbound: bool,
+    dns_filter_hosts: Option<&[String]>,
+    allowed_cidrs: Option<&[String]>,
+    egress_rules: &[smolvm_protocol::EgressRule],
+) -> bool {
+    if !outbound {
+        return false;
+    }
+    if dns_filter_hosts.is_none() && allowed_cidrs.is_none() && egress_rules.is_empty() {
+        return true;
+    }
+    crate::registry::hosts_cover_pull(image, dns_filter_hosts.unwrap_or(&[]))
+}
+
 /// [`plan_launch_network`] for a machine that may also carry a credential
 /// policy. Credential substitution is enforced by the host-side virtio-net
 /// stack, so a policy implies networking and steers the default backend to

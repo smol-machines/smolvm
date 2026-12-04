@@ -1526,16 +1526,13 @@ impl VmRecord {
     /// cannot be checked against hostnames here, so both send the pull to the
     /// host rather than guess.
     fn guest_can_pull(&self, image: &str) -> bool {
-        if !self.launch_network_plan().outbound {
-            return false;
-        }
-        if self.dns_filter_hosts.is_none()
-            && self.allowed_cidrs.is_none()
-            && self.egress_rules.is_empty()
-        {
-            return true;
-        }
-        crate::registry::hosts_cover_pull(image, self.dns_filter_hosts.as_deref().unwrap_or(&[]))
+        crate::network::guest_can_pull_image(
+            image,
+            self.launch_network_plan().outbound,
+            self.dns_filter_hosts.as_deref(),
+            self.allowed_cidrs.as_deref(),
+            &self.egress_rules,
+        )
     }
 
     /// Whether this machine's staged mounts synchronize back to their host

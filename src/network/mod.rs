@@ -11,6 +11,6 @@ pub mod private_floor;
 
 pub use backend::NetworkBackend;
 pub use launch::{
-    plan_launch_network, plan_launch_network_with, validate_requested_network_backend,
-    EffectiveNetworkBackend, LaunchNetworkPlan,
+    guest_can_pull_image, plan_launch_network, plan_launch_network_with,
+    validate_requested_network_backend, EffectiveNetworkBackend, LaunchNetworkPlan,
 };
