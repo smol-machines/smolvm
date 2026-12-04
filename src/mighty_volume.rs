@@ -643,6 +643,45 @@ fn engine_binary(settings: &crate::settings::SmolSettings) -> Result<PathBuf> {
         })
 }
 
+/// Whether this host may keep volumes in `store`, asked of the engine
+/// (`mighty check`), which creates, reads and lists one small object there.
+/// `Ok(true)` when it may; `Ok(false)` when it could not be asked (an engine
+/// that predates the question); an error carrying the engine's own words when
+/// it may not, which name what to grant and to whom. A bucket made a minute
+/// ago gives a host nothing until it is granted, and this is where that is
+/// found: not at a machine's first start, as a store's refusal of one object.
+pub fn check_store(settings: &crate::settings::SmolSettings, store: &str) -> Result<bool> {
+    let engine = engine_binary(settings)?;
+    let output = std::process::Command::new(&engine)
+        .arg("check")
+        .envs(store_environment(store)?)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| Error::config("volume store", format!("running {}: {e}", engine.display())))?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let said = String::from_utf8_lossy(&output.stderr);
+    let said = said.trim().trim_start_matches("Error: ");
+    if said.starts_with("usage: mighty") {
+        return Ok(false);
+    }
+    Err(Error::config("volume store", said.to_string()))
+}
+
+/// [`check_store`] where an engine is installed; `None` where none is, and
+/// the store is then kept unasked: a host may be told its store before its
+/// engine arrives.
+pub fn check_store_if_engine(
+    settings: &crate::settings::SmolSettings,
+    store: &str,
+) -> Result<Option<Option<bool>>> {
+    if engine_binary(settings).is_err() {
+        return Ok(Some(None));
+    }
+    check_store(settings, store).map(|asked| Some(Some(asked)))
+}
+
 /// Have a volume daemon running in `dir`, starting one if none answers there.
 /// A daemon started here serves volumes over sockets and runs as this user:
 /// it asks nothing of the host's kernel. It is left running, for the next
@@ -663,6 +702,9 @@ pub fn ensure_daemon(dir: &Path) -> Result<()> {
     })?;
     let environment = store_environment(&store)?;
     let engine = engine_binary(&settings)?;
+    // Before a daemon is started for it: a store this host was never given
+    // is refused here, with what to grant, and not when a volume is made.
+    check_store(&settings, &store)?;
     std::fs::create_dir_all(dir).map_err(|e| fail(format!("making {}: {e}", dir.display())))?;
     // One starter at a time: two machines started together must not start two
     // daemons over one directory.
