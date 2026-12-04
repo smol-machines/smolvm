@@ -6359,6 +6359,23 @@ async fn stop_machine_transaction(
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
 
     if record.paused_checkpoint.is_some() {
+        // A pause whose RAM image is lost can never be resumed: stopping it
+        // gives the pause up, which discards nothing that still exists, and
+        // leaves the machine stopped with its disks as they are.
+        let gave_up = tokio::task::spawn_blocking({
+            let name = name.clone();
+            move || crate::portable_checkpoint::give_up_lost_pause(&name)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("task error: {error}")))?
+        .map_err(ApiError::from)?;
+        if gave_up {
+            let record = state
+                .lookup_vm(&name)
+                .await?
+                .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+            return Ok(Json(machine_info(&name, &record).await?));
+        }
         return Err(ApiError::Conflict(
             "machine has saved execution; use resume or delete".into(),
         ));
