@@ -4711,7 +4711,7 @@ pub fn validate_capture_profile(vm: &VmRecord, host_mounts: bool) -> Result<()> 
     // is a device over a store, to be captured there as a snapshot.
     #[cfg(unix)]
     if crate::mighty_volume::on_volumes(&crate::agent::vm_data_dir(&vm.name)) {
-        unsupported.push("disks on mighty volumes");
+        unsupported.push("mounted mighty volumes");
     }
     // A `.smolmachine` source is recorded in the checkpoint and attached again
     // on restore, and so is a registry image the host fetched for a machine
