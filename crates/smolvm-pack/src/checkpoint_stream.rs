@@ -22,6 +22,11 @@ pub struct CheckpointStream<'a> {
     delta: bool,
 }
 
+/// The most ranges a stream of changes lists, its closing one included: the
+/// runtime writes a machine that is stopping page run by page run, however
+/// scattered, up to this many (64 MiB of map). A whole image lists 65537.
+const DELTA_RANGES: usize = (1 << 22) + 1;
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid checkpoint stream")
 }
@@ -56,7 +61,7 @@ impl<'a> CheckpointStream<'a> {
             || logical == 0
             || logical > max_memory_bytes
             || count == 0
-            || count > 65537
+            || count > if delta { DELTA_RANGES } else { 65537 }
         {
             return Err(invalid());
         }
