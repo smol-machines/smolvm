@@ -194,6 +194,21 @@ fn keep_resumed_base(vm_dir: &Path) {
 #[cfg(not(target_os = "linux"))]
 fn keep_resumed_base(_vm_dir: &Path) {}
 
+/// Whether a copy of `base` made in `dir` shares its blocks (a reflink).
+/// Where it cannot, laying the changes over a copy means writing the whole
+/// image again to save writing the whole image: the pause then asks for all
+/// of RAM, as a first pause does.
+#[cfg(target_os = "linux")]
+fn shares_blocks(base: &std::fs::File, dir: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let Ok(probe) = tempfile::tempfile_in(dir) else {
+        return false;
+    };
+    // SAFETY: both descriptors are live regular files held by this scope.
+    unsafe { libc::ioctl(probe.as_raw_fd(), FICLONE as _, base.as_raw_fd()) == 0 }
+}
+
 fn remove_resumed_base(vm_dir: &Path) {
     // By name: a link left at it is unlinked, never followed.
     let _ = std::fs::remove_dir_all(vm_dir.join(RESUMED_BASE_DIR));
@@ -2819,6 +2834,11 @@ fn capture_with_completion(
                 free_bytes(&crate::agent::vm_data_dir(name)).is_some_and(|free| {
                     free >= max_memory_image.saturating_add(KEPT_RESUME_DISK_RESERVE)
                 })
+            })
+            .filter(|(base, _, _)| {
+                crate::agent::vm_data_dir(name)
+                    .parent()
+                    .is_some_and(|dir| shares_blocks(base, dir))
             })
             .filter(|_| {
                 crate::agent::fork::control_socket_cmd(&pause.control, "SAVE_DELTA_CAPABILITIES")
@@ -5843,11 +5863,15 @@ impl KeptResume {
             Path::new(&format!("/proc/self/fd/{}", base.as_raw_fd())),
             &path,
         )?;
+        // Where the blocks cannot be shared the copy has the base's own mode,
+        // read-only, and could not be opened to write (every pause after the
+        // first failed so on ext4). The file is this call's, just made in a
+        // directory only this user reaches.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         let file = std::fs::OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         Ok(file)
     }
 
