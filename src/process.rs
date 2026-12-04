@@ -1288,6 +1288,16 @@ pub(crate) fn build_seccomp_program(
         // 88), not only `symlinkat` above; omitting it killed every machine
         // start under `enforce` on x86_64.
         libc::SYS_symlink,
+        // The rest of the legacy twins of `*at` calls allowed above. glibc
+        // issues the legacy call wherever x86_64 still has one, so a caller
+        // using the plain libc function would be killed the same way. A legacy
+        // call is its `*at` form relative to the working directory, so this
+        // grants nothing new; Landlock still decides which paths are reachable.
+        libc::SYS_link,
+        libc::SYS_rmdir,
+        libc::SYS_mknod,
+        libc::SYS_chown,
+        libc::SYS_lchown,
         // A fresh live-fork generation binds its private RAM-guardian socket,
         // then restricts that path to the owning VM uid before forking the
         // guardian. Rust's path-based set_permissions uses chmod(2) here.
@@ -6680,6 +6690,62 @@ mod tests {
             to.exists() && !from.exists(),
             "the rename should actually have happened"
         );
+    }
+
+    /// Every legacy x86_64 path call whose `*at` form the filter allows must be
+    /// allowed too: glibc's plain functions issue the legacy call there, and a
+    /// missing one killed every boot of 1.38.3 under `enforce` (`symlink`,
+    /// smolvm#2550). Performs each call for REAL through the filter: the child
+    /// must survive and every call must succeed.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn seccomp_allows_legacy_twins_of_allowed_at_calls_on_x86_64() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let c = |name: &str| {
+            std::ffi::CString::new(dir.path().join(name).as_os_str().as_encoded_bytes()).unwrap()
+        };
+        std::fs::write(dir.path().join("file"), b"x").expect("seed file");
+        let (file, sym, hard, sub, node) = (c("file"), c("sym"), c("hard"), c("sub"), c("node"));
+        let program = build_seccomp_program(true, false).expect("build seccomp program");
+        unsafe {
+            let (uid, gid) = (libc::getuid(), libc::getgid());
+            let pid = libc::fork();
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                if seccompiler::apply_filter(&program).is_err() {
+                    libc::_exit(2);
+                }
+                let calls: [libc::c_long; 6] = [
+                    libc::syscall(libc::SYS_symlink, file.as_ptr(), sym.as_ptr()),
+                    libc::syscall(libc::SYS_link, file.as_ptr(), hard.as_ptr()),
+                    libc::syscall(libc::SYS_mkdir, sub.as_ptr(), 0o700),
+                    libc::syscall(libc::SYS_rmdir, sub.as_ptr()),
+                    libc::syscall(libc::SYS_mknod, node.as_ptr(), libc::S_IFREG | 0o600, 0),
+                    libc::syscall(libc::SYS_chown, file.as_ptr(), uid, gid)
+                        | libc::syscall(libc::SYS_lchown, sym.as_ptr(), uid, gid),
+                ];
+                for (i, rc) in calls.iter().enumerate() {
+                    if *rc != 0 {
+                        libc::_exit(10 + i as i32);
+                    }
+                }
+                libc::_exit(0);
+            }
+            let mut status: libc::c_int = 0;
+            libc::waitpid(pid, &mut status, 0);
+            assert!(
+                !(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS),
+                "a legacy path call was killed by the filter, status={status:#x}"
+            );
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "every legacy path call should succeed under the filter, status={status:#x}"
+            );
+        }
+        assert!(dir.path().join("sym").is_symlink());
+        assert!(dir.path().join("hard").exists());
+        assert!(!dir.path().join("sub").exists());
+        assert!(dir.path().join("node").exists());
     }
 
     /// The converse of the test above: a syscall the VMM legitimately issues must
