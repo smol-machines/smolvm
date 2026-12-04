@@ -66,11 +66,24 @@ impl VolumesCmd {
             ));
         }
         let mut settings = SmolSettings::load_for_edit()?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut checked = None;
         if self.store.is_some() || self.dir.is_some() || self.engine.is_some() {
+            // The engine first: the store is asked of the one just named.
+            if let Some(engine) = &self.engine {
+                if engine.is_absolute() {
+                    settings.volumes.engine = Some(engine.clone());
+                }
+            }
             if let Some(store) = self.store {
-                // Refused here, not at the first machine that needs it.
+                // Refused here, not at the first machine that needs it: a
+                // store that is no store, and one this host may not use.
+                // Without an engine to ask, the store is kept unasked.
                 #[cfg(unix)]
-                smolvm::mighty_volume::store_environment(&store)?;
+                {
+                    smolvm::mighty_volume::store_environment(&store)?;
+                    checked = smolvm::mighty_volume::check_store_if_engine(&settings, &store)?;
+                }
                 settings.volumes.store = Some(store);
             }
             for (given, kept) in [
@@ -91,7 +104,15 @@ impl VolumesCmd {
         }
         let shown = |value: Option<String>| value.unwrap_or_else(|| "(not set)".to_string());
         println!("Volumes:");
-        println!("  store:  {}", shown(settings.volumes.store.clone()));
+        println!(
+            "  store:  {}{}",
+            shown(settings.volumes.store.clone()),
+            match checked {
+                Some(Some(true)) => " (this host may use it)",
+                Some(None) => " (not asked whether this host may use it: `mighty` was not found)",
+                Some(Some(false)) | None => "",
+            }
+        );
         #[cfg(unix)]
         println!(
             "  dir:    {}",
