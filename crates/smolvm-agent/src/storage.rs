@@ -805,7 +805,7 @@ fn format_volume_disk(device: &str, fstype: &str) -> std::io::Result<()> {
     let mut ticks = 0_u32;
     let made = command_output_with_progress(&mut command, || {
         ticks += 1;
-        if ticks % 5 == 0 {
+        if ticks.is_multiple_of(5) {
             crate::boot_log(
                 "INFO",
                 &format!(
