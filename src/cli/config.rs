@@ -56,10 +56,20 @@ pub struct VolumesCmd {
 
 impl VolumesCmd {
     pub fn run(self) -> Result<()> {
+        // Volumes are served by an engine that exists only on Linux: a store
+        // is refused here, not kept for a machine that could never use it.
+        #[cfg(not(unix))]
+        if self.store.is_some() {
+            return Err(smolvm::Error::config(
+                "volume store",
+                "volumes need a Linux host; nothing was changed",
+            ));
+        }
         let mut settings = SmolSettings::load_for_edit()?;
         if self.store.is_some() || self.dir.is_some() || self.engine.is_some() {
             if let Some(store) = self.store {
                 // Refused here, not at the first machine that needs it.
+                #[cfg(unix)]
                 smolvm::mighty_volume::store_environment(&store)?;
                 settings.volumes.store = Some(store);
             }

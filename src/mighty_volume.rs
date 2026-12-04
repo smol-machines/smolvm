@@ -590,11 +590,14 @@ pub fn take_volumes_at_next_start(vm_dir: &Path) -> Result<()> {
 /// The file, among a machine's records, that lists its mounted volumes.
 const MOUNTS_FILE: &str = "mounts";
 
+/// A named volume's mount: the volume, where in the guest, and whether read-only.
+pub type NamedMount = (String, String, bool);
+
 /// Take the named volumes out of `-v` values: `NAME:/path[:ro|rw]`, where NAME
 /// has no `/` in it and is not a directory here (`./NAME` always names a
 /// directory). Returns the other values untouched, and each named volume as
 /// its name, guest path and whether it is read-only.
-pub fn split_specs(specs: &[String]) -> Result<(Vec<String>, Vec<(String, String, bool)>)> {
+pub fn split_specs(specs: &[String]) -> Result<(Vec<String>, Vec<NamedMount>)> {
     let mut rest = Vec::new();
     let mut named: Vec<(String, String, bool)> = Vec::new();
     for spec in specs {
