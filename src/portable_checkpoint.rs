@@ -4212,6 +4212,14 @@ pub async fn fetch_checkpoint_host_image(
             "embedded image archive requires the installed checkpoint",
         ));
     }
+    // The reference is the checkpoint file's, so whoever wrote the file picks
+    // where this host fetches from, through the API or `machine create --from`
+    // alike. It may not be a private or loopback host the operator did not
+    // configure.
+    let settings = crate::settings::SmolSettings::load()?;
+    crate::registry::refuse_private_registry_pull(&settings.machines, &host.reference)
+        .await
+        .map_err(|why| Error::agent("restore checkpoint", why))?;
     let fetched = crate::image_store::fetch_checkpoint_image(&host.reference, auth)
         .await
         .map_err(|error| {

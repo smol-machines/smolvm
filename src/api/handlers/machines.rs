@@ -3135,12 +3135,12 @@ async fn create_machine_to_end(
     if let Some(image) = req.image.take() {
         req.image = Some(resolve_api_image(&state, image).await?);
     }
-    // A tenant's image is pulled by this server, so it gets the rule a
-    // tenant's `registryRef` gets.
-    if req.registry_identity_token.is_some() {
-        if let Some(image) = req.image.as_deref() {
-            refuse_ssrf_prone_tenant_image(image)?;
-        }
+    // The image is pulled by this server (or by the guest, through it), so a
+    // request may not aim it at a private or loopback host. The check does not
+    // hang on whether the request carries a registry token: that field is the
+    // caller's to leave out.
+    if let Some(image) = req.image.as_deref() {
+        refuse_private_registry_pull(image).await?;
     }
 
     // Published ports need the inbound path that only virtio-net has. With an
@@ -3635,16 +3635,15 @@ async fn create_machine_to_end(
     // whatever the restored machine's network: the guest holds its device.
     let mut restored_host_image = None;
     if let Some(checkpoint) = manifest_checkpoint.as_ref() {
-        if req.registry_identity_token.is_some() {
-            if let Some(host) = checkpoint
-                .host_image
-                .as_ref()
-                .filter(|host| host.archive.is_none())
-            {
-                if let Err(error) = refuse_ssrf_prone_tenant_image(&host.reference) {
-                    let _ = std::fs::remove_dir_all(vm_data_dir(&name));
-                    return Err(error);
-                }
+        // The reference comes from the checkpoint file, whoever restores it.
+        if let Some(host) = checkpoint
+            .host_image
+            .as_ref()
+            .filter(|host| host.archive.is_none())
+        {
+            if let Err(error) = refuse_private_registry_pull(&host.reference).await {
+                let _ = std::fs::remove_dir_all(vm_data_dir(&name));
+                return Err(error);
             }
         }
         let checkpoint = checkpoint.clone();
@@ -4442,9 +4441,7 @@ async fn start_machine_transaction(
             None => crate::registry::PullAuth::FromConfig,
         };
         let image = record.image.clone().unwrap_or_default();
-        if registry_auth.is_some() {
-            refuse_ssrf_prone_tenant_image(&image)?;
-        }
+        refuse_private_registry_pull(&image).await?;
         let fetched = crate::image_store::fetch_image_archive(&image, &auth).await?;
         record.pin_host_fetched_image(fetched.local.clone(), fetched.digest.clone());
         state
@@ -8267,55 +8264,15 @@ pub async fn export_machine(
     }))
 }
 
-/// True if `host` is a loopback, link-local, or private-range address — an
-/// SSRF-prone pull destination on a fleet node (its own `127.0.0.1` services, the
-/// cloud metadata endpoint at `169.254.169.254`, or a neighbour on the private
-/// network). Hostnames that are not IP literals return false (a DNS-rebind to a
-/// private address is a residual not covered here).
-/// Refuse a tenant's image whose registry is this host's loopback, a
-/// link-local or a private address: the server would pull it, so it is held to
-/// the rule `pull_smolmachine` applies to a tenant's `registryRef`. A local
-/// image source names no registry.
-fn refuse_ssrf_prone_tenant_image(image: &str) -> Result<(), ApiError> {
-    if crate::data::image_source::is_local_ref(image) {
-        return Ok(());
-    }
-    let registry = crate::registry::extract_registry(image);
-    if is_ssrf_prone_registry_host(&registry) {
-        return Err(ApiError::BadRequest(format!(
-            "registry host '{registry}' is a private/loopback address and is not permitted for tenant image pulls"
-        )));
-    }
-    Ok(())
-}
-
-fn is_ssrf_prone_registry_host(host: &str) -> bool {
-    // localhost / 127.0.0.0/8 / ::1 / 0.0.0.0 — reuse the registry classifier.
-    if smolvm_registry::is_local_registry(host) {
-        return true;
-    }
-    // Extract the bare host (strip IPv6 brackets and any :port), then classify it
-    // only if it parses as an IP literal.
-    let bare = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(rest)
-    } else if host.matches(':').count() == 1 {
-        host.split(':').next().unwrap_or(host)
-    } else {
-        host
-    };
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => {
-            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
-        }
-        Ok(std::net::IpAddr::V6(v6)) => {
-            let first = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || (first & 0xfe00) == 0xfc00 // unique-local fc00::/7
-        }
-        Err(_) => false,
-    }
+/// Refuse a pull a request (or a checkpoint file) names when it would go to a
+/// private or loopback host, unless the operator configured that registry
+/// (see [`crate::registry::refuse_private_registry_pull`]).
+async fn refuse_private_registry_pull(image: &str) -> Result<(), ApiError> {
+    let settings = crate::settings::SmolSettings::load()
+        .map_err(|e| ApiError::internal(format!("load settings: {}", e)))?;
+    crate::registry::refuse_private_registry_pull(&settings.machines, image)
+        .await
+        .map_err(ApiError::BadRequest)
 }
 
 /// The `.smolmachine` a checkpoint's image layers came from: this host's copy
@@ -8325,16 +8282,7 @@ fn is_ssrf_prone_registry_host(host: &str) -> bool {
 /// configuration: the smolmachines registry, the `[machines]` default, or a
 /// registry listed under `[machines.registries]`.
 fn registry_is_configured(machines: &crate::registry::RegistryConfig, registry: &str) -> bool {
-    registry.eq_ignore_ascii_case(crate::registry::SMOLMACHINES_REGISTRY)
-        || machines
-            .defaults
-            .registry
-            .as_deref()
-            .is_some_and(|default| default.eq_ignore_ascii_case(registry))
-        || machines
-            .registries
-            .keys()
-            .any(|listed| listed.eq_ignore_ascii_case(registry))
+    crate::registry::registry_is_operator_configured(machines, registry)
 }
 
 async fn checkpoint_pack_sidecar(
@@ -8370,7 +8318,11 @@ async fn checkpoint_pack_sidecar(
             crate::registry::SMOLMACHINES_REGISTRY
         )));
     }
-    if !configured && is_ssrf_prone_registry_host(&registry) {
+    if !configured
+        && crate::registry::private_registry_host(&registry)
+            .await
+            .is_some()
+    {
         return Err(ApiError::BadRequest(format!(
             "this checkpoint's pack comes from '{registry}', a private or loopback address; \
              list it under [machines] to restore from it"
@@ -8427,15 +8379,19 @@ pub(crate) async fn pull_smolmachine(
         h => h,
     };
 
-    // A control-plane tenant pull (identity_token present) must never target a
-    // loopback/link-local/private-range host: on a fleet node that is an SSRF
-    // pivot into node-local services, not a real registry. Local dev (no token)
-    // is unaffected, and legitimate tenant pulls resolve public registries.
-    if identity_token.is_some() && is_ssrf_prone_registry_host(api_host) {
-        return Err(ApiError::BadRequest(format!(
-            "registry host '{}' is a private/loopback address and is not permitted for tenant image pulls",
-            api_host
-        )));
+    // A pull a request names must never reach a loopback, link-local or
+    // private host: on a node that is an SSRF pivot into node-local services,
+    // and the result comes back in the reply. This holds whether or not the
+    // request carries a registry token, which is the caller's to leave out. A
+    // registry or mirror the operator configured may sit on a private network.
+    let configured = registry_is_configured(&settings.machines, &parsed.registry)
+        || effective_registry != parsed.registry.as_str();
+    if !configured {
+        if let Some(why) = crate::registry::private_registry_host(api_host).await {
+            return Err(ApiError::BadRequest(format!(
+                "{why}; requests may only pull from public registries or one listed under [machines]"
+            )));
+        }
     }
 
     let base_url = if smolvm_registry::is_local_registry(api_host) {
@@ -8653,28 +8609,6 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn a_tenant_image_on_a_private_registry_is_refused() {
-        for image in [
-            "127.0.0.1:5000/app:v1",
-            "localhost:5000/app:v1",
-            "169.254.169.254/latest:v1",
-            "10.0.0.5:5000/team/app:v1",
-        ] {
-            assert!(
-                refuse_ssrf_prone_tenant_image(image).is_err(),
-                "{image} allowed"
-            );
-        }
-        for image in [
-            "alpine:3.20",
-            "ghcr.io/org/app:v1",
-            "local:0123456789abcdef",
-        ] {
-            refuse_ssrf_prone_tenant_image(image).unwrap();
-        }
-    }
-
-    #[test]
     fn only_configured_registries_count_as_configured() {
         let mut machines = crate::registry::RegistryConfig::default();
         assert!(registry_is_configured(
@@ -8692,6 +8626,15 @@ mod tests {
         assert!(registry_is_configured(&machines, "reg.example.com"));
         assert!(registry_is_configured(&machines, "other.example.com"));
         assert!(!registry_is_configured(&machines, "127.0.0.1:5000"));
+        // A registry's mirror is the operator's choice too.
+        machines.registries.insert(
+            "docker.io".into(),
+            crate::registry::RegistryEntry {
+                mirror: Some("10.0.0.9:5000".into()),
+                ..Default::default()
+            },
+        );
+        assert!(registry_is_configured(&machines, "10.0.0.9:5000"));
     }
 
     /// A checkpoint names where its pack is pulled from; the caller's token
@@ -9134,39 +9077,6 @@ mod tests {
         assert!(second.await.expect("second batch task"));
         assert_eq!(peak.load(Ordering::SeqCst), WIDTH);
         assert_eq!(active.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn ssrf_prone_registry_host_flags_loopback_linklocal_and_private() {
-        for host in [
-            "127.0.0.1:8081",
-            "localhost:5000",
-            "0.0.0.0",
-            "169.254.169.254", // cloud metadata
-            "10.0.0.5",
-            "172.16.4.4",
-            "192.168.1.10",
-            "[::1]:5000",
-            "[fe80::1]",
-            "[fc00::1]:443",
-        ] {
-            assert!(
-                is_ssrf_prone_registry_host(host),
-                "{host} should be flagged"
-            );
-        }
-        for host in [
-            "registry-1.docker.io",
-            "registry.smolmachines.com",
-            "ghcr.io",
-            "8.8.8.8",
-            "203.0.113.7:5000",
-        ] {
-            assert!(
-                !is_ssrf_prone_registry_host(host),
-                "{host} should NOT be flagged"
-            );
-        }
     }
 
     #[test]
