@@ -365,7 +365,13 @@ fn fragmented_ram_is_archived_as_whole_aligned_blocks() {
 /// image it gives the new one, and it is never taken for an image itself.
 #[test]
 fn a_delta_is_laid_over_its_image_and_never_read_as_one() {
-    use std::os::unix::fs::FileExt;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let whole_of = |mut file: &std::fs::File| {
+        let mut now = vec![0; 8192];
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_exact(&mut now).unwrap();
+        now
+    };
     let delta = |ranges: &[(u64, &[u8])], reply: &[u8]| {
         let mut out = b"SMOLCKS1".to_vec();
         out.extend_from_slice(&3_u32.to_le_bytes());
@@ -388,15 +394,13 @@ fn a_delta_is_laid_over_its_image_and_never_read_as_one() {
     let ok: &[u8] = b"OK saved (8192 bytes, 1 regions)\n";
     let image: Vec<u8> = (0..8192).map(|i| (i % 251) as u8 + 1).collect();
     let over = |wire: &[u8]| {
-        let file = tempfile::tempfile().unwrap();
-        file.write_all_at(&image, 0).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&image).unwrap();
         let mut input = wire;
         let mut stream = CheckpointStream::read(&mut input, 8192).unwrap();
         assert!(stream.is_delta());
         let written = stream.write_memory_over(&file);
-        let mut now = vec![0; 8192];
-        file.read_exact_at(&mut now, 0).unwrap();
-        (written, now)
+        (written, whole_of(&file))
     };
 
     // Two runs changed, one of them to zeros: those bytes and no others.
@@ -434,8 +438,7 @@ fn a_delta_is_laid_over_its_image_and_never_read_as_one() {
     let mut stream = CheckpointStream::read(&mut input, 8192).unwrap();
     assert!(!stream.is_delta());
     assert_eq!(stream.write_memory_over(&file).unwrap(), 3);
-    let mut now = vec![0; 8192];
-    file.read_exact_at(&mut now, 0).unwrap();
+    let now = whole_of(&file);
     let mut want = vec![0; 8192];
     want[1024..1027].copy_from_slice(b"RAM");
     assert!(now == want);

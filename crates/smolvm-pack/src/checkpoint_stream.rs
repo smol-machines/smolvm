@@ -119,8 +119,7 @@ impl<'a> CheckpointStream<'a> {
     /// into an empty file for a whole stream, the result is the RAM image.
     /// The runtime's completion reply is required, as for packing. Returns
     /// the bytes written.
-    pub fn write_memory_over(&mut self, file: &std::fs::File) -> io::Result<u64> {
-        use std::os::unix::fs::FileExt;
+    pub fn write_memory_over(&mut self, mut file: &std::fs::File) -> io::Result<u64> {
         if self.consumed || self.position != 0 {
             return Err(invalid());
         }
@@ -128,12 +127,12 @@ impl<'a> CheckpointStream<'a> {
         let mut buffer = vec![0; 1024 * 1024];
         let mut written = 0;
         for index in 0..self.ranges.len() - 1 {
-            let (mut offset, mut left) = self.ranges[index];
+            let (offset, mut left) = self.ranges[index];
+            file.seek(SeekFrom::Start(offset))?;
             while left > 0 {
                 let chunk = left.min(buffer.len() as u64) as usize;
                 self.source.read_exact(&mut buffer[..chunk])?;
-                file.write_all_at(&buffer[..chunk], offset)?;
-                offset += chunk as u64;
+                file.write_all(&buffer[..chunk])?;
                 left -= chunk as u64;
                 written += chunk as u64;
             }
