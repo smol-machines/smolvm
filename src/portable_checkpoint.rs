@@ -364,7 +364,8 @@ fn link_readonly_memory(
     )
 }
 
-/// [`link_readonly_memory`]; with `shared`, the image is a checkpoint's in the
+/// Link a read-only RAM input as `link_readonly_memory` does for a machine's own
+/// kept image; with `shared`, the image is a checkpoint's in the
 /// shared extraction, which has a name for every machine restored from it that
 /// still lives, so other names are taken when only root or this user could have
 /// made them ([`crate::nofollow::open_shared_read_file`]).
