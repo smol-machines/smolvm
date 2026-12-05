@@ -211,7 +211,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_again.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
 
@@ -260,8 +260,23 @@ jobs:
         with:
           path: site
 
+      # Pages answers some deployments "Deployment failed, try again later"
+      # (two of three releases on 2026-12-05, each of which then deployed at
+      # once when asked again). Asked again here, with the artifact this job
+      # already uploaded: running the whole job again uploads a second
+      # artifact of the same name, and the deploy then refuses both.
       - name: Deploy GitHub Pages
         id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+
+      - name: Wait before asking Pages again
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+
+      - name: Deploy GitHub Pages (again)
+        id: deployment_again
+        if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@v4
 
   stage-legacy-snapshot:
