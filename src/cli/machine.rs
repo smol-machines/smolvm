@@ -1284,19 +1284,39 @@ fn image_bakeable(image: Option<&str>) -> bool {
 }
 
 /// Whether a run's registry image must be fetched on the host because the
-/// run's egress policy keeps the guest from pulling it, by the rule
-/// `machine start` applies: a hostname list must name every registry host
-/// the pull talks to, and a CIDR-only list cannot be checked against
-/// hostnames. Without any policy the guest pulls.
-fn run_needs_host_fetch(reference: &str, params: &vm_common::CreateVmParams) -> bool {
-    let has_policy = params.dns_filter_hosts.is_some()
-        || params.allowed_cidrs.is_some()
-        || !params.egress_rules.is_empty();
-    has_policy
-        && !smolvm::registry::hosts_cover_pull(
-            reference,
-            params.dns_filter_hosts.as_deref().unwrap_or(&[]),
-        )
+/// guest's own network cannot reach the registry, matching
+/// [`smolvm::config::VmRecord::image_needs_host_fetch`]: either the planned
+/// launch network has no outbound egress (`!outbound`), or it has an egress
+/// policy whose hostname list does not cover every registry host the pull
+/// talks to. A CIDR-only list cannot be checked against hostnames, so it
+/// fetches on the host too.
+fn run_needs_host_fetch(
+    reference: &str,
+    outbound: bool,
+    params: &vm_common::CreateVmParams,
+) -> bool {
+    run_egress_needs_host_fetch(
+        reference,
+        outbound,
+        params.dns_filter_hosts.as_deref(),
+        params.allowed_cidrs.as_deref(),
+        &params.egress_rules,
+    )
+}
+
+fn run_egress_needs_host_fetch(
+    reference: &str,
+    outbound: bool,
+    dns_filter_hosts: Option<&[String]>,
+    allowed_cidrs: Option<&[String]>,
+    egress_rules: &[smolvm_protocol::EgressRule],
+) -> bool {
+    if !outbound {
+        return true;
+    }
+    let has_policy =
+        dns_filter_hosts.is_some() || allowed_cidrs.is_some() || !egress_rules.is_empty();
+    has_policy && !smolvm::registry::hosts_cover_pull(reference, dns_filter_hosts.unwrap_or(&[]))
 }
 
 /// Build the bake's `machine start` argv, forwarding the run's `--proxy` /
@@ -2270,45 +2290,32 @@ impl RunCmd {
             params.dns_filter_hosts.as_deref(),
             params.port.len(),
         )?;
+        let launch_outbound = smolvm::network::plan_launch_network_with(
+            &resources,
+            params.dns_filter_hosts.as_deref(),
+            params.port.len(),
+            params.credential_policy.is_some(),
+        )
+        .outbound;
 
-        // Resolve the image source on the host before launch: registry refs
-        // pass through to the guest pull; a local `docker save` archive or an
-        // unpacked rootfs directory is staged/validated and mounted via
-        // virtiofs (the `.smolmachine` packed-layers path), so no pull happens.
+        // Resolve the image source on the host before launch: a local `docker
+        // save` archive or unpacked rootfs directory is staged and mounted via
+        // virtiofs; a registry ref first tries the shared image seed (one HEAD
+        // on a warm seed, shared across runs regardless of `--net`), and only
+        // falls back to host-fetching when no seed served the run and the
+        // guest's own network cannot pull from the registry.
         let raw_image = self.image.clone().or(params.image.clone());
         let mut packed_layers_dir = None;
         let mut host_fetched = None;
-        let image = match raw_image.as_deref() {
+        let mut registry_ref = None;
+        let mut image = match raw_image.as_deref() {
             Some(img) => {
                 use smolvm::data::image_source::{classify, resolve, ResolvedImage};
                 match resolve(classify(img))? {
-                    // The guest pulls under the run's own egress policy. When
-                    // that policy does not let it reach the registry, fetch
-                    // the image on the host, as `machine start` does, instead
-                    // of opening the registry's domain to the workload.
-                    ResolvedImage::Registry(reference)
-                        if run_needs_host_fetch(&reference, &params) =>
-                    {
-                        let platform = smolvm::vm::rosetta::image_platform(
-                            params.oci_platform.as_deref(),
-                            params.rosetta,
-                        );
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|e| Error::agent("fetch image", e.to_string()))?;
-                        let fetched =
-                            rt.block_on(smolvm::image_store::fetch_image_archive_for_platform(
-                                &reference,
-                                &smolvm::registry::PullAuth::FromConfig,
-                                platform,
-                            ))?;
-                        packed_layers_dir =
-                            smolvm::data::image_source::packed_layers_dir_for_ref(&fetched.local);
-                        host_fetched = Some((reference, fetched.digest));
-                        Some(fetched.local)
+                    ResolvedImage::Registry(reference) => {
+                        registry_ref = Some(reference.clone());
+                        Some(reference)
                     }
-                    ResolvedImage::Registry(reference) => Some(reference),
                     ResolvedImage::Local {
                         reference,
                         packed_layers_dir: dir,
@@ -2328,7 +2335,7 @@ impl RunCmd {
         let seed_image = if packed_layers_dir.is_some() {
             image.clone()
         } else {
-            params.image.clone()
+            registry_ref.clone()
         };
         // Nothing registers this run until its VM starts, so remove the data
         // directory the steps below create if the run returns before then.
@@ -2344,8 +2351,9 @@ impl RunCmd {
         );
         let seed_proxy = self.proxy_opts.resolved_proxy()?;
         let seed_no_proxy = self.proxy_opts.no_proxy();
+        let mut seeded = false;
         let interrupted = smolvm::image_seed::interruptible(|| {
-            smolvm::image_seed::seed_ephemeral_run_with_trust(
+            seeded = smolvm::image_seed::seed_ephemeral_run_with_trust(
                 &vm_name,
                 seed_image.as_deref().filter(|_| seeds_platform),
                 params.storage_gb,
@@ -2353,12 +2361,41 @@ impl RunCmd {
                 seed_proxy.as_deref(),
                 seed_no_proxy.as_deref(),
                 self.trust_host_certs,
-            )
+            );
         });
         if let Some(signal) = interrupted {
             // The seed build deleted its builder. Remove this run's data too.
             drop(unstarted_data_dir);
             smolvm::image_seed::exit_by_signal(signal);
+        }
+
+        // When no seed served a registry image (Windows, seeds off, cross-arch
+        // platform, or a failed seed build) and the guest's own network cannot
+        // reach the registry, fetch the image on the host, as `machine start`
+        // does, instead of letting the guest fail at pull time.
+        if !seeded {
+            if let Some(reference) = registry_ref {
+                if run_needs_host_fetch(&reference, launch_outbound, &params) {
+                    let platform = smolvm::vm::rosetta::image_platform(
+                        params.oci_platform.as_deref(),
+                        params.rosetta,
+                    );
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| Error::agent("fetch image", e.to_string()))?;
+                    let fetched =
+                        rt.block_on(smolvm::image_store::fetch_image_archive_for_platform(
+                            &reference,
+                            &smolvm::registry::PullAuth::FromConfig,
+                            platform,
+                        ))?;
+                    packed_layers_dir =
+                        smolvm::data::image_source::packed_layers_dir_for_ref(&fetched.local);
+                    host_fetched = Some((reference, fetched.digest));
+                    image = Some(fetched.local);
+                }
+            }
         }
 
         let manager =
@@ -2955,6 +2992,79 @@ impl RunCmd {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_needs_host_fetch_matches_machine_start_for_no_net_and_egress_policies() {
+        // No outbound network (e.g. no --net): the guest cannot pull, so the host must fetch.
+        assert!(super::run_egress_needs_host_fetch(
+            "alpine",
+            false,
+            None,
+            None,
+            &[],
+        ));
+
+        // Outbound enabled via launch plan (e.g. --net or --guest-subnet) with no policy:
+        // the guest can pull directly.
+        let mut resources = smolvm::agent::VmResources {
+            network: false,
+            guest_subnet: Some("10.42.0.0/24".to_string()),
+            ..Default::default()
+        };
+        let guest_subnet_plan =
+            smolvm::network::plan_launch_network_with(&resources, None, 0, false);
+        assert!(guest_subnet_plan.outbound);
+        assert!(!super::run_egress_needs_host_fetch(
+            "alpine",
+            guest_subnet_plan.outbound,
+            None,
+            None,
+            &[],
+        ));
+
+        // Inbound-only ports without --net leave outbound false, so host fetches.
+        resources.guest_subnet = None;
+        let inbound_only_plan =
+            smolvm::network::plan_launch_network_with(&resources, None, 1, false);
+        assert!(!inbound_only_plan.outbound);
+        assert!(super::run_egress_needs_host_fetch(
+            "alpine",
+            inbound_only_plan.outbound,
+            None,
+            None,
+            &[],
+        ));
+
+        // Outbound with an allow list that does not cover the registry: host fetches.
+        let other = vec!["example.com".to_string()];
+        assert!(super::run_egress_needs_host_fetch(
+            "alpine",
+            true,
+            Some(&other),
+            None,
+            &[],
+        ));
+
+        // Outbound with an allow list covering Docker Hub: guest pulls directly.
+        let docker_hub = vec!["*.docker.io".to_string(), "*.docker.com".to_string()];
+        assert!(!super::run_egress_needs_host_fetch(
+            "alpine",
+            true,
+            Some(&docker_hub),
+            None,
+            &[],
+        ));
+
+        // Outbound with a CIDR-only policy: cannot verify hostnames, so host fetches.
+        let cidrs = vec!["1.1.1.1/32".to_string()];
+        assert!(super::run_egress_needs_host_fetch(
+            "alpine",
+            true,
+            None,
+            Some(&cidrs),
+            &[],
+        ));
+    }
+
     #[test]
     fn every_udp_allow_and_plain_deny_round_trips_through_its_create_flag() {
         for spec in [
