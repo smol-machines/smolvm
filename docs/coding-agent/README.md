@@ -91,6 +91,34 @@ wrote in `/workspace` appeared on the host owned by the host user, `git status` 
 mounted repo, `claude --dangerously-skip-permissions` was accepted as root, and `SSH_AUTH_SOCK`
 was set in the guest.
 
+On Linux aarch64 with v1.38.2 (2026-12-03, Lima `linux-kvm`, 11 GiB, nested on a 16 GiB Mac), two
+runs: the first start took 599 and 671 s, about a minute of it `apt-get` and most of the rest
+`npm install`. Claude Code 2.1.335 and OpenCode 1.19.6 ran, `git status` worked on the mounted repo,
+the forwarded key was listed, and the guest held only the placeholder. `claude -p hi` took 259 and
+254 s to print `Invalid API key`, while `curl` from the same machine got Anthropic's 401 in about
+a second, so the wait is the CLI on this host, not the network. A restart of the 4096 MiB machine,
+and the branch source's first start, failed both times with `no boot progress for 30 seconds`
+(install's `references/traps.md` has the measurements). With the source's `memory` set to 2048, in
+one run, it started in 557 s, `--count 3` made three children in 15 s, try-1's commit applied on
+the host with `git am`, two task branches took 5 s, and both headless `claude -p` runs printed
+`Invalid API key` within 408 s.
+
+On macOS arm64 with v1.39.0 (2026-12-04), two runs from fresh `HOME`s, with a placeholder key: the
+first start took 16 and 18 s, installing Claude Code 2.1.337 and OpenCode 1.19.6, and a restart
+took 0 s both times. `git status` worked on the mounted repo, the forwarded key was listed, a file
+the guest wrote appeared on the host, and the guest held only the placeholder. `claude -p hi`
+printed `Invalid API key`. The branch source started in 14 and 13 s, `--count 3` made three
+children in 2 and 1 s, try-1's commit applied on the host with `git am`, two task branches took
+under 2 s, and both headless runs printed `Invalid API key`.
+
+On macOS arm64 with v1.38.3 (2026-12-04), two runs from fresh `HOME`s, with a placeholder key: the
+first start took 18 s both times, installing Claude Code 2.1.337 and OpenCode 1.19.6, and a restart
+took 1 s and 0 s. `git status` worked on the mounted repo, the forwarded key was listed, a file the
+guest wrote appeared on the host, and the guest held only the placeholder. `claude -p hi` printed
+`Invalid API key`. The branch source started in 12 and 14 s, `--count 3` made three children in 1
+and 2 s, try-1's commit applied on the host with `git am`, two task branches took under 2 s, and
+both headless runs printed `Invalid API key`.
+
 On macOS arm64 with v1.36.0 (2026-11-23), `node:22-bookworm-slim`: the first start took 22 s with
 the image already pulled, installing Claude Code 2.1.330 and OpenCode 1.19.6. With `--credential`,
 the guest's variable held only a `SMOL_PLACEHOLDER_` value, the real value never appeared in the
