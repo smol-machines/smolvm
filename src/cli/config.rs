@@ -63,6 +63,14 @@ pub struct VolumesCmd {
     /// volumes are encrypted with a key of its own, made at its first volume.
     #[arg(long, value_name = "DIR")]
     pub key_dir: Option<std::path::PathBuf>,
+
+    /// A program that gives a namespace's data key from a store of secrets
+    /// every host reads: run with the namespace as its one argument, it
+    /// prints the key as 64 hexadecimal characters. Set, this host makes no
+    /// key of its own and `--key-dir` only keeps what the program gave, so a
+    /// volume can be opened on any host and outlives each of them.
+    #[arg(long, value_name = "PATH")]
+    pub key_command: Option<std::path::PathBuf>,
 }
 
 impl VolumesCmd {
@@ -84,6 +92,7 @@ impl VolumesCmd {
             || self.engine.is_some()
             || self.require_namespace.is_some()
             || self.key_dir.is_some()
+            || self.key_command.is_some()
         {
             if let Some(require) = self.require_namespace {
                 settings.volumes.require_namespace = require;
@@ -109,6 +118,7 @@ impl VolumesCmd {
                 (self.dir, &mut settings.volumes.dir),
                 (self.engine, &mut settings.volumes.engine),
                 (self.key_dir, &mut settings.volumes.key_dir),
+                (self.key_command, &mut settings.volumes.key_command),
             ] {
                 if let Some(path) = given {
                     if !path.is_absolute() {
@@ -119,6 +129,12 @@ impl VolumesCmd {
                     }
                     *kept = Some(path);
                 }
+            }
+            if settings.volumes.key_command.is_some() && settings.volumes.key_dir.is_none() {
+                return Err(smolvm::Error::config(
+                    "volumes",
+                    "a key command needs a key directory to keep what it gives (--key-dir); nothing was changed",
+                ));
             }
             settings.save()?;
         }

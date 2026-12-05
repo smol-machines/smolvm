@@ -417,15 +417,23 @@ pub fn in_namespace(namespace: Option<&str>, name: &str) -> Result<(String, Opti
         .volumes
         .key_dir
         .as_deref()
-        .map(|dir| namespace_key(dir, namespace))
+        .map(|dir| namespace_key(dir, namespace, settings.volumes.key_command.as_deref()))
         .transpose()?;
+    if key.is_none() && settings.volumes.key_command.is_some() {
+        return Err(fail(
+            "this host is given a key command and no key directory to keep what it gives (`smolvm config volumes --key-dir`)".to_string(),
+        ));
+    }
     Ok((format!("{namespace}.{name}"), key))
 }
 
-/// The key file of `namespace` in `dir`, made with 32 random bytes if there
-/// is none. Made whole under another name and linked into place, so two
-/// first volumes at once agree on one key and nothing reads half of one.
-fn namespace_key(dir: &Path, namespace: &str) -> Result<PathBuf> {
+/// The key file of `namespace` in `dir`. Where there is none yet: with a key
+/// command, the key the command gives (and no key at all if it gives none:
+/// one made here would open nothing another host wrote, and nothing this
+/// host wrote could be opened anywhere else); without one, 32 random bytes.
+/// Made whole under another name and linked into place, so two first volumes
+/// at once agree on one key and nothing reads half of one.
+fn namespace_key(dir: &Path, namespace: &str, command: Option<&Path>) -> Result<PathBuf> {
     use std::io::Read;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let fail = |what: String| Error::config("volume namespace", what);
@@ -438,10 +446,16 @@ fn namespace_key(dir: &Path, namespace: &str) -> Result<PathBuf> {
         .mode(0o700)
         .create(dir)
         .map_err(|e| fail(format!("making {}: {e}", dir.display())))?;
-    let mut secret = [0_u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut secret))
-        .map_err(|e| fail(format!("reading random bytes: {e}")))?;
+    let secret = match command {
+        Some(command) => key_from_command(command, namespace)?,
+        None => {
+            let mut secret = [0_u8; 32];
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut random| random.read_exact(&mut secret))
+                .map_err(|e| fail(format!("reading random bytes: {e}")))?;
+            secret
+        }
+    };
     let staged = dir.join(format!(".{namespace}.key.{}", std::process::id()));
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -456,6 +470,51 @@ fn namespace_key(dir: &Path, namespace: &str) -> Result<PathBuf> {
     let _ = std::fs::remove_file(&staged);
     linked.map_err(|e| fail(format!("making {}: {e}", path.display())))?;
     Ok(path)
+}
+
+/// Ask the host's key command for `namespace`'s key: the program is run with
+/// the namespace as its one argument and prints the key as 64 hexadecimal
+/// characters. Anything else is no key. What it prints is never repeated in
+/// an error or a log; what it says on its error stream is.
+fn key_from_command(command: &Path, namespace: &str) -> Result<[u8; 32]> {
+    let fail = |what: String| Error::config("volume namespace", what);
+    let output = std::process::Command::new(command)
+        .arg(namespace)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            fail(format!(
+                "running the key command {}: {e}",
+                command.display()
+            ))
+        })?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(fail(format!(
+            "the key command {} gave no key for '{namespace}' ({}): {}",
+            command.display(),
+            output.status,
+            said.trim().chars().take(300).collect::<String>()
+        )));
+    }
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let hex = printed.trim();
+    let mut secret = [0_u8; 32];
+    let whole = hex.len() == 64
+        && hex.is_ascii()
+        && secret.iter_mut().enumerate().all(|(i, byte)| {
+            u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+                .map(|value| *byte = value)
+                .is_ok()
+        });
+    if !whole {
+        return Err(fail(format!(
+            "the key command {} did not print a key for '{namespace}': 64 hexadecimal characters are expected, and it printed {} characters",
+            command.display(),
+            hex.len()
+        )));
+    }
+    Ok(secret)
 }
 
 /// Delete the volume `name` of `namespace` from the store. Its name goes at
@@ -522,7 +581,15 @@ fn paused_holder(stored: &str, paused: &[(String, PathBuf)]) -> Option<String> {
 fn key_of_stored(name: &str) -> Option<PathBuf> {
     let settings = crate::settings::SmolSettings::load().unwrap_or_default();
     let (namespace, _) = name.split_once('.')?;
-    let path = settings.volumes.key_dir?.join(format!("{namespace}.key"));
+    let dir = settings.volumes.key_dir?;
+    // With a key command the key is the same wherever it is asked for, and a
+    // host that has not had this namespace before can have it now. Without
+    // one, only a key already here is the namespace's: one made now would
+    // not be.
+    if let Some(command) = settings.volumes.key_command.as_deref() {
+        return namespace_key(&dir, namespace, Some(command)).ok();
+    }
+    let path = dir.join(format!("{namespace}.key"));
     path.is_file().then_some(path)
 }
 
@@ -1737,6 +1804,61 @@ mod tests {
         record_mounts(&dir, &mounted(&volume)).unwrap();
         assert_eq!(recorded(&dir), Some(volume));
         forget(&dir);
+    }
+
+    #[test]
+    fn a_key_command_gives_every_host_the_same_key_and_no_host_makes_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = root.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        // The same for a namespace wherever it is asked, and another for another.
+        let store = script(
+            "store",
+            &format!("[ \"$1\" = ta ] && {{ echo {hex}; exit 0; }}; echo \"no secret for $1\" >&2; exit 3"),
+        );
+        let (host_a, host_b) = (root.path().join("a"), root.path().join("b"));
+        let key_a = namespace_key(&host_a, "ta", Some(&store)).unwrap();
+        let key_b = namespace_key(&host_b, "ta", Some(&store)).unwrap();
+        let bytes = std::fs::read(&key_a).unwrap();
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(bytes[..4], [0x00, 0x11, 0x22, 0x33]);
+        assert_eq!(bytes, std::fs::read(&key_b).unwrap(), "two hosts, one key");
+        assert_eq!(
+            std::fs::metadata(&key_a).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A namespace the store has no key for gets none: nothing is made here.
+        let refused = namespace_key(&host_a, "tb", Some(&store))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("no secret for tb"), "{refused}");
+        assert!(!host_a.join("tb.key").exists());
+        // What is not a key is not kept, and is not repeated.
+        let short = script("short", "echo deadbeef");
+        let refused = namespace_key(&host_a, "tc", Some(&short))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("printed 8 characters") && !refused.contains("deadbeef"),
+            "{refused}"
+        );
+        assert!(!host_a.join("tc.key").exists());
+        let wrong = script("wrong", &format!("echo {}", "z".repeat(64)));
+        assert!(namespace_key(&host_a, "td", Some(&wrong)).is_err());
+        assert!(namespace_key(&host_a, "te", Some(&root.path().join("missing"))).is_err());
+        // A key already kept is used without asking again.
+        let never = script("never", "exit 9");
+        assert_eq!(namespace_key(&host_a, "ta", Some(&never)).unwrap(), key_a);
+        // Without a command a host makes its own, as before, and two hosts' differ.
+        let own_a = std::fs::read(namespace_key(&host_a, "tz", None).unwrap()).unwrap();
+        let own_b = std::fs::read(namespace_key(&host_b, "tz", None).unwrap()).unwrap();
+        assert_ne!(own_a, own_b);
     }
 
     #[test]

@@ -76,6 +76,15 @@ pub struct VolumesSection {
     /// the store is encrypted with its key and can be read with no other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_dir: Option<PathBuf>,
+    /// A program that gives a namespace's data key: run with the namespace
+    /// as its one argument, it prints the key as 64 hexadecimal characters,
+    /// the same from every host. Set, no key is ever made on this host: the
+    /// key directory only keeps what the program gave, and a namespace whose
+    /// key it cannot give has no volumes here. Without it a key is made on
+    /// the host that first sees the namespace and is nowhere else, so that
+    /// host's disk is the only way to what the namespace keeps in the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_command: Option<PathBuf>,
 }
 
 /// smolfleet API configuration.
