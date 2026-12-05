@@ -1221,6 +1221,14 @@ impl PackCreateCmd {
         smolvm::pack_export::seed_manifest_from_vm(&mut manifest, vm, &assets);
         manifest.cpus = pack_config.cpus;
         manifest.mem = pack_config.mem;
+        // A copy of each volume the machine mounts, as it stands now that the
+        // machine is stopped. The pack names the copies; their data stays in
+        // the volume store.
+        #[cfg(unix)]
+        {
+            manifest.volumes =
+                smolvm::mighty_volume::copy_for_pack(&smolvm::agent::vm_data_dir(&vm_name))?;
+        }
         // Smolfile > source VM record > default
         if let Some(net) = pack_config.net {
             manifest.network = net;

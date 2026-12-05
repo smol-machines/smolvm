@@ -980,6 +980,13 @@ pub struct PackManifest {
     /// Live execution state when this artifact is a checkpoint (`.checkpoint`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<PortableCheckpointManifest>,
+
+    /// The named volumes the packed machine mounted, each a copy made when it
+    /// was packed (its `snapshot` is empty: the copy is a volume of its own).
+    /// Their data is in the volume store, not in this artifact: a machine is
+    /// made from it only on a host set to that store, and gets a clone of each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<CheckpointVolume>,
 }
 
 /// Inventory of assets included in the packed binary.
@@ -1097,6 +1104,7 @@ impl PackManifest {
                 workspace_seed: None,
             },
             checkpoint: None,
+            volumes: Vec::new(),
         }
     }
 

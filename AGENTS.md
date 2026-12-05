@@ -495,7 +495,13 @@ current directory. `./NAME:/path` is always a host directory.
   instant as the machine's memory and records the snapshot; the volume's data
   stays in the store. A machine restored from it gets a clone of each volume,
   deleted with that machine. The restoring host must be set to the same store.
-- **Not available yet for machines with volumes:** packing is refused by name.
+- **Branching a running machine** holds it still for a moment while its
+  volumes are snapshotted, then forks it; it goes on running.
+- **Packing.** `pack create --from-vm` of a stopped machine with volumes makes
+  a copy of each volume in the store and names the copies in the pack; the
+  pack does not hold their data. `machine create --from` gives the new
+  machine a clone of each, on a host set to the same store. Such a pack is
+  not run in place (`pack run`). The copies stay in the store until deleted.
 - **As root with a uid per machine** (`smolvm serve` on a worker) the engine
   has to serve block devices (`mighty node --ublk`); a volume served over the
   engine's socket is refused there, because the machine's uid cannot reach it.

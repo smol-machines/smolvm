@@ -1025,7 +1025,12 @@ fn clone_mounts(
         let output = std::process::Command::new(&engine)
             .arg("clone")
             .arg("--from")
-            .arg(format!("{}@{snapshot}", mount.volume.name))
+            // No snapshot named: the volume as it was last committed.
+            .arg(if snapshot.is_empty() {
+                mount.volume.name.clone()
+            } else {
+                format!("{}@{snapshot}", mount.volume.name)
+            })
             .arg("--to")
             .arg(&name)
             .envs(
@@ -1126,6 +1131,64 @@ pub fn clone_for_restore(
         })
         .collect::<Result<Vec<_>>>()?;
     clone_mounts(sources, vm_dir, machine, "restore checkpoint")
+}
+
+/// Copy each volume a stopped machine mounts, for a pack of that machine: a
+/// clone under a name of the pack's own, which nothing writes again. The
+/// machine is stopped, so each volume is whole in the store. The copies stay
+/// until someone deletes them: a pack that names them needs them.
+pub fn copy_for_pack(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVolume>> {
+    let mounts = recorded_mounts(vm_dir)?;
+    if mounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fail = |what: String| Error::agent("pack machine", what);
+    let settings = crate::settings::SmolSettings::load().unwrap_or_default();
+    let store = settings
+        .volumes
+        .store
+        .clone()
+        .ok_or_else(|| fail("no volume store is set on this host".to_string()))?;
+    let environment = store_environment(&store)?;
+    let engine = engine_binary(&settings)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or_default();
+    let mut volumes = Vec::new();
+    for mount in mounts {
+        let copy = format!("{}.pack-{nanos:x}", mount.volume.name);
+        StorageVolume::new(&copy, None, None)?;
+        let output = std::process::Command::new(&engine)
+            .arg("clone")
+            .arg("--from")
+            .arg(&mount.volume.name)
+            .arg("--to")
+            .arg(&copy)
+            .envs(
+                environment
+                    .iter()
+                    .map(|(key, value)| (*key, value.as_str())),
+            )
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| fail(format!("running {}: {e}", engine.display())))?;
+        if !output.status.success() {
+            return Err(fail(format!(
+                "copying volume '{}': {}",
+                mount.volume.name,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        volumes.push(smolvm_pack::format::CheckpointVolume {
+            name: copy,
+            snapshot: String::new(),
+            target: mount.target,
+            read_only: mount.read_only,
+            filesystem: mount.volume.filesystem.name().to_string(),
+        });
+    }
+    Ok(volumes)
 }
 
 /// The machine is being deleted: delete the volumes that were cloned for it.
