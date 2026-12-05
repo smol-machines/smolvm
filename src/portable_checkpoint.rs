@@ -319,11 +319,14 @@ fn stage_readonly_memory(
     deferred: Option<&mut DeferredRestoreSync>,
     own_input: bool,
 ) -> Result<bool> {
+    // A checkpoint's image (not a machine's own kept one) is the shared
+    // extraction's, linked by every restore of that checkpoint on this host.
+    let shared = !own_input;
     // Without the per-VM uid drop the VMM runs as this user, so this user's
     // own file adds no reader or writer the machine does not already have.
     let own_input = own_input && !crate::process::vm_uid_drop_active();
     let supported = readonly_restore_supported(own_input);
-    link_readonly_memory(
+    link_readonly_memory_from(
         source,
         vm_dir,
         asset,
@@ -331,11 +334,13 @@ fn stage_readonly_memory(
         deferred,
         own_input,
         supported,
+        shared,
     )
 }
 
 /// [`stage_readonly_memory`] once it is known whether the runtime can take a
-/// read-only RAM input (`supported`).
+/// read-only RAM input (`supported`), for a machine's own kept image: one with
+/// a second name is refused.
 #[cfg(target_os = "linux")]
 fn link_readonly_memory(
     source: &Path,
@@ -346,16 +351,45 @@ fn link_readonly_memory(
     own_input: bool,
     supported: bool,
 ) -> Result<bool> {
+    link_readonly_memory_from(
+        source,
+        vm_dir,
+        asset,
+        sync_pending,
+        deferred,
+        own_input,
+        supported,
+        false,
+    )
+}
+
+/// [`link_readonly_memory`]; with `shared`, the image is a checkpoint's in the
+/// shared extraction, which has a name for every machine restored from it that
+/// still lives, so other names are taken when only root or this user could have
+/// made them ([`crate::nofollow::open_shared_read_file`]).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn link_readonly_memory_from(
+    source: &Path,
+    vm_dir: &Path,
+    asset: &CheckpointAsset,
+    sync_pending: bool,
+    deferred: Option<&mut DeferredRestoreSync>,
+    own_input: bool,
+    supported: bool,
+    shared: bool,
+) -> Result<bool> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if !asset.sha256.is_empty() || !supported {
         return Ok(false);
     }
     // Checked through the opened file, never a link at the name, and the link
-    // made below must turn out to be this very file. Each restore of the
-    // checkpoint links this same image, so it has a name for every machine
-    // restored from it that still lives: only the directory decides who could
-    // have named it.
-    let checked = crate::nofollow::open_shared_read_file(source)?;
+    // made below must turn out to be this very file.
+    let checked = if shared {
+        crate::nofollow::open_shared_read_file(source)?
+    } else {
+        crate::nofollow::open_read_file(source)?
+    };
     let metadata = checked.metadata()?;
     if !metadata.is_file() || metadata.len() != asset.size {
         return Err(Error::agent(
@@ -9172,6 +9206,25 @@ mod readonly_input_owner_tests {
             let (vm_dir, staged) = stage("second-name", &image, 8192, true);
             assert!(staged.is_err());
             assert!(staged_input(&vm_dir).is_none());
+        }
+
+        // A checkpoint's shared image has a name for each live restore of it:
+        // taken there, from a directory only this user may write.
+        if taken {
+            let vm_dir = root.path().join("shared-second-name");
+            std::fs::create_dir_all(&vm_dir).unwrap();
+            let staged = super::link_readonly_memory_from(
+                &image,
+                &vm_dir,
+                &asset(8192),
+                false,
+                None,
+                true,
+                true,
+                true,
+            );
+            assert!(staged.unwrap());
+            assert!(staged_input(&vm_dir).is_some());
         }
 
         // Not the size the checkpoint says: refused outright.
