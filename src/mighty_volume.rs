@@ -463,6 +463,33 @@ fn namespace_key(dir: &Path, namespace: &str) -> Result<PathBuf> {
 /// attached on this host is refused, and one that does not exist is no error.
 pub fn delete_named(namespace: Option<&str>, name: &str) -> Result<()> {
     let (stored, _) = in_namespace(namespace, name)?;
+    // A paused machine has let its volume go, so the engine has nothing of it
+    // attached and would delete it; and the machine's saved memory is of a
+    // filesystem on that volume, which it could then never be resumed onto
+    // (the node deleted one this way and the resume failed). The machine has
+    // it still, in every way that matters.
+    let paused: Vec<(String, PathBuf)> = crate::db::SmolvmDb::open()?
+        .list_vms()?
+        .into_iter()
+        .filter(|(_, record)| {
+            matches!(
+                record.state,
+                crate::config::RecordState::Paused | crate::config::RecordState::Pausing
+            )
+        })
+        .map(|(machine, _)| {
+            let dir = crate::agent::vm_data_dir(&machine);
+            (machine, dir)
+        })
+        .collect();
+    if let Some(machine) = paused_holder(&stored, &paused) {
+        return Err(Error::agent(
+            "storage volume",
+            format!(
+                "deleting volume '{stored}': it is attached to the paused machine '{machine}', whose saved memory is of it; resume or delete the machine first"
+            ),
+        ));
+    }
     let volume = StorageVolume::new(&stored, Some(&default_daemon_dir()), None)?;
     ensure_daemon(&volume.daemon_dir)?;
     let reply = volume.command(&format!("delete {stored}"))?;
@@ -473,6 +500,20 @@ pub fn delete_named(namespace: Option<&str>, name: &str) -> Result<()> {
         "storage volume",
         format!("deleting volume '{stored}': {reply}"),
     ))
+}
+
+/// The first of these paused machines (each with its data directory) that
+/// mounts the volume stored as `stored`.
+fn paused_holder(stored: &str, paused: &[(String, PathBuf)]) -> Option<String> {
+    paused
+        .iter()
+        .find(|(_, dir)| {
+            recorded_mounts(dir)
+                .unwrap_or_default()
+                .iter()
+                .any(|mount| mount.volume.name == stored)
+        })
+        .map(|(machine, _)| machine.clone())
 }
 
 /// The key file a stored volume name's namespace has on this host, if the
@@ -1696,6 +1737,25 @@ mod tests {
         record_mounts(&dir, &mounted(&volume)).unwrap();
         assert_eq!(recorded(&dir), Some(volume));
         forget(&dir);
+    }
+
+    #[test]
+    fn a_paused_machine_still_holds_the_volume_it_let_go() {
+        let root = tempfile::tempdir().unwrap();
+        let paused_dir = root.path().join("vms").join("paused");
+        let other_dir = root.path().join("vms").join("other");
+        std::fs::create_dir_all(&paused_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let mine = StorageVolume::new("ta.data", Some(Path::new("/srv/vol")), None).unwrap();
+        record_mounts(&paused_dir, &mounted(&mine)).unwrap();
+        let paused = vec![
+            ("other".to_string(), other_dir),
+            ("p1".to_string(), paused_dir),
+        ];
+        assert_eq!(paused_holder("ta.data", &paused), Some("p1".to_string()));
+        // Another volume, or the same name in another namespace, is nobody's.
+        assert_eq!(paused_holder("tb.data", &paused), None);
+        assert_eq!(paused_holder("ta.data", &[]), None, "no machine is paused");
     }
 
     #[test]
