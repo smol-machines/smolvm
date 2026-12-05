@@ -206,6 +206,34 @@ mod tests {
     }
 }
 
+/// What each namespace keeps in the host's volume store.
+#[derive(Debug, serde::Serialize)]
+pub struct NamedVolumeUsageResponse {
+    /// One entry for each namespace that has a volume.
+    #[cfg(unix)]
+    pub namespaces: Vec<crate::mighty_volume::NamespaceUsage>,
+}
+
+/// What each namespace keeps in the host's volume store: the bytes its
+/// volumes still need there, with what they share counted once. The store is
+/// the same from every host that names it, so a caller asks one host.
+pub async fn named_volume_usage() -> Result<Json<NamedVolumeUsageResponse>, ApiError> {
+    #[cfg(not(unix))]
+    {
+        Err(ApiError::BadRequest(
+            "named volumes need a Linux host".into(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let namespaces = tokio::task::spawn_blocking(crate::mighty_volume::usage_by_namespace)
+            .await
+            .map_err(|e| ApiError::internal(format!("task error: {e}")))?
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+        Ok(Json(NamedVolumeUsageResponse { namespaces }))
+    }
+}
+
 /// Which namespace a named volume is in.
 #[derive(Debug, serde::Deserialize)]
 pub struct NamedVolumeQuery {

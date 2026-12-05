@@ -887,6 +887,71 @@ pub fn check_store(settings: &crate::settings::SmolSettings, store: &str) -> Res
     Err(Error::config("volume store", said.to_string()))
 }
 
+/// What one namespace keeps in the volume store.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NamespaceUsage {
+    /// The namespace: the part of a stored volume name before its first '.'
+    /// (empty for volumes in none).
+    pub namespace: String,
+    /// How many volumes it has.
+    pub volumes: u64,
+    /// The bytes of everything its volumes and their snapshots still need in
+    /// the store, as stored, with what several of them share counted once.
+    #[serde(alias = "stored_bytes")]
+    pub stored_bytes: u64,
+}
+
+/// What each namespace keeps in this host's volume store, asked of the engine
+/// (`mighty usage --by-namespace`). A clone adds only what it changed, and what
+/// a deleted volume left to its clones is counted while they need it. The
+/// store is one for every host that names it, so this is the same answer on
+/// each of them: ask one host, not all.
+pub fn usage_by_namespace() -> Result<Vec<NamespaceUsage>> {
+    let settings = crate::settings::SmolSettings::load().unwrap_or_default();
+    let store = settings.volumes.store.clone().ok_or_else(|| {
+        Error::config(
+            "volume store",
+            "this host has no volume store (`smolvm config volumes --store ...`)",
+        )
+    })?;
+    let engine = engine_binary(&settings)?;
+    let output = std::process::Command::new(&engine)
+        .args(["usage", "--by-namespace"])
+        .envs(store_environment(&store)?)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| Error::config("volume store", format!("running {}: {e}", engine.display())))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::agent(
+            "volume store",
+            format!("asking what is stored: {}", said.trim()),
+        ));
+    }
+    parse_usage(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The engine's answer, a line of JSON for each namespace. A line that is not
+/// one fails the whole answer: an engine that predates the question prints
+/// its volumes one by one, and a figure made from part of an answer would be
+/// billed.
+fn parse_usage(said: &str) -> Result<Vec<NamespaceUsage>> {
+    said.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str::<NamespaceUsage>(line).map_err(|e| {
+                Error::agent(
+                    "volume store",
+                    format!(
+                        "the engine's account of what is stored was not understood ({e}): {line}"
+                    ),
+                )
+            })
+        })
+        .collect()
+}
+
 /// [`check_store`] where an engine is installed; `None` where none is, and
 /// the store is then kept unasked: a host may be told its store before its
 /// engine arrives.
@@ -1661,6 +1726,39 @@ mod tests {
         assert!(on_volumes(&dir));
         forget(&dir);
         assert_eq!(recorded(&dir), None);
+    }
+
+    #[test]
+    fn the_engines_account_of_what_is_stored_is_read_whole_or_not_at_all() {
+        let said = "{\"namespace\":\"ta\",\"volumes\":2,\"stored_bytes\":262533989}\n{\"namespace\":\"\",\"volumes\":1,\"stored_bytes\":7}\n";
+        assert_eq!(
+            parse_usage(said).unwrap(),
+            vec![
+                NamespaceUsage {
+                    namespace: "ta".into(),
+                    volumes: 2,
+                    stored_bytes: 262533989
+                },
+                NamespaceUsage {
+                    namespace: String::new(),
+                    volumes: 1,
+                    stored_bytes: 7
+                },
+            ]
+        );
+        assert!(parse_usage("").unwrap().is_empty(), "an empty store");
+        // An engine that predates the question answers volume by volume.
+        let old = "{\"volume\":\"ta.a\",\"size_bytes\":1,\"live_bytes\":1,\"referenced_bytes\":1,\"own_stored_bytes\":1,\"packs\":1}\n";
+        assert!(parse_usage(old).is_err());
+        assert_eq!(
+            serde_json::to_string(&NamespaceUsage {
+                namespace: "ta".into(),
+                volumes: 2,
+                stored_bytes: 5
+            })
+            .unwrap(),
+            r#"{"namespace":"ta","volumes":2,"storedBytes":5}"#
+        );
     }
 
     #[test]

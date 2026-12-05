@@ -586,6 +586,7 @@ pub fn create_router(state: Arc<ApiState>, cors_origins: Vec<String>) -> Router 
     // handlers::volumes.
     let volume_routes = Router::new()
         .route("/", post(handlers::volumes::provision_volume))
+        .route("/usage", get(handlers::volumes::named_volume_usage))
         .route("/{id}", delete(handlers::volumes::deprovision_volume))
         .route(
             "/named/{name}",
