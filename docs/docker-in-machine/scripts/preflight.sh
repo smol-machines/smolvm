@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERIFIED_VERSION="1.29.0"
+VERIFIED_VERSION="1.39.0"
 
 emit() { printf '%s=%s\n' "$1" "$2"; }
 
@@ -109,7 +109,7 @@ case "$kernel" in
         emit accel_access unknown
         blocked=1
         emit docker_in_machine unavailable
-        note "Docker in a machine cannot work on Windows: the bundled guest kernel has neither bridge networking nor POSIX message queues, so dockerd will not start and, forced past that, containers still fail. See references/windows.md."
+        note "Docker in a machine cannot work on Windows: the bundled guest kernel has no POSIX message queues, so on v1.39.0 dockerd starts and every container fails mounting /dev/mqueue. See references/windows.md."
         ;;
 esac
 
