@@ -8386,6 +8386,10 @@
             },
             "description": "Ordered transport, CIDR and port rules applied before legacy egress policy."
           },
+          "enforceSni": {
+            "type": "boolean",
+            "description": "Also hold a connection to the names in `allowed_hosts`, not only to\ntheir addresses: the TLS SNI (or HTTP `Host`) of each connection must\nname an allowed host. Without it an allowed host's address admits every\nother site served from it, such as on a shared CDN. Fails closed: a\nconnection that names no host is refused. Needs `allowed_hosts`."
+          },
           "gpu": {
             "type": [
               "boolean",
