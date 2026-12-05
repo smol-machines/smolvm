@@ -1,5 +1,35 @@
 # Teardown on Windows
 
+**Re-run on 2026-12-04 against smolvm v1.39.0** on Windows 11 Home build 10.0.26300 UBR 9974 x86_64,
+twice, once after each pass of every packet's Windows arm, with a running and a created machine
+added for step 1 each time. The sequence below ran as written: `machine delete --force --cascade`
+removed both machines, step 2 found no process left, and step 3 removed `%LOCALAPPDATA%\smolvm`
+(30844 MB apparent both times), `smolvm-pack` (3888 MB apparent both times), `smolvm-libs` (127
+MB) and `smolvm-image-archives` (3.7 and 7.2 MB). The three checks under "Verify" returned
+nothing; the name search took 131 and 127 s. Afterwards the host matched its listing from before the
+runs: the same 76 entries in `%LOCALAPPDATA%`, no firewall rule or filter naming smolvm (the six
+rules added during the runs name other programs), no smolvm process and the same `PATH` hashes.
+
+**Re-run on 2026-12-04 against v1.38.3** on the same host,
+twice, once after each pass of every packet's Windows arm, with a running and a created machine
+added for step 1 each time. The sequence below ran as written: `machine delete --force --cascade`
+removed both machines, step 2 found no process left, and step 3 removed `%LOCALAPPDATA%\smolvm`
+(31979 and 31393 MB apparent), `smolvm-pack` (2471 and 3180 MB apparent), `smolvm-libs` (96 and 127
+MB) and `smolvm-image-archives` (3.7 MB). The three checks under "Verify" returned nothing; the name
+search took 129 and 131 s. Afterwards the host matched its listing from before the runs: the same 76
+entries in `%LOCALAPPDATA%`, 735 firewall rules with no filter naming smolvm, no smolvm process and
+the same `PATH` hashes.
+
+**Re-run on 2026-12-02 against smolvm v1.38.2** on Windows 11 Home build 10.0.26300 UBR 9974
+x86_64, as the cleanup after two passes of every packet's Windows arm, with a running and a created
+machine added for step 1. The sequence below ran as written: `machine delete --force --cascade`
+removed a running, a created and a stopped machine, step 2 found no process left, and step 3
+removed `%LOCALAPPDATA%\smolvm` (63285 MB apparent, 1012 entries), `smolvm-pack` (5576 MB
+apparent), `smolvm-libs` (286 MB) and `smolvm-image-archives` (3.7 MB). The three checks under
+"Verify" returned nothing; the name search took 106 s. Afterwards the host matched its listing
+from before the runs: the same 76 entries in `%LOCALAPPDATA%`, 741 firewall rules with no filter
+naming smolvm, no smolvm process and the same `PATH` hashes.
+
 **Re-run on 2026-11-09 against smolvm v1.34.0** on Windows 11 Home build 10.0.26200 UBR 9711
 x86_64, as the cleanup after runs of every packet's Windows arm, packs and two abandoned bakes
 included. The sequence below left the host as listed before those runs: the same 72 entries in
@@ -23,25 +53,28 @@ not run here. Follow this page instead.
 
 ## Why Windows teardown matters more than elsewhere
 
-**smolvm's state cannot be relocated on Windows.** There is no `SMOLVM_DATA_DIR` in the Windows
-binary, and setting `$env:LOCALAPPDATA` moves nothing: smolvm resolves the known folder through
-the Windows API, which ignores the variable, and writes to the real `%LOCALAPPDATA%\smolvm`
-regardless. There is no isolated-HOME trick, so every test run writes into the real profile and
+**By default smolvm's state stays in the profile on Windows**: setting `$env:LOCALAPPDATA` moves
+nothing, because smolvm resolves the known folder through the Windows API, which ignores the
+variable. From v1.38.2 to v1.39.0 `SMOLVM_DATA_DIR=<root>` moved all four directories below under
+`<root>\AppData\Local` (the `install` packet's `references/windows.md` has it), and on v1.38.3
+and v1.39.0 `--state-dir <root>` did the same. Without it, every test run writes into the real profile and
 teardown is the only way back.
 
-**The sizes are the surprise.** `%LOCALAPPDATA%\smolvm` reached **30756 MB** in one set of runs,
+**The sizes are the surprise.** `%LOCALAPPDATA%\smolvm` reached **63285 MB** apparent after two
+passes of these runs on v1.38.2, and **30756 MB** in one set of runs before,
 because each machine's storage and overlay images are sparse files with 20 GiB and 10 GiB
 apparent size. Those runs' own working directory was 1454 MB. A user who deletes only their
 working directory leaves 30 GB behind with nothing pointing at it.
 `%LOCALAPPDATA%\smolvm-pack` separately reached 92 GB apparent after three `pack run`s of one
-alpine pack.
+alpine pack, and held 5576 MB after two passes of the `pack` packet's runs on v1.38.2.
 
 **A fourth directory, `%LOCALAPPDATA%\smolvm-image-archives`**, holds images fetched on the host
 for a machine with no network, and local `--image` archives, from v1.23.0: it is the cache
 directory's `smolvm-image-archives` that the macOS and Linux rows of `references/locations.md` name,
 and on Windows the cache directory is `%LOCALAPPDATA%` (`src/data/image_source.rs:500-504` at
 v1.34.0). The tested host had one from an earlier session, 29.8 MB; the runs above did not add to
-it.
+it. From v1.38.2 to v1.39.0 it appeared when a machine created without `--net` first started,
+3.7 MB for `alpine`.
 
 ## The sequence
 
@@ -72,10 +105,11 @@ Remove-Item -Recurse -Force <your scratch dir>
 The v1.22.2 run matched step 2 on any path containing `smolvm`. The exact-path form above ran on
 v1.34.0 with nothing left to stop, so it has not yet been seen to stop a process.
 
-**A killed `--oci-cache` bake leaves a registered machine** named `init-bake-<hash>-<pid>`. It
-appears in `machine list` and has to be deleted like any other machine; the next bake removes the
-ones 30 minutes old or older, so a run of attempts inside that window leaves one per attempt. On
-the tested host the bake never completed at all, so this is not a rare case:
+**Through v1.34.0, a killed `--oci-cache` bake left a registered machine** named
+`init-bake-<hash>-<pid>`; from v1.38.0 the bake fails in seconds and leaves none. It
+appeared in `machine list` and had to be deleted like any other machine; the next bake removed the
+ones 30 minutes old or older, so a run of attempts inside that window left one per attempt. On
+the tested host the bake never completed at all through v1.34.0, so this was not a rare case:
 the helper VM finished its pull and went idle while the host CLI waited forever for a completion
 signal, and every attempt had to be killed.
 

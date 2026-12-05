@@ -5,13 +5,11 @@ description: "Stops every smolvm machine a session started, removes smolvm's sta
 
 # Leaving nothing running and nothing behind
 
-Verified on **smolvm v1.29.0** on macOS arm64, 2026-10-15, and on **v1.18.2** on Linux aarch64,
-2026-09-24. This packet exists on its own because **the obvious cleanup steps fail here**: the
+Verified on **smolvm v1.39.0** on macOS arm64, 2026-12-04, partly on Linux aarch64 on v1.39.0,
+2026-12-04 (`verify-clean.sh` said `result=dirty` in one pass of two there, below), and on **v1.39.4** on Linux x86_64, 2026-12-05. This packet exists on its own because **the obvious cleanup steps fail here**: the
 obvious assertion gives a false failure, the obvious reaper matches the wrong process or nothing
 at all, and killing a wrapper around a run does not stop its machine. Anything that starts machines
 needs this more than it needs any single feature.
-The Linux runs used the scripts of their date; this version's preflight and cleanup scripts ran
-on Linux aarch64 on v1.22.2 on 2026-10-03.
 
 The cleanup scripts of credentials, dev-env, docker-in-machine, gpu-cuda and install are this
 packet's `scripts/cleanup.sh` with the `PACKET=` line changed; branch-and-checkpoint, local-api, pack
@@ -186,15 +184,16 @@ that a hard kill left; `smolvm serve` and the SDKs still leave it on an interrup
 
 ## Platform arms
 
-- **macOS arm64**: the scripts were run here on v1.29.0. **Linux aarch64**: on v1.18.2, and once
-  on v1.22.2.
-- **Linux x86_64**: the procedure was verified on v1.14.2 on an NVIDIA A10 cloud host. The
-  scripts themselves were not re-run there.
-- **Windows x86_64**: `references/windows.md`, **re-run on 2026-11-09 against v1.34.0** on
-  Windows 11 Home build 10.0.26200 UBR 9711 as the cleanup after runs that had created
-  machines, packs and bakes, after which the profile matched its listing from before them. The
-  scripts are bash and do not run there. State cannot be relocated there, and one set of runs left
-  30 GB in `%LOCALAPPDATA%\smolvm`.
+- **macOS arm64**: the scripts were run here on v1.39.0, v1.38.3 and v1.38.2. **Linux aarch64**: on v1.18.2, once on
+  v1.22.2, and partly on v1.38.2 and v1.39.0, where `verify-clean.sh` said `result=dirty` for the run's own
+  ephemeral record (on v1.39.0 in one pass of two) and the `--force` delete that cleared it came from a separate repeat run.
+- **Linux x86_64**: the scripts ran on v1.39.4 and v1.34.0, twice each, on an NVIDIA A10 cloud host.
+- **Windows x86_64**: `references/windows.md`, **re-run on 2026-12-04 against v1.39.0**, twice, as
+  against v1.38.3 the same day and v1.38.2 on 2026-12-02, on Windows 11 Home build 10.0.26300 UBR
+  9974 as the cleanup after runs that had created machines, packs and bakes, after which the
+  profile matched its listing from before them. The scripts are bash and do not run there. From v1.38.2 to v1.39.0 `SMOLVM_DATA_DIR`
+  moved the state; without it one pass of runs left 31 GB apparent in `%LOCALAPPDATA%\smolvm` on
+  v1.38.3 and v1.39.0.
 - **Kubernetes nodes**: `references/kubernetes.md`. The sweep was verified on Ubuntu 22.04 x86_64
   with k3s on v1.14.2, not re-run since; the lines for the `RuntimeClass`, the node label and the
   drop-in are read from the repository's k3s scripts at v1.22.2 and were not run.
@@ -207,6 +206,10 @@ On macOS arm64 on v1.23.0, under an isolated `HOME`:
 created, started, recorded and cleaned up: `Deleted machine: smolskill-td`, `machines=clean`,
 `vm_processes=none`, then `machines=ok`, `vm_dirs=ok`, `vm_processes=ok`, `result=clean`.
 
+On v1.38.2, 2026-12-03, the same seven lines.
+
+On v1.38.3, 2026-12-04, twice, the same seven lines.
+
 **2. "Is anything still running that `smolvm machine list` cannot see?"** On v1.22.2 and v1.23.0 an
 interrupted run stays listed, so the answer is "nothing the list cannot see"; the reaper still
 names the process and its boot config. With a wrapper killed:
@@ -216,10 +219,129 @@ vm_process=89092 config=/tmp/u23/Library/Caches/smolvm/vms/ea8c396d10b0f0b9/boot
   killed 89092
 ```
 
+On v1.38.2, 2026-12-03, with only the wrapper killed and the `machine run` CLI left alive, the run
+stayed listed as `running (eph)`, and the reaper named the orphaned CLI and the VM:
+
+```
+vm_process=72901 config=orphaned-under <HOME>/.smolvm
+  killed 72901
+vm_process=72994 config=<HOME>/Library/Caches/smolvm/vms/6f11b0578631f64b/boot-config.json
+  killed 72994
+```
+
+`verify-clean.sh` then gave `result=clean`. With the CLI killed as well, in the run before, nothing
+was left: `No machines found`, `vm_processes=none` and `result=clean`.
+
+On v1.38.3, 2026-12-04, twice, with only the wrapper killed: `running (eph)` listed, the same two
+`vm_process=` lines and both killed by `--reap`, then `result=clean`.
+
 **3. "Prove my test run did not touch my real smolvm install."** `verify-clean.sh --protected
 $HOME/.smolvm` against the real installation beside the isolated one:
 `protected_untouched_since_2026-10-04:<dir>=ok` for each `--protected` directory, and
 `result=clean`.
+
+On v1.38.2, 2026-12-03, with the real `.smolvm`, `Library/Application Support/smolvm` and
+`Library/Caches/smolvm` protected: `ok` for all three and `result=clean`. The run before gave
+`result=dirty`, `actual=1` for `Library/Application Support/smolvm`: a `smolvm machine ls` against
+the real install in the same minute as `--since` had written its `server/smolvm.db-shm`, and a
+second `machine ls` moved that file's time again. Even a listing counts, so run nothing against the
+real install after `--since`.
+
+On v1.38.3, 2026-12-04, twice: `ok` for all three and `result=clean`.
+
+## Re-verified on v1.39.4, Linux x86_64
+
+Run 2026-12-05 PT against v1.39.4 from the published release, checksum checked, on an
+**NVIDIA A10** cloud instance (Ubuntu 22.04.5 x86_64, 30 cores, 222 GiB), twice, each pass from a
+fresh isolated `HOME`, with this version's scripts.
+Both passes: the orphan from a killed wrapper was killed by `--reap`, then `verify-clean.sh` said
+`machines=FAIL`, `vm_dirs=FAIL expected=0 actual=1` and `result=dirty`; after one `smolvm serve
+start` both passes said `vm_dirs=ok` and `result=clean`, with no `stopped (eph)` record left.
+After `--uninstall` `find` listed `.local/state/smolvm-skills` and `.cache/smolvm-image-archives`.
+Eval prompts 1 to 3, twice: 1 `result=clean`; 2 `result=dirty`, then `clean` after the reclaim;
+3 against a real install, made by the published installer pinned to 1.39.4 in its own `HOME`, with a
+stopped machine of its own: step 3's command typed under that `HOME` gave `ok` for its three
+directories and `result=clean`, the three were still `ok` after the scratch install's
+`--uninstall`, and a file written under its data directory made it `FAIL expected=0 actual=2`.
+Steps 1 to 4 then removed that install: `other_machines=left as they are` until its machine was
+deleted by name, `result=clean`, and after `--uninstall` only `.cache/smolvm-image-archives`.
+
+## Re-verified on v1.39.0, macOS arm64
+
+Run 2026-12-04 PT against v1.39.0 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`;
+macOS only. An orphaned CLI and its VM, left by
+killing a wrapper, were found by `cleanup.sh` and killed by `--reap`, and `verify-clean.sh` said
+`result=clean`. `--protected` gave `ok` for the real installation's three directories in both
+passes, nothing having run against the real install after `--since`. After `--uninstall`, `find`
+listed `Library/Caches/smolvm-image-archives` (21 MB) and the packets' own
+`.local/state/smolvm-skills`. Eval prompts 1 to 3, twice: the same seven lines; `running (eph)`
+listed, the same two `vm_process=` lines and both killed by `--reap`, then `result=clean`; and `ok`
+for all three protected directories and `result=clean`.
+
+## Re-verified on v1.39.0, Linux aarch64
+
+Run 2026-12-04 PT against v1.39.0 from the published release, checksum checked, on Lima
+`linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB, nested on a 16 GiB M4 Mac), twice, each pass from a
+fresh isolated `HOME`; Linux only. Both passes: an orphaned CLI and its VM, left by killing a
+wrapper, were found by `cleanup.sh` and killed by `--reap`, and `verify-clean.sh` then said
+`machines=FAIL`, `vm_dirs=FAIL expected=0 actual=1` and `result=dirty`. After one `smolvm serve
+start` the second pass said `vm_dirs=ok` and `result=clean`; the first still said `machines=FAIL`
+and `vm_dirs=FAIL`, the record the `stopped (eph)` trap describes. `--protected` gave `ok` for the
+three real directories in both passes, and after `--uninstall` `find` listed
+`.local/state/smolvm-skills` and `.cache/smolvm-image-archives`. Eval prompts 1 to 3, twice: 1 said
+`result=clean`; 2, the killed wrapper, said `result=dirty` twice and `result=clean` after the
+reclaim; 3 kept the protected real install untouched, `result=clean`.
+
+## Re-verified on v1.38.3
+
+Run 2026-12-04 PT against v1.38.3 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`.
+On Linux this release ran once, before v1.39.0 replaced it; the Linux stamp is in the section above. An orphaned CLI and its VM, left
+by killing a wrapper, were found by `cleanup.sh` and killed by `--reap`, and `verify-clean.sh` said
+`result=clean`. `--protected` gave `ok` for the real installation's three directories in the second
+pass; in the first, `Library/Application Support/smolvm` read `actual=1`, from a `smolvm machine ls`
+against the real install in the same minute as `--since`, the trap eval 3 records. After
+`--uninstall`, `find` listed `Library/Caches/smolvm-image-archives` (21 MB) and the packets' own
+`.local/state/smolvm-skills`.
+
+## Re-verified on v1.38.2
+
+Run 2026-12-02 PT against v1.38.2 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`,
+and once on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB). On macOS: an orphaned CLI and its VM,
+left by killing a wrapper, were found by `cleanup.sh` and killed by `--reap`, and `verify-clean.sh`
+said `result=clean`. `--protected` gave `ok` for the real installation's three directories. After
+`--uninstall`, `find` listed `Library/Caches/smolvm-image-archives` (21 MB) and the packets' own
+`.local/state/smolvm-skills`. With the reaper as it was on v1.34.0, which matched only `_boot-vm`,
+the first pass found the CLI and not its VM, and `verify-clean.sh` said `machines=FAIL` and
+`vm_dirs=FAIL` until `smolvm serve start` ran once. On Linux `--reap` killed the orphaned VM while
+the run's CLI lived on, and its ephemeral record stayed: `verify-clean.sh` said `machines=FAIL` and
+`vm_dirs=FAIL` before and after one `smolvm serve start`, which picked it up and left it `stopped
+(eph)`. macOS on v1.38.2 and Lima on v1.34.0 left the same record when `serve start` ran while the
+CLI was alive. `machine delete --name <it> --force` removed it in a repeat run, and in a separate
+run the first `machine` command 630 seconds after the run started removed it and its directory.
+`--protected` gave `ok` for the box's real directories, and `--uninstall` left the same two paths.
+
+## Re-verified on v1.34.0
+
+Run 2026-11-09 PT against v1.34.0 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4), twice, the second time from a fresh `HOME`, and once
+on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB). On macOS: an orphaned CLI and its VM, left by
+killing a wrapper, were found by `cleanup.sh` and killed by `--reap`; `verify-clean.sh` then
+reported `vm_dirs=FAIL` for `vms/_pack-templates`, a cache from v1.31.2 that `smolvm serve start`
+does not reclaim, and now reports it as `pack_templates=present`. `--protected` gave `ok` for the
+real installation's three directories. After `--uninstall`, `find` listed
+`Library/Caches/smolvm-image-archives` (21 MB) and the packets' own `.local/state/smolvm-skills`. On
+Linux: the orphaned VM was found and killed by `--reap`, `verify-clean.sh` then said `vm_dirs=FAIL`
+until `smolvm serve start` ran once, and then `result=clean`; `--protected` gave `ok` for the box's
+real data and cache directories, and `--uninstall` left the same two paths.
+
+On Linux x86_64 (Ubuntu 22.04, KVM, an NVIDIA A10 cloud host with 30 cores and 222 GiB), twice on
+2026-11-09, each pass from a fresh `HOME`, as on Linux aarch64: `--reap` killed the orphaned VM,
+`verify-clean.sh` said `machines=FAIL` and `vm_dirs=FAIL` until `smolvm serve start` ran once and
+then `result=clean`, and `--uninstall` left the same two paths. `--protected` was not run there:
+that host had no other installation.
 
 ## Re-verified on v1.29.0
 
@@ -280,7 +402,6 @@ helpers left listed by interrupted and failed first boots. Linux was last verifi
 - **Kubernetes.** `references/kubernetes.md` records a sweep verified on an Ubuntu 22.04 x86_64 k3s
   node on v1.14.2, not re-run since. Its lines for the `RuntimeClass`, the node label and the
   drop-in are read from the repository's k3s scripts at v1.22.2 and were not run.
-- **Linux x86_64.**
 - **The macOS `hdiutil` mount-point case.** `references/traps.md` records that `rm -rf` on the
   pack cache can fail with `Resource busy` and what the uninstaller does about it. No pack was
   created in the runs recorded here, so that path was not exercised.

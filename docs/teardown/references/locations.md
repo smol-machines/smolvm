@@ -50,8 +50,8 @@ assertion that proves it.
 `SMOLVM_DATA_DIR` (or `--state-dir`) moves the data root on Linux and macOS, for `smolvm` and
 `smol` alike, and carries the installed agent rootfs into it. Older releases honor it on Linux only,
 and `smol` ignored it everywhere; on those, point `HOME` at the scratch directory instead. On
-Windows neither works, which is what makes that platform's teardown a manual removal. See
-`references/windows.md`.
+Windows `HOME` does nothing and `SMOLVM_DATA_DIR` moved the state on v1.38.2; without it that
+platform's teardown is a manual removal. See `references/windows.md`.
 
 ## Full removal
 

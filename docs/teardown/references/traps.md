@@ -126,7 +126,8 @@ the boot failed.
 record stayed `running (eph)` with its directory while its CLI lived on; `serve start` printed
 `Reconnected to 1 existing machine(es)`, the record was `stopped (eph)` once the CLI exited, and
 `verify-clean.sh` still said `machines=FAIL` and `vm_dirs=FAIL`. v1.34.0 and v1.35.4 left the same
-record when `serve start` began after the run had written it, and so did macOS on v1.38.2. Up to
+record when `serve start` began after the run had written it, and so did macOS on v1.38.2 and Lima
+on v1.39.0 in one pass of two, 2026-12-04. Up to
 v1.35.4 a `serve start` that began before the record existed printed `Reclaimed 1 dangling VM data
 dir(es)` instead, removing the directory of a run that was still starting. Two ways out: `smolvm
 machine delete --name <it> --force`, or wait: the first `machine` command 630 seconds after the run
