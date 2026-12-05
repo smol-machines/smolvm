@@ -590,6 +590,22 @@ pub enum CheckpointCpuContract {
     },
 }
 
+/// A named volume as a checkpoint captured it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointVolume {
+    /// The volume's name in the store.
+    pub name: String,
+    /// The snapshot of it this checkpoint is of.
+    pub snapshot: String,
+    /// Where the machine mounts it.
+    pub target: String,
+    /// Mounted read-only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// The filesystem it was to be given if blank.
+    pub filesystem: String,
+}
+
 /// Compatibility and payload metadata for a portable live checkpoint.
 ///
 /// The pack container itself is portable storage; live CPU/device state is
@@ -639,6 +655,12 @@ pub struct PortableCheckpointManifest {
     /// file. Only a pause on the machine's own host writes such an artifact.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub memory_kept_beside: bool,
+    /// The named volumes the machine had mounted, each at a snapshot taken at
+    /// the same paused boundary as RAM. Their data is in the volume store,
+    /// not in this artifact: a restore needs that store, and gives the new
+    /// machine a clone of each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<CheckpointVolume>,
     /// Exact block-image chains from the same paused boundary as RAM.
     #[serde(default)]
     pub disks: Vec<CheckpointDisk>,

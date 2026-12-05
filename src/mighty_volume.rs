@@ -986,18 +986,38 @@ pub fn clone_for_branch(source_dir: &Path, clone_dir: &Path, clone: &str) -> Res
     let snapshot = std::fs::read_to_string(branch_snapshot_file(source_dir)).map_err(|_| {
         fail("the source's volumes were not snapshotted when it was frozen".to_string())
     })?;
+    let snapshot = snapshot.trim().to_string();
+    clone_mounts(
+        mounts
+            .into_iter()
+            .map(|mount| (mount, snapshot.clone()))
+            .collect(),
+        clone_dir,
+        clone,
+        "branching",
+    )
+}
+
+/// Clone each `(mount, snapshot)` for the machine `machine` in `vm_dir`, as
+/// `<volume>.<machine>`, and record the clones as that machine's mounts and
+/// as its own to delete.
+fn clone_mounts(
+    sources: Vec<(Mount, String)>,
+    vm_dir: &Path,
+    machine: &str,
+    operation: &str,
+) -> Result<()> {
+    let fail = |what: String| Error::agent(operation.to_string(), what);
     let settings = crate::settings::SmolSettings::load().unwrap_or_default();
-    let store = settings
-        .volumes
-        .store
-        .clone()
-        .ok_or_else(|| fail("no volume store is set on this host".to_string()))?;
+    let store = settings.volumes.store.clone().ok_or_else(|| {
+        fail("this machine's volumes are kept in a volume store, and none is set on this host (`smolvm config volumes --store ...`)".to_string())
+    })?;
     let environment = store_environment(&store)?;
     let engine = engine_binary(&settings)?;
     let mut cloned = Vec::new();
     let mut owned = Vec::new();
-    for mount in mounts {
-        let name = format!("{}.{clone}", mount.volume.name);
+    for (mount, snapshot) in sources {
+        let name = format!("{}.{machine}", mount.volume.name);
         let mut volume =
             StorageVolume::new(&name, Some(&mount.volume.daemon_dir), mount.volume.size_gib)?
                 .with_filesystem(mount.volume.filesystem);
@@ -1005,7 +1025,7 @@ pub fn clone_for_branch(source_dir: &Path, clone_dir: &Path, clone: &str) -> Res
         let output = std::process::Command::new(&engine)
             .arg("clone")
             .arg("--from")
-            .arg(format!("{}@{}", mount.volume.name, snapshot.trim()))
+            .arg(format!("{}@{snapshot}", mount.volume.name))
             .arg("--to")
             .arg(&name)
             .envs(
@@ -1018,7 +1038,7 @@ pub fn clone_for_branch(source_dir: &Path, clone_dir: &Path, clone: &str) -> Res
             .map_err(|e| fail(format!("running {}: {e}", engine.display())))?;
         if !output.status.success() {
             return Err(fail(format!(
-                "cloning volume '{}' for '{clone}': {}",
+                "cloning volume '{}' at '{snapshot}' for '{machine}': {}",
                 mount.volume.name,
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
@@ -1029,16 +1049,83 @@ pub fn clone_for_branch(source_dir: &Path, clone_dir: &Path, clone: &str) -> Res
             target: mount.target,
             read_only: mount.read_only,
         });
-        // Recorded as each is made: a branch that fails halfway is deleted
+        // Recorded as each is made: a machine that fails halfway is deleted
         // with the clones it got.
-        std::fs::write(owned_file_made(clone_dir)?, owned.join("\n"))?;
+        std::fs::write(owned_file_made(vm_dir)?, owned.join("\n"))?;
     }
-    record_mounts(clone_dir, &cloned)
+    record_mounts(vm_dir, &cloned)
 }
 
 fn owned_file_made(vm_dir: &Path) -> Result<PathBuf> {
     ensure_records_dir(vm_dir)?;
     Ok(owned_file(vm_dir))
+}
+
+/// Snapshot each volume the machine mounts, for a checkpoint of it. Call
+/// while the machine is held paused with its devices drained: the snapshot
+/// is then its volumes as the checkpoint's memory knows them.
+pub fn snapshot_for_checkpoint(
+    vm_dir: &Path,
+) -> Result<Vec<smolvm_pack::format::CheckpointVolume>> {
+    let mounts = recorded_mounts(vm_dir)?;
+    if mounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or_default();
+    let snapshot = format!("checkpoint-{nanos:x}");
+    let mut volumes = Vec::new();
+    for mount in mounts {
+        let reply = mount
+            .volume
+            .command(&format!("snapshot {} {snapshot}", mount.volume.name))?;
+        if !reply.starts_with("ok") {
+            return Err(Error::agent(
+                "checkpoint machine",
+                format!("snapshotting volume '{}': {reply}", mount.volume.name),
+            ));
+        }
+        volumes.push(smolvm_pack::format::CheckpointVolume {
+            name: mount.volume.name.clone(),
+            snapshot: snapshot.clone(),
+            target: mount.target,
+            read_only: mount.read_only,
+            filesystem: mount.volume.filesystem.name().to_string(),
+        });
+    }
+    Ok(volumes)
+}
+
+/// Give the machine restored into `vm_dir` a clone of each volume its
+/// checkpoint was taken with, at the checkpoint's snapshot. The data is in
+/// the volume store this host is set to use; a host set to another store, or
+/// to none, cannot restore such a checkpoint and is told so.
+pub fn clone_for_restore(
+    vm_dir: &Path,
+    machine: &str,
+    volumes: &[smolvm_pack::format::CheckpointVolume],
+) -> Result<()> {
+    if volumes.is_empty() {
+        return Ok(());
+    }
+    let daemon_dir = default_daemon_dir();
+    let sources = volumes
+        .iter()
+        .map(|volume| {
+            Ok((
+                Mount {
+                    volume: StorageVolume::new(&volume.name, Some(&daemon_dir), None)?
+                        .with_filesystem(volume.filesystem.parse()?),
+                    target: volume.target.clone(),
+                    read_only: volume.read_only,
+                },
+                volume.snapshot.clone(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    clone_mounts(sources, vm_dir, machine, "restore checkpoint")
 }
 
 /// The machine is being deleted: delete the volumes that were cloned for it.
