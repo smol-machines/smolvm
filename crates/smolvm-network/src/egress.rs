@@ -560,6 +560,9 @@ pub struct EgressPolicy {
     /// signal only.
     signal_log: Option<Arc<std::path::PathBuf>>,
     decision_log: Option<Arc<DecisionLog>>,
+    /// Hold a connection to the names `--allow-host` lists, not only to their
+    /// addresses: see [`EgressPolicy::with_sni_enforcement`].
+    enforce_sni: bool,
 }
 
 /// Open an audit file in a machine's directory to append to, creating it
@@ -670,6 +673,7 @@ impl EgressPolicy {
             watchlist: None,
             signal_log: None,
             decision_log: None,
+            enforce_sni: false,
         }
     }
 
@@ -692,6 +696,7 @@ impl EgressPolicy {
             watchlist: None,
             signal_log: None,
             decision_log: None,
+            enforce_sni: false,
         }
     }
 
@@ -1036,9 +1041,80 @@ impl EgressPolicy {
         verdict.block
     }
 
+    /// Enforce the allow-host list by name as well as by address. An address
+    /// learned from an allowed DNS answer admits every site served from it
+    /// (a shared CDN edge), so with this on a connection must also name an
+    /// allowed host in its TLS SNI or HTTP `Host` header.
+    ///
+    /// This will also cause a connection that doesn't name a host, names one
+    /// the list does not allow, or opens with anything else (like a
+    /// ClientHello with no SNI) to be refused.
+    /// However, connections admitted by an egress rule (see
+    /// [`admitted_by_rule`](Self::admitted_by_rule)) are exempt, since no name
+    /// admitted them.
+    ///
+    /// This has no effect without an allow-host list.
+    pub fn with_sni_enforcement(mut self, enforce: bool) -> Self {
+        self.enforce_sni = enforce;
+        self
+    }
+
+    /// Whether connections are held to the allowed names.
+    pub fn enforces_sni(&self) -> bool {
+        self.enforce_sni && self.dns_filter_active()
+    }
+
+    /// Whether `name` matches the allow-host list.
+    /// This function does not record any decision, that should be done by
+    /// the caller.
+    fn name_allowed(&self, name: &str) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|list| list.rules().hostname_allowed(name))
+    }
+
+    /// Whether an egress rule allows or redirects TCP to `ip` on `port`
+    /// (`--allow-private` re-opens a range with an allow rule). A rule names
+    /// an address, not a name, so name enforcement leaves such a flow alone.
+    /// A static allow-cidr entry is deliberately not counted: `--allow-host`
+    /// stores the addresses it resolves a host to that way.
+    pub fn admitted_by_rule(&self, ip: IpAddr, port: Option<u16>) -> bool {
+        matches!(
+            self.rule_action(FlowTransport::Tcp, ip, port),
+            Some(RuleAction::Allow | RuleAction::Redirect)
+        )
+    }
+
+    /// Whether name enforcement refuses a connection to `destination` that
+    /// opened as `opening`, recording the denial when it does.
+    fn refuses_unnamed(
+        &self,
+        destination: std::net::SocketAddr,
+        opening: &crate::opening::Opening,
+    ) -> bool {
+        use crate::opening::Opening;
+        if !self.enforces_sni() || self.admitted_by_rule(destination.ip(), Some(destination.port()))
+        {
+            return false;
+        }
+        let named = match opening {
+            Opening::ServerName(name) | Opening::HttpHost(name) => Some(name.as_str()),
+            Opening::Stratum(_) | Opening::UnreadableHello | Opening::Other => None,
+        };
+        if named.is_some_and(|name| self.name_allowed(name)) {
+            return false;
+        }
+        self.record_denial(
+            "connect",
+            &format_args!("to {destination} (server name {})", named.unwrap_or("none")),
+        );
+        true
+    }
+
     /// Note what a guest's opening bytes on an outbound TCP connection to
-    /// `destination` are, returning whether a `block` watchlist entry refuses
-    /// the connection. A stratum handshake is recorded under
+    /// `destination` are, returning whether a `block` watchlist entry or name
+    /// enforcement (see [`with_sni_enforcement`](Self::with_sni_enforcement))
+    /// refuses the connection. A stratum handshake is recorded under
     /// [`STRATUM_SIGNAL`](crate::STRATUM_SIGNAL) with or without a watchlist;
     /// a TLS server name is matched against the watchlist like a DNS question.
     pub fn observe_opening(
@@ -1046,7 +1122,7 @@ impl EgressPolicy {
         destination: std::net::SocketAddr,
         opening: &crate::opening::Opening,
     ) -> bool {
-        match opening {
+        let watchlist_blocks = match opening {
             crate::opening::Opening::Stratum(_) => {
                 self.record_signal(crate::STRATUM_SIGNAL, &destination);
                 false
@@ -1054,7 +1130,8 @@ impl EgressPolicy {
             crate::opening::Opening::ServerName(name) => self.observe_dns(name),
             crate::opening::Opening::UnreadableHello => {
                 let Some(watchlist) = self.watchlist.as_deref() else {
-                    return false;
+                    // No watchlist, but name enforcement still has a say.
+                    return self.refuses_unnamed(destination, opening);
                 };
                 let verdict = watchlist.observe_unreadable_hello(&destination.to_string());
                 if let Some(label) = &verdict.record {
@@ -1062,8 +1139,11 @@ impl EgressPolicy {
                 }
                 verdict.block
             }
-            crate::opening::Opening::Other => false,
-        }
+            crate::opening::Opening::HttpHost(_) | crate::opening::Opening::Other => false,
+        };
+        // Always evaluated, so a watchlist block and a refusal are both recorded.
+        let unnamed = self.refuses_unnamed(destination, opening);
+        watchlist_blocks || unnamed
     }
 
     /// Record one match. Keep the marker text stable: the host's
@@ -1105,6 +1185,7 @@ impl EgressPolicy {
             watchlist: self.watchlist.clone(),
             signal_log: self.signal_log.clone(),
             decision_log: self.decision_log.clone(),
+            enforce_sni: self.enforce_sni,
         }
     }
 
@@ -2148,6 +2229,125 @@ mod tests {
         assert!(!policy.allows_v6("2607::1".parse().unwrap()));
         // A v6 CIDR never matches a v4 address and vice versa.
         assert!(!policy.allows_v4(Ipv4Addr::new(1, 1, 1, 1)));
+    }
+
+    /// Whether `policy` refuses a connection to `ip` on `port` whose first
+    /// bytes classified as `opening`.
+    ///
+    /// `true` means the flow would be ended, whether by a watchlist `block`
+    /// entry or by SNI enforcement, and `false` means it would be relayed.
+    /// The address is never actually connected to.
+    fn opening_refused(
+        policy: &EgressPolicy,
+        ip: IpAddr,
+        port: u16,
+        opening: crate::opening::Opening,
+    ) -> bool {
+        policy.observe_opening(std::net::SocketAddr::new(ip, port), &opening)
+    }
+
+    #[test]
+    fn sni_enforcement_refuses_a_connection_that_names_another_site() {
+        use crate::opening::Opening::{HttpHost, Other, ServerName, Stratum, UnreadableHello};
+        // `--allow-host` stores each address it resolves a host to as an
+        // allow-cidr entry. 198.51.100.1 is part of the TEST-NET-2 documentation
+        // range (RFC 5737), which is reserved for examples. Here it stands for
+        // such an address on a shared CDN edge.
+        let resolved = ["198.51.100.1/32".to_string()];
+        let hosts = vec!["registry.npmjs.org".to_string()];
+        let policy = EgressPolicy::new(Some(&resolved), Some(&hosts)).with_sni_enforcement(true);
+        let refused = |opening| opening_refused(&policy, v4(198, 51, 100, 1), 443, opening);
+        // The allowed name, a subdomain and its HTTP `Host` get through.
+        assert!(!refused(ServerName("registry.npmjs.org".into())));
+        assert!(!refused(ServerName("cdn.registry.npmjs.org".into())));
+        assert!(!refused(HttpHost("registry.npmjs.org".into())));
+        // The issue's case: another customer's name at the allowed address.
+        assert!(refused(ServerName("example.com".into())));
+        assert!(refused(HttpHost("example.com".into())));
+        // Fail closed: nothing names an allowed host. A hello that cannot be
+        // read may still name a site to a lenient server, so it is refused too.
+        assert!(refused(Other));
+        assert!(refused(Stratum("mining.subscribe")));
+        assert!(refused(UnreadableHello));
+    }
+
+    #[test]
+    fn sni_enforcement_is_off_unless_asked_for_and_needs_an_allow_host_list() {
+        use crate::opening::Opening::{Other, ServerName};
+        // 198.51.100.0/24 is the TEST-NET-2 documentation range (RFC 5737),
+        // which is reserved for examples.
+        let ip = v4(198, 51, 100, 1);
+        let hosts = vec!["registry.npmjs.org".to_string()];
+        let off = EgressPolicy::new(Some(&[]), Some(&hosts));
+        assert!(!off.enforces_sni());
+        assert!(!opening_refused(
+            &off,
+            ip,
+            443,
+            ServerName("example.com".into())
+        ));
+        // Without an allow-host list there is no name to enforce.
+        let cidr_only = EgressPolicy::new(Some(&["198.51.100.0/24".to_string()]), None)
+            .with_sni_enforcement(true);
+        assert!(!cidr_only.enforces_sni());
+        assert!(!opening_refused(&cidr_only, ip, 443, Other));
+        let unrestricted = EgressPolicy::unrestricted().with_sni_enforcement(true);
+        assert!(!unrestricted.enforces_sni());
+    }
+
+    #[test]
+    fn only_an_egress_rule_admits_a_flow_without_a_name() {
+        let rule = |transport, cidr: &str, action| EgressRule {
+            transport: Some(transport),
+            cidr: Some(cidr.into()),
+            ports: None,
+            action,
+        };
+        let hosts = vec!["registry.test".to_string()];
+        let policy = EgressPolicy::new(Some(&["198.51.100.0/24".to_string()]), Some(&hosts))
+            .with_rules(&[
+                rule(FlowTransport::Tcp, "203.0.113.0/25", RuleAction::Allow),
+                rule(FlowTransport::Tcp, "203.0.113.128/26", RuleAction::Deny),
+                rule(FlowTransport::Udp, "192.0.2.0/25", RuleAction::Allow),
+            ])
+            .unwrap();
+        let admitted = |ip: IpAddr| policy.admitted_by_rule(ip, Some(443));
+        // 198.51.100.0/24 is part of the TEST-NET-2 documentation range
+        // (RFC 5737), which is reserved for examples. It is a static allow-cidr
+        // entry, which is not an exemption: `--allow-host` stores resolved
+        // addresses that way.
+        assert!(!admitted(v4(198, 51, 100, 9)));
+        // 203.0.113.0/24 is part of the TEST-NET-3 documentation range
+        // (RFC 5737), which is reserved for examples. Its lower half is a TCP
+        // allow rule, the way `--allow-private` re-opens a range, and the next
+        // quarter is a deny rule, which admits nothing.
+        assert!(admitted(v4(203, 0, 113, 9)));
+        assert!(!admitted(v4(203, 0, 113, 200)));
+        // 192.0.2.0/25 is part of the TEST-NET-1 documentation range
+        // (RFC 5737), which is reserved for examples. Only UDP is allowed there,
+        // and this is TCP. Nothing names 192.0.2.200, so only a learned DNS
+        // answer could admit it.
+        assert!(!admitted(v4(192, 0, 2, 9)));
+        policy.learn_ip_records(&[(v4(192, 0, 2, 200), 300)]);
+        assert!(!admitted(v4(192, 0, 2, 200)));
+    }
+
+    #[test]
+    fn sni_enforcement_follows_a_replaced_allow_list_and_survives_cloning() {
+        use crate::opening::Opening::ServerName;
+        let hosts = vec!["a.test".to_string()];
+        let policy = EgressPolicy::new(Some(&[]), Some(&hosts)).with_sni_enforcement(true);
+        let copy = policy.clone();
+        // 192.0.2.1 is part of the TEST-NET-1 documentation range (RFC 5737),
+        // which is reserved for examples.
+        let refused =
+            |name: &str| opening_refused(&copy, v4(192, 0, 2, 1), 443, ServerName(name.into()));
+        assert!(!refused("a.test"));
+        policy
+            .replace_allow_list(&render_live_policy(&[], &["b.test".to_string()]))
+            .unwrap();
+        assert!(refused("a.test"));
+        assert!(!refused("b.test"));
     }
 
     #[test]
