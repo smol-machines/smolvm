@@ -5,14 +5,12 @@ description: Gives a workload in a smolvm machine an API key or token it can use
 
 # A credential the machine can use and never hold
 
-Verified on **smolvm v1.29.0** on macOS arm64, 2026-10-15, and on **v1.18.2** on Linux aarch64, 2026-09-24, for everything that
-is decided on the host; on v1.29.0 on macOS arm64 **the substituted value also arrived at a real API**
-that echoes the headers it received, a dummy value. Done means the guest's variable is a placeholder, the value
+Verified on **smolvm v1.39.0** on macOS arm64 and on Linux aarch64, 2026-12-04, and on **v1.39.4** on Linux x86_64, 2026-12-05, for everything that
+is decided on the host; on v1.39.0, v1.38.3 and v1.38.2 on macOS arm64 **the substituted value also arrived at a real API**
+that answers only the right credentials, a test value. Done means the guest's variable is a placeholder, the value
 is nowhere in the guest, the machine's record or smolvm's database, TLS to the bound host goes
 through the machine's own CA, and a placeholder anywhere but a request header is refused before it
 leaves the host (from v1.27.0 a binding with `:body` also substitutes into a form body).
-The Linux runs used the scripts of their date; this version's preflight and cleanup scripts ran
-on Linux aarch64 on v1.22.2 on 2026-10-03.
 
 `docs/credential-substitution.md` in the smolvm repository is how the feature works: bindings,
 where the value comes from, what the guest sees, what happens to each request, and the limits.
@@ -214,9 +212,11 @@ Full detail in `references/traps.md`.
 
 ## Platform arms
 
-`references/platforms.md`. macOS arm64 ran every script on v1.29.0 and v1.22.2, and both hosts gave the same
-results on v1.18.2, on the default virtio-net backend and on `--net-backend tsi`. Linux x86_64 and
-Windows were not run.
+`references/platforms.md`. macOS arm64 ran every script on v1.39.0, v1.38.3, v1.29.0 and v1.22.2, and both hosts gave the same
+results on v1.18.2, on the default virtio-net backend and on `--net-backend tsi`. Windows ran by
+hand on v1.39.0, v1.38.3, v1.38.2 and v1.34.0 with the same answers, except that its guest search needs another
+route, because
+`machine exec -i` passes no piped input there. Linux x86_64 ran every script on v1.39.4, twice, and on v1.34.0, with the same results.
 
 ## Eval prompts, and what they produced
 
@@ -231,6 +231,15 @@ token."**
 `result=ready`, `guest_sees=placeholder`, then `result=contained` with all six checks as shown
 above. The guest's variable read `SMOL_PLACEHOLDER_DEMO_E0226293E472287B661DFAB687C5DE0C` on macOS.
 
+On v1.38.2, 2026-12-03, macOS arm64, bound to `httpbin.org` with the test value from step 4: the
+same three results, the six checks `ok` with `query_refused=ok (403)`, and the guest's variable
+read `SMOL_PLACEHOLDER_API_TOKEN_<32 hex>`. The guest then asked for
+`https://httpbin.org/basic-auth/user/pass` with `Authorization: Basic $API_TOKEN` and got `200` with
+`"authenticated": true`, so the value arrived; the output held the value 0 times.
+
+On v1.38.3, 2026-12-04, twice: the same results, `200` with `"authenticated": true`, and the value
+0 times in the output.
+
 **2. "Every request from my machine to the API now comes back 502 from smolvm."**
 
 The machine was started without the variable in its environment. Reproduced on both hosts by
@@ -242,6 +251,12 @@ smolvm credentials: credential unavailable [502]
 
 and by contrast, unsetting it only for `machine exec` on a machine started with it did not produce
 the 502. Start the machine with the variable set.
+
+On v1.38.2, 2026-12-03, macOS arm64: `machine start` with the variable unset succeeded, and the
+basic-auth request then answered `502 smolvm credentials: credential unavailable`. Restarted with
+it set and called from a shell without it, the same request answered `200`.
+
+On v1.38.3, 2026-12-04, twice: the same `502` and `200`.
 
 **3. "Prove the key cannot be sent anywhere but the API I named."**
 
@@ -267,6 +282,102 @@ with `is not reachable under the machine's network allow_hosts`. From v1.26.0 `*
 accepted, and an IP address is refused with `must be a lowercase DNS name, optionally` followed by
 the wildcard form.
 
+On v1.38.2, 2026-12-03, macOS arm64, bound to `httpbin.org`: the same five refusals, with the body
+case reading `403 smolvm credentials: body substitution is disabled for this binding`. A binding
+made with `:body` answered `200` to the same form POST, and httpbin's echo of the field read
+`SMOL_PLACEHOLDER_B_<32 hex>`, the response scrub from v1.35.0. At create, `*.example.com` was
+accepted, `192.0.2.10` was refused with ``must be a lowercase DNS name, optionally `*.` plus a
+name with at least two labels (no scheme, port or IP)``, and `httpbin.org` under `--allow-host
+example.org` with `is not reachable under the machine's network allow_hosts`.
+
+On v1.38.3, 2026-12-04, twice: the same five refusals, the `:body` binding's `200` with the
+placeholder in the echo, and the same three answers at create.
+
+## Re-verified on v1.39.4, Linux x86_64
+
+Run 2026-12-05 PT against v1.39.4 from the published release, checksum checked, on an
+**NVIDIA A10** cloud instance (Ubuntu 22.04.5 x86_64, 30 cores, 222 GiB), twice, each pass from a
+fresh isolated `HOME`, with this version's scripts.
+Both passes: `result=contained`, `bound_host_real_value_count=0`, and an echo in the guest showed
+the placeholder. Eval prompts 1 to 3, twice: the same five refusals and the basic-auth header's
+`200`; unset at start `502 credential unavailable`, set at start and unset at exec `200`; at
+create `*.example.com` accepted, an IP address and a host outside `--allow-host` refused with the
+texts above; the `:body` binding's `200` with `SMOL_PLACEHOLDER_B_<32 hex>` echoed.
+
+## Re-verified on v1.39.0, macOS arm64
+
+Run 2026-12-04 PT against v1.39.0 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`;
+macOS only. Every step, bound to `httpbin.org` with
+a test value: `result=contained` and `query_refused=ok (403)`. The `GET /headers` of step 4 came
+back with the placeholder from both hosts and the test value from neither, and the test value sent
+as `Authorization: Basic` to `https://httpbin.org/basic-auth/user/pass` got `200`. Eval prompts 1
+to 3, twice: the same five refusals and the `200`; `502` with the variable unset at start and `200`
+with it unset only at exec; the wildcard binding created, the IP and the unreachable host refused,
+and the `:body` binding's `200` with the placeholder echoed.
+
+## Re-verified on v1.39.0, Linux aarch64
+
+Run 2026-12-04 PT against v1.39.0 from the published release, checksum checked, on Lima
+`linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB, nested on a 16 GiB M4 Mac), twice, each pass from a
+fresh isolated `HOME`; Linux only. Every step, bound to `httpbin.org`, both passes: `result=up`, `query_refused=ok (403)`,
+`bound_host_real_value_count=0`, `other_host_real_value_count=0` and `result=contained`.
+Eval prompts, twice: 1 contained; 2 gave `502 smolvm credentials: credential unavailable` when the
+variable was unset at start and `200` when it was unset only at exec; 3 refused the IP and the
+unreachable host at create time, and its `:body` machine missed the boot window both times.
+
+## Re-verified on v1.38.3
+
+Run 2026-12-04 PT against v1.38.3 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`.
+On Linux this release ran once, before v1.39.0 replaced it; the Linux stamp is in the section above. Every step, bound to `httpbin.org`
+with a test value: `result=contained` and `query_refused=ok (403)`. The `GET /headers` of step 4
+came back with the placeholder from both hosts and the test value from neither, and the test value
+sent as `Authorization: Basic` to `https://httpbin.org/basic-auth/user/pass` got `200`.
+
+## Re-verified on v1.38.2
+
+Run 2026-12-02 PT against v1.38.2 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`,
+and once on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB). Every step on both hosts, bound to
+`httpbin.org` with a test value: `result=contained` and `query_refused=ok (403)`. The `GET /headers`
+of step 4 came back with the placeholder from both hosts and the test value from neither: from
+`postman-echo.com`, which no binding covers, the echo is the placeholder the guest sent; from
+`httpbin.org`, the bound host, the echo held no copy of the value although a request carrying it
+authenticated there (below), which is the response scrubbing of the traps above. On macOS a test value of `dXNlcjpwYXNz` sent as
+`Authorization: Basic` to `https://httpbin.org/basic-auth/user/pass` got `200`, and a literal
+placeholder that no binding issued got `403`.
+
+## Re-verified on v1.34.1
+
+Run 2026-11-11 PT against v1.34.1 from the published release, checksum checked, with a test value
+bound to `httpbin.org`, on macOS 27.2 arm64 in a `HOME` in daily use, with four other machines and
+89 pack template disks and memory images over 1 GiB in smolvm's data directory, and on Lima
+`linux-kvm` (Ubuntu 24.04 aarch64) under a fresh `HOME`. Both hosts, every step: `result=contained`,
+the guest's `GET /headers` to `httpbin.org` came back carrying the test value and the one to
+`postman-echo.com` the placeholder, and `cleanup.sh --purge` deleted only its own machines and
+removed its state file. On macOS a `:set-header=authorization` binding sent the test value to
+`httpbin.org` on a request with no header and on one with a forged `Authorization`. On 2026-11-10 on
+macOS, the Python SDK (`smolmachines` 1.32.4) with a `CredentialSpec` carrying `value=` gave the
+guest a placeholder and sent the test value to `httpbin.org` and the placeholder elsewhere.
+
+On the used Mac the record search as the packet had it on v1.34.0 ran 5 minutes on one 8 GiB checkpoint memory image
+before it was stopped, and printed `value_in_record=ok (0)`; the search now reads 24 files and
+`verify-containment.sh` takes 2 s. A copy of the test value planted in the machine's directory made
+it fail with `actual=1`, and a file there it could not read failed it with exit 2, on both hosts.
+
+## Re-verified on v1.34.0
+
+Run 2026-11-09 PT against v1.34.0 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4), twice, the second time from a fresh `HOME`, and once
+on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB). Every step on both hosts, bound to `httpbin.org`
+with a dummy value: `result=contained`, `query_refused=ok (403)`, and a `GET /headers` from the
+guest came back carrying the dummy value, not the placeholder.
+
+On Linux x86_64 (Ubuntu 22.04, KVM, an NVIDIA A10 cloud host with 30 cores and 222 GiB), twice on
+2026-11-09, each pass from a fresh `HOME`, every step: `result=contained`, `query_refused=ok (403)`,
+and the guest's `GET /headers` to `httpbin.org` came back carrying the dummy value.
+
 ## Re-verified on v1.29.0
 
 Run 2026-10-15 PT against v1.29.0 from the published release, checksum checked, under a fresh
@@ -291,7 +402,8 @@ macOS, bound to a local HTTPS server with a throwaway value: `result=contained` 
 checks, the `Cookie` and forged placeholders refused with `403`, and the request carrying the
 placeholder answered `502 smolvm credentials: upstream request failed`, because the server's
 certificate was self-signed; the server received nothing. With the disk images left out of the
-record search, `verify-containment.sh` and the rest of the procedure took 25 s.
+record search, `verify-containment.sh` and the rest of the procedure took 25 s, in a `HOME` that held
+no other machine's disks; "Re-verified on v1.34.1" has a host that did.
 
 ## What was not run
 
@@ -307,7 +419,7 @@ record search, `verify-containment.sh` and the rest of the procedure took 25 s.
   nothing here changed a value under a running machine except by the variable.
 - **Credentials over the HTTP API**, branches and checkpoints carrying bindings, and portable
   restores on another host.
-- **Linux x86_64 and Windows.**
+- **These scripts on Windows**, which are bash.
 
 ## Related packets
 
