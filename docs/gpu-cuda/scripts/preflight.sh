@@ -7,8 +7,8 @@
 
 set -uo pipefail
 
-# The Linux GPU path last ran on 1.14.6; the no-GPU answer on macOS on 1.22.2.
-case "$(uname -s)" in Linux) VERIFIED_VERSION="1.14.6" ;; *) VERIFIED_VERSION="1.22.2" ;; esac
+# The Linux GPU path last ran on 1.38.3; the no-GPU answer on macOS on 1.39.0.
+VERIFIED_VERSION="1.39.0"
 
 emit() { printf '%s=%s\n' "$1" "$2"; }
 note() { printf 'note=%s\n' "$1"; }
@@ -71,7 +71,7 @@ case "$kernel" in
     *)
         emit accel unknown
         emit accel_access unknown
-        note "this script covers macOS and Linux. CUDA was verified on Windows by hand on v1.22.2; see references/windows.md."
+        note "this script covers macOS and Linux. CUDA was verified on Windows by hand on v1.39.0, at --mem 6144; see references/windows.md."
         blocked=1
         ;;
 esac
