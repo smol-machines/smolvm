@@ -72,6 +72,44 @@ pub(crate) fn open_read_file(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Open the file at `path` to read, where other names of the same file are
+/// expected: the read-only RAM image every restore of one checkpoint shares by
+/// hard link. A second name is harmless only when nobody but root or this user
+/// could have made it, so the file's directory must belong to root or this user
+/// and be writable by neither its group nor others, and the file must belong to
+/// root or this user. Never through a link, never blocking on a FIFO.
+#[cfg(unix)]
+pub(crate) fn open_shared_read_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let (base, name) = base_and_name(path)?;
+    let (dir, _) = unix::open_dirs(base, &[], false)?;
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let trusted = |uid: u32| uid == 0 || uid == me;
+    let parent = std::fs::File::from(dir.try_clone()?).metadata()?;
+    if !trusted(parent.uid()) || parent.mode() & 0o022 != 0 {
+        return Err(std::io::Error::other(
+            "a shared file in a directory others may write",
+        ));
+    }
+    let file = std::fs::File::from(unix::open_at(
+        &dir,
+        name,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    )?);
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if !trusted(meta.uid()) {
+        return Err(std::io::Error::other(
+            "a shared file owned by neither this user nor root",
+        ));
+    }
+    Ok(file)
+}
+
 #[cfg(not(unix))]
 pub(crate) fn open_read_file(path: &Path) -> std::io::Result<std::fs::File> {
     let (base, name) = base_and_name(path)?;
@@ -1261,6 +1299,38 @@ mod tests {
         let lock = dir.path().join("egress-update.lock");
         std::os::unix::fs::symlink(&victim, &lock).unwrap();
         assert!(lock_file(&lock).is_err());
+    }
+
+    /// A file every restore links (a shared RAM image) is read with its other
+    /// names, but only from a directory nobody else may write; the ordinary
+    /// open still refuses it.
+    #[test]
+    fn a_shared_file_with_other_names_is_read_only_from_a_trusted_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let image = dir.path().join("memory.bin");
+        std::fs::write(&image, b"ram").unwrap();
+        std::fs::hard_link(&image, dir.path().join("restored-machine-link")).unwrap();
+
+        let mut read = String::new();
+        std::io::Read::read_to_string(&mut open_shared_read_file(&image).unwrap(), &mut read)
+            .unwrap();
+        assert_eq!(read, "ram");
+        assert!(
+            open_read_file(&image).is_err(),
+            "the strict open keeps refusing it"
+        );
+
+        // Others may add names here: a second name could be anyone's.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(open_shared_read_file(&image).is_err());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Never through a link at the name.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&image, &link).unwrap();
+        assert!(open_shared_read_file(&link).is_err());
     }
 
     /// Nothing is read through a link, on the way or at the file's name; a

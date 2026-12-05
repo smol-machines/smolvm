@@ -351,8 +351,11 @@ fn link_readonly_memory(
         return Ok(false);
     }
     // Checked through the opened file, never a link at the name, and the link
-    // made below must turn out to be this very file.
-    let checked = crate::nofollow::open_read_file(source)?;
+    // made below must turn out to be this very file. Each restore of the
+    // checkpoint links this same image, so it has a name for every machine
+    // restored from it that still lives: only the directory decides who could
+    // have named it.
+    let checked = crate::nofollow::open_shared_read_file(source)?;
     let metadata = checked.metadata()?;
     if !metadata.is_file() || metadata.len() != asset.size {
         return Err(Error::agent(
