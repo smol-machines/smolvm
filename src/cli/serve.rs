@@ -333,6 +333,21 @@ impl ServeStartCmd {
             tracing::info!("verbose logging enabled");
         }
 
+        // The server holds descriptors for every machine it runs (agent and
+        // control sockets, disk images, checkpoint files mid-capture), so a
+        // branch or restore burst can pass the 1024 a service manager gives by
+        // default: past it the server cannot open a machine's socket, finds the
+        // machine unreachable, and reports it stopped while its VM still runs.
+        // Raise the soft limit to the hard limit before anything is opened.
+        match smolvm::process::raise_nofile_limit() {
+            Some(limit) if limit < 65536 => tracing::warn!(
+                open_files = limit,
+                "open-file limit stays low; raise the service's hard limit (LimitNOFILE)"
+            ),
+            Some(limit) => tracing::info!(open_files = limit, "open-file limit"),
+            None => {}
+        }
+
         // A node admitting branches for a control plane: on a large host, keep
         // the host reserve and charge each child for its growth (local CLI use
         // and small hosts keep the old, looser defaults).
