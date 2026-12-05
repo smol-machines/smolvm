@@ -512,6 +512,12 @@ current directory. `./NAME:/path` is always a host directory.
   namespace is refused) and `--key-dir DIR` (each namespace's volumes are
   encrypted with a key of its own, made at its first volume; a volume copied
   into another namespace cannot be read there).
+  With more than one host on a store, also set `--key-command PATH`: a program
+  that, run with a namespace, prints its key as 64 hexadecimal characters from
+  a store of secrets every host reads. A host then makes no key of its own and
+  the key directory only keeps what the program gave. Without it the key is
+  made on, and kept only on, the first host to see the namespace: no other
+  host can open its volumes, and that host's disk is the only way to them.
 - Other flags: `--volume-daemon DIR` (the engine's directory),
   `--volume-data-key-file PATH` (encrypt what the volume stores),
   `--volume-iops-cap N`, `--volume-mbps-cap N`.
