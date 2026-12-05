@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERIFIED_VERSION="1.29.0"
+VERIFIED_VERSION="1.39.0"
 
 emit() { printf '%s=%s\n' "$1" "$2"; }
 
@@ -109,7 +109,7 @@ case "$kernel" in
         emit accel_access unknown
         blocked=1
         emit restart_after_stop unknown
-        note "this script covers macOS and Linux. On Windows a stopped machine starts again, on v1.14.6 and v1.22.2, and through v1.22.2 the WHP device budget caps you at four -v mounts, three when a port is published. See references/windows.md."
+        note "this script covers macOS and Linux. On Windows a stopped machine starts again, from v1.14.6 to v1.39.0, and through v1.22.2 the WHP device budget caps you at four -v mounts, three when a port is published. See references/windows.md."
         ;;
 esac
 
