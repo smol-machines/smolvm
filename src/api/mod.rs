@@ -586,7 +586,11 @@ pub fn create_router(state: Arc<ApiState>, cors_origins: Vec<String>) -> Router 
     // handlers::volumes.
     let volume_routes = Router::new()
         .route("/", post(handlers::volumes::provision_volume))
-        .route("/{id}", delete(handlers::volumes::deprovision_volume));
+        .route("/{id}", delete(handlers::volumes::deprovision_volume))
+        .route(
+            "/named/{name}",
+            delete(handlers::volumes::delete_named_volume),
+        );
 
     // Fused rollout handlers own their deadlines so cancelled clients abort the
     // backend HTTP request instead of inheriting the generic lifecycle timeout.

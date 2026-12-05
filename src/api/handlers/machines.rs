@@ -3265,7 +3265,7 @@ async fn create_machine_to_end(
                 volume: crate::mighty_volume::StorageVolume::new(
                     &stored,
                     Some(&crate::mighty_volume::default_daemon_dir()),
-                    None,
+                    volume.size_gb,
                 )?
                 .with_attach_flags(key.as_deref(), None, None)?,
                 target: volume.target,
@@ -3472,6 +3472,20 @@ async fn create_machine_to_end(
         crate::mighty_volume::record_mounts(&vm_data_dir(&name), &volume_mounts)
             .map_err(|e| ApiError::internal(format!("recording the machine's volumes: {e}")))?;
     }
+    // A pack of a machine that mounted volumes names a copy of each: this
+    // machine gets a clone of every one. (A checkpoint's volumes are given
+    // where the checkpoint is installed, below.)
+    #[cfg(unix)]
+    if let Some(manifest) = manifest.as_ref().filter(|m| m.checkpoint.is_none()) {
+        let dir = vm_data_dir(&name);
+        let (machine, volumes) = (name.clone(), manifest.volumes.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::mighty_volume::clone_for_restore(&dir, &machine, &volumes)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("task error: {e}")))?
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    }
 
     if manifest_checkpoint.is_some() {
         crate::portable_checkpoint::log_phase(&name, "api_restore_prepare", &mut checkpoint_phase);
@@ -3626,8 +3640,19 @@ async fn create_machine_to_end(
                     crate::portable_checkpoint::discard_transport_pack(&vm_data_dir(
                         &name_for_checkpoint,
                     ))
-                })
-                .map_err(|error| ApiError::BadRequest(error.to_string()));
+                });
+                // The volumes the checkpoint names: a clone of each at its
+                // snapshot, or, for a pause carried here from another host,
+                // the machine's own volumes taken as they are.
+                #[cfg(unix)]
+                let installed = installed.and_then(|()| {
+                    crate::mighty_volume::clone_for_restore(
+                        &vm_data_dir(&name_for_checkpoint),
+                        &name_for_checkpoint,
+                        &checkpoint.volumes,
+                    )
+                });
+                let installed = installed.map_err(|error| ApiError::BadRequest(error.to_string()));
                 deferred.start();
                 installed
             })

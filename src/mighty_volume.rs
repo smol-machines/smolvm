@@ -453,6 +453,23 @@ fn namespace_key(dir: &Path, namespace: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Delete the volume `name` of `namespace` from the store. Its name goes at
+/// once and the collector removes what nothing else needs; a volume that is
+/// attached on this host is refused, and one that does not exist is no error.
+pub fn delete_named(namespace: Option<&str>, name: &str) -> Result<()> {
+    let (stored, _) = in_namespace(namespace, name)?;
+    let volume = StorageVolume::new(&stored, Some(&default_daemon_dir()), None)?;
+    ensure_daemon(&volume.daemon_dir)?;
+    let reply = volume.command(&format!("delete {stored}"))?;
+    if reply.starts_with("ok") {
+        return Ok(());
+    }
+    Err(Error::agent(
+        "storage volume",
+        format!("deleting volume '{stored}': {reply}"),
+    ))
+}
+
 /// The key file a stored volume name's namespace has on this host, if the
 /// name is in a namespace that has one: for a volume named by a checkpoint or
 /// a pack, which says the stored name and not how it was given.
@@ -1182,9 +1199,30 @@ pub fn snapshot_for_checkpoint(
             target: mount.target,
             read_only: mount.read_only,
             filesystem: mount.volume.filesystem.name().to_string(),
+            moves: false,
         });
     }
     Ok(volumes)
+}
+
+/// The volumes of a machine being paused, for its pause artifact: each by
+/// name, to be taken by whoever resumes the machine. Nothing is copied. On
+/// this host the resume holds each to how the pause left it
+/// ([`attach_as_left`]); on another host the artifact is all there is, and
+/// the volume is taken there as a stopped machine's would be: refused while
+/// anything still has it.
+pub fn of_paused(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVolume>> {
+    Ok(recorded_mounts(vm_dir)?
+        .into_iter()
+        .map(|mount| smolvm_pack::format::CheckpointVolume {
+            name: mount.volume.name.clone(),
+            snapshot: String::new(),
+            target: mount.target,
+            read_only: mount.read_only,
+            filesystem: mount.volume.filesystem.name().to_string(),
+            moves: true,
+        })
+        .collect())
 }
 
 /// Give the machine restored into `vm_dir` a clone of each volume its
@@ -1200,6 +1238,29 @@ pub fn clone_for_restore(
         return Ok(());
     }
     let daemon_dir = default_daemon_dir();
+    // A pause's volumes are the machine's own, taken as they are.
+    let moved = volumes
+        .iter()
+        .filter(|volume| volume.moves)
+        .map(|volume| {
+            Ok(Mount {
+                volume: StorageVolume::new(&volume.name, Some(&daemon_dir), None)?
+                    .with_attach_flags(key_of_stored(&volume.name).as_deref(), None, None)?
+                    .with_filesystem(volume.filesystem.parse()?),
+                target: volume.target.clone(),
+                read_only: volume.read_only,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !moved.is_empty() {
+        if moved.len() != volumes.len() {
+            return Err(Error::agent(
+                "restore checkpoint",
+                "an artifact names both volumes to take and volumes to clone".to_string(),
+            ));
+        }
+        return record_mounts(vm_dir, &moved);
+    }
     let sources = volumes
         .iter()
         .map(|volume| {
@@ -1271,6 +1332,7 @@ pub fn copy_for_pack(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::Checkpoin
             target: mount.target,
             read_only: mount.read_only,
             filesystem: mount.volume.filesystem.name().to_string(),
+            moves: false,
         });
     }
     Ok(volumes)

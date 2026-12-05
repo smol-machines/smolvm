@@ -1170,6 +1170,12 @@ pub struct NamedVolumeSpec {
     /// Mount it read-only.
     #[serde(default)]
     pub read_only: bool,
+    /// The size to make the volume if it does not exist, in GiB: what the
+    /// machine sees and so the most it can fill. Only what is written is
+    /// stored. Left out, the store's large default. A volume that exists
+    /// keeps its size.
+    #[serde(default)]
+    pub size_gb: Option<u64>,
 }
 
 /// Request to create a new machine.
