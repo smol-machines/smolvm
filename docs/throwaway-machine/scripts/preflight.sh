@@ -12,7 +12,7 @@
 
 set -uo pipefail
 
-VERIFIED_VERSION="1.23.0"
+VERIFIED_VERSION="1.39.0"
 
 # v1.20.2 fixed both issues this packet was built around (#1467): a cached run
 # with a mount boots on macOS (#1192), and a cached run's VM ends with its CLI
@@ -136,7 +136,7 @@ case "$kernel" in
         emit accel_access unknown
         emit offline_shape unavailable
         blocked=1
-        note "this script covers macOS and Linux. On Windows the --oci-cache bake did not complete on v1.22.2, so the offline shape is unavailable there too; see references/windows.md."
+        note "this script covers macOS and Linux. On Windows the --oci-cache bake produced no cache through v1.38.3; from v1.39.0 it does and the offline shape ran there by hand; see references/windows.md."
         ;;
 esac
 
