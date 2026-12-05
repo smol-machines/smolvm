@@ -34,8 +34,8 @@ curl -sSL https://smolmachines.com/install.sh | bash -s -- --version 1.23.0
 ```
 
 On Windows `HOME` does not move smolvm's state. `SMOLVM_DATA_DIR=<root>` moved it to
-`<root>\AppData\Local\smolvm` on v1.38.2, the one release that ran it there; `--state-dir`, which
-sets the same variable, was not run there. Otherwise it stays in `%LOCALAPPDATA%\smolvm`. See
+`<root>\AppData\Local\smolvm` from v1.38.2 to v1.39.0, the releases that ran it there, and
+`--state-dir <root>` did the same on v1.38.3 and v1.39.0. Otherwise it stays in `%LOCALAPPDATA%\smolvm`. See
 `references/windows.md`.
 
 ## Upgrade

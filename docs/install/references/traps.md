@@ -113,7 +113,12 @@ seconds`. Three default-size starts in a row did right after the CUDA probe on 2
 first boot after the Vulkan line of `gpu.md` did on 2026-12-03; and once the coding-agent
 packet's ten-minute first starts had run, 4096 MiB boots failed this way six times in seven, that
 packet's restarts and branch sources among them, while 1024 booted in 2 s and 2048 in 21 s.
-`--mem 2048` is the size that held throughout.
+`--mem 2048` is the size that held throughout. On v1.39.0 on the same Lima, 2026-12-04, after a
+day of runs with the Mac holding 6 to 9 GiB in swap, the default-size and 4096 MiB boots of two
+passes missed the window in all but one attempt (the bake, the image seed helper, the pack
+exporter, default-size machines and the coding agent's starts), and 1024 and 2048 MiB boots
+mostly held. The same default-size boots had passed on v1.38.3 that afternoon, before the
+coding-agent packet ran.
 
 ## `TOOMANYREQUESTS` from `crane manifest`
 
@@ -193,3 +198,9 @@ so the stripping is harmless and tells you nothing about a library problem.
   it still fails as `-22`, measured on v1.29.0, most likely because `control.sock` in the same
   directory is two bytes longer and is not checked. Keep `agent.sock` at 101 bytes or less; the
   preflight's `socket_path_status` check is unchanged.
+- **2026-12-02, v1.38.2 run.** On macOS 27.2 arm64, with a state root (`SMOLVM_DATA_DIR`) that
+  puts the agent socket path at 207 bytes, a VM booted, where the preflight then in use said
+  `socket_path_status=too_long` and `result=blocked` for a `HOME` that deep; it now blocks only a
+  binary older than v1.35.4 (#2234) and says `aliased` otherwise. `machine run --network` under
+  that root failed with `failed to lease a subnet on network '<name>': path must be shorter than
+  SUN_LEN`, and ran under a short one.
