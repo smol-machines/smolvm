@@ -491,8 +491,11 @@ current directory. `./NAME:/path` is always a host directory.
   are snapshotted when it is frozen and each branch gets a clone of its own,
   which is deleted with the branch. A branch of a source that keeps running
   is refused.
-- **Not available yet for machines with volumes:** checkpointing and packing
-  are refused by name.
+- **Checkpoint and restore.** A checkpoint snapshots each volume at the same
+  instant as the machine's memory and records the snapshot; the volume's data
+  stays in the store. A machine restored from it gets a clone of each volume,
+  deleted with that machine. The restoring host must be set to the same store.
+- **Not available yet for machines with volumes:** packing is refused by name.
 - **As root with a uid per machine** (`smolvm serve` on a worker) the engine
   has to serve block devices (`mighty node --ublk`); a volume served over the
   engine's socket is refused there, because the machine's uid cannot reach it.
