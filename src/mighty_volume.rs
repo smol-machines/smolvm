@@ -933,6 +933,136 @@ pub fn hand_device_to(vm_dir: &Path, uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Where a frozen source's record of the snapshot its branches clone is kept.
+fn branch_snapshot_file(vm_dir: &Path) -> PathBuf {
+    records_dir(vm_dir).join("branch-snapshot")
+}
+
+/// Where a machine's record of the volumes cloned for it is kept.
+fn owned_file(vm_dir: &Path) -> PathBuf {
+    records_dir(vm_dir).join("owned")
+}
+
+/// Snapshot each volume of a source just frozen for its branches. The source
+/// writes nothing from here on, so the snapshot is its volumes as the capture
+/// of its memory knows them; a snapshot waits for what the volume has not
+/// yet sent to the store.
+pub fn snapshot_for_branches(source_dir: &Path) -> Result<()> {
+    let mounts = recorded_mounts(source_dir)?;
+    if mounts.is_empty() {
+        return Ok(());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or_default();
+    let snapshot = format!("branch-{nanos:x}");
+    for mount in &mounts {
+        let reply = mount
+            .volume
+            .command(&format!("snapshot {} {snapshot}", mount.volume.name))?;
+        if !reply.starts_with("ok") {
+            return Err(Error::agent(
+                "branching",
+                format!("snapshotting volume '{}': {reply}", mount.volume.name),
+            ));
+        }
+    }
+    std::fs::write(branch_snapshot_file(source_dir), &snapshot)?;
+    Ok(())
+}
+
+/// Give the branch in `clone_dir` a clone of each volume its source mounts,
+/// at the snapshot taken when the source was frozen, mounted where the source
+/// has it. A clone copies nothing: it shares what the snapshot holds and
+/// keeps what the branch writes. The clones are the branch's own and are
+/// deleted with it.
+pub fn clone_for_branch(source_dir: &Path, clone_dir: &Path, clone: &str) -> Result<()> {
+    let mounts = recorded_mounts(source_dir)?;
+    if mounts.is_empty() {
+        return Ok(());
+    }
+    let fail = |what: String| Error::agent("branching", what);
+    let snapshot = std::fs::read_to_string(branch_snapshot_file(source_dir)).map_err(|_| {
+        fail("the source's volumes were not snapshotted when it was frozen".to_string())
+    })?;
+    let settings = crate::settings::SmolSettings::load().unwrap_or_default();
+    let store = settings
+        .volumes
+        .store
+        .clone()
+        .ok_or_else(|| fail("no volume store is set on this host".to_string()))?;
+    let environment = store_environment(&store)?;
+    let engine = engine_binary(&settings)?;
+    let mut cloned = Vec::new();
+    let mut owned = Vec::new();
+    for mount in mounts {
+        let name = format!("{}.{clone}", mount.volume.name);
+        let mut volume =
+            StorageVolume::new(&name, Some(&mount.volume.daemon_dir), mount.volume.size_gib)?
+                .with_filesystem(mount.volume.filesystem);
+        volume.attach_flags = mount.volume.attach_flags.clone();
+        let output = std::process::Command::new(&engine)
+            .arg("clone")
+            .arg("--from")
+            .arg(format!("{}@{}", mount.volume.name, snapshot.trim()))
+            .arg("--to")
+            .arg(&name)
+            .envs(
+                environment
+                    .iter()
+                    .map(|(key, value)| (*key, value.as_str())),
+            )
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| fail(format!("running {}: {e}", engine.display())))?;
+        if !output.status.success() {
+            return Err(fail(format!(
+                "cloning volume '{}' for '{clone}': {}",
+                mount.volume.name,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        owned.push(name);
+        cloned.push(Mount {
+            volume,
+            target: mount.target,
+            read_only: mount.read_only,
+        });
+        // Recorded as each is made: a branch that fails halfway is deleted
+        // with the clones it got.
+        std::fs::write(owned_file_made(clone_dir)?, owned.join("\n"))?;
+    }
+    record_mounts(clone_dir, &cloned)
+}
+
+fn owned_file_made(vm_dir: &Path) -> Result<PathBuf> {
+    ensure_records_dir(vm_dir)?;
+    Ok(owned_file(vm_dir))
+}
+
+/// The machine is being deleted: delete the volumes that were cloned for it.
+/// They are released by now. Best-effort: a volume left behind costs what it
+/// alone holds, and the collector removes what nothing names.
+pub fn delete_owned(vm_dir: &Path) {
+    let Ok(names) = std::fs::read_to_string(owned_file(vm_dir)) else {
+        return;
+    };
+    let mounts = recorded_mounts(vm_dir).unwrap_or_default();
+    for name in names.lines().filter(|name| !name.is_empty()) {
+        let Some(mount) = mounts.iter().find(|mount| mount.volume.name == name) else {
+            continue;
+        };
+        match mount.volume.command(&format!("delete {name}")) {
+            Ok(reply) if reply.starts_with("ok") => {}
+            Ok(reply) => tracing::warn!(volume = name, %reply, "a branch's volume was not deleted"),
+            Err(error) => {
+                tracing::warn!(volume = name, %error, "a branch's volume was not deleted")
+            }
+        }
+    }
+}
+
 /// The machine is gone: forget which volumes its disks were on.
 pub fn forget(vm_dir: &Path) {
     let dir = records_dir(vm_dir);
