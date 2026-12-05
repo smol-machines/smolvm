@@ -604,6 +604,12 @@ pub struct CheckpointVolume {
     pub read_only: bool,
     /// The filesystem it was to be given if blank.
     pub filesystem: String,
+    /// The machine made from this artifact takes the volume itself and gets no
+    /// clone of it: the artifact is a pause, the paused machine released the
+    /// volume when it stopped, and whoever resumes it (here or on another
+    /// host of the same store) goes on with that same volume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moves: bool,
 }
 
 /// Compatibility and payload metadata for a portable live checkpoint.

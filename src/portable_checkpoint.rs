@@ -2874,10 +2874,11 @@ fn capture_with_completion(
     )?;
     // Its volumes too, at this same boundary: a snapshot of each, which waits
     // for what the volume has not yet sent to its store. A pause takes none:
-    // the machine stops and its volumes stay as they are.
+    // the machine stops and its volumes stay as they are, and the artifact
+    // names them for whoever resumes it, here or on another host.
     #[cfg(unix)]
     let checkpoint_volumes = if stop_after_capture {
-        Vec::new()
+        crate::mighty_volume::of_paused(&crate::agent::vm_data_dir(name))?
     } else {
         crate::mighty_volume::snapshot_for_checkpoint(&crate::agent::vm_data_dir(name))?
     };
