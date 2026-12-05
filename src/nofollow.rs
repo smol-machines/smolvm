@@ -77,8 +77,9 @@ pub(crate) fn open_read_file(path: &Path) -> std::io::Result<std::fs::File> {
 /// hard link. A second name is harmless only when nobody but root or this user
 /// could have made it, so the file's directory must belong to root or this user
 /// and be writable by neither its group nor others, and the file must belong to
-/// root or this user. Never through a link, never blocking on a FIFO.
-#[cfg(unix)]
+/// root or this user. Never through a link, never blocking on a FIFO. Only the
+/// Linux restore shares a RAM image this way.
+#[cfg(all(unix, any(target_os = "linux", test)))]
 pub(crate) fn open_shared_read_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::MetadataExt;
     let (base, name) = base_and_name(path)?;
