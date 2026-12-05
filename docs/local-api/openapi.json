@@ -7856,6 +7856,15 @@
             "type": "boolean",
             "description": "Mount it read-only."
           },
+          "sizeGb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The size to make the volume if it does not exist, in GiB: what the\nmachine sees and so the most it can fill. Only what is written is\nstored. Left out, the store's large default. A volume that exists\nkeeps its size.",
+            "minimum": 0
+          },
           "target": {
             "type": "string",
             "description": "Where the machine mounts it.",

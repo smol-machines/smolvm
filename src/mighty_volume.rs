@@ -453,6 +453,23 @@ fn namespace_key(dir: &Path, namespace: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Delete the volume `name` of `namespace` from the store. Its name goes at
+/// once and the collector removes what nothing else needs; a volume that is
+/// attached on this host is refused, and one that does not exist is no error.
+pub fn delete_named(namespace: Option<&str>, name: &str) -> Result<()> {
+    let (stored, _) = in_namespace(namespace, name)?;
+    let volume = StorageVolume::new(&stored, Some(&default_daemon_dir()), None)?;
+    ensure_daemon(&volume.daemon_dir)?;
+    let reply = volume.command(&format!("delete {stored}"))?;
+    if reply.starts_with("ok") {
+        return Ok(());
+    }
+    Err(Error::agent(
+        "storage volume",
+        format!("deleting volume '{stored}': {reply}"),
+    ))
+}
+
 /// The key file a stored volume name's namespace has on this host, if the
 /// name is in a namespace that has one: for a volume named by a checkpoint or
 /// a pack, which says the stored name and not how it was given.

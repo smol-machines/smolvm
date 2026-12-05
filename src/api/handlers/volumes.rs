@@ -205,3 +205,43 @@ mod tests {
         assert_eq!(canonical_volume_path_str(p), p.to_string_lossy());
     }
 }
+
+/// Which namespace a named volume is in.
+#[derive(Debug, serde::Deserialize)]
+pub struct NamedVolumeQuery {
+    /// The tenant's namespace, as on the create that mounted the volume.
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+/// Delete a named volume from the host's volume store: its name goes now, and
+/// the store's collector removes what no other volume needs. A volume a
+/// machine on this host has attached is refused (409); one that does not
+/// exist is not an error, so a caller may ask again.
+pub async fn delete_named_volume(
+    Path(name): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<NamedVolumeQuery>,
+) -> Result<StatusCode, ApiError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (name, query);
+        Err(ApiError::BadRequest(
+            "named volumes need a Linux host".into(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let deleted = tokio::task::spawn_blocking(move || {
+            crate::mighty_volume::delete_named(query.namespace.as_deref(), &name)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("task error: {e}")))?;
+        match deleted {
+            Ok(()) => Ok(StatusCode::NO_CONTENT),
+            Err(error) if error.to_string().contains("is attached") => {
+                Err(ApiError::Conflict(error.to_string()))
+            }
+            Err(error) => Err(ApiError::BadRequest(error.to_string())),
+        }
+    }
+}

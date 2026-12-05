@@ -3265,7 +3265,7 @@ async fn create_machine_to_end(
                 volume: crate::mighty_volume::StorageVolume::new(
                     &stored,
                     Some(&crate::mighty_volume::default_daemon_dir()),
-                    None,
+                    volume.size_gb,
                 )?
                 .with_attach_flags(key.as_deref(), None, None)?,
                 target: volume.target,
