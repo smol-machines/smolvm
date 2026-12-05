@@ -6334,9 +6334,10 @@ pub(crate) fn prepare_paused_export(vm_data: &Path, artifact: &Path) -> Result<P
     // host: it has to carry that RAM, or what arrives elsewhere can never be
     // resumed. (For one release it did not, and the export of every paused
     // machine was 27 MiB of everything but its memory.)
-    let manifest = smolvm_pack::packer::read_manifest_from_sidecar(artifact)
-        .map_err(|error| Error::agent("read paused checkpoint", error.to_string()))?;
-    let kept_source = match manifest.checkpoint.as_ref() {
+    // An artifact whose manifest cannot be read here is handed on as it is,
+    // as before: building the export reads it again and says why.
+    let manifest = smolvm_pack::packer::read_manifest_from_sidecar(artifact).ok();
+    let kept_source = match manifest.as_ref().and_then(|m| m.checkpoint.as_ref()) {
         Some(checkpoint) if checkpoint.memory_kept_beside => Some(
             kept_resume_inputs(vm_data, artifact, checkpoint)
                 .map(|dir| dir.join(&checkpoint.memory.path))
