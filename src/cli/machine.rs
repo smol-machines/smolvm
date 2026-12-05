@@ -155,9 +155,17 @@ fn resolve_egress_flags(
     mut allow_cidr: Vec<String>,
     allow_host: Vec<String>,
     allow_host_pattern: Vec<String>,
+    deny_all_hosts: bool,
     outbound_localhost_only: bool,
     net: bool,
 ) -> smolvm::Result<CliEgress> {
+    if deny_all_hosts && (!allow_host.is_empty() || !allow_host_pattern.is_empty()) {
+        return Err(smolvm::Error::config(
+            "--deny-all-hosts",
+            "cannot combine --deny-all-hosts with --allow-host or --allow-host-pattern",
+        ));
+    }
+
     // Resolve hostnames to CIDRs — fail hard on resolution errors
     let mut host_cidrs = Vec::new();
     for host in &allow_host {
@@ -171,8 +179,11 @@ fn resolve_egress_flags(
         allow_cidr.push("127.0.0.0/8".to_string());
         allow_cidr.push("::1/128".to_string());
     }
-    let net =
-        net || !allow_cidr.is_empty() || !allow_host.is_empty() || !allow_host_pattern.is_empty();
+    let net = net
+        || !allow_cidr.is_empty()
+        || !allow_host.is_empty()
+        || !allow_host_pattern.is_empty()
+        || deny_all_hosts;
 
     // Bare stored names retain their legacy apex-and-subdomains meaning.
     let mut hosts = allow_host;
@@ -182,7 +193,13 @@ fn resolve_egress_flags(
                 .map_err(|e| smolvm::Error::config("--allow-host-pattern", e))?,
         );
     }
-    let dns_filter_hosts = if hosts.is_empty() { None } else { Some(hosts) };
+    let dns_filter_hosts = if deny_all_hosts {
+        Some(Vec::new())
+    } else if hosts.is_empty() {
+        None
+    } else {
+        Some(hosts)
+    };
 
     Ok(CliEgress {
         allow_cidrs: allow_cidr,
@@ -688,7 +705,7 @@ pub struct RunCmd {
     #[arg(
         long,
         value_name = "PATH",
-        conflicts_with_all = ["image", "smolfile", "detach", "name", "gpu", "gpu_vram_mib", "oci_platform", "allow_cidr", "deny_cidr", "allow_udp", "allow_host", "allow_host_pattern", "outbound_localhost_only", "secret_env", "secret_file", "secret_keychain",
+        conflicts_with_all = ["image", "smolfile", "detach", "name", "gpu", "gpu_vram_mib", "oci_platform", "allow_cidr", "deny_cidr", "allow_udp", "allow_host", "allow_host_pattern", "deny_all_hosts", "outbound_localhost_only", "secret_env", "secret_file", "secret_keychain",
             // The one-shot pack runner has no way to apply these, so they are
             // refused by name rather than dropped; `machine create --from`
             // takes every one of them.
@@ -842,6 +859,15 @@ pub struct RunCmd {
         help_heading = "Network"
     )]
     pub allow_host_pattern: Vec<String>,
+
+    /// Deny all DNS hostname lookups (except internal gateway/network names);
+    /// implies --net.
+    #[arg(
+        long = "deny-all-hosts",
+        conflicts_with_all = ["allow_host", "allow_host_pattern"],
+        help_heading = "Network"
+    )]
+    pub deny_all_hosts: bool,
 
     /// Pass this host's proxy into the workload: HTTPS_PROXY/HTTP_PROXY/
     /// ALL_PROXY/NO_PROXY from the environment, or on macOS the system proxy.
@@ -1535,13 +1561,17 @@ fn ensure_init_layer(
             create.push("--allow-cidr".into());
             create.push(c.clone());
         }
-        for h in params.dns_filter_hosts.iter().flatten() {
-            if h.starts_with('=') || h.starts_with("*.") {
-                create.push("--allow-host-pattern".into());
-                create.push(h.strip_prefix('=').unwrap_or(h).to_string());
-            } else {
-                create.push("--allow-host".into());
-                create.push(h.clone());
+        if params.dns_filter_hosts.as_deref() == Some(&[]) {
+            create.push("--deny-all-hosts".into());
+        } else {
+            for h in params.dns_filter_hosts.iter().flatten() {
+                if h.starts_with('=') || h.starts_with("*.") {
+                    create.push("--allow-host-pattern".into());
+                    create.push(h.strip_prefix('=').unwrap_or(h).to_string());
+                } else {
+                    create.push("--allow-host".into());
+                    create.push(h.clone());
+                }
             }
         }
         // Init runs the image's own code as root, so it gets the run's
@@ -1790,6 +1820,7 @@ impl RunCmd {
             self.allow_cidr,
             self.allow_host,
             self.allow_host_pattern,
+            self.deny_all_hosts,
             self.outbound_localhost_only,
             self.net || self.allow_host_loopback,
         )?;
@@ -1843,14 +1874,18 @@ impl RunCmd {
             smolvm::util::enable_cuda_auto_graph_env_specs(&mut params.env);
             params.cuda = true;
         }
-        params.dns_filter_hosts = match (params.dns_filter_hosts.take(), cli_dns_filter_hosts) {
-            (Some(mut from_smolfile), Some(mut from_cli)) => {
-                from_smolfile.append(&mut from_cli);
-                Some(from_smolfile)
-            }
-            (Some(from_smolfile), None) => Some(from_smolfile),
-            (None, some) => some,
-        };
+        if self.deny_all_hosts {
+            params.dns_filter_hosts = Some(Vec::new());
+        } else {
+            params.dns_filter_hosts = match (params.dns_filter_hosts.take(), cli_dns_filter_hosts) {
+                (Some(mut from_smolfile), Some(mut from_cli)) => {
+                    from_smolfile.append(&mut from_cli);
+                    Some(from_smolfile)
+                }
+                (Some(from_smolfile), None) => Some(from_smolfile),
+                (None, some) => some,
+            };
+        }
         merge_cli_credentials(&mut params, &self.credential)?;
         // Checked now: an ephemeral machine boots before its spec is resolved.
         params.extra_ca_roots = crate::cli::host_network::join_extra_ca_roots([
@@ -3186,6 +3221,7 @@ mod tests {
             vec!["api.example.com".into(), "*.example.com".into()],
             false,
             false,
+            false,
         )
         .unwrap();
         assert!(egress.allow_cidrs.is_empty());
@@ -3197,13 +3233,99 @@ mod tests {
         );
     }
 
+    #[test]
+    fn deny_all_hosts_flag_sets_empty_dns_filter_and_implies_net() {
+        let egress =
+            super::resolve_egress_flags(vec![], vec![], vec![], true, false, false).unwrap();
+        assert!(egress.net);
+        assert!(egress.allow_cidrs.is_empty());
+        assert_eq!(egress.dns_filter_hosts, Some(vec![]));
+
+        assert!(super::resolve_egress_flags(
+            vec![],
+            vec!["198.51.100.7".into()],
+            vec![],
+            true,
+            false,
+            false,
+        )
+        .is_err());
+        assert!(super::resolve_egress_flags(
+            vec![],
+            vec![],
+            vec!["api.example.com".into()],
+            true,
+            false,
+            false,
+        )
+        .is_err());
+
+        // CLI parser accepts --deny-all-hosts on run, create, and update, and
+        // rejects conflicting flags.
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Harness {
+            #[command(subcommand)]
+            cmd: super::MachineCmd,
+        }
+        let parse = |argv: &[&str]| Harness::try_parse_from(argv).map(|h| h.cmd);
+        assert!(parse(&["machine", "run", "--deny-all-hosts", "--image", "alpine"]).is_ok());
+        assert!(parse(&[
+            "machine",
+            "run",
+            "--deny-all-hosts",
+            "--allow-host-pattern",
+            "api.example.com",
+            "--image",
+            "alpine"
+        ])
+        .is_err());
+        assert!(parse(&["machine", "create", "--name", "m", "--deny-all-hosts"]).is_ok());
+        assert!(parse(&[
+            "machine",
+            "create",
+            "--name",
+            "m",
+            "--deny-all-hosts",
+            "--allow-host",
+            "example.com"
+        ])
+        .is_err());
+        assert!(parse(&["machine", "update", "--name", "m", "--deny-all-hosts"]).is_ok());
+        assert!(parse(&[
+            "machine",
+            "update",
+            "--name",
+            "m",
+            "--deny-all-hosts",
+            "--no-net"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "machine",
+            "update",
+            "--name",
+            "m",
+            "--deny-all-hosts",
+            "--remove-allow-host",
+            "example.com"
+        ])
+        .is_err());
+    }
+
     // #2487: what an --allow-host name resolves to is for the launch, never a
     // stored CIDR, or removing the name would leave its addresses allowed.
     #[test]
     fn allow_host_addresses_are_kept_apart_from_the_stored_cidrs() {
-        let egress =
-            super::resolve_egress_flags(vec![], vec!["198.51.100.7".into()], vec![], false, false)
-                .unwrap();
+        let egress = super::resolve_egress_flags(
+            vec![],
+            vec!["198.51.100.7".into()],
+            vec![],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
         assert!(egress.allow_cidrs.is_empty());
         assert!(!egress.host_cidrs.is_empty());
         assert!(egress.net, "--allow-host implies --net");
@@ -3213,6 +3335,7 @@ mod tests {
             vec!["192.0.2.0/24".into()],
             vec!["198.51.100.7".into()],
             vec![],
+            false,
             false,
             false,
         )
@@ -3225,16 +3348,27 @@ mod tests {
     // CIDR (DNS rebinding to host loopback); --allow-cidr is the way to it.
     #[test]
     fn an_allowed_host_that_resolves_only_to_loopback_is_refused() {
-        let Err(error) =
-            super::resolve_egress_flags(vec![], vec!["localhost".into()], vec![], false, false)
-        else {
+        let Err(error) = super::resolve_egress_flags(
+            vec![],
+            vec!["localhost".into()],
+            vec![],
+            false,
+            false,
+            false,
+        ) else {
             panic!("an allowed host resolving only to loopback was accepted");
         };
         let error = error.to_string();
         assert!(error.contains("host-local"), "{error}");
-        let egress =
-            super::resolve_egress_flags(vec!["127.0.0.1/32".into()], vec![], vec![], false, false)
-                .unwrap();
+        let egress = super::resolve_egress_flags(
+            vec!["127.0.0.1/32".into()],
+            vec![],
+            vec![],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(egress.allow_cidrs, ["127.0.0.1/32"]);
     }
 
@@ -5676,6 +5810,14 @@ pub struct CreateCmd {
     #[arg(long = "allow-host-pattern", value_name = "PATTERN")]
     pub allow_host_pattern: Vec<String>,
 
+    /// Deny all DNS hostname lookups (except internal gateway/network names);
+    /// implies --net.
+    #[arg(
+        long = "deny-all-hosts",
+        conflicts_with_all = ["allow_host", "allow_host_pattern"]
+    )]
+    pub deny_all_hosts: bool,
+
     /// Pass this host's proxy into the workload: HTTPS_PROXY/HTTP_PROXY/
     /// ALL_PROXY/NO_PROXY from the environment, or on macOS the system proxy.
     /// A proxy on the host's loopback is rewritten to an address the guest can
@@ -6160,6 +6302,17 @@ impl CreateCmd {
         smolvm::machine_spec::CreateSpec,
         smolvm::machine_spec::Caller,
     )> {
+        self.create_spec_with_stdin(std::io::stdin())
+    }
+
+    pub(crate) fn create_spec_with_stdin(
+        &self,
+        mut stdin: impl std::io::Read,
+    ) -> smolvm::Result<(
+        Option<String>,
+        smolvm::machine_spec::CreateSpec,
+        smolvm::machine_spec::Caller,
+    )> {
         let CreateCmd {
             // How a stored checkpoint is fetched, not what the machine is.
             restore_cache: _,
@@ -6201,6 +6354,7 @@ impl CreateCmd {
             allow_udp,
             allow_host,
             allow_host_pattern,
+            deny_all_hosts,
             // Folded into env, volume and net by `run` before this.
             use_host_proxy: _,
             trust_host_certs: _,
@@ -6254,6 +6408,7 @@ impl CreateCmd {
             allow_cidr.clone(),
             allow_host.clone(),
             allow_host_pattern.clone(),
+            *deny_all_hosts,
             *outbound_localhost_only,
             *net,
         )?;
@@ -6335,14 +6490,18 @@ impl CreateCmd {
             smolvm::util::enable_cuda_auto_graph_env(&mut cli.env);
             cli.cuda = true;
         }
-        cli.allowed_hosts = match (cli.allowed_hosts.take(), cli_dns_filter_hosts) {
-            (Some(mut from_smolfile), Some(mut from_cli)) => {
-                from_smolfile.append(&mut from_cli);
-                Some(from_smolfile)
-            }
-            (Some(from_smolfile), None) => Some(from_smolfile),
-            (None, some) => some,
-        };
+        if *deny_all_hosts {
+            cli.allowed_hosts = Some(Vec::new());
+        } else {
+            cli.allowed_hosts = match (cli.allowed_hosts.take(), cli_dns_filter_hosts) {
+                (Some(mut from_smolfile), Some(mut from_cli)) => {
+                    from_smolfile.append(&mut from_cli);
+                    Some(from_smolfile)
+                }
+                (Some(from_smolfile), None) => Some(from_smolfile),
+                (None, some) => some,
+            };
+        }
         if !credential.is_empty() {
             let policy = cli.credentials.get_or_insert_with(Default::default);
             for spec in credential {
@@ -6394,7 +6553,8 @@ impl CreateCmd {
         if *spec_stdin {
             // An embedder's spec, with any flags given alongside on top.
             let mut json = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut json)
+            stdin
+                .read_to_string(&mut json)
                 .map_err(|e| smolvm::Error::config("--spec-stdin", e.to_string()))?;
             let base: smolvm::machine_spec::CreateSpec = serde_json::from_str(&json)
                 .map_err(|e| smolvm::Error::config("--spec-stdin", e.to_string()))?;
@@ -7832,6 +7992,15 @@ pub struct UpdateCmd {
     )]
     pub allow_host_pattern: Vec<String>,
 
+    /// Deny all DNS hostname lookups (except internal gateway/network names),
+    /// replacing any allowed hosts with an empty allow list. Applies live on a
+    /// machine started with an allow list.
+    #[arg(
+        long = "deny-all-hosts",
+        conflicts_with_all = ["no_net", "allow_host", "allow_host_pattern", "remove_allow_host"]
+    )]
+    pub deny_all_hosts: bool,
+
     /// Allow egress to a CIDR range (can be used multiple times).
     #[arg(long = "allow-cidr", value_parser = parse_cidr, value_name = "CIDR", conflicts_with = "no_net")]
     pub allow_cidr: Vec<String>,
@@ -8056,6 +8225,7 @@ impl UpdateCmd {
             outbound_localhost_only: self.outbound_localhost_only,
             allow_all: self.net,
             reset_allow_list: self.reset_allow_list,
+            deny_all_hosts: self.deny_all_hosts,
             allow_udp: self.allow_udp.clone(),
             remove_allow_udp: self.remove_allow_udp.clone(),
         })
@@ -8243,6 +8413,7 @@ impl UpdateCmd {
             no_egress_interceptor,
             allow_host,
             allow_host_pattern,
+            deny_all_hosts,
             allow_cidr,
             outbound_localhost_only,
             remove_allow_host,
@@ -8277,6 +8448,7 @@ impl UpdateCmd {
             || *outbound_localhost_only
             || !allow_host.is_empty()
             || !allow_host_pattern.is_empty()
+            || *deny_all_hosts
             || !allow_cidr.is_empty()
             || !remove_allow_host.is_empty()
             || !remove_allow_cidr.is_empty()
@@ -8432,8 +8604,12 @@ impl UpdateCmd {
         for cidr in next.allowed_cidrs.as_deref().unwrap_or(&[]) {
             println!("  allow cidr: {cidr}");
         }
-        for host in next.dns_filter_hosts.as_deref().unwrap_or(&[]) {
-            println!("  allow host: {host}");
+        if next.dns_filter_hosts.as_deref() == Some(&[]) {
+            println!("  allowed hosts: none (deny all)");
+        } else {
+            for host in next.dns_filter_hosts.as_deref().unwrap_or(&[]) {
+                println!("  allow host: {host}");
+            }
         }
         for rule in &next.egress_rules {
             if !record.egress_rules.contains(rule) {
@@ -8756,9 +8932,11 @@ impl UpdateCmd {
                 if r.dns_filter_hosts != next.dns_filter_hosts {
                     changes.push(format!(
                         "  allowed hosts: {}",
-                        next.dns_filter_hosts
-                            .as_deref()
-                            .map_or("any".into(), |h| h.join(", "))
+                        match next.dns_filter_hosts.as_deref() {
+                            None => "any".into(),
+                            Some([]) => "none (deny all)".into(),
+                            Some(h) => h.join(", "),
+                        }
                     ));
                 }
                 for rule in &next.egress_rules {

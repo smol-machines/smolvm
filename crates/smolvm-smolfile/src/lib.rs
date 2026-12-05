@@ -71,6 +71,7 @@
 //! |-------|------|-------------|
 //! | `allow_hosts` | string[] | Legacy hostname and subdomain entries |
 //! | `allow_host_patterns` | string[] | Exact hostnames or `*.` subdomain patterns |
+//! | `deny_all_hosts` | bool | Deny all DNS hostname lookups (except internal gateway/network names) |
 //! | `allow_cidrs` | string[] | Allowed CIDR ranges (`"10.0.0.0/8"`) |
 //! | `deny_cidrs` | string[] | Denied CIDR ranges, checked before any allow |
 //! | `credentials` | table[] | Credential bindings (see below) |
@@ -388,6 +389,10 @@ pub struct NetworkConfig {
     /// Opt-in patterns: bare hostnames match exactly; `*.` matches subdomains.
     #[serde(default)]
     pub allow_host_patterns: Vec<String>,
+    /// Deny all DNS hostname lookups (except internal gateway/network names).
+    /// Cannot be combined with `allow_hosts` or `allow_host_patterns`.
+    #[serde(default)]
+    pub deny_all_hosts: bool,
     /// Allowed egress CIDR ranges (e.g., `["10.0.0.0/8", "1.1.1.1"]`).
     #[serde(default)]
     pub allow_cidrs: Vec<String>,

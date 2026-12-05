@@ -404,6 +404,15 @@ pub fn build_create_spec(
             .map(|file| smolfile_dir.join(file)),
     )?;
 
+    if network.deny_all_hosts
+        && (!network.allow_hosts.is_empty() || !network.allow_host_patterns.is_empty())
+    {
+        return Err(smolvm::Error::config(
+            "smolfile [network] deny_all_hosts",
+            "cannot combine deny_all_hosts with allow_hosts or allow_host_patterns",
+        ));
+    }
+
     // Preserve original hostnames for DNS filtering.
     // Do NOT resolve these to CIDRs here — CDN-backed hosts rotate IPs and the
     // resolved addresses would be stale by the time the machine is started.
@@ -415,6 +424,11 @@ pub fn build_create_spec(
                 .map_err(|e| smolvm::Error::config("smolfile [network] allow_host_patterns", e))?,
         );
     }
+    let sf_allowed_hosts = if network.deny_all_hosts {
+        Some(Vec::new())
+    } else {
+        (!sf_allow_hosts.is_empty()).then_some(sf_allow_hosts)
+    };
 
     // Parse [network].allow_cidrs — these are explicit stable CIDRs, stored as-is.
     let mut allowed_cidrs_vec: Vec<String> = network
@@ -430,7 +444,7 @@ pub fn build_create_spec(
     // --allow-cidr / --allow-host / [network] / --dns implies --net
     let net = net
         || !allowed_cidrs_vec.is_empty()
-        || !sf_allow_hosts.is_empty()
+        || sf_allowed_hosts.is_some()
         || !network.credentials.is_empty()
         || cli_dns.is_some();
     let allowed_cidrs = cidrs_to_option(allowed_cidrs_vec);
@@ -537,7 +551,7 @@ pub fn build_create_spec(
             }
             .then(|| smolvm::data::network::AutoPorts::excluding(sf_auto_ports_exclude)),
             allowed_cidrs,
-            allowed_hosts: (!sf_allow_hosts.is_empty()).then_some(sf_allow_hosts),
+            allowed_hosts: sf_allowed_hosts,
             block_private,
             egress_rules,
             credentials: (!network.credentials.is_empty()).then_some(
@@ -938,6 +952,14 @@ pub fn resolve_pack_config_with_defaults(
                 .map(|s| parse_cidr(s))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| smolvm::Error::config("smolfile [network] allow_cidrs", e))?;
+            if network.deny_all_hosts
+                && (!network.allow_hosts.is_empty() || !network.allow_host_patterns.is_empty())
+            {
+                return Err(smolvm::Error::config(
+                    "smolfile [network] deny_all_hosts",
+                    "cannot combine deny_all_hosts with allow_hosts or allow_host_patterns",
+                ));
+            }
             let mut hosts = network.allow_hosts.clone();
             for pattern in &network.allow_host_patterns {
                 hosts.push(
@@ -946,6 +968,11 @@ pub fn resolve_pack_config_with_defaults(
                     })?,
                 );
             }
+            let dns_filter_hosts = if network.deny_all_hosts {
+                Some(Vec::new())
+            } else {
+                (!hosts.is_empty()).then_some(hosts)
+            };
             let deny_cidrs = network
                 .deny_cidrs
                 .iter()
@@ -973,7 +1000,7 @@ pub fn resolve_pack_config_with_defaults(
             (
                 block_private,
                 (!cidrs.is_empty()).then_some(cidrs),
-                (!hosts.is_empty()).then_some(hosts),
+                dns_filter_hosts,
                 rules,
             )
         }
@@ -997,6 +1024,7 @@ pub fn resolve_pack_config_with_defaults(
             let network_section_implies_net = sf.network.as_ref().is_some_and(|n| {
                 !n.allow_hosts.is_empty()
                     || !n.allow_host_patterns.is_empty()
+                    || n.deny_all_hosts
                     || !n.allow_cidrs.is_empty()
                     || !n.deny_cidrs.is_empty()
                     || !n.allow_udp.is_empty()
@@ -1959,7 +1987,7 @@ mod smolfile_local_image_tests {
 
 #[cfg(test)]
 mod cli_entrypoint_tests {
-    use super::resolve_pack_config;
+    use super::{build_create_spec, resolve_pack_config};
 
     /// `--entrypoint ""` used to become an entrypoint of one empty string,
     /// which the runtime then tried to execute. It must resolve to no
@@ -2070,5 +2098,86 @@ mod cli_entrypoint_tests {
             cfg.egress_rules[1].action,
             smolvm_protocol::RuleAction::Allow
         );
+    }
+
+    #[test]
+    fn smolfile_deny_all_hosts_sets_empty_dns_filter_and_rejects_allow_lists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Smolfile");
+        std::fs::write(
+            &path,
+            "image = \"alpine\"\n[network]\ndeny_all_hosts = true\nallow_cidrs = [\"198.51.100.0/24\"]\n",
+        )
+        .expect("write");
+
+        let created = build_create_spec(
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+            Some(path.clone()),
+            None,
+            None,
+            None,
+            vec![],
+            Default::default(),
+        )
+        .expect("build_create_spec");
+        assert!(created.spec.net);
+        assert_eq!(created.spec.allowed_hosts, Some(vec![]));
+        assert_eq!(
+            created.spec.allowed_cidrs,
+            Some(vec!["198.51.100.0/24".to_string()])
+        );
+
+        let pack =
+            resolve_pack_config(None, None, None, None, None, false, Some(path.clone())).unwrap();
+        assert_eq!(pack.net, Some(true));
+        assert_eq!(pack.dns_filter_hosts, Some(vec![]));
+
+        let bad = dir.path().join("BadSmolfile");
+        std::fs::write(
+            &bad,
+            "image = \"alpine\"\n[network]\ndeny_all_hosts = true\nallow_host_patterns = [\"api.example.com\"]\n",
+        )
+        .expect("write");
+        assert!(
+            resolve_pack_config(None, None, None, None, None, false, Some(bad.clone())).is_err()
+        );
+        assert!(build_create_spec(
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+            Some(bad),
+            None,
+            None,
+            None,
+            vec![],
+            Default::default(),
+        )
+        .is_err());
     }
 }

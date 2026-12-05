@@ -967,10 +967,7 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
         packed_layers_dax_window: config.packed_layers_dax_window,
         extra_disks: &config.extra_disks,
         cache_disk_layer: cache_layer.as_deref(),
-        dns_filter_enabled: config
-            .dns_filter_hosts
-            .as_ref()
-            .is_some_and(|hosts| !hosts.is_empty()),
+        dns_filter_enabled: config.dns_filter_hosts.is_some(),
         egress_refresh_hosts: config.dns_filter_hosts.clone(),
         pod_net: pod_net_launch,
         credentials: config.credentials.as_ref(),

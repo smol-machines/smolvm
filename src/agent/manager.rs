@@ -818,17 +818,21 @@ pub fn apply_live_egress_policy(
     record: &crate::config::VmRecord,
     with_rules: bool,
 ) -> Result<()> {
+    let deny_all_hosts = record.dns_filter_hosts.as_deref() == Some(&[]);
     let mut rendered = smolvm_network::egress::render_live_policy(
         &live_allowed_cidrs(record),
         record.dns_filter_hosts.as_deref().unwrap_or(&[]),
     );
+    if deny_all_hosts {
+        rendered.push_str(smolvm_network::egress::render_live_deny_all_hosts());
+    }
     if with_rules {
         let rules = smolvm_network::egress::render_live_rules(&record.egress_rules)
             .map_err(|reason| Error::config("egress policy", reason))?;
         rendered.push_str(&rules);
     }
     send_live_change(name, smolvm_network::EGRESS_SOCKET, &rendered).map_err(|reason| {
-        let reason = live_egress_refusal(reason, with_rules);
+        let reason = live_egress_refusal(reason, with_rules, deny_all_hosts);
         Error::config(
             "egress policy",
             format!("could not change machine '{name}''s allow list while it runs: {reason}"),
@@ -851,10 +855,18 @@ fn lock_live_egress_at(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-fn live_egress_refusal(reason: String, with_rules: bool) -> String {
+fn live_egress_refusal(reason: String, with_rules: bool, deny_all_hosts: bool) -> String {
     if with_rules && reason.contains("expected `cidr <range>` or `host <name>`") {
         return format!(
             "{reason}; this machine was started before live UDP allow changes were supported and needs a restart"
+        );
+    }
+    if deny_all_hosts
+        && (reason.contains("expected `cidr <range>` or `host <name>`")
+            || reason.contains("expected `cidr <range>`, `host <name>` or `rules <list>`"))
+    {
+        return format!(
+            "{reason}; this machine was started before live deny-all-hosts changes were supported and needs a restart"
         );
     }
     reason
@@ -6592,16 +6604,26 @@ mod tests {
             })
             .unwrap();
 
-        let explained = super::live_egress_refusal(older_runtime_reply.clone(), true);
+        let explained = super::live_egress_refusal(older_runtime_reply.clone(), true, false);
         assert!(explained.contains("restart"), "{explained}");
         assert!(explained.contains("UDP allow"), "{explained}");
         assert_eq!(
-            super::live_egress_refusal(older_runtime_reply.clone(), false),
+            super::live_egress_refusal(older_runtime_reply.clone(), false, false),
             older_runtime_reply
         );
         assert_eq!(
-            super::live_egress_refusal("line 2: invalid rules: eof".into(), true),
+            super::live_egress_refusal("line 2: invalid rules: eof".into(), true, false),
             "line 2: invalid rules: eof"
+        );
+
+        let deny_hosts_reply =
+            "line 3: expected `cidr <range>`, `host <name>` or `rules <list>`".to_string();
+        let explained = super::live_egress_refusal(deny_hosts_reply.clone(), false, true);
+        assert!(explained.contains("restart"), "{explained}");
+        assert!(explained.contains("deny-all-hosts"), "{explained}");
+        assert_eq!(
+            super::live_egress_refusal(deny_hosts_reply.clone(), false, false),
+            deny_hosts_reply
         );
     }
 
