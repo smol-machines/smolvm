@@ -340,8 +340,9 @@ fn stage_readonly_memory(
 
 /// [`stage_readonly_memory`] once it is known whether the runtime can take a
 /// read-only RAM input (`supported`), for a machine's own kept image: one with
-/// a second name is refused.
-#[cfg(target_os = "linux")]
+/// a second name is refused. Only the tests call it: the restore goes through
+/// [`link_readonly_memory_from`] with what it knows of the image.
+#[cfg(all(target_os = "linux", test))]
 fn link_readonly_memory(
     source: &Path,
     vm_dir: &Path,
