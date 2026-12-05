@@ -52,6 +52,17 @@ pub struct VolumesCmd {
     /// The engine's binary, when `mighty` is not beside smolvm or on the PATH.
     #[arg(long, value_name = "PATH")]
     pub engine: Option<std::path::PathBuf>,
+
+    /// Keep every volume in a namespace (`machine create --volume-namespace`),
+    /// refusing one given without: for a host that serves more than one
+    /// tenant.
+    #[arg(long, value_name = "BOOL")]
+    pub require_namespace: Option<bool>,
+
+    /// Where each namespace's data key is kept. Set, every namespace's
+    /// volumes are encrypted with a key of its own, made at its first volume.
+    #[arg(long, value_name = "DIR")]
+    pub key_dir: Option<std::path::PathBuf>,
 }
 
 impl VolumesCmd {
@@ -68,7 +79,15 @@ impl VolumesCmd {
         let mut settings = SmolSettings::load_for_edit()?;
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut checked = None;
-        if self.store.is_some() || self.dir.is_some() || self.engine.is_some() {
+        if self.store.is_some()
+            || self.dir.is_some()
+            || self.engine.is_some()
+            || self.require_namespace.is_some()
+            || self.key_dir.is_some()
+        {
+            if let Some(require) = self.require_namespace {
+                settings.volumes.require_namespace = require;
+            }
             // The engine first: the store is asked of the one just named.
             if let Some(engine) = &self.engine {
                 if engine.is_absolute() {
@@ -89,6 +108,7 @@ impl VolumesCmd {
             for (given, kept) in [
                 (self.dir, &mut settings.volumes.dir),
                 (self.engine, &mut settings.volumes.engine),
+                (self.key_dir, &mut settings.volumes.key_dir),
             ] {
                 if let Some(path) = given {
                     if !path.is_absolute() {

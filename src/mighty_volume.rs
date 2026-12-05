@@ -379,6 +379,90 @@ pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The name a volume is kept under in the store, and the key file its data is
+/// encrypted with, for the name a caller gave and the namespace it was given
+/// in. A namespace is a tenant: its volumes are `<namespace>.<name>` in the
+/// store, so no name one namespace gives is another's volume, and with a key
+/// directory set each namespace has a key of its own, made here at its first
+/// volume. A host set to require namespaces refuses a volume given without
+/// one. The namespace is lower-case letters and digits only: it cannot hold
+/// the separator, and so cannot be made to reach into another.
+pub fn in_namespace(namespace: Option<&str>, name: &str) -> Result<(String, Option<PathBuf>)> {
+    let settings = crate::settings::SmolSettings::load().unwrap_or_default();
+    let fail = |what: String| Error::config("volume namespace", what);
+    let Some(namespace) = namespace else {
+        if settings.volumes.require_namespace {
+            return Err(fail(format!(
+                "this host keeps every volume in a namespace, and '{name}' was given without one (--volume-namespace)"
+            )));
+        }
+        return Ok((name.to_string(), None));
+    };
+    let valid = !namespace.is_empty()
+        && namespace.len() <= 40
+        && namespace
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    if !valid {
+        return Err(fail(format!(
+            "'{namespace}' is not a namespace (1 to 40 lower-case letters and digits)"
+        )));
+    }
+    let key = settings
+        .volumes
+        .key_dir
+        .as_deref()
+        .map(|dir| namespace_key(dir, namespace))
+        .transpose()?;
+    Ok((format!("{namespace}.{name}"), key))
+}
+
+/// The key file of `namespace` in `dir`, made with 32 random bytes if there
+/// is none. Made whole under another name and linked into place, so two
+/// first volumes at once agree on one key and nothing reads half of one.
+fn namespace_key(dir: &Path, namespace: &str) -> Result<PathBuf> {
+    use std::io::Read;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let fail = |what: String| Error::config("volume namespace", what);
+    let path = dir.join(format!("{namespace}.key"));
+    if path.is_file() {
+        return Ok(path);
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| fail(format!("making {}: {e}", dir.display())))?;
+    let mut secret = [0_u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut secret))
+        .map_err(|e| fail(format!("reading random bytes: {e}")))?;
+    let staged = dir.join(format!(".{namespace}.key.{}", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .and_then(|mut file| file.write_all(&secret).and_then(|()| file.sync_all()));
+    let linked = written.and_then(|()| match std::fs::hard_link(&staged, &path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    });
+    let _ = std::fs::remove_file(&staged);
+    linked.map_err(|e| fail(format!("making {}: {e}", path.display())))?;
+    Ok(path)
+}
+
+/// The key file a stored volume name's namespace has on this host, if the
+/// name is in a namespace that has one: for a volume named by a checkpoint or
+/// a pack, which says the stored name and not how it was given.
+fn key_of_stored(name: &str) -> Option<PathBuf> {
+    let settings = crate::settings::SmolSettings::load().unwrap_or_default();
+    let (namespace, _) = name.split_once('.')?;
+    let path = settings.volumes.key_dir?.join(format!("{namespace}.key"));
+    path.is_file().then_some(path)
+}
+
 /// Whether the machine mounts any volume.
 pub fn on_volumes(vm_dir: &Path) -> bool {
     recorded_mounts(vm_dir).is_ok_and(|mounts| !mounts.is_empty())
@@ -1122,6 +1206,7 @@ pub fn clone_for_restore(
             Ok((
                 Mount {
                     volume: StorageVolume::new(&volume.name, Some(&daemon_dir), None)?
+                        .with_attach_flags(key_of_stored(&volume.name).as_deref(), None, None)?
                         .with_filesystem(volume.filesystem.parse()?),
                     target: volume.target.clone(),
                     read_only: volume.read_only,

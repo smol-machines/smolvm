@@ -505,6 +505,13 @@ current directory. `./NAME:/path` is always a host directory.
 - **As root with a uid per machine** (`smolvm serve` on a worker) the engine
   has to serve block devices (`mighty node --ublk`); a volume served over the
   engine's socket is refused there, because the machine's uid cannot reach it.
+- **Namespaces (tenants).** `machine create --volume-namespace NS -v NAME:/path`
+  keeps the volume as `NS.NAME`, so the same name in another namespace is
+  another volume. On a host that serves more than one tenant, set
+  `smolvm config volumes --require-namespace true` (a volume given without a
+  namespace is refused) and `--key-dir DIR` (each namespace's volumes are
+  encrypted with a key of its own, made at its first volume; a volume copied
+  into another namespace cannot be read there).
 - Other flags: `--volume-daemon DIR` (the engine's directory),
   `--volume-data-key-file PATH` (encrypt what the volume stores),
   `--volume-iops-cap N`, `--volume-mbps-cap N`.
