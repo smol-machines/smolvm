@@ -639,6 +639,67 @@ pub(super) fn stub_output_path(output: PathBuf, os: Os) -> PathBuf {
     name.into()
 }
 
+/// Refuses an `--output` whose directory does not exist, or that names a
+/// directory rather than a file. The stub is written only after the pack VM
+/// has pulled and packed the image, and that late write would fail as an
+/// agent error naming no path.
+///
+/// `requested` is `--output` as given and `output` the path the stub is
+/// written to (on Windows with `.exe` appended): a trailing separator is
+/// looked for on the former, since appending `.exe` hides it.
+fn check_output_dir(requested: &std::path::Path, output: &std::path::Path) -> smolvm::Result<()> {
+    let trailing_separator = requested
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|b| std::path::is_separator(char::from(*b)));
+    let problem = if output.is_dir() {
+        Some("is a directory")
+    } else if trailing_separator {
+        Some("ends in a path separator")
+    } else {
+        None
+    };
+    if let Some(problem) = problem {
+        return Err(Error::config(
+            "pack create",
+            format!(
+                "--output {} {problem}; name the file to write",
+                if trailing_separator {
+                    requested
+                } else {
+                    output
+                }
+                .display()
+            ),
+        ));
+    }
+    let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let problem = match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => format!("{} is not a directory", dir.display()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            format!(
+                "directory {} does not exist; create it first or pick another path",
+                dir.display()
+            )
+        }
+        // Anything else (a directory we cannot stat) is left to the write itself.
+        Err(_) => return Ok(()),
+    };
+    Err(Error::config(
+        "pack create",
+        format!("--output {}: {problem}", output.display()),
+    ))
+}
+
 impl PackCreateCmd {
     /// Storage disk size (GiB) for the temporary pack VM.
     ///
@@ -736,7 +797,9 @@ impl PackCreateCmd {
                 ),
             ));
         }
+        let requested = self.output.clone();
         self.output = stub_output_path(self.output, Os::current());
+        check_output_dir(&requested, &self.output)?;
         if let Some(vm_name) = self.from_vm.clone() {
             if self.oci_platform.is_some() {
                 warn!("--oci-platform is ignored with --from-vm (VM snapshot is arch-fixed)");
@@ -2494,6 +2557,67 @@ mod tests {
                 "{os}: --output {given}"
             );
         }
+    }
+
+    #[test]
+    fn an_output_that_names_no_file_to_write_is_refused_before_packing() {
+        // Without the check the pack VM boots, pulls and packs, and only the
+        // final write fails, as an agent error that names no path.
+        fn check(output: &std::path::Path) -> smolvm::Result<()> {
+            check_output_dir(output, output)
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+
+        let missing = temp.path().join("nodir");
+        let err = check(&missing.join("x")).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("directory {} does not exist", missing.display())),
+            "{err}"
+        );
+        let err = check(&file.join("x")).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("{} is not a directory", file.display())),
+            "{err}"
+        );
+
+        // Under a file, the parent's metadata fails with NotADirectory.
+        let err = check(&file.join("sub").join("x")).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "directory {} does not exist",
+                file.join("sub").display()
+            )),
+            "{err}"
+        );
+
+        // A trailing separator or an existing directory names no file to write.
+        let err = check(&temp.path().join("nodir/")).unwrap_err().to_string();
+        assert!(err.contains("ends in a path separator"), "{err}");
+        let err = check(temp.path()).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "--output {} is a directory",
+                temp.path().display()
+            )),
+            "{err}"
+        );
+
+        // On Windows `dist/` becomes `dist/.exe`; the separator is still seen.
+        let requested = temp.path().join("dist/");
+        let written = stub_output_path(requested.clone(), Os::Windows);
+        let err = check_output_dir(&requested, &written)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ends in a path separator"), "{err}");
+        // An existing directory without a separator writes `<dir>.exe` there.
+        let dir = temp.path().join("dist");
+        std::fs::create_dir(&dir).unwrap();
+        check_output_dir(&dir, &stub_output_path(dir.clone(), Os::Windows)).unwrap();
+
+        check(&temp.path().join("x")).unwrap();
+        check(std::path::Path::new("x")).unwrap();
     }
 
     #[test]
