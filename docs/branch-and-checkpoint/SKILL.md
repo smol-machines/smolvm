@@ -5,12 +5,10 @@ description: Saves a running smolvm machine as checkpoints on a schedule, keeps 
 
 # Checkpoints, restores, pauses and branches
 
-Verified on **smolvm v1.29.0** on macOS arm64, 2026-10-15, and on **v1.18.2** on Linux aarch64, 2026-09-24. Done means a restore
+Verified on **smolvm v1.39.0** on macOS arm64 and on Linux aarch64, 2026-12-04, and on **v1.39.4** on Linux x86_64, 2026-12-05. Done means a restore
 brings back both the disk and the memory you left, the schedule keeps exactly the checkpoints you
 asked for and no fewer, and every child of a branch starts from a state you still hold as a
 checkpoint after the children are gone.
-The Linux runs used the scripts of their date; this version's preflight and cleanup scripts ran
-on Linux aarch64 on v1.22.2 on 2026-10-03.
 
 `README.md` says what each of these operations is. This file is how to run them, and the traps.
 
@@ -22,8 +20,8 @@ on Linux aarch64 on v1.22.2 on 2026-10-03.
 - **A branch's captured state stays on this host and cannot be exported.** So a branch point is
   paired with a checkpoint taken at the same moment, which is the copy you keep.
 - **`--branchable` at `start` decides what a machine can do later.** A branch source needs it on
-  every host, and on macOS so does a stored capture, which is what the scripts here take; Linux
-  checkpoints and pauses without it. `README.md` has the errors when it is missing. The scripts
+  every host, and on macOS before v1.24.0 so does a stored capture, which is what the scripts here
+  take; Linux checkpoints and pauses without it. `README.md` has the errors when it is missing. The scripts
   always start with it.
 
 ## Procedure
@@ -62,10 +60,11 @@ The workload writes a counter into `/dev/shm` every second, which is tmpfs and s
 the disk. `--branch-ready` makes the workload park in `smolvm-branch-ready` after its setup, which a
 batch branch waits for.
 
-**Or the user's own machine.** Name it with `--name` in the steps below. On macOS, if it was
-started without `--branchable`, the first capture fails with `deferred durable save requires
-file-backed guest RAM` on v1.22.2 or `guest RAM has no file-backed regions` before v1.20.0, and the
-only fix is a restart with the flag:
+**Or the user's own machine.** Name it with `--name` in the steps below. On macOS before v1.24.0,
+if it was started without `--branchable`, the first capture fails with `deferred durable save
+requires file-backed guest RAM` (v1.20.0 to v1.23.7) or `guest RAM has no file-backed regions`
+(before v1.20.0); from v1.24.0 the capture falls back to a synchronous save (#1584) and works. On
+the older releases, and for a branch on any release, the only fix is a restart with the flag:
 
 ```bash
 smolvm machine stop  --name worker
@@ -224,12 +223,18 @@ Full detail in `references/traps.md`. The ones that cost the most:
 
 ## Platform arms
 
-`references/platforms.md` has each arm. In short: **macOS arm64** ran every step here on v1.29.0,
-and **Linux aarch64** on v1.18.2 and once on v1.22.2, with the one difference that Linux needs no
+`references/platforms.md` has each arm. In short: **macOS arm64** ran every step here on v1.39.0, v1.38.3 and v1.29.0,
+and **Linux aarch64** on v1.39.0, v1.18.2 and once on v1.22.2, with the one difference that Linux needs no
 `--branchable`. On v1.16.1 Linux aarch64 refused `--store` and froze a branch source; from v1.18.2
 it does neither. **Linux x86_64**
-was not re-run. **Windows** on v1.22.2 checkpoints to a file, pauses and branches with
-`--freeze-source` on every branch, and refuses `--store`, so `checkpoint.sh` cannot run there.
+ran every script on v1.39.4 and v1.34.0, twice each, with the same results. **Windows** on v1.39.0 checkpoints to a file and restores it, and pauses and
+resumes, from a machine with `--net`, with or without `--branchable`: 8 of 8 each, 14 restores of
+14, and 26 pauses of 26 in a loop. On v1.38.3 the checkpoint without `--branchable` wrote its file
+3 times in 8, and 4 in 8 in the same hour as v1.39.0 wrote 8 in 8, the rest timing out (`os error
+10060`) or hanging. Without `--net` both fail on
+`active virtio-fs DAX mappings`. **A branch can be made there again from v1.39.0** (#2545), with
+`--freeze-source` only, and the source stays `frozen`; from v1.38.0 to v1.38.3 it failed with
+`create snapshot dir ... (os error 3)`. `--store` is refused, so `checkpoint.sh` cannot run there.
 From v1.23.0 a checkpoint from an arm64 Mac restores on arm64 Linux, run once from this Mac to Lima.
 
 ## Eval prompts, and what they produced
@@ -251,12 +256,31 @@ result=skipped
 note=a capture of smolskill-src is still running (pid 13935). Run one capture at a time per source: ...
 ```
 
+On v1.38.2, 2026-12-03, macOS arm64, at the default memory: the same, `captures_ok=4`,
+`longest_capture_s=1`, `kept=2` from the second capture on, and `~0`, `~1`, `~2` on the newest. The
+markers were written before three further `checkpoint.sh` captures; `--at '~2'` came back `GEN1` and
+the newest `GEN3`, both with the source's RAM token and their own counter (36 and 40, the source
+then at 42). The overlapping capture gave `result=skipped` with exit code 3 while the first finished
+`result=captured`.
+
+On v1.38.3, 2026-12-04, twice: the same, `--at '~2'` back at `GEN1` and the newest at `GEN3`, both
+with the source's RAM token (counters 36 and 41, the source at 43, in the first run), and the
+overlapping capture `result=skipped` with exit code 3.
+
 **2. "Fan this prepared machine out into workers, and keep a copy of exactly the state they started
 from."**
 
 `branch-point.sh --count 2` on a `--branch-ready` source, macOS: the source wrote `8445` to RAM
 before parking; both children read `SETUP_DONE`, their own `CHILD=` name and `8445`, and a restore of
 the branch-point checkpoint read `8445`. Linux the same with `22642`. `source_state=running` on both.
+
+On v1.38.2, 2026-12-03, macOS arm64: `source_parked_after_s=1`, `child=smolskill-w-0`,
+`child=smolskill-w-1`, `source_state=running` and `result=branched`; both children read
+`SETUP_DONE`, their own `CHILD=` name and `13918`, and the restore of the branch-point checkpoint
+read `SETUP_DONE` and `13918`.
+
+On v1.38.3, 2026-12-04, twice: the same lines, both children and the branch-point restore holding
+the source's token.
 
 **3. "Pause the machine I restored and bring it back later without losing what is running."**
 
@@ -265,6 +289,85 @@ Linux, across a 10 s pause. Separately, on macOS a restored machine paused while
 full failed its first resume with `extract paused checkpoint: failed to unpack ...`, and the same
 `machine resume` succeeded once space was freed: counter 8 before the pause, 14 after, still
 counting.
+
+On v1.38.2, 2026-12-03, macOS arm64: `machine ls` showed the restored machine `paused`, and its
+counter read `ram before=40 after=41` across a 10 s pause, then 44 three seconds later.
+
+On v1.38.3, 2026-12-04, twice: `paused` listed, and the counter read `ram before=41 after=42` across
+the pause, then 45 three seconds later.
+
+## Re-verified on v1.39.4, Linux x86_64
+
+Run 2026-12-05 PT against v1.39.4 from the published release, checksum checked, on an
+**NVIDIA A10** cloud instance (Ubuntu 22.04.5 x86_64, 30 cores, 222 GiB), twice, each pass from a
+fresh isolated `HOME`, with this version's scripts.
+Both passes: the schedule kept 4 of 4, longest capture 2 s; the restores of `~2` and of the
+newest came back with the source's RAM token; pause and resume continued the counter. Eval prompts
+1 to 3, twice: `schedule_ok`; the overlapping second capture was captured in one pass and
+`skipped` with the one-at-a-time note in the other; generations 1 and 3 restored as asked; the
+counter read 40 before a 10 s pause and 41 after it; the children and a restore from a branch
+kept the source's token; clean.
+
+## Re-verified on v1.39.0, macOS arm64
+
+Run 2026-12-04 PT against v1.39.0 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`;
+macOS only. Every step: `result=schedule_ok` with 4
+of 4 captures, three generations listed, restores of `~2` and the newest holding the source's RAM
+token, a pause and resume with the counter at 32 then 36 in the first pass and 33 then 37 in the
+second, and both children of a batch branch holding one token. Eval prompts 1 to 3, twice: `--at
+'~2'` back at `GEN1` and the newest at `GEN3`, both with the source's RAM token; the overlapping
+capture gave `result=skipped` with exit code 3 in the second run, while in the first the earlier
+capture had already finished in the 1 s gap and the second captured (v1.38.3's two runs split the
+same way); both children and the branch-point restore held the setup and one token; and the
+restored machine listed `paused`, its counter `ram before=40 after=41` across a 10 s pause, then 44.
+
+## Re-verified on v1.39.0, Linux aarch64
+
+Run 2026-12-04 PT against v1.39.0 from the published release, checksum checked, on Lima
+`linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB, nested on a 16 GiB M4 Mac), twice, each pass from a
+fresh isolated `HOME`; Linux only. Every step, both passes: `result=schedule_ok` with 4 of 4 captures, the longest 2 and 3 s, three
+generations listed, restores of `~2` and the newest holding the source's RAM token, a pause and
+resume with the counter at 32 then 36 in both passes, and both children of a batch branch holding
+one token while the single branch kept the source's. v1.38.3's one Lima run gave the same, with
+the counter at 31 then 35; the pause and resume changes in v1.39.0 changed no result here.
+Eval prompts 1 to 3, twice: `result=schedule_ok`, two restores, a branch, and across the pause
+`ram before=42 after=43 after_3s=46` in both.
+
+## Re-verified on v1.38.3
+
+Run 2026-12-04 PT against v1.38.3 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`.
+On Linux this release ran once, before v1.39.0 replaced it; the Linux stamp is in the section above. Every step: `result=schedule_ok`
+with 4 of 4 captures, three generations listed, restores of `~2` and the newest holding the source's
+RAM token, a pause and resume with the counter at 32 then 36 in the first pass and 33 then 37 in the
+second, and both children of a batch branch holding one token.
+
+## Re-verified on v1.38.2
+
+Run 2026-12-02 PT against v1.38.2 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`,
+and once on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB). Every step on both hosts:
+`result=schedule_ok` with 4 of 4 captures, three generations listed, restores of `~2` and the newest
+holding the source's RAM token, a pause and resume with the counter at 32 then 36 on macOS, and both
+children of a batch branch holding one token. On Linux the counter read 31 then 35.
+
+## Re-verified on v1.34.0
+
+Run 2026-11-09 PT against v1.34.0 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4), twice, the second time from a fresh `HOME`, and once
+on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB). Every step on both hosts: `result=schedule_ok`,
+three generations listed, restores of `~2` and the newest holding the source's RAM token, a pause
+and resume with the counter at 32 then 33, and both children of a batch branch holding one token.
+Captures now take under a second, so `checkpoint.sh` run right after another hit the one-second name
+collision 4 times in 6 (`result=FAILED ... already exists`); it now waits for the next second. On
+macOS a machine started without `--branchable` took a `--store` capture and restored with its RAM
+token on v1.24.0 and v1.34.0, where v1.23.7 refused it.
+
+On Linux x86_64 (Ubuntu 22.04, KVM, an NVIDIA A10 cloud host with 30 cores and 222 GiB), twice on
+2026-11-09, each pass from a fresh `HOME`, every step: `result=schedule_ok` with 4 of 4 captures,
+three generations listed, restores of `~2` and the newest holding the source's RAM token, a pause
+and resume with the counter at 31 then 32, and both children of a batch branch holding one token.
 
 ## Re-verified on v1.29.0
 
@@ -320,7 +423,7 @@ children holding the same token.
 
 ## What was not run
 
-- **Linux x86_64**, and the scripts on Windows, which are bash.
+- **The scripts on Windows**, which are bash.
 - **A schedule over hours.** Four captures ten seconds apart on each host, and single captures
   within each run; the growth of a store under `--history 32` over a day was not measured.
 - **Restores on another host, beyond Mac to Linux.** Through v1.22.2 a checkpoint restores only on

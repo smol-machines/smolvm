@@ -20,7 +20,7 @@
 
 set -uo pipefail
 
-VERIFIED_VERSION="1.29.0"
+VERIFIED_VERSION="1.39.0"
 
 emit() { printf '%s=%s\n' "$1" "$2"; }
 
@@ -80,14 +80,21 @@ case "$kernel" in
         # A VM's agent socket lives under the cache directory. macOS sockaddr_un
         # holds 104 bytes including the terminator.
         sock="$HOME/Library/Caches/smolvm/vms/0123456789abcdef/agent.sock"
+        netsock="$HOME/Library/Caches/smolvm/net/0123456789abcdef/1.sock"
         len=${#sock}
         emit socket_path_bytes "$len"
-        if [ "$len" -gt 100 ]; then
+        if [ "$len" -le 100 ]; then
+            emit socket_path_status ok
+        elif [ -n "${version:-}" ] && [ "$(printf '%s\n%s\n' "$version" 1.35.4 | sort -V | head -1)" != "1.35.4" ]; then
             emit socket_path_status too_long
             blocked=1
-            note "HOME is too deep: every VM start will fail. From v1.28.0 the error names the socket path and its length; before it, krun_start_enter -22, whose text blames disks and device options. Install under a shorter HOME."
+            note "HOME is too deep for smolvm $version: every VM start will fail. From v1.28.0 the error names the socket path and its length; before it, krun_start_enter -22, whose text blames disks and device options. Install v1.35.4 or later, or use a shorter HOME."
         else
-            emit socket_path_status ok
+            emit socket_path_status aliased
+            note "HOME puts VM sockets past the macOS path limit. From v1.35.4 smolvm binds them through a short alias in /tmp and the VM starts; before v1.35.4 every VM start fails here."
+            if [ "${#netsock}" -gt 103 ]; then
+                note "a named network (--network) binds its socket at full length and fails under this HOME with 'path must be shorter than SUN_LEN'; use a shorter HOME for it."
+            fi
         fi
         emit unsupported "cuda"
         ;;
@@ -112,7 +119,7 @@ case "$kernel" in
         emit accel unknown
         emit accel_access unknown
         blocked=1
-        note "this script covers macOS and Linux. On Windows v1.22.2 packs both ways but no artifact runs there (os error 123), and the stub is written without .exe; see references/windows.md."
+        note "this script covers macOS and Linux. On Windows v1.39.0 packs and runs both ways, and --output <name> writes <name>.exe and <name>.exe.smolmachine; see references/windows.md."
         ;;
 esac
 
@@ -178,7 +185,7 @@ if [ -n "${avail_mib:-}" ] && [ "${avail_mib:-0}" -gt 0 ]; then
         emit image_vm_memory_ok yes
     else
         emit image_vm_memory_ok no
-        note "free memory is below the 8192 MiB pack create --image gives the VM that pulls the image. If it fails with 'agent did not become ready within 30 seconds', that is this; no flag or variable changes that VM, and --mem sets the artifact's memory, not its."
+        note "free memory is below the 8192 MiB pack create --image gives the VM that pulls the image. If it fails with 'agent did not become ready', that is this; no flag or variable changes that VM, and --mem sets the artifact's memory, not its."
     fi
 else
     emit free_memory_mib unknown
@@ -187,15 +194,18 @@ else
     note "could not read free memory; the export helper asks for $EXPORTER_MIB MiB and the image pull VM for $IMAGE_VM_MIB MiB"
 fi
 
-# An isolated data root on Linux does not carry the agent rootfs: the variable
-# moves where it is looked up and the installer does not write it there.
+# From v1.29.0 smolvm copies the installed agent rootfs into an isolated data
+# root itself when it starts (#1667). Before it, the variable moves where the
+# rootfs is looked up and the installer does not write it there.
 if [ "$kernel" = "Linux" ] && [ -n "${SMOLVM_DATA_DIR:-}" ]; then
     if [ -d "$SMOLVM_DATA_DIR/.local/share/smolvm/agent-rootfs" ]; then
         emit data_root_rootfs present
+    elif [ -n "${version:-}" ] && [ "$(printf '%s\n%s\n' "$version" 1.29.0 | sort -V | head -1)" = "1.29.0" ]; then
+        emit data_root_rootfs copied_at_start
     else
         emit data_root_rootfs missing
         blocked=1
-        note "SMOLVM_DATA_DIR is set and holds no agent-rootfs, so the first boot fails with 'agent rootfs not found'. Copy the installer's agent-rootfs into \$SMOLVM_DATA_DIR/.local/share/smolvm/ first."
+        note "SMOLVM_DATA_DIR is set and holds no agent-rootfs, and smolvm ${version:-unknown} does not copy it there (v1.29.0 and later do), so the first boot fails with 'agent rootfs not found'. Copy the installer's agent-rootfs into \$SMOLVM_DATA_DIR/.local/share/smolvm/ first, or upgrade."
     fi
 fi
 

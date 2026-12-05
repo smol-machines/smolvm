@@ -100,9 +100,9 @@ client with no certificate was refused during the handshake, one signed by the c
 `{"status":"ok","version":"1.22.2",...}` from `/health`, and with `--mtls-client-cn` set to another
 name the same certificate was refused. The server warns that without `--mtls-client-cn` any
 certificate the CA signed has full access. **It also opens a plain listener beside the TLS one**,
-`smolvm local API (loopback, plain) on http://127.0.0.1:<port + 1>` (`SMOLVM_SERVE_LOCAL_ADDR`
-moves it, to a loopback address only). It has no authentication and answers only `/health`,
-`/readyz`, `/capacity` and `/metrics`; the machine, exec and file routes are on the TLS port. Only
+`smolvm local API (loopback, plain) on http://127.0.0.1:<port + 1>` (`SMOLVM_SERVE_LOCAL_ADDR` moves
+it, to a loopback address only). It has no authentication and answers only `/health`, `/readyz`,
+`/capacity`, `/metrics` and `/inflight`; the machine, exec and file routes are on the TLS port. Only
 `/health` was requested here.
 
 ## Local image archives can be OCI layouts

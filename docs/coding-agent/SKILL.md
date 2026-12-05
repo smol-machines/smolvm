@@ -8,9 +8,16 @@ description: Runs a coding agent (Claude Code, OpenCode, Codex, pi or any other)
 Verified on **smolvm v1.27.4** on Linux x86_64, 2026-10-14, on **v1.29.0** on macOS arm64,
 2026-10-15, and on **v1.36.0** on macOS arm64, 2026-11-23 (the first two procedures). The
 many-tasks procedure was verified on **v1.37.0** on Linux x86_64, 2026-11-23, with two tasks
-running headless at once, up to the API request (made with a placeholder key). Done means the agent
-runs inside the machine, the real API key never appears in it, and the agent's work reaches the
-host repo.
+running headless at once, up to the API request (made with a placeholder key). All three procedures
+were verified on **v1.39.0** and v1.38.3 on macOS arm64, 2026-12-04, on **v1.38.2**, 2026-12-02, and on **v1.39.4** on
+Linux x86_64, 2026-12-05, twice, up to the API request in the same way.
+On Linux aarch64 (a nested Lima VM) on **v1.38.2**, 2026-12-03, the first procedure was verified
+the same way twice, its restart did not boot, and the other two were verified once with the
+source's `memory` at 2048; `README.md` has the timings. On v1.39.0, 2026-12-04, the agent's
+first start missed the 30 s boot window in both passes on a host already short of memory, so the
+Linux stamp stays on v1.38.2.
+Done means the agent runs inside the machine, the real API key never appears in it, and the agent's
+work reaches the host repo.
 
 ## Procedure: one agent on your project
 
