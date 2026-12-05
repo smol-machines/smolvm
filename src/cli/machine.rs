@@ -6435,14 +6435,16 @@ impl CreateCmd {
                 record.storage_gb,
                 record.overlay_gb,
             )?;
-            // A pack of a machine that mounted volumes names a copy of each:
-            // this machine gets a clone of every one. (A checkpoint's own
-            // volumes are cloned where the checkpoint is installed.)
+            // A pack of a machine that mounted volumes names a copy of each,
+            // and a checkpoint a snapshot of each: this machine gets a clone
+            // of every one.
             #[cfg(unix)]
             smolvm::mighty_volume::clone_for_restore(
                 &smolvm::agent::vm_data_dir(&name_for_layers),
                 &name_for_layers,
-                &manifest.volumes,
+                checkpoint
+                    .as_ref()
+                    .map_or(&manifest.volumes, |checkpoint| &checkpoint.volumes),
             )?;
 
             if checkpoint.is_none() {
