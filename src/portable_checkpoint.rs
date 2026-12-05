@@ -1310,6 +1310,10 @@ pub fn restore_from_path_with(
             crate::agent::read_shared_pack_pointer(&cache_dir).unwrap_or_else(|| cache_dir.clone());
         // A checkpoint with a cache disk was refused above.
         install(&content_dir, &vm_data, checkpoint, None)?;
+        // A clone of each volume the checkpoint was taken with, for this
+        // machine alone, at the snapshot the checkpoint is of.
+        #[cfg(unix)]
+        crate::mighty_volume::clone_for_restore(&vm_data, name, &checkpoint.volumes)?;
         log_phase(name, "restore_install", &mut phase);
         discard_transport_pack(&vm_data)?;
         if let Some((sidecar, reference)) = attach_cached_checkpoint_pack(name, checkpoint)? {
@@ -2868,6 +2872,17 @@ fn capture_with_completion(
         stored.is_some().then_some(&mut linked_heads),
         cache_disk.as_ref().map(|(base, _)| base.as_path()),
     )?;
+    // Its volumes too, at this same boundary: a snapshot of each, which waits
+    // for what the volume has not yet sent to its store. A pause takes none:
+    // the machine stops and its volumes stay as they are.
+    #[cfg(unix)]
+    let checkpoint_volumes = if stop_after_capture {
+        Vec::new()
+    } else {
+        crate::mighty_volume::snapshot_for_checkpoint(&crate::agent::vm_data_dir(name))?
+    };
+    #[cfg(not(unix))]
+    let checkpoint_volumes = Vec::new();
     if !stop_after_capture {
         pause.resume()?;
     }
@@ -3141,6 +3156,7 @@ fn capture_with_completion(
     };
     manifest.checkpoint = Some(PortableCheckpointManifest {
         memory_kept_beside: streamed_memory.is_some() && kept_memory.is_some(),
+        volumes: checkpoint_volumes,
         version: FORMAT_VERSION,
         runtime_abi: captured_runtime_abi(&host_platform, &snapshot_dir.join("checkpoint.bin"))?
             .to_string(),
@@ -4908,10 +4924,8 @@ pub fn validate_capture_profile(vm: &VmRecord, host_mounts: bool) -> Result<()> 
 /// [`validate_capture_profile`], and whether the capture stops the machine (a
 /// pause): its mighty volumes then stay where they are, attached to nothing
 /// until it is resumed, and need no capture of their own.
-fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, stops: bool) -> Result<()> {
+fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, _stops: bool) -> Result<()> {
     let mut unsupported = Vec::new();
-    #[cfg(not(unix))]
-    let _ = stops;
     if vm.network_backend == Some(crate::network::NetworkBackend::Host) {
         unsupported.push("host networking");
     }
@@ -4926,14 +4940,6 @@ fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, stops: bool) ->
     }
     if !vm.secret_refs.is_empty() {
         unsupported.push("host secret references");
-    }
-    // A checkpoint copies the machine's disk files; a disk on a mighty volume
-    // is a device over a store, to be captured there as a snapshot. A pause
-    // captures nothing of it: the machine stops, the volume is released as
-    // it stands, and the resume takes it back only if it still stands so.
-    #[cfg(unix)]
-    if !stops && crate::mighty_volume::on_volumes(&crate::agent::vm_data_dir(&vm.name)) {
-        unsupported.push("mounted mighty volumes");
     }
     // A `.smolmachine` source is recorded in the checkpoint and attached again
     // on restore, and so is a registry image the host fetched for a machine
@@ -8866,6 +8872,7 @@ pub(crate) fn test_checkpoint_settings(vm: &VmRecord) -> smolvm_pack::format::Ch
 pub(crate) fn test_checkpoint_manifest() -> PortableCheckpointManifest {
     PortableCheckpointManifest {
         memory_kept_beside: false,
+        volumes: Vec::new(),
         host_mounts: Vec::new(),
         version: FORMAT_VERSION,
         runtime_abi: RUNTIME_ABI.to_string(),
@@ -10664,6 +10671,7 @@ mod tests {
         };
         let metadata = PortableCheckpointManifest {
             memory_kept_beside: false,
+            volumes: Vec::new(),
             host_mounts: Vec::new(),
             version: FORMAT_VERSION,
             runtime_abi: RUNTIME_ABI.to_string(),
@@ -12206,6 +12214,7 @@ mod tests {
         use crate::data::resources::DiskDurability;
         let with = |durability: Option<&str>| PortableCheckpointManifest {
             memory_kept_beside: false,
+            volumes: Vec::new(),
             disk_durability: durability.map(str::to_string),
             ..minimal_checkpoint_manifest()
         };
@@ -12252,6 +12261,7 @@ mod tests {
         assert_eq!(
             restored_network_backend(&PortableCheckpointManifest {
                 memory_kept_beside: false,
+                volumes: Vec::new(),
                 network: Some(network),
                 ..minimal_checkpoint_manifest()
             })
@@ -13138,6 +13148,7 @@ mod tests {
         };
         let captured = PortableCheckpointManifest {
             memory_kept_beside: false,
+            volumes: Vec::new(),
             cache_disk: Some(smolvm_pack::format::CheckpointCacheDisk {
                 base: "deps-v1.raw".into(),
                 sha256: cache.base_digest().unwrap(),
@@ -13191,6 +13202,7 @@ mod tests {
         std::fs::write(&slot_base, vec![0u8; 64]).unwrap();
         let captured = PortableCheckpointManifest {
             memory_kept_beside: false,
+            volumes: Vec::new(),
             cache_disk: Some(smolvm_pack::format::CheckpointCacheDisk {
                 base: "slot.raw".into(),
                 sha256: "00".repeat(32),

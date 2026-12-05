@@ -4761,6 +4761,7 @@ mod tests {
         };
         manifest.checkpoint = Some(PortableCheckpointManifest {
             memory_kept_beside: false,
+            volumes: Vec::new(),
             host_mounts: Vec::new(),
             version: 1,
             runtime_abi: "test".into(),

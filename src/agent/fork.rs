@@ -3538,19 +3538,6 @@ pub(crate) fn prepare_forks_reusing(
     let golden_was_paused = fork_base_already_paused(&status);
     tracing::info!(%golden, phase = "source_ready", elapsed_ms = preparation_started.elapsed().as_millis() as u64, "fork preparation progress");
     let fork_continue = source_policy.continues();
-    // A branch's memory knows its volumes as they stood at the capture, and
-    // a volume can be copied at that instant only if its machine writes
-    // nothing after it: the source is frozen, or it is not branched.
-    #[cfg(unix)]
-    if fork_continue && !golden_was_paused && crate::mighty_volume::on_volumes(&vm_data_dir(golden))
-    {
-        return Err(Error::agent_conflict(
-            "branching",
-            format!(
-                "machine '{golden}' mounts volumes, and such a machine is branched only with its source frozen (--freeze-source, or freezeSource in the API)"
-            ),
-        ));
-    }
     let userfaultfd_available = kernel_fault_userfaultfd_available();
     let requested_ram_mode = std::env::var("SMOLVM_BRANCH_RAM_MODE").ok();
     let live_ram_mode = fork_continue
@@ -3741,11 +3728,57 @@ pub(crate) fn prepare_forks_reusing(
         } else {
             "FORK"
         };
+        // A source that goes on running has its volumes copied before the
+        // capture, at the instant the capture will be of: it is paused here
+        // with its devices drained, its volumes are snapshotted, and the fork
+        // that follows captures that same paused machine and starts it again.
+        #[cfg(unix)]
+        let volumes_held = fork_continue && crate::mighty_volume::on_volumes(&gdir);
+        #[cfg(not(unix))]
+        let volumes_held = false;
+        #[cfg(unix)]
+        if volumes_held {
+            let held = control_socket_cmd(&ctl, "PAUSE_QUIESCED").and_then(|reply| {
+                if reply.starts_with("OK") {
+                    Ok(())
+                } else if reply.trim() == "ERR EINVAL unknown command" {
+                    Err(Error::agent_conflict(
+                        "branching",
+                        format!(
+                            "machine '{golden}' mounts volumes and runs on a runtime that cannot hold it still for their copy; branch it with its source frozen (--freeze-source), or restart it under this smolvm"
+                        ),
+                    ))
+                } else {
+                    Err(Error::agent("fork", explain_fork_reply(golden, &reply)))
+                }
+            });
+            let copied = held.and_then(|()| {
+                crate::mighty_volume::snapshot_for_branches(&gdir).inspect_err(|_| {
+                    let _ = control_socket_cmd(&ctl, "RESUME");
+                })
+            });
+            if let Err(error) = copied {
+                if forkpoint_armed {
+                    let _ = park_forkpoint_after_capture(golden);
+                }
+                return Err(rollback_new_snapshot(
+                    db,
+                    golden,
+                    &snapshot_dir,
+                    false,
+                    error,
+                ));
+            }
+        }
         let reply = control_socket_cmd_with_timeout(
             &ctl,
             &format!("{fork_verb} {}", snapshot_dir.display()),
             fork_capture_timeout(golden_rec.mem),
         );
+        // A fork that did not happen leaves the source as this left it.
+        if volumes_held && !reply.as_ref().is_ok_and(|reply| reply.starts_with("OK")) {
+            let _ = control_socket_cmd(&ctl, "RESUME");
+        }
         if fork_continue && forkpoint_armed {
             if let Err(error) = park_forkpoint_after_capture(golden) {
                 tracing::warn!(%golden, %error, "continued source did not park after capture");
@@ -3801,18 +3834,21 @@ pub(crate) fn prepare_forks_reusing(
             response = %reply,
             "fork: golden RAM checkpoint written"
         );
-        // The source is frozen as of this capture and writes nothing more:
-        // its volumes are snapshotted now, as its branches' memory knows
-        // them, and every branch of this capture is given a clone of that.
+        // A source frozen by this capture writes nothing more: its volumes
+        // are snapshotted now, as its branches' memory knows them. (One that
+        // goes on running had them snapshotted before the capture, above.)
+        // Every branch of this capture is given a clone of that snapshot.
         #[cfg(unix)]
-        if let Err(error) = crate::mighty_volume::snapshot_for_branches(&gdir) {
-            return Err(rollback_new_snapshot(
-                db,
-                golden,
-                &snapshot_dir,
-                false,
-                error,
-            ));
+        if !volumes_held {
+            if let Err(error) = crate::mighty_volume::snapshot_for_branches(&gdir) {
+                return Err(rollback_new_snapshot(
+                    db,
+                    golden,
+                    &snapshot_dir,
+                    false,
+                    error,
+                ));
+            }
         }
         // The generation this branch made is immutable now that the source
         // runs on its new overlay. A chain still past the limit (nothing below

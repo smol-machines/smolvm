@@ -590,6 +590,14 @@ impl PackRunCmd {
         // 3. Read manifest (safe now that checksum is verified)
         let manifest = read_manifest_from_sidecar(&sidecar_path)
             .map_err(|e| Error::agent("read manifest", e.to_string()))?;
+        // A pack of a machine with volumes names copies kept in a volume
+        // store; a run in place has no machine to give a clone of them to.
+        if !manifest.volumes.is_empty() && !self.info {
+            return Err(Error::config(
+                "pack run",
+                "this pack's machine mounts named volumes; make a machine from it (`smolvm machine create --name NAME --from FILE.smolmachine`) on a host set to its volume store",
+            ));
+        }
 
         // 4. Handle --info: show manifest and exit
         if self.info {
