@@ -307,6 +307,8 @@ pub fn seed_manifest_from_vm(manifest: &mut PackManifest, vm: &VmRecord, assets:
 pub struct ValidatedManifestEgress {
     /// Private-range exceptions; `Some([])` blocks every private range.
     pub block_private: Option<Vec<String>>,
+    /// `--enforce-sni`, over the names in `dns_filter_hosts`.
+    pub enforce_sni: bool,
     /// Outbound CIDR allow-list carried with the pack.
     pub allowed_cidrs: Option<Vec<String>>,
     /// Hostnames and patterns permitted by the guest DNS filter.
@@ -323,6 +325,7 @@ impl ValidatedManifestEgress {
         allowed_cidrs: Option<Vec<String>>,
         dns_filter_hosts: Option<Vec<String>>,
         block_private: Option<Vec<String>>,
+        enforce_sni: bool,
         rules: Vec<smolvm_protocol::EgressRule>,
     ) -> Self {
         let replaces_allow_list = allowed_cidrs.is_some() || dns_filter_hosts.is_some();
@@ -349,6 +352,7 @@ impl ValidatedManifestEgress {
                 self.dns_filter_hosts
             },
             block_private: block_private.or(self.block_private),
+            enforce_sni: enforce_sni || self.enforce_sni,
             egress_rules,
         }
     }
@@ -414,6 +418,7 @@ pub fn validated_manifest_egress(
         .collect::<crate::Result<Vec<_>>>()?;
     Ok(ValidatedManifestEgress {
         block_private,
+        enforce_sni: false,
         allowed_cidrs,
         dns_filter_hosts,
         egress_rules,
@@ -704,6 +709,7 @@ impl ExportVm {
                 disk_volumes: Vec::new(),
                 volume_mounts: Vec::new(),
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: None,
                 egress_rules: Vec::new(),
                 network_name: None,
@@ -2260,6 +2266,7 @@ mod from_vm_manifest_tests {
             validated_manifest_egress(&m).unwrap(),
             ValidatedManifestEgress {
                 block_private: rec.block_private,
+                enforce_sni: false,
                 allowed_cidrs: rec.allowed_cidrs,
                 dns_filter_hosts: rec.dns_filter_hosts,
                 egress_rules: rec.egress_rules,

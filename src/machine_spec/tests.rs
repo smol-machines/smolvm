@@ -1140,6 +1140,7 @@ fn cases() -> Vec<Case> {
         allowed_cidrs,
         allowed_hosts,
         block_private,
+        enforce_sni,
         egress_rules,
         credentials,
         credentials_supplied_only,
@@ -1480,6 +1481,20 @@ fn cases() -> Vec<Case> {
         )
         .cli(&["--block-private", "--allow-private", "10.1.0.0/16"])
         .embedded(|e, _| e.spec.resources.block_private = Some(vec!["10.1.0.0/16".into()])),
+        case!(
+            enforce_sni,
+            |s, _| {
+                s.allowed_hosts = Some(vec!["example.com".into()]);
+                s.enforce_sni = true;
+            },
+            |r| r.enforce_sni
+        )
+        // We need a list of names to enforce, so we also have to set allow-host-pattern here.
+        .cli(&["--allow-host-pattern", "example.com", "--enforce-sni"])
+        .embedded(|e, _| {
+            e.spec.allowed_hosts = vec!["example.com".into()];
+            e.spec.resources.enforce_sni = true;
+        }),
         case!(
             egress_rules,
             |s, _| s.egress_rules = crate::cli::vm_common::deny_cidr_rules(&["192.0.2.0/24".into()]),
@@ -2201,6 +2216,31 @@ fn explicit_egress_is_replaced_as_a_unit_when_specs_are_overlaid() {
 }
 
 #[test]
+fn enforcing_sni_needs_an_allow_host_list_to_enforce() {
+    let spec = |allowed_hosts, allowed_cidrs| CreateSpec {
+        enforce_sni: true,
+        allowed_hosts,
+        allowed_cidrs,
+        ..Default::default()
+    };
+    for src in SOURCES {
+        // With no names listed there is nothing to enforce, so refuse instead
+        // of letting the flag silently do nothing. An allow-CIDR list is not a
+        // list of names.
+        for (hosts, cidrs) in [
+            (None, None),
+            (Some(vec![]), None),
+            (None, Some(vec!["10.0.0.0/8".into()])),
+        ] {
+            let error = refusal(spec(hosts, cidrs), src);
+            assert!(error.contains("--enforce-sni"), "{src:?}: {error}");
+        }
+        let record = fresh(spec(Some(vec!["example.com".into()]), None), src);
+        assert!(record.enforce_sni, "{src:?}");
+    }
+}
+
+#[test]
 fn explicit_egress_rejects_invalid_hosts_cidrs_and_unenforceable_backends() {
     use crate::data::network::EgressPolicy;
     for policy in [
@@ -2326,6 +2366,32 @@ fn explicit_egress_keeps_credential_reachability_and_host_source_checks() {
 }
 
 #[test]
+fn a_request_can_enforce_names_over_a_packs_allow_list() {
+    let mut manifest = pack_manifest();
+    manifest.dns_filter_hosts = Some(vec!["old.test".into()]);
+    for caller in [Caller::Cli, Caller::Embedded] {
+        let make = |hosts: Option<&str>, cidr: Option<&str>| {
+            let spec = CreateSpec {
+                enforce_sni: true,
+                allowed_hosts: hosts.map(|host| vec![host.into()]),
+                allowed_cidrs: cidr.map(|cidr| vec![cidr.into()]),
+                ..Default::default()
+            };
+            resolve(SpecSource::Pack(&manifest), spec, caller).and_then(|spec| spec.to_record("m"))
+        };
+        // Over the pack's own hosts, or over other names that replace them.
+        for (hosts, want) in [(None, "old.test"), (Some("new.test"), "new.test")] {
+            let record = make(hosts, None).unwrap();
+            assert!(record.enforce_sni, "{caller:?}");
+            assert_eq!(record.dns_filter_hosts, Some(vec![want.into()]));
+        }
+        // Addresses in their place leave nothing to enforce, so it is refused.
+        let error = make(None, Some("10.0.0.0/8")).unwrap_err().to_string();
+        assert!(error.contains("--enforce-sni"), "{caller:?}: {error}");
+    }
+}
+
+#[test]
 fn packed_private_network_restrictions_survive_import_and_cli_overrides() {
     let mut manifest = pack_manifest();
     manifest.block_private = Some(vec!["192.168.1.0/24".into()]);
@@ -2335,7 +2401,7 @@ fn packed_private_network_restrictions_survive_import_and_cli_overrides() {
     let extra_rules = crate::cli::vm_common::deny_cidr_rules(&["172.16.0.0/12".into()]);
     let packed = crate::pack_export::validated_manifest_egress(&manifest)
         .unwrap()
-        .with_cli_overrides(None, None, None, extra_rules.clone());
+        .with_cli_overrides(None, None, None, false, extra_rules.clone());
     assert_eq!(packed.allowed_cidrs, manifest.allowed_cidrs);
     assert_eq!(packed.dns_filter_hosts, manifest.dns_filter_hosts);
     assert_eq!(packed.block_private, manifest.block_private);

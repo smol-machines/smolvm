@@ -612,6 +612,9 @@ pub struct CreateVmParams {
     pub allowed_cidrs: Option<Vec<String>>,
     /// `--block-private` and its `--allow-private` exceptions.
     pub block_private: Option<Vec<String>>,
+    /// `--enforce-sni`: the TLS SNI or HTTP `Host` of a connection must name an
+    /// allowed host, not only resolve to an allowed address.
+    pub enforce_sni: bool,
     /// Ordered egress rules. `--deny-cidr` and `[network] deny_cidrs` become
     /// `Deny` rules at the front, so a deny wins over any later allow.
     pub egress_rules: Vec<smolvm_protocol::EgressRule>,
@@ -837,6 +840,7 @@ impl CreateVmParams {
             cache_disk,
             allowed_cidrs,
             block_private,
+            enforce_sni,
             egress_rules,
             restart_policy,
             restart_max_retries,
@@ -917,6 +921,7 @@ impl CreateVmParams {
             allowed_cidrs,
             allowed_hosts: dns_filter_hosts,
             block_private,
+            enforce_sni,
             egress_rules,
             credentials: credential_policy,
             credentials_supplied_only: false,
@@ -3708,6 +3713,10 @@ pub fn machine_status_json(name: &str, record: &VmRecord) -> serde_json::Value {
     // The private-range block and its exceptions, present only when set.
     if let Some(exceptions) = &record.block_private {
         fields.insert("block_private".into(), serde_json::json!(exceptions));
+    }
+    // Present only when the allow list is also enforced by name (`--enforce-sni`).
+    if record.enforce_sni {
+        fields.insert("enforce_sni".into(), serde_json::json!(true));
     }
     // The guest resolver and its options, present only when set (`--dns`,
     // `--dns-option`), so tooling can see what the guest resolv.conf gets.

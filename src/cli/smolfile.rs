@@ -539,6 +539,7 @@ pub fn build_create_spec(
             allowed_cidrs,
             allowed_hosts: (!sf_allow_hosts.is_empty()).then_some(sf_allow_hosts),
             block_private,
+            enforce_sni: network.enforce_sni,
             egress_rules,
             credentials: (!network.credentials.is_empty()).then_some(
                 smolvm::credentials::CredentialPolicy {
@@ -673,6 +674,7 @@ pub fn build_create_params(
         allowed_cidrs,
         allowed_hosts,
         block_private,
+        enforce_sni,
         egress_rules,
         credentials,
         // `machine run` reads credential values from this host.
@@ -730,6 +732,7 @@ pub fn build_create_params(
         disk_durability: disk_durability.unwrap_or_default(),
         allowed_cidrs,
         block_private,
+        enforce_sni,
         egress_rules,
         restart_policy,
         restart_max_retries,
@@ -1266,6 +1269,7 @@ allow_private = ["192.168.1.0/24"]
             effective_pack_allow_list(None, &manifest).unwrap(),
             smolvm::pack_export::ValidatedManifestEgress {
                 block_private: params.block_private.clone(),
+                enforce_sni: params.enforce_sni,
                 allowed_cidrs: params.allowed_cidrs.clone(),
                 dns_filter_hosts: params.dns_filter_hosts.clone(),
                 egress_rules: params.egress_rules.clone(),

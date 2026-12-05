@@ -963,6 +963,7 @@ impl PackCreateCmd {
                 disk_volumes: Vec::new(),
                 volume_mounts: Vec::new(),
                 block_private: None,
+                enforce_sni: false,
                 gpu_vram_mib: None,
                 rosetta: false,
                 no_workspace: false,
@@ -1306,6 +1307,7 @@ impl PackCreateCmd {
             pack_config.allowed_cidrs,
             pack_config.dns_filter_hosts,
             pack_config.block_private,
+            false,
             pack_config.egress_rules,
         );
         manifest.allowed_cidrs = policy.allowed_cidrs;

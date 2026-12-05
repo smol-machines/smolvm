@@ -516,6 +516,11 @@ pub struct VmRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_private: Option<Vec<String>>,
 
+    /// Enforce the allow-host list by TLS SNI and HTTP `Host` as well as by
+    /// address (`--enforce-sni`). See `VmResources::enforce_sni`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce_sni: bool,
+
     /// Volume mounts (host_path, guest_path, read_only).
     #[serde(default)]
     pub mounts: Vec<(String, String, bool)>,
@@ -1110,6 +1115,7 @@ impl VmRecord {
             cache_disk: None,
             disk_volumes: Vec::new(),
             block_private: None,
+            enforce_sni: false,
             mounts,
             staged_mounts: Vec::new(),
             recorded_ownership: false,
@@ -1231,6 +1237,7 @@ impl VmRecord {
             cache_disk: None,
             disk_volumes: Vec::new(),
             block_private: None,
+            enforce_sni: false,
             mounts,
             staged_mounts: Vec::new(),
             recorded_ownership: false,
@@ -2038,6 +2045,7 @@ impl VmRecord {
             disk_volumes: self.disk_volumes.clone(),
             volume_mounts: Vec::new(),
             block_private: self.block_private.clone(),
+            enforce_sni: self.enforce_sni,
             allowed_cidrs: self.allowed_cidrs.clone(),
             egress_rules: self.egress_rules.clone(),
             dns: self.dns,
