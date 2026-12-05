@@ -12,7 +12,7 @@
 - A checkpoint restore packs, and the restore path is not `machine restore`
 - An isolated data root on Linux does not carry the agent rootfs
 - `smolvm machine prune` needs a machine, and it starts one
-- On Windows the stub is written without `.exe`
+- On Windows the stub's name ends in `.exe`, and the sidecar's too
 - Corrections
 
 ## `--output` names the stub, not the sidecar
@@ -22,10 +22,12 @@ is created automatically as `<output>.smolmachine` and to pass `--output ./foo`.
 than guessing. `scripts/pack-image.sh` and `scripts/pack-machine.sh` refuse the `.smolmachine`
 form before the CLI sees it.
 
-## On Windows the stub is written without `.exe`
+## On Windows the stub's name ends in `.exe`, and the sidecar's too
 
-`pack create -o pimg` on Windows writes `pimg` and `pimg.smolmachine`, and PowerShell refuses to
-execute the extensionless stub:
+From v1.38.0, `pack create -o pimg` on Windows writes `pimg.exe` and `pimg.exe.smolmachine`, so a
+script that looks for `pimg.smolmachine` finds nothing there; v1.38.2 ran both as written.
+Through v1.37.7 it wrote `pimg` and `pimg.smolmachine`, and PowerShell refused to execute the
+extensionless stub:
 
 ```
 ERROR: Cannot run a document in the middle of a pipeline: C:\...\pimg.
@@ -33,7 +35,7 @@ ERROR: Cannot run a document in the middle of a pipeline: C:\...\pimg.
 
 Rename it to `p.exe` with `p.exe.smolmachine` beside it and it runs, printing `PACK_IMG_OK` from
 the packaged entrypoint. The sidecar has to be renamed too, because the stub looks for its own
-name plus `.smolmachine`. Observed on v1.14.6; `references/windows.md` has the run.
+name plus `.smolmachine`. Observed on v1.14.6 and v1.34.0; `references/windows.md` has the runs.
 
 ## The stub takes a subcommand, and a bare `--` is rejected
 
