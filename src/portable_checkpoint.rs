@@ -2114,7 +2114,11 @@ fn checkpoint_rootfs_dir(options: &CaptureOptions, vm: &VmRecord) -> Result<Path
 /// A checkpointable source and whether it is frozen as a branch base: paused
 /// in its VMM for its branches, so it is captured without being resumed or
 /// asked anything through its paused guest.
-fn validated_capture_source(name: &str, host_mounts: bool) -> Result<(SmolvmConfig, bool)> {
+fn validated_capture_source(
+    name: &str,
+    host_mounts: bool,
+    stops: bool,
+) -> Result<(SmolvmConfig, bool)> {
     let config = SmolvmConfig::load()?;
     config.db().require_completed_resize(name)?;
     let vm = config
@@ -2131,7 +2135,7 @@ fn validated_capture_source(name: &str, host_mounts: bool) -> Result<(SmolvmConf
             ))
         }
     };
-    validate_capture_profile(vm, host_mounts)?;
+    validate_capture_profile_of(vm, host_mounts, stops)?;
 
     let control = crate::agent::fork::control_socket_path(name);
     let status = crate::agent::fork::control_socket_cmd(&control, "STATUS").map_err(|error| {
@@ -2211,7 +2215,7 @@ fn checkpoint_device_profile(
 /// Inspect a portable source without capturing memory, stopping execution,
 /// staging image archives, or allocating destination resources.
 pub fn capture_requirements(name: &str) -> Result<CheckpointRequirements> {
-    let (config, _) = validated_capture_source(name, false)?;
+    let (config, _) = validated_capture_source(name, false, false)?;
     let vm = config
         .vms
         .get(name)
@@ -2452,7 +2456,7 @@ fn capture_with_completion(
     // be ineligible. The source is revalidated under the cross-process lock
     // immediately before capture so this fast preflight is never trusted for
     // the consistency boundary.
-    let (_, frozen) = validated_capture_source(name, options.host_mounts)?;
+    let (_, frozen) = validated_capture_source(name, options.host_mounts, stop_after_capture)?;
     // A frozen source stays frozen for its branches: it cannot be stopped by a
     // pause, and its RAM is captured whole rather than streamed into a store.
     if frozen && (stop_after_capture || options.store_dir.is_some()) {
@@ -2562,7 +2566,8 @@ fn capture_with_completion(
     // fork resizing the same scope. Release before packaging and compression.
     let mut source_lock = Some(crate::agent::fork::lock_fork_source(name)?);
     let mut release_source = Some(release_source);
-    let (config, still_frozen) = validated_capture_source(name, options.host_mounts)?;
+    let (config, still_frozen) =
+        validated_capture_source(name, options.host_mounts, stop_after_capture)?;
     if still_frozen != frozen {
         return Err(Error::agent_conflict(
             "checkpoint machine",
@@ -4897,7 +4902,16 @@ pub fn attach_cached_checkpoint_pack(
 /// restore re-attaches their directories, whose contents must be transferred
 /// separately to move hosts. Staged mounts stay unsupported either way.
 pub fn validate_capture_profile(vm: &VmRecord, host_mounts: bool) -> Result<()> {
+    validate_capture_profile_of(vm, host_mounts, false)
+}
+
+/// [`validate_capture_profile`], and whether the capture stops the machine (a
+/// pause): its mighty volumes then stay where they are, attached to nothing
+/// until it is resumed, and need no capture of their own.
+fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, stops: bool) -> Result<()> {
     let mut unsupported = Vec::new();
+    #[cfg(not(unix))]
+    let _ = stops;
     if vm.network_backend == Some(crate::network::NetworkBackend::Host) {
         unsupported.push("host networking");
     }
@@ -4914,9 +4928,11 @@ pub fn validate_capture_profile(vm: &VmRecord, host_mounts: bool) -> Result<()> 
         unsupported.push("host secret references");
     }
     // A checkpoint copies the machine's disk files; a disk on a mighty volume
-    // is a device over a store, to be captured there as a snapshot.
+    // is a device over a store, to be captured there as a snapshot. A pause
+    // captures nothing of it: the machine stops, the volume is released as
+    // it stands, and the resume takes it back only if it still stands so.
     #[cfg(unix)]
-    if crate::mighty_volume::on_volumes(&crate::agent::vm_data_dir(&vm.name)) {
+    if !stops && crate::mighty_volume::on_volumes(&crate::agent::vm_data_dir(&vm.name)) {
         unsupported.push("mounted mighty volumes");
     }
     // A `.smolmachine` source is recorded in the checkpoint and attached again
@@ -8394,6 +8410,11 @@ pub fn paused_memory_lost(record: &VmRecord) -> bool {
     let Some(artifact) = record.paused_checkpoint.as_ref() else {
         return false;
     };
+    // Its volumes changed under it: the memory is there and is of no use.
+    #[cfg(unix)]
+    if crate::mighty_volume::pause_lost(&crate::agent::vm_data_dir(&record.name)) {
+        return true;
+    }
     let Ok(manifest) = smolvm_pack::packer::read_manifest_from_sidecar(artifact) else {
         return false;
     };
@@ -8427,6 +8448,8 @@ pub fn give_up_lost_pause(name: &str) -> Result<bool> {
         record.state = RecordState::Stopped;
     })?;
     let vm_data = crate::agent::vm_data_dir(name);
+    #[cfg(unix)]
+    crate::mighty_volume::forget_pause_lost(&vm_data);
     if let Some(path) = artifact {
         if let Err(error) = std::fs::remove_file(&path) {
             tracing::warn!(%error, path = %path.display(), "could not remove a given-up pause's artifact");
@@ -8466,6 +8489,10 @@ pub(crate) fn prepare_paused_restore(record: &VmRecord) -> Result<Option<Restore
     validate_compatibility(checkpoint)?;
     let cache_base = resolve_cache_base(checkpoint, record.cache_disk.as_ref())?;
     let vm_data = crate::agent::vm_data_dir(&record.name);
+    // Before anything of the machine is touched: its volumes, taken back only
+    // if they are as its saved memory knows them.
+    #[cfg(unix)]
+    crate::mighty_volume::attach_as_left(&vm_data)?;
     // A pause leaves the machine's own disks exactly as captured unless
     // something wrote to them since; then they need not be installed again.
     let keep_disks = paused_disks_intact(&vm_data, artifact, &checkpoint.disks);

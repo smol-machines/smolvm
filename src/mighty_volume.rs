@@ -253,18 +253,130 @@ impl StorageVolume {
 
     /// Commit what the volume holds and release its device. Failure is
     /// reported, not fatal: the next attach picks the volume up either way.
-    pub fn detach(&self) {
+    /// Returns where the volume was left, when the daemon says.
+    pub fn detach(&self) -> Option<Left> {
         match self.command(&format!("detach {}", self.name)) {
-            Ok(reply) if reply.contains("is not attached") => {}
+            Ok(reply) if reply.contains("is not attached") => None,
             Ok(reply) if reply.starts_with("error") => {
-                tracing::warn!(volume = %self.name, %reply, "storage volume was not detached")
+                tracing::warn!(volume = %self.name, %reply, "storage volume was not detached");
+                None
             }
-            Ok(_) => {}
+            Ok(reply) => Left::parse(&reply),
             Err(error) => {
-                tracing::warn!(volume = %self.name, %error, "storage volume was not detached")
+                tracing::warn!(volume = %self.name, %error, "storage volume was not detached");
+                None
             }
         }
     }
+
+    /// Where the attached volume stands now.
+    fn standing(&self) -> Result<Left> {
+        let reply = self.command(&format!("stats {}", self.name))?;
+        Left::parse(&reply).ok_or_else(|| {
+            Error::agent(
+                "storage volume",
+                format!(
+                    "the volume engine does not say who has had volume '{}' (it predates paused machines with volumes); update `mighty`",
+                    self.name
+                ),
+            )
+        })
+    }
+}
+
+/// Where a volume stood when it was last seen: the commit it was at, and
+/// which attachment of it that was. Every attach, by any host, is the next
+/// attachment; a commit is made only of writes. A volume found at the same
+/// commit and at exactly the next attachment has been had by nobody since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Left {
+    epoch: u64,
+    generation: u64,
+}
+
+impl Left {
+    fn parse(stats: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(stats).ok()?;
+        Some(Self {
+            epoch: value.get("epoch")?.as_u64()?,
+            generation: value.get("generation")?.as_u64()?,
+        })
+    }
+
+    fn from_record(text: &str) -> Option<Self> {
+        let (epoch, generation) = text.trim().split_once(' ')?;
+        Some(Self {
+            epoch: epoch.parse().ok()?,
+            generation: generation.parse().ok()?,
+        })
+    }
+
+    /// Whether `now`, just attached, is this volume untouched since.
+    fn is_next(self, now: Self) -> bool {
+        now.epoch == self.epoch && now.generation == self.generation + 1
+    }
+}
+
+/// Where the machine's record of how it left `volume` is kept.
+fn left_file(vm_dir: &Path, volume: &str) -> PathBuf {
+    records_dir(vm_dir).join(format!("{volume}.left"))
+}
+
+/// The mark that a paused machine's volumes are no longer as its saved memory
+/// knows them: its pause cannot be resumed, only given up.
+fn pause_lost_file(vm_dir: &Path) -> PathBuf {
+    records_dir(vm_dir).join("pause-lost")
+}
+
+/// Whether [`attach_as_left`] has found this paused machine's volumes changed.
+pub fn pause_lost(vm_dir: &Path) -> bool {
+    pause_lost_file(vm_dir).exists()
+}
+
+/// The pause is given up: the machine starts from its disks, whatever they
+/// hold now.
+pub fn forget_pause_lost(vm_dir: &Path) {
+    let _ = std::fs::remove_file(pause_lost_file(vm_dir));
+}
+
+/// Attach the volumes of a machine that is about to be resumed, and refuse
+/// unless each is exactly as the machine left it at its pause: the machine's
+/// saved memory holds its filesystems' own account of those disks, and over
+/// a disk that anything has written since, it would write that stale account
+/// back. A volume another host has attached in the meantime, even to read, is
+/// taken to have changed.
+pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
+    for mount in recorded_mounts(vm_dir)? {
+        let name = &mount.volume.name;
+        ensure_daemon(&mount.volume.daemon_dir)?;
+        let left = std::fs::read_to_string(left_file(vm_dir, name))
+            .ok()
+            .and_then(|text| Left::from_record(&text));
+        hold(vm_dir, name)?;
+        let attached = mount
+            .volume
+            .attach_served(true)
+            .and_then(|_| mount.volume.standing());
+        let now = match attached {
+            Ok(now) => now,
+            Err(error) => {
+                release_hold(vm_dir, name);
+                return Err(error);
+            }
+        };
+        if !left.is_some_and(|left| left.is_next(now)) {
+            mount.volume.detach();
+            release_hold(vm_dir, name);
+            let _ = std::fs::write(pause_lost_file(vm_dir), name.as_bytes());
+            return Err(Error::agent_conflict(
+                "resume machine".to_string(),
+                format!(
+                    "volume '{name}' has been attached since this machine was paused, so its saved memory no longer matches the disk and it cannot be resumed; `machine stop` gives the pause up and leaves the machine stopped, to start from the volume as it is now"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the machine mounts any volume.
@@ -838,7 +950,17 @@ pub fn release_after_stop(vm_dir: &Path) {
         // for it and was refused, or never started, has nothing to release:
         // detaching here would take the disk from under the machine using it.
         if holds(vm_dir, &mount.volume.name) {
-            mount.volume.detach();
+            // How it was left, for a paused machine's resume to hold the
+            // volume to ([`attach_as_left`]).
+            let record = left_file(vm_dir, &mount.volume.name);
+            match mount.volume.detach() {
+                Some(left) => {
+                    let _ = std::fs::write(&record, format!("{} {}", left.epoch, left.generation));
+                }
+                None => {
+                    let _ = std::fs::remove_file(&record);
+                }
+            }
             release_hold(vm_dir, &mount.volume.name);
         }
     }
