@@ -1156,6 +1156,21 @@ pub struct ApiErrorResponse {
 // ============================================================================
 // Machine Types
 // ============================================================================
+/// A named volume for a machine to mount.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NamedVolumeSpec {
+    /// The volume's name (letters, digits, `-`, `_`, `.`), within the
+    /// request's namespace if it has one. Made at first start if there is none.
+    #[schema(example = "pgdata")]
+    pub name: String,
+    /// Where the machine mounts it.
+    #[schema(example = "/data")]
+    pub target: String,
+    /// Mount it read-only.
+    #[serde(default)]
+    pub read_only: bool,
+}
 
 /// Request to create a new machine.
 ///
@@ -1190,6 +1205,17 @@ pub struct CreateMachineRequest {
     #[serde(default)]
     #[schema(example = json!(["/var/lib/docker", "/var/lib/containerd"]))]
     pub disk_volumes: Vec<String>,
+    /// Named volumes the machine mounts: disks kept in the host's volume
+    /// store, which outlive the machine (the CLI's `-v NAME:/path`). Linux
+    /// hosts with a volume store set; not with `from` or `registryRef`.
+    #[serde(default)]
+    pub volumes: Vec<NamedVolumeSpec>,
+    /// The namespace the machine's volumes are in: the tenant it belongs to.
+    /// A volume named NAME is kept as NAMESPACE.NAME, so no name one
+    /// namespace gives is another's volume. A host that serves more than one
+    /// tenant requires it. Lower-case letters and digits.
+    #[serde(default)]
+    pub volume_namespace: Option<String>,
     /// Port mappings (host:guest).
     #[serde(default)]
     pub ports: Vec<PortSpec>,

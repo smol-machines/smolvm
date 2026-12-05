@@ -5443,6 +5443,14 @@ pub struct CreateCmd {
     #[arg(long = "volume-data-key-file", value_name = "PATH")]
     pub volume_data_key_file: Option<std::path::PathBuf>,
 
+    /// The namespace the machine's volumes are in: a tenant. A volume named
+    /// NAME is kept as NAMESPACE.NAME, so the same name in another namespace
+    /// is another volume, and where the host has a key directory
+    /// (`smolvm config volumes --key-dir`) the namespace's own key encrypts
+    /// it. Lower-case letters and digits. Fixed at creation.
+    #[arg(long = "volume-namespace", value_name = "NAMESPACE")]
+    pub volume_namespace: Option<String>,
+
     /// The most requests a second each of the machine's volumes may make
     /// (default: no cap).
     #[arg(long = "volume-iops-cap", value_name = "N")]
@@ -5965,6 +5973,8 @@ impl CreateCmd {
         let volume_mounts = named_volumes
             .into_iter()
             .map(|(volume, target, read_only)| {
+                let (volume, namespace_key) =
+                    smolvm::mighty_volume::in_namespace(self.volume_namespace.as_deref(), &volume)?;
                 let volume = smolvm::mighty_volume::StorageVolume::new(
                     &volume,
                     Some(
@@ -5975,7 +5985,10 @@ impl CreateCmd {
                     None,
                 )?
                 .with_attach_flags(
-                    self.volume_data_key_file.as_deref(),
+                    // A key named outright is the one used.
+                    self.volume_data_key_file
+                        .as_deref()
+                        .or(namespace_key.as_deref()),
                     self.volume_iops_cap,
                     self.volume_mbps_cap,
                 )?
@@ -6048,6 +6061,7 @@ impl CreateCmd {
             volume_daemon: _,
             volume_fs: _,
             volume_data_key_file: _,
+            volume_namespace: _,
             volume_iops_cap: _,
             volume_mbps_cap: _,
             labels,

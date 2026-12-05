@@ -3231,6 +3231,54 @@ async fn create_machine_to_end(
     // cap are needed.
     let name = req.name.clone().unwrap_or_else(generate_machine_name);
     validate_vm_name(&name, "machine name").map_err(ApiError::BadRequest)?;
+    // Named volumes, each in the request's namespace. Decided before
+    // anything is made: a name that is no volume's, a namespace the host
+    // requires and was not given, or a host with no volume store, makes no
+    // machine.
+    let volumes = std::mem::take(&mut req.volumes);
+    let volume_namespace = req.volume_namespace.take();
+    if !volumes.is_empty() && (req.from.is_some() || req.registry_ref.is_some()) {
+        return Err(ApiError::BadRequest(
+            "volumes cannot be given with a machine made from an artifact: it takes the volumes its artifact names"
+                .into(),
+        ));
+    }
+    #[cfg(not(unix))]
+    if !volumes.is_empty() || volume_namespace.is_some() {
+        return Err(ApiError::BadRequest(
+            "named volumes need a Linux host".into(),
+        ));
+    }
+    #[cfg(unix)]
+    let volume_mounts = volumes
+        .into_iter()
+        .map(|volume| {
+            if !volume.target.starts_with('/') {
+                return Err(crate::Error::mount(
+                    "validate volume",
+                    format!("'{}' is not an absolute path in the machine", volume.target),
+                ));
+            }
+            let (stored, key) =
+                crate::mighty_volume::in_namespace(volume_namespace.as_deref(), &volume.name)?;
+            Ok(crate::mighty_volume::Mount {
+                volume: crate::mighty_volume::StorageVolume::new(
+                    &stored,
+                    Some(&crate::mighty_volume::default_daemon_dir()),
+                    None,
+                )?
+                .with_attach_flags(key.as_deref(), None, None)?,
+                target: volume.target,
+                read_only: volume.read_only,
+            })
+        })
+        .collect::<crate::Result<Vec<_>>>()
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    #[cfg(unix)]
+    for mount in &volume_mounts {
+        crate::mighty_volume::ensure_daemon(&mount.volume.daemon_dir)
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    }
 
     // Fetch a cache disk base this node lacks before any other work, so a bad
     // base is a 400 and not a half-made machine.
@@ -3418,6 +3466,12 @@ async fn create_machine_to_end(
     })
     .await
     .map_err(|e| ApiError::internal(format!("task error: {}", e)))??;
+    // Before the machine can be started: its first launch finds its volumes.
+    #[cfg(unix)]
+    if !volume_mounts.is_empty() {
+        crate::mighty_volume::record_mounts(&vm_data_dir(&name), &volume_mounts)
+            .map_err(|e| ApiError::internal(format!("recording the machine's volumes: {e}")))?;
+    }
 
     if manifest_checkpoint.is_some() {
         crate::portable_checkpoint::log_phase(&name, "api_restore_prepare", &mut checkpoint_phase);
@@ -8480,6 +8534,8 @@ pub(crate) fn create_spec_from_request(
         mem,
         mounts,
         disk_volumes,
+        volumes: _,
+        volume_namespace: _,
         ports,
         network,
         gpu,

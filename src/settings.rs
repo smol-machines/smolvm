@@ -66,6 +66,16 @@ pub struct VolumesSection {
     /// The engine's binary, when it is not beside smolvm or on the PATH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<PathBuf>,
+    /// Refuse a volume that is not in a namespace. Set on a host that serves
+    /// more than one tenant: every volume is then some tenant's own, and no
+    /// name one tenant gives can be another's volume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_namespace: bool,
+    /// Where each namespace's data key is kept, one file a namespace, made
+    /// at the namespace's first volume. What a namespace's volumes keep in
+    /// the store is encrypted with its key and can be read with no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_dir: Option<PathBuf>,
 }
 
 /// smolfleet API configuration.

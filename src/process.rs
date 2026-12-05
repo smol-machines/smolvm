@@ -1182,6 +1182,11 @@ pub(crate) fn build_seccomp_program(
         // writes. Without writev every intercepted HTTPS flow SIGSYS-kills the
         // VMM under `enforce` (syscall 20 on x86_64).
         libc::SYS_writev,
+        // A named volume served over a socket: the VMM's block worker reads
+        // the daemon's answers into more than one buffer at once. Without it
+        // a machine with such a volume was killed at its first read of the
+        // disk, under `serve` alone (the command line starts no filter).
+        libc::SYS_readv,
         // threads & synchronization (vCPU/worker threads, render-thread priority)
         libc::SYS_clone, libc::SYS_clone3, libc::SYS_futex, libc::SYS_set_robust_list,
         libc::SYS_set_tid_address, libc::SYS_rseq, libc::SYS_sched_yield,

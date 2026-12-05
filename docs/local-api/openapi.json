@@ -5357,6 +5357,20 @@
             "description": "Storage disk size in GiB (default: 20).",
             "minimum": 0
           },
+          "volumeNamespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The namespace the machine's volumes are in: the tenant it belongs to.\nA volume named NAME is kept as NAMESPACE.NAME, so no name one\nnamespace gives is another's volume. A host that serves more than one\ntenant requires it. Lower-case letters and digits."
+          },
+          "volumes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NamedVolumeSpec"
+            },
+            "description": "Named volumes the machine mounts: disks kept in the host's volume\nstore, which outlive the machine (the CLI's `-v NAME:/path`). Linux\nhosts with a volume store set; not with `from` or `registryRef`."
+          },
           "workdir": {
             "type": [
               "string",
@@ -7821,6 +7835,31 @@
             "type": "string",
             "description": "Path inside the machine.",
             "example": "/workspace"
+          }
+        },
+        "additionalProperties": false
+      },
+      "NamedVolumeSpec": {
+        "type": "object",
+        "description": "A named volume for a machine to mount.",
+        "required": [
+          "name",
+          "target"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The volume's name (letters, digits, `-`, `_`, `.`), within the\nrequest's namespace if it has one. Made at first start if there is none.",
+            "example": "pgdata"
+          },
+          "readOnly": {
+            "type": "boolean",
+            "description": "Mount it read-only."
+          },
+          "target": {
+            "type": "string",
+            "description": "Where the machine mounts it.",
+            "example": "/data"
           }
         },
         "additionalProperties": false
