@@ -6316,6 +6316,10 @@ pub(crate) struct PausedExportBuild {
     artifact: PathBuf,
     pins: PathBuf,
     layers: Vec<PinnedLayer>,
+    /// The RAM image the pause kept beside the machine and left out of its
+    /// artifact, under a name of this export's own; `None` when the artifact
+    /// holds its RAM.
+    kept_memory: Option<PathBuf>,
 }
 
 /// Take what an off-host export of a paused machine needs while the caller
@@ -6325,7 +6329,28 @@ pub(crate) struct PausedExportBuild {
 /// the layers are another machine's, which nothing writes.
 pub(crate) fn prepare_paused_export(vm_data: &Path, artifact: &Path) -> Result<PausedExport> {
     let layers = paused_layers(vm_data, artifact)?;
-    if layers.is_empty() {
+    // A pause on this host wrote the machine's RAM once, beside the machine,
+    // and its artifact says so and does not hold it. An export leaves the
+    // host: it has to carry that RAM, or what arrives elsewhere can never be
+    // resumed. (For one release it did not, and the export of every paused
+    // machine was 27 MiB of everything but its memory.)
+    // An artifact whose manifest cannot be read here is handed on as it is,
+    // as before: building the export reads it again and says why.
+    let manifest = smolvm_pack::packer::read_manifest_from_sidecar(artifact).ok();
+    let kept_source = match manifest.as_ref().and_then(|m| m.checkpoint.as_ref()) {
+        Some(checkpoint) if checkpoint.memory_kept_beside => Some(
+            kept_resume_inputs(vm_data, artifact, checkpoint)
+                .map(|dir| dir.join(&checkpoint.memory.path))
+                .ok_or_else(|| {
+                    Error::agent(
+                        "export paused checkpoint",
+                        "the machine's paused RAM image is missing or is not as the pause left it, so there is nothing whole to export",
+                    )
+                })?,
+        ),
+        _ => None,
+    };
+    if layers.is_empty() && kept_source.is_none() {
         return Ok(PausedExport::Ready(std::fs::File::open(artifact)?));
     }
     // Beside the data directory, like the pins, so the links are on their
@@ -6356,11 +6381,23 @@ pub(crate) fn prepare_paused_export(vm_data: &Path, artifact: &Path) -> Result<P
         std::fs::hard_link(&pin, pins.join(&layer.pin))
             .map_err(|error| Error::agent("link pinned layer", error.to_string()))?;
     }
+    // Another name for the kept image, taken under the caller's lock like
+    // the rest: a resume may consume the original while this builds.
+    let kept_memory = match kept_source {
+        Some(source) => {
+            let link = work.path().join("kept-memory.bin");
+            std::fs::hard_link(&source, &link)
+                .map_err(|error| Error::agent("link paused RAM image", error.to_string()))?;
+            Some(link)
+        }
+        None => None,
+    };
     Ok(PausedExport::Build(PausedExportBuild {
         work,
         artifact: linked,
         pins,
         layers,
+        kept_memory,
     }))
 }
 
@@ -6368,7 +6405,7 @@ impl PausedExportBuild {
     /// Build the complete artifact, open and already unlinked.
     pub(crate) fn build(self) -> Result<std::fs::File> {
         let footer = ensure_checkpoint_layout(&self.artifact)?;
-        let manifest = smolvm_pack::packer::read_manifest_from_sidecar(&self.artifact)
+        let mut manifest = smolvm_pack::packer::read_manifest_from_sidecar(&self.artifact)
             .map_err(|error| Error::agent("read paused checkpoint", error.to_string()))?;
         let staging = self.work.path().join("assets");
         // A resume removes the pause artifact's own name meanwhile.
@@ -6382,6 +6419,24 @@ impl PausedExportBuild {
         .map_err(|error| Error::agent("extract paused checkpoint", error.to_string()))?;
         for layer in &self.layers {
             install_pinned_layer_from(&self.pins, layer, &staging)?;
+        }
+        // The RAM the artifact left out goes in where a pause that packed it
+        // would have put it, and the artifact stops saying it is elsewhere.
+        if let Some(kept) = &self.kept_memory {
+            let checkpoint = manifest.checkpoint.as_mut().ok_or_else(|| {
+                Error::agent(
+                    "export paused checkpoint",
+                    "artifact has no execution state",
+                )
+            })?;
+            let target = staging.join(&checkpoint.memory.path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if std::fs::hard_link(kept, &target).is_err() {
+                crate::disk_utils::clone_or_copy_file(kept, &target)?;
+            }
+            checkpoint.memory_kept_beside = false;
         }
         let output = self.work.path().join("complete.smolcheckpoint");
         let collector = AssetCollector::new(staging)
