@@ -128,6 +128,39 @@ $ smolvm machine run --net --image alpine --allow-host registry.npmjs.org -- \
 wget: bad address 'google.com'                # not in the allow list
 ```
 
+**An allowed host's address admits every site served from it.** `--allow-host` lets the guest
+resolve the name and reach the addresses it resolves to, so on a shared CDN edge a guest can send a
+different TLS server name or `Host` header to the same address and reach another site
+([#2282](https://github.com/smol-machines/smolvm/issues/2282)). `--enforce-sni` closes that: with an
+allow-host list, each connection's TLS SNI, or the `Host` header of a plain HTTP request, must name
+an allowed host, and one that does not is reset.
+
+```bash
+smolvm machine create --name sni-box --image alpine \
+    --allow-host registry.npmjs.org --allow-host alpinelinux.org --enforce-sni
+smolvm machine start --name sni-box
+smolvm machine exec --name sni-box -- apk add -q curl
+smolvm machine exec --name sni-box -- sh -c '
+  ip=$(getent ahostsv4 registry.npmjs.org | head -1 | cut -d" " -f1)
+  curl -s -o /dev/null -w "%{http_code}\n" --resolve registry.npmjs.org:443:$ip https://registry.npmjs.org/
+  curl -s -o /dev/null -w "%{http_code}\n" --resolve example.com:443:$ip https://example.com/'
+smolvm machine egress-events --name sni-box
+```
+
+On Linux x86_64 on 2026-12-05, with a build of this change, the first request returned `200` and the
+second `000` (curl exit 35, `Connection reset by peer`), and `egress-events` listed `connect
+104.16.5.34:443 (server name example.com)`. The same second request returned `200` on a machine
+created without `--enforce-sni`. The `--allow-host alpinelinux.org` (the
+host and its subdomains, which covers the package mirror) and the `getent ahostsv4` in the example
+are not decoration: `references/traps.md` covers what fails without them.
+
+It fails closed, so a connection that names no host (SSH, a ClientHello with no SNI) is refused too,
+and an `--allow-cidr` entry is not an exemption, because `--allow-host` stores the addresses it
+resolves a host to as allow-cidr entries. A flow a TCP egress rule admits is exempt, which is how
+`--allow-private` re-opens a range, as is smolvm's own host service. The flag needs `--allow-host`
+or `--allow-host-pattern` and is refused without one. In a Smolfile it is `[network] enforce_sni =
+true`. `machine run --from` does not take it. What it cannot see is in `references/traps.md`.
+
 A guest that runs Tailscale or another carrier NAT VPN claims `100.64.0.0/10`, which contains the
 link a grant puts it on, `100.96.0.0/30`, and loses its gateway and resolver. `--guest-subnet
 10.200.0.0/30` moves the link: the gateway and resolver take `.1` and the guest `.2`, on virtio-net.
