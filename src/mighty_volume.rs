@@ -192,7 +192,12 @@ impl StorageVolume {
         let dir = self.daemon_dir.join(&self.name);
         let socket = dir.join("nbd.sock");
         if socket.exists() {
-            return Ok(Served::Socket(socket));
+            // A socket's path is at most about a hundred bytes, so for a long
+            // volume name the engine binds a short one and leaves a link to
+            // it here: the link's target is the path a client can connect to.
+            return Ok(Served::Socket(
+                std::fs::read_link(&socket).unwrap_or(socket),
+            ));
         }
         let record = dir.join("dev");
         let device = std::fs::read_to_string(&record).map_err(|e| {
@@ -1444,6 +1449,13 @@ mod tests {
             volume.served().unwrap(),
             Served::Socket(dir.join("nbd.sock"))
         );
+        // A name too long for a socket's path: the engine leaves a link to
+        // the short path it bound, and that is the one a machine is given.
+        std::fs::remove_file(dir.join("nbd.sock")).unwrap();
+        let short = root.path().join("s.sock");
+        std::fs::write(&short, "").unwrap();
+        std::os::unix::fs::symlink(&short, dir.join("nbd.sock")).unwrap();
+        assert_eq!(volume.served().unwrap(), Served::Socket(short));
     }
 
     #[test]
