@@ -3839,17 +3839,16 @@ pub(crate) fn prepare_forks_reusing(
         // goes on running had them snapshotted before the capture, above.)
         // Every branch of this capture is given a clone of that snapshot.
         #[cfg(unix)]
-        if let Err(error) = (!volumes_held)
-            .then(|| crate::mighty_volume::snapshot_for_branches(&gdir))
-            .unwrap_or(Ok(()))
-        {
-            return Err(rollback_new_snapshot(
-                db,
-                golden,
-                &snapshot_dir,
-                false,
-                error,
-            ));
+        if !volumes_held {
+            if let Err(error) = crate::mighty_volume::snapshot_for_branches(&gdir) {
+                return Err(rollback_new_snapshot(
+                    db,
+                    golden,
+                    &snapshot_dir,
+                    false,
+                    error,
+                ));
+            }
         }
         // The generation this branch made is immutable now that the source
         // runs on its new overlay. A chain still past the limit (nothing below
