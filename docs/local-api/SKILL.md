@@ -5,10 +5,8 @@ description: "Drives smolvm programmatically over its local HTTP API (smolvm ser
 
 # Driving smolvm over HTTP
 
-Verified on **smolvm v1.29.0** on macOS arm64, 2026-10-15, and on **v1.18.2** on Linux aarch64, 2026-09-24. Done means a machine went through
+Verified on **smolvm v1.39.0** on macOS arm64 and on Linux aarch64, 2026-12-04, and on **v1.39.4** on Linux x86_64, 2026-12-05. Done means a machine went through
 its whole lifecycle over HTTP and `GET /api/v1/machines/<name>` answers `NOT_FOUND` at the end.
-The Linux runs used the scripts of their date; this version's preflight and cleanup scripts ran
-on Linux aarch64 on v1.22.2 on 2026-10-03.
 
 Two rules run through everything here, and both are the same shape: **a 200 is not a result.**
 
@@ -173,18 +171,17 @@ messages, and `branch-and-checkpoint` covers pause alongside checkpoints.
 
 ## Platform arms
 
-- **macOS arm64**: v1.29.0 over both, v1.27.3 over the Unix socket, and v1.22.2 over both.
+- **macOS arm64**: v1.39.0, v1.38.3, v1.38.2, v1.34.0 and v1.29.0 over both, v1.27.3 over the Unix socket, and v1.22.2 over both.
 - **Linux aarch64**: v1.18.2 over the Unix socket, 2026-09-24, `result=lifecycle_ok` with all
   eleven checks. The single v1.22.2 run failed only at `machines_empty`, the check that then
   required an empty machine list, on `image-seed-*` helpers an interrupted run had left listed. On
-  v1.23.0 the current script passed over the Unix socket, run once.
-- **Linux x86_64**: verified on v1.14.2 on an NVIDIA A10 cloud host, over both transports, not
-  re-run since.
-- **Windows x86_64**: `references/windows.md`, **re-run on 2026-10-03 against v1.22.2** on
-  Windows 11 Home build 10.0.26200 UBR 9457, where the whole lifecycle passed over loopback TCP. A `unix://` listen is refused there.
-  Error bodies arrive as on Unix, and PowerShell 5.1's `Invoke-WebRequest` drops them, so read
-  them with `curl.exe`. Routes live under `/api/v1/`; a bodiless POST to `start` is accepted from
-  v1.21.0.
+  v1.23.0 the current script passed over the Unix socket, run once, and on v1.38.2 over both.
+- **Linux x86_64**: verified on v1.39.4 and v1.34.0, twice each, on an NVIDIA A10 cloud host, over both transports.
+- **Windows x86_64**: `references/windows.md`, **re-run on 2026-12-04 against v1.39.0** on
+  Windows 11 Home build 10.0.26300 UBR 9974, as on v1.38.3 the same day and v1.38.2 on 2026-12-02, where the whole lifecycle passed over loopback TCP. A `unix://` listen is refused there.
+  Error bodies arrive as on Unix; in PowerShell 5.1 read `$_.ErrorDetails.Message`, or use
+  `curl.exe`. Routes live under `/api/v1/`; a bodiless POST to `start` is accepted from v1.21.0.
+  After a `resume` there, `stop` and `DELETE` answer 409 until an `exec` has run.
 
 ## Eval prompts, and what they produced
 
@@ -196,11 +193,25 @@ the output shown in step 4, including `failing_exec_exit_code=ok (3)`, the asser
 guest failure hiding behind a 200. The final `machine_gone` check ran over loopback TCP on
 2026-10-03 and over the Unix socket on 2026-10-04; the earlier runs ended with `machines_empty`.
 
+On v1.38.2, 2026-12-03, macOS arm64: `result=lifecycle_ok` over the Unix socket and over loopback
+TCP, each of the ten checks it printed `ok`, with `failing_exec_exit_code=ok (3)` and
+`machine_gone=ok (NOT_FOUND)`.
+
+On v1.38.3, 2026-12-04, twice: the same over both.
+
 **2. "I uploaded a file right after starting the machine and now the API says it does not
 exist."**
 
 Reproduced on Linux aarch64 on v1.14.6 and on v1.18.2 by doing exactly that, with the output in
 `references/traps.md`; on v1.22.2 it did not reproduce, 0 of 3 on each host.
+
+On v1.38.2, 2026-12-03, macOS arm64, over the Unix socket, three fresh `alpine` machines with no
+command: the PUT to `/tmp/r1.txt` straight after `POST /start` answered `200
+{"path":"/tmp/r1.txt","size":6}`, and the GET read `ROUND1` (then `ROUND2`, `ROUND3`) at once and
+20 s later. It did not reproduce, 0 of 3.
+
+On v1.38.3, 2026-12-04, twice: 0 of 3 each time, every GET reading its round's value at once and
+20 s later.
 
 **3. "My create call returned 200 but the machine has the wrong settings."**
 
@@ -210,10 +221,79 @@ and dropped, which `references/api-fields.md` records:
 ```
 POST /api/v1/machines {"name":"...","image":"alpine","network":true,"memory":1024}
 -> 422 Failed to deserialize the JSON body into the target type: memory: unknown field `memory`,
-   expected one of `name`, `cpus`, `memoryMb`, `mounts`, `ports`, `network`, ... at line 1 column 63
+   expected one of `name`, `cpus`, `memoryMb`, `mounts`, `diskVolumes`, `ports`, `network`, ... at line 1 column 63
 ```
 
 A 404 returns `{"error":"machine 'nope-does-not-exist' not found","code":"NOT_FOUND"}`.
+
+On v1.38.2, 2026-12-03, macOS arm64: the same `422` and `404`, the 422 now ending `at line 1
+column 62` after a longer list of fields, and no machine was created.
+
+On v1.38.3, 2026-12-04, twice: the same, still `column 62`.
+
+## Re-verified on v1.39.4, Linux x86_64
+
+Run 2026-12-05 PT against v1.39.4 from the published release, checksum checked, on an
+**NVIDIA A10** cloud instance (Ubuntu 22.04.5 x86_64, 30 cores, 222 GiB), twice, each pass from a
+fresh isolated `HOME`, with this version's scripts.
+Both passes: `/health` answered `1.39.4`, `serve openapi` wrote 62 paths, the same as
+`openapi.json` here, `result=lifecycle_ok` over the Unix socket and over TCP, and `--listen
+0.0.0.0:<port>` without authentication was refused. Eval prompts 1 to 3, twice: `lifecycle_ok`
+over both; the upload right after start did not reproduce, 0 of 3 at once and at 20 s; the
+misnamed field got the `422`, still `column 62`, its list now with `volumes` and
+`volumeNamespace`; the missing machine the `404`; and no machine was created.
+
+## Re-verified on v1.39.0, macOS arm64
+
+Run 2026-12-04 PT against v1.39.0 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`;
+macOS only. Every step, over the Unix socket and
+over TCP: `result=lifecycle_ok`; `serve openapi` wrote 62 paths. `serve start --listen
+0.0.0.0:<port>` without TLS was refused. Eval prompts 1 to 3, twice: `result=lifecycle_ok` over
+both; the upload right after start did not reproduce, 0 of 3; and the misnamed field got the `422`,
+still `column 62` (its list of fields now includes `noWorkspace`), the missing machine the `404`,
+and no machine was created.
+
+## Re-verified on v1.39.0, Linux aarch64
+
+Run 2026-12-04 PT against v1.39.0 from the published release, checksum checked, on Lima
+`linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB, nested on a 16 GiB M4 Mac), twice, each pass from a
+fresh isolated `HOME`; Linux only. Every step, both passes: `result=serving`, 62 paths in the OpenAPI spec,
+`failing_exec_exit_code=ok (3)`, `machine_gone=ok (NOT_FOUND)` and `result=lifecycle_ok` over the
+Unix socket and over loopback TCP, and `0.0.0.0` refused without authentication.
+Eval prompts 1 and 3, twice: `result=lifecycle_ok`, the misnamed `memory` refused with the field
+list, and `NOT_FOUND` for a missing machine. Eval prompt 2's machines, started over HTTP at the
+default size, missed the boot window in every round of both passes.
+
+## Re-verified on v1.38.3
+
+Run 2026-12-04 PT against v1.38.3 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`.
+On Linux this release ran once, before v1.39.0 replaced it; the Linux stamp is in the section above. Every step, over the Unix socket
+and over TCP: `result=lifecycle_ok`; `serve openapi` wrote 62 paths. `serve start --listen
+0.0.0.0:<port>` without TLS was refused with the message naming `SMOLVM_SERVE_TLS_CERT`,
+`SMOLVM_SERVE_TLS_KEY`, `SMOLVM_SERVE_TLS_CLIENT_CA` and `--insecure-no-auth`.
+
+## Re-verified on v1.38.2
+
+Run 2026-12-02 PT against v1.38.2 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`,
+and once on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB). Every step on both hosts, over the Unix
+socket and over TCP: `result=lifecycle_ok`; `serve openapi` wrote 62 paths. `serve start --listen
+0.0.0.0:<port>` without TLS was refused with the message naming `SMOLVM_SERVE_TLS_CERT`,
+`SMOLVM_SERVE_TLS_KEY`, `SMOLVM_SERVE_TLS_CLIENT_CA` and `--insecure-no-auth`.
+
+## Re-verified on v1.34.0
+
+Run 2026-11-09 PT against v1.34.0 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4), twice, the second time from a fresh `HOME`, and once
+on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB). Every step on both hosts, over the Unix socket
+and over TCP: `result=lifecycle_ok`; `serve openapi` wrote 45 paths. The 422 for `memory` now lists
+`diskVolumes` among the fields it expected.
+
+On Linux x86_64 (Ubuntu 22.04, KVM, an NVIDIA A10 cloud host with 30 cores and 222 GiB), twice on
+2026-11-09, each pass from a fresh `HOME`, every step over the Unix socket and over TCP:
+`result=lifecycle_ok`, and `serve openapi` wrote 45 paths.
 
 ## Re-verified on v1.29.0
 
@@ -269,8 +349,6 @@ empty machine list, on two `image-seed-*` helpers an interrupted run had left in
 
 ## What was not run
 
-- **Linux x86_64.**
-- **Loopback TCP on Linux.**
 - **A client of a mutual TLS server driving the lifecycle.** The handshake was checked on v1.22.2,
   a client without a certificate refused and one with a certificate answered on `/health`, but no
   machine was created over it.
