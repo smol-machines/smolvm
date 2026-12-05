@@ -15,8 +15,16 @@ env:
 
 jobs:
   # ==========================================================================
-  # Run CI checks first
+  # CI checks, beside the builds
   # ==========================================================================
+  # The builds below do not wait for these: they publish nothing (each keeps a
+  # workflow artifact, and the macOS bundle is notarized, which makes nothing
+  # public), so nothing is lost by building what CI then fails. What does wait
+  # is `release`, the one job that publishes: it needs CI and every bundle.
+  # Waiting here first put the suites' eleven minutes ahead of twenty of
+  # building, for a commit that differs from one CI had passed by its version.
+  # A nightly or on-demand run whose CI fails is a failed run whose artifacts
+  # are of a main that does not pass: read the run's result before using them.
   ci:
     uses: ./.github/workflows/ci.yml
 
@@ -25,7 +33,6 @@ jobs:
   # ==========================================================================
   build-agent:
     name: Build agent (${{ matrix.arch }})
-    needs: ci
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -92,7 +99,6 @@ jobs:
   # ==========================================================================
   build-cuda:
     name: Build CUDA shims (${{ matrix.arch }})
-    needs: ci
     # 22.04 (glibc 2.35), NOT ubuntu-latest (24.04 = 2.39): the shims are glibc
     # cdylibs linked here, so the build host's glibc is their runtime floor. A
     # 2.39 shim breaks common workload guests (Debian 12 = 2.36, Ubuntu 22.04 =
@@ -558,7 +564,8 @@ jobs:
   release:
     name: Create Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-dist, build-dist-windows]
+    # CI as well as the bundles: this is where a release that does not pass is stopped.
+    needs: [ci, build-dist, build-dist-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
