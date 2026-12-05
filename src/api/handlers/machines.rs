@@ -3244,7 +3244,7 @@ async fn create_machine_to_end(
         ));
     }
     #[cfg(not(unix))]
-    if !volumes.is_empty() {
+    if !volumes.is_empty() || volume_namespace.is_some() {
         return Err(ApiError::BadRequest(
             "named volumes need a Linux host".into(),
         ));
