@@ -120,6 +120,7 @@ impl MachineSpec {
             disk_volumes,
             volume_mounts: _,
             block_private,
+            enforce_sni,
             allowed_cidrs,
             egress_rules,
             dns,
@@ -154,6 +155,7 @@ impl MachineSpec {
             allowed_cidrs,
             allowed_hosts: (!allowed_hosts.is_empty()).then_some(allowed_hosts),
             block_private,
+            enforce_sni,
             egress_rules,
             // A value comes from `supply_credential_values`, else from the
             // embedding process's own variable of the binding's name.

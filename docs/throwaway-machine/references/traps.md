@@ -6,6 +6,8 @@
 - Assert no machines left only after a wait
 - A network-off run that dies on the manifest means the bake was skipped
 - A blocked host looks like a DNS bug, not a policy denial
+- `--enforce-sni` refuses more than the other site, and cannot see inside TLS
+- Reproducing #2282 fails first for two reasons that are not the bug
 - The bake helper ignores `--mem`
 - A guest that runs a VPN loses its gateway and resolver
 - `machine egress-events` cannot inspect an ephemeral run
@@ -92,6 +94,53 @@ Adding `--net` here is how an offline run quietly becomes a networked one.
 
 With `--allow-host example.com`, reaching `pypi.org` fails as `wget: bad address 'pypi.org'`.
 Nothing says "denied by policy". Do not spend time debugging the guest's resolver.
+
+## `--enforce-sni` refuses more than the other site, and cannot see inside TLS
+
+**It fails closed.** With the flag, a connection to an allowed address must name an allowed host.
+SSH, a database protocol, a ClientHello with no SNI, an HTTP request with no `Host`, a repeated
+`Host`, an absolute-form target (`GET http://host/`) and `CONNECT` are all refused, so git over SSH
+to an allowed host stops working. A refusal is a reset after the connection opens, not a DNS
+failure, and `machine egress-events` lists it as `connect <ip>:<port> (server name <name>)`, with
+`none` where nothing named a host.
+
+**An `--allow-cidr` entry does not exempt a flow.** `--allow-host` stores the addresses it resolves
+a host to as allow-cidr entries, and an entry the owner wrote cannot be told apart from those, so
+`--allow-cidr 10.0.0.0/8 --allow-host x --enforce-sni` also holds traffic to that range to a name.
+A TCP allow rule is exempt (`--allow-private` adds one, and over the API they are `egressRules`), and
+so is smolvm's own host service. The CLI has no flag for a TCP allow rule.
+
+**What it cannot see:**
+
+- Inside TLS. With Encrypted Client Hello the server name is hidden, and a request whose SNI names
+  an allowed host can still carry another `Host` header inside the encrypted stream.
+- Later requests on a plain HTTP connection. Only the first request's `Host` is read.
+- The first piece of a split opening. The relay passes on what arrives before it has a verdict, so
+  the first fragment of a ClientHello that spans segments reaches the server before the flow is
+  reset. It stops short of the name (20 bytes of the test hello in the unit test), and a server
+  cannot answer a partial hello.
+
+## Reproducing #2282 fails first for two reasons that are not the bug
+
+Measured on Linux x86_64 on 2026-12-02, running the commands from the issue as written:
+
+1. **`apk add -q curl` needs the Alpine package mirror.** With only `--allow-host
+   registry.npmjs.org` it fails with `DNS: name does not exist`, and the script ends at `sh: curl:
+   not found` (exit 127). The mirror's name changes with the image: `dl-cdn.alpinelinux.org` on
+   Alpine 3.24 (2026-12-02) and `cdn.alpinelinux.org` on 3.25 (2026-12-05). `--allow-host
+   alpinelinux.org` covers both, since it permits subdomains.
+2. **`getent hosts <name> | head -1` can return an IPv6 address**, and the guest has no IPv6 route,
+   so curl fails locally with `Network unreachable` (exit 7) and prints `000` before a packet leaves.
+   Use `getent ahostsv4`.
+
+With those two changed, the same request returned `200` without `--enforce-sni` and was reset with
+it.
+
+**If you adapt the script, keep curl from resolving names itself.** The issue's `--resolve` does
+that, and `--connect-to` does not. On machines with no allow list, with one, and with
+`--enforce-sni`, curl's own lookups succeeded the first time and the next seven timed out (exit 28),
+while `getent` answered instantly. That is a separate problem from this flag, and `--resolve` avoids
+it.
 
 ## The bake helper ignores `--mem`
 
