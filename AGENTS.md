@@ -482,8 +482,17 @@ current directory. `./NAME:/path` is always a host directory.
 - **Filesystem.** A blank volume is formatted by the guest at first start: xfs
   by default, `--volume-fs ext4` to choose. A volume that holds a filesystem
   keeps it and is never formatted again.
-- **Not available yet for machines with volumes:** branching, checkpointing,
-  pausing and packing are refused by name.
+- **Pause and resume.** A paused machine's volume is released at the pause
+  and taken back at the resume, on the same host. If anything has attached
+  the volume in between, the resume is refused (the saved memory no longer
+  matches the disk) and `machine stop` gives the pause up.
+- **Branching.** A machine with volumes is branched with its source frozen
+  (`machine branch --freeze-source`, `freezeSource` in the API): its volumes
+  are snapshotted when it is frozen and each branch gets a clone of its own,
+  which is deleted with the branch. A branch of a source that keeps running
+  is refused.
+- **Not available yet for machines with volumes:** checkpointing and packing
+  are refused by name.
 - **As root with a uid per machine** (`smolvm serve` on a worker) the engine
   has to serve block devices (`mighty node --ublk`); a volume served over the
   engine's socket is refused there, because the machine's uid cannot reach it.

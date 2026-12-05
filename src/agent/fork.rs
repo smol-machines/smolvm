@@ -3538,6 +3538,19 @@ pub(crate) fn prepare_forks_reusing(
     let golden_was_paused = fork_base_already_paused(&status);
     tracing::info!(%golden, phase = "source_ready", elapsed_ms = preparation_started.elapsed().as_millis() as u64, "fork preparation progress");
     let fork_continue = source_policy.continues();
+    // A branch's memory knows its volumes as they stood at the capture, and
+    // a volume can be copied at that instant only if its machine writes
+    // nothing after it: the source is frozen, or it is not branched.
+    #[cfg(unix)]
+    if fork_continue && !golden_was_paused && crate::mighty_volume::on_volumes(&vm_data_dir(golden))
+    {
+        return Err(Error::agent_conflict(
+            "branching",
+            format!(
+                "machine '{golden}' mounts volumes, and such a machine is branched only with its source frozen (--freeze-source, or freezeSource in the API)"
+            ),
+        ));
+    }
     let userfaultfd_available = kernel_fault_userfaultfd_available();
     let requested_ram_mode = std::env::var("SMOLVM_BRANCH_RAM_MODE").ok();
     let live_ram_mode = fork_continue
@@ -3788,6 +3801,19 @@ pub(crate) fn prepare_forks_reusing(
             response = %reply,
             "fork: golden RAM checkpoint written"
         );
+        // The source is frozen as of this capture and writes nothing more:
+        // its volumes are snapshotted now, as its branches' memory knows
+        // them, and every branch of this capture is given a clone of that.
+        #[cfg(unix)]
+        if let Err(error) = crate::mighty_volume::snapshot_for_branches(&gdir) {
+            return Err(rollback_new_snapshot(
+                db,
+                golden,
+                &snapshot_dir,
+                false,
+                error,
+            ));
+        }
         // The generation this branch made is immutable now that the source
         // runs on its new overlay. A chain still past the limit (nothing below
         // the old active disk could be folded) is flattened through it before
@@ -4070,6 +4096,9 @@ fn prepare_clone_from_snapshot(
         }
         std::fs::create_dir_all(&clone_dir)
             .map_err(|e| Error::agent("create clone dir", e.to_string()))?;
+        // A clone of each of the source's volumes, as the capture left them.
+        #[cfg(unix)]
+        crate::mighty_volume::clone_for_branch(golden_dir, &clone_dir, clone)?;
 
         let golden_layers = crate::agent::machine_layers_cache_dir(golden);
         #[cfg(target_os = "linux")]
