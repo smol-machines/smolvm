@@ -131,7 +131,7 @@ struct MountEntry {
 
 /// Undo the octal escapes mountinfo uses for space, tab, newline and backslash.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn unescape(field: &str) -> String {
+pub(crate) fn unescape(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
