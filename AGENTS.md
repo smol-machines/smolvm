@@ -487,6 +487,17 @@ current directory. `./NAME:/path` is always a host directory.
   name it has `/workspace` but not the workload's own changes). The volume
   outlives the machine: delete it through the API (`DELETE /api/v1/volumes/NAME`)
   or with the volume engine (`mighty delete --vol NAME`).
+- **Surviving the loss of the host.** By default a volume keeps a flush on the
+  host's own disk and the store has it about a second later, so a host that
+  loses power loses that second, and a machine made in it is lost whole.
+  `smolvm config volumes --storage-log zonal:BUCKET` (a GCS zonal bucket in the
+  host's zone; `express:BUCKET` or `HOST:PORT` also) attaches every storage
+  volume made afterwards with a log beyond the host: each write the machine is
+  told is safe is kept there too, at the cost of slower synced writes. After
+  the host is lost, create the machine again elsewhere and start it with
+  `--take-volumes` (API: `"takeVolumes": true` in the start body); the log is
+  played first. A start without it is refused with a 409 while another host
+  may still have the volume.
 - **Set at creation.** `-v NAME:/path` is accepted by `machine create`, not by
   `machine run` or `machine update`.
 - **Filesystem.** A blank volume is formatted by the guest at first start: xfs

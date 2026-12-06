@@ -4214,6 +4214,12 @@ fn classify_launch_error(e: String) -> ApiError {
     {
         return ApiError::BadRequest(e);
     }
+    // A volume another host still has: nothing is wrong with this host, and
+    // the caller decides whether that host is gone (`takeVolumes`). The words
+    // are smolvm's own, from the attach that was refused.
+    if e.contains("attaching volume '") && e.contains("--take-volumes") {
+        return ApiError::Conflict(e);
+    }
     let lc = e.to_ascii_lowercase();
     // Windows words the same bind failure as WSAEADDRINUSE (os error 10048).
     let in_use = lc.contains("address already in use") || lc.contains("os error 10048");
@@ -9347,6 +9353,22 @@ mod tests {
         assert!(validate_workload_image_source(false, true, &cmd, &ep).is_ok());
         // Imageless with no workload is the ordinary exec-driven machine.
         assert!(validate_workload_image_source(false, false, &[], &[]).is_ok());
+    }
+
+    #[test]
+    fn classify_launch_error_says_a_volume_another_host_has_is_a_conflict() {
+        let refused = "failed to create agent manager: agent operation failed: storage volume: attaching volume 'd': error d is attached on another machine; if another host has this volume, stop the machine there, or if that host is gone start this machine with --take-volumes (what the other host had not sent is then lost)";
+        assert!(matches!(
+            classify_launch_error(refused.to_string()),
+            ApiError::Conflict(_)
+        ));
+        // Any other failure to attach is this host's.
+        assert!(matches!(
+            classify_launch_error(
+                "storage volume: attaching volume 'd': error no such volume".to_string()
+            ),
+            ApiError::Internal(_)
+        ));
     }
 
     #[test]
