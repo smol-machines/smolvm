@@ -46,6 +46,14 @@ const SOCKET: &str = "broker.sock";
 const TOKENS: &str = "tokens";
 /// Threads filling a memfd in the background.
 const FILL_THREADS: usize = 4;
+/// How long a token is honoured. A fill takes minutes, and a VMM whose memfd
+/// is sealed never needs the broker again (libkrun reads the seal itself).
+const TOKEN_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often expired tokens are pruned.
+const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
+/// Connections served at once: each holds a thread, and a VMM keeps about
+/// five (one for its life, the rest pooled by its fault threads).
+const MAX_CLIENTS: usize = 1024;
 
 const MISSING: u8 = 0;
 const FETCHING: u8 = 1;
@@ -86,6 +94,16 @@ struct Broker {
     store: PathBuf,
     tokens: Mutex<HashMap<String, Image>>,
     bases: Mutex<HashMap<Image, Arc<Base>>>,
+    clients: AtomicUsize,
+}
+
+/// Whether the token file at `path` is past [`TOKEN_MAX_AGE`].
+fn expired(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > TOKEN_MAX_AGE)
 }
 
 static BROKER: OnceLock<Arc<Broker>> = OnceLock::new();
@@ -115,10 +133,10 @@ pub fn start(store: &Path) -> io::Result<()> {
             .map_err(|e| e.to_string())
             .and_then(|body| serde_json::from_slice::<Image>(&body).map_err(|e| e.to_string()))
         {
-            Ok(image) if image.checkpoint.is_dir() => {
+            Ok(image) if image.checkpoint.is_dir() && !expired(&entry.path()) => {
                 tokens.insert(token, image);
             }
-            // Its checkpoint is gone: nothing could be served for it.
+            // Expired, or its checkpoint is gone: nothing to serve for it.
             _ => {
                 let _ = std::fs::remove_file(entry.path());
             }
@@ -133,6 +151,7 @@ pub fn start(store: &Path) -> io::Result<()> {
         store: store.to_owned(),
         tokens: Mutex::new(tokens),
         bases: Mutex::new(HashMap::new()),
+        clients: AtomicUsize::new(0),
     });
     if BROKER.set(broker.clone()).is_err() {
         return Ok(());
@@ -142,13 +161,55 @@ pub fn start(store: &Path) -> io::Result<()> {
         .spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
+                if broker.clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
+                    broker.clients.fetch_sub(1, Ordering::AcqRel);
+                    let _ = send_line(&stream, "ERR busy");
+                    continue;
+                }
                 let broker = broker.clone();
-                let _ = std::thread::Builder::new()
+                let spawned = std::thread::Builder::new()
                     .name("lazy-ram-client".into())
-                    .spawn(move || broker.serve(stream));
+                    .spawn({
+                        let broker = broker.clone();
+                        move || {
+                            broker.serve(stream);
+                            broker.clients.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    });
+                if spawned.is_err() {
+                    broker.clients.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        })?;
+    let pruner = BROKER.get().cloned();
+    std::thread::Builder::new()
+        .name("lazy-ram-prune".into())
+        .spawn(move || {
+            let Some(broker) = pruner else { return };
+            loop {
+                std::thread::sleep(PRUNE_EVERY);
+                broker.prune();
             }
         })?;
     Ok(())
+}
+
+impl Broker {
+    /// Forget tokens past [`TOKEN_MAX_AGE`], in memory and on disk.
+    fn prune(&self) {
+        let dir = self.store.join(DIR).join(TOKENS);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if expired(&entry.path()) {
+                if let Some(token) = entry.file_name().to_str() {
+                    lock(&self.tokens).remove(token);
+                }
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// Whether the broker runs in this process.
@@ -619,5 +680,22 @@ mod tests {
         let adopted = Base::new(image, Some(OwnedFd::from(memfd_a.try_clone().unwrap()))).unwrap();
         assert!(adopted.sealed.load(Ordering::Acquire));
         assert_eq!(adopted.missing.load(Ordering::Acquire), 0);
+
+        // A token past its age is pruned, on disk and in memory, and refused.
+        let old = register(&stored, FILE).unwrap();
+        let path = store.join(DIR).join(TOKENS).join(&old);
+        let day_ago = std::time::SystemTime::now() - TOKEN_MAX_AGE - Duration::from_secs(60);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(day_ago)
+            .unwrap();
+        BROKER.get().unwrap().prune();
+        assert!(!path.exists());
+        let (_d, fd, reply) = open(&socket, &old);
+        assert!(fd.is_none() && reply.starts_with("ERR"), "{reply}");
+        // A fresh token survives the same prune.
+        assert!(store.join(DIR).join(TOKENS).join(&first).exists());
     }
 }
