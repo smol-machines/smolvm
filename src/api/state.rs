@@ -1792,7 +1792,7 @@ async fn relaunch_image_workload(
     let overlay_id = crate::workload::persistent_overlay_owner_with_lineage(
         name,
         record.golden.as_deref(),
-        record.fork_overlay_owner.as_deref(),
+        record.overlay_lineage(),
     );
 
     let image_pull = image.clone();
