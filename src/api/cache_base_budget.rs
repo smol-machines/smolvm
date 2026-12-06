@@ -229,6 +229,14 @@ pub(crate) async fn defend_reserve(state: &std::sync::Arc<ApiState>) {
     });
 }
 
+/// Fit the bases to the budget this server starts with. Bases only grow by a
+/// fetch or publish here, which make room as they go, but a budget lowered
+/// since (a smaller `--cache-disk-max-gb`) would otherwise wait for the next
+/// one, and a node no longer placed on may not get one for days.
+pub async fn fit_at_start(state: &ApiState) {
+    make_room(state).await;
+}
+
 /// Remove least recently used bases until the cache disk directory fits its
 /// budget. Best-effort: a failure here never fails the fetch or publish that
 /// asked for room.
@@ -426,6 +434,28 @@ mod tests {
             "with its recorded digest"
         );
         assert!(attached.exists(), "a base a machine is attached to stays");
+        assert!(recent.exists(), "a base used in the last minutes stays");
+    }
+
+    #[tokio::test]
+    async fn a_lowered_budget_applies_when_the_server_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache-disks");
+        std::fs::create_dir(&dir).unwrap();
+        let idle = Duration::from_secs(6 * 3600);
+        let old = idle_base(&dir, "cdisk-old-v1.qcow2", idle);
+        let recent = idle_base(&dir, "cdisk-recent-v2.qcow2", Duration::from_secs(60));
+        let db = crate::db::SmolvmDb::open_at(&root.path().join("smolvm.db")).unwrap();
+        let state = ApiState::with_db(db);
+        state.set_cache_disk_dir(Some(dir.clone()));
+        state.set_cache_disk_max_bytes(Some(1));
+
+        fit_at_start(&state).await;
+
+        assert!(
+            !old.exists(),
+            "an idle base over the new budget goes at start"
+        );
         assert!(recent.exists(), "a base used in the last minutes stays");
     }
 

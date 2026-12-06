@@ -694,6 +694,15 @@ impl ServeStartCmd {
         #[cfg(target_os = "linux")]
         smolvm::process::protect_service_from_oom();
 
+        // A cache disk budget lowered since the last start applies now, not at
+        // the next fetch or publish this node happens to get. In the
+        // background: on a full node it removes bases for a while, and serving
+        // need not wait for that.
+        tokio::spawn({
+            let state = state.clone();
+            async move { smolvm::api::cache_base_budget::fit_at_start(&state).await }
+        });
+
         // Spawn supervisor task
         let supervisor_state = state.clone();
         let supervisor_shutdown = shutdown_rx.clone();
