@@ -588,13 +588,24 @@ jobs:
           sha256sum *.tar.gz *.zip > checksums.sha256
           cat checksums.sha256
 
+      # Release tags sit on version-bump commits that never reach main, so the
+      # notes' default start (the latest release this tag descends from) stays
+      # at the last release cut from main. Start from the previous vX.Y.Z
+      # release instead; with none, or a failed lookup, the default applies.
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "${{ github.ref_name }}" \
-            --title "smolvm ${{ github.ref_name }}" \
-            --generate-notes \
+          prev=$(
+            { gh release list --exclude-drafts --exclude-pre-releases --limit 1000 \
+                --json tagName --jq '.[].tagName'; echo "$TAG"; } \
+              | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/' | sort -uV \
+              | awk -v cur="$TAG" '$0 == cur { print prev } { prev = $0 }'
+          )
+          gh release create "$TAG" \
+            --title "smolvm $TAG" \
+            --generate-notes ${prev:+--notes-start-tag "$prev"} \
             dist/*.tar.gz \
             dist/*.zip \
             dist/checksums.sha256
