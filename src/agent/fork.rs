@@ -4566,7 +4566,7 @@ fn build_rejuvenation_script(
             let owner = crate::workload::persistent_overlay_owner_with_lineage(
                 clone,
                 record.golden.as_deref(),
-                record.fork_overlay_owner.as_deref(),
+                record.overlay_lineage(),
             );
             let merged = format!("/storage/overlays/persistent-{owner}/merged");
             let container_id = format!("/storage/overlays/persistent-{owner}/main_container_id");
@@ -5065,7 +5065,7 @@ pub fn write_fork_env(clone: &str, record: &VmRecord, env: &[(String, String)]) 
     let owner = crate::workload::persistent_overlay_owner_with_lineage(
         clone,
         record.golden.as_deref(),
-        record.fork_overlay_owner.as_deref(),
+        record.overlay_lineage(),
     );
     let merged = format!("/storage/overlays/persistent-{owner}/merged");
     let sock = vm_data_dir(clone).join("agent.sock");
@@ -5133,7 +5133,7 @@ pub fn activate_held_fork(
     let owner = crate::workload::persistent_overlay_owner_with_lineage(
         clone,
         record.golden.as_deref(),
-        record.fork_overlay_owner.as_deref(),
+        record.overlay_lineage(),
     );
     let merged_root = format!("/storage/overlays/persistent-{owner}/merged");
     let env_path = if record.image.is_some() {

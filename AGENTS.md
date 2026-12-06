@@ -482,9 +482,9 @@ current directory. `./NAME:/path` is always a host directory.
   file on the host: its image, what its workload has changed, and `/workspace`.
   The volume is made at the machine's storage size. Branch, pause, stop and
   start work as for any machine; a branch gets a clone of the volume. Create a
-  machine of the same name and image with the same `--storage-volume` on
-  another host and it starts with everything the first one had (under another
-  name it has `/workspace` but not the workload's own changes). The volume
+  machine of the same image with the same `--storage-volume` on another
+  host, under any name, and it starts with everything the first one had. The
+  volume
   outlives the machine: delete it through the API (`DELETE /api/v1/volumes/NAME`)
   or with the volume engine (`mighty delete --vol NAME`).
 - **Surviving the loss of the host.** By default a volume keeps a flush on the

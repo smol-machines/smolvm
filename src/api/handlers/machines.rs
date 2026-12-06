@@ -3276,6 +3276,14 @@ async fn create_machine_to_end(
         })
         .collect::<crate::Result<Vec<_>>>()
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    // A machine on a storage volume keeps its workload's filesystem under a
+    // name that is the same whatever the machine is called.
+    #[cfg(unix)]
+    let disk_overlay_owner = storage_volume
+        .is_some()
+        .then(|| crate::mighty_volume::DISK_OVERLAY_OWNER.to_string());
+    #[cfg(not(unix))]
+    let disk_overlay_owner = None;
     // The machine's own storage disk, when it is to be a volume.
     #[cfg(unix)]
     let volume_mounts = match storage_volume.as_deref() {
@@ -3854,6 +3862,7 @@ async fn create_machine_to_end(
         checkpoint_without_host_layers: manifest_checkpoint
             .as_ref()
             .is_some_and(crate::portable_checkpoint::carries_no_host_layers),
+        disk_overlay_owner,
     });
     complete_result?;
 
@@ -4818,7 +4827,7 @@ async fn start_machine_transaction(
         let overlay_id = crate::workload::persistent_overlay_owner_with_lineage(
             &name,
             record.golden.as_deref(),
-            record.fork_overlay_owner.as_deref(),
+            record.overlay_lineage(),
         );
         // Pull the image FIRST, as a FATAL step. A pull failure — the image /
         // tag doesn't exist, is private without access, or the machine has no

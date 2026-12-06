@@ -5066,7 +5066,7 @@ fn persistent_overlay_owner_for_record(
     smolvm::workload::persistent_overlay_owner_with_lineage(
         machine_name,
         record.and_then(|record| record.golden.as_deref()),
-        record.and_then(|record| record.fork_overlay_owner.as_deref()),
+        record.and_then(|record| record.overlay_lineage()),
     )
 }
 
@@ -6146,6 +6146,8 @@ impl CreateCmd {
                 let gib = record
                     .storage_gb
                     .unwrap_or(smolvm::storage::DEFAULT_STORAGE_SIZE_GIB);
+                record.disk_overlay_owner =
+                    Some(smolvm::mighty_volume::DISK_OVERLAY_OWNER.to_string());
                 let mut mounts = volume_mounts;
                 mounts.push(smolvm::mighty_volume::as_storage_disk(volume, gib)?);
                 mounts

@@ -811,6 +811,11 @@ pub struct Mount {
 /// started next on a host that has never had it.
 pub const STORAGE_DISK: &str = "disk:storage";
 
+/// The name a machine on a storage volume keeps its workload's filesystem
+/// under on that volume (`VmRecord::disk_overlay_owner`): the same for every
+/// machine, since each has a volume of its own.
+pub const DISK_OVERLAY_OWNER: &str = "disk";
+
 impl Mount {
     /// Whether this is the machine's own storage disk and not a volume
     /// mounted at a path.

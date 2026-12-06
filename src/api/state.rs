@@ -232,6 +232,9 @@ pub struct MachineRegistration {
     /// A restored checkpoint that names no host-side image layers (see
     /// [`crate::portable_checkpoint::carries_no_host_layers`]): a `local:`
     /// image then lives on the restored storage disk.
+    /// The name the machine keeps its workload's filesystem under, when its
+    /// storage disk is a volume (`VmRecord::disk_overlay_owner`).
+    pub disk_overlay_owner: Option<String>,
     pub checkpoint_without_host_layers: bool,
 }
 
@@ -1215,6 +1218,7 @@ impl ApiState {
             .map_err(|error| ApiError::BadRequest(error.to_string()))?;
         record.source_smolmachine = reg.source_smolmachine;
         record.source_registry_ref = reg.source_registry_ref;
+        record.disk_overlay_owner = reg.disk_overlay_owner;
         if let Some(size) = reg.packed_storage_gib {
             record.packed_image_on_storage = true;
             record.storage_gb = Some(size);
