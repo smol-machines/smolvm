@@ -5515,34 +5515,52 @@ pub fn run_command(
         // both the one-shot exec spec and the keep-alive spec so a container the
         // execs join has the identical mount view as the exec itself. The spec
         // runs as `process_identity` and records `identity` as the workload's.
-        let build_spec = |cmd: &[String],
-                          spec_env: &[(String, String)],
-                          process_identity: &crate::oci::ProcessIdentity| {
-            let mut spec = OciSpec::new(
-                cmd,
-                spec_env,
-                workdir_str,
-                false,
-                process_identity,
-                unprivileged,
-            );
-            spec.set_workload_user(&identity);
-            spec.add_vm_devices_if_available();
-            add_volume_bind_mounts(&mut spec, mounts);
-            add_workspace_fallback(&mut spec, mounts);
-            add_storage_fallback(&mut spec, mounts, unprivileged);
-            // Forward SSH agent + published sockets + forkpoint if enabled at boot.
-            crate::ssh_agent::inject_into_container(&mut spec);
-            crate::publish_socket::inject_into_container(&mut spec);
-            crate::forkpoint::inject_into_container(&mut spec);
-            crate::cuda::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
-            crate::vulkan::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
-            crate::credentials::inject_into_container(
-                &mut spec,
-                Path::new(&prepared.rootfs_path),
-                mounts,
-            );
-            spec
+        let build_spec =
+            |cmd: &[String],
+             spec_env: &[(String, String)],
+             process_identity: &crate::oci::ProcessIdentity,
+             workload_identity: &crate::oci::ProcessIdentity| {
+                let mut spec = OciSpec::new(
+                    cmd,
+                    spec_env,
+                    workdir_str,
+                    false,
+                    process_identity,
+                    unprivileged,
+                );
+                spec.set_workload_user(workload_identity);
+                spec.add_vm_devices_if_available();
+                add_volume_bind_mounts(&mut spec, mounts);
+                add_workspace_fallback(&mut spec, mounts);
+                add_storage_fallback(&mut spec, mounts, unprivileged);
+                // Forward SSH agent + published sockets + forkpoint if enabled at boot.
+                crate::ssh_agent::inject_into_container(&mut spec);
+                crate::publish_socket::inject_into_container(&mut spec);
+                crate::forkpoint::inject_into_container(&mut spec);
+                crate::cuda::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
+                crate::vulkan::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
+                crate::credentials::inject_into_container(
+                    &mut spec,
+                    Path::new(&prepared.rootfs_path),
+                    mounts,
+                );
+                spec
+            };
+
+        // The keep-alive is shared by every later exec, so its mounts follow the
+        // image's user, not a root caller (an `init` command) that happens to
+        // establish it first; see `crate::keepalive_workload_user`.
+        let keepalive_workload = {
+            let image_user = query_image(image).ok().flatten().and_then(|info| info.user);
+            let caller = crate::oci::user_spec_of(&identity);
+            match crate::keepalive_workload_user(Some(&caller), image_user.as_deref()) {
+                Some(user) if user != caller => crate::oci::resolve_process_identity(
+                    Path::new(&prepared.rootfs_path),
+                    Some(&user),
+                )
+                .map_err(StorageError::new)?,
+                _ => identity.clone(),
+            }
         };
 
         // If a main workload container is running for this overlay, join it
@@ -5576,7 +5594,7 @@ pub fn run_command(
                 "/dev/null".to_string(),
             ];
             match establish_keepalive_container(
-                &build_spec(&keepalive, env, &keepalive_identity),
+                &build_spec(&keepalive, env, &keepalive_identity, &keepalive_workload),
                 &bundle_path,
                 overlay_id,
             ) {
@@ -5592,7 +5610,7 @@ pub fn run_command(
         }
 
         // Ephemeral overlay (or keep-alive setup failed): one-shot fresh container.
-        let spec = build_spec(command, env, &identity);
+        let spec = build_spec(command, env, &identity, &identity);
         spec.write_to(&bundle_path)
             .map_err(|e| StorageError::new(format!("failed to write OCI spec: {}", e)))?;
         let container_id = generate_container_id();
