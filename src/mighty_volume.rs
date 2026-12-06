@@ -710,22 +710,8 @@ fn host_tool(name: &str) -> PathBuf {
 /// probe that could not run or could not read the device formats nothing.
 fn format_if_blank(device: &Path, filesystem: Filesystem) -> Result<()> {
     let fail = |what: String| Error::agent("storage volume", what);
-    let probe = std::process::Command::new(host_tool("blkid"))
-        .args(["-p", "-o", "value", "-s", "TYPE"])
-        .arg(device)
-        .output()
-        .map_err(|e| fail(format!("blkid could not run on this host: {e}")))?;
-    match probe.status.code() {
-        Some(0) => return Ok(()),
-        // blkid's own code for "nothing recognised on the device".
-        Some(2) => {}
-        _ => {
-            return Err(fail(format!(
-                "could not tell whether {} holds a filesystem, so it was not formatted: {}",
-                device.display(),
-                String::from_utf8_lossy(&probe.stderr).trim()
-            )))
-        }
+    if !is_blank(device)? {
+        return Ok(());
     }
     // The guest mounts a disk as whichever filesystem it holds.
     let (mkfs, args): (&str, &[&str]) = match filesystem {
@@ -753,6 +739,58 @@ fn format_if_blank(device: &Path, filesystem: Filesystem) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Whether a volume's device holds no filesystem. Only a probe that ran and
+/// found nothing says so: one that could not run or could not read the device
+/// is an error, and nothing is written on the strength of it.
+fn is_blank(device: &Path) -> Result<bool> {
+    let fail = |what: String| Error::agent("storage volume", what);
+    let probe = std::process::Command::new(host_tool("blkid"))
+        .args(["-p", "-o", "value", "-s", "TYPE"])
+        .arg(device)
+        .output()
+        .map_err(|e| fail(format!("blkid could not run on this host: {e}")))?;
+    match probe.status.code() {
+        Some(0) => Ok(false),
+        // blkid's own code for "nothing recognised on the device".
+        Some(2) => Ok(true),
+        _ => Err(fail(format!(
+            "could not tell whether {} holds a filesystem, so it was not written: {}",
+            device.display(),
+            String::from_utf8_lossy(&probe.stderr).trim()
+        ))),
+    }
+}
+
+/// Give a blank volume that is to be a machine's storage disk what the
+/// machine's storage disk file holds: the filesystem every storage disk
+/// starts from and, when the host had the machine's image ready, the image.
+/// The machine then starts as one on a file does, without fetching its image
+/// again. A volume that holds a filesystem is left as it is. Where there is
+/// no such file, or it cannot be copied, the volume is given an empty
+/// filesystem and the guest fetches the image as for any new disk.
+fn fill_storage_disk_if_blank(vm_dir: &Path, device: &Path, filesystem: Filesystem) -> Result<()> {
+    if !is_blank(device)? {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let (file, _) =
+            crate::agent::resolve_disk_image(vm_dir, crate::data::storage::STORAGE_DISK_FILENAME);
+        if file.is_file() {
+            match crate::agent::fork::copy_onto(&file, device) {
+                Ok(()) if !is_blank(device)? => return Ok(()),
+                Ok(()) => {}
+                Err(error) => {
+                    tracing::warn!(%error, device = %device.display(), "the storage disk's file was not copied onto its volume; formatting it empty");
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = vm_dir;
+    format_if_blank(device, filesystem)
 }
 
 /// A volume mounted in the machine at a path: `-v NAME:/path[:ro]`.
@@ -1045,7 +1083,9 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
         };
         match attached {
             Served::Device(device) => {
-                if !mount.read_only {
+                if mount.is_storage_disk() {
+                    fill_storage_disk_if_blank(vm_dir, &device, mount.volume.filesystem)?;
+                } else if !mount.read_only {
                     format_if_blank(&device, mount.volume.filesystem)?;
                 }
             }

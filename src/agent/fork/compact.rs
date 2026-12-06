@@ -668,6 +668,69 @@ pub(crate) fn flatten_to_raw(top: &Path, out: &Path) -> Result<()> {
     result
 }
 
+/// How much of a disk's start is written last by [`copy_onto`]: where a
+/// filesystem keeps what says it is one.
+const WRITTEN_LAST: u64 = 1 << 20;
+
+/// Write onto `out`, a blank disk at least as large (a volume's device, or a
+/// file of the size), everything `top`'s chain holds, so it reads exactly as
+/// `top` does. Only ranges some layer holds are read and all-zero chunks are
+/// not written. The disk's first megabyte is written last: a copy that is cut
+/// short leaves a disk that still holds no filesystem, and is copied again.
+pub(crate) fn copy_onto(top: &Path, out: &Path) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
+    let ChainData { view, size, ranges } = chain_data(top)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(out)
+        .map_err(|e| compact_err(&format!("open {}", out.display()), e))?;
+    let room = file
+        .seek(SeekFrom::End(0))
+        .map_err(|e| compact_err("size of the disk copied onto", e))?;
+    if room < size {
+        return Err(compact_err(
+            "copy onto a disk",
+            format!(
+                "{} holds {room} bytes and {} is {size}",
+                out.display(),
+                top.display()
+            ),
+        ));
+    }
+    let mut buffer = vec![0_u8; COPY_CHUNK as usize];
+    let mut copy = |from: u64, to: u64| -> Result<()> {
+        let mut offset = from;
+        while offset < to {
+            let length = (to - offset).min(COPY_CHUNK);
+            let chunk = &mut buffer[..length as usize];
+            view.read(&mut *chunk, offset)
+                .map_err(|e| compact_err("read chain", e))?;
+            if chunk.iter().any(|byte| *byte != 0) {
+                file.write_all_at(chunk, offset)
+                    .map_err(|e| compact_err("write data", e))?;
+            }
+            offset += length;
+        }
+        Ok(())
+    };
+    let ranges = coalesce(ranges);
+    for (start, end) in &ranges {
+        if *end > WRITTEN_LAST {
+            copy((*start).max(WRITTEN_LAST), *end)?;
+        }
+    }
+    file.sync_all()
+        .map_err(|e| compact_err("sync the disk copied onto", e))?;
+    for (start, end) in &ranges {
+        if *start < WRITTEN_LAST {
+            copy(*start, (*end).min(WRITTEN_LAST))?;
+        }
+    }
+    file.sync_all()
+        .map_err(|e| compact_err("sync the disk copied onto", e))
+}
+
 fn coalesce(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
@@ -1908,6 +1971,42 @@ mod tests {
             meta.blocks() * 512
         );
         assert_eq!(std::fs::read(&out).unwrap(), read_all(&top));
+    }
+
+    #[test]
+    fn copy_onto_a_blank_disk_reads_as_the_chain_and_refuses_a_smaller_one() {
+        const BIG: u64 = 64 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.raw");
+        std::fs::File::create(&root).unwrap().set_len(BIG).unwrap();
+        let top = dir.path().join("top.qcow2");
+        create_overlay(&top, BIG, &root.canonicalize().unwrap()).unwrap();
+        let access = writable(&top);
+        // In the first megabyte, across its end, and far from it.
+        access.write(&[0xAB; 4096][..], 1024).unwrap();
+        access.write(&[0xEF; 8192][..], (1 << 20) - 4096).unwrap();
+        access.write(&[0xCD; 4096][..], 40 << 20).unwrap();
+        access.flush().unwrap();
+        drop(access);
+
+        // A disk larger than the chain: the rest of it stays as it was.
+        let out = dir.path().join("device");
+        std::fs::File::create(&out)
+            .unwrap()
+            .set_len(BIG + 4096)
+            .unwrap();
+        copy_onto(&top, &out).unwrap();
+        let copied = std::fs::read(&out).unwrap();
+        assert_eq!(copied[..BIG as usize], read_all(&top)[..]);
+        assert!(copied[BIG as usize..].iter().all(|byte| *byte == 0));
+
+        let small = dir.path().join("small");
+        std::fs::File::create(&small)
+            .unwrap()
+            .set_len(BIG - 4096)
+            .unwrap();
+        assert!(copy_onto(&top, &small).is_err());
+        assert!(std::fs::read(&small).unwrap().iter().all(|byte| *byte == 0));
     }
 
     #[test]
