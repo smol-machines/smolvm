@@ -395,19 +395,10 @@ pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
 pub fn in_namespace(namespace: Option<&str>, name: &str) -> Result<(String, Option<PathBuf>)> {
     let settings = crate::settings::SmolSettings::load().unwrap_or_default();
     let fail = |what: String| Error::config("volume namespace", what);
+    let stored = stored_name(settings.volumes.require_namespace, namespace, name)?;
     let Some(namespace) = namespace else {
-        if settings.volumes.require_namespace {
-            return Err(fail(format!(
-                "this host keeps every volume in a namespace, and '{name}' was given without one (--volume-namespace)"
-            )));
-        }
-        return Ok((name.to_string(), None));
+        return Ok((stored, None));
     };
-    if !is_namespace(namespace) {
-        return Err(fail(format!(
-            "'{namespace}' is not a namespace (1 to 40 lower-case letters and digits)"
-        )));
-    }
     let key = settings
         .volumes
         .key_dir
@@ -419,7 +410,29 @@ pub fn in_namespace(namespace: Option<&str>, name: &str) -> Result<(String, Opti
             "this host is given a key command and no key directory to keep what it gives (`smolvm config volumes --key-dir`)".to_string(),
         ));
     }
-    Ok((format!("{namespace}.{name}"), key))
+    Ok((stored, key))
+}
+
+/// The name the store has `name` under in `namespace`, and nothing else: no
+/// key is looked for or made. For what only names a volume, as a delete does:
+/// asked to delete a volume in a namespace this host had never seen, it made
+/// that namespace a key, in the store of secrets where there is one.
+fn stored_name(require: bool, namespace: Option<&str>, name: &str) -> Result<String> {
+    let fail = |what: String| Error::config("volume namespace", what);
+    let Some(namespace) = namespace else {
+        if require {
+            return Err(fail(format!(
+                "this host keeps every volume in a namespace, and '{name}' was given without one (--volume-namespace)"
+            )));
+        }
+        return Ok(name.to_string());
+    };
+    if !is_namespace(namespace) {
+        return Err(fail(format!(
+            "'{namespace}' is not a namespace (1 to 40 lower-case letters and digits)"
+        )));
+    }
+    Ok(format!("{namespace}.{name}"))
 }
 
 /// Whether `namespace` may be one: 1 to 40 lower-case letters and digits.
@@ -575,7 +588,11 @@ fn key_from_command(command: &Path, namespace: &str) -> Result<[u8; 32]> {
 /// once and the collector removes what nothing else needs; a volume that is
 /// attached on this host is refused, and one that does not exist is no error.
 pub fn delete_named(namespace: Option<&str>, name: &str) -> Result<()> {
-    let (stored, _) = in_namespace(namespace, name)?;
+    let require = crate::settings::SmolSettings::load()
+        .unwrap_or_default()
+        .volumes
+        .require_namespace;
+    let stored = stored_name(require, namespace, name)?;
     // A paused machine has let its volume go, so the engine has nothing of it
     // attached and would delete it; and the machine's saved memory is of a
     // filesystem on that volume, which it could then never be resumed onto
@@ -1655,6 +1672,15 @@ mod artifact_namespace_tests {
             assert!(names_in_namespace(false, Some("t1"), [other].into_iter()).is_err());
         }
         assert!(names_in_namespace(true, Some("T1"), own.into_iter()).is_err());
+    }
+
+    #[test]
+    fn a_volume_is_named_in_its_namespace_without_a_key() {
+        use super::stored_name;
+        assert_eq!(stored_name(true, Some("t1"), "data").unwrap(), "t1.data");
+        assert_eq!(stored_name(false, None, "data").unwrap(), "data");
+        assert!(stored_name(true, None, "data").is_err());
+        assert!(stored_name(false, Some("T.1"), "data").is_err());
     }
 
     #[test]
