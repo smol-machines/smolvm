@@ -170,7 +170,7 @@ Full detail in `references/traps.md`.
   planted it in `agent-console.log` and failed itself. `verify-containment.sh` hands the value to
   `grep` on standard input, in the guest and on the host, for that reason.
 - **A 403 from smolvm is a refusal, not the API.** The body says which rule: a placeholder in the
-  path or query, or in a body without `:body`; in a routing or framing header such as `Cookie`;
+  path or query, or in a form body without `:body`; in a routing or framing header such as `Cookie`;
   more than one in a request; or one the machine did not mint. A `403` with `this credential is not allowed for this host`
   means the placeholder belongs to a binding for another host; a `405` means the binding does not
   allow the method.

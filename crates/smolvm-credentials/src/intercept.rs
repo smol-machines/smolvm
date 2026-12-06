@@ -1109,10 +1109,45 @@ impl State {
                 ))
             }
         };
-        let body_placeholder = match find_body_placeholder(&body) {
-            Ok(found) => found,
-            Err(reason) => return Ok(text(StatusCode::FORBIDDEN, reason)),
+        // A form body is the one body a placeholder is substituted into. Any
+        // other body is the workload's data, forwarded as written: an agent's
+        // conversation history can quote a placeholder, or a tool's masked
+        // print of one, and that text asks for nothing.
+        let form_body = headers.get(header::CONTENT_TYPE).is_some_and(|value| {
+            value.to_str().is_ok_and(|value| {
+                value.split(';').next().is_some_and(|mime| {
+                    mime.trim()
+                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                })
+            })
+        });
+        let body_placeholder = if form_body {
+            match find_body_placeholder(&body) {
+                Ok(found) => found,
+                Err(reason) => return Ok(text(StatusCode::FORBIDDEN, reason)),
+            }
+        } else {
+            None
         };
+        if !form_body
+            && substitution.is_none()
+            && body_placeholders(&body).any(|placeholder| {
+                live.by_placeholder
+                    .get(placeholder)
+                    .and_then(|name| live.policy.binding(name))
+                    .is_some_and(|binding| {
+                        binding.injection_location.body && binding.allows_host(host)
+                    })
+            })
+        {
+            // A form-body binding's placeholder sent to its host in another
+            // body was meant to be substituted, and would reach the host as
+            // the placeholder: say why instead.
+            return Ok(text(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "smolvm credentials: body substitution requires a form body",
+            ));
+        }
         if substitution
             .as_ref()
             .zip(body_placeholder.as_ref())
@@ -1159,26 +1194,11 @@ impl State {
                     "smolvm credentials: header substitution is disabled for this binding",
                 ));
             }
-            if body_placeholder.is_some() {
-                if !binding.injection_location.body {
-                    return Ok(text(
-                        StatusCode::FORBIDDEN,
-                        "smolvm credentials: body substitution is disabled for this binding",
-                    ));
-                }
-                if !headers.get(header::CONTENT_TYPE).is_some_and(|value| {
-                    value.to_str().is_ok_and(|value| {
-                        value.split(';').next().is_some_and(|mime| {
-                            mime.trim()
-                                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-                        })
-                    })
-                }) {
-                    return Ok(text(
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        "smolvm credentials: body substitution requires a form body",
-                    ));
-                }
+            if body_placeholder.is_some() && !binding.injection_location.body {
+                return Ok(text(
+                    StatusCode::FORBIDDEN,
+                    "smolvm credentials: body substitution is disabled for this binding",
+                ));
             }
             let secret = match self
                 .resolve(
@@ -1643,6 +1663,21 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     find(haystack, needle).is_some()
+}
+
+/// Every placeholder-shaped token in a body, in order.
+fn body_placeholders(body: &[u8]) -> impl Iterator<Item = &str> {
+    let mut rest = body;
+    std::iter::from_fn(move || {
+        let start = find(rest, PLACEHOLDER_PREFIX.as_bytes())?;
+        let len = rest[start..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+            .count();
+        let token = std::str::from_utf8(&rest[start..start + len]).unwrap_or_default();
+        rest = &rest[start + len..];
+        Some(token)
+    })
 }
 
 /// Find the one literal placeholder in a form body, rejecting repeated tokens
@@ -2181,6 +2216,8 @@ mod tests {
         upstream: Upstream,
         interceptor: Interceptor,
         placeholder: String,
+        /// binding name → placeholder, for policies with more than one binding
+        placeholders: BTreeMap<String, String>,
         ca_pem: String,
     }
 
@@ -2226,6 +2263,7 @@ mod tests {
         let placeholder = placeholders.values().next().cloned().unwrap_or_default();
         let ca = MachineCa::generate("test-machine", &[ca_subtree.to_string()]).unwrap();
         let ca_pem = ca.certificate_pem().to_string();
+        let all_placeholders = placeholders.clone();
         let interceptor = Interceptor::spawn(
             InterceptorConfig {
                 machine: "test-machine".into(),
@@ -2242,6 +2280,7 @@ mod tests {
             upstream,
             interceptor,
             placeholder,
+            placeholders: all_placeholders,
             ca_pem,
         }
     }
@@ -3272,6 +3311,98 @@ mod tests {
                 response.starts_with(&format!("HTTP/1.1 {expected}")),
                 "{response}"
             );
+        }
+        assert!(f.upstream.seen.lock().unwrap().is_empty());
+    }
+
+    /// An agent's provider request carries its conversation history as JSON,
+    /// and that history can hold what a tool printed: `gh auth status` masks a
+    /// token but keeps its prefix, and `env` prints another binding's whole
+    /// placeholder. Neither asks for a substitution, so the request goes out
+    /// with its own credential and the body as written, whether the credential
+    /// comes from a placeholder in a header or from a header binding.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn placeholders_quoted_in_a_json_body_are_forwarded_as_written() {
+        let binding = |name: &str, set_header: Option<&str>| CredentialBinding {
+            name: name.into(),
+            environment_variable: format!("{}_TOKEN", name.to_uppercase()),
+            allowed_hosts: vec![if name == "github" {
+                OTHER_HOST
+            } else {
+                CRED_HOST
+            }
+            .into()],
+            injection_location: InjectionLocation::default(),
+            methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
+            set_header: set_header.map(Into::into),
+        };
+        for set_header in [None, Some("authorization")] {
+            let policy = CredentialPolicy {
+                credentials: vec![binding("copilot", set_header), binding("github", None)],
+            };
+            let f = fixture_with_policy(
+                policy,
+                "credential.test",
+                StaticResolver::new()
+                    .with("copilot", "Bearer copilot-secret")
+                    .with("github", "github-secret"),
+            )
+            .await;
+            let github = &f.placeholders["github"];
+            let copilot = &f.placeholders["copilot"];
+            let body = format!(
+                r#"{{"messages":[{{"role":"tool","content":"github.com\n  - Token: SMOL_PLACEHOLDER_GITHUB_********************************"}},{{"role":"tool","content":"GH_TOKEN={github}\nCOPILOT_TOKEN={copilot}"}}]}}"#
+            );
+            let authorization = if set_header.is_some() {
+                "Authorization: Bearer from-the-guest\r\n".to_string()
+            } else {
+                format!("Authorization: {copilot}\r\n")
+            };
+            let request = format!(
+                "POST /chat/completions HTTP/1.1\r\nHost: {CRED_HOST}\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+                .await
+                .unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "{set_header:?}: {response}"
+            );
+            assert_eq!(
+                f.upstream.seen.lock().unwrap().clone(),
+                vec![(
+                    "Bearer copilot-secret".to_string(),
+                    "/chat/completions".to_string()
+                )],
+                "{set_header:?}"
+            );
+            assert_eq!(
+                f.upstream.bodies.lock().unwrap().clone(),
+                vec![body],
+                "{set_header:?}"
+            );
+        }
+    }
+
+    /// A form body is still where a placeholder is substituted, so the rules
+    /// for one hold there: a masked prefix or a second placeholder is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_form_body_keeps_the_one_placeholder_rule() {
+        let f = fixture().await;
+        for body in [
+            format!("token=SMOL_PLACEHOLDER_GITHUB_****&x={}", f.placeholder),
+            "token=SMOL_PLACEHOLDER_GITHUB_****".to_string(),
+        ] {
+            let request = format!(
+                "POST /token HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                f.placeholder,
+                body.len()
+            );
+            let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+                .await
+                .unwrap();
+            assert!(response.starts_with("HTTP/1.1 403"), "{body}: {response}");
         }
         assert!(f.upstream.seen.lock().unwrap().is_empty());
     }
