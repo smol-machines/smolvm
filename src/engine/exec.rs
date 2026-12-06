@@ -110,6 +110,8 @@ fn run_request(
         env: merged,
         workdir: (!workdir.is_empty()).then_some(workdir),
         user: (!user.is_empty()).then_some(user),
+        // The container's own user, for a keep-alive this exec may establish.
+        workload_user: (!record.config.user.is_empty()).then(|| record.config.user.clone()),
         mounts: Vec::new(),
         timeout_ms: None,
         interactive: true,
