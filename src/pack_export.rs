@@ -134,7 +134,7 @@ pub fn export_overlay_owner(vm_name: &str, vm: &VmRecord) -> String {
     crate::workload::persistent_overlay_owner_with_lineage(
         vm_name,
         vm.golden.as_deref(),
-        vm.fork_overlay_owner.as_deref(),
+        vm.overlay_lineage(),
     )
 }
 

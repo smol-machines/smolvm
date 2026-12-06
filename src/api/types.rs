@@ -1228,6 +1228,21 @@ pub struct CreateMachineRequest {
     /// tenant requires it. Lower-case letters and digits.
     #[serde(default)]
     pub volume_namespace: Option<String>,
+    /// Keep the machine's storage disk on this volume, in the request's
+    /// namespace, instead of in a file on the host (the CLI's
+    /// `--storage-volume`): its image, what its workload changes and
+    /// `/workspace` are then in the volume store, and a machine created with
+    /// the same volume on another host has them. Made at the machine's
+    /// storage size if there is none of this name. With `from`, only for an
+    /// artifact that names no volumes of its own.
+    #[serde(default)]
+    pub storage_volume: Option<String>,
+    /// Have the machine's first start take its volumes from a host that still
+    /// has them (see `takeVolumes` on start). For a machine being made again
+    /// because the host it ran on is gone. Refused for a machine with no
+    /// volumes.
+    #[serde(default)]
+    pub take_volumes: bool,
     /// Port mappings (host:guest).
     #[serde(default)]
     pub ports: Vec<PortSpec>,
@@ -2041,6 +2056,14 @@ pub struct StartMachineRequest {
     /// so a caller that puts its start options in the body is not ignored.
     #[serde(default, alias = "forkable")]
     pub branchable: bool,
+
+    /// Take the machine's volumes for this start from a host that still has
+    /// them (the CLI's `--take-volumes`). For a host that is gone: what it
+    /// had not sent to the store is lost, except what a volume's log beyond
+    /// that host holds, which is played first. Refused for a machine that
+    /// mounts no volumes.
+    #[serde(default)]
+    pub take_volumes: bool,
 
     /// The `branchPoolSize` query parameter, accepted in the body too.
     #[serde(default, alias = "forkPoolSize")]

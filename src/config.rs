@@ -977,6 +977,14 @@ pub struct VmRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_overlay_owner: Option<String>,
 
+    /// The name a machine whose storage disk is a volume keeps its workload's
+    /// filesystem under, in place of its own name. The volume is the machine:
+    /// whatever machine is made on it next, of any name, finds what the last
+    /// one's workload had changed. Its branches keep the name too, each on
+    /// its own clone of the volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_overlay_owner: Option<String>,
+
     /// Host UID lineage, independent of names inside the guest filesystem.
     /// Portable restores establish a new host lineage while retaining guest names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1063,6 +1071,15 @@ impl VmRecord {
             self.oci_platform.as_deref(),
             self.rosetta.unwrap_or(false),
         )
+    }
+
+    /// What names the machine's persistent overlay apart from its own name:
+    /// the fixed name of a machine on a storage volume, else the root of its
+    /// fork lineage.
+    pub fn overlay_lineage(&self) -> Option<&str> {
+        self.disk_overlay_owner
+            .as_deref()
+            .or(self.fork_overlay_owner.as_deref())
     }
 
     /// Host identity owner; guest overlay names only serve as a legacy fallback.
@@ -1195,6 +1212,7 @@ impl VmRecord {
             fork_generation: None,
             fork_lineage_pid_start_time: None,
             fork_overlay_owner: None,
+            disk_overlay_owner: None,
             host_uid_owner: None,
             forkpoint_held: false,
             fork_env: Vec::new(),
@@ -1316,6 +1334,7 @@ impl VmRecord {
             fork_generation: None,
             fork_lineage_pid_start_time: None,
             fork_overlay_owner: None,
+            disk_overlay_owner: None,
             host_uid_owner: None,
             forkpoint_held: false,
             fork_env: Vec::new(),

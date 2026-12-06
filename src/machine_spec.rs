@@ -2003,6 +2003,7 @@ impl ResolvedSpec {
             agent_rootfs_digest: None,
             agent_rootfs_path: None,
             fork_overlay_owner: restored.overlay_owner,
+            disk_overlay_owner: None,
             // A restore establishes its own UID lineage under its own name.
             host_uid_owner: is_restore.then(|| name.to_string()),
             forkpoint_held: false,

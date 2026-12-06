@@ -5066,7 +5066,7 @@ fn persistent_overlay_owner_for_record(
     smolvm::workload::persistent_overlay_owner_with_lineage(
         machine_name,
         record.and_then(|record| record.golden.as_deref()),
-        record.and_then(|record| record.fork_overlay_owner.as_deref()),
+        record.and_then(|record| record.overlay_lineage()),
     )
 }
 
@@ -5529,8 +5529,17 @@ pub struct CreateCmd {
     #[arg(long = "disk", value_name = "PATH[:ro]")]
     pub disk: Vec<String>,
 
+    /// Keep the machine's storage disk on this volume instead of in a file
+    /// on this host: its image, what its workload changes and `/workspace`
+    /// are then in the volume store, and the machine can be created again
+    /// with the same volume on a host that has never had it. The volume is
+    /// made at the machine's storage size if there is none of this name.
+    /// Fixed at creation.
+    #[arg(long = "storage-volume", value_name = "NAME")]
+    pub storage_volume: Option<String>,
+
     /// Directory of the volume daemon that serves the machine's volumes
-    /// (`-v NAME:/path`).
+    /// (`-v NAME:/path`, `--storage-volume`).
     #[arg(long = "volume-daemon", value_name = "DIR")]
     pub volume_daemon: Option<std::path::PathBuf>,
 
@@ -6075,7 +6084,7 @@ impl CreateCmd {
         // synchronous engine every other request to that disk waits behind it;
         // unless the engine was chosen, such a machine gets the queued one.
         #[cfg(unix)]
-        if self.block_io.is_none() && !named_volumes.is_empty() {
+        if self.block_io.is_none() && (!named_volumes.is_empty() || self.storage_volume.is_some()) {
             record.block_io = smolvm::data::resources::BlockIoEngine::Async;
         }
         // Validate before anything is reserved: a bad volume name creates nothing.
@@ -6110,6 +6119,41 @@ impl CreateCmd {
                 })
             })
             .collect::<smolvm::Result<Vec<_>>>()?;
+        // The machine's own storage disk, when it is to be a volume: recorded
+        // with the mounts, so it is attached, branched, checkpointed and
+        // released as they are.
+        #[cfg(unix)]
+        let volume_mounts = match self.storage_volume.as_deref() {
+            Some(name) => {
+                let (volume, namespace_key) =
+                    smolvm::mighty_volume::in_namespace(self.volume_namespace.as_deref(), name)?;
+                let volume = smolvm::mighty_volume::StorageVolume::new(
+                    &volume,
+                    Some(
+                        self.volume_daemon
+                            .as_deref()
+                            .unwrap_or(&smolvm::mighty_volume::default_daemon_dir()),
+                    ),
+                    None,
+                )?
+                .with_attach_flags(
+                    self.volume_data_key_file
+                        .as_deref()
+                        .or(namespace_key.as_deref()),
+                    self.volume_iops_cap,
+                    self.volume_mbps_cap,
+                )?;
+                let gib = record
+                    .storage_gb
+                    .unwrap_or(smolvm::storage::DEFAULT_STORAGE_SIZE_GIB);
+                record.disk_overlay_owner =
+                    Some(smolvm::mighty_volume::DISK_OVERLAY_OWNER.to_string());
+                let mut mounts = volume_mounts;
+                mounts.push(smolvm::mighty_volume::as_storage_disk(volume, gib)?);
+                mounts
+            }
+            None => volume_mounts,
+        };
         #[cfg(not(unix))]
         let _ = named_volumes;
         // Before anything is made: a machine asked for with a volume, on a
@@ -6169,6 +6213,7 @@ impl CreateCmd {
             // Where the storage disk lives is recorded in the machine's
             // directory by `run`, not in its spec.
             volume_daemon: _,
+            storage_volume: _,
             volume_fs: _,
             volume_data_key_file: _,
             volume_namespace: _,

@@ -938,6 +938,7 @@ impl PackRunCmd {
                 startup_ticket: None,
                 rootfs_path: rootfs_path.clone(),
                 storage_disk_path: storage_path.clone(),
+                storage_device: None,
                 overlay_disk_path,
                 vsock_socket: vsock_path.clone(),
                 console_log: Some(console_log_path.clone()),
@@ -2193,6 +2194,7 @@ fn run_from_cache(
             startup_ticket: None,
             rootfs_path: rootfs_path.clone(),
             storage_disk_path: storage_path.clone(),
+            storage_device: None,
             overlay_disk_path,
             vsock_socket: vsock_path.clone(),
             console_log: Some(console_log_path.clone()),
@@ -2691,6 +2693,7 @@ fn daemon_start(
             startup_ticket: None,
             rootfs_path: rootfs_path.clone(),
             storage_disk_path: storage_path.clone(),
+            storage_device: None,
             overlay_disk_path: overlay_daemon_path
                 .clone()
                 .unwrap_or_else(|| daemon.join("overlay.raw")),

@@ -3242,8 +3242,11 @@ async fn create_machine_to_end(
     // machine.
     let volumes = std::mem::take(&mut req.volumes);
     let volume_namespace = req.volume_namespace.take();
+    let storage_volume = req.storage_volume.take();
+    let take_volumes = std::mem::take(&mut req.take_volumes);
     #[cfg(not(unix))]
-    if !volumes.is_empty() || volume_namespace.is_some() {
+    if !volumes.is_empty() || volume_namespace.is_some() || storage_volume.is_some() || take_volumes
+    {
         return Err(ApiError::BadRequest(
             "named volumes need a Linux host".into(),
         ));
@@ -3273,6 +3276,46 @@ async fn create_machine_to_end(
         })
         .collect::<crate::Result<Vec<_>>>()
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    // A machine on a storage volume keeps its workload's filesystem under a
+    // name that is the same whatever the machine is called.
+    #[cfg(unix)]
+    let disk_overlay_owner = storage_volume
+        .is_some()
+        .then(|| crate::mighty_volume::DISK_OVERLAY_OWNER.to_string());
+    #[cfg(not(unix))]
+    let disk_overlay_owner = None;
+    // The machine's own storage disk, when it is to be a volume.
+    #[cfg(unix)]
+    let volume_mounts = match storage_volume.as_deref() {
+        Some(name) => {
+            let storage = crate::mighty_volume::in_namespace(volume_namespace.as_deref(), name)
+                .and_then(|(stored, key)| {
+                    crate::mighty_volume::StorageVolume::new(
+                        &stored,
+                        Some(&crate::mighty_volume::default_daemon_dir()),
+                        None,
+                    )?
+                    .with_attach_flags(key.as_deref(), None, None)
+                })
+                .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+            let gib = req
+                .storage_gb
+                .unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB);
+            let mut mounts = volume_mounts;
+            mounts.push(
+                crate::mighty_volume::as_storage_disk(storage, gib)
+                    .map_err(|error| ApiError::BadRequest(error.to_string()))?,
+            );
+            mounts
+        }
+        None => volume_mounts,
+    };
+    #[cfg(unix)]
+    if take_volumes && volume_mounts.is_empty() {
+        return Err(ApiError::BadRequest(
+            "takeVolumes is for a machine with volumes, and this one has none".into(),
+        ));
+    }
     #[cfg(unix)]
     for mount in &volume_mounts {
         crate::mighty_volume::ensure_daemon(&mount.volume.daemon_dir)
@@ -3485,6 +3528,11 @@ async fn create_machine_to_end(
     if !volume_mounts.is_empty() {
         crate::mighty_volume::record_mounts(&vm_data_dir(&name), &volume_mounts)
             .map_err(|e| ApiError::internal(format!("recording the machine's volumes: {e}")))?;
+        if take_volumes {
+            crate::mighty_volume::take_volumes_at_next_start(&vm_data_dir(&name)).map_err(|e| {
+                ApiError::internal(format!("recording the take of the machine's volumes: {e}"))
+            })?;
+        }
     }
     // A pack of a machine that mounted volumes names a copy of each: this
     // machine gets a clone of every one. (A checkpoint's volumes are given
@@ -3814,6 +3862,7 @@ async fn create_machine_to_end(
         checkpoint_without_host_layers: manifest_checkpoint
             .as_ref()
             .is_some_and(crate::portable_checkpoint::carries_no_host_layers),
+        disk_overlay_owner,
     });
     complete_result?;
 
@@ -4187,6 +4236,12 @@ fn classify_launch_error(e: String) -> ApiError {
     {
         return ApiError::BadRequest(e);
     }
+    // A volume another host still has: nothing is wrong with this host, and
+    // the caller decides whether that host is gone (`takeVolumes`). The words
+    // are smolvm's own, from the attach that was refused.
+    if e.contains("attaching volume '") && e.contains("--take-volumes") {
+        return ApiError::Conflict(e);
+    }
     let lc = e.to_ascii_lowercase();
     // Windows words the same bind failure as WSAEADDRINUSE (os error 10048).
     let in_use = lc.contains("address already in use") || lc.contains("os error 10048");
@@ -4424,6 +4479,19 @@ async fn start_machine_transaction(
     if record.external_interceptor_required && external_interceptor.is_none() {
         return Err(ApiError::BadRequest(
             "this machine requires egressInterceptor.address and egressInterceptor.token on every start".into(),
+        ));
+    }
+    // Asked for this start alone, and only once the machine is known to be
+    // down: the launch that follows takes its volumes and forgets the ask.
+    #[cfg(unix)]
+    if request.take_volumes {
+        crate::mighty_volume::take_volumes_at_next_start(&vm_data_dir(&name))
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    }
+    #[cfg(not(unix))]
+    if request.take_volumes {
+        return Err(ApiError::BadRequest(
+            "named volumes need a Linux host".into(),
         ));
     }
     require_mediated_interceptor(&record, mediated_egress)?;
@@ -4759,7 +4827,7 @@ async fn start_machine_transaction(
         let overlay_id = crate::workload::persistent_overlay_owner_with_lineage(
             &name,
             record.golden.as_deref(),
-            record.fork_overlay_owner.as_deref(),
+            record.overlay_lineage(),
         );
         // Pull the image FIRST, as a FATAL step. A pull failure — the image /
         // tag doesn't exist, is private without access, or the machine has no
@@ -8589,6 +8657,8 @@ pub(crate) fn create_spec_from_request(
         disk_volumes,
         volumes: _,
         volume_namespace: _,
+        storage_volume: _,
+        take_volumes: _,
         ports,
         network,
         gpu,
@@ -9310,6 +9380,22 @@ mod tests {
         assert!(validate_workload_image_source(false, true, &cmd, &ep).is_ok());
         // Imageless with no workload is the ordinary exec-driven machine.
         assert!(validate_workload_image_source(false, false, &[], &[]).is_ok());
+    }
+
+    #[test]
+    fn classify_launch_error_says_a_volume_another_host_has_is_a_conflict() {
+        let refused = "failed to create agent manager: agent operation failed: storage volume: attaching volume 'd': error d is attached on another machine; if another host has this volume, stop the machine there, or if that host is gone start this machine with --take-volumes (what the other host had not sent is then lost)";
+        assert!(matches!(
+            classify_launch_error(refused.to_string()),
+            ApiError::Conflict(_)
+        ));
+        // Any other failure to attach is this host's.
+        assert!(matches!(
+            classify_launch_error(
+                "storage volume: attaching volume 'd': error no such volume".to_string()
+            ),
+            ApiError::Internal(_)
+        ));
     }
 
     #[test]

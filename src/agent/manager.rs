@@ -4733,12 +4733,23 @@ impl AgentManager {
         let records_window = features.packed_layers_dir.is_some();
         let leased_layers = features.packed_layers_dir.clone();
 
+        // A machine whose storage disk is a volume: the device attached when
+        // the launch began goes where the storage disk's file would.
+        #[cfg(unix)]
+        let storage_device = match self.storage_disk.path().parent() {
+            Some(dir) => crate::mighty_volume::storage_disk_device(dir)?,
+            None => None,
+        };
+        #[cfg(not(unix))]
+        let storage_device = None;
+
         // Write boot config to a file the subprocess will read
         let config = BootConfig {
             startup_ticket: Some(launch.ticket.clone()),
             rootfs_path: self.rootfs_path(),
             storage_disk_path: self.storage_disk.path().to_path_buf(),
             overlay_disk_path: self.overlay_disk.path().to_path_buf(),
+            storage_device,
             vsock_socket: self.vsock_socket.clone(),
             console_log: self.console_log.clone(),
             startup_error_log: self.startup_error_log.clone(),

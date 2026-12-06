@@ -477,6 +477,27 @@ current directory. `./NAME:/path` is always a host directory.
   another host, is refused. `smolvm machine start --name NAME --take-volumes`
   takes it for that start: use it only when the other host is gone, since
   whatever that host had not yet sent to the store is lost.
+- **A whole machine on a volume.** `machine create --storage-volume NAME` (API:
+  `storageVolume`) keeps the machine's storage disk on a volume instead of in a
+  file on the host: its image, what its workload has changed, and `/workspace`.
+  The volume is made at the machine's storage size. Branch, pause, stop and
+  start work as for any machine; a branch gets a clone of the volume. Create a
+  machine of the same image with the same `--storage-volume` on another
+  host, under any name, and it starts with everything the first one had. The
+  volume
+  outlives the machine: delete it through the API (`DELETE /api/v1/volumes/NAME`)
+  or with the volume engine (`mighty delete --vol NAME`).
+- **Surviving the loss of the host.** By default a volume keeps a flush on the
+  host's own disk and the store has it about a second later, so a host that
+  loses power loses that second, and a machine made in it is lost whole.
+  `smolvm config volumes --storage-log zonal:BUCKET` (a GCS zonal bucket in the
+  host's zone; `express:BUCKET` or `HOST:PORT` also) attaches every storage
+  volume made afterwards with a log beyond the host: each write the machine is
+  told is safe is kept there too, at the cost of slower synced writes. After
+  the host is lost, create the machine again elsewhere and start it with
+  `--take-volumes` (API: `"takeVolumes": true` in the start body); the log is
+  played first. A start without it is refused with a 409 while another host
+  may still have the volume.
 - **Set at creation.** `-v NAME:/path` is accepted by `machine create`, not by
   `machine run` or `machine update`.
 - **Filesystem.** A blank volume is formatted by the guest at first start: xfs

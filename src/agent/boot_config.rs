@@ -68,6 +68,11 @@ pub struct BootConfig {
     pub storage_disk_path: PathBuf,
     /// Path to the overlay disk file.
     pub overlay_disk_path: PathBuf,
+    /// The block device that is the machine's storage disk, for a machine
+    /// that keeps it on a volume. The file at `storage_disk_path` is then not
+    /// attached; the path still says which directory is the machine's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_device: Option<PathBuf>,
     /// Path to the vsock Unix socket.
     pub vsock_socket: PathBuf,
     /// Optional path to console log file.

@@ -710,22 +710,8 @@ fn host_tool(name: &str) -> PathBuf {
 /// probe that could not run or could not read the device formats nothing.
 fn format_if_blank(device: &Path, filesystem: Filesystem) -> Result<()> {
     let fail = |what: String| Error::agent("storage volume", what);
-    let probe = std::process::Command::new(host_tool("blkid"))
-        .args(["-p", "-o", "value", "-s", "TYPE"])
-        .arg(device)
-        .output()
-        .map_err(|e| fail(format!("blkid could not run on this host: {e}")))?;
-    match probe.status.code() {
-        Some(0) => return Ok(()),
-        // blkid's own code for "nothing recognised on the device".
-        Some(2) => {}
-        _ => {
-            return Err(fail(format!(
-                "could not tell whether {} holds a filesystem, so it was not formatted: {}",
-                device.display(),
-                String::from_utf8_lossy(&probe.stderr).trim()
-            )))
-        }
+    if !is_blank(device)? {
+        return Ok(());
     }
     // The guest mounts a disk as whichever filesystem it holds.
     let (mkfs, args): (&str, &[&str]) = match filesystem {
@@ -755,6 +741,58 @@ fn format_if_blank(device: &Path, filesystem: Filesystem) -> Result<()> {
     Ok(())
 }
 
+/// Whether a volume's device holds no filesystem. Only a probe that ran and
+/// found nothing says so: one that could not run or could not read the device
+/// is an error, and nothing is written on the strength of it.
+fn is_blank(device: &Path) -> Result<bool> {
+    let fail = |what: String| Error::agent("storage volume", what);
+    let probe = std::process::Command::new(host_tool("blkid"))
+        .args(["-p", "-o", "value", "-s", "TYPE"])
+        .arg(device)
+        .output()
+        .map_err(|e| fail(format!("blkid could not run on this host: {e}")))?;
+    match probe.status.code() {
+        Some(0) => Ok(false),
+        // blkid's own code for "nothing recognised on the device".
+        Some(2) => Ok(true),
+        _ => Err(fail(format!(
+            "could not tell whether {} holds a filesystem, so it was not written: {}",
+            device.display(),
+            String::from_utf8_lossy(&probe.stderr).trim()
+        ))),
+    }
+}
+
+/// Give a blank volume that is to be a machine's storage disk what the
+/// machine's storage disk file holds: the filesystem every storage disk
+/// starts from and, when the host had the machine's image ready, the image.
+/// The machine then starts as one on a file does, without fetching its image
+/// again. A volume that holds a filesystem is left as it is. Where there is
+/// no such file, or it cannot be copied, the volume is given an empty
+/// filesystem and the guest fetches the image as for any new disk.
+fn fill_storage_disk_if_blank(vm_dir: &Path, device: &Path, filesystem: Filesystem) -> Result<()> {
+    if !is_blank(device)? {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let (file, _) =
+            crate::agent::resolve_disk_image(vm_dir, crate::data::storage::STORAGE_DISK_FILENAME);
+        if file.is_file() {
+            match crate::agent::fork::copy_onto(&file, device) {
+                Ok(()) if !is_blank(device)? => return Ok(()),
+                Ok(()) => {}
+                Err(error) => {
+                    tracing::warn!(%error, device = %device.display(), "the storage disk's file was not copied onto its volume; formatting it empty");
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = vm_dir;
+    format_if_blank(device, filesystem)
+}
+
 /// A volume mounted in the machine at a path: `-v NAME:/path[:ro]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
@@ -764,6 +802,118 @@ pub struct Mount {
     pub target: String,
     /// Mounted read-only.
     pub read_only: bool,
+}
+
+/// The place, among a machine's mounts, of the volume that is the machine's
+/// own storage disk. No path a caller can name: a mount's path begins with a
+/// slash. Such a machine keeps everything its storage disk holds (its image,
+/// what its workload has changed, `/workspace`) in the store, and can be
+/// started next on a host that has never had it.
+pub const STORAGE_DISK: &str = "disk:storage";
+
+/// The name a machine on a storage volume keeps its workload's filesystem
+/// under on that volume (`VmRecord::disk_overlay_owner`): the same for every
+/// machine, since each has a volume of its own.
+pub const DISK_OVERLAY_OWNER: &str = "disk";
+
+impl Mount {
+    /// Whether this is the machine's own storage disk and not a volume
+    /// mounted at a path.
+    pub fn is_storage_disk(&self) -> bool {
+        self.target == STORAGE_DISK
+    }
+}
+
+/// The volume to record as the machine's storage disk: `gib` large, which is
+/// the size the machine sees, and ext4, which is what a machine's storage
+/// disk is.
+///
+/// With a log beyond this host set (`smolvm config volumes --storage-log`),
+/// the volume is attached with it: a machine's storage disk holds what the
+/// machine was told is safe, and a flush that has only reached this host's
+/// disk is lost with the host.
+pub fn as_storage_disk(volume: StorageVolume, gib: u64) -> Result<Mount> {
+    let mut volume = StorageVolume {
+        size_gib: Some(gib).filter(|gib| *gib > 0),
+        ..volume
+    }
+    .with_filesystem(Filesystem::Ext4);
+    let log = crate::settings::SmolSettings::load()
+        .unwrap_or_default()
+        .volumes
+        .storage_log;
+    if let Some(log) = log {
+        check_log(&log)?;
+        volume.attach_flags.extend(
+            ["--sync", "peer", LOG_FLAG, log.as_str()]
+                .into_iter()
+                .map(str::to_string),
+        );
+    }
+    Ok(Mount {
+        volume,
+        target: STORAGE_DISK.to_string(),
+        read_only: false,
+    })
+}
+
+/// The attach flag that names a volume's log beyond this host.
+const LOG_FLAG: &str = "--peer";
+
+/// Refuse a log that is not one the engine takes: `zonal:BUCKET`,
+/// `express:BUCKET` or `HOST:PORT`, one word.
+pub fn check_log(log: &str) -> Result<()> {
+    let plain = !log.is_empty()
+        && log
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'));
+    let shaped = log
+        .split_once(':')
+        .is_some_and(|(kind, rest)| !kind.is_empty() && !rest.is_empty());
+    if plain && shaped {
+        return Ok(());
+    }
+    Err(Error::config(
+        "storage log",
+        format!("'{log}' is not a log: zonal:BUCKET, express:BUCKET or HOST:PORT"),
+    ))
+}
+
+impl StorageVolume {
+    /// The log beyond this host the volume is attached with, if it has one.
+    fn log(&self) -> Option<&str> {
+        self.attach_flags
+            .iter()
+            .position(|flag| flag == LOG_FLAG)
+            .and_then(|at| self.attach_flags.get(at + 1))
+            .map(String::as_str)
+    }
+}
+
+/// The device of the volume that is the machine's storage disk, attached when
+/// the launch began; `None` for a machine whose storage disk is a file.
+pub fn storage_disk_device(vm_dir: &Path) -> Result<Option<PathBuf>> {
+    let Some(mount) = recorded_mounts(vm_dir)?
+        .into_iter()
+        .find(Mount::is_storage_disk)
+    else {
+        return Ok(None);
+    };
+    match mount.volume.served()? {
+        Served::Device(device) => Ok(Some(device)),
+        Served::Socket(_) => Err(Error::agent(
+            "storage volume",
+            format!(
+                "volume '{}' is served over a socket, and a machine's own disk needs a daemon that serves block devices (`mighty node --ublk`)",
+                mount.volume.name
+            ),
+        )),
+    }
+}
+
+/// Whether the machine's storage disk is a volume.
+pub fn storage_disk_on_volume(vm_dir: &Path) -> bool {
+    recorded_mounts(vm_dir).is_ok_and(|mounts| mounts.iter().any(Mount::is_storage_disk))
 }
 
 /// Present, among a machine's records, when its next start may take its
@@ -923,9 +1073,24 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
             .map(|gib| format!("{gib}G"))
             .unwrap_or_default();
         mount.volume.ensure(&size)?;
-        match mount.volume.attach_served(!take)? {
+        // Taken from a host that is gone: what that host left in the
+        // volume's log is played first, which is what the log is for. The
+        // flag is for this one attach and is not kept.
+        let attached = match mount.volume.log().filter(|_| take) {
+            Some(log) => {
+                let mut taking = mount.volume.clone();
+                taking
+                    .attach_flags
+                    .extend(["--recover-from".to_string(), log.to_string()]);
+                taking.attach_served(false)?
+            }
+            None => mount.volume.attach_served(!take)?,
+        };
+        match attached {
             Served::Device(device) => {
-                if !mount.read_only {
+                if mount.is_storage_disk() {
+                    fill_storage_disk_if_blank(vm_dir, &device, mount.volume.filesystem)?;
+                } else if !mount.read_only {
                     format_if_blank(&device, mount.volume.filesystem)?;
                 }
             }
@@ -1217,6 +1382,8 @@ pub fn ensure_daemon(dir: &Path) -> Result<()> {
 pub fn mount_devices(vm_dir: &Path) -> Result<Vec<MountDisk>> {
     recorded_mounts(vm_dir)?
         .into_iter()
+        // The storage disk is attached in the storage disk's place.
+        .filter(|mount| !mount.is_storage_disk())
         .map(|mount| {
             let (path, format) = match mount.volume.served()? {
                 // The host gave a blank device its filesystem before the launch.
@@ -1838,6 +2005,66 @@ mod tests {
         // A machine that is gone holds nothing.
         forget(&b);
         hold(&a, "db").unwrap();
+    }
+
+    #[test]
+    fn a_storage_disk_on_a_volume_is_recorded_with_the_mounts_and_is_no_mount() {
+        let root = tempfile::tempdir().unwrap();
+        let (daemon, dir) = (
+            root.path().join("node"),
+            root.path().join("machines").join("a"),
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let volume = |name: &str| StorageVolume::new(name, Some(&daemon), None).unwrap();
+        let mut mounts = mounted(&volume("data"));
+        mounts.push(as_storage_disk(volume("root"), 20).unwrap());
+        record_mounts(&dir, &mounts).unwrap();
+
+        // Read back as it was recorded: ext4, at the machine's storage size.
+        let read = recorded_mounts(&dir).unwrap();
+        assert_eq!(read, mounts);
+        let storage = read.iter().find(|mount| mount.is_storage_disk()).unwrap();
+        assert_eq!(storage.volume.size_gib, Some(20));
+        assert_eq!(storage.volume.filesystem, Filesystem::Ext4);
+        assert!(storage_disk_on_volume(&dir));
+
+        // Its device goes in the storage disk's place, and only the mounted
+        // volume is given to the machine as a mount.
+        for name in ["data", "root"] {
+            std::fs::create_dir_all(daemon.join(name)).unwrap();
+            std::fs::write(daemon.join(name).join("dev"), format!("/dev/{name}\n")).unwrap();
+        }
+        assert_eq!(
+            storage_disk_device(&dir).unwrap(),
+            Some(PathBuf::from("/dev/root"))
+        );
+        let devices = mount_devices(&dir).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].path, PathBuf::from("/dev/data"));
+        assert_eq!(devices[0].target, "/data");
+
+        // A machine with mounts alone keeps its storage disk in a file.
+        let plain = root.path().join("machines").join("b");
+        std::fs::create_dir_all(&plain).unwrap();
+        record_mounts(&plain, &mounted(&volume("data"))).unwrap();
+        assert!(!storage_disk_on_volume(&plain));
+        assert_eq!(storage_disk_device(&plain).unwrap(), None);
+    }
+
+    #[test]
+    fn a_log_is_one_word_of_a_kind_the_engine_takes() {
+        for log in ["zonal:my-bucket", "express:b.1", "10.0.0.2:7000"] {
+            check_log(log).unwrap();
+        }
+        for log in ["", "bucket", "zonal:", ":b", "zonal:b --take", "zonal:b\tx"] {
+            assert!(check_log(log).is_err(), "{log:?}");
+        }
+        let mut volume = StorageVolume::new("v", None, None).unwrap();
+        assert_eq!(volume.log(), None);
+        volume.attach_flags = ["--sync", "peer", "--peer", "zonal:b"]
+            .map(str::to_string)
+            .to_vec();
+        assert_eq!(volume.log(), Some("zonal:b"));
     }
 
     /// The one mount of `volume` at `/data`, as a machine would record it.

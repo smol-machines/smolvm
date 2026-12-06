@@ -1797,6 +1797,13 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             "path contains null byte"
         );
         let storage_format = disks.storage.format().to_krun_u32();
+        // A storage disk that is a volume's device is opened past the page
+        // cache, as a mounted volume's device is.
+        #[cfg(unix)]
+        let storage_is_device = std::fs::metadata(disks.storage.path())
+            .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type()));
+        #[cfg(not(unix))]
+        let storage_is_device = false;
         let storage_result = add_block_disk(
             BlockDisk {
                 ctx,
@@ -1804,7 +1811,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                 disk_path: disk_path.as_ptr(),
                 disk_format: storage_format,
                 read_only: false,
-                direct: false,
+                direct: storage_is_device,
             },
             resources.block_io,
             resources.disk_durability,

@@ -25,7 +25,7 @@ use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod compact;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use compact::{flatten_standalone, flatten_to_raw};
+pub(crate) use compact::{copy_onto, flatten_standalone, flatten_to_raw};
 
 /// Bound how many generations of ancestors a branch may have. Disk chains no
 /// longer grow with lineage (compaction keeps them under
@@ -1567,6 +1567,10 @@ fn prepare_running_disk_generation(
     let generation_disk_dir = disk_root.join(generation_name);
     std::fs::create_dir(&generation_disk_dir)
         .map_err(|error| Error::agent("create disk generation", error.to_string()))?;
+    #[cfg(unix)]
+    let storage_on_volume = crate::mighty_volume::storage_disk_on_volume(gdir);
+    #[cfg(not(unix))]
+    let storage_on_volume = false;
     let mut overlays = Vec::new();
     let mut pivot_lines = Vec::new();
     let mut generation_lines = Vec::new();
@@ -1631,7 +1635,12 @@ fn prepare_running_disk_generation(
             compacted.push((id, base.clone()));
         }
         overlays.push((active.clone(), base.clone(), format));
-        pivot_lines.push((id, active));
+        // A storage disk on a volume stays on its device: the running source
+        // is not moved onto the file beside it, which it does not use. Its
+        // branches get a clone of the volume as it was snapshotted.
+        if !(id == "storage" && storage_on_volume) {
+            pivot_lines.push((id, active));
+        }
         generation_lines.push((raw, base, format));
     }
     if overlays.is_empty() {
@@ -4557,7 +4566,7 @@ fn build_rejuvenation_script(
             let owner = crate::workload::persistent_overlay_owner_with_lineage(
                 clone,
                 record.golden.as_deref(),
-                record.fork_overlay_owner.as_deref(),
+                record.overlay_lineage(),
             );
             let merged = format!("/storage/overlays/persistent-{owner}/merged");
             let container_id = format!("/storage/overlays/persistent-{owner}/main_container_id");
@@ -5056,7 +5065,7 @@ pub fn write_fork_env(clone: &str, record: &VmRecord, env: &[(String, String)]) 
     let owner = crate::workload::persistent_overlay_owner_with_lineage(
         clone,
         record.golden.as_deref(),
-        record.fork_overlay_owner.as_deref(),
+        record.overlay_lineage(),
     );
     let merged = format!("/storage/overlays/persistent-{owner}/merged");
     let sock = vm_data_dir(clone).join("agent.sock");
@@ -5124,7 +5133,7 @@ pub fn activate_held_fork(
     let owner = crate::workload::persistent_overlay_owner_with_lineage(
         clone,
         record.golden.as_deref(),
-        record.fork_overlay_owner.as_deref(),
+        record.overlay_lineage(),
     );
     let merged_root = format!("/storage/overlays/persistent-{owner}/merged");
     let env_path = if record.image.is_some() {

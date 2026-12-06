@@ -5357,6 +5357,17 @@
             "description": "Storage disk size in GiB (default: 20).",
             "minimum": 0
           },
+          "storageVolume": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Keep the machine's storage disk on this volume, in the request's\nnamespace, instead of in a file on the host (the CLI's\n`--storage-volume`): its image, what its workload changes and\n`/workspace` are then in the volume store, and a machine created with\nthe same volume on another host has them. Made at the machine's\nstorage size if there is none of this name. With `from`, only for an\nartifact that names no volumes of its own."
+          },
+          "takeVolumes": {
+            "type": "boolean",
+            "description": "Have the machine's first start take its volumes from a host that still\nhas them (see `takeVolumes` on start). For a machine being made again\nbecause the host it ran on is gone. Refused for a machine with no\nvolumes."
+          },
           "volumeNamespace": {
             "type": [
               "string",
@@ -9350,6 +9361,10 @@
                 "type": "null"
               }
             ]
+          },
+          "takeVolumes": {
+            "type": "boolean",
+            "description": "Take the machine's volumes for this start from a host that still has\nthem (the CLI's `--take-volumes`). For a host that is gone: what it\nhad not sent to the store is lost, except what a volume's log beyond\nthat host holds, which is played first. Refused for a machine that\nmounts no volumes."
           }
         }
       },

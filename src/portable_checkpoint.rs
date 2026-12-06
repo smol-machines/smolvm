@@ -3562,7 +3562,7 @@ fn checkpoint_workload(name: &str, vm: &VmRecord) -> Option<CheckpointWorkload> 
         overlay_owner: crate::workload::persistent_overlay_owner_with_lineage(
             name,
             vm.golden.as_deref(),
-            vm.fork_overlay_owner.as_deref(),
+            vm.overlay_lineage(),
         ),
         restart_policy: vm.restart.policy.to_string(),
         restart_max_retries: vm.restart.max_retries,
