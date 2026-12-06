@@ -1898,6 +1898,50 @@ mod tests {
         hold(&a, "db").unwrap();
     }
 
+    #[test]
+    fn a_storage_disk_on_a_volume_is_recorded_with_the_mounts_and_is_no_mount() {
+        let root = tempfile::tempdir().unwrap();
+        let (daemon, dir) = (
+            root.path().join("node"),
+            root.path().join("machines").join("a"),
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let volume = |name: &str| StorageVolume::new(name, Some(&daemon), None).unwrap();
+        let mut mounts = mounted(&volume("data"));
+        mounts.push(as_storage_disk(volume("root"), 20));
+        record_mounts(&dir, &mounts).unwrap();
+
+        // Read back as it was recorded: ext4, at the machine's storage size.
+        let read = recorded_mounts(&dir).unwrap();
+        assert_eq!(read, mounts);
+        let storage = read.iter().find(|mount| mount.is_storage_disk()).unwrap();
+        assert_eq!(storage.volume.size_gib, Some(20));
+        assert_eq!(storage.volume.filesystem, Filesystem::Ext4);
+        assert!(storage_disk_on_volume(&dir));
+
+        // Its device goes in the storage disk's place, and only the mounted
+        // volume is given to the machine as a mount.
+        for name in ["data", "root"] {
+            std::fs::create_dir_all(daemon.join(name)).unwrap();
+            std::fs::write(daemon.join(name).join("dev"), format!("/dev/{name}\n")).unwrap();
+        }
+        assert_eq!(
+            storage_disk_device(&dir).unwrap(),
+            Some(PathBuf::from("/dev/root"))
+        );
+        let devices = mount_devices(&dir).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].path, PathBuf::from("/dev/data"));
+        assert_eq!(devices[0].target, "/data");
+
+        // A machine with mounts alone keeps its storage disk in a file.
+        let plain = root.path().join("machines").join("b");
+        std::fs::create_dir_all(&plain).unwrap();
+        record_mounts(&plain, &mounted(&volume("data"))).unwrap();
+        assert!(!storage_disk_on_volume(&plain));
+        assert_eq!(storage_disk_device(&plain).unwrap(), None);
+    }
+
     /// The one mount of `volume` at `/data`, as a machine would record it.
     fn mounted(volume: &StorageVolume) -> Vec<Mount> {
         vec![Mount {

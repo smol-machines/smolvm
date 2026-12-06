@@ -477,6 +477,15 @@ current directory. `./NAME:/path` is always a host directory.
   another host, is refused. `smolvm machine start --name NAME --take-volumes`
   takes it for that start: use it only when the other host is gone, since
   whatever that host had not yet sent to the store is lost.
+- **A whole machine on a volume.** `machine create --storage-volume NAME` (API:
+  `storageVolume`) keeps the machine's storage disk on a volume instead of in a
+  file on the host: its image, what its workload has changed, and `/workspace`.
+  The volume is made at the machine's storage size. Branch, pause, stop and
+  start work as for any machine; a branch gets a clone of the volume. Create a
+  machine of the same name and image with the same `--storage-volume` on
+  another host and it starts with everything the first one had (under another
+  name it has `/workspace` but not the workload's own changes). The volume
+  outlives the machine: delete it with `smolvm volume delete`.
 - **Set at creation.** `-v NAME:/path` is accepted by `machine create`, not by
   `machine run` or `machine update`.
 - **Filesystem.** A blank volume is formatted by the guest at first start: xfs
