@@ -359,6 +359,14 @@ impl ServeStartCmd {
         #[cfg(unix)]
         if self.lazy_ram {
             smolvm::lazy_disk::enable_memory();
+            // One copy of each lazily restored RAM image per host, filled by
+            // this process; VMMs restored before a restart reconnect to it.
+            #[cfg(target_os = "linux")]
+            if let Err(error) =
+                smolvm::lazy_ram_broker::start(&smolvm::checkpoint_delta::node_store())
+            {
+                tracing::warn!(%error, "lazy RAM broker did not start; each restore keeps its own copy");
+            }
         }
         #[cfg(unix)]
         smolvm::checkpoint_delta::resume_interrupted_imports();

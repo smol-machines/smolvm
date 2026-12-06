@@ -79,11 +79,11 @@ pub const MEMORY_DESCRIPTOR: &str = "memory.bin.lazy";
 /// and only where the boot can hand the VMM a kernel-fault userfaultfd it
 /// opened as root, the same hosts that restore RAM as a read-only input.
 ///
-/// Off unless asked for. Lazily rebuilt RAM lives in a memfd per machine,
-/// which the host cannot evict, while an ordinary restore maps one RAM image
-/// that every restore of the checkpoint shares and the page cache can drop:
-/// four restores of one checkpoint hold four copies, enough to run a host out
-/// of memory where the ordinary restore fits.
+/// Off unless asked for. Lazily rebuilt RAM lives in a memfd, which the host
+/// cannot evict. Without [`crate::lazy_ram_broker`] each machine had its own,
+/// so four restores of one checkpoint held four copies, enough to run a host
+/// out of memory where the ordinary restore fits; with it, `serve` holds one
+/// per checkpoint for every restore of it on the host.
 pub fn memory_enabled() -> bool {
     enabled()
         && MEMORY_ENABLED.load(Ordering::Relaxed)
@@ -148,6 +148,36 @@ pub fn left_out_of_tree(path: &str) -> bool {
 /// Write the descriptor that makes the restore in `restore_dir` rebuild its
 /// RAM from file `file` of the stored checkpoint at `stored`.
 pub fn write_memory_descriptor(stored: &Path, file: &str, restore_dir: &Path) -> io::Result<()> {
+    // With the broker running, the VMM maps the host's one copy of this RAM
+    // ([`crate::lazy_ram_broker`]) instead of rebuilding its own.
+    #[cfg(target_os = "linux")]
+    let token = crate::lazy_ram_broker::running()
+        .then(|| crate::lazy_ram_broker::register(stored, file))
+        .and_then(|registered| {
+            // A restore the broker cannot serve keeps a copy of its own.
+            registered
+                .inspect_err(|error| tracing::warn!(stored = %stored.display(), %error, "lazy RAM broker refused a restore; it rebuilds its own copy"))
+                .ok()
+        });
+    #[cfg(target_os = "linux")]
+    let descriptor = if let Some(token) = token {
+        serde_json::json!({
+            "version": 2,
+            "index": stored.join("checkpoint.json"),
+            "file": file,
+            "objects": stored.join("objects"),
+            "broker": crate::lazy_ram_broker::socket_path(&crate::checkpoint_delta::node_store()),
+            "token": token,
+        })
+    } else {
+        serde_json::json!({
+            "version": 1,
+            "index": stored.join("checkpoint.json"),
+            "file": file,
+            "objects": stored.join("objects"),
+        })
+    };
+    #[cfg(not(target_os = "linux"))]
     let descriptor = serde_json::json!({
         "version": 1,
         "index": stored.join("checkpoint.json"),
@@ -553,7 +583,7 @@ const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Chunk `index` of `chunked`, waiting for it while `checkpoint` is still
 /// being imported. An import that failed will not bring it.
-fn read_arriving(
+pub(crate) fn read_arriving(
     chunked: &ChunkedFile,
     index: usize,
     checkpoint: &Path,
