@@ -754,6 +754,7 @@ mod imp {
             key_dir,
             cache,
             built,
+            digest: _,
         } = ensure_seed(exe, image, auth, digest_ttl, None, None, false, None)?;
         // Prune takes the cache's exclusive lock: let go of the shared one.
         drop(cache);

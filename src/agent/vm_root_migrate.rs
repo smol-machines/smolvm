@@ -197,8 +197,19 @@ fn move_one(old_dir: &Path, root: &Path) -> bool {
     true
 }
 
-/// A running machine's VM process holds an exclusive flock on `vm.lock`.
+/// Whether a machine's VM may still be running, so its directory must not move.
+///
+/// A launcher that keeps running holds an exclusive flock on `vm.lock`, but a
+/// machine started with `machine start` outlives its CLI and nothing holds the
+/// lock then. Its VMM's pid and start time are in `agent.pid`, so a live
+/// process recorded there counts as running too. Any doubt keeps the machine
+/// in place: it only moves later, the first time it is touched while stopped.
 fn machine_is_running(dir: &Path) -> bool {
+    if let Some((pid, start_time)) = crate::process::read_machine_pid_file(&dir.join("agent.pid")) {
+        if crate::process::is_our_process(pid, start_time) {
+            return true;
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -572,6 +583,37 @@ mod tests {
         // Idempotent for a machine already in place.
         ensure_machine_migrated(&legacy, &root, &seeds, "eeee");
         assert!(root.join("eeee/overlay.raw").exists());
+    }
+
+    /// A machine started with `machine start` keeps running after its CLI
+    /// exits, and nothing holds vm.lock then. Its VMM's pid file still marks
+    /// it as running, so it must not move until that process is gone.
+    #[cfg(unix)]
+    #[test]
+    fn machine_whose_recorded_vmm_is_alive_stays_put_without_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("cache/vms");
+        let root = tmp.path().join("data/vms");
+        let seeds = tmp.path().join("seeds");
+        fs::create_dir_all(legacy.join("cccc")).unwrap();
+        fs::write(legacy.join("cccc/storage.raw"), b"live").unwrap();
+        let mut vmm = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = vmm.id() as crate::process::Pid;
+        let start = crate::process::process_start_time(pid).unwrap();
+        fs::write(legacy.join("cccc/agent.pid"), format!("{pid}\n{start}\n")).unwrap();
+
+        migrate_legacy_vm_root(&legacy, &root, &seeds);
+        ensure_machine_migrated(&legacy, &root, &seeds, "cccc");
+        assert!(legacy.join("cccc/storage.raw").exists());
+        assert!(!root.join("cccc").exists());
+
+        vmm.kill().unwrap();
+        vmm.wait().unwrap();
+        ensure_machine_migrated(&legacy, &root, &seeds, "cccc");
+        assert_eq!(fs::read(root.join("cccc/storage.raw")).unwrap(), b"live");
     }
 
     #[cfg(unix)]

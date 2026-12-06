@@ -1943,18 +1943,27 @@ pub fn data_root() -> PathBuf {
 /// older versions lived under `<cache_dir>/smolvm/vms`; the first call in a
 /// process moves them over and rewrites the absolute qcow2 backing paths
 /// that would otherwise dangle, skipping machines that are running.
+///
+/// The root is resolved on every call, like the other state directories, so
+/// a process that changes its home or `SMOLVM_DATA_DIR` sees the new one. The
+/// migration runs once per root, under a lock, so concurrent callers never
+/// move the same machine twice.
 pub fn vm_cache_root() -> PathBuf {
-    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| {
-        let root = data_root().join("vms");
+    static MIGRATED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    let root = data_root().join("vms");
+    let mut migrated = MIGRATED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if migrated.insert(root.clone()) {
         super::vm_root_migrate::migrate_legacy_vm_root(
             &cache_root().join("vms"),
             &root,
             &cache_root().join("image-seeds"),
         );
-        root
-    })
-    .clone()
+    }
+    root
 }
 
 /// Registry directory for a named inter-VM network
