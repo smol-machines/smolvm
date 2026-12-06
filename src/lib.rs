@@ -113,6 +113,8 @@ pub mod image_store;
 pub mod internal_boot;
 #[cfg(unix)]
 pub mod lazy_disk;
+#[cfg(target_os = "linux")]
+pub mod lazy_ram_broker;
 pub mod log_rotation;
 /// One machine description, resolved the same way by every creation path.
 pub mod machine_spec;
