@@ -647,9 +647,16 @@ mod imp {
         let body = serde_json::to_vec(grant)?;
         let mut staged = tempfile::NamedTempFile::new_in(root)?;
         std::io::Write::write_all(&mut staged, &body)?;
+        // On the disk before it has its name, and the name on the disk after:
+        // a host that lost power within half a minute of a machine being made
+        // came back with this record there and empty, and root then refused
+        // the machine's own disks as a chain it had never attached. The
+        // machine was listed and could not be started again.
+        staged.as_file().sync_all()?;
         staged
             .persist(root.join(grant.layer.file_name()))
             .map_err(|error| error.error)?;
+        File::open(root)?.sync_all()?;
         Ok(())
     }
 
