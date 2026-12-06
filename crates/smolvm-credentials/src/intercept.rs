@@ -1641,27 +1641,35 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    find(haystack, needle).is_some()
-}
-
 /// Find the one literal placeholder in a form body, rejecting repeated tokens
 /// before resolving anything or sending the request upstream.
 fn find_body_placeholder(body: &[u8]) -> std::result::Result<Option<String>, &'static str> {
-    let Some(start) = find(body, PLACEHOLDER_PREFIX.as_bytes()) else {
-        return Ok(None);
-    };
-    let end = start
-        + body[start..]
-            .iter()
-            .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
-            .count();
-    if contains(&body[end..], PLACEHOLDER_PREFIX.as_bytes()) {
-        return Err("smolvm credentials: a request may carry one placeholder");
+    let mut search_start = 0;
+    let mut found = None;
+    while let Some(relative_start) = find(&body[search_start..], PLACEHOLDER_PREFIX.as_bytes()) {
+        let start = search_start + relative_start;
+        let end = start
+            + body[start..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                .count();
+        let placeholder = std::str::from_utf8(&body[start..end])
+            .map_err(|_| "smolvm credentials: malformed placeholder")?;
+
+        // `gh auth status` masks a token as `SMOL_PLACEHOLDER_GITHUB_****...`.
+        // That diagnostic prefix has no random suffix and is not a substitution request.
+        if placeholder.ends_with('_') && body.get(end) == Some(&b'*') {
+            search_start = end;
+            continue;
+        }
+
+        if found.is_some() {
+            return Err("smolvm credentials: a request may carry one placeholder");
+        }
+        found = Some(placeholder.to_string());
+        search_start = end;
     }
-    let placeholder = std::str::from_utf8(&body[start..end])
-        .map_err(|_| "smolvm credentials: malformed placeholder")?;
-    Ok(Some(placeholder.to_string()))
+    Ok(found)
 }
 
 /// Percent-encode the secret as one form field value: separators and control
@@ -3283,6 +3291,19 @@ mod tests {
                 .is_err()
         );
         assert_eq!(form_encode(b"a+b&c=d\n"), "a%2Bb%26c%3Dd%0A");
+    }
+
+    #[test]
+    fn masked_diagnostic_prefix_is_not_a_body_placeholder() {
+        let json = br#"{"history":[{"content":"Token: SMOL_PLACEHOLDER_GITHUB_********************************"}]}"#;
+        assert_eq!(find_body_placeholder(json).unwrap(), None);
+
+        let with_real_placeholder =
+            br#"{"history":"SMOL_PLACEHOLDER_GITHUB_****","token":"SMOL_PLACEHOLDER_A_1"}"#;
+        assert_eq!(
+            find_body_placeholder(with_real_placeholder).unwrap(),
+            Some("SMOL_PLACEHOLDER_A_1".to_string())
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
