@@ -1233,8 +1233,8 @@ pub struct CreateMachineRequest {
     /// `--storage-volume`): its image, what its workload changes and
     /// `/workspace` are then in the volume store, and a machine created with
     /// the same volume on another host has them. Made at the machine's
-    /// storage size if there is none of this name. Not with `from` or
-    /// `registryRef`.
+    /// storage size if there is none of this name. With `from`, only for an
+    /// artifact that names no volumes of its own.
     #[serde(default)]
     pub storage_volume: Option<String>,
     /// Have the machine's first start take its volumes from a host that still
