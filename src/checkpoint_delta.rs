@@ -1141,16 +1141,9 @@ pub fn prepare_restore_with_digest(
 
 /// Whether a restore may boot before all of checkpoint file `path` has
 /// arrived: its RAM image, when restores rebuild RAM lazily.
+#[cfg(unix)]
 fn lazy_ram_arrives_later(path: &str) -> bool {
-    #[cfg(unix)]
-    {
-        path == crate::lazy_disk::MEMORY_ASSET && crate::lazy_disk::memory_enabled()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
-    }
+    path == crate::lazy_disk::MEMORY_ASSET && crate::lazy_disk::memory_enabled()
 }
 
 #[cfg(test)]
