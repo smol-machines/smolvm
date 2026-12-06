@@ -105,16 +105,21 @@ pub fn files_container_id_path(workload_id: &str) -> PathBuf {
 /// Returns true if the path appears as a mount destination in /proc/mounts.
 #[cfg(target_os = "linux")]
 pub fn is_mount_point(path: &std::path::Path) -> bool {
-    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
-        let path_str = path.to_string_lossy();
-        for line in mounts.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 && parts[1] == path_str {
-                return true;
-            }
-        }
-    }
-    false
+    std::fs::read_to_string("/proc/mounts").is_ok_and(|mounts| lists_mount_point(&mounts, path))
+}
+
+/// Whether a mount table in /proc/mounts form has a mount at `path`. The
+/// kernel writes each mount point with no trailing slash and with space, tab,
+/// newline and backslash as octal escapes, while a user's mount target can be
+/// `/home/me/.config/` or `/home/me/my files`: compare decoded paths by
+/// component, never as strings.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn lists_mount_point(mounts: &str, path: &std::path::Path) -> bool {
+    mounts.lines().any(|line| {
+        line.split_whitespace()
+            .nth(1)
+            .is_some_and(|field| std::path::Path::new(&crate::mount_owner::unescape(field)) == path)
+    })
 }
 
 /// Stub for non-Linux platforms.
@@ -142,6 +147,23 @@ mod tests {
             main_container_id_path("persistent-myvm"),
             PathBuf::from("/storage/overlays/persistent-myvm/main_container_id")
         );
+    }
+
+    #[test]
+    fn a_mount_point_is_found_by_its_path_not_its_spelling() {
+        let mounts = "virtiofs /run/smolvm/virtiofs/smolvm0 virtiofs rw 0 0\n\
+                      virtiofs /home/ubuntu/.config virtiofs rw 0 0\n\
+                      virtiofs /home/me/my\\040files virtiofs rw 0 0\n";
+        let listed = |path: &str| lists_mount_point(mounts, std::path::Path::new(path));
+        assert!(listed("/home/ubuntu/.config"));
+        assert!(listed("/home/ubuntu/.config/"));
+        assert!(listed("/home/ubuntu//.config"));
+        assert!(listed("/home/me/my files"));
+        assert!(listed("/home/me/my files/"));
+        assert!(!listed("/home/me/my\\040files"));
+        assert!(!listed("/home/ubuntu"));
+        assert!(!listed("/home/ubuntu/.config/sub"));
+        assert!(!listed("/home/ubuntu/.conf"));
     }
 
     #[test]
