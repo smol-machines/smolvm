@@ -3243,8 +3243,10 @@ async fn create_machine_to_end(
     let volumes = std::mem::take(&mut req.volumes);
     let volume_namespace = req.volume_namespace.take();
     let storage_volume = req.storage_volume.take();
+    let take_volumes = std::mem::take(&mut req.take_volumes);
     #[cfg(not(unix))]
-    if !volumes.is_empty() || volume_namespace.is_some() || storage_volume.is_some() {
+    if !volumes.is_empty() || volume_namespace.is_some() || storage_volume.is_some() || take_volumes
+    {
         return Err(ApiError::BadRequest(
             "named volumes need a Linux host".into(),
         ));
@@ -3300,6 +3302,12 @@ async fn create_machine_to_end(
         }
         None => volume_mounts,
     };
+    #[cfg(unix)]
+    if take_volumes && volume_mounts.is_empty() {
+        return Err(ApiError::BadRequest(
+            "takeVolumes is for a machine with volumes, and this one has none".into(),
+        ));
+    }
     #[cfg(unix)]
     for mount in &volume_mounts {
         crate::mighty_volume::ensure_daemon(&mount.volume.daemon_dir)
@@ -3512,6 +3520,11 @@ async fn create_machine_to_end(
     if !volume_mounts.is_empty() {
         crate::mighty_volume::record_mounts(&vm_data_dir(&name), &volume_mounts)
             .map_err(|e| ApiError::internal(format!("recording the machine's volumes: {e}")))?;
+        if take_volumes {
+            crate::mighty_volume::take_volumes_at_next_start(&vm_data_dir(&name)).map_err(|e| {
+                ApiError::internal(format!("recording the take of the machine's volumes: {e}"))
+            })?;
+        }
     }
     // A pack of a machine that mounted volumes names a copy of each: this
     // machine gets a clone of every one. (A checkpoint's volumes are given
@@ -8632,6 +8645,7 @@ pub(crate) fn create_spec_from_request(
         volumes: _,
         volume_namespace: _,
         storage_volume: _,
+        take_volumes: _,
         ports,
         network,
         gpu,

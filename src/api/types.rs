@@ -1237,6 +1237,12 @@ pub struct CreateMachineRequest {
     /// `registryRef`.
     #[serde(default)]
     pub storage_volume: Option<String>,
+    /// Have the machine's first start take its volumes from a host that still
+    /// has them (see `takeVolumes` on start). For a machine being made again
+    /// because the host it ran on is gone. Refused for a machine with no
+    /// volumes.
+    #[serde(default)]
+    pub take_volumes: bool,
     /// Port mappings (host:guest).
     #[serde(default)]
     pub ports: Vec<PortSpec>,
