@@ -302,7 +302,7 @@ async fn start_session(
     let plan = match machine_image {
         Some(image) => {
             let env_for_volumes = env.clone();
-            Plan::Image(
+            Plan::Image(Box::new(
                 crate::agent::RunConfig::new(image, req.command.clone())
                     .with_env(env)
                     .with_workdir(workdir)
@@ -311,7 +311,7 @@ async fn start_session(
                     .with_timeout(timeout)
                     .with_tty(req.tty)
                     .in_machine_opt(machine_rec.as_ref(), id, &env_for_volumes),
-            )
+            ))
         }
         None => Plan::Vm {
             command: req.command.clone(),
@@ -384,7 +384,7 @@ enum Plan {
     },
     /// A command in an image machine's container (the image is pulled first
     /// when the machine does not have it).
-    Image(crate::agent::RunConfig),
+    Image(Box<crate::agent::RunConfig>),
 }
 
 /// Run a session's command in a task of its own, on the agent connection
@@ -428,7 +428,7 @@ where
                     if client.query(&config.image)?.is_none() {
                         client.pull_with_registry_config(&config.image)?;
                     }
-                    client.run_session_io(config, input, on_started, on_output)
+                    client.run_session_io(*config, input, on_started, on_output)
                 }
                 Plan::Vm {
                     command,

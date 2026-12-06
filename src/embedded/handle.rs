@@ -106,6 +106,7 @@ impl VmHandle {
                 workdir: record.workdir.as_deref(),
                 record_mounts: &record.mounts,
                 overlay_id: name,
+                workload_user: record.user.as_deref(),
             },
         )
     }

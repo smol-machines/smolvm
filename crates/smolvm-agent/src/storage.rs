@@ -5469,6 +5469,7 @@ pub fn run_command(
     env: &[(String, String)],
     workdir: Option<&str>,
     user: Option<&str>,
+    workload_user: Option<&str>,
     mounts: &[(String, String, bool)],
     timeout_ms: Option<u64>,
     persistent_overlay_id: Option<&str>,
@@ -5547,13 +5548,18 @@ pub fn run_command(
                 spec
             };
 
-        // The keep-alive is shared by every later exec, so its mounts follow the
-        // image's user, not a root caller (an `init` command) that happens to
-        // establish it first; see `crate::keepalive_workload_user`.
+        // The keep-alive is shared by every later exec and the workload, so its
+        // mounts follow the workload's user, not a caller (an `init` command, an
+        // exec naming another user) that happens to establish it first; see
+        // `crate::keepalive_workload_user`.
         let keepalive_workload = {
             let image_user = query_image(image).ok().flatten().and_then(|info| info.user);
             let caller = crate::oci::user_spec_of(&identity);
-            match crate::keepalive_workload_user(Some(&caller), image_user.as_deref()) {
+            match crate::keepalive_workload_user(
+                Some(&caller),
+                workload_user,
+                image_user.as_deref(),
+            ) {
                 Some(user) if user != caller => crate::oci::resolve_process_identity(
                     Path::new(&prepared.rootfs_path),
                     Some(&user),

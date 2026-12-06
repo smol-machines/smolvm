@@ -3224,6 +3224,7 @@ fn handle_request(
             env,
             workdir,
             user,
+            workload_user,
             mounts,
             timeout_ms,
             interactive: false,
@@ -3245,6 +3246,7 @@ fn handle_request(
                     &env,
                     workdir.as_deref(),
                     user.as_deref(),
+                    workload_user.as_deref(),
                     &mounts,
                     persistent_overlay_id.as_deref(),
                     unprivileged,
@@ -3257,6 +3259,7 @@ fn handle_request(
                     &env,
                     workdir.as_deref(),
                     user.as_deref(),
+                    workload_user.as_deref(),
                     &mounts,
                     timeout_ms,
                     persistent_overlay_id.as_deref(),
@@ -4602,6 +4605,7 @@ fn handle_interactive_run(
         persistent_overlay_id,
         unprivileged,
         s3_volumes,
+        workload_user,
     ) = match request {
         AgentRequest::Run {
             image,
@@ -4615,6 +4619,7 @@ fn handle_interactive_run(
             persistent_overlay_id,
             unprivileged,
             s3_volumes,
+            workload_user,
             ..
         } => (
             image,
@@ -4628,6 +4633,7 @@ fn handle_interactive_run(
             persistent_overlay_id,
             unprivileged,
             s3_volumes,
+            workload_user,
         ),
         _ => {
             send_response(
@@ -4641,6 +4647,8 @@ fn handle_interactive_run(
     let is_persistent = persistent_overlay_id.is_some();
     let mounts = storage::merged_with_boot_mounts(&mounts);
     info!(image = %image, command = ?command, tty = tty, persistent = is_persistent, "starting interactive run");
+    let workload_user =
+        machine_workload_user(persistent_overlay_id.as_deref(), workload_user.as_deref());
 
     // Prepare the overlay and get the rootfs path
     let prepared = match &persistent_overlay_id {
@@ -4733,6 +4741,7 @@ fn handle_interactive_run(
     // Spawn the command with crun
     let spawned = match spawn_interactive_command(
         &image,
+        workload_user.as_deref(),
         &prepared.rootfs_path,
         &launch,
         &mounts,
@@ -4899,13 +4908,22 @@ fn merge_image_env(
 }
 
 /// The user whose id the keep-alive container's host-directory mounts are
-/// mapped to. The container is shared by every later exec, so it follows the
-/// image's `USER`, the workload's user, and not the root that an `init` command
-/// (or any other root caller) happens to establish it with: a root user is
-/// never mapped, so mounts bound for it would stay the host's ids for the
-/// non-root workload that joins the container afterwards.
+/// mapped to. The container is shared by every later exec and by the workload,
+/// so it follows the machine's workload user, not whoever happens to establish
+/// it first: an `init` command runs as root, an exec may name another user,
+/// and mounts are mapped once, when the container is created. The host names
+/// that user (`workload_user`); an older host does not, and then a root caller
+/// gives way to the image's `USER` (a root user is never mapped, so mounts bound
+/// for it would keep the host's ids for a non-root workload joining later).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn keepalive_workload_user(launch_user: Option<&str>, image_user: Option<&str>) -> Option<String> {
+fn keepalive_workload_user(
+    launch_user: Option<&str>,
+    workload_user: Option<&str>,
+    image_user: Option<&str>,
+) -> Option<String> {
+    if let Some(user) = workload_user {
+        return Some(user.to_string());
+    }
     let is_root = |user: &str| matches!(user.split(':').next(), Some("0" | "root"));
     match (launch_user, image_user) {
         (Some(user), Some(image)) if is_root(user) && !is_root(image) => Some(image.to_string()),
@@ -4916,7 +4934,11 @@ fn keepalive_workload_user(launch_user: Option<&str>, image_user: Option<&str>) 
 /// `launch` for the container that `image`'s keep-alive init is created with,
 /// its user chosen by [`keepalive_workload_user`].
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn keepalive_launch(image: &str, launch: &ResolvedLaunch) -> ResolvedLaunch {
+fn keepalive_launch(
+    image: &str,
+    launch: &ResolvedLaunch,
+    workload_user: Option<&str>,
+) -> ResolvedLaunch {
     let image_user = storage::query_image(image)
         .ok()
         .flatten()
@@ -4925,7 +4947,29 @@ fn keepalive_launch(image: &str, launch: &ResolvedLaunch) -> ResolvedLaunch {
         command: launch.command.clone(),
         env: launch.env.clone(),
         workdir: launch.workdir.clone(),
-        user: keepalive_workload_user(launch.user.as_deref(), image_user.as_deref()),
+        user: keepalive_workload_user(launch.user.as_deref(), workload_user, image_user.as_deref()),
+    }
+}
+
+/// The machine's workload user for persistent overlay `overlay_id`: `given`
+/// (named by the host) is recorded for requests that do not name it, such as
+/// file access; otherwise the one recorded earlier, if any.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn machine_workload_user(overlay_id: Option<&str>, given: Option<&str>) -> Option<String> {
+    let path = overlay_id.map(|id| paths::workload_user_path(&format!("persistent-{id}")));
+    match (given, path) {
+        (Some(user), Some(path)) => {
+            if let Err(e) = std::fs::write(&path, user) {
+                debug!(error = %e, path = %path.display(), "workload user not recorded");
+            }
+            Some(user.to_string())
+        }
+        (Some(user), None) => Some(user.to_string()),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .ok()
+            .map(|user| user.trim().to_string())
+            .filter(|user| !user.is_empty()),
+        (None, None) => None,
     }
 }
 
@@ -5203,6 +5247,12 @@ fn handle_run_detached(
             }
         };
     info!(image = %image, command = ?launch.command, workdir = ?launch.workdir, user = ?launch.user, "resolved launch from request + image config");
+    // The workload's own start is the authority on its user (root when the
+    // image names none): a keep-alive established later maps mounts for it.
+    machine_workload_user(
+        Some(overlay_id.as_str()),
+        Some(launch.user.as_deref().unwrap_or("0")),
+    );
 
     if let Err(e) = storage::setup_mounts(&prepared.rootfs_path, &mounts) {
         send_response(
@@ -6479,6 +6529,7 @@ fn ensure_main_container(
 #[allow(clippy::too_many_arguments)]
 fn spawn_interactive_command(
     image: &str,
+    workload_user: Option<&str>,
     rootfs: &str,
     launch: &ResolvedLaunch,
     mounts: &[(String, String, bool)],
@@ -6531,7 +6582,7 @@ fn spawn_interactive_command(
             Some(overlay_id),
             mounts,
             unprivileged,
-            &keepalive_launch(image, launch),
+            &keepalive_launch(image, launch, workload_user),
             s3_volumes,
         ) {
             Ok(cid) => return spawn_exec_in_container(&cid, launch, tty, unprivileged),
@@ -6558,7 +6609,7 @@ fn spawn_interactive_command(
             None,
             mounts,
             unprivileged,
-            &keepalive_launch(image, launch),
+            &keepalive_launch(image, launch, workload_user),
             s3_volumes,
         )?;
         return spawn_exec_in_container(&cid, launch, tty, unprivileged);
@@ -6718,6 +6769,7 @@ fn spawn_crun_run(
 #[cfg(not(target_os = "linux"))]
 fn spawn_interactive_command(
     _image: &str,
+    _workload_user: Option<&str>,
     rootfs: &str,
     launch: &ResolvedLaunch,
     mounts: &[(String, String, bool)],
@@ -7780,12 +7832,15 @@ fn handle_run_background(
     env: &[(String, String)],
     workdir: Option<&str>,
     user: Option<&str>,
+    workload_user: Option<&str>,
     mounts: &[(String, String, bool)],
     persistent_overlay_id: Option<&str>,
     unprivileged: bool,
     s3_volumes: &[smolvm_protocol::S3Volume],
 ) -> AgentResponse {
     info!(image = %image, command = ?command, mounts = ?mounts, "running command in background");
+    let workload_user = machine_workload_user(persistent_overlay_id, workload_user);
+    let workload_user = workload_user.as_deref();
 
     let Some(overlay_id) = persistent_overlay_id else {
         return AgentResponse::error(
@@ -7813,6 +7868,7 @@ fn handle_run_background(
             env,
             workdir,
             user,
+            workload_user,
             mounts,
             unprivileged,
             s3_volumes,
@@ -7866,6 +7922,7 @@ fn run_background_in_keepalive(
     env: &[(String, String)],
     workdir: Option<&str>,
     user: Option<&str>,
+    workload_user: Option<&str>,
     mounts: &[(String, String, bool)],
     unprivileged: bool,
     s3_volumes: &[smolvm_protocol::S3Volume],
@@ -7891,7 +7948,7 @@ fn run_background_in_keepalive(
                 Some(overlay_id),
                 mounts,
                 unprivileged,
-                &keepalive_launch(image, &launch),
+                &keepalive_launch(image, &launch, workload_user),
                 s3_volumes,
             )?;
             (cid, std::path::PathBuf::from(&prepared.rootfs_path))
@@ -8067,6 +8124,7 @@ fn run_in_keepalive_container(
     env: &[(String, String)],
     workdir: Option<&str>,
     user: Option<&str>,
+    workload_user: Option<&str>,
     mounts: &[(String, String, bool)],
     unprivileged: bool,
     timeout_ms: Option<u64>,
@@ -8107,7 +8165,7 @@ fn run_in_keepalive_container(
                 overlay_id,
                 mounts,
                 unprivileged,
-                &keepalive_launch(image, &launch),
+                &keepalive_launch(image, &launch, workload_user),
                 s3_volumes,
             )?;
             (
@@ -8248,6 +8306,7 @@ fn handle_run(
     env: &[(String, String)],
     workdir: Option<&str>,
     user: Option<&str>,
+    workload_user: Option<&str>,
     mounts: &[(String, String, bool)],
     timeout_ms: Option<u64>,
     persistent_overlay_id: Option<&str>,
@@ -8257,6 +8316,8 @@ fn handle_run(
     s3_volumes: &[smolvm_protocol::S3Volume],
 ) -> AgentResponse {
     info!(image = %image, command = ?command, mounts = ?mounts, timeout_ms = ?timeout_ms, persistent = persistent_overlay_id.is_some(), stdin = stdin_data.is_some(), "running command");
+    let workload_user = machine_workload_user(persistent_overlay_id, workload_user);
+    let workload_user = workload_user.as_deref();
 
     // Host-injected boot mounts (including the implicit CUDA ring) must be
     // present in ordinary non-interactive containers too. Interactive and
@@ -8307,6 +8368,7 @@ fn handle_run(
                 env,
                 workdir,
                 user,
+                workload_user,
                 mounts,
                 unprivileged,
                 timeout_ms,
@@ -8338,6 +8400,7 @@ fn handle_run(
         env,
         workdir,
         user,
+        workload_user,
         mounts,
         timeout_ms,
         persistent_overlay_id,
@@ -8498,7 +8561,8 @@ fn handle_prepare_file_access(image: &str, workload_id: &str) -> AgentResponse {
             vec!["/run/smolvm/init".to_string()], // Resolved only; never executed.
             Vec::new(),
             None,
-            None,
+            // The keep-alive is shared with the workload: map mounts for its user.
+            machine_workload_user(Some(workload_id), None),
             Vec::new(),
         )?;
         let prepared = storage::prepare_for_run_persistent(image, workload_id)?;
@@ -12555,32 +12619,45 @@ mod keepalive_user_tests {
     use super::*;
 
     #[test]
-    fn a_root_caller_does_not_decide_whose_ids_the_keepalive_mounts_map_to() {
-        // An `init` command runs as root, but the workload that joins the
-        // container afterwards is the image's user.
+    fn the_keepalive_mounts_map_to_the_workload_user_not_the_first_caller() {
+        // The host names the machine's workload user: it wins over the caller
+        // (an `init` command is root, an exec may name another user) and over
+        // the image's USER, which a configured user overrides.
         assert_eq!(
-            keepalive_workload_user(Some("0"), Some("10001:10001")).as_deref(),
+            keepalive_workload_user(Some("0"), Some("2000"), Some("10001")).as_deref(),
+            Some("2000")
+        );
+        assert_eq!(
+            keepalive_workload_user(Some("1000"), Some("2000"), None).as_deref(),
+            Some("2000")
+        );
+        assert_eq!(
+            keepalive_workload_user(Some("1000"), Some("0"), Some("10001")).as_deref(),
+            Some("0")
+        );
+        // An older host names none: a root caller gives way to the image's
+        // non-root USER, anyone else keeps their own user.
+        assert_eq!(
+            keepalive_workload_user(Some("0"), None, Some("10001:10001")).as_deref(),
             Some("10001:10001")
         );
         assert_eq!(
-            keepalive_workload_user(Some("root:root"), Some("appuser")).as_deref(),
+            keepalive_workload_user(Some("root:root"), None, Some("appuser")).as_deref(),
             Some("appuser")
         );
-        // A non-root caller, or an image that is itself root or names no
-        // user, keeps the caller's user.
         assert_eq!(
-            keepalive_workload_user(Some("1000"), Some("10001")).as_deref(),
+            keepalive_workload_user(Some("1000"), None, Some("10001")).as_deref(),
             Some("1000")
         );
         assert_eq!(
-            keepalive_workload_user(Some("0"), Some("0:0")).as_deref(),
+            keepalive_workload_user(Some("0"), None, Some("0:0")).as_deref(),
             Some("0")
         );
         assert_eq!(
-            keepalive_workload_user(Some("0"), None).as_deref(),
+            keepalive_workload_user(Some("0"), None, None).as_deref(),
             Some("0")
         );
-        assert_eq!(keepalive_workload_user(None, Some("10001")), None);
+        assert_eq!(keepalive_workload_user(None, None, Some("10001")), None);
     }
 
     fn rootfs() -> tempfile::TempDir {

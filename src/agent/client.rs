@@ -785,6 +785,11 @@ pub struct RunConfig {
     pub workdir: Option<String>,
     /// User to execute as inside the container.
     pub user: Option<String>,
+    /// The user the machine's workload runs as (its configured user), sent so
+    /// a keep-alive container this run establishes maps host-directory mounts
+    /// for the workload rather than for `user` (root for an init command).
+    /// `None` = the image's `USER`.
+    pub workload_user: Option<String>,
     /// Volume mounts as (tag, guest_path, read_only) tuples.
     pub mounts: Vec<(String, String, bool)>,
     /// Timeout for command execution.
@@ -826,6 +831,7 @@ impl RunConfig {
             env: Vec::new(),
             workdir: None,
             user: None,
+            workload_user: None,
             mounts: Vec::new(),
             timeout: None,
             tty: false,
@@ -840,7 +846,8 @@ impl RunConfig {
     }
 
     /// Target an existing machine: the overlay it runs in AND the buckets it
-    /// mounts, which must travel together.
+    /// mounts, which must travel together, and the user its workload runs as,
+    /// which a keep-alive container the run establishes maps mounts for.
     ///
     /// These two facts were previously set independently at ~15 launch and exec
     /// sites, and a site that set the overlay but forgot the volumes produced a
@@ -867,6 +874,9 @@ impl RunConfig {
             record.golden.as_deref(),
             record.fork_overlay_owner.as_deref(),
         ));
+        // A keep-alive this run establishes is shared with the workload, so
+        // its mounts are mapped for the machine's user, whoever runs this.
+        self.workload_user = record.user.clone();
         self
     }
 
@@ -907,6 +917,12 @@ impl RunConfig {
     /// Set container user.
     pub fn with_user(mut self, user: Option<String>) -> Self {
         self.user = user;
+        self
+    }
+
+    /// Name the machine's workload user (see [`Self::workload_user`]).
+    pub fn with_workload_user(mut self, user: Option<String>) -> Self {
+        self.workload_user = user;
         self
     }
 
@@ -2967,6 +2983,7 @@ impl AgentClient {
             env: config.env,
             workdir: config.workdir,
             user: config.user,
+            workload_user: config.workload_user,
             mounts: config.mounts,
             timeout_ms,
             interactive: false,
@@ -2997,6 +3014,7 @@ impl AgentClient {
             env: config.env,
             workdir: config.workdir,
             user: config.user,
+            workload_user: config.workload_user,
             mounts: config.mounts,
             timeout_ms: None,
             interactive: false,
@@ -3057,6 +3075,7 @@ impl AgentClient {
             env: config.env,
             workdir: config.workdir,
             user: config.user,
+            workload_user: config.workload_user,
             mounts: config.mounts,
             timeout_ms,
             interactive: true,
@@ -3099,6 +3118,7 @@ impl AgentClient {
                 env,
                 workdir: config.workdir,
                 user: config.user,
+                workload_user: config.workload_user,
                 mounts: config.mounts,
                 timeout_ms,
                 interactive: true,
@@ -3140,6 +3160,7 @@ impl AgentClient {
             env: config.env,
             workdir: config.workdir,
             user: config.user,
+            workload_user: config.workload_user,
             mounts: config.mounts,
             timeout_ms: None,
             interactive: false,
@@ -3438,6 +3459,7 @@ impl AgentClient {
                 env,
                 workdir: config.workdir,
                 user: config.user,
+                workload_user: config.workload_user,
                 mounts: config.mounts,
                 timeout_ms: None,
                 interactive: true,
@@ -3564,6 +3586,7 @@ impl AgentClient {
                 env,
                 workdir: config.workdir,
                 user: config.user,
+                workload_user: config.workload_user,
                 mounts: config.mounts,
                 timeout_ms: config.timeout.map(|t| t.as_millis() as u64),
                 interactive: true,
@@ -7346,5 +7369,30 @@ mod state_probe_retry_tests {
             "a refused probe waited {:?}",
             started.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod run_config_machine_tests {
+    use super::RunConfig;
+    use crate::config::VmRecord;
+
+    /// A run bound to a machine names the machine's user as the workload's,
+    /// whatever user the run itself is for, so a keep-alive container it
+    /// establishes maps host-directory mounts for the workload (#2592).
+    #[test]
+    fn a_run_in_a_machine_names_the_machine_user_as_the_workload_user() {
+        let mut record = VmRecord::new("m".into(), 1, 512, vec![], vec![], false);
+        record.image = Some("alpine".into());
+        record.user = Some("2000".into());
+        let config = RunConfig::new("alpine", vec!["true".into()])
+            .with_user(Some("0".into()))
+            .in_machine(&record, "m", &[]);
+        assert_eq!(config.user.as_deref(), Some("0"));
+        assert_eq!(config.workload_user.as_deref(), Some("2000"));
+
+        record.user = None;
+        let config = RunConfig::new("alpine", vec!["true".into()]).in_machine(&record, "m", &[]);
+        assert_eq!(config.workload_user, None);
     }
 }

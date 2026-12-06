@@ -426,6 +426,7 @@ mod shutdown_compat_tests {
             env: vec![],
             workdir: None,
             user: None,
+            workload_user: None,
             mounts: vec![],
             timeout_ms: None,
             interactive: false,
@@ -956,6 +957,14 @@ pub enum AgentRequest {
         /// User inside the rootfs. If omitted, the OCI image default applies.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
+        /// The user the machine's workload runs as (the machine's configured
+        /// user), when it may differ from `user`: an init command runs as root,
+        /// an exec may name another user. A keep-alive container this request
+        /// establishes is shared with the workload, so its host-directory mounts
+        /// are mapped to this user. If omitted, the image's `USER`. Older agents
+        /// ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workload_user: Option<String>,
         /// Volume mounts to bind into the container.
         /// Each tuple is (virtiofs_tag, container_path, read_only).
         #[serde(default)]
@@ -2635,6 +2644,35 @@ mod tests {
             serde_json::from_str::<AgentRequest>(&wire).unwrap(),
             AgentRequest::PrepareFileAccess { image, workload_id }
                 if image == "alpine:3.20" && workload_id == "fork-overlay-owner"
+        ));
+    }
+
+    /// `workload_user` is additive: omitted from the wire when unset, so an
+    /// older agent sees the request it always did, and absent from an older
+    /// host's request, which reads as unset.
+    #[test]
+    fn run_workload_user_is_omitted_when_unset_and_read_when_absent() {
+        let old_wire = r#"{"method":"run","image":"alpine","command":["true"],"workdir":null}"#;
+        let request: AgentRequest = serde_json::from_str(old_wire).unwrap();
+        assert!(matches!(
+            request,
+            AgentRequest::Run {
+                workload_user: None,
+                ..
+            }
+        ));
+        let wire = serde_json::to_string(&request).unwrap();
+        assert!(!wire.contains("workload_user"), "{wire}");
+
+        let mut request: AgentRequest = serde_json::from_str(old_wire).unwrap();
+        if let AgentRequest::Run { workload_user, .. } = &mut request {
+            *workload_user = Some("2000".into());
+        }
+        let wire = serde_json::to_string(&request).unwrap();
+        assert!(wire.contains(r#""workload_user":"2000""#), "{wire}");
+        assert!(matches!(
+            serde_json::from_str::<AgentRequest>(&wire).unwrap(),
+            AgentRequest::Run { workload_user: Some(u), .. } if u == "2000"
         ));
     }
 
