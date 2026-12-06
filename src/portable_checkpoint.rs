@@ -12048,6 +12048,7 @@ mod tests {
         assert!(kept_resume_inputs(vm, &artifact, &checkpoint).is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn kept_resume_inputs_serve_only_their_own_artifact() {
         let dir = tempfile::tempdir().unwrap();
