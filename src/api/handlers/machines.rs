@@ -4453,6 +4453,19 @@ async fn start_machine_transaction(
             "this machine requires egressInterceptor.address and egressInterceptor.token on every start".into(),
         ));
     }
+    // Asked for this start alone, and only once the machine is known to be
+    // down: the launch that follows takes its volumes and forgets the ask.
+    #[cfg(unix)]
+    if request.take_volumes {
+        crate::mighty_volume::take_volumes_at_next_start(&vm_data_dir(&name))
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    }
+    #[cfg(not(unix))]
+    if request.take_volumes {
+        return Err(ApiError::BadRequest(
+            "named volumes need a Linux host".into(),
+        ));
+    }
     require_mediated_interceptor(&record, mediated_egress)?;
 
     let mut recovered_unreachable = false;

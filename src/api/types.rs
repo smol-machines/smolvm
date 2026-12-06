@@ -2051,6 +2051,14 @@ pub struct StartMachineRequest {
     #[serde(default, alias = "forkable")]
     pub branchable: bool,
 
+    /// Take the machine's volumes for this start from a host that still has
+    /// them (the CLI's `--take-volumes`). For a host that is gone: what it
+    /// had not sent to the store is lost, except what a volume's log beyond
+    /// that host holds, which is played first. Refused for a machine that
+    /// mounts no volumes.
+    #[serde(default)]
+    pub take_volumes: bool,
+
     /// The `branchPoolSize` query parameter, accepted in the body too.
     #[serde(default, alias = "forkPoolSize")]
     pub branch_pool_size: Option<u32>,
