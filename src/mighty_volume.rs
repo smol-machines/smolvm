@@ -784,15 +784,66 @@ impl Mount {
 /// The volume to record as the machine's storage disk: `gib` large, which is
 /// the size the machine sees, and ext4, which is what a machine's storage
 /// disk is.
-pub fn as_storage_disk(volume: StorageVolume, gib: u64) -> Mount {
-    Mount {
-        volume: StorageVolume {
-            size_gib: Some(gib).filter(|gib| *gib > 0),
-            ..volume
-        }
-        .with_filesystem(Filesystem::Ext4),
+///
+/// With a log beyond this host set (`smolvm config volumes --storage-log`),
+/// the volume is attached with it: a machine's storage disk holds what the
+/// machine was told is safe, and a flush that has only reached this host's
+/// disk is lost with the host.
+pub fn as_storage_disk(volume: StorageVolume, gib: u64) -> Result<Mount> {
+    let mut volume = StorageVolume {
+        size_gib: Some(gib).filter(|gib| *gib > 0),
+        ..volume
+    }
+    .with_filesystem(Filesystem::Ext4);
+    let log = crate::settings::SmolSettings::load()
+        .unwrap_or_default()
+        .volumes
+        .storage_log;
+    if let Some(log) = log {
+        check_log(&log)?;
+        volume.attach_flags.extend(
+            ["--sync", "peer", LOG_FLAG, log.as_str()]
+                .into_iter()
+                .map(str::to_string),
+        );
+    }
+    Ok(Mount {
+        volume,
         target: STORAGE_DISK.to_string(),
         read_only: false,
+    })
+}
+
+/// The attach flag that names a volume's log beyond this host.
+const LOG_FLAG: &str = "--peer";
+
+/// Refuse a log that is not one the engine takes: `zonal:BUCKET`,
+/// `express:BUCKET` or `HOST:PORT`, one word.
+pub fn check_log(log: &str) -> Result<()> {
+    let plain = !log.is_empty()
+        && log
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'));
+    let shaped = log
+        .split_once(':')
+        .is_some_and(|(kind, rest)| !kind.is_empty() && !rest.is_empty());
+    if plain && shaped {
+        return Ok(());
+    }
+    Err(Error::config(
+        "storage log",
+        format!("'{log}' is not a log: zonal:BUCKET, express:BUCKET or HOST:PORT"),
+    ))
+}
+
+impl StorageVolume {
+    /// The log beyond this host the volume is attached with, if it has one.
+    fn log(&self) -> Option<&str> {
+        self.attach_flags
+            .iter()
+            .position(|flag| flag == LOG_FLAG)
+            .and_then(|at| self.attach_flags.get(at + 1))
+            .map(String::as_str)
     }
 }
 
@@ -979,7 +1030,20 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
             .map(|gib| format!("{gib}G"))
             .unwrap_or_default();
         mount.volume.ensure(&size)?;
-        match mount.volume.attach_served(!take)? {
+        // Taken from a host that is gone: what that host left in the
+        // volume's log is played first, which is what the log is for. The
+        // flag is for this one attach and is not kept.
+        let attached = match mount.volume.log().filter(|_| take) {
+            Some(log) => {
+                let mut taking = mount.volume.clone();
+                taking
+                    .attach_flags
+                    .extend(["--recover-from".to_string(), log.to_string()]);
+                taking.attach_served(false)?
+            }
+            None => mount.volume.attach_served(!take)?,
+        };
+        match attached {
             Served::Device(device) => {
                 if !mount.read_only {
                     format_if_blank(&device, mount.volume.filesystem)?;
@@ -1908,7 +1972,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let volume = |name: &str| StorageVolume::new(name, Some(&daemon), None).unwrap();
         let mut mounts = mounted(&volume("data"));
-        mounts.push(as_storage_disk(volume("root"), 20));
+        mounts.push(as_storage_disk(volume("root"), 20).unwrap());
         record_mounts(&dir, &mounts).unwrap();
 
         // Read back as it was recorded: ext4, at the machine's storage size.
@@ -1940,6 +2004,22 @@ mod tests {
         record_mounts(&plain, &mounted(&volume("data"))).unwrap();
         assert!(!storage_disk_on_volume(&plain));
         assert_eq!(storage_disk_device(&plain).unwrap(), None);
+    }
+
+    #[test]
+    fn a_log_is_one_word_of_a_kind_the_engine_takes() {
+        for log in ["zonal:my-bucket", "express:b.1", "10.0.0.2:7000"] {
+            check_log(log).unwrap();
+        }
+        for log in ["", "bucket", "zonal:", ":b", "zonal:b --take", "zonal:b\tx"] {
+            assert!(check_log(log).is_err(), "{log:?}");
+        }
+        let mut volume = StorageVolume::new("v", None, None).unwrap();
+        assert_eq!(volume.log(), None);
+        volume.attach_flags = ["--sync", "peer", "--peer", "zonal:b"]
+            .map(str::to_string)
+            .to_vec();
+        assert_eq!(volume.log(), Some("zonal:b"));
     }
 
     /// The one mount of `volume` at `/data`, as a machine would record it.

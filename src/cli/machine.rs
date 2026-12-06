@@ -6147,7 +6147,7 @@ impl CreateCmd {
                     .storage_gb
                     .unwrap_or(smolvm::storage::DEFAULT_STORAGE_SIZE_GIB);
                 let mut mounts = volume_mounts;
-                mounts.push(smolvm::mighty_volume::as_storage_disk(volume, gib));
+                mounts.push(smolvm::mighty_volume::as_storage_disk(volume, gib)?);
                 mounts
             }
             None => volume_mounts,

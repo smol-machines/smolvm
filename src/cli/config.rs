@@ -71,6 +71,15 @@ pub struct VolumesCmd {
     /// volume can be opened on any host and outlives each of them.
     #[arg(long, value_name = "PATH")]
     pub key_command: Option<std::path::PathBuf>,
+
+    /// A log beyond this host for machines whose storage disk is a volume
+    /// (`machine create --storage-volume`): `zonal:BUCKET` for a GCS zonal
+    /// bucket in this host's zone, `express:BUCKET` for S3 Express One Zone,
+    /// or `HOST:PORT` for a second node. Every write such a machine is told
+    /// is safe is then kept beyond this host, at the cost of slower synced
+    /// writes. Applies to machines created after it is set; `none` unsets it.
+    #[arg(long, value_name = "LOG")]
+    pub storage_log: Option<String>,
 }
 
 impl VolumesCmd {
@@ -93,7 +102,17 @@ impl VolumesCmd {
             || self.require_namespace.is_some()
             || self.key_dir.is_some()
             || self.key_command.is_some()
+            || self.storage_log.is_some()
         {
+            if let Some(log) = self.storage_log {
+                settings.volumes.storage_log = if log == "none" {
+                    None
+                } else {
+                    #[cfg(unix)]
+                    smolvm::mighty_volume::check_log(&log)?;
+                    Some(log)
+                };
+            }
             if let Some(require) = self.require_namespace {
                 settings.volumes.require_namespace = require;
             }
@@ -175,6 +194,13 @@ impl VolumesCmd {
                     .map(|p| p.display().to_string())
             )
             .replace("(not set)", "mighty, beside smolvm or on the PATH")
+        );
+        println!(
+            "  storage log: {}",
+            shown(settings.volumes.storage_log.clone()).replace(
+                "(not set)",
+                "(not set: a machine's storage volume keeps a flush on this host, and the store has it about a second later)"
+            )
         );
         Ok(())
     }

@@ -85,6 +85,15 @@ pub struct VolumesSection {
     /// host's disk is the only way to what the namespace keeps in the store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_command: Option<PathBuf>,
+    /// A log beyond this host for the volumes that are machines' storage
+    /// disks (`--storage-volume`): `zonal:BUCKET` (a GCS zonal bucket in this
+    /// host's zone), `express:BUCKET` (S3 Express One Zone) or `HOST:PORT` (a
+    /// second node). Without one a flush is kept on this host's disk and
+    /// reaches the store about a second later, so losing the host loses that
+    /// second; with one, every write a machine was told is safe outlives the
+    /// host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_log: Option<String>,
 }
 
 /// smolfleet API configuration.

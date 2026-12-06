@@ -3292,7 +3292,10 @@ async fn create_machine_to_end(
                 .storage_gb
                 .unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB);
             let mut mounts = volume_mounts;
-            mounts.push(crate::mighty_volume::as_storage_disk(storage, gib));
+            mounts.push(
+                crate::mighty_volume::as_storage_disk(storage, gib)
+                    .map_err(|error| ApiError::BadRequest(error.to_string()))?,
+            );
             mounts
         }
         None => volume_mounts,
