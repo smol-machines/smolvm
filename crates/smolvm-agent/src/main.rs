@@ -4897,6 +4897,37 @@ fn merge_image_env(
     merged
 }
 
+/// The user whose id the keep-alive container's host-directory mounts are
+/// mapped to. The container is shared by every later exec, so it follows the
+/// image's `USER`, the workload's user, and not the root that an `init` command
+/// (or any other root caller) happens to establish it with: a root user is
+/// never mapped, so mounts bound for it would stay the host's ids for the
+/// non-root workload that joins the container afterwards.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keepalive_workload_user(launch_user: Option<&str>, image_user: Option<&str>) -> Option<String> {
+    let is_root = |user: &str| matches!(user.split(':').next(), Some("0" | "root"));
+    match (launch_user, image_user) {
+        (Some(user), Some(image)) if is_root(user) && !is_root(image) => Some(image.to_string()),
+        (user, _) => user.map(str::to_string),
+    }
+}
+
+/// `launch` for the container that `image`'s keep-alive init is created with,
+/// its user chosen by [`keepalive_workload_user`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keepalive_launch(image: &str, launch: &ResolvedLaunch) -> ResolvedLaunch {
+    let image_user = storage::query_image(image)
+        .ok()
+        .flatten()
+        .and_then(|info| info.user);
+    ResolvedLaunch {
+        command: launch.command.clone(),
+        env: launch.env.clone(),
+        workdir: launch.workdir.clone(),
+        user: keepalive_workload_user(launch.user.as_deref(), image_user.as_deref()),
+    }
+}
+
 /// The OCI spec for a container whose workload is `launch`. With
 /// `container_init` the container's own process is the keep-alive init
 /// ([`ResolvedLaunch::keepalive`], root) and the workload is exec'd into it
@@ -7850,7 +7881,7 @@ fn run_background_in_keepalive(
                 Some(overlay_id),
                 mounts,
                 unprivileged,
-                &launch,
+                &keepalive_launch(image, &launch),
                 s3_volumes,
             )?;
             (cid, std::path::PathBuf::from(&prepared.rootfs_path))
@@ -8066,7 +8097,7 @@ fn run_in_keepalive_container(
                 overlay_id,
                 mounts,
                 unprivileged,
-                &launch,
+                &keepalive_launch(image, &launch),
                 s3_volumes,
             )?;
             (
@@ -12512,6 +12543,35 @@ mod workload_owner_annotation_tests {
 #[cfg(test)]
 mod keepalive_user_tests {
     use super::*;
+
+    #[test]
+    fn a_root_caller_does_not_decide_whose_ids_the_keepalive_mounts_map_to() {
+        // An `init` command runs as root, but the workload that joins the
+        // container afterwards is the image's user.
+        assert_eq!(
+            keepalive_workload_user(Some("0"), Some("10001:10001")).as_deref(),
+            Some("10001:10001")
+        );
+        assert_eq!(
+            keepalive_workload_user(Some("root:root"), Some("appuser")).as_deref(),
+            Some("appuser")
+        );
+        // A non-root caller, or an image that is itself root or names no
+        // user, keeps the caller's user.
+        assert_eq!(
+            keepalive_workload_user(Some("1000"), Some("10001")).as_deref(),
+            Some("1000")
+        );
+        assert_eq!(
+            keepalive_workload_user(Some("0"), Some("0:0")).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            keepalive_workload_user(Some("0"), None).as_deref(),
+            Some("0")
+        );
+        assert_eq!(keepalive_workload_user(None, Some("10001")), None);
+    }
 
     fn rootfs() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
