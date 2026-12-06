@@ -281,6 +281,11 @@ const _: () = assert!(
     "a machine create must outlast the image pull it waits on"
 );
 
+/// Timeout for exporting a machine. The control plane waits up to an hour, the
+/// lifetime of the push token it hands the export, so the node allows the same
+/// and the caller's deadline decides.
+const EXPORT_REQUEST_TIMEOUT_SECS: u64 = 3600;
+
 /// Body cap for the file-upload route. axum's 2 MiB default silently 413s larger
 /// uploads before the handler runs; the control plane permits 1 GiB, so match
 /// it here. A body of declared length streams into the guest, so this costs no
@@ -479,7 +484,6 @@ pub fn create_router(state: Arc<ApiState>, cors_origins: Vec<String>) -> Router 
             "/{id}/credential-bindings",
             put(handlers::machines::put_credential_bindings),
         )
-        .route("/{id}/export", post(handlers::machines::export_machine))
         .route("/{id}", delete(handlers::machines::delete_machine))
         // File I/O routes. Without a raised limit axum's 2 MiB default rejects
         // any larger upload with a bare 413 "Failed to buffer the request
@@ -544,6 +548,16 @@ pub fn create_router(state: Arc<ApiState>, cors_origins: Vec<String>) -> Router 
             "/{id}/cache-disk/publish",
             post(handlers::machines::publish_cache_disk)
                 .layer(axum::middleware::from_fn(progress::idle_timeout)),
+        )
+        // An export packs and pushes the machine's whole disk, which scales with
+        // its size: under the five-minute timeout every export of a 200 GB disk
+        // answered 408, so the machine could never get a recovery point.
+        .route(
+            "/{id}/export",
+            post(handlers::machines::export_machine).layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                Duration::from_secs(EXPORT_REQUEST_TIMEOUT_SECS),
+            )),
         );
 
     // Machine routes
