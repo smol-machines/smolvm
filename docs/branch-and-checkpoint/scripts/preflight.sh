@@ -10,7 +10,7 @@
 
 set -uo pipefail
 
-VERIFIED_VERSION="1.29.0"
+VERIFIED_VERSION="1.39.0"
 
 emit() { printf '%s=%s\n' "$1" "$2"; }
 
@@ -79,21 +79,32 @@ case "$kernel" in
         # A VM's agent socket lives under the cache directory. macOS sockaddr_un
         # holds 104 bytes including the terminator.
         sock="$HOME/Library/Caches/smolvm/vms/0123456789abcdef/agent.sock"
+        netsock="$HOME/Library/Caches/smolvm/net/0123456789abcdef/1.sock"
         len=${#sock}
         emit socket_path_bytes "$len"
-        if [ "$len" -gt 100 ]; then
+        if [ "$len" -le 100 ]; then
+            emit socket_path_status ok
+        elif [ -n "${version:-}" ] && [ "$(printf '%s\n%s\n' "$version" 1.35.4 | sort -V | head -1)" != "1.35.4" ]; then
             emit socket_path_status too_long
             blocked=1
-            note "HOME is too deep: every VM start will fail. From v1.28.0 the error names the socket path and its length; before it, krun_start_enter -22, whose text blames disks and device options. Install under a shorter HOME."
+            note "HOME is too deep for smolvm $version: every VM start will fail. From v1.28.0 the error names the socket path and its length; before it, krun_start_enter -22, whose text blames disks and device options. Install v1.35.4 or later, or use a shorter HOME."
         else
-            emit socket_path_status ok
+            emit socket_path_status aliased
+            note "HOME puts VM sockets past the macOS path limit. From v1.35.4 smolvm binds them through a short alias in /tmp and the VM starts; before v1.35.4 every VM start fails here."
+            if [ "${#netsock}" -gt 103 ]; then
+                note "a named network (--network) binds its socket at full length and fails under this HOME with 'path must be shorter than SUN_LEN'; use a shorter HOME for it."
+            fi
         fi
-        # v1.20.0 lifted the flag for a checkpoint file and for pause; a stored
-        # capture, which is what these scripts take, still needs it on v1.22.2.
-        emit checkpoint_needs_branchable yes
-        if [ -n "${version:-}" ] && [ "$(printf '%s\n%s\n' "$version" 1.20.0 | sort -V | head -1)" = "1.20.0" ]; then
+        # v1.20.0 lifted the flag for a checkpoint file and for pause, and v1.24.0
+        # for a stored capture, which falls back to a synchronous save (#1584).
+        if [ -n "${version:-}" ] && [ "$(printf '%s\n%s\n' "$version" 1.24.0 | sort -V | head -1)" = "1.24.0" ]; then
+            emit checkpoint_needs_branchable no
+            note "on macOS from v1.24.0 a checkpoint, a stored capture and a pause all work without machine start --branchable; a branch still needs it, and the flag cannot be added to a running machine. The scripts here always start with it."
+        elif [ -n "${version:-}" ] && [ "$(printf '%s\n%s\n' "$version" 1.20.0 | sort -V | head -1)" = "1.20.0" ]; then
+            emit checkpoint_needs_branchable yes
             note "on macOS machine checkpoint --store refuses a machine that was not started with machine start --branchable, with deferred durable save requires file-backed guest RAM, which names neither. A checkpoint file and a pause do not need it from v1.20.0. The flag cannot be added to a running machine; the scripts here always start with it."
         else
+            emit checkpoint_needs_branchable yes
             note "on macOS machine checkpoint and machine pause refuse a machine that was not started with machine start --branchable, and the error, guest RAM has no file-backed regions, names neither. The flag cannot be added to a running machine; the scripts here always start with it."
         fi
         ;;
@@ -119,7 +130,7 @@ case "$kernel" in
         emit accel unknown
         emit accel_access unknown
         blocked=1
-        note "this script covers macOS and Linux. On Windows v1.22.2 checkpoints to a file, pauses, and branches with --freeze-source on every branch, and refuses --store, so checkpoint.sh cannot run there; see references/platforms.md."
+        note "this script covers macOS and Linux. On Windows v1.39.0 checkpoints to a file and pauses a machine started with --net, branches only with --freeze-source, and refuses --store, so checkpoint.sh cannot run there; see references/platforms.md."
         ;;
 esac
 
@@ -142,8 +153,8 @@ fi
 # --- memory and disk ---------------------------------------------------------
 
 # The scripts start every machine with --mem 1024. A host that cannot boot that
-# inside smolvm's fixed 30 s readiness window fails with "agent did not become
-# ready", which names neither memory nor the host.
+# fails with "agent did not become ready" (from v1.29.0 after 30 s without boot
+# progress, or 180 s in all), which names neither memory nor the host.
 emit memory_required_mib 1024
 mkdir -p "$STORE_DIR" 2>/dev/null
 free_kb="$(df -Pk "$STORE_DIR" 2>/dev/null | awk 'NR==2{print $4}')"

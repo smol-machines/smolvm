@@ -49,7 +49,7 @@ good for finding.
 
 | route | child | argv[1] | carries its boot config |
 |---|---|---|---|
-| plain `machine run` | exec'd | `_boot-vm` | yes, in argv[2] |
+| plain `machine run` | exec'd | `_boot-vm`, from v1.35.5 `_boot-vm-owned` | yes, in argv[2] |
 | pack-run (`--oci-cache`, or any `init`) | **forked, never exec'd** | inherited, so `machine` | **no** |
 
 The forked child inherits the parent's whole command line, so nothing in its argv marks it as a
@@ -63,6 +63,13 @@ outcomes: a false clean.**
 does not. macOS exposes no rename, so the search is scoped by the
 executable path under this `HOME` and the parent chain separates a VM from the CLI that started
 it. Verified against a live orphan on both hosts.
+
+**From v1.35.5 the exec'd child is `_boot-vm-owned <config> <token>`**, not `_boot-vm <config>`.
+On macOS, where argv is the only marker, a match on `_boot-vm` alone found nothing. Measured on
+v1.38.2 on macOS arm64, 2026-12-02: `run.sh` printed `vm_pid=not_observed` for a run that was still
+going, `cleanup.sh --cancel` printed `cancelled=none_recorded` and `vm_processes=none` while the VM
+ran, and the run lasted its whole `sleep 300`. The scripts match both names; Linux matches by
+`comm` and was not affected.
 
 ## Asserting "no machines" immediately after `machine run` fails on a healthy system
 
@@ -113,6 +120,18 @@ holding `agent-startup-error.log`, and `verify-clean.sh` reported `vm_dirs=FAIL 
 actual=7`. Starting `smolvm serve start` once and stopping it printed `Reclaimed 7 dangling VM data
 dir(es)`, and the check then passed. Read `agent-startup-error.log` first if you want to know why
 the boot failed.
+
+**An ephemeral run that `serve start` picks up while its CLI is still alive stays `stopped
+(eph)`.** On Lima `linux-kvm` on v1.38.2, 2026-12-02, after a killed wrapper and `--reap`, a run's
+record stayed `running (eph)` with its directory while its CLI lived on; `serve start` printed
+`Reconnected to 1 existing machine(es)`, the record was `stopped (eph)` once the CLI exited, and
+`verify-clean.sh` still said `machines=FAIL` and `vm_dirs=FAIL`. v1.34.0 and v1.35.4 left the same
+record when `serve start` began after the run had written it, and so did macOS on v1.38.2 and Lima
+on v1.39.0 in one pass of two, 2026-12-04. Up to
+v1.35.4 a `serve start` that began before the record existed printed `Reclaimed 1 dangling VM data
+dir(es)` instead, removing the directory of a run that was still starting. Two ways out: `smolvm
+machine delete --name <it> --force`, or wait: the first `machine` command 630 seconds after the run
+started removed the record and its directory, on Lima and on macOS.
 
 **`machine stop` on a name that does not exist leaves an empty directory** there on v1.18.2, so a
 cleanup that stops every recorded name after `--cascade` removed the children leaves one per child.
