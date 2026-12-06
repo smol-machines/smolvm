@@ -2034,6 +2034,7 @@ fn flatten_qcow2_to_raw(qcow2_path: &Path, dest_raw: &Path) -> crate::Result<()>
             disk_volumes: Vec::new(),
             volume_mounts: Vec::new(),
             block_private: None,
+            enforce_sni: false,
             allowed_cidrs: None,
             egress_rules: Vec::new(),
             network_name: None,
