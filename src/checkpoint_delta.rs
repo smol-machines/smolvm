@@ -749,7 +749,12 @@ fn import_streamed(
                 store::unpack_streamed(
                     payload,
                     &directory,
-                    &|path| !store::is_served_disk(path),
+                    // What a restore needs whole before it boots: not the disks
+                    // it serves lazily, nor its RAM where that is rebuilt as
+                    // the guest touches it. Their chunks are read as they
+                    // arrive (`lazy_disk::read_arriving`), so a copy runs while
+                    // its RAM is still coming, instead of after all of it.
+                    &|path| !store::is_served_disk(path) && !lazy_ram_arrives_later(path),
                     |directory| {
                         let indexed_id = store::read_manifest(directory)?
                             .checkpoint
@@ -1132,6 +1137,20 @@ pub fn prepare_restore_with_digest(
         "chunked checkpoint prepared for restore"
     );
     Ok(Some(shared))
+}
+
+/// Whether a restore may boot before all of checkpoint file `path` has
+/// arrived: its RAM image, when restores rebuild RAM lazily.
+fn lazy_ram_arrives_later(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        path == crate::lazy_disk::MEMORY_ASSET && crate::lazy_disk::memory_enabled()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 #[cfg(test)]
