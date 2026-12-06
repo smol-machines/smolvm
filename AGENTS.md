@@ -485,7 +485,8 @@ current directory. `./NAME:/path` is always a host directory.
   machine of the same name and image with the same `--storage-volume` on
   another host and it starts with everything the first one had (under another
   name it has `/workspace` but not the workload's own changes). The volume
-  outlives the machine: delete it with `smolvm volume delete`.
+  outlives the machine: delete it through the API (`DELETE /api/v1/volumes/NAME`)
+  or with the volume engine (`mighty delete --vol NAME`).
 - **Set at creation.** `-v NAME:/path` is accepted by `machine create`, not by
   `machine run` or `machine update`.
 - **Filesystem.** A blank volume is formatted by the guest at first start: xfs
