@@ -386,6 +386,11 @@ mod tests {
         let mut archive = tempfile::tempfile().unwrap();
         archive.write_all(&[0; 1024]).unwrap();
         archive.rewind().unwrap();
+        // Shut the peer down rather than only dropping it: a process another
+        // test spawns at this moment holds a copy of every descriptor until it
+        // execs, which would keep a merely dropped peer open, and the upload
+        // checks for the disconnect once, not in a loop.
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
         drop(peer);
         let destination = root.path().join("chosen");
         let error = unpack(archive, &destination, Some(stream.as_raw_fd())).unwrap_err();
