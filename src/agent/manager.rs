@@ -2087,6 +2087,15 @@ pub fn ensure_vm_dir_at(dir: &std::path::Path, name: &str) -> std::io::Result<Pa
         Ok(existing) if existing == name => {
             // Already committed — no-op.
         }
+        Ok(existing) if existing.is_empty() => {
+            // The binding was being written when the host lost power: the
+            // file was made and its bytes never reached the disk. It is this
+            // machine's own (the directory is the one `name` hashes to, and
+            // another machine's binding is never empty), so it is written
+            // again. Read as a collision with a machine named '', it left a
+            // machine that was listed and could never be started.
+            crate::nofollow::replace_file(&name_file, name.as_bytes(), 0o644)?;
+        }
         Ok(existing) => {
             // Collision: the hash directory already belongs to a different
             // name. Refuse with a clear error; silent sharing would corrupt
@@ -7648,6 +7657,22 @@ mod tests {
             before, after,
             "name file must not be rewritten on repeat calls"
         );
+    }
+
+    /// A host that lost power as a machine's directory was first made leaves
+    /// its `name` there and empty. The machine starts again all the same, and
+    /// a directory that is another machine's is still refused.
+    #[test]
+    fn ensure_vm_dir_writes_again_a_name_a_power_cut_left_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("abc123");
+        ensure_vm_dir_at(&dir, "my-vm").unwrap();
+        std::fs::write(dir.join("name"), b"").unwrap();
+        ensure_vm_dir_at(&dir, "my-vm").unwrap();
+        assert_eq!(std::fs::read(dir.join("name")).unwrap(), b"my-vm");
+        let refused = ensure_vm_dir_at(&dir, "other-vm").unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.join("name")).unwrap(), b"my-vm");
     }
 
     /// A `name` swapped for a link is never read into an error nor written
