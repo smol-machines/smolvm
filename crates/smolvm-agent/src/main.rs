@@ -9685,6 +9685,9 @@ mod exec_process_file_tests {
             .spawn()
             .unwrap();
         let (mut agent, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Shut down, not only dropped: a process another test spawns meanwhile
+        // holds a copy of the descriptor until it execs.
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
         drop(peer);
         let result = run_streamed_exec(
             &mut WireStream::new(&mut agent),
