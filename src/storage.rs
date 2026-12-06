@@ -633,6 +633,17 @@ impl<K: DiskType> VmDisk<K> {
         })
     }
 
+    /// The disk as a block device something else on this host serves (a
+    /// volume): raw, and neither created nor formatted here.
+    pub fn on_device(device: &Path) -> Self {
+        Self {
+            path: device.to_path_buf(),
+            size_bytes: 0,
+            format: DiskFormat::Raw,
+            _kind: PhantomData,
+        }
+    }
+
     /// Open the disk for a fresh (non-clone) VM. On Linux at this disk type's
     /// DEFAULT size, when the shipped template has already been sized to the
     /// default virtual size **at install time**, create an instant qcow2

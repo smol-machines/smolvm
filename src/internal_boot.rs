@@ -667,6 +667,9 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
                 }
             }
         }
+        if let Some(device) = config.storage_device.as_ref() {
+            read_write.push(device.clone());
+        }
         if let Some(parent) = config.console_log.as_ref().and_then(|c| c.parent()) {
             read_write.push(parent.to_path_buf());
         }
@@ -798,10 +801,16 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
     proc_timing!("fds closed");
 
     // Open storage and overlay disks, honoring qcow2 fork-clone overlays.
-    let storage_disk = match open_boot_disk::<crate::storage::Storage>(
-        &config.storage_disk_path,
-        config.storage_size_gb,
-    ) {
+    // A volume's device: the daemon that serves it made it, and the host gave
+    // it its filesystem before this launch.
+    let opened_storage = match config.storage_device.as_deref() {
+        Some(device) => Ok(crate::storage::StorageDisk::on_device(device)),
+        None => open_boot_disk::<crate::storage::Storage>(
+            &config.storage_disk_path,
+            config.storage_size_gb,
+        ),
+    };
+    let storage_disk = match opened_storage {
         Ok(d) => d,
         Err(e) => {
             let _ = std::fs::write(

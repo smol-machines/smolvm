@@ -1567,6 +1567,10 @@ fn prepare_running_disk_generation(
     let generation_disk_dir = disk_root.join(generation_name);
     std::fs::create_dir(&generation_disk_dir)
         .map_err(|error| Error::agent("create disk generation", error.to_string()))?;
+    #[cfg(unix)]
+    let storage_on_volume = crate::mighty_volume::storage_disk_on_volume(gdir);
+    #[cfg(not(unix))]
+    let storage_on_volume = false;
     let mut overlays = Vec::new();
     let mut pivot_lines = Vec::new();
     let mut generation_lines = Vec::new();
@@ -1631,7 +1635,12 @@ fn prepare_running_disk_generation(
             compacted.push((id, base.clone()));
         }
         overlays.push((active.clone(), base.clone(), format));
-        pivot_lines.push((id, active));
+        // A storage disk on a volume stays on its device: the running source
+        // is not moved onto the file beside it, which it does not use. Its
+        // branches get a clone of the volume as it was snapshotted.
+        if !(id == "storage" && storage_on_volume) {
+            pivot_lines.push((id, active));
+        }
         generation_lines.push((raw, base, format));
     }
     if overlays.is_empty() {

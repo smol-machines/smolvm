@@ -766,6 +766,62 @@ pub struct Mount {
     pub read_only: bool,
 }
 
+/// The place, among a machine's mounts, of the volume that is the machine's
+/// own storage disk. No path a caller can name: a mount's path begins with a
+/// slash. Such a machine keeps everything its storage disk holds (its image,
+/// what its workload has changed, `/workspace`) in the store, and can be
+/// started next on a host that has never had it.
+pub const STORAGE_DISK: &str = "disk:storage";
+
+impl Mount {
+    /// Whether this is the machine's own storage disk and not a volume
+    /// mounted at a path.
+    pub fn is_storage_disk(&self) -> bool {
+        self.target == STORAGE_DISK
+    }
+}
+
+/// The volume to record as the machine's storage disk: `gib` large, which is
+/// the size the machine sees, and ext4, which is what a machine's storage
+/// disk is.
+pub fn as_storage_disk(volume: StorageVolume, gib: u64) -> Mount {
+    Mount {
+        volume: StorageVolume {
+            size_gib: Some(gib).filter(|gib| *gib > 0),
+            ..volume
+        }
+        .with_filesystem(Filesystem::Ext4),
+        target: STORAGE_DISK.to_string(),
+        read_only: false,
+    }
+}
+
+/// The device of the volume that is the machine's storage disk, attached when
+/// the launch began; `None` for a machine whose storage disk is a file.
+pub fn storage_disk_device(vm_dir: &Path) -> Result<Option<PathBuf>> {
+    let Some(mount) = recorded_mounts(vm_dir)?
+        .into_iter()
+        .find(Mount::is_storage_disk)
+    else {
+        return Ok(None);
+    };
+    match mount.volume.served()? {
+        Served::Device(device) => Ok(Some(device)),
+        Served::Socket(_) => Err(Error::agent(
+            "storage volume",
+            format!(
+                "volume '{}' is served over a socket, and a machine's own disk needs a daemon that serves block devices (`mighty node --ublk`)",
+                mount.volume.name
+            ),
+        )),
+    }
+}
+
+/// Whether the machine's storage disk is a volume.
+pub fn storage_disk_on_volume(vm_dir: &Path) -> bool {
+    recorded_mounts(vm_dir).is_ok_and(|mounts| mounts.iter().any(Mount::is_storage_disk))
+}
+
 /// Present, among a machine's records, when its next start may take its
 /// volumes from another host.
 const TAKE_FILE: &str = "take-volumes";
@@ -1217,6 +1273,8 @@ pub fn ensure_daemon(dir: &Path) -> Result<()> {
 pub fn mount_devices(vm_dir: &Path) -> Result<Vec<MountDisk>> {
     recorded_mounts(vm_dir)?
         .into_iter()
+        // The storage disk is attached in the storage disk's place.
+        .filter(|mount| !mount.is_storage_disk())
         .map(|mount| {
             let (path, format) = match mount.volume.served()? {
                 // The host gave a blank device its filesystem before the launch.
