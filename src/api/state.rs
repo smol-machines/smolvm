@@ -232,10 +232,10 @@ pub struct MachineRegistration {
     /// A restored checkpoint that names no host-side image layers (see
     /// [`crate::portable_checkpoint::carries_no_host_layers`]): a `local:`
     /// image then lives on the restored storage disk.
+    pub checkpoint_without_host_layers: bool,
     /// The name the machine keeps its workload's filesystem under, when its
     /// storage disk is a volume (`VmRecord::disk_overlay_owner`).
     pub disk_overlay_owner: Option<String>,
-    pub checkpoint_without_host_layers: bool,
 }
 
 /// RAII guard for machine name reservation.
