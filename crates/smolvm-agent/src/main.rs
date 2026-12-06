@@ -4732,6 +4732,7 @@ fn handle_interactive_run(
 
     // Spawn the command with crun
     let spawned = match spawn_interactive_command(
+        &image,
         &prepared.rootfs_path,
         &launch,
         &mounts,
@@ -6477,6 +6478,7 @@ fn ensure_main_container(
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn spawn_interactive_command(
+    image: &str,
     rootfs: &str,
     launch: &ResolvedLaunch,
     mounts: &[(String, String, bool)],
@@ -6529,7 +6531,7 @@ fn spawn_interactive_command(
             Some(overlay_id),
             mounts,
             unprivileged,
-            launch,
+            &keepalive_launch(image, launch),
             s3_volumes,
         ) {
             Ok(cid) => return spawn_exec_in_container(&cid, launch, tty, unprivileged),
@@ -6551,7 +6553,14 @@ fn spawn_interactive_command(
     // workload's first instruction would race the mount. Establish the
     // container in two steps and exec the command into it instead.
     if !s3_volumes.is_empty() {
-        let cid = ensure_main_container(rootfs, None, mounts, unprivileged, launch, s3_volumes)?;
+        let cid = ensure_main_container(
+            rootfs,
+            None,
+            mounts,
+            unprivileged,
+            &keepalive_launch(image, launch),
+            s3_volumes,
+        )?;
         return spawn_exec_in_container(&cid, launch, tty, unprivileged);
     }
 
@@ -6708,6 +6717,7 @@ fn spawn_crun_run(
 /// Non-Linux stub for spawn_interactive_command.
 #[cfg(not(target_os = "linux"))]
 fn spawn_interactive_command(
+    _image: &str,
     rootfs: &str,
     launch: &ResolvedLaunch,
     mounts: &[(String, String, bool)],
