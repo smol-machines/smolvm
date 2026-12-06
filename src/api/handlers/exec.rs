@@ -73,9 +73,26 @@ pub async fn exec_command(
             .await
             .map(IntoResponse::into_response);
     }
-    exec_buffered(state, id, trace_id, req)
-        .await
-        .map(IntoResponse::into_response)
+    let asked = id.0.clone();
+    let answered = exec_buffered(state, id, trace_id, req).await;
+    if let Err(ApiError::NotFound(answer)) = &answered {
+        note_exec_not_found(&asked, answer);
+    }
+    answered.map(IntoResponse::into_response)
+}
+
+/// Say which machine an exec was asked of when it is answered "not found".
+/// Requests are not logged, and the answer may name another machine: a caller
+/// was told `machine not found` of a branch being deleted for an exec it had
+/// sent to the branch's source (2026-12-06), and nothing here recorded which
+/// of the two it had asked.
+fn note_exec_not_found(asked: &str, answer: &str) {
+    tracing::warn!(
+        machine = %asked,
+        answer = %answer,
+        names_another = !answer.contains(asked),
+        "exec answered not found"
+    );
 }
 
 async fn exec_buffered(
