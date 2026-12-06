@@ -6020,6 +6020,28 @@ impl KeptResume {
                 std::io::copy(&mut input, &mut output)?;
                 output.sync_all()?;
             }
+            // The image archive of a machine that booted an image fetched on
+            // this host: the installer reads it with the rest, and the check
+            // of these inputs counts it among them. Left out, such a machine
+            // could be paused and never resumed or exported ("the paused RAM
+            // image is lost", with the RAM image there and whole). The staged
+            // file is this checkpoint's own copy, so a link keeps it at no
+            // cost; copied where a link is refused.
+            let archive = staged.join("image-archive.tar");
+            if archive.exists() {
+                let kept = inputs.join("image-archive.tar");
+                if std::fs::hard_link(&archive, &kept).is_err() {
+                    let mut input = std::fs::File::open(&archive)?;
+                    let mut output = create_private_file(&kept)?;
+                    std::io::copy(&mut input, &mut output)?;
+                    output.sync_all()?;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
             Ok(())
         };
         let identity = copy_small().and_then(|()| paused_artifact_identity(artifact));
@@ -11978,6 +12000,52 @@ mod tests {
             paused_disks_marker_owner(&paused_disks_marker(vm).unwrap()),
             Some("0123abcd")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pause_keeps_the_image_archive_of_a_machine_that_booted_a_host_fetched_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let vm = &dir.path().join("0123abcd");
+        std::fs::create_dir(vm).unwrap();
+        let artifact = vm.join("pause-1.smolcheckpoint");
+        std::fs::write(&artifact, b"artifact").unwrap();
+        let staged = dir.path().join("staged");
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("checkpoint.bin"), b"s").unwrap();
+        std::fs::write(staged.join("manifest.bin"), b"l").unwrap();
+        std::fs::write(staged.join("image-archive.tar"), b"archive").unwrap();
+        let mut checkpoint = test_checkpoint_manifest();
+        checkpoint.host_image = Some(CheckpointHostImage {
+            reference: "local:abc".into(),
+            config_digest: String::new(),
+            archive_size: 7,
+            archive_mtime: 42,
+            archive: Some(CheckpointAsset {
+                path: IMAGE_ARCHIVE_ASSET.into(),
+                size: 7,
+                sha256: "ab".repeat(32),
+            }),
+        });
+
+        let (kept, mut memory) = KeptResume::begin(vm).unwrap();
+        memory.write_all(b"m").unwrap();
+        drop(memory);
+        kept.finish(true, &staged, &artifact);
+        wait_for_kept_resume_publication();
+        // Without the archive among the kept inputs this was None: the pause
+        // could not be resumed or exported, though its RAM image was whole.
+        assert_eq!(
+            kept_resume_inputs(vm, &artifact, &checkpoint),
+            Some(paused_resume_dir(vm).unwrap())
+        );
+        // The staged tree goes after packing; what was kept stays.
+        std::fs::remove_dir_all(&staged).unwrap();
+        assert_eq!(
+            std::fs::read(paused_resume_dir(vm).unwrap().join(IMAGE_ARCHIVE_ASSET)).unwrap(),
+            b"archive"
+        );
+        assert!(kept_resume_inputs(vm, &artifact, &checkpoint).is_some());
     }
 
     #[cfg(unix)]
