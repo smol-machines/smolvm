@@ -502,6 +502,10 @@ current directory. `./NAME:/path` is always a host directory.
   pack does not hold their data. `machine create --from` gives the new
   machine a clone of each, on a host set to the same store. Such a pack is
   not run in place (`pack run`). The copies stay in the store until deleted.
+  `--volumes none` (or `"volumes": "none"` in an export request) leaves them
+  out and copies nothing: for a host whose volumes are kept by whoever asks
+  for the machines, which then names them again in the create request
+  (`volumes` with `from`), allowed when the pack names none of its own.
 - **As root with a uid per machine** (`smolvm serve` on a worker) the engine
   has to serve block devices (`mighty node --ublk`); a volume served over the
   engine's socket is refused there, because the machine's uid cannot reach it.
@@ -511,7 +515,11 @@ current directory. `./NAME:/path` is always a host directory.
   `smolvm config volumes --require-namespace true` (a volume given without a
   namespace is refused) and `--key-dir DIR` (each namespace's volumes are
   encrypted with a key of its own, made at its first volume; a volume copied
-  into another namespace cannot be read there).
+  into another namespace cannot be read there). A machine made over the API
+  from a pack or a checkpoint that names volumes is held to the namespace its
+  request gives (`volumeNamespace`, or `volume_namespace` on a checkpoint
+  restore): a volume outside it is refused, and so is one given with no
+  namespace on a host that requires them.
   With more than one host on a store, also set `--key-command PATH`: a program
   that, run with a namespace, prints its key as 64 hexadecimal characters from
   a store of secrets every host reads. A host then makes no key of its own and

@@ -1759,6 +1759,10 @@ pub struct RestoreCheckpointQuery {
     pub allowed_hosts: Option<String>,
     /// JSON `egressRules` of a create request.
     pub egress_rules: Option<String>,
+    /// The namespace the machine's volumes are in, as `volumeNamespace` of a
+    /// create request: a checkpoint that names volumes outside it is refused,
+    /// and a host that requires namespaces refuses one given without it.
+    pub volume_namespace: Option<String>,
 }
 
 /// Object-store hosts a checkpoint may be fetched from.
@@ -2369,6 +2373,7 @@ fn restore_create_request(
         "allowedCidrs": allowed_cidrs,
         "allowedHosts": allowed_hosts,
         "egressRules": egress_rules,
+        "volumeNamespace": options.volume_namespace,
     }))
     .map_err(|error| ApiError::internal(format!("build checkpoint restore request: {error}")))
 }
@@ -3237,12 +3242,6 @@ async fn create_machine_to_end(
     // machine.
     let volumes = std::mem::take(&mut req.volumes);
     let volume_namespace = req.volume_namespace.take();
-    if !volumes.is_empty() && (req.from.is_some() || req.registry_ref.is_some()) {
-        return Err(ApiError::BadRequest(
-            "volumes cannot be given with a machine made from an artifact: it takes the volumes its artifact names"
-                .into(),
-        ));
-    }
     #[cfg(not(unix))]
     if !volumes.is_empty() || volume_namespace.is_some() {
         return Err(ApiError::BadRequest(
@@ -3371,6 +3370,21 @@ async fn create_machine_to_end(
     let manifest_checkpoint = manifest
         .as_ref()
         .and_then(|manifest| manifest.checkpoint.clone());
+    // An artifact that names volumes gives the machine those, and a checkpoint
+    // resumes a machine whose disks are settled: a request cannot give volumes
+    // to either. A pack that names none (an export made without them) leaves
+    // the request to say what the machine mounts.
+    #[cfg(unix)]
+    if !volume_mounts.is_empty()
+        && manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.checkpoint.is_some() || !manifest.volumes.is_empty())
+    {
+        return Err(ApiError::BadRequest(
+            "volumes cannot be given with a machine made from a checkpoint or from an artifact that names volumes: it takes the volumes its artifact names"
+                .into(),
+        ));
+    }
 
     // Every option against what the source supplies or fixes, by the rules
     // every creation path uses. Refusals happen here, before any disk work.
@@ -3479,7 +3493,9 @@ async fn create_machine_to_end(
     if let Some(manifest) = manifest.as_ref().filter(|m| m.checkpoint.is_none()) {
         let dir = vm_data_dir(&name);
         let (machine, volumes) = (name.clone(), manifest.volumes.clone());
+        let namespace = volume_namespace.clone();
         tokio::task::spawn_blocking(move || {
+            crate::mighty_volume::artifact_volumes_in_namespace(namespace.as_deref(), &volumes)?;
             crate::mighty_volume::clone_for_restore(&dir, &machine, &volumes)
         })
         .await
@@ -3620,6 +3636,8 @@ async fn create_machine_to_end(
     // backing images keep owned hard links into the verified extraction cache.
     if let Some(checkpoint) = manifest_checkpoint.clone() {
         let name_for_checkpoint = name.clone();
+        #[cfg(unix)]
+        let namespace_for_checkpoint = volume_namespace.clone();
         let install = guard
             .spawn_blocking(move || -> Result<(), ApiError> {
                 let cache_dir = crate::agent::machine_layers_cache_dir(&name_for_checkpoint);
@@ -3646,6 +3664,10 @@ async fn create_machine_to_end(
                 // the machine's own volumes taken as they are.
                 #[cfg(unix)]
                 let installed = installed.and_then(|()| {
+                    crate::mighty_volume::artifact_volumes_in_namespace(
+                        namespace_for_checkpoint.as_deref(),
+                        &checkpoint.volumes,
+                    )?;
                     crate::mighty_volume::clone_for_restore(
                         &vm_data_dir(&name_for_checkpoint),
                         &name_for_checkpoint,
@@ -8293,6 +8315,8 @@ pub async fn export_machine(
             "create",
             "--from-vm",
             &name,
+            "--volumes",
+            req.volumes.as_flag(),
             "-o",
             &tmp_path.to_string_lossy(),
         ])

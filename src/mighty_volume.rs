@@ -403,12 +403,7 @@ pub fn in_namespace(namespace: Option<&str>, name: &str) -> Result<(String, Opti
         }
         return Ok((name.to_string(), None));
     };
-    let valid = !namespace.is_empty()
-        && namespace.len() <= 40
-        && namespace
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    if !valid {
+    if !is_namespace(namespace) {
         return Err(fail(format!(
             "'{namespace}' is not a namespace (1 to 40 lower-case letters and digits)"
         )));
@@ -425,6 +420,65 @@ pub fn in_namespace(namespace: Option<&str>, name: &str) -> Result<(String, Opti
         ));
     }
     Ok((format!("{namespace}.{name}"), key))
+}
+
+/// Whether `namespace` may be one: 1 to 40 lower-case letters and digits.
+fn is_namespace(namespace: &str) -> bool {
+    !namespace.is_empty()
+        && namespace.len() <= 40
+        && namespace
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+/// Refuse an artifact whose volumes are not in the namespace of the request
+/// that makes a machine from it. An artifact names its volumes as the store
+/// has them, and whoever made the artifact wrote those names: without this an
+/// uploaded one could name another namespace's volume and be given it, with
+/// that namespace's key. A host set to require namespaces refuses an artifact
+/// with volumes when the request gives none.
+pub fn artifact_volumes_in_namespace(
+    namespace: Option<&str>,
+    volumes: &[smolvm_pack::format::CheckpointVolume],
+) -> Result<()> {
+    if volumes.is_empty() {
+        return Ok(());
+    }
+    let require = crate::settings::SmolSettings::load()
+        .unwrap_or_default()
+        .volumes
+        .require_namespace;
+    names_in_namespace(require, namespace, volumes.iter().map(|v| v.name.as_str()))
+}
+
+fn names_in_namespace<'a>(
+    require: bool,
+    namespace: Option<&str>,
+    names: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    let fail = |what: String| Error::config("volume namespace", what);
+    let Some(namespace) = namespace else {
+        if require {
+            return Err(fail(
+                "this host keeps every volume in a namespace, and the artifact names volumes while the request gives no namespace".to_string(),
+            ));
+        }
+        return Ok(());
+    };
+    if !is_namespace(namespace) {
+        return Err(fail(format!(
+            "'{namespace}' is not a namespace (1 to 40 lower-case letters and digits)"
+        )));
+    }
+    let prefix = format!("{namespace}.");
+    for name in names {
+        if !name.starts_with(&prefix) {
+            return Err(fail(
+                "the artifact names a volume that is not in the request's namespace".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The key file of `namespace` in `dir`. Where there is none yet: with a key
@@ -1457,11 +1511,23 @@ pub fn clone_for_restore(
     clone_mounts(sources, vm_dir, machine, "restore checkpoint")
 }
 
+/// The volumes a pack of the stopped machine in `vm_dir` names, as `how` says.
+pub fn for_pack(
+    vm_dir: &Path,
+    how: crate::pack_export::PackVolumes,
+) -> Result<Vec<smolvm_pack::format::CheckpointVolume>> {
+    use crate::pack_export::PackVolumes;
+    match how {
+        PackVolumes::Copy => copy_for_pack(vm_dir),
+        PackVolumes::None => Ok(Vec::new()),
+    }
+}
+
 /// Copy each volume a stopped machine mounts, for a pack of that machine: a
 /// clone under a name of the pack's own, which nothing writes again. The
 /// machine is stopped, so each volume is whole in the store. The copies stay
 /// until someone deletes them: a pack that names them needs them.
-pub fn copy_for_pack(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVolume>> {
+fn copy_for_pack(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVolume>> {
     let mounts = recorded_mounts(vm_dir)?;
     if mounts.is_empty() {
         return Ok(Vec::new());
@@ -1568,6 +1634,34 @@ pub fn release_after_stop(vm_dir: &Path) {
             }
             release_hold(vm_dir, &mount.volume.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod artifact_namespace_tests {
+    use super::names_in_namespace;
+
+    #[test]
+    fn an_artifact_may_name_only_volumes_of_the_requests_namespace() {
+        let own = ["t1.vol-a", "t1.vol-a.pack-1f"];
+        assert!(names_in_namespace(true, Some("t1"), own.into_iter()).is_ok());
+        // Another namespace's volume, one whose namespace merely starts the
+        // same, and one in no namespace at all.
+        for other in ["t2.vol-a", "t10.vol-a", "vol-a"] {
+            assert!(
+                names_in_namespace(true, Some("t1"), [other].into_iter()).is_err(),
+                "{other}"
+            );
+            assert!(names_in_namespace(false, Some("t1"), [other].into_iter()).is_err());
+        }
+        assert!(names_in_namespace(true, Some("T1"), own.into_iter()).is_err());
+    }
+
+    #[test]
+    fn a_host_that_requires_namespaces_refuses_an_artifacts_volumes_given_without_one() {
+        assert!(names_in_namespace(true, None, ["t1.vol-a"].into_iter()).is_err());
+        // A host that keeps none takes them as before.
+        assert!(names_in_namespace(false, None, ["data"].into_iter()).is_ok());
     }
 }
 

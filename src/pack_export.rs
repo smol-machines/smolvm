@@ -29,6 +29,41 @@ use smolvm_pack::format::{PackManifest, PackMode};
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
+/// What a pack of a machine does with the named volumes the machine mounts.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    utoipa::ToSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum PackVolumes {
+    /// A copy of each, under a name of the pack's own: a machine made from the
+    /// pack gets a clone of the copy. The copies stay in the store until
+    /// someone deletes them.
+    #[default]
+    Copy,
+    /// None: a machine made from the pack mounts the volumes it is given
+    /// when it is made, and none if it is given none. For a host whose
+    /// volumes are kept by whoever asks for the machines.
+    None,
+}
+
+impl PackVolumes {
+    /// As `pack create --volumes` takes it.
+    pub fn as_flag(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::None => "none",
+        }
+    }
+}
 /// Options for a from-VM export.
 #[derive(Debug, Default, Clone)]
 pub struct FromVmExportOptions {
@@ -1137,6 +1172,29 @@ fn cached_export_image(
         "export cached image",
         format!("machine '{vm_name}' has no complete cached image for '{image}'; restore its image cache before exporting, or explicitly rebase from the registry"),
     ))
+}
+
+#[cfg(test)]
+mod pack_volumes_tests {
+    use super::PackVolumes;
+
+    #[test]
+    fn an_export_request_says_how_in_the_words_the_pack_command_takes() {
+        #[derive(serde::Deserialize)]
+        struct Asked {
+            #[serde(default)]
+            volumes: PackVolumes,
+        }
+        let asked = |json: &str| serde_json::from_str::<Asked>(json).map(|a| a.volumes);
+        assert_eq!(asked("{}").unwrap(), PackVolumes::Copy);
+        for how in [PackVolumes::Copy, PackVolumes::None] {
+            let json = format!(r#"{{"volumes":"{}"}}"#, how.as_flag());
+            assert_eq!(asked(&json).unwrap(), how);
+            use clap::ValueEnum as _;
+            assert_eq!(PackVolumes::from_str(how.as_flag(), false).unwrap(), how);
+        }
+        assert!(asked(r#"{"volumes":"all"}"#).is_err());
+    }
 }
 
 #[cfg(test)]

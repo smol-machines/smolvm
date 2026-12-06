@@ -789,6 +789,12 @@ pub struct ExportRequest {
     /// Registry host to push to (e.g. `registry.smolmachines.com`).
     #[schema(example = "registry.smolmachines.com")]
     pub reference_host: String,
+    /// What the export does with the named volumes the machine mounts:
+    /// `copy` (the default) gives it a copy of each, which stays in the
+    /// volume store; `none` leaves them out, and a machine made from the
+    /// export mounts the volumes its own request gives.
+    #[serde(default)]
+    pub volumes: crate::pack_export::PackVolumes,
 }
 
 /// Result of exporting a machine to a registry.
