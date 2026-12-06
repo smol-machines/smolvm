@@ -3242,8 +3242,9 @@ async fn create_machine_to_end(
     // machine.
     let volumes = std::mem::take(&mut req.volumes);
     let volume_namespace = req.volume_namespace.take();
+    let storage_volume = req.storage_volume.take();
     #[cfg(not(unix))]
-    if !volumes.is_empty() || volume_namespace.is_some() {
+    if !volumes.is_empty() || volume_namespace.is_some() || storage_volume.is_some() {
         return Err(ApiError::BadRequest(
             "named volumes need a Linux host".into(),
         ));
@@ -3273,6 +3274,29 @@ async fn create_machine_to_end(
         })
         .collect::<crate::Result<Vec<_>>>()
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    // The machine's own storage disk, when it is to be a volume.
+    #[cfg(unix)]
+    let volume_mounts = match storage_volume.as_deref() {
+        Some(name) => {
+            let storage = crate::mighty_volume::in_namespace(volume_namespace.as_deref(), name)
+                .and_then(|(stored, key)| {
+                    crate::mighty_volume::StorageVolume::new(
+                        &stored,
+                        Some(&crate::mighty_volume::default_daemon_dir()),
+                        None,
+                    )?
+                    .with_attach_flags(key.as_deref(), None, None)
+                })
+                .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+            let gib = req
+                .storage_gb
+                .unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB);
+            let mut mounts = volume_mounts;
+            mounts.push(crate::mighty_volume::as_storage_disk(storage, gib));
+            mounts
+        }
+        None => volume_mounts,
+    };
     #[cfg(unix)]
     for mount in &volume_mounts {
         crate::mighty_volume::ensure_daemon(&mount.volume.daemon_dir)
@@ -8585,6 +8609,7 @@ pub(crate) fn create_spec_from_request(
         disk_volumes,
         volumes: _,
         volume_namespace: _,
+        storage_volume: _,
         ports,
         network,
         gpu,

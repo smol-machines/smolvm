@@ -1228,6 +1228,15 @@ pub struct CreateMachineRequest {
     /// tenant requires it. Lower-case letters and digits.
     #[serde(default)]
     pub volume_namespace: Option<String>,
+    /// Keep the machine's storage disk on this volume, in the request's
+    /// namespace, instead of in a file on the host (the CLI's
+    /// `--storage-volume`): its image, what its workload changes and
+    /// `/workspace` are then in the volume store, and a machine created with
+    /// the same volume on another host has them. Made at the machine's
+    /// storage size if there is none of this name. Not with `from` or
+    /// `registryRef`.
+    #[serde(default)]
+    pub storage_volume: Option<String>,
     /// Port mappings (host:guest).
     #[serde(default)]
     pub ports: Vec<PortSpec>,
