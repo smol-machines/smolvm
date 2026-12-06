@@ -321,7 +321,7 @@ response.
 
 Refused with a `403` and a one-line reason in the body:
 
-- a placeholder in the path or query string, or in a request body when the
+- a placeholder in the path or query string, or in a form body when the
   binding lacks `:body`;
 - a placeholder in a routing or framing header (`Host`, `Content-Length`,
   `Transfer-Encoding`, `Connection`, `Cookie`, …);
@@ -329,8 +329,15 @@ Refused with a `403` and a one-line reason in the body:
 - a placeholder the machine did not mint, or one whose binding does not allow
   this host or method (`405`).
 
-Under `:body`, a request body that is not `application/x-www-form-urlencoded`
-is refused with a `415`.
+Under `:body`, the binding's placeholder sent to its host in a body that is not
+`application/x-www-form-urlencoded`, with no placeholder in a header, is
+refused with a `415`.
+
+Only a form body is a place for substitution. Placeholder text in any other
+body, such as a JSON request, is the workload's data: it is forwarded as
+written and never counts toward the one-placeholder rule. An agent whose
+conversation history quotes a placeholder, or a tool's masked print of one
+(`gh auth status` shows `SMOL_PLACEHOLDER_GITHUB_****`), keeps working.
 
 `502 smolvm credentials: upstream request failed: …` means the request could
 not be forwarded, and says why: a refused upstream certificate (add its CA as

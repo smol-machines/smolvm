@@ -48,6 +48,7 @@ Measured refusals, each decided on the host before anything was forwarded:
 | placeholder in the query string | `403 smolvm credentials: placeholders are substituted in request headers only` |
 | placeholder in a form body | the same; from v1.27.0 `403 smolvm credentials: body substitution is disabled for this binding`, unless the binding has `:body` |
 | the placeholder in two headers | `403 smolvm credentials: a request may carry one placeholder` |
+| a placeholder quoted in a JSON body, such as an agent's history holding `gh auth status` output | forwarded as written after v1.39.6; up to v1.39.6 `403 smolvm credentials: a request may carry one placeholder` (or `unknown placeholder`) on every request that carried the history |
 | a made-up `SMOL_PLACEHOLDER_DEMO_...` | `403 smolvm credentials: unknown placeholder` |
 | placeholder in `Cookie` | `403 smolvm credentials: placeholders are not substituted in routing or framing headers` |
 | any substituted request, machine started without the value | `502 smolvm credentials: credential unavailable` |
