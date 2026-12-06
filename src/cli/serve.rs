@@ -128,8 +128,8 @@ pub struct ServeStartCmd {
 
     /// Most GiB the cache disk bases may hold before the least recently used
     /// unattached ones are removed (they are fetched again when needed). A
-    /// tenth of the filesystem is always kept free as well. Default: half the
-    /// filesystem holding `--cache-disk-dir`.
+    /// fifth of the filesystem is always kept free as well. Default: a seventh
+    /// of the filesystem holding `--cache-disk-dir`.
     #[arg(long = "cache-disk-max-gb", value_name = "GIB", requires = "cache_disk_dir",
           value_parser = clap::value_parser!(u64).range(1..))]
     cache_disk_max_gb: Option<u64>,

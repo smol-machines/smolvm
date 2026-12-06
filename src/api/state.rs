@@ -138,7 +138,7 @@ pub struct ApiState {
     /// caller names a base by file name, so the server must choose where.
     cache_disk_dir: RwLock<Option<std::path::PathBuf>>,
     /// Most bytes the cache disk bases may hold (`smolvm serve
-    /// --cache-disk-max-gb`). `None`: half the filesystem holding them.
+    /// --cache-disk-max-gb`). `None`: a seventh of the filesystem holding them.
     cache_disk_max_bytes: RwLock<Option<u64>>,
     /// Directory API callers may name local image archives and rootfs
     /// directories under (`smolvm serve --local-image-dir`). `None` refuses

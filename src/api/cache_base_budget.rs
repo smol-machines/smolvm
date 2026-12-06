@@ -30,12 +30,15 @@ use crate::api::state::ApiState;
 /// attaches it; this covers that gap many times over.
 pub(crate) const RECENT_USE_GRACE: Duration = Duration::from_secs(15 * 60);
 
-/// Default share of the filesystem the bases may hold, as a divisor.
-const DEFAULT_BUDGET_DIVISOR: u64 = 2;
+/// Default share of the filesystem the bases may hold, as a divisor: about a
+/// seventh. Half let one tenant's hourly versions fill 2.3 TB of a 6 TB worker
+/// that also holds every machine's own disks, until the node was taken out of
+/// placement for space.
+const DEFAULT_BUDGET_DIVISOR: u64 = 7;
 
 /// Share of the filesystem kept free, as a divisor, whatever the bases hold:
 /// the disk is shared with machines' own disks, which must never run out.
-const RESERVE_DIVISOR: u64 = 10;
+const RESERVE_DIVISOR: u64 = 5;
 
 /// What the bases may hold and what the filesystem must keep free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,7 +322,8 @@ mod tests {
     #[test]
     fn nothing_is_removed_while_the_bases_fit() {
         let now = SystemTime::now();
-        let bases = [base("a", 10, 600, now), base("b", 10, 600, now)];
+        // 10 GiB of bases under a disk's seventh, with more than its fifth free.
+        let bases = [base("a", 5, 600, now), base("b", 5, 600, now)];
         let budget = Budget::for_capacity(Some(100 * GIB), None);
         assert!(choose_evictions(&bases, 50 * GIB, budget, now, |_| false).is_empty());
     }
@@ -328,11 +332,12 @@ mod tests {
     fn the_least_recently_used_go_first_until_the_bases_fit() {
         let now = SystemTime::now();
         let bases = [
-            base("newest", 20, 30, now),
-            base("oldest", 20, 900, now),
-            base("middle", 20, 300, now),
+            base("newest", 6, 30, now),
+            base("oldest", 6, 900, now),
+            base("middle", 6, 300, now),
         ];
-        // 60 GiB held against a 50 GiB budget, plenty free: one removal fits.
+        // 18 GiB held against a ~14 GiB budget (a seventh of 100), plenty free:
+        // one removal fits.
         let budget = Budget::for_capacity(Some(100 * GIB), None);
         assert_eq!(
             choose_evictions(&bases, 40 * GIB, budget, now, |_| false),
@@ -344,8 +349,8 @@ mod tests {
     fn a_full_filesystem_frees_its_reserve_even_under_budget() {
         let now = SystemTime::now();
         let bases = [base("old", 5, 900, now), base("older", 5, 1200, now)];
-        // 10 GiB of bases is well under the 50 GiB budget, but machines' disks
-        // left 4 GiB of the 10 GiB reserve free.
+        // 10 GiB of bases is under the ~14 GiB budget, but machines' disks left
+        // 4 GiB free of the 20 GiB reserve.
         let budget = Budget::for_capacity(Some(100 * GIB), None);
         assert_eq!(
             choose_evictions(&bases, 4 * GIB, budget, now, |_| false),
@@ -375,7 +380,7 @@ mod tests {
             Budget::for_capacity(Some(1000 * GIB), Some(200 * GIB)),
             Budget {
                 max_bytes: 200 * GIB,
-                reserve_bytes: 100 * GIB
+                reserve_bytes: 200 * GIB
             }
         );
         assert_eq!(
