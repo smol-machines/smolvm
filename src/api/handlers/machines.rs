@@ -8320,6 +8320,10 @@ pub async fn export_machine(
             "-o",
             &tmp_path.to_string_lossy(),
         ])
+        // A request that times out or whose caller goes away drops this future:
+        // the pack must stop with it, not keep writing into a temp dir that is
+        // being removed while the machine's lifecycle lock is already released.
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| ApiError::internal(format!("spawn pack export: {}", e)))?;
