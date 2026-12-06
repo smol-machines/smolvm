@@ -431,10 +431,7 @@ impl Base {
     }
 
     fn seal(&self) {
-        let seals =
-            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-        if unsafe { libc::fcntl(self.memfd.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
-            let error = io::Error::last_os_error();
+        if let Err(error) = seal_memfd(&self.memfd, SEAL_RETRY) {
             *lock(&self.failure) = Some(format!("seal the restored RAM: {error}"));
             return;
         }
@@ -466,6 +463,29 @@ impl Base {
                     }
                 });
         }
+    }
+}
+
+/// How long a seal keeps retrying while a page of the memfd is briefly held.
+const SEAL_RETRY: Duration = Duration::from_secs(10);
+
+/// Seal `memfd` against writes and resizing. The kernel refuses a write seal
+/// (EBUSY) while any page is referenced beyond its mappings: a VMM faulting a
+/// page in at that instant, a reader in the middle of a pread. That passes in
+/// moments, so EBUSY is retried until `patience` runs out; any other error is
+/// returned at once.
+fn seal_memfd(memfd: &File, patience: Duration) -> io::Result<()> {
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        if unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, seals) } >= 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EBUSY) || std::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -611,6 +631,66 @@ mod tests {
     fn inode(file: &File) -> u64 {
         use std::os::unix::fs::MetadataExt;
         file.metadata().unwrap().ino()
+    }
+
+    /// A page held by someone else at the instant of sealing makes the kernel
+    /// refuse the seal with EBUSY; the broker waits that out instead of failing
+    /// the restore for good (which failed this suite on CI 2026-12-06).
+    #[test]
+    fn a_seal_refused_while_a_page_is_held_succeeds_once_it_is_released() {
+        let fd = unsafe {
+            libc::memfd_create(
+                c"seal-test".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(fd >= 0);
+        let memfd = unsafe { File::from_raw_fd(fd) };
+        let page = 4096usize;
+        memfd.set_len(page as u64).unwrap();
+        memfd.write_all_at(&[7u8; 4096], 0).unwrap();
+        // Hold the page: vmsplice a read-only view of it into a pipe.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        let mut pipe = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let iov = libc::iovec {
+            iov_base: map,
+            iov_len: page,
+        };
+        assert_eq!(
+            unsafe { libc::vmsplice(pipe[1], &iov, 1, 0) },
+            page as isize
+        );
+        unsafe { libc::munmap(map, page) };
+        let held = seal_memfd(&memfd, Duration::ZERO);
+        assert_eq!(
+            held.map_err(|e| e.raw_os_error()),
+            Err(Some(libc::EBUSY)),
+            "a held page refuses the seal"
+        );
+        // Released a moment later, the retrying seal goes through.
+        let reader = pipe[0];
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let mut buf = vec![0u8; page];
+            unsafe { libc::read(reader, buf.as_mut_ptr().cast(), page) };
+            unsafe { libc::close(reader) };
+        });
+        seal_memfd(&memfd, Duration::from_secs(5)).unwrap();
+        release.join().unwrap();
+        unsafe { libc::close(pipe[1]) };
+        let seals = unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_GET_SEALS) };
+        assert!(seals & libc::F_SEAL_WRITE != 0);
     }
 
     #[test]
