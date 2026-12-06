@@ -6144,6 +6144,10 @@
             "type": "string",
             "description": "Tag to push under (e.g. `latest`).",
             "example": "latest"
+          },
+          "volumes": {
+            "$ref": "#/components/schemas/PackVolumes",
+            "description": "What the export does with the named volumes the machine mounts:\n`copy` (the default) gives it a copy of each, which stays in the\nvolume store; `none` leaves them out, and a machine made from the\nexport mounts the volumes its own request gives."
           }
         },
         "additionalProperties": false
@@ -7880,6 +7884,14 @@
           "tsi",
           "virtio-net",
           "host"
+        ]
+      },
+      "PackVolumes": {
+        "type": "string",
+        "description": "What a pack of a machine does with the named volumes the machine mounts.",
+        "enum": [
+          "copy",
+          "none"
         ]
       },
       "PortProtocol": {

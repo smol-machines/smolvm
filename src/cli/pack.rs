@@ -463,6 +463,16 @@ pub struct PackCreateCmd {
     #[arg(long = "include-workspace", requires = "from_vm")]
     pub include_workspace: bool,
 
+    /// What to do with the named volumes the machine mounts: `copy` gives the pack a copy of each, which stays in the volume store; `none` leaves them out, and a machine made from the pack mounts what it is given then.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        value_name = "HOW",
+        requires = "from_vm"
+    )]
+    pub volumes: smolvm::pack_export::PackVolumes,
+
     /// Output file path for the packed binary
     #[arg(short = 'o', long, value_name = "PATH")]
     pub output: PathBuf,
@@ -1284,13 +1294,15 @@ impl PackCreateCmd {
         smolvm::pack_export::seed_manifest_from_vm(&mut manifest, vm, &assets);
         manifest.cpus = pack_config.cpus;
         manifest.mem = pack_config.mem;
-        // A copy of each volume the machine mounts, as it stands now that the
-        // machine is stopped. The pack names the copies; their data stays in
-        // the volume store.
+        // The volumes the machine mounts, as it stands now that the machine
+        // is stopped: by default a copy of each, which the pack names; their
+        // data stays in the volume store.
         #[cfg(unix)]
         {
-            manifest.volumes =
-                smolvm::mighty_volume::copy_for_pack(&smolvm::agent::vm_data_dir(&vm_name))?;
+            manifest.volumes = smolvm::mighty_volume::for_pack(
+                &smolvm::agent::vm_data_dir(&vm_name),
+                self.volumes,
+            )?;
         }
         // Smolfile > source VM record > default
         if let Some(net) = pack_config.net {
@@ -2810,6 +2822,7 @@ mod tests {
             from_vm: None,
             rebase_from_image: false,
             include_workspace: false,
+            volumes: Default::default(),
             output: PathBuf::from("test-output"),
             cpus: Some(2),
             mem: Some(1024),
