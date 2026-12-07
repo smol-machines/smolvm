@@ -889,7 +889,10 @@ mod tests {
             HostMount::parse_with_system_mounts(&["/etc:/host/../etc:ro".to_string()], true)
                 .unwrap_err()
                 .to_string();
-        assert!(traversal_target.contains("must be /host or below"));
+        assert!(
+            traversal_target.contains("may not contain '..'"),
+            "{traversal_target}"
+        );
     }
 
     #[cfg(target_os = "macos")]
