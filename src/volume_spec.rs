@@ -46,6 +46,29 @@ impl std::str::FromStr for Filesystem {
     }
 }
 
+/// Refuse a path in the machine that a volume cannot be mounted at: it is
+/// absolute, names something below the root, and has no whitespace, control
+/// character, ':' or ',' and no '.' or '..' part. Every way a mount is given
+/// goes through here (the command line, the API, an artifact's manifest): a
+/// machine's volumes are recorded one to a line with tabs between the fields,
+/// and a path with a tab and a line break in it was read back as a second
+/// volume, of any name and with any key.
+pub fn check_target(target: &str) -> Result<()> {
+    let plain = target.starts_with('/')
+        && target.len() > 1
+        && !target
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | ','))
+        && !target.split('/').any(|part| part == "." || part == "..");
+    if !plain {
+        return Err(Error::mount(
+            "validate volume",
+            format!("{target:?} is not a path a volume can be mounted at"),
+        ));
+    }
+    Ok(())
+}
+
 /// A named volume's mount: the volume, where in the guest, and whether read-only.
 pub type NamedMount = (String, String, bool);
 
@@ -86,16 +109,7 @@ pub fn split_specs(specs: &[String]) -> Result<(Vec<String>, Vec<NamedMount>)> {
                 "'{name}' is not a directory here, and a named volume needs a Linux host"
             )));
         }
-        let plain = target.len() > 1
-            && !target
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | ','))
-            && !target.split('/').any(|part| part == "." || part == "..");
-        if !plain {
-            return Err(fail(format!(
-                "'{target}' is not a path a volume can be mounted at"
-            )));
-        }
+        check_target(target)?;
         let target = target.trim_end_matches('/').to_string();
         if named.iter().any(|(n, t, _)| n == name || *t == target) {
             return Err(fail(format!(
