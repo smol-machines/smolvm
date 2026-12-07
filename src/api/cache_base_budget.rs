@@ -16,7 +16,8 @@
 //! nothing had fetched a base in the hour their branches filled the disk. So
 //! whatever is about to write to the disk (a create, a branch, a restore)
 //! first asks for the reserve ([`defend_reserve`]), which costs one `statvfs`
-//! while the reserve is there and removes idle bases when it is not.
+//! while the reserve is there and, when it is not, starts the removal of idle
+//! bases beside the operation.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -184,22 +185,48 @@ pub(crate) fn attached_bases(
         .collect())
 }
 
+/// Whether a pass started by [`defend_reserve`] is running.
+static DEFENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Clears [`DEFENDING`] when the pass ends, however it ends.
+struct Defending;
+
+impl Drop for Defending {
+    fn drop(&mut self) {
+        DEFENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Before an operation that writes to the bases' disk: when the filesystem's
 /// reserve is gone, give idle bases' space back ([`make_room`]). The bases'
 /// own budget is not looked at here; a fetch or publish keeps that.
-pub(crate) async fn defend_reserve(state: &ApiState) {
+///
+/// The caller does not wait for it. The reserve is a tenth of the disk, so the
+/// operation has room to go on while bases are removed, and removing tens of
+/// GiB takes seconds a resume or a branch should not pay. One pass runs at a
+/// time: a burst of requests that all find the reserve gone starts one.
+pub(crate) async fn defend_reserve(state: &std::sync::Arc<ApiState>) {
+    use std::sync::atomic::Ordering;
     let Ok(dir) = state.cache_disk_dir() else {
         return;
     };
+    if DEFENDING.load(Ordering::Acquire) {
+        return;
+    }
     let short = tokio::task::spawn_blocking(move || {
         filesystem_space(&dir)
             .is_some_and(|(capacity, available)| available < capacity / RESERVE_DIVISOR)
     })
     .await
     .unwrap_or(false);
-    if short {
-        make_room(state).await;
+    if !short || DEFENDING.swap(true, Ordering::AcqRel) {
+        return;
     }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _defending = Defending;
+        make_room(&state).await;
+    });
 }
 
 /// Remove least recently used bases until the cache disk directory fits its
