@@ -57,4 +57,5 @@ runtime env to k3s, drops the shim onto containerd's PATH, writes a
 The smolvm runtime payload must be installed on each node under
 `$SMOLVM_DATA_DIR` (default `/var/lib/smolvm`): the musl `agent-rootfs`, the
 `smolvm-vmm` boot helper, `lib/` (libkrun), and the `containerd-shim-smolvm-v2`
-binary on `PATH`. A Linux host with KVM (`/dev/kvm`) is required.
+binary on `PATH`. A Linux host with KVM (`/dev/kvm`) is required, and
+containerd 2.1 through 2.4.

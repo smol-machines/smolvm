@@ -118,9 +118,70 @@ const POD_SHARE_GUEST_PATH: &str = "/podshare";
 /// stay in lockstep with those constants.
 const POD_SHARE_GUEST_MOUNT: &str = "/run/smolvm/virtiofs/podshare";
 
-/// Default sandbox VM sizing until pod-overhead plumbing lands.
+/// Sandbox VM size for a pod that sets no limits, and the floor for one that
+/// does.
 const SANDBOX_CPUS: u8 = 2;
 const SANDBOX_MEMORY_MIB: u32 = 1024;
+
+/// The most CPUs the hypervisor gives one VM (`MAX_EFFECTIVE_CPUS` in the
+/// engine, which warns on stderr above it).
+const SANDBOX_MAX_CPUS: u8 = 16;
+
+/// Memory the guest kernel and the agent need on top of what the pod's
+/// containers are limited to, so a pod can use its whole limit.
+const SANDBOX_GUEST_OVERHEAD_MIB: u32 = 256;
+
+/// The pod's memory limit in bytes, summed over its containers by the kubelet
+/// and put on the sandbox spec by containerd. Absent or 0 when any container
+/// has no limit.
+const ANN_SANDBOX_MEMORY: &str = "io.kubernetes.cri.sandbox-memory";
+/// The pod's CPU limit as a CFS quota and period, in microseconds.
+const ANN_SANDBOX_CPU_QUOTA: &str = "io.kubernetes.cri.sandbox-cpu-quota";
+const ANN_SANDBOX_CPU_PERIOD: &str = "io.kubernetes.cri.sandbox-cpu-period";
+
+/// CPUs and memory (MiB) for the sandbox VM.
+///
+/// The VM is sized once, when the sandbox is created, and its containers run
+/// inside it: a pod limited to 8 GiB in a 1 GiB guest could never use more
+/// than the guest has. So the guest gets the pod's memory limit plus
+/// [`SANDBOX_GUEST_OVERHEAD_MIB`], and as many CPUs as the CPU limit rounds up
+/// to. The defaults are a floor, so a small pod is no smaller than before, and
+/// they apply unchanged to a pod without limits. The guest's memory is taken
+/// from the host only as it is touched, so a large limit costs nothing idle.
+fn sandbox_size(spec: Option<&serde_json::Value>) -> (u8, u32) {
+    let number = |key: &str| -> Option<i64> {
+        spec?
+            .get("annotations")?
+            .get(key)?
+            .as_str()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    let memory_mib = number(ANN_SANDBOX_MEMORY)
+        .filter(|bytes| *bytes > 0)
+        .map(|bytes| {
+            let mib = (bytes as u64).div_ceil(1024 * 1024);
+            u32::try_from(mib.saturating_add(u64::from(SANDBOX_GUEST_OVERHEAD_MIB)))
+                .unwrap_or(u32::MAX)
+        })
+        .map_or(SANDBOX_MEMORY_MIB, |mib| mib.max(SANDBOX_MEMORY_MIB));
+    let cpus = match (
+        number(ANN_SANDBOX_CPU_QUOTA).filter(|quota| *quota > 0),
+        number(ANN_SANDBOX_CPU_PERIOD).filter(|period| *period > 0),
+    ) {
+        (Some(quota), Some(period)) => {
+            let host = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+            let wanted = (quota as u64)
+                .div_ceil(period as u64)
+                .min(host)
+                .min(u64::from(SANDBOX_MAX_CPUS));
+            (wanted as u8).max(SANDBOX_CPUS)
+        }
+        _ => SANDBOX_CPUS,
+    };
+    (cpus, memory_mib)
+}
 
 /// Pod annotation opting the sandbox VM into a virtio-gpu device (Venus/Vulkan).
 ///
@@ -883,6 +944,8 @@ impl PodBackend for EnginePodBackend {
                 .filter(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
                 .cloned();
             let gpu = sandbox_gpu_request(sandbox_spec.as_ref());
+            let (cpus, memory_mib) = sandbox_size(sandbox_spec.as_ref());
+            info!("sandbox {id_owned}: {cpus} CPUs, {memory_mib} MiB");
             if gpu.enabled {
                 info!(
                     "sandbox {id_owned}: GPU requested (vram_mib={})",
@@ -918,8 +981,8 @@ impl PodBackend for EnginePodBackend {
                 // own images through the CRI, not through the machine record.
                 image: None,
                 resources: VmResources {
-                    cpus: SANDBOX_CPUS,
-                    memory_mib: SANDBOX_MEMORY_MIB,
+                    cpus,
+                    memory_mib,
                     network: true,
                     // virtio-net (not TSI) gives the sandbox a real L2 NIC — the
                     // prerequisite for bridging it to a CNI tap in the pod netns
@@ -2079,6 +2142,65 @@ mod tests {
         assert!(live.exists());
         assert!(remove_sandbox_share_at(root.path(), "../live-pod").is_err());
         assert!(live.exists());
+    }
+
+    #[test]
+    fn a_pod_without_limits_gets_the_default_sandbox() {
+        let default = (SANDBOX_CPUS, SANDBOX_MEMORY_MIB);
+        assert_eq!(sandbox_size(None), default);
+        assert_eq!(
+            sandbox_size(Some(&spec_with(serde_json::json!({})))),
+            default
+        );
+        // containerd writes 0 when a container in the pod has no limit.
+        assert_eq!(
+            sandbox_size(Some(&spec_with(serde_json::json!({
+                ANN_SANDBOX_MEMORY: "0",
+                ANN_SANDBOX_CPU_QUOTA: "0",
+                ANN_SANDBOX_CPU_PERIOD: "100000",
+            })))),
+            default
+        );
+        assert_eq!(
+            sandbox_size(Some(&spec_with(serde_json::json!({
+                ANN_SANDBOX_MEMORY: "lots",
+                ANN_SANDBOX_CPU_QUOTA: "-1",
+                ANN_SANDBOX_CPU_PERIOD: "100000",
+            })))),
+            default
+        );
+    }
+
+    #[test]
+    fn the_sandbox_holds_the_pods_memory_and_cpu_limits() {
+        // 4 GiB and 3.5 CPUs: the guest has the limit plus its own overhead,
+        // and the CPU limit rounded up (when the host has that many).
+        let (cpus, memory_mib) = sandbox_size(Some(&spec_with(serde_json::json!({
+            ANN_SANDBOX_MEMORY: (4u64 << 30).to_string(),
+            ANN_SANDBOX_CPU_QUOTA: "350000",
+            ANN_SANDBOX_CPU_PERIOD: "100000",
+        }))));
+        assert_eq!(memory_mib, 4096 + SANDBOX_GUEST_OVERHEAD_MIB);
+        let host = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(
+            usize::from(cpus),
+            4.min(host).max(usize::from(SANDBOX_CPUS))
+        );
+    }
+
+    #[test]
+    fn a_small_pod_is_no_smaller_than_the_default_and_a_huge_one_is_capped() {
+        let (cpus, memory_mib) = sandbox_size(Some(&spec_with(serde_json::json!({
+            ANN_SANDBOX_MEMORY: (64u64 << 20).to_string(),
+            ANN_SANDBOX_CPU_QUOTA: "10000",
+            ANN_SANDBOX_CPU_PERIOD: "100000",
+        }))));
+        assert_eq!((cpus, memory_mib), (SANDBOX_CPUS, SANDBOX_MEMORY_MIB));
+        let (cpus, _) = sandbox_size(Some(&spec_with(serde_json::json!({
+            ANN_SANDBOX_CPU_QUOTA: "100000000",
+            ANN_SANDBOX_CPU_PERIOD: "100000",
+        }))));
+        assert!(cpus <= SANDBOX_MAX_CPUS);
     }
 
     #[test]

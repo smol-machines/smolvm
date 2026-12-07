@@ -12,8 +12,8 @@ path = "src/main.rs"
 # The shim is Linux-only (Kubernetes nodes). On other hosts the binary compiles
 # to a stub so `cargo check --workspace` stays green everywhere.
 [target.'cfg(target_os = "linux")'.dependencies]
-containerd-shim = { version = "0.11", features = ["async"] }
-containerd-shim-protos = { version = "0.11", features = ["async"] }
+containerd-shim = { version = "0.12", features = ["async"] }
+containerd-shim-protos = { version = "0.12", features = ["async"] }
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "fs", "signal"] }
 log = "0.4"

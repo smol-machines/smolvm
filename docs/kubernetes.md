@@ -25,6 +25,25 @@ kubectl logs smolvm-hello    # prints the guest's own kernel, so it is a real VM
 
 Any pod opts in with `runtimeClassName: smolvm`.
 
+The shim runs under containerd 2.1 through 2.4. From 2.3 on containerd starts a
+shim with a different handshake; a shim from smolvm 1.40.3 or earlier fails
+there with `Protobuf(Error(WireError(IncorrectTag(46))))`.
+
+## Pod size
+
+The VM is sized when the pod starts, from the pod's limits:
+
+- **Memory:** the sum of the containers' memory limits plus 256 MiB for the
+  guest's kernel and agent, and never under 1 GiB. The host gives the guest
+  memory only as the guest touches it, so a large limit costs nothing idle.
+- **CPUs:** the CPU limit rounded up, at least 2 and at most 16 or the node's
+  CPU count.
+
+A pod in which any container has no memory limit has no pod limit either, so
+its VM gets 1 GiB; the same holds for CPUs and the default of 2. Set limits on
+every container of a pod that needs more. The size is fixed for the pod's life:
+resizing a running pod's limits does not resize its VM.
+
 ## Pod network
 
 The VM takes the pod's CNI IP and MAC: the shim opens a tap in the pod's network
@@ -40,6 +59,10 @@ on the pod network at L2. The shim checks every frame the guest sends and drops:
   addresses, such as NodeLocal DNSCache's `169.254.20.10`, stay reachable;
 - IPv6, VLAN-tagged frames and every EtherType but IPv4 and ARP; IPv4 source
   routes; IP-in-IP, GRE and other tunnel protocols; headers that do not parse.
+
+The guest's interface takes the MTU the CNI gave the pod's, so an overlay
+network's smaller MTU holds inside the VM too. A pod network whose namespace
+has no default route gives the guest none: it reaches its own subnet only.
 
 The pod is IPv4-only inside the VM. Frames toward the guest pass unchanged. No
 smolvm egress policy runs on the pod network, so a machine with one

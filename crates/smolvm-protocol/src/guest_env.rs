@@ -112,6 +112,10 @@ pub const GUEST_MAC: &str = "SMOLVM_NETWORK_GUEST_MAC";
 /// so nothing answers ARP on the link, and the guest must install the entry
 /// itself rather than resolve it.
 pub const GATEWAY_MAC: &str = "SMOLVM_NETWORK_GATEWAY_MAC";
+/// Set to `1` when the guest gets no default route. Optional: a pod network
+/// whose namespace has none reaches only its own subnet, and the guest mirrors
+/// that instead of failing to add a route through a gateway that is not there.
+pub const NO_DEFAULT_ROUTE: &str = "SMOLVM_NETWORK_NO_DEFAULT_ROUTE";
 /// Guest IPv6 (ULA) address. Optional: absent means IPv4-only guest config.
 pub const GUEST_IP6: &str = "SMOLVM_NETWORK_GUEST_IP6";
 /// Guest-visible default gateway IPv6 address.
