@@ -754,14 +754,41 @@ pub(super) fn reconcile_transfer(
     members: &[Member],
     roots: &[PathBuf],
 ) -> Result<()> {
+    reconcile(tx, members, roots, true)
+}
+
+/// Fence one machine's own runtime and disks before controlling it. Another
+/// machine's shared folder may contain those paths, as a mounted home directory
+/// contains the data directory, without taking part in this machine's execution.
+pub(super) fn reconcile_control(
+    tx: &Transaction<'_>,
+    member: &Member,
+    paths: &[PathBuf],
+) -> Result<()> {
+    reconcile(tx, std::slice::from_ref(member), paths, false)
+}
+
+fn reconcile(
+    tx: &Transaction<'_>,
+    members: &[Member],
+    roots: &[PathBuf],
+    containing_shares: bool,
+) -> Result<()> {
     for (token, launch) in rows(tx)? {
         let reviewed = members
             .iter()
             .find(|reviewed| Some(reviewed.name.as_str()) == launch.name());
         let mut relevant = reviewed.is_some();
-        for path in launch.paths().chain(launch.roots.iter()) {
+        for path in launch.paths() {
             for root in roots {
                 relevant |= overlaps(path, root) || same_resource(path, root)?;
+            }
+        }
+        for share in &launch.roots {
+            for root in roots {
+                relevant |= share.starts_with(root)
+                    || (containing_shares && root.starts_with(share))
+                    || same_resource(share, root)?;
             }
         }
         if !relevant {
