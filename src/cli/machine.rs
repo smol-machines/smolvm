@@ -3466,12 +3466,18 @@ mod tests {
         let mut record =
             smolvm::config::VmRecord::new("web".into(), 1, 512, Vec::new(), Vec::new(), false);
         let defaults = monitor(&["machine", "monitor", "--name", "web"]);
-        assert_eq!(defaults.health_settings(&record), (secs(5), 3, secs(5)));
+        assert_eq!(
+            defaults.health_settings(&record).unwrap(),
+            (secs(5), 3, secs(5))
+        );
 
         record.health_timeout_secs = Some(2);
         record.health_retries = Some(4);
         record.health_interval_secs = Some(10);
-        assert_eq!(defaults.health_settings(&record), (secs(2), 4, secs(10)));
+        assert_eq!(
+            defaults.health_settings(&record).unwrap(),
+            (secs(2), 4, secs(10))
+        );
 
         let flags = monitor(&[
             "machine",
@@ -3485,7 +3491,54 @@ mod tests {
             "--interval",
             "30",
         ]);
-        assert_eq!(flags.health_settings(&record), (secs(7), 1, secs(30)));
+        assert_eq!(
+            flags.health_settings(&record).unwrap(),
+            (secs(7), 1, secs(30))
+        );
+
+        // A zero interval, timeout or retry count is refused, named by the
+        // flag or the Smolfile key it came from. Timeout and retries only
+        // matter with a health command.
+        record.health_cmd = Some(vec!["true".into()]);
+        let refused = |monitor: &super::MonitorCmd, record: &smolvm::config::VmRecord| {
+            monitor
+                .health_settings(record)
+                .expect_err("a zero health setting must be refused")
+                .to_string()
+        };
+        let zero_interval = monitor(&["machine", "monitor", "--name", "web", "--interval", "0"]);
+        assert!(refused(&zero_interval, &record).contains("--interval"));
+        let zero_retries = monitor(&[
+            "machine",
+            "monitor",
+            "--name",
+            "web",
+            "--health-retries",
+            "0",
+        ]);
+        assert!(refused(&zero_retries, &record).contains("--health-retries"));
+        let zero_timeout = monitor(&[
+            "machine",
+            "monitor",
+            "--name",
+            "web",
+            "--health-timeout",
+            "0",
+        ]);
+        assert!(refused(&zero_timeout, &record).contains("--health-timeout"));
+
+        record.health_interval_secs = Some(0);
+        assert!(refused(&defaults, &record).contains("[health] interval"));
+        // A flag replaces the Smolfile's zero.
+        assert_eq!(flags.health_settings(&record).unwrap().2, secs(30));
+        record.health_interval_secs = Some(10);
+        record.health_timeout_secs = Some(0);
+        assert!(refused(&defaults, &record).contains("[health] timeout"));
+        record.health_timeout_secs = Some(2);
+        record.health_retries = Some(0);
+        assert!(refused(&defaults, &record).contains("[health] retries"));
+        record.health_cmd = None;
+        assert_eq!(defaults.health_settings(&record).unwrap().1, 0);
     }
 
     #[test]
@@ -9800,18 +9853,57 @@ pub struct MonitorCmd {
 impl MonitorCmd {
     /// Health check timeout, retries and check interval: a flag wins over the
     /// machine's Smolfile `[health]` value, which wins over the default.
-    fn health_settings(&self, record: &smolvm::config::VmRecord) -> (Duration, u32, Duration) {
+    ///
+    /// A zero value is refused by where it came from. With an interval of 0
+    /// the loop never sleeps, and every pass looks like a host suspend (more
+    /// than three intervals elapsed), so it spins printing "detected suspend"
+    /// and never checks; with a timeout of 0 the agent kills the check at its
+    /// first poll, so it fails as timed out (124); with 0 retries no failure
+    /// is needed to reach the limit, so a healthy machine is stopped each pass.
+    /// Timeout and retries are checked only when a health command is set.
+    fn health_settings(
+        &self,
+        record: &smolvm::config::VmRecord,
+    ) -> smolvm::Result<(Duration, u32, Duration)> {
         let timeout = self
             .health_timeout
             .or(record.health_timeout_secs)
             .unwrap_or(5);
         let retries = self.health_retries.or(record.health_retries).unwrap_or(3);
         let interval = self.interval.or(record.health_interval_secs).unwrap_or(5);
-        (
+        let source = |flag: bool, flag_name: &str, key: &str| {
+            if flag {
+                flag_name.to_string()
+            } else {
+                format!("the machine's Smolfile [health] {key}")
+            }
+        };
+        if interval == 0 {
+            return Err(smolvm::Error::config(
+                source(self.interval.is_some(), "--interval", "interval"),
+                "the health check interval must be at least 1 second",
+            ));
+        }
+        // Timeout and retries only matter when there is a check to run.
+        let checks = self.health_cmd.is_some() || record.health_cmd.is_some();
+        if checks && timeout == 0 {
+            return Err(smolvm::Error::config(
+                source(self.health_timeout.is_some(), "--health-timeout", "timeout"),
+                "the health check timeout must be at least 1 second",
+            ));
+        }
+        if checks && retries == 0 {
+            return Err(smolvm::Error::config(
+                source(self.health_retries.is_some(), "--health-retries", "retries"),
+                "health check retries must be at least 1: it is how many failed checks in a \
+                 row trigger a restart",
+            ));
+        }
+        Ok((
             Duration::from_secs(timeout),
             retries,
             Duration::from_secs(interval),
-        )
+        ))
     }
 
     pub fn run(self) -> smolvm::Result<()> {
@@ -9861,7 +9953,7 @@ impl MonitorCmd {
             .clone()
             .map(|c| vec!["sh".into(), "-c".into(), c])
             .or_else(|| record.health_cmd.clone());
-        let (health_timeout, health_retries, interval) = self.health_settings(&record);
+        let (health_timeout, health_retries, interval) = self.health_settings(&record)?;
         let startup_grace = record
             .health_startup_grace_secs
             .map(Duration::from_secs)
