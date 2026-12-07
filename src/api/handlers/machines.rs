@@ -2398,6 +2398,7 @@ pub async fn restore_portable_checkpoint(
     Query(options): Query<RestoreCheckpointQuery>,
     request: axum::extract::Request,
 ) -> Result<Response<Body>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     validate_vm_name(&name, "machine name").map_err(ApiError::BadRequest)?;
     // Pull credential for the pack a checkpoint's layers come from, sent as a
     // header so it stays out of URLs and request logs.
@@ -3043,6 +3044,7 @@ pub async fn create_machine(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<CreateMachineRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     create_machine_inner(State(state), Json(req), None, false).await
 }
 
@@ -4338,6 +4340,7 @@ pub async fn start_machine(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     with_owned_operation(move |reply| async move {
         let result = start_machine_transaction(state, name, query, headers, body).await;
         let _ = reply.send(result);
@@ -5033,6 +5036,7 @@ pub async fn fork_machine(
     Path(golden): Path<String>,
     Json(req): Json<ForkRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     fork_machine_inner(state, golden, req).await.map(Json)
 }
 
@@ -5058,6 +5062,7 @@ pub async fn branch_machine(
     Path(source): Path<String>,
     Json(req): Json<ForkRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     fork_machine_inner(state, source, req).await.map(Json)
 }
 
@@ -5121,6 +5126,7 @@ pub async fn branch_machines_batch(
     Path(source): Path<String>,
     Json(req): Json<ForkBatchRequest>,
 ) -> Result<(axum::http::StatusCode, Json<ForkBatchResponse>), ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     batch_branch(state, source, req).await
 }
 
@@ -5143,6 +5149,7 @@ pub async fn fork_machines_batch(
     Path(source): Path<String>,
     Json(req): Json<ForkBatchRequest>,
 ) -> Result<(axum::http::StatusCode, Json<ForkBatchResponse>), ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     batch_branch(state, source, req).await
 }
 
@@ -6299,6 +6306,7 @@ pub async fn resume_machine(
     Path(name): Path<String>,
     Query(query): Query<PauseOperationQuery>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     saved_execution_operation(state, name, true, query.operation_id).await
 }
 
