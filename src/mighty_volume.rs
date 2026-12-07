@@ -1362,6 +1362,39 @@ pub fn usage_by_namespace() -> Result<Vec<NamespaceUsage>> {
     parse_usage(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// The name of the engine's metric for when its store was last collected.
+const COLLECTOR_AGE_METRIC: &str = "mighty_collector_last_run_age_seconds";
+
+/// How long a host's volume engine is given to answer for its metrics.
+const COLLECTOR_AGE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Seconds since the store's collector last finished a run, as this host's
+/// volume engine reports it, or `None` when the engine does not say: the store
+/// has never been collected, no engine answers here, or it predates the
+/// metric. A store nobody collects only grows (what deleted volumes and
+/// overwritten data leave stays, and is paid for), and nothing fails when the
+/// collector is missing: production ran without one from the first volume to
+/// 2026-12-07. This is what lets whoever asks a host what the store holds
+/// also see that the store is being kept.
+pub fn collector_age_seconds() -> Option<u64> {
+    let sock = default_daemon_dir().join("ctl.sock");
+    let mut stream = std::os::unix::net::UnixStream::connect(sock).ok()?;
+    stream.set_write_timeout(Some(COLLECTOR_AGE_WAIT)).ok()?;
+    stream.set_read_timeout(Some(COLLECTOR_AGE_WAIT)).ok()?;
+    writeln!(stream, "metrics").ok()?;
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut said).ok()?;
+    parse_collector_age(&said)
+}
+
+/// The collector's age from the engine's metrics, one `name value` to a line.
+fn parse_collector_age(metrics: &str) -> Option<u64> {
+    metrics.lines().find_map(|line| {
+        let (name, value) = line.trim().split_once(' ')?;
+        (name == COLLECTOR_AGE_METRIC).then(|| value.trim().parse().ok())?
+    })
+}
+
 /// The engine's answer, a line of JSON for each namespace. A line that is not
 /// one fails the whole answer: an engine that predates the question prints
 /// its volumes one by one, and a figure made from part of an answer would be
@@ -2573,6 +2606,24 @@ mod tests {
         assert!(on_volumes(&dir));
         forget(&dir);
         assert_eq!(recorded(&dir), None);
+    }
+
+    #[test]
+    fn the_collectors_age_is_read_from_the_engines_metrics() {
+        let metrics = "mighty_volumes_attached 2\nmighty_collector_last_run_age_seconds 1260\nmighty_dirty_mb{volume=\"t1.db\"} 0";
+        assert_eq!(parse_collector_age(metrics), Some(1260));
+        // A store never collected, or an engine that predates the metric: no line.
+        assert_eq!(parse_collector_age("mighty_volumes_attached 0"), None);
+        assert_eq!(parse_collector_age(""), None);
+        // Not a number, or another metric that only starts with the name.
+        assert_eq!(
+            parse_collector_age("mighty_collector_last_run_age_seconds soon"),
+            None
+        );
+        assert_eq!(
+            parse_collector_age("mighty_collector_last_run_age_seconds_total 5"),
+            None
+        );
     }
 
     #[test]

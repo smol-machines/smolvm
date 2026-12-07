@@ -212,6 +212,15 @@ pub struct NamedVolumeUsageResponse {
     /// One entry for each namespace that has a volume.
     #[cfg(unix)]
     pub namespaces: Vec<crate::mighty_volume::NamespaceUsage>,
+    /// Seconds since the store's collector last finished a run, as this
+    /// host's volume engine reports it. Left out when the engine does not
+    /// say: the store has never been collected, or the engine did not answer.
+    #[cfg(unix)]
+    #[serde(
+        rename = "collectorAgeSeconds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub collector_age_seconds: Option<u64>,
 }
 
 /// What each namespace keeps in the host's volume store: the bytes its
@@ -226,11 +235,17 @@ pub async fn named_volume_usage() -> Result<Json<NamedVolumeUsageResponse>, ApiE
     }
     #[cfg(unix)]
     {
-        let namespaces = tokio::task::spawn_blocking(crate::mighty_volume::usage_by_namespace)
-            .await
-            .map_err(|e| ApiError::internal(format!("task error: {e}")))?
-            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-        Ok(Json(NamedVolumeUsageResponse { namespaces }))
+        let (namespaces, collector_age_seconds) = tokio::task::spawn_blocking(|| {
+            crate::mighty_volume::usage_by_namespace()
+                .map(|namespaces| (namespaces, crate::mighty_volume::collector_age_seconds()))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("task error: {e}")))?
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+        Ok(Json(NamedVolumeUsageResponse {
+            namespaces,
+            collector_age_seconds,
+        }))
     }
 }
 
