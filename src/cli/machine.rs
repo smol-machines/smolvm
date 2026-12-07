@@ -1344,6 +1344,8 @@ fn can_run_via_packed_launcher(
         && !params.rosetta
         && params.oci_platform.is_none()
         && !params.nested_virt
+        && !params.no_workspace
+        && params.extra_ca_roots.is_none()
         && params.shm_size.is_none()
         && params.guest_subnet.is_none()
         && params.network_name.is_none()
@@ -5197,6 +5199,7 @@ mod tests {
             &["--rosetta"],
             &["--oci-platform", "linux/amd64"],
             &["--nested"],
+            &["--no-workspace"],
             &["--shm-size", "1g"],
             &["--guest-subnet", "10.200.0.0/30"],
             &["--network", "fabric"],
