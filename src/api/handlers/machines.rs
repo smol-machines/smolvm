@@ -3255,12 +3255,7 @@ async fn create_machine_to_end(
     let volume_mounts = volumes
         .into_iter()
         .map(|volume| {
-            if !volume.target.starts_with('/') {
-                return Err(crate::Error::mount(
-                    "validate volume",
-                    format!("'{}' is not an absolute path in the machine", volume.target),
-                ));
-            }
+            crate::mighty_volume::check_target(&volume.target)?;
             let (stored, key) =
                 crate::mighty_volume::in_namespace(volume_namespace.as_deref(), &volume.name)?;
             Ok(crate::mighty_volume::Mount {

@@ -15,7 +15,7 @@
 //! daemon reports.
 
 use crate::error::{Error, Result};
-pub use crate::volume_spec::{split_specs, Filesystem, NamedMount};
+pub use crate::volume_spec::{check_target, split_specs, Filesystem, NamedMount};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
@@ -938,6 +938,26 @@ const MOUNTS_FILE: &str = "mounts";
 
 /// Record the volumes the machine in `vm_dir` mounts.
 pub fn record_mounts(vm_dir: &Path, mounts: &[Mount]) -> Result<()> {
+    // The record is a line a volume with tabs between its fields, so nothing
+    // that goes into one may hold either: a field that did would be read
+    // back as another field, or as another volume. Each caller checks what
+    // it was given; this is for the caller that did not.
+    for mount in mounts {
+        if !mount.is_storage_disk() {
+            check_target(&mount.target)?;
+        }
+        let dir = mount.volume.daemon_dir.to_string_lossy();
+        let whole = |field: &str| !field.chars().any(|c| c == '\t' || c == '\n' || c == '\r');
+        if !whole(&dir) || !mount.volume.attach_flags.iter().all(|flag| whole(flag)) {
+            return Err(Error::config(
+                "storage volume",
+                format!(
+                    "volume '{}' cannot be recorded: its engine directory or one of its attach flags holds a tab or a line break",
+                    mount.volume.name
+                ),
+            ));
+        }
+    }
     let text: String = mounts
         .iter()
         .map(|m| {
@@ -1009,6 +1029,19 @@ fn hold(vm_dir: &Path, volume: &str) -> Result<()> {
         .to_string_lossy()
         .to_string();
     let file = holder_file(vm_dir, volume);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // One taker at a time. Two machines started together each found no
+    // holder and each wrote itself; the engine refused the second attach as
+    // already attached, which is also what a machine that exited without a
+    // stop is told, and so both were given the one device. No volume's name
+    // begins with a dot, so the lock is no volume's holder.
+    let lock = std::fs::File::create(file.with_file_name(".lock"))?;
+    // SAFETY: a valid descriptor, held until this function returns.
+    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     if let Ok(holder) = std::fs::read_to_string(&file) {
         let holder = holder.trim();
         let theirs = records_dir(vm_dir).with_file_name(holder);
@@ -1020,9 +1053,6 @@ fn hold(vm_dir: &Path, volume: &str) -> Result<()> {
                 ),
             ));
         }
-    }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
     }
     std::fs::write(&file, me)?;
     Ok(())
@@ -1653,6 +1683,13 @@ pub fn clone_for_restore(
     if volumes.is_empty() {
         return Ok(());
     }
+    // Whoever made the artifact wrote where each volume is mounted, as they
+    // wrote its name. Before anything is cloned for it.
+    for volume in volumes {
+        if volume.target != STORAGE_DISK {
+            check_target(&volume.target)?;
+        }
+    }
     let daemon_dir = default_daemon_dir();
     // A pause's volumes are the machine's own, taken as they are.
     let moved = volumes
@@ -1889,6 +1926,87 @@ mod tests {
             "relative/dir",
         ] {
             assert!(store_environment(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_mount_path_cannot_add_a_volume_to_the_record() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("machines").join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mount = |target: &str| Mount {
+            volume: StorageVolume::new("t1.db", Some(Path::new("/var/lib/mighty")), None).unwrap(),
+            target: target.to_string(),
+            read_only: false,
+        };
+        // A path that ends its own line and writes another: a volume of
+        // another namespace, with that namespace's key.
+        let forged = "/x\trw\nt2.db\t/var/lib/mighty\t\t--data-key-file /keys/t2.key\txfs\t/y";
+        for bad in [forged, "/a\tb", "/a\nb", "/a b", "relative", "/", "/a/../b"] {
+            assert!(record_mounts(&dir, &[mount(bad)]).is_err(), "{bad:?}");
+            assert!(recorded_mounts(&dir).unwrap().is_empty(), "{bad:?}");
+        }
+        let mut flagged = mount("/data");
+        flagged.volume.attach_flags = vec!["--iops-cap\t1\n".to_string()];
+        assert!(record_mounts(&dir, &[flagged]).is_err());
+
+        // And an artifact's, before anything is cloned for it.
+        let named = |target: &str| smolvm_pack::format::CheckpointVolume {
+            name: "t1.db".to_string(),
+            snapshot: String::new(),
+            target: target.to_string(),
+            read_only: false,
+            filesystem: "xfs".to_string(),
+            moves: true,
+        };
+        assert!(clone_for_restore(&dir, "a", &[named(forged)]).is_err());
+        assert!(recorded_mounts(&dir).unwrap().is_empty());
+
+        // The storage disk's place is no path and is recorded as it is.
+        let storage = Mount {
+            target: STORAGE_DISK.to_string(),
+            ..mount("/unused")
+        };
+        record_mounts(&dir, &[mount("/data"), storage.clone()]).unwrap();
+        assert_eq!(
+            recorded_mounts(&dir).unwrap(),
+            vec![mount("/data"), storage]
+        );
+    }
+
+    #[test]
+    fn machines_started_together_do_not_both_take_a_volume() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs: Vec<PathBuf> = (0..8)
+            .map(|i| root.path().join("machines").join(format!("m{i}")))
+            .collect();
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+            ensure_records_dir(dir).unwrap();
+        }
+        for _ in 0..50 {
+            let start = std::sync::Barrier::new(dirs.len());
+            let took = std::thread::scope(|scope| {
+                let handles: Vec<_> = dirs
+                    .iter()
+                    .map(|dir| {
+                        let start = &start;
+                        scope.spawn(move || {
+                            start.wait();
+                            hold(dir, "db").is_ok()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .filter(|took| *took)
+                    .count()
+            });
+            assert_eq!(took, 1);
+            for dir in &dirs {
+                release_hold(dir, "db");
+            }
         }
     }
 
