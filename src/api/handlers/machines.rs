@@ -8527,16 +8527,42 @@ async fn checkpoint_pack_sidecar(
     }
     // Not available by digest. The reference is still that pack unless it was
     // published again; if it was, say what it names now, which is what the
-    // caller can act on.
-    let pulled = pull_smolmachine(reference, identity_token, blob_peers).await?;
-    if pulled.digest == expected {
-        return Ok(pulled.path);
-    }
-    Err(ApiError::Conflict(format!(
-        "{reference} now resolves to {} but this checkpoint was captured with {expected}, \
-         and that pack could not be fetched from its repository by digest",
+    // caller can act on. Its manifest says so without downloading a pack this
+    // restore cannot use.
+    let named = smolmachine_layer_digest(reference, identity_token).await?;
+    let now = if named == expected {
+        let pulled = pull_smolmachine(reference, identity_token, blob_peers).await?;
+        if pulled.digest == expected {
+            return Ok(pulled.path);
+        }
         pulled.digest
+    } else {
+        named
+    };
+    Err(ApiError::Conflict(format!(
+        "{reference} now resolves to {now} but this checkpoint was captured with \
+         {expected}, and that pack could not be fetched from its repository by digest"
     )))
+}
+
+/// The digest of the `.smolmachine` blob `registry_ref` names now, read from
+/// its manifest without pulling the blob.
+async fn smolmachine_layer_digest(
+    registry_ref: &str,
+    identity_token: Option<&str>,
+) -> Result<String, ApiError> {
+    let (client, parsed) = smolmachine_registry_client(registry_ref, identity_token).await?;
+    let cache = smolvm_registry::BlobCache::open_default()
+        .map_err(|e| ApiError::internal(format!("blob cache: {}", e)))?;
+    let layer = smolvm_registry::resolve_layer(
+        &client,
+        &parsed.repository(),
+        registry_reference_tag_or_digest(&parsed),
+        &cache,
+    )
+    .await
+    .map_err(registry_pull_error)?;
+    Ok(layer.digest)
 }
 
 async fn pull_from_registry(
