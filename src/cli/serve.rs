@@ -722,6 +722,12 @@ impl ServeStartCmd {
             state.clone(),
             shutdown_rx.clone(),
         ));
+        // Cache bases yield to machines' disks as those grow, not only when a
+        // base is fetched or published (see api::cache_base_budget).
+        let cache_base_room_handle = tokio::spawn(smolvm::api::cache_base_budget::run(
+            state.clone(),
+            shutdown_rx.clone(),
+        ));
         // Incremental captures publish into the node's checkpoint store; keep
         // it bounded now and after each capture (see checkpoint_retention).
         #[cfg(unix)]
@@ -806,6 +812,9 @@ impl ServeStartCmd {
         }
         if let Err(error) = memory_pressure_handle.await {
             tracing::error!(%error, "memory pressure guard failed during shutdown");
+        }
+        if let Err(error) = cache_base_room_handle.await {
+            tracing::error!(%error, "cache base room check failed during shutdown");
         }
         let mut pool_controller_handle = pool_controller_handle;
         match tokio::time::timeout(

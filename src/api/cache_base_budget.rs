@@ -9,6 +9,12 @@
 //! A base a machine here is attached to, one being fetched, and one used in
 //! the last [`RECENT_USE_GRACE`] are never removed; a removed base that is
 //! needed again is fetched from its source.
+//!
+//! The same check also runs on a timer ([`run`]). Bases share their disk with
+//! machines' own disks and with branch copies, and those grow with no fetch or
+//! publish to prompt a check: on 2026-12-07 two workers ran out of space with
+//! terabytes of idle bases on them, because nothing had fetched a base in the
+//! hour their branches filled the disk.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -44,6 +50,33 @@ impl Budget {
                 .or(capacity.map(|c| c / DEFAULT_BUDGET_DIVISOR))
                 .unwrap_or(u64::MAX),
             reserve_bytes: capacity.map_or(0, |c| c / RESERVE_DIVISOR),
+        }
+    }
+}
+
+/// How often the bases are checked against the budget with no fetch or publish
+/// to prompt it. A burst of branches fills hundreds of GiB in a few minutes, so
+/// the reserve has to be defended that often; a pass that finds room costs one
+/// `statvfs` and a directory listing.
+const ROOM_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Keep the bases within their budget, and the filesystem's reserve free, while
+/// the server runs: the reserve is taken by whatever grows on the disk, not
+/// only by bases.
+pub async fn run(
+    state: std::sync::Arc<ApiState>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(ROOM_CHECK_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => make_room(&state).await,
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
         }
     }
 }
