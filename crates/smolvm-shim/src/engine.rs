@@ -1030,6 +1030,13 @@ impl PodBackend for EnginePodBackend {
                 .unwrap_or(1);
             let socket = smolvm::agent::vm_data_dir(&id_owned).join("agent.sock");
             mount_pod_share_in_guest(&socket)?;
+            // `kubectl port-forward` reaches the pod through its namespace's
+            // loopback. A node without nft and iptables runs the pod anyway.
+            if let Some(ns) = netns.as_deref() {
+                if let Err(e) = crate::portforward::start(ns, socket.clone()) {
+                    warn!("port-forward is unavailable for sandbox {id_owned}: {e}");
+                }
+            }
             // Pod net.* sysctls apply guest-wide (shared net namespace); the
             // ipc/uts ones ride on each container's spec (see materialize_bind_mounts).
             if let Some(serde_json::Value::Object(map)) = sysctls.as_ref() {
@@ -1376,15 +1383,26 @@ impl PodBackend for EnginePodBackend {
         let sandbox = self.sandbox()?;
         let req = AgentRequest::PodStats { id: id.to_string() };
         tokio::task::spawn_blocking(move || {
-            let (cpu_ns, mem_bytes) = match pod_request(&sandbox.socket, &req)? {
+            let sample = match pod_request(&sandbox.socket, &req)? {
                 AgentResponse::Stats {
                     cpu_usage_ns,
                     memory_bytes,
-                } => (cpu_usage_ns, memory_bytes),
+                    processes,
+                    pids_limit,
+                    kernel_memory_bytes,
+                    oom_kills,
+                } => UsageSample {
+                    cpu_ns: cpu_usage_ns,
+                    memory_bytes,
+                    processes,
+                    pids_limit,
+                    kernel_memory_bytes,
+                    oom_kills,
+                },
                 AgentResponse::Error { message, .. } => return Err(format!("PodStats: {message}")),
                 other => return Err(format!("PodStats: unexpected agent response {other:?}")),
             };
-            Ok(Some(encode_cgroup_metrics(cpu_ns, mem_bytes)?))
+            Ok(Some(encode_cgroup_metrics(&sample)?))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -1534,6 +1552,20 @@ fn materialize_bind_mounts(
         }
         mounts.install(&staging, &n.to_string())?;
 
+        // The copy flattens whatever the host had mounted below the source,
+        // so tell the guest where those mounts were: a read-only volume that
+        // is not recursive leaves a writable mount below it writable.
+        let submounts = std::fs::canonicalize(&source)
+            .ok()
+            .zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
+            .map(|(real, mountinfo)| submounts_below(&mountinfo, &real))
+            .unwrap_or_default();
+        if !submounts.is_empty() {
+            m[smolvm_protocol::POD_MOUNT_SUBMOUNTS_KEY] = submounts
+                .into_iter()
+                .map(|(path, read_only)| serde_json::json!({"path": path, "readOnly": read_only}))
+                .collect();
+        }
         m["source"] = serde_json::Value::String(format!("{POD_SHARE_GUEST_MOUNT}/{id}/mounts/{n}"));
         n += 1;
     }
@@ -1714,29 +1746,57 @@ fn open_or_make_dir(
     }
 }
 
+/// A guest usage sample of one pod container.
+#[derive(Debug, Default)]
+struct UsageSample {
+    cpu_ns: u64,
+    memory_bytes: u64,
+    processes: u64,
+    pids_limit: u64,
+    kernel_memory_bytes: u64,
+    oom_kills: u64,
+}
+
 /// Build a cgroups v1 `Metrics` message (the format containerd's CRI decodes for
-/// `ContainerStats`) from a guest usage sample and serialize it. crun runs
-/// cgroup-less in the guest, so only CPU total and memory usage are populated —
-/// which is what the CRI cpu/memory stats surface.
-fn encode_cgroup_metrics(cpu_ns: u64, mem_bytes: u64) -> Result<Vec<u8>, String> {
+/// `ContainerStats` and for pod metrics) from a guest usage sample and serialize
+/// it. Every group containerd turns into a metric is present, because it leaves
+/// out the metrics of a missing group and the kubelet expects them all. CPU
+/// throttling and swap are zero: the guest gives a container no CPU quota (the
+/// VM's vCPU count holds the pod's limit) and its kernel has no swap.
+fn encode_cgroup_metrics(sample: &UsageSample) -> Result<Vec<u8>, String> {
     use containerd_shim_protos::cgroups::metrics::{
-        CPUStat, CPUUsage, MemoryEntry, MemoryStat, Metrics,
+        CPUStat, CPUUsage, MemoryEntry, MemoryOomControl, MemoryStat, Metrics, PidsStat, Throttle,
     };
     use containerd_shim_protos::protobuf::{Message, MessageField};
 
     let metrics = Metrics {
         cpu: MessageField::some(CPUStat {
             usage: MessageField::some(CPUUsage {
-                total: cpu_ns,
+                total: sample.cpu_ns,
                 ..Default::default()
             }),
+            throttling: MessageField::some(Throttle::default()),
             ..Default::default()
         }),
         memory: MessageField::some(MemoryStat {
             usage: MessageField::some(MemoryEntry {
-                usage: mem_bytes,
+                usage: sample.memory_bytes,
                 ..Default::default()
             }),
+            kernel: MessageField::some(MemoryEntry {
+                usage: sample.kernel_memory_bytes,
+                ..Default::default()
+            }),
+            swap: MessageField::some(MemoryEntry::default()),
+            ..Default::default()
+        }),
+        pids: MessageField::some(PidsStat {
+            current: sample.processes,
+            limit: sample.pids_limit,
+            ..Default::default()
+        }),
+        memory_oom_control: MessageField::some(MemoryOomControl {
+            oom_kill: sample.oom_kills,
             ..Default::default()
         }),
         ..Default::default()
@@ -1744,6 +1804,54 @@ fn encode_cgroup_metrics(cpu_ns: u64, mem_bytes: u64) -> Result<Vec<u8>, String>
     metrics
         .write_to_bytes()
         .map_err(|e| format!("encode cgroup metrics: {e}"))
+}
+
+/// The mounts below `source` in `mountinfo` (the text of
+/// `/proc/self/mountinfo`), outermost first: each one's path relative to
+/// `source` and whether it is read-only. A bind mount of `source` carries
+/// these along, and a read-only one that is not recursive leaves each as it is.
+fn submounts_below(mountinfo: &str, source: &Path) -> Vec<(String, bool)> {
+    let mut found: Vec<(String, bool)> = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let point = unescape_mountinfo(fields.nth(4)?);
+            let read_only = fields.next()?.split(',').any(|option| option == "ro");
+            let below = Path::new(&point).strip_prefix(source).ok()?;
+            let below = below.to_str().filter(|path| !path.is_empty())?;
+            Some((below.to_string(), read_only))
+        })
+        .collect();
+    // a later line for the same path is the mount on top, the one in effect
+    found.reverse();
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|(path, _)| seen.insert(path.clone()));
+    found.sort_by_key(|(path, _)| Path::new(path).components().count());
+    found
+}
+
+/// A mountinfo path with its octal escapes (`\040` for a space) undone.
+fn unescape_mountinfo(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let code = (bytes[i] == b'\\')
+            .then(|| field.get(i + 1..i + 4))
+            .flatten()
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        match code {
+            Some(byte) => {
+                out.push(byte);
+                i += 4;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ======================= mock/engine runtime switch =========================
@@ -2280,5 +2388,51 @@ mod tests {
             ))),
             GpuRequest::default()
         );
+    }
+    #[test]
+    fn the_mounts_below_a_volume_are_found_outermost_first_with_their_own_setting() {
+        let mountinfo = "\
+36 25 0:31 / / rw,relatime shared:1 - ext4 /dev/root rw
+90 36 0:50 / /vol rw,relatime shared:40 - ext4 /dev/sdb rw
+91 90 0:51 / /vol/a/deep ro,nosuid shared:41 - tmpfs tmpfs rw
+92 90 0:52 / /vol/with\\040space rw,relatime - tmpfs tmpfs rw
+93 90 0:53 / /vol/a rw - tmpfs tmpfs rw
+94 36 0:54 / /volume2 rw - tmpfs tmpfs rw
+95 90 0:55 / /vol/twice ro - tmpfs tmpfs rw
+96 95 0:56 / /vol/twice rw - tmpfs tmpfs rw
+";
+        assert_eq!(
+            submounts_below(mountinfo, Path::new("/vol")),
+            [
+                ("twice".to_string(), false),
+                ("a".to_string(), false),
+                ("with space".to_string(), false),
+                ("a/deep".to_string(), true),
+            ]
+        );
+        assert!(submounts_below(mountinfo, Path::new("/volume2")).is_empty());
+    }
+
+    #[test]
+    fn a_containers_metrics_carry_every_group_the_runtime_reports() {
+        use containerd_shim_protos::cgroups::metrics::Metrics;
+        use containerd_shim_protos::protobuf::Message;
+        let bytes = encode_cgroup_metrics(&UsageSample {
+            cpu_ns: 5,
+            memory_bytes: 4096,
+            processes: 3,
+            pids_limit: 64,
+            kernel_memory_bytes: 8192,
+            oom_kills: 1,
+        })
+        .unwrap();
+        let metrics = Metrics::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(metrics.cpu.usage.total, 5);
+        assert!(metrics.cpu.throttling.is_some());
+        assert_eq!(metrics.memory.usage.usage, 4096);
+        assert_eq!(metrics.memory.kernel.usage, 8192);
+        assert!(metrics.memory.swap.is_some());
+        assert_eq!((metrics.pids.current, metrics.pids.limit), (3, 64));
+        assert_eq!(metrics.memory_oom_control.oom_kill, 1);
     }
 }

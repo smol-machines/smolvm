@@ -84,6 +84,10 @@ struct PodMount {
     source: String,
     /// Absolute container path to place it at.
     destination: String,
+    /// Mounts the host had below `source` when the shim copied it, outermost
+    /// first: `(path relative to the mount, read-only)`. A read-only mount
+    /// that is not recursive leaves these as the host had them.
+    submounts: Vec<(String, bool)>,
 }
 
 /// An exec process registered by `PodExec`, started by `PodStart { exec_id }`.
@@ -304,11 +308,33 @@ fn parse_pod_mounts(spec: &serde_json::Value) -> Vec<PodMount> {
                     Some(PodMount {
                         source: source.to_string(),
                         destination: destination.to_string(),
+                        submounts: parse_submounts(m),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The submounts the shim recorded on a mount (`smolvmSubmounts`), keeping
+/// only paths that stay inside the mount.
+fn parse_submounts(mount: &serde_json::Value) -> Vec<(String, bool)> {
+    use std::path::Component;
+    mount
+        .get(smolvm_protocol::POD_MOUNT_SUBMOUNTS_KEY)
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|sub| {
+            let path = sub.get("path").and_then(|p| p.as_str())?;
+            let inside = !path.is_empty()
+                && Path::new(path)
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)));
+            let read_only = sub.get("readOnly").and_then(|r| r.as_bool())?;
+            inside.then(|| (path.to_string(), read_only))
+        })
+        .collect()
 }
 
 /// Per-container state directory (holds the crun bundle).
@@ -674,12 +700,13 @@ pub fn handle_pod_pids(id: &str) -> AgentResponse {
     AgentResponse::Pids { pids }
 }
 
-/// `PodStats`: sample the container's resource usage. crun runs with its cgroup
-/// manager disabled (no per-container cgroup), so usage is summed from /proc over
-/// the container's process tree. The shim maps this into containerd's cgroups
-/// metrics for CRI `ContainerStats`. A stopped/absent container reports zeros
-/// (still a valid, decodable sample) rather than an error, so `ListContainerStats`
-/// keeps working across a container's lifecycle.
+/// `PodStats`: sample the container's resource usage. CPU time and resident
+/// memory are summed from /proc over the container's process tree, which works
+/// with or without a cgroup; the task limit, kernel memory and OOM kills are
+/// read from the container's cgroup when it has one. The shim maps this into
+/// containerd's cgroups metrics for CRI stats and metrics. A stopped/absent
+/// container reports zeros (still a valid, decodable sample) rather than an
+/// error, so `ListContainerStats` keeps working across a container's lifecycle.
 pub fn handle_pod_stats(id: &str) -> AgentResponse {
     let cached = {
         let reg = lock_registry();
@@ -692,18 +719,54 @@ pub fn handle_pod_stats(id: &str) -> AgentResponse {
         pod.init_pid
     };
 
-    let Some(init) = crun_state_pid(id).or(cached) else {
-        return AgentResponse::Stats {
-            cpu_usage_ns: 0,
-            memory_bytes: 0,
-        };
+    let pids = match crun_state_pid(id).or(cached) {
+        Some(init) => descendant_pids(init),
+        None => Vec::new(),
     };
-
-    let pids = descendant_pids(init);
     let (cpu_ticks, memory_bytes) = read_proc_usage(&pids);
+    let cgroup = read_cgroup_sample(
+        &Path::new("/sys/fs/cgroup")
+            .join(POD_CGROUP_PARENT_REL)
+            .join(id),
+    );
     AgentResponse::Stats {
         cpu_usage_ns: ticks_to_ns(cpu_ticks),
         memory_bytes,
+        processes: pids.len() as u64,
+        pids_limit: cgroup.pids_limit,
+        kernel_memory_bytes: cgroup.kernel_memory_bytes,
+        oom_kills: cgroup.oom_kills,
+    }
+}
+
+/// What a pod container's cgroup adds to its /proc sample.
+#[derive(Debug, Default, PartialEq)]
+struct CgroupSample {
+    pids_limit: u64,
+    kernel_memory_bytes: u64,
+    oom_kills: u64,
+}
+
+/// Read `cgroup` (a cgroup2 directory). Every value is 0 when its file is
+/// missing: the container has exited, or runs without a cgroup.
+fn read_cgroup_sample(cgroup: &Path) -> CgroupSample {
+    let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).unwrap_or_default();
+    let keyed = |text: &str, key: &str| {
+        text.lines()
+            .find_map(|line| {
+                line.strip_prefix(key)?
+                    .strip_prefix(' ')?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0)
+    };
+    CgroupSample {
+        // "max" (no limit) does not parse and reports 0
+        pids_limit: read("pids.max").trim().parse().unwrap_or(0),
+        kernel_memory_bytes: keyed(&read("memory.stat"), "kernel"),
+        oom_kills: keyed(&read("memory.events"), "oom_kill"),
     }
 }
 
@@ -970,11 +1033,30 @@ fn write_pod_bundle(
     // /tmp/foo mounts over the default tmpfs at /tmp).
     let read_only = read_only_destinations(&pod.host_spec);
     for (source, destination) in mount_binds {
-        spec.add_bind_mount(
-            &source.to_string_lossy(),
-            destination,
-            read_only.contains(destination.as_str()),
-        );
+        let mode = read_only.get(destination.as_str()).copied();
+        spec.add_bind_mount(&source.to_string_lossy(), destination, mode.is_some());
+        if mode == Some(ReadOnly::Recursive) {
+            continue;
+        }
+        // Read-only on a mount does not reach the mounts below it unless it is
+        // recursive: each keeps what it had on the host, so a writable one
+        // under a read-only volume stays writable (in the guest's copy).
+        let submounts = pod
+            .mounts
+            .iter()
+            .find(|m| &m.destination == destination)
+            .map(|m| m.submounts.as_slice())
+            .unwrap_or_default();
+        for (path, sub_read_only) in submounts {
+            let sub_source = source.join(path);
+            if sub_source.is_dir() {
+                spec.add_bind_mount(
+                    &sub_source.to_string_lossy(),
+                    &format!("{}/{path}", destination.trim_end_matches('/')),
+                    *sub_read_only,
+                );
+            }
+        }
     }
 
     // Preserve synthetic CRI mounts the shim did NOT rewrite to the pod share:
@@ -1134,22 +1216,41 @@ fn materialize_pod_mounts(id: &str, mounts: &[PodMount]) -> Vec<(PathBuf, String
     binds
 }
 
-/// The CRI mount destinations a volumeMount asked to be read-only (`ro` in its
-/// options); the copy is bound read-only there too.
+/// How far a read-only mount reaches.
 #[cfg(target_os = "linux")]
-fn read_only_destinations(host_spec: &serde_json::Value) -> std::collections::HashSet<&str> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOnly {
+    /// The mount itself (`ro`); mounts below it keep their own setting.
+    Shallow,
+    /// The mount and every mount below it (`rro`).
+    Recursive,
+}
+
+/// The CRI mount destinations a volumeMount asked to be read-only (`ro` or
+/// `rro` in its options); the copy is bound read-only there too.
+#[cfg(target_os = "linux")]
+fn read_only_destinations(
+    host_spec: &serde_json::Value,
+) -> std::collections::HashMap<&str, ReadOnly> {
     host_spec
         .get("mounts")
         .and_then(|mounts| mounts.as_array())
         .into_iter()
         .flatten()
-        .filter(|mount| {
-            mount
+        .filter_map(|mount| {
+            let options = mount
                 .get("options")
-                .and_then(|options| options.as_array())
-                .is_some_and(|options| options.iter().any(|option| option.as_str() == Some("ro")))
+                .and_then(|options| options.as_array())?;
+            let has = |name: &str| options.iter().any(|option| option.as_str() == Some(name));
+            let mode = if has("rro") {
+                ReadOnly::Recursive
+            } else if has("ro") {
+                ReadOnly::Shallow
+            } else {
+                return None;
+            };
+            Some((mount.get("destination").and_then(|d| d.as_str())?, mode))
         })
-        .filter_map(|mount| mount.get("destination").and_then(|d| d.as_str()))
         .collect()
 }
 
@@ -1734,14 +1835,66 @@ mod tests {
         let host_spec = serde_json::json!({
             "mounts": [
                 {"destination": "/etc/config", "type": "bind", "options": ["rbind", "ro"]},
+                {"destination": "/mnt", "type": "bind", "options": ["rbind", "rro"]},
                 {"destination": "/data", "type": "bind", "options": ["rbind", "rw"]},
                 {"destination": "/etc/hosts", "type": "bind"},
             ],
         });
         let read_only = read_only_destinations(&host_spec);
-        assert!(read_only.contains("/etc/config"));
-        assert!(!read_only.contains("/data"));
-        assert!(!read_only.contains("/etc/hosts"));
+        assert_eq!(read_only.get("/etc/config"), Some(&ReadOnly::Shallow));
+        assert_eq!(read_only.get("/mnt"), Some(&ReadOnly::Recursive));
+        assert!(!read_only.contains_key("/data"));
+        assert!(!read_only.contains_key("/etc/hosts"));
+    }
+
+    #[test]
+    fn a_mounts_submounts_are_read_and_ones_leaving_the_mount_dropped() {
+        let mount = serde_json::json!({
+            "destination": "/mnt",
+            "smolvmSubmounts": [
+                {"path": "tmpfs", "readOnly": false},
+                {"path": "a/b", "readOnly": true},
+                {"path": "../etc", "readOnly": false},
+                {"path": "/etc", "readOnly": false},
+                {"path": "", "readOnly": false},
+            ],
+        });
+        assert_eq!(
+            parse_submounts(&mount),
+            [("tmpfs".to_string(), false), ("a/b".to_string(), true)]
+        );
+        assert!(parse_submounts(&serde_json::json!({"destination": "/mnt"})).is_empty());
+    }
+
+    #[test]
+    fn a_containers_cgroup_gives_its_task_limit_kernel_memory_and_oom_kills() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pids.max"), "64\n").unwrap();
+        std::fs::write(
+            dir.path().join("memory.stat"),
+            "anon 4096\nkernel 8192\nkernel_stack 16\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("memory.events"),
+            "low 0\noom 3\noom_kill 2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_cgroup_sample(dir.path()),
+            CgroupSample {
+                pids_limit: 64,
+                kernel_memory_bytes: 8192,
+                oom_kills: 2
+            }
+        );
+        // no limit, and a container without a cgroup
+        std::fs::write(dir.path().join("pids.max"), "max\n").unwrap();
+        assert_eq!(read_cgroup_sample(dir.path()).pids_limit, 0);
+        assert_eq!(
+            read_cgroup_sample(&dir.path().join("gone")),
+            CgroupSample::default()
+        );
     }
 
     #[test]

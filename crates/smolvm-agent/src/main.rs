@@ -129,6 +129,7 @@ mod nsfile;
 mod oci;
 mod paths;
 mod pod;
+mod pod_forward;
 mod port_forward;
 mod process;
 #[cfg(unix)]
@@ -2731,6 +2732,13 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
             continue;
         }
 
+        // PodPortForward turns this connection into one relayed TCP
+        // connection; nothing else is read from it afterwards.
+        if let AgentRequest::PodPortForward { port } = request {
+            pod_forward::handle(stream, port)?;
+            return Ok(());
+        }
+
         // Handle Pull with progress streaming
         if let AgentRequest::Pull {
             ref image,
@@ -3329,6 +3337,12 @@ fn handle_request(
         // PodStart streams on the connection; routed in handle_connection.
         AgentRequest::PodStart { .. } => AgentResponse::error(
             "pod start must be handled at connection level",
+            error_codes::INTERNAL_ERROR,
+        ),
+
+        // PodPortForward relays on the connection; routed in handle_connection.
+        AgentRequest::PodPortForward { .. } => AgentResponse::error(
+            "pod port-forward must be handled at connection level",
             error_codes::INTERNAL_ERROR,
         ),
 
