@@ -8512,20 +8512,21 @@ async fn checkpoint_pack_sidecar(
     // the machine's memory and disk layers belong to the pack it booted from,
     // which its repository still holds under its digest.
     let expected = format!("sha256:{}", packed.artifact_sha256);
-    match pull_smolmachine_blob(reference, &expected, identity_token, blob_peers).await {
-        Ok(by_digest) => return Ok(by_digest.path),
-        Err(ApiError::NotFound(_)) => {}
-        Err(e) => return Err(e),
+    if let Some(by_digest) =
+        pull_smolmachine_blob(reference, &expected, identity_token, blob_peers).await?
+    {
+        return Ok(by_digest.path);
     }
-    // The repository does not hold that blob. Say what the reference names
-    // now, which is what the caller can act on.
+    // Not available by digest. The reference is still that pack unless it was
+    // published again; if it was, say what it names now, which is what the
+    // caller can act on.
     let pulled = pull_smolmachine(reference, identity_token, blob_peers).await?;
     if pulled.digest == expected {
         return Ok(pulled.path);
     }
     Err(ApiError::Conflict(format!(
         "{reference} now resolves to {} but this checkpoint was captured with {expected}, \
-         and its repository no longer holds that pack",
+         and that pack could not be fetched from its repository by digest",
         pulled.digest
     )))
 }
@@ -8594,20 +8595,34 @@ fn registry_pull_error(e: smolvm_registry::RegistryError) -> ApiError {
 /// from the repository `registry_ref` names. For a reference whose tag has
 /// moved on since the capture: the pack is still in the repository, only no
 /// longer under that tag.
+/// `None` when it could not be fetched that way, which leaves the caller no
+/// worse off than pulling by reference.
 async fn pull_smolmachine_blob(
     registry_ref: &str,
     digest: &str,
     identity_token: Option<&str>,
     blob_peers: &[String],
-) -> Result<smolvm_registry::PullResult, ApiError> {
+) -> Result<Option<smolvm_registry::PullResult>, ApiError> {
     let (client, parsed) = smolmachine_registry_client(registry_ref, identity_token).await?;
     let cache = smolvm_registry::BlobCache::open_default()
         .map_err(|e| ApiError::internal(format!("blob cache: {}", e)))?;
     let repo = parsed.repository();
     tracing::info!(registry_ref = %registry_ref, repo = %repo, digest = %digest, "pulling .smolmachine by digest");
-    smolvm_registry::pull_blob(&client, &repo, digest, &cache, blob_peers)
-        .await
-        .map_err(registry_pull_error)
+    match smolvm_registry::pull_blob(&client, &repo, digest, &cache, blob_peers).await {
+        Ok(pulled) => Ok(Some(pulled)),
+        // What the registry sent for that digest is not that pack: refuse,
+        // and do not go looking for it under the tag.
+        Err(e @ smolvm_registry::RegistryError::DigestMismatch { .. }) => {
+            Err(registry_pull_error(e))
+        }
+        // The repository does not hold the blob, or this registry does not
+        // answer for blobs the way it answers for the tag (a mirror, a token
+        // scoped to the manifest): the pull by reference decides.
+        Err(error) => {
+            tracing::info!(registry_ref = %registry_ref, digest = %digest, %error, "could not fetch the pack by digest; pulling by reference");
+            Ok(None)
+        }
+    }
 }
 
 /// The registry client a pull of `registry_ref` goes through, with the
