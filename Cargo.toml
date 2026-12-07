@@ -150,6 +150,13 @@ core-foundation = "0.10"
 security-framework = "3.7"
 security-framework-sys = "2.17"
 
+# On ARM64, sha2 0.10 uses the CPU's SHA instructions only with its `asm`
+# feature, and hashes about six times slower without it. Cargo unifies the
+# feature across the build, so every archive, pack, checkpoint and layer hash
+# in the binary gets it. Its assembly does not build for Windows.
+[target.'cfg(all(target_arch = "aarch64", not(windows)))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 # Windows process management (OpenProcess / TerminateProcess / Wait) and
 # DLL-search-path control (SetDllDirectoryW). Used to replace the Unix
 # kill/waitpid/dlopen primitives on the Windows host build. IpHelper reads the

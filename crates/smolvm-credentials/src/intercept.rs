@@ -30,7 +30,7 @@
 //! refused.
 
 use crate::ca::MachineCa;
-use crate::policy::{CredentialPolicy, PLACEHOLDER_PREFIX};
+use crate::policy::{placeholder_shaped, CredentialPolicy, PLACEHOLDER_PREFIX};
 use crate::resolver::{CredentialRequest, CredentialResolver, ResolveError};
 use crate::scrub::{Scrubber, Secret, MAX_FORM_LEN};
 use crate::sni::{peek_client_hello, Peek, MAX_CLIENT_HELLO};
@@ -1089,14 +1089,19 @@ impl State {
             .path_and_query()
             .map(|p| p.as_str().to_string())
             .unwrap_or_else(|| "/".to_string());
-        if target.contains(PLACEHOLDER_PREFIX) {
+        // What counts as a placeholder: one this machine minted, or a token in
+        // the shape every placeholder has (refused below as unknown). Text
+        // that only begins like one is the workload's data.
+        let is_placeholder =
+            |token: &str| live.by_placeholder.contains_key(token) || placeholder_shaped(token);
+        if placeholder_tokens(target.as_bytes()).any(is_placeholder) {
             return Ok(text(
                 StatusCode::FORBIDDEN,
                 "smolvm credentials: placeholders are substituted in request headers only",
             ));
         }
         let mut headers = parts.headers;
-        let substitution = match find_placeholder(&headers) {
+        let substitution = match find_placeholder(&headers, is_placeholder) {
             Ok(found) => found,
             Err(reason) => return Ok(text(StatusCode::FORBIDDEN, reason)),
         };
@@ -1122,7 +1127,7 @@ impl State {
             })
         });
         let body_placeholder = if form_body {
-            match find_body_placeholder(&body) {
+            match find_body_placeholder(&body, is_placeholder) {
                 Ok(found) => found,
                 Err(reason) => return Ok(text(StatusCode::FORBIDDEN, reason)),
             }
@@ -1131,7 +1136,7 @@ impl State {
         };
         if !form_body
             && substitution.is_none()
-            && body_placeholders(&body).any(|placeholder| {
+            && placeholder_tokens(&body).any(|placeholder| {
                 live.by_placeholder
                     .get(placeholder)
                     .and_then(|name| live.policy.binding(name))
@@ -1620,31 +1625,24 @@ where
 /// Returns `Ok(None)` when no header carries one (the request is forwarded as
 /// is), `Ok(Some((header, placeholder)))` for exactly one occurrence, and a
 /// guest-facing reason when placeholders appear more than once or in a
-/// protected header.
+/// protected header. Only tokens `is_placeholder` accepts count.
 fn find_placeholder(
     headers: &header::HeaderMap,
+    is_placeholder: impl Fn(&str) -> bool,
 ) -> std::result::Result<Option<(header::HeaderName, String)>, &'static str> {
     let mut found: Option<(header::HeaderName, String)> = None;
     for (name, value) in headers.iter() {
-        let bytes = value.as_bytes();
-        let Some(start) = find(bytes, PLACEHOLDER_PREFIX.as_bytes()) else {
+        let mut placeholders = placeholder_tokens(value.as_bytes()).filter(|t| is_placeholder(t));
+        let Some(placeholder) = placeholders.next() else {
             continue;
         };
         if PROTECTED_HEADERS.contains(&name.as_str()) {
             return Err("smolvm credentials: placeholders are not substituted in routing or framing headers");
         }
-        let end = start
-            + bytes[start..]
-                .iter()
-                .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
-                .count();
-        if find(&bytes[end..], PLACEHOLDER_PREFIX.as_bytes()).is_some() || found.is_some() {
+        if placeholders.next().is_some() || found.is_some() {
             return Err("smolvm credentials: a request may carry one placeholder");
         }
-        let placeholder = std::str::from_utf8(&bytes[start..end])
-            .map_err(|_| "smolvm credentials: malformed placeholder")?
-            .to_string();
-        found = Some((name.clone(), placeholder));
+        found = Some((name.clone(), placeholder.to_string()));
     }
     Ok(found)
 }
@@ -1661,41 +1659,37 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    find(haystack, needle).is_some()
-}
-
-/// Every placeholder-shaped token in a body, in order.
-fn body_placeholders(body: &[u8]) -> impl Iterator<Item = &str> {
-    let mut rest = body;
+/// Every token that begins with the placeholder prefix, in order: the prefix
+/// and the letters, digits and underscores after it.
+fn placeholder_tokens(bytes: &[u8]) -> impl Iterator<Item = &str> {
+    let mut rest = bytes;
     std::iter::from_fn(move || {
         let start = find(rest, PLACEHOLDER_PREFIX.as_bytes())?;
         let len = rest[start..]
             .iter()
             .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
             .count();
+        // ASCII by construction.
         let token = std::str::from_utf8(&rest[start..start + len]).unwrap_or_default();
         rest = &rest[start + len..];
         Some(token)
     })
 }
 
-/// Find the one literal placeholder in a form body, rejecting repeated tokens
-/// before resolving anything or sending the request upstream.
-fn find_body_placeholder(body: &[u8]) -> std::result::Result<Option<String>, &'static str> {
-    let Some(start) = find(body, PLACEHOLDER_PREFIX.as_bytes()) else {
+/// Find the one placeholder in a form body, rejecting a second before
+/// resolving anything or sending the request upstream. Only tokens
+/// `is_placeholder` accepts count.
+fn find_body_placeholder(
+    body: &[u8],
+    is_placeholder: impl Fn(&str) -> bool,
+) -> std::result::Result<Option<String>, &'static str> {
+    let mut placeholders = placeholder_tokens(body).filter(|t| is_placeholder(t));
+    let Some(placeholder) = placeholders.next() else {
         return Ok(None);
     };
-    let end = start
-        + body[start..]
-            .iter()
-            .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
-            .count();
-    if contains(&body[end..], PLACEHOLDER_PREFIX.as_bytes()) {
+    if placeholders.next().is_some() {
         return Err("smolvm credentials: a request may carry one placeholder");
     }
-    let placeholder = std::str::from_utf8(&body[start..end])
-        .map_err(|_| "smolvm credentials: malformed placeholder")?;
     Ok(Some(placeholder.to_string()))
 }
 
@@ -3182,7 +3176,7 @@ mod tests {
     async fn refuses_unknown_placeholders_and_misplaced_ones() {
         let f = fixture().await;
         let request = format!(
-            "GET /v1/me HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer SMOL_PLACEHOLDER_FORGED_1\r\nConnection: close\r\n\r\n"
+            "GET /v1/me HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer SMOL_PLACEHOLDER_FORGED_0123456789ABCDEF0123456789ABCDEF\r\nConnection: close\r\n\r\n"
         );
         let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
             .await
@@ -3295,7 +3289,7 @@ mod tests {
             (
                 "POST",
                 "application/x-www-form-urlencoded",
-                "SMOL_PLACEHOLDER_FORGED_1",
+                "SMOL_PLACEHOLDER_FORGED_0123456789ABCDEF0123456789ABCDEF",
                 "403",
             ),
         ] {
@@ -3385,34 +3379,68 @@ mod tests {
         }
     }
 
-    /// A form body is still where a placeholder is substituted, so the rules
-    /// for one hold there: a masked prefix or a second placeholder is refused.
+    /// Text that only begins like a placeholder — `gh auth status`'s masked
+    /// token, a truncated copy — is data wherever it appears: the query, a
+    /// header (even a framing one such as `Cookie`), or a form body. The
+    /// request goes out with its own credential and that text as written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_form_body_keeps_the_one_placeholder_rule() {
+    async fn text_that_only_begins_like_a_placeholder_is_data_everywhere() {
         let f = fixture().await;
-        for body in [
-            format!("token=SMOL_PLACEHOLDER_GITHUB_****&x={}", f.placeholder),
-            "token=SMOL_PLACEHOLDER_GITHUB_****".to_string(),
+        let masked = "SMOL_PLACEHOLDER_SVC_****";
+        let truncated = &f.placeholder[..f.placeholder.len() - 4];
+        let body = format!("note=Token:+{masked}&seen={truncated}");
+        let request = format!(
+            "POST /v1/me?q={masked} HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\nX-Note: {truncated}\r\nCookie: last={masked}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            f.placeholder,
+            body.len()
+        );
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(
+            f.upstream.seen.lock().unwrap().clone(),
+            vec![("Bearer real-secret".to_string(), "/v1/me".to_string())]
+        );
+        assert_eq!(f.upstream.bodies.lock().unwrap().clone(), vec![body]);
+    }
+
+    /// A token in the minted shape still counts wherever it appears, known or
+    /// not: a second one in a form body, one in the query, or a forged one in
+    /// a framing header is refused before anything is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_minted_shape_still_counts_as_a_placeholder() {
+        let f = fixture().await;
+        let forged = "SMOL_PLACEHOLDER_GITHUB_0123456789ABCDEF0123456789ABCDEF";
+        for (target, extra, body) in [
+            ("/token", String::new(), format!("token={forged}")),
+            ("/token", String::new(), format!("token={}", f.placeholder)),
+            (&*format!("/token?k={forged}"), String::new(), String::new()),
+            ("/token", format!("Cookie: k={forged}\r\n"), String::new()),
         ] {
             let request = format!(
-                "POST /token HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "POST {target} HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\n{extra}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 f.placeholder,
                 body.len()
             );
             let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
                 .await
                 .unwrap();
-            assert!(response.starts_with("HTTP/1.1 403"), "{body}: {response}");
+            assert!(
+                response.starts_with("HTTP/1.1 403"),
+                "{target} {extra} {body}: {response}"
+            );
         }
         assert!(f.upstream.seen.lock().unwrap().is_empty());
     }
 
     #[test]
     fn form_body_rejects_multiple_placeholders_and_encodes_field_separators() {
-        assert!(
-            find_body_placeholder(b"token=SMOL_PLACEHOLDER_A_1&other=SMOL_PLACEHOLDER_B_2")
-                .is_err()
-        );
+        assert!(find_body_placeholder(
+            b"token=SMOL_PLACEHOLDER_A_1&other=SMOL_PLACEHOLDER_B_2",
+            |_| true
+        )
+        .is_err());
         assert_eq!(form_encode(b"a+b&c=d\n"), "a%2Bb%26c%3Dd%0A");
     }
 
@@ -3668,20 +3696,20 @@ mod tests {
             header::AUTHORIZATION,
             "Bearer SMOL_PLACEHOLDER_A_1".parse().unwrap(),
         );
-        let (name, placeholder) = find_placeholder(&headers).unwrap().unwrap();
+        let (name, placeholder) = find_placeholder(&headers, |_| true).unwrap().unwrap();
         assert_eq!(name, header::AUTHORIZATION);
         assert_eq!(placeholder, "SMOL_PLACEHOLDER_A_1");
 
         headers.insert("x-api-key", "SMOL_PLACEHOLDER_B_2".parse().unwrap());
-        assert!(find_placeholder(&headers).is_err());
+        assert!(find_placeholder(&headers, |_| true).is_err());
 
         let mut headers = header::HeaderMap::new();
         headers.insert(header::HOST, "SMOL_PLACEHOLDER_A_1".parse().unwrap());
-        assert!(find_placeholder(&headers).is_err());
+        assert!(find_placeholder(&headers, |_| true).is_err());
 
         let mut headers = header::HeaderMap::new();
         headers.insert(header::ACCEPT, "application/json".parse().unwrap());
-        assert!(find_placeholder(&headers).unwrap().is_none());
+        assert!(find_placeholder(&headers, |_| true).unwrap().is_none());
     }
 
     #[test]
