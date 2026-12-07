@@ -8507,29 +8507,27 @@ async fn checkpoint_pack_sidecar(
              list it under [machines] to restore from it"
         )));
     }
-    let pulled = pull_smolmachine(reference, identity_token, blob_peers).await?;
+    // By the digest the checkpoint recorded, not by the tag: a tag names
+    // whatever was published last (an image rebuilt under the same name), and
+    // the machine's memory and disk layers belong to the pack it booted from,
+    // which its repository still holds under its digest.
     let expected = format!("sha256:{}", packed.artifact_sha256);
+    match pull_smolmachine_blob(reference, &expected, identity_token, blob_peers).await {
+        Ok(by_digest) => return Ok(by_digest.path),
+        Err(ApiError::NotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
+    // The repository does not hold that blob. Say what the reference names
+    // now, which is what the caller can act on.
+    let pulled = pull_smolmachine(reference, identity_token, blob_peers).await?;
     if pulled.digest == expected {
         return Ok(pulled.path);
     }
-    // The tag was published again since the capture (an image rebuilt under
-    // the same name). The machine's memory and disk layers belong to the pack
-    // it booted from, which its repository still holds under its digest.
-    tracing::info!(
-        reference = %reference,
-        now = %pulled.digest,
-        captured = %expected,
-        "the reference moved since this checkpoint; fetching its pack by digest"
-    );
-    match pull_smolmachine_blob(reference, &expected, identity_token, blob_peers).await {
-        Ok(by_digest) => Ok(by_digest.path),
-        Err(ApiError::NotFound(_)) => Err(ApiError::Conflict(format!(
-            "{reference} now resolves to {} but this checkpoint was captured with {expected}, \
-             and its repository no longer holds that pack",
-            pulled.digest
-        ))),
-        Err(e) => Err(e),
-    }
+    Err(ApiError::Conflict(format!(
+        "{reference} now resolves to {} but this checkpoint was captured with {expected}, \
+         and its repository no longer holds that pack",
+        pulled.digest
+    )))
 }
 
 async fn pull_from_registry(

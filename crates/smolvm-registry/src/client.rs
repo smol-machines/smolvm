@@ -440,22 +440,34 @@ impl RegistryClient {
         Ok(resp.status() == reqwest::StatusCode::OK)
     }
 
-    /// The size of a blob this repository holds, or `None` when it does not
-    /// hold it (or this caller may not read it).
+    /// The size of a blob this repository holds, or `None` when the registry
+    /// says it does not hold it (404). Any other answer is an error: a refused
+    /// credential or a busy registry is not "the blob is gone".
     pub async fn blob_size(&self, repo: &str, digest: &str) -> Result<Option<u64>> {
         validate_digest(digest)?;
         let url = format!("{}/v2/{}/blobs/{}", self.base_url, repo, digest);
         let resp = self
             .send_replayable(self.request(reqwest::Method::HEAD, &url))
             .await?;
-        if resp.status() != reqwest::StatusCode::OK {
-            return Ok(None);
+        match resp.status() {
+            reqwest::StatusCode::OK => {}
+            reqwest::StatusCode::NOT_FOUND => return Ok(None),
+            status => {
+                return Err(RegistryError::ApiError {
+                    status: status.as_u16(),
+                    body: format!("asking whether {repo} holds {digest}"),
+                })
+            }
         }
-        Ok(resp
-            .headers()
+        resp.headers()
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok()))
+            .and_then(|v| v.parse().ok())
+            .map(Some)
+            .ok_or_else(|| RegistryError::ApiError {
+                status: 200,
+                body: format!("the registry did not say how large {digest} is"),
+            })
     }
 
     /// Upload a blob using monolithic upload (POST + PUT).

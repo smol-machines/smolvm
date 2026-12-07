@@ -1090,6 +1090,65 @@ mod tests {
         assert_eq!(std::fs::read(&by_digest.path).unwrap(), old);
     }
 
+    /// What arrives for a digest is checked against it: a body that is not the
+    /// pack is refused and never adopted into the cache.
+    #[tokio::test]
+    async fn a_blob_fetched_by_digest_is_checked_against_it() {
+        use sha2::{Digest, Sha256};
+
+        let data = b"the pack".to_vec();
+        let wrong = b"not that".to_vec();
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&data)));
+
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-length", wrong.len().to_string().as_str()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(wrong))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let client = RegistryClient::new(server.uri());
+        let refused = pull_blob(&client, "myrepo", &digest, &cache, &[]).await;
+        assert!(
+            matches!(refused, Err(RegistryError::DigestMismatch { .. })),
+            "{refused:?}"
+        );
+        assert!(cache.get(&digest).is_none(), "nothing was adopted");
+    }
+
+    /// A registry that cannot answer is not a registry that lacks the blob:
+    /// only a 404 means the repository does not hold it.
+    #[tokio::test]
+    async fn a_registry_that_cannot_answer_is_an_error_not_a_missing_blob() {
+        let digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        for status in [401u16, 403, 429, 503] {
+            let server = MockServer::start().await;
+            Mock::given(method("HEAD"))
+                .and(path(format!("/v2/myrepo/blobs/{digest}")))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+            let client = RegistryClient::new(server.uri());
+            let answer = pull_blob(&client, "myrepo", digest, &cache, &[]).await;
+            assert!(
+                !matches!(answer, Err(RegistryError::BlobNotFound(_)) | Ok(_)),
+                "{status}: {answer:?}"
+            );
+        }
+    }
+
     /// A digest the repository does not hold is reported as missing, and a
     /// copy of that blob cached here from another repository is not handed over.
     #[tokio::test]
