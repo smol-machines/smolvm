@@ -53,6 +53,11 @@ pub struct S3Volume {
 /// Guest support for owned container TCP listener discovery and raw app connections.
 pub const CONTAINER_APP_PORTS_CAPABILITY: &str = "container-app-ports-v1";
 
+/// Key the containerd shim adds to a pod mount in the OCI spec it sends the
+/// guest: the mounts the host had below the mount's source, outermost first,
+/// each `{"path": <relative to the mount>, "readOnly": <bool>}`.
+pub const POD_MOUNT_SUBMOUNTS_KEY: &str = "smolvmSubmounts";
+
 pub mod auto_ports;
 pub mod binary_stream;
 pub mod container_session;
@@ -1250,6 +1255,15 @@ pub enum AgentRequest {
         id: String,
     },
 
+    /// Connect to a TCP port on the pod's loopback (`kubectl port-forward`).
+    /// The agent replies `Ok` once connected, or an error; after `Ok` the
+    /// connection carries only [`tcp_forward`] `DATA` and `EOF` frames, both
+    /// ways, until each side has sent `EOF`.
+    PodPortForward {
+        /// Port in the guest.
+        port: u16,
+    },
+
     /// Remove a pod container's (or exec process's) guest resources after
     /// exit: bundle, cgroup, PTY. Exit status was already streamed by
     /// `PodStart`'s `Exited`.
@@ -1662,6 +1676,7 @@ impl AgentRequest {
             } => format!("PodSignal {{ id: {id}, signal: {signal}, all: {all} }}"),
             AgentRequest::PodPids { id } => format!("PodPids {{ id: {id} }}"),
             AgentRequest::PodStats { id } => format!("PodStats {{ id: {id} }}"),
+            AgentRequest::PodPortForward { port } => format!("PodPortForward {{ port: {port} }}"),
             AgentRequest::PodDelete { id, exec_id } => match exec_id {
                 Some(e) => format!("PodDelete {{ id: {id}, exec: {e} }}"),
                 None => format!("PodDelete {{ id: {id} }}"),
@@ -1851,13 +1866,27 @@ pub enum AgentResponse {
         pids: Vec<u32>,
     },
 
-    /// Resource usage sample for a pod container (`PodStats` reply). Summed over
-    /// the container's process tree read from /proc (no per-container cgroup).
+    /// Resource usage sample for a pod container (`PodStats` reply). CPU time
+    /// and resident memory are summed over the container's process tree read
+    /// from /proc; the rest comes from the container's cgroup when it has one.
     Stats {
         /// Cumulative CPU time of the process tree, in nanoseconds.
         cpu_usage_ns: u64,
         /// Resident memory of the process tree, in bytes.
         memory_bytes: u64,
+        /// Processes in the container.
+        #[serde(default)]
+        processes: u64,
+        /// Most tasks the container may hold (its cgroup's `pids.max`); 0 when
+        /// it has no limit.
+        #[serde(default)]
+        pids_limit: u64,
+        /// Kernel memory charged to the container, in bytes.
+        #[serde(default)]
+        kernel_memory_bytes: u64,
+        /// Times the kernel killed a process of the container for memory.
+        #[serde(default)]
+        oom_kills: u64,
     },
 
     /// Streaming binary-data chunk.

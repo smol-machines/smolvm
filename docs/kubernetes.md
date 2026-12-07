@@ -69,6 +69,46 @@ smolvm egress policy runs on the pod network, so a machine with one
 (`--allow-cidr`, `--allow-host`, `--deny-cidr`, `--block-private`) is refused
 there rather than started without it: use a Kubernetes NetworkPolicy.
 
+## Volumes
+
+A volume (`hostPath`, `emptyDir`, `configMap`, `secret`, projected) is copied
+into the VM when a container that mounts it starts, and the container mounts
+its copy. What the container writes stays in the VM: the node does not see it,
+and neither does another container of the pod, which has a copy of its own. A
+change on the node after the container started, such as an updated ConfigMap,
+does not reach the container.
+
+A `readOnly` volume mount is read-only in the container. As under runc, that
+does not reach a filesystem the node has mounted below the volume's path: it
+stays as writable as it is on the node (in the copy). `recursiveReadOnly` is
+not offered to the kubelet for this runtime class.
+
+## Pod metrics
+
+Container stats and the CRI pod metrics (`crictl metricsp`, the kubelet's
+`/metrics/cadvisor` when it reads them from the runtime) are sampled inside the
+VM: CPU time and resident memory over the container's processes, and its
+process count, task limit, kernel memory and OOM kills from its cgroup in the
+guest. CPU throttling and swap always read 0: the guest sets no CPU quota on a
+container (the VM's CPU count holds the pod's limit) and has no swap. Network
+counters are the pod interface's, read on the node. Disk I/O is not reported,
+and the file-descriptor and socket counts read 0: containerd counts those in
+the node's `/proc`, where the guest's processes do not appear.
+
+## Port forwarding
+
+`kubectl port-forward` reaches a port on the loopback inside the VM, where the
+pod's containers listen, including a server bound to `127.0.0.1` only.
+containerd serves a port-forward by connecting to `localhost` in the pod's
+network namespace, so the shim keeps a listener there, redirects every loopback
+TCP connection made in that namespace to it, and carries each one through the
+guest agent. The redirect is one rule set with `nft`, or `iptables` on a node
+without it; a node with neither runs pods, and a port-forward to them fails. A
+pod holds at most 128 forwarded connections at once.
+
+A `hostPort` is the CNI's work, as for any runtime: the network's plugin chain
+needs `portmap`.
+
 ## Shim child-process ownership
 
 The embedded engine waits for foreground helpers such as `cp`, `chmod` and

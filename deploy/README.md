@@ -6,17 +6,15 @@ get hardware-level isolation instead of a shared kernel.
 
 ## Conformance status
 
-`critest` (cri-tools v1.31.1) on the reference node: **82 Passed / 7 Failed /
-24 Skipped** of 113 — at or above the runc baseline (79 passed) on the same host.
+`critest` (cri-tools v1.37.0) on containerd 2.4.3, with a bridge CNI network
+that has the `portmap` plugin: **98 Passed / 6 Failed / 38 Skipped** of 142.
 
-The 7 remaining failures are the boundary of *any* VM-based runtime and fail for
-Kata / Firecracker / gVisor too:
+The 6 failures are tests a runtime with its own kernel does not pass:
 
 | failing test(s) | why a microVM can't pass it |
 | --- | --- |
-| `portforward` ×2 | containerd's portforward dials `127.0.0.1` in the pod netns; the workload listens inside the VM at the pod IP. Needs a sandbox-controller portforward path (planned). |
-| `HostNetwork`, `HostIpc` | a microVM has its own kernel — it cannot share the host's network / IPC namespace. |
-| mount propagation `rprivate` / `rshared` / `rslave` | bidirectional mount propagation across the VM boundary is not possible with a separate guest kernel. |
+| `HostNetwork`, `HostIpc`, `portforward in host network` | a microVM has its own kernel — it cannot share the host's network / IPC namespace. |
+| mount propagation `rprivate` / `rshared` / `rslave` | a volume is copied into the VM, so a mount made on one side after the container started is not seen on the other. |
 
 These are intentional isolation trade-offs, not defects.
 
