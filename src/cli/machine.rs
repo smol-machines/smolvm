@@ -3113,6 +3113,59 @@ mod tests {
     }
 
     #[test]
+    fn create_accepts_from_machine_and_rejects_conflicting_sources() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Harness {
+            #[command(subcommand)]
+            cmd: super::MachineCmd,
+        }
+        let parse = |argv: &[&str]| Harness::try_parse_from(argv).map(|h| h.cmd);
+
+        let Ok(super::MachineCmd::Create(cmd)) = parse(&[
+            "machine",
+            "create",
+            "--name",
+            "child",
+            "--from-machine",
+            "base",
+            "--net",
+            "-e",
+            "FOO=bar",
+        ]) else {
+            panic!("--from-machine should parse");
+        };
+        assert_eq!(cmd.name.as_deref(), Some("child"));
+        assert_eq!(cmd.from_machine.as_deref(), Some("base"));
+        assert!(cmd.net);
+        assert_eq!(cmd.env, vec!["FOO=bar"]);
+
+        assert!(parse(&[
+            "machine",
+            "create",
+            "--name",
+            "child",
+            "--from-machine",
+            "base",
+            "--image",
+            "alpine",
+        ])
+        .is_err());
+
+        assert!(parse(&[
+            "machine",
+            "create",
+            "--name",
+            "child",
+            "--from-machine",
+            "base",
+            "--from",
+            "/tmp/x.smolmachine",
+        ])
+        .is_err());
+    }
+
+    #[test]
     fn every_udp_allow_and_plain_deny_round_trips_through_its_create_flag() {
         for spec in [
             "10.0.0.0/8",
@@ -6081,8 +6134,15 @@ pub struct CreateCmd {
     /// artifact supplies the defaults (a pack) or fixed state (a live
     /// checkpoint); flags and a Smolfile override the defaults, and a setting
     /// a checkpoint fixes is refused by name.
-    #[arg(long, value_name = "PATH", conflicts_with = "image")]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["image", "from_machine"])]
     pub from: Option<PathBuf>,
+
+    /// Clone a stopped machine's storage and overlay disks as a copy-on-write
+    /// base. Only the disks (and image identity/overlay owner) are inherited;
+    /// env, secrets, mounts, ports, labels, and network settings come fresh
+    /// from this command's flags.
+    #[arg(long = "from-machine", value_name = "MACHINE", conflicts_with_all = ["image", "from", "storage_volume"])]
+    pub from_machine: Option<String>,
 
     /// Read a machine spec (JSON) from stdin, as the embedded runtime hands
     /// one over; flags given alongside apply on top.
@@ -6225,6 +6285,45 @@ impl CreateCmd {
             return self.run_from_smolmachine(sidecar_path, spec, caller);
         }
 
+        // --from-machine: clone a stopped machine's disks as an independent
+        // copy-on-write base, applying only this command's own create flags.
+        let from_machine_source = if let Some(ref source_name) = self.from_machine {
+            if image.is_some() {
+                return Err(smolvm::Error::config(
+                    "create machine",
+                    "the Smolfile names an image, but --from-machine already supplies the \
+                     machine's disks; remove one of them",
+                ));
+            }
+            let db = smolvm::db::SmolvmDb::open()?;
+            let source_record = db.get_vm(source_name)?.ok_or_else(|| {
+                smolvm::Error::config(
+                    "create machine",
+                    format!("source machine '{source_name}' does not exist"),
+                )
+            })?;
+            if source_record.is_process_alive() {
+                return Err(smolvm::Error::agent_conflict(
+                    "create machine",
+                    format!(
+                        "source machine '{source_name}' is running; stop it first before cloning its disks"
+                    ),
+                ));
+            }
+            if source_record.source_smolmachine.is_some() {
+                return Err(smolvm::Error::config(
+                    "create machine",
+                    format!(
+                        "source machine '{source_name}' mounts layers from a .smolmachine pack; \
+                         create from that pack with --from instead"
+                    ),
+                ));
+            }
+            Some((source_name.clone(), source_record))
+        } else {
+            None
+        };
+
         // A registry --image can name a smolmachine PACK artifact (e.g.
         // registry.smolmachines.com/library/alpine), whose single "layer" is a
         // full .smolmachine sidecar — not an OCI filesystem layer the in-guest
@@ -6256,8 +6355,13 @@ impl CreateCmd {
             }
             None => None,
         };
+        let effective_image = if let Some((_, ref source_record)) = from_machine_source {
+            source_record.image.clone()
+        } else {
+            image
+        };
         let resolved = smolvm::machine_spec::resolve(
-            smolvm::machine_spec::SpecSource::from_image(image.as_deref()),
+            smolvm::machine_spec::SpecSource::from_image(effective_image.as_deref()),
             spec,
             caller,
         )?;
@@ -6265,8 +6369,22 @@ impl CreateCmd {
             .name
             .clone()
             .unwrap_or_else(smolvm::util::generate_machine_name);
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut record = resolved.to_record(&name)?;
+        if let Some((_, ref source_record)) = from_machine_source {
+            // Preserve the cloned disk's image metadata and overlay owner so
+            // `machine start` and `machine exec` address the container overlay
+            // already present on the cloned storage disk without re-pulling.
+            record.image_origin = source_record.image_origin.clone();
+            record.image_origin_digest = source_record.image_origin_digest.clone();
+            if record.oci_platform.is_none() {
+                record.oci_platform = source_record.oci_platform.clone();
+            }
+            if source_record.image.is_some() {
+                record.disk_overlay_owner =
+                    Some(smolvm::workload::record_overlay_owner(source_record));
+            }
+            record.init_completed = source_record.init_completed;
+        }
         vm_common::warn_record_hosts_blocked_by_private_floor(&record);
         // A disk on a volume can be waiting on the store for a block. With the
         // synchronous engine every other request to that disk waits behind it;
@@ -6352,6 +6470,19 @@ impl CreateCmd {
             smolvm::mighty_volume::ensure_daemon(&mount.volume.daemon_dir)?;
         }
         let reservation = vm_common::CreateVmReservation::reserve(&name)?;
+        if let Some((ref source_name, _)) = from_machine_source {
+            let source_dir = smolvm::agent::vm_data_dir(source_name);
+            let dest_dir = smolvm::agent::vm_data_dir(&name);
+            if let Err(error) = smolvm::storage::clone_machine_disks(
+                &source_dir,
+                &dest_dir,
+                record.storage_gb,
+                record.overlay_gb,
+            ) {
+                let _ = std::fs::remove_dir_all(&dest_dir);
+                return Err(error);
+            }
+        }
         // Written before the machine is published, so its first launch already
         // finds its volumes.
         #[cfg(unix)]
@@ -6472,6 +6603,7 @@ impl CreateCmd {
             spec_stdin,
             // The source.
             from: _,
+            from_machine: _,
             at: _,
             command,
         } = self;
