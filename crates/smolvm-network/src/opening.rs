@@ -105,9 +105,8 @@ fn classify_http(bytes: &[u8]) -> Option<Opening> {
         let partial = HTTP_METHODS.iter().any(|method| method.starts_with(bytes));
         return if partial { None } else { Some(Opening::Other) };
     }
-    // Search for the repeated line breaks
-    let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-        // If the line breaks are not found, either the headers are incomplete
+    let Some(end) = head_end(bytes) else {
+        // If the blank line is not found, either the headers are incomplete
         // or this is not an HTTP/1 request.
         return if bytes.len() >= MAX_HTTP_HEAD {
             Some(Opening::Other)
@@ -121,14 +120,29 @@ fn classify_http(bytes: &[u8]) -> Option<Opening> {
     Some(http_host(&bytes[..end]).map_or(Opening::Other, Opening::HttpHost))
 }
 
-/// The `Host` of a request head (request line and headers, without the final
+/// Where a request head ends: at its first blank line, whether lines end in
+/// `\r\n` or, as lenient servers accept, a bare `\n`.
+fn head_end(bytes: &[u8]) -> Option<usize> {
+    let mut line_start = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' {
+            if matches!(&bytes[line_start..i], b"" | b"\r") {
+                return Some(line_start);
+            }
+            line_start = i + 1;
+        }
+    }
+    None
+}
+
+/// The `Host` of a request head (request line and headers, up to the final
 /// blank line), when the request names exactly one. Anything a server and a
 /// filter could read differently is refused rather than guessed at: a repeated
 /// `Host`, an absolute-form target (servers prefer the URI's host), or a
 /// request head that is not UTF-8.
 fn http_host(head: &[u8]) -> Option<String> {
     let head = std::str::from_utf8(head).ok()?;
-    let mut lines = head.split("\r\n");
+    let mut lines = head.lines();
     let target = lines.next()?.split(' ').nth(1)?;
     if target.contains("://") {
         return None;
@@ -313,6 +327,20 @@ mod tests {
         assert_eq!(classify(b"POS"), None);
         assert_eq!(classify(b"GET / HTTP/1.1\r\nHost: a.test\r\n"), None);
         assert_eq!(classify(b"GETX / HTTP/1.1\r\n\r\n"), Some(Opening::Other));
+        // Lines may end in a bare LF; a body after the head is not read.
+        let host = Some(Opening::HttpHost("a.test".into()));
+        for head in [
+            &b"GET / HTTP/1.1\nHost: a.test\n\n"[..],
+            b"GET / HTTP/1.1\r\nHost: a.test\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.test\r\n\r\nx\ny",
+        ] {
+            assert_eq!(classify(head), host, "{head:?}");
+        }
+        assert_eq!(classify(b"GET / HTTP/1.1\nHost: a.test\n"), None);
+        assert_eq!(
+            classify(b"GET / HTTP/1.1\nHost: a.test\nHost: b.test\n\n"),
+            Some(Opening::Other)
+        );
         assert_eq!(classify(b"SSH-2.0-OpenSSH_9.6\r\n"), Some(Opening::Other));
         let mut long = b"GET / HTTP/1.1\r\nX: ".to_vec();
         long.resize(MAX_OPENING_BYTES, b'a');
