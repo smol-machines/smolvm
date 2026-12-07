@@ -178,7 +178,7 @@ impl HostMount {
     ) -> Result<Self> {
         let mut mount = Self {
             source: source.into(),
-            target: target.into(),
+            target: Self::plain_target(target.into())?,
             read_only,
             staged: false,
             recorded_ownership: false,
@@ -434,6 +434,31 @@ impl HostMount {
         Ok(())
     }
 
+    /// The guest path in one spelling — `/home/me/.config/` and
+    /// `/home/me//.config` become `/home/me/.config` — since the guest compares
+    /// mount paths with the kernel's, which has exactly one. Guest paths are
+    /// Linux paths whatever the host is, so this reads `/`-separated text. A
+    /// path that is not absolute is left for validation to refuse.
+    fn plain_target(target: PathBuf) -> Result<PathBuf> {
+        let Some(text) = target.to_str().filter(|t| t.starts_with('/')) else {
+            return Ok(target);
+        };
+        let mut segments = Vec::new();
+        for segment in text.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    return Err(Error::mount(
+                        "validate guest path",
+                        format!("target path on guest may not contain '..': {text}"),
+                    ))
+                }
+                segment => segments.push(segment),
+            }
+        }
+        Ok(PathBuf::from(format!("/{}", segments.join("/"))))
+    }
+
     fn target_is_below_host(target: &Path) -> bool {
         use std::path::Component;
 
@@ -672,6 +697,32 @@ mod tests {
                 source.canonicalize().unwrap().display().to_string(),
                 "/workspace".into()
             )]
+        );
+    }
+
+    #[test]
+    fn a_guest_path_is_kept_in_one_spelling() {
+        let dir = std::env::temp_dir().join("smolvm_plain_target");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = |guest: &str| HostMount::new(&dir, guest, false).map(|m| m.target);
+        for (guest, plain) in [
+            ("/home/me/.config/", "/home/me/.config"),
+            ("/home/me//.config", "/home/me/.config"),
+            ("/home/me/./my files/", "/home/me/my files"),
+            ("/data", "/data"),
+        ] {
+            assert_eq!(target(guest).unwrap(), PathBuf::from(plain), "{guest}");
+        }
+        assert!(target("/home/me/../etc")
+            .unwrap_err()
+            .to_string()
+            .contains("may not contain '..'"));
+        let d = dir.display();
+        assert!(
+            HostMount::parse(&[format!("{d}:/data/"), format!("{d}:/data")])
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate mount target")
         );
     }
 

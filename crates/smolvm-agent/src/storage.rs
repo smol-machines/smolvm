@@ -595,6 +595,21 @@ pub fn boot_volume_mounts_failed() -> bool {
     BOOT_VOLUME_MOUNTS_FAILED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// A guest path in one spelling: no empty or `.` segments and no trailing
+/// slash, as /proc/mounts and every path comparison expect. A `..` segment is
+/// kept, for the mount's own validation to refuse.
+fn plain_guest_path(path: &str) -> String {
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    if path.starts_with('/') {
+        format!("/{}", segments.join("/"))
+    } else {
+        segments.join("/")
+    }
+}
+
 /// Initialize volume mounts at boot by reading SMOLVM_MOUNT_* env vars.
 ///
 /// The host launcher sets:
@@ -644,7 +659,10 @@ pub fn init_volume_mounts() -> &'static [(String, String, bool)] {
                 continue;
             }
             let tag = parts[0].to_string();
-            let guest_path = parts[1].to_string();
+            // A machine saved before the host cleaned its guest paths can
+            // still say `/home/me/.config/`; every path the agent compares
+            // is in one spelling from here on.
+            let guest_path = plain_guest_path(parts[1]);
             let read_only = parts[2] == "ro";
 
             info!(tag = %tag, guest_path = %guest_path, read_only, staged, "boot volume mount");
@@ -669,7 +687,10 @@ pub fn init_volume_mounts() -> &'static [(String, String, bool)] {
             mounts.push(cache);
         }
         for volume in mount_disk_volumes() {
-            if mounts.iter().any(|(_, target, _)| target == &volume.1) {
+            if mounts
+                .iter()
+                .any(|(_, target, _)| Path::new(target) == Path::new(&volume.1))
+            {
                 warn!(target = %volume.1, "disk volume shadowed by a mount at the same path");
                 continue;
             }
@@ -5874,7 +5895,10 @@ where
 pub fn merged_with_boot_mounts(mounts: &[(String, String, bool)]) -> Vec<(String, String, bool)> {
     let mut v = init_volume_mounts().to_vec();
     for mount in mounts {
-        if !v.iter().any(|(_, target, _)| target == &mount.1) {
+        if !v
+            .iter()
+            .any(|(_, target, _)| Path::new(target) == Path::new(&mount.1))
+        {
             v.push(mount.clone());
         }
     }
@@ -7397,6 +7421,20 @@ fn dir_size(path: &Path) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_boot_mount_path_is_read_in_one_spelling() {
+        for (given, plain) in [
+            ("/home/ubuntu/.config/", "/home/ubuntu/.config"),
+            ("/home/ubuntu//.config", "/home/ubuntu/.config"),
+            ("/home/me/./my files/", "/home/me/my files"),
+            ("/data", "/data"),
+            ("/", "/"),
+            ("/a/../b", "/a/../b"),
+        ] {
+            assert_eq!(super::plain_guest_path(given), plain, "{given}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn mounts_bind_parents_before_their_nested_mounts() {
