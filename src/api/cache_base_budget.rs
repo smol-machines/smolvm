@@ -10,11 +10,13 @@
 //! the last [`RECENT_USE_GRACE`] are never removed; a removed base that is
 //! needed again is fetched from its source.
 //!
-//! The same check also runs on a timer ([`run`]). Bases share their disk with
-//! machines' own disks and with branch copies, and those grow with no fetch or
-//! publish to prompt a check: on 2026-12-07 two workers ran out of space with
-//! terabytes of idle bases on them, because nothing had fetched a base in the
-//! hour their branches filled the disk.
+//! Bases share their disk with machines' own disks and with branch copies, and
+//! those grow with no fetch or publish to prompt a check: on 2026-12-07 two
+//! workers ran out of space with terabytes of idle bases on them, because
+//! nothing had fetched a base in the hour their branches filled the disk. So
+//! whatever is about to write to the disk (a create, a branch, a restore)
+//! first asks for the reserve ([`defend_reserve`]), which costs one `statvfs`
+//! while the reserve is there and removes idle bases when it is not.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -50,33 +52,6 @@ impl Budget {
                 .or(capacity.map(|c| c / DEFAULT_BUDGET_DIVISOR))
                 .unwrap_or(u64::MAX),
             reserve_bytes: capacity.map_or(0, |c| c / RESERVE_DIVISOR),
-        }
-    }
-}
-
-/// How often the bases are checked against the budget with no fetch or publish
-/// to prompt it. A burst of branches fills hundreds of GiB in a few minutes, so
-/// the reserve has to be defended that often; a pass that finds room costs one
-/// `statvfs` and a directory listing.
-const ROOM_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Keep the bases within their budget, and the filesystem's reserve free, while
-/// the server runs: the reserve is taken by whatever grows on the disk, not
-/// only by bases.
-pub async fn run(
-    state: std::sync::Arc<ApiState>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) {
-    let mut ticker = tokio::time::interval(ROOM_CHECK_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => make_room(&state).await,
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-            }
         }
     }
 }
@@ -209,6 +184,24 @@ pub(crate) fn attached_bases(
         .collect())
 }
 
+/// Before an operation that writes to the bases' disk: when the filesystem's
+/// reserve is gone, give idle bases' space back ([`make_room`]). The bases'
+/// own budget is not looked at here; a fetch or publish keeps that.
+pub(crate) async fn defend_reserve(state: &ApiState) {
+    let Ok(dir) = state.cache_disk_dir() else {
+        return;
+    };
+    let short = tokio::task::spawn_blocking(move || {
+        filesystem_space(&dir)
+            .is_some_and(|(capacity, available)| available < capacity / RESERVE_DIVISOR)
+    })
+    .await
+    .unwrap_or(false);
+    if short {
+        make_room(state).await;
+    }
+}
+
 /// Remove least recently used bases until the cache disk directory fits its
 /// budget. Best-effort: a failure here never fails the fetch or publish that
 /// asked for room.
@@ -234,6 +227,7 @@ pub(crate) async fn make_room(state: &ApiState) {
         let chosen = choose_evictions(&bases, available, budget, SystemTime::now(), |name| {
             attached.contains_key(std::ffi::OsStr::new(name))
         });
+        let mut removed = (0usize, 0u64);
         for name in chosen {
             // A base being fetched stays; the fetch lock is held for the whole download.
             let lock = crate::api::handlers::machines::cache_base_fetch_lock(&name);
@@ -242,16 +236,29 @@ pub(crate) async fn make_room(state: &ApiState) {
             };
             let base = bases.iter().find(|b| b.name == name);
             match crate::data::disk::remove_base(&dir.join(&name)) {
-                Ok(()) => tracing::info!(
+                Ok(()) => {
+                    removed.0 += 1;
+                    removed.1 += base.map_or(0, |b| b.bytes);
+                    tracing::info!(
                     base = %name,
                     bytes = base.map_or(0, |b| b.bytes),
                     idle_s = base
                         .and_then(|b| SystemTime::now().duration_since(b.last_used).ok())
                         .map_or(0, |d| d.as_secs()),
                     "removed a least recently used cache base to stay within budget"
-                ),
+                    )
+                }
                 Err(e) => tracing::warn!(base = %name, error = %e, "could not remove a cache base"),
             }
+        }
+        if removed.0 > 0 {
+            tracing::info!(
+                bases = removed.0,
+                bytes = removed.1,
+                available_before = available,
+                capacity,
+                "made room among the cache bases"
+            );
         }
     })
     .await;
