@@ -157,9 +157,32 @@ async fn pull_unrecorded(
             ))
         })?;
 
-    let digest = &layer.digest;
-    let size = layer.size;
+    fetch_layer(
+        client,
+        repo,
+        &layer.digest,
+        layer.size,
+        output,
+        cache,
+        blob_peers,
+        on_progress,
+    )
+    .await
+}
 
+/// Fetch the `.smolmachine` blob `digest` of `size` bytes that `repo` holds:
+/// from this host's cache, then a peer, then the registry.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_layer(
+    client: &RegistryClient,
+    repo: &str,
+    digest: &str,
+    size: u64,
+    output: Option<&Path>,
+    cache: &BlobCache,
+    blob_peers: &[String],
+    on_progress: &mut (dyn FnMut(u64, u64) + Send),
+) -> Result<PullResult> {
     // Validate the digest format BEFORE it is used to build any cache filesystem
     // path. `BlobCache::blob_path` only does `digest.replace(':', "_")`, leaving
     // `/` and `..` intact, so an attacker-controlled manifest digest could
@@ -190,7 +213,7 @@ async fn pull_unrecorded(
 
         return Ok(PullResult {
             path: output.map(PathBuf::from).unwrap_or(cached_path),
-            digest: digest.clone(),
+            digest: digest.to_string(),
             size,
             cached: true,
         });
@@ -240,6 +263,37 @@ async fn pull_unrecorded(
     tracing::info!(digest = %digest, size = result.size, "pull complete");
 
     Ok(result)
+}
+
+/// Fetch a `.smolmachine` by the digest of its blob, for a caller that knows
+/// exactly which pack it needs (a checkpoint records the one its machine
+/// booted from). A tag names whatever was published last, so it cannot do
+/// this once the tag has moved; the blob stays in its repository under its
+/// digest. The registry is asked first whether `repo` holds the blob for this
+/// caller, so a digest alone never opens another repository's cached pack.
+pub async fn pull_blob(
+    client: &RegistryClient,
+    repo: &str,
+    digest: &str,
+    cache: &BlobCache,
+    blob_peers: &[String],
+) -> Result<PullResult> {
+    crate::client::validate_digest(digest)?;
+    let size = client
+        .blob_size(repo, digest)
+        .await?
+        .ok_or_else(|| RegistryError::BlobNotFound(digest.to_string()))?;
+    fetch_layer(
+        client,
+        repo,
+        digest,
+        size,
+        None,
+        cache,
+        blob_peers,
+        &mut |_, _| {},
+    )
+    .await
 }
 
 /// Whether `repo` on this registry is known to hold `digest`: it delivered
@@ -982,6 +1036,102 @@ mod tests {
             "blob must be adopted into cache"
         );
         // MockServer drop asserts the blob endpoint's expect(1) was satisfied.
+    }
+
+    /// A pack whose tag has moved on is still fetched by the digest of its blob:
+    /// the tag now names another pack, and the repository holds both.
+    #[tokio::test]
+    async fn a_pack_is_fetched_by_its_blob_digest_after_its_tag_moved() {
+        use sha2::{Digest, Sha256};
+
+        let old = b"the pack a checkpoint was captured with".to_vec();
+        let new = b"the pack published under the same tag later".to_vec();
+        let old_digest = format!("sha256:{}", hex::encode(Sha256::digest(&old)));
+        let new_digest = format!("sha256:{}", hex::encode(Sha256::digest(&new)));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/myrepo/manifests/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                serde_json::to_vec(&manifest_for(&new_digest, new.len())).unwrap(),
+                MANIFEST_MEDIA_TYPE,
+            ))
+            .mount(&server)
+            .await;
+        for (digest, data) in [(&old_digest, &old), (&new_digest, &new)] {
+            Mock::given(method("HEAD"))
+                .and(path(format!("/v2/myrepo/blobs/{digest}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-length", data.len().to_string().as_str()),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/myrepo/blobs/{digest}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(data.clone()))
+                .mount(&server)
+                .await;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let client = RegistryClient::new(server.uri());
+
+        let by_tag = pull(&client, "myrepo", "latest", None, &cache, &[])
+            .await
+            .unwrap();
+        assert_eq!(by_tag.digest, new_digest, "the tag names the newer pack");
+
+        let by_digest = pull_blob(&client, "myrepo", &old_digest, &cache, &[])
+            .await
+            .expect("the older pack is still in the repository");
+        assert_eq!(by_digest.digest, old_digest);
+        assert_eq!(std::fs::read(&by_digest.path).unwrap(), old);
+    }
+
+    /// A digest the repository does not hold is reported as missing, and a
+    /// copy of that blob cached here from another repository is not handed over.
+    #[tokio::test]
+    async fn a_blob_its_repository_does_not_hold_is_not_served_from_the_cache() {
+        use sha2::{Digest, Sha256};
+
+        let data = b"another repository's pack".to_vec();
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&data)));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/theirs/manifests/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                serde_json::to_vec(&manifest_for(&digest, data.len())).unwrap(),
+                MANIFEST_MEDIA_TYPE,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/theirs/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(data.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path(format!("/v2/mine/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let client = RegistryClient::new(server.uri()).vouching_for_blobs();
+        pull(&client, "theirs", "latest", None, &cache, &[])
+            .await
+            .unwrap();
+        assert!(cache.get(&digest).is_some(), "the blob is cached here");
+
+        let refused = pull_blob(&client, "mine", &digest, &cache, &[]).await;
+        assert!(
+            matches!(refused, Err(RegistryError::BlobNotFound(_))),
+            "{refused:?}"
+        );
     }
 
     /// A second pull of the same repo by digest is served from the cache without
