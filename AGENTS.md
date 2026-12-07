@@ -291,7 +291,8 @@ denial naming the server. It fails closed: a connection that names no host
 (SSH, a ClientHello with no SNI) is refused too. An `--allow-cidr` entry is not
 an exemption, because `--allow-host` stores the addresses it resolves a host to
 that way; a TCP allow rule is (`--allow-private` adds one), as is smolvm's own
-host service. It needs `--allow-host` or `--allow-host-pattern` and is refused
+host service. A datagram names no host, so UDP to the allow list is dropped
+(HTTP/3 falls back to TCP) unless an `--allow-udp` rule admits it. It needs `--allow-host` or `--allow-host-pattern` and is refused
 without one. The Smolfile form is `[network] enforce_sni = true`. It cannot see
 inside TLS (Encrypted Client Hello, or another `Host` sent inside the encrypted
 stream), and it checks only the first request on a plain HTTP connection.

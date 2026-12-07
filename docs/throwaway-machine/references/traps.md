@@ -110,6 +110,13 @@ a host to as allow-cidr entries, and an entry the owner wrote cannot be told apa
 A TCP allow rule is exempt (`--allow-private` adds one, and over the API they are `egressRules`), and
 so is smolvm's own host service. The CLI has no flag for a TCP allow rule.
 
+**UDP to an allowed address is dropped, not checked.** A datagram names no host, and a QUIC server
+name is encrypted, so the flag drops every UDP flow to the allow list (NTP and WireGuard as well as
+HTTP/3) unless an `--allow-udp` rule admits it, and an `--allow-udp` range admits everything it
+covers. A client that falls back to TCP, as curl `--http3` and browsers do, then meets the name
+check; one that insists on QUIC fails. The drop is silent and `machine egress-events` lists it as
+`sendto <ip>:<port>`.
+
 **What it cannot see:**
 
 - Inside TLS. With Encrypted Client Hello the server name is hidden, and a request whose SNI names

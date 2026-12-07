@@ -157,7 +157,9 @@ are not decoration: `references/traps.md` covers what fails without them.
 It fails closed, so a connection that names no host (SSH, a ClientHello with no SNI) is refused too,
 and an `--allow-cidr` entry is not an exemption, because `--allow-host` stores the addresses it
 resolves a host to as allow-cidr entries. A flow a TCP egress rule admits is exempt, which is how
-`--allow-private` re-opens a range, as is smolvm's own host service. The flag needs `--allow-host`
+`--allow-private` re-opens a range, as is smolvm's own host service. UDP carries no name a relay can
+read (a QUIC server name is encrypted), so with the flag UDP to the allow list is dropped unless an
+`--allow-udp` rule admits it, and HTTP/3 clients fall back to TCP. The flag needs `--allow-host`
 or `--allow-host-pattern` and is refused without one. In a Smolfile it is `[network] enforce_sni =
 true`. `machine run --from` does not take it. What it cannot see is in `references/traps.md`.
 

@@ -1073,16 +1073,36 @@ impl EgressPolicy {
             .is_some_and(|list| list.rules().hostname_allowed(name))
     }
 
-    /// Whether an egress rule allows or redirects TCP to `ip` on `port`
-    /// (`--allow-private` re-opens a range with an allow rule). A rule names
-    /// an address, not a name, so name enforcement leaves such a flow alone.
-    /// A static allow-cidr entry is deliberately not counted: `--allow-host`
-    /// stores the addresses it resolves a host to that way.
-    pub fn admitted_by_rule(&self, ip: IpAddr, port: Option<u16>) -> bool {
+    /// Whether an egress rule allows or redirects `transport` to `ip` on
+    /// `port` (`--allow-private` and `--allow-udp` open a range with an allow
+    /// rule). A rule names an address, not a name, so name enforcement leaves
+    /// such a flow alone. A static allow-cidr entry is deliberately not
+    /// counted: `--allow-host` stores the addresses it resolves a host to that
+    /// way.
+    pub fn admitted_by_rule(
+        &self,
+        transport: FlowTransport,
+        ip: IpAddr,
+        port: Option<u16>,
+    ) -> bool {
         matches!(
-            self.rule_action(FlowTransport::Tcp, ip, port),
+            self.rule_action(transport, ip, port),
             Some(RuleAction::Allow | RuleAction::Redirect)
         )
+    }
+
+    /// Whether name enforcement refuses a UDP datagram to `destination`.
+    /// Nothing in a datagram names a host the way a TLS server name does (a
+    /// QUIC server name is encrypted), so no UDP flow to the allow list is
+    /// held to a name: it is refused unless an egress rule admits it, which
+    /// makes HTTP/3 clients fall back to TCP.
+    pub fn refuses_udp_unnamed(&self, destination: std::net::SocketAddr) -> bool {
+        self.enforces_sni()
+            && !self.admitted_by_rule(
+                FlowTransport::Udp,
+                destination.ip(),
+                Some(destination.port()),
+            )
     }
 
     /// Whether name enforcement refuses a connection to `destination` that
@@ -1093,7 +1113,12 @@ impl EgressPolicy {
         opening: &crate::opening::Opening,
     ) -> bool {
         use crate::opening::Opening;
-        if !self.enforces_sni() || self.admitted_by_rule(destination.ip(), Some(destination.port()))
+        if !self.enforces_sni()
+            || self.admitted_by_rule(
+                FlowTransport::Tcp,
+                destination.ip(),
+                Some(destination.port()),
+            )
         {
             return false;
         }
@@ -2272,6 +2297,30 @@ mod tests {
     }
 
     #[test]
+    fn sni_enforcement_refuses_udp_to_the_allow_list_unless_a_rule_admits_it() {
+        // 198.51.100.1 is part of the TEST-NET-2 documentation range (RFC 5737),
+        // which is reserved for examples. Here it stands for an address on a
+        // shared CDN edge that `--allow-host` stored when it resolved a name.
+        // 192.0.2.1 is part of the TEST-NET-1 range (RFC 5737), also reserved
+        // for examples, and a `--allow-udp` rule names it.
+        let resolved = ["198.51.100.1/32".to_string(), "192.0.2.1/32".to_string()];
+        let hosts = vec!["registry.npmjs.org".to_string()];
+        let policy = EgressPolicy::new(Some(&resolved), Some(&hosts))
+            .with_rules(&[udp_allow("192.0.2.1", Some((123, 123)))])
+            .unwrap();
+        let relayed = |policy: &EgressPolicy, destination: &str| {
+            crate::udp_relay::should_relay_udp(destination.parse().unwrap(), policy)
+        };
+        // Without enforcement the allow list admits the UDP flow (HTTP/3).
+        assert!(relayed(&policy, "198.51.100.1:443"));
+        let enforcing = policy.with_sni_enforcement(true);
+        assert!(!relayed(&enforcing, "198.51.100.1:443"));
+        // A rule that names the destination and port opens it on purpose.
+        assert!(relayed(&enforcing, "192.0.2.1:123"));
+        assert!(!relayed(&enforcing, "192.0.2.1:443"));
+    }
+
+    #[test]
     fn sni_enforcement_is_off_unless_asked_for_and_needs_an_allow_host_list() {
         use crate::opening::Opening::{Other, ServerName};
         // 198.51.100.0/24 is the TEST-NET-2 documentation range (RFC 5737),
@@ -2311,7 +2360,7 @@ mod tests {
                 rule(FlowTransport::Udp, "192.0.2.0/25", RuleAction::Allow),
             ])
             .unwrap();
-        let admitted = |ip: IpAddr| policy.admitted_by_rule(ip, Some(443));
+        let admitted = |ip: IpAddr| policy.admitted_by_rule(FlowTransport::Tcp, ip, Some(443));
         // 198.51.100.0/24 is part of the TEST-NET-2 documentation range
         // (RFC 5737), which is reserved for examples. It is a static allow-cidr
         // entry, which is not an exemption: `--allow-host` stores resolved
