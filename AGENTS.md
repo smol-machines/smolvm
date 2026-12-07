@@ -485,7 +485,7 @@ current directory. `./NAME:/path` is always a host directory.
   machine of the same image with the same `--storage-volume` on another
   host, under any name, and it starts with everything the first one had. The
   volume
-  outlives the machine: delete it through the API (`DELETE /api/v1/volumes/NAME`)
+  outlives the machine: delete it through the API (`DELETE /api/v1/volumes/named/NAME`)
   or with the volume engine (`mighty delete --vol NAME`).
 - **Surviving the loss of the host.** By default a volume keeps a flush on the
   host's own disk and the store has it about a second later, so a host that

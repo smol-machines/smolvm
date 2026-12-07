@@ -4273,6 +4273,14 @@ fn prepare_clone_from_snapshot(
 
     if result.is_err() {
         let _ = db.remove_vm(clone);
+        // The volumes cloned for it, and its record of them, which is kept
+        // outside its directory: left, the clones stayed in the store and
+        // the next branch of this name was refused their names.
+        #[cfg(unix)]
+        {
+            crate::mighty_volume::delete_owned(&clone_dir);
+            crate::mighty_volume::forget(&clone_dir);
+        }
         let _ = std::fs::remove_dir_all(&clone_dir);
     }
     result
