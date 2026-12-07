@@ -221,6 +221,16 @@ pub struct NamedVolumeUsageResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub collector_age_seconds: Option<u64>,
+    /// `false` when this host's volume engine did not answer: the store was
+    /// read, but no volume is served here. Left out when it answered.
+    #[cfg(unix)]
+    #[serde(rename = "engineAnswered", skip_serializing_if = "is_true")]
+    pub engine_answered: bool,
+}
+
+#[cfg(unix)]
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// What each namespace keeps in the host's volume store: the bytes its
@@ -235,16 +245,17 @@ pub async fn named_volume_usage() -> Result<Json<NamedVolumeUsageResponse>, ApiE
     }
     #[cfg(unix)]
     {
-        let (namespaces, collector_age_seconds) = tokio::task::spawn_blocking(|| {
+        let (namespaces, engine) = tokio::task::spawn_blocking(|| {
             crate::mighty_volume::usage_by_namespace()
-                .map(|namespaces| (namespaces, crate::mighty_volume::collector_age_seconds()))
+                .map(|namespaces| (namespaces, crate::mighty_volume::engine_report()))
         })
         .await
         .map_err(|e| ApiError::internal(format!("task error: {e}")))?
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
         Ok(Json(NamedVolumeUsageResponse {
             namespaces,
-            collector_age_seconds,
+            collector_age_seconds: engine.collector_age_seconds,
+            engine_answered: engine.answered,
         }))
     }
 }
@@ -286,5 +297,34 @@ pub async fn delete_named_volume(
             }
             Err(error) => Err(ApiError::BadRequest(error.to_string())),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod usage_answer_tests {
+    use super::NamedVolumeUsageResponse;
+
+    /// The collector's age and the engine's silence are each said only when
+    /// there is something to say: a caller reads a missing age as "not known"
+    /// and a missing `engineAnswered` as an engine that answered.
+    #[test]
+    fn the_usage_answer_says_the_collectors_age_and_an_engine_that_did_not_answer() {
+        let answer = |collector_age_seconds, engine_answered| {
+            serde_json::to_value(NamedVolumeUsageResponse {
+                namespaces: Vec::new(),
+                collector_age_seconds,
+                engine_answered,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            answer(Some(1260), true),
+            serde_json::json!({"namespaces": [], "collectorAgeSeconds": 1260})
+        );
+        assert_eq!(answer(None, true), serde_json::json!({"namespaces": []}));
+        assert_eq!(
+            answer(None, false),
+            serde_json::json!({"namespaces": [], "engineAnswered": false})
+        );
     }
 }

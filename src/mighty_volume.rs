@@ -1368,23 +1368,40 @@ const COLLECTOR_AGE_METRIC: &str = "mighty_collector_last_run_age_seconds";
 /// How long a host's volume engine is given to answer for its metrics.
 const COLLECTOR_AGE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Seconds since the store's collector last finished a run, as this host's
-/// volume engine reports it, or `None` when the engine does not say: the store
-/// has never been collected, no engine answers here, or it predates the
-/// metric. A store nobody collects only grows (what deleted volumes and
-/// overwritten data leave stays, and is paid for), and nothing fails when the
-/// collector is missing: production ran without one from the first volume to
-/// 2026-12-07. This is what lets whoever asks a host what the store holds
-/// also see that the store is being kept.
-pub fn collector_age_seconds() -> Option<u64> {
-    let sock = default_daemon_dir().join("ctl.sock");
-    let mut stream = std::os::unix::net::UnixStream::connect(sock).ok()?;
-    stream.set_write_timeout(Some(COLLECTOR_AGE_WAIT)).ok()?;
-    stream.set_read_timeout(Some(COLLECTOR_AGE_WAIT)).ok()?;
-    writeln!(stream, "metrics").ok()?;
-    let mut said = String::new();
-    std::io::Read::read_to_string(&mut stream, &mut said).ok()?;
-    parse_collector_age(&said)
+/// What this host's volume engine says of itself when asked for its metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineReport {
+    /// Whether the engine answered at all. One that does not serves no volume
+    /// here, though the store may be reachable and its usage readable.
+    pub answered: bool,
+    /// Seconds since the store's collector last finished a run. `None` when
+    /// the engine does not say: the store has never been collected, or the
+    /// engine predates the metric (or did not answer).
+    pub collector_age_seconds: Option<u64>,
+}
+
+/// Ask this host's volume engine for its metrics and read from them when the
+/// store was last collected. A store nobody collects only grows (what deleted
+/// volumes and overwritten data leave stays, and is paid for), and nothing
+/// fails when the collector is missing: production ran without one from the
+/// first volume to 2026-12-07. This is what lets whoever asks a host what the
+/// store holds also see that the store is being kept, and that the engine
+/// that serves it here is up.
+pub fn engine_report() -> EngineReport {
+    let metrics = (|| {
+        let sock = default_daemon_dir().join("ctl.sock");
+        let mut stream = std::os::unix::net::UnixStream::connect(sock).ok()?;
+        stream.set_write_timeout(Some(COLLECTOR_AGE_WAIT)).ok()?;
+        stream.set_read_timeout(Some(COLLECTOR_AGE_WAIT)).ok()?;
+        writeln!(stream, "metrics").ok()?;
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut said).ok()?;
+        Some(said)
+    })();
+    EngineReport {
+        answered: metrics.is_some(),
+        collector_age_seconds: metrics.as_deref().and_then(parse_collector_age),
+    }
 }
 
 /// The collector's age from the engine's metrics, one `name value` to a line.
