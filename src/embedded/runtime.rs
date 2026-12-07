@@ -1237,7 +1237,10 @@ impl EmbeddedRuntime {
                 .with_stdin(options.stdin.clone())
                 .with_mounts(self.mount_bindings_for(name)?)
                 .with_s3_volumes(self.s3_volumes_for(name)?)
-                .with_persistent_overlay(Some(overlay_id)),
+                .with_persistent_overlay(Some(overlay_id))
+                // A keep-alive this command establishes is shared with the
+                // workload: map its mounts for the machine's configured user.
+                .with_workload_user(control::get_record(&self.db, name)?.user),
         ))
     }
 

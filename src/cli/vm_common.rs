@@ -302,6 +302,11 @@ pub(crate) struct InitRunContext<'a> {
     pub(crate) workdir: Option<&'a str>,
     pub(crate) record_mounts: &'a [(String, String, bool)],
     pub(crate) overlay_id: &'a str,
+    /// The user the machine's workload runs as (its configured user; `None`
+    /// = the image's `USER`). Init runs as root, but the container it may
+    /// establish is shared with the workload, which must see mounts mapped
+    /// for this user.
+    pub(crate) workload_user: Option<&'a str>,
 }
 
 /// On the first non-zero exit, returns an error containing the command
@@ -355,7 +360,8 @@ fn run_init_commands_with_output(
                 &defaults,
                 context.record_mounts,
                 context.overlay_id,
-            );
+            )
+            .with_workload_user(context.workload_user.map(str::to_string));
             // Init streams progress but must never read the host keyboard or
             // configure its console; without streaming, its output is kept for
             // the error report.
@@ -2206,6 +2212,7 @@ fn start_vm_named_locked(
                 workdir: record.workdir.as_deref(),
                 record_mounts: &record.mounts,
                 overlay_id: name,
+                workload_user: record.user.as_deref(),
             },
         ) {
             if let Err(stop_err) = manager.stop() {
@@ -2589,6 +2596,7 @@ pub fn start_vm_default(proxy: Option<&str>, no_proxy: Option<&str>) -> smolvm::
                     workdir: record.workdir.as_deref(),
                     record_mounts: &record.mounts,
                     overlay_id: "default",
+                    workload_user: record.user.as_deref(),
                 },
             ) {
                 if let Err(stop_err) = manager.stop() {
@@ -4479,11 +4487,17 @@ mod init_runner_tests {
                     AgentRequest::Run {
                         command,
                         user: Some(user),
+                        workload_user: Some(workload_user),
                         interactive: true,
                         tty: false,
                         persistent_overlay_id: Some(overlay),
                         ..
-                    } if command == ["sh", "-c", "cat"] && user == "0" && overlay == "init-vm"
+                    } if command == ["sh", "-c", "cat"]
+                        && user == "0"
+                        && overlay == "init-vm"
+                        // Init runs as root, but the container it may establish
+                        // is the workload's: the agent maps mounts for this user.
+                        && workload_user == "2000"
                 ));
                 assert!(
                     matches!(
@@ -4523,6 +4537,7 @@ mod init_runner_tests {
                 workdir: None,
                 record_mounts: &[],
                 overlay_id: "init-vm",
+                workload_user: Some("2000"),
             },
         );
         server.join().unwrap();

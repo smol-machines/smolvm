@@ -2608,6 +2608,7 @@ impl RunCmd {
                     workdir: params.workdir.as_deref(),
                     record_mounts: &record_mounts,
                     overlay_id: &vm_name,
+                    workload_user: params.user.as_deref(),
                 },
             ) {
                 // Ephemeral VMs have no state to preserve — `kill()`
@@ -5236,6 +5237,10 @@ impl ExecCmd {
                 .as_ref()
                 .map(|r| smolvm::remote_volume::to_s3_volumes(&r.remote_volumes, &r.env))
                 .unwrap_or_default();
+            // The machine's configured user: a keep-alive this exec establishes
+            // is shared with the workload, so its mounts are mapped for that
+            // user even when this exec runs as another (`--user`).
+            let workload_user = record.as_ref().and_then(|r| r.user.clone());
             if self.detach {
                 let config = smolvm::agent::RunConfig::new(image, self.command.clone())
                     .with_env(defaults.env)
@@ -5244,7 +5249,8 @@ impl ExecCmd {
                     .with_mounts(mount_bindings)
                     .with_s3_volumes(exec_s3_volumes.clone())
                     .with_s3_volumes(exec_s3_volumes.clone())
-                    .with_persistent_overlay(Some(overlay_owner));
+                    .with_persistent_overlay(Some(overlay_owner))
+                    .with_workload_user(workload_user.clone());
                 let pid = client.run_background(config)?;
                 println!("{pid}");
                 return Ok(());
@@ -5258,7 +5264,8 @@ impl ExecCmd {
                     .with_timeout(self.timeout)
                     .with_tty(self.tty)
                     .with_s3_volumes(exec_s3_volumes.clone())
-                    .with_persistent_overlay(Some(overlay_owner.clone()));
+                    .with_persistent_overlay(Some(overlay_owner.clone()))
+                    .with_workload_user(workload_user.clone());
                 let exit_code = client.run_interactive(config)?;
                 std::process::exit(exit_code);
             }
@@ -5271,7 +5278,8 @@ impl ExecCmd {
                     .with_mounts(mount_bindings)
                     .with_timeout(self.timeout)
                     .with_s3_volumes(exec_s3_volumes.clone())
-                    .with_persistent_overlay(Some(overlay_owner.clone()));
+                    .with_persistent_overlay(Some(overlay_owner.clone()))
+                    .with_workload_user(workload_user.clone());
                 let mut printer = ExecEventPrinter::default();
                 // Written straight to stdout, so there is nothing to bound.
                 client.set_streaming_output_cap(None);
@@ -5286,7 +5294,8 @@ impl ExecCmd {
                 .with_mounts(mount_bindings)
                 .with_timeout(self.timeout)
                 .with_s3_volumes(exec_s3_volumes.clone())
-                .with_persistent_overlay(Some(overlay_owner));
+                .with_persistent_overlay(Some(overlay_owner))
+                .with_workload_user(workload_user.clone());
             let (exit_code, stdout, stderr) = client.run_non_interactive(config)?;
             vm_common::print_output_and_exit(&manager, exit_code, &stdout, &stderr);
         } else {

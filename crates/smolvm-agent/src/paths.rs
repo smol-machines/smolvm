@@ -91,6 +91,13 @@ pub fn main_container_id_path(workload_id: &str) -> PathBuf {
     overlay_dir(workload_id).join("main_container_id")
 }
 
+/// Path to the file recording the user a persistent overlay's workload runs as,
+/// so a keep-alive container established by a request that does not name it
+/// (file access, an older host) still maps mounts for that user.
+pub fn workload_user_path(workload_id: &str) -> PathBuf {
+    overlay_dir(workload_id).join("workload_user")
+}
+
 /// A created, unstarted OCI container used only for temporary file access.
 pub fn files_container_id_path(workload_id: &str) -> PathBuf {
     overlay_dir(workload_id).join("files_container_id")
