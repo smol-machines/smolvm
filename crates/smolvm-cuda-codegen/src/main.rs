@@ -43,6 +43,12 @@ enum Kind {
     /// A host input scalar behind a pointer (cuBLAS alpha/beta) — read `*p` on
     /// the guest, ship the value, rebuild a pointer to a local on the host.
     HostInScalar(&'static str),
+    /// A cuBLAS `*Ex` GEMM's alpha or beta: shipped as an f32 like
+    /// [`Kind::HostInScalar`], but cuBLAS reads it as the scale type its compute
+    /// type and C matrix type select (up to a 16-byte complex double). The host
+    /// rebuilds it as that type (`gemm_scale`) from the params named here:
+    /// `.0` the compute type, `.1` the C matrix's data type.
+    GemmScalar(&'static str, &'static str),
     /// A fixed-size host input object whose C ABI is pointer-only (for example
     /// cuComplex). Copy bytes guest-side and rebuild them in 8-byte-aligned
     /// host storage without imposing Rust's `u128` alignment on C callers.
@@ -477,14 +483,14 @@ fn cublas_spec() -> Lib {
                     i("m"),
                     i("n"),
                     i("k"),
-                    p("alpha", "*const f32", HostInScalar("f32")),
+                    p("alpha", "*const f32", GemmScalar("computeType", "Ctype")),
                     p("A", "*const c_void", DevPtr),
                     i("Atype"),
                     i("lda"),
                     p("B", "*const c_void", DevPtr),
                     i("Btype"),
                     i("ldb"),
-                    p("beta", "*const f32", HostInScalar("f32")),
+                    p("beta", "*const f32", GemmScalar("computeType", "Ctype")),
                     p("C", "*mut c_void", DevPtr),
                     i("Ctype"),
                     i("ldc"),
@@ -504,7 +510,7 @@ fn cublas_spec() -> Lib {
                     i("m"),
                     i("n"),
                     i("k"),
-                    p("alpha", "*const f32", HostInScalar("f32")),
+                    p("alpha", "*const f32", GemmScalar("computeType", "Ctype")),
                     p("A", "*const c_void", DevPtr),
                     i("Atype"),
                     i("lda"),
@@ -513,7 +519,7 @@ fn cublas_spec() -> Lib {
                     i("Btype"),
                     i("ldb"),
                     s64("strideB"),
-                    p("beta", "*const f32", HostInScalar("f32")),
+                    p("beta", "*const f32", GemmScalar("computeType", "Ctype")),
                     p("C", "*mut c_void", DevPtr),
                     i("Ctype"),
                     i("ldc"),
@@ -838,6 +844,13 @@ fn gen_guest(lib: &Lib) -> String {
                         n = p.name
                     );
                 }
+                Kind::GemmScalar(..) => {
+                    let _ = writeln!(
+                        s,
+                        "    if {n}.is_null() {{ return 1; }}\n    a.extend_from_slice(&(unsafe {{ *{n} }} as f32).to_le_bytes());",
+                        n = p.name
+                    );
+                }
                 Kind::HostInBytes(bytes) => {
                     let _ = writeln!(
                         s,
@@ -1000,8 +1013,22 @@ fn gen_host(lib: &Lib) -> String {
                     call.push(p.name.to_string());
                 }
                 Kind::HostInScalar(t) => {
-                    let _ = writeln!(binds, "                let {}_v = __c.{t}();", p.name);
-                    call.push(format!("&{}_v", p.name));
+                    // The library may read the scalar as a wider type than was
+                    // shipped (cuDNN takes a double for double tensors): give it
+                    // 16 zeroed bytes, never the host stack around a local.
+                    let _ = writeln!(
+                        binds,
+                        "                let mut {n}_v = [0u128; 1]; unsafe {{ std::ptr::write_unaligned({n}_v.as_mut_ptr().cast::<{t}>(), __c.{t}()) }};",
+                        n = p.name
+                    );
+                    call.push(format!("{}_v.as_ptr().cast()", p.name));
+                }
+                Kind::GemmScalar(compute, ctype) => {
+                    let _ = writeln!(binds, "                let {}_f = __c.f32();", p.name);
+                    call.push(format!(
+                        "super::gemm_scale({}_f, {compute} as i32, {ctype} as i32).as_ptr().cast()",
+                        p.name
+                    ));
                 }
                 Kind::HostInBytes(bytes) => {
                     let words = bytes.div_ceil(8);
