@@ -68,6 +68,36 @@ pub fn socket_path() -> PathBuf {
     socket_path_for(std::env::var(CUDA_DOMAIN_ENV).ok().as_deref())
 }
 
+/// The domain a daemon serves, read from its socket path
+/// (`cuda-daemon/<domain>.sock`); `None` for the host-wide socket of an
+/// explicit shared setup.
+fn socket_domain(sock: &Path) -> Option<String> {
+    let parent = sock.parent()?.file_name()?;
+    if parent != "cuda-daemon" || sock.extension()? != "sock" {
+        return None;
+    }
+    let domain = sock.file_stem()?.to_str()?;
+    valid_domain(domain).then(|| domain.to_string())
+}
+
+/// Whether a peer running as `uid` may use `domain`'s daemon: root or this
+/// daemon's own user (smolvm itself, and VMMs not given a uid of their own),
+/// or a VMM whose machine the host's uid registry names and whose recorded
+/// domain is `domain`. A clone sharing its golden's uid resolves to the golden.
+fn peer_in_domain(uid: u32, domain: &str, uid_registry: &Path, records: &Path) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    if uid == 0 || uid == unsafe { libc::geteuid() } {
+        return true;
+    }
+    let Ok(machine) = std::fs::read_to_string(uid_registry.join(uid.to_string())) else {
+        return false;
+    };
+    let machine = machine.trim();
+    valid_domain(machine)
+        && std::fs::read_to_string(records.join(machine))
+            .is_ok_and(|recorded| recorded.trim() == domain)
+}
+
 /// Where the host records each machine's domain: beside the sockets, not in
 /// the machine's own directory, which its VMM's uid owns and could rewrite to
 /// join another lineage's daemon.
@@ -1638,11 +1668,34 @@ pub fn run(sock: &Path) -> io::Result<()> {
         }
     }
     spawn_child_reaper();
+    // A domain's daemon serves only its domain's VMMs, by the kernel's word on
+    // who connected, whatever the socket's file permissions let through.
+    let domain = socket_domain(sock);
+    let uid_registry = crate::agent::vm_uid_registry_dir();
+    let domain_records = domain_record_dir();
     for stream in listener.incoming() {
         match stream {
             // Count the connection open for the whole serve loop so a frozen golden
             // (idle but connected) keeps the daemon alive for its clones.
             Ok(stream) => {
+                #[cfg(unix)]
+                if let Some(domain) = domain.as_deref() {
+                    use std::os::unix::io::AsRawFd;
+                    let admitted = match peer_credentials(stream.as_raw_fd()) {
+                        Some((_, uid)) => {
+                            peer_in_domain(uid, domain, &uid_registry, &domain_records)
+                        }
+                        // No per-VM uids to tell machines apart off Linux.
+                        None => !cfg!(target_os = "linux"),
+                    };
+                    if !admitted {
+                        tracing::warn!(
+                            domain,
+                            "CUDA daemon: refused a connection from outside its domain"
+                        );
+                        continue;
+                    }
+                }
                 // Path 3 (M1): an isolating fork clone (its VM's proxy sends a
                 // clone preamble) is served in its own worker PROCESS (own
                 // context/UVA) so it can hold memory at the golden's exact VAs.
@@ -7447,6 +7500,47 @@ mod domain_tests {
             assign_machine_domain_in(&records, &vm, Some(&elsewhere)).unwrap(),
             "eeeeeeeeeeeeeeee"
         );
+    }
+
+    #[test]
+    fn only_a_domains_own_vmms_are_admitted() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = root.path().join("uids");
+        let records = root.path().join("domains");
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::create_dir_all(&records).unwrap();
+        // Machine aaaa (domain aaaa) runs as 2000001; its clone bbbb, as 2000002.
+        std::fs::write(registry.join("2000001"), "aaaaaaaaaaaaaaaa").unwrap();
+        std::fs::write(registry.join("2000002"), "bbbbbbbbbbbbbbbb").unwrap();
+        std::fs::write(registry.join("2000003"), "dddddddddddddddd").unwrap();
+        std::fs::write(records.join("aaaaaaaaaaaaaaaa"), "aaaaaaaaaaaaaaaa").unwrap();
+        std::fs::write(records.join("bbbbbbbbbbbbbbbb"), "aaaaaaaaaaaaaaaa").unwrap();
+        std::fs::write(records.join("dddddddddddddddd"), "dddddddddddddddd").unwrap();
+        let domain = "aaaaaaaaaaaaaaaa";
+        assert!(peer_in_domain(2000001, domain, &registry, &records));
+        assert!(
+            peer_in_domain(2000002, domain, &registry, &records),
+            "a clone joins its golden"
+        );
+        assert!(
+            !peer_in_domain(2000003, domain, &registry, &records),
+            "another lineage"
+        );
+        assert!(
+            !peer_in_domain(2000099, domain, &registry, &records),
+            "an unregistered uid"
+        );
+        assert!(peer_in_domain(0, domain, &registry, &records), "root");
+    }
+
+    #[test]
+    fn a_daemon_knows_its_domain_from_its_socket() {
+        assert_eq!(
+            socket_domain(Path::new("/d/cuda-daemon/aaaa.sock")).as_deref(),
+            Some("aaaa")
+        );
+        assert_eq!(socket_domain(Path::new("/d/cuda-daemon.sock")), None);
+        assert_eq!(socket_domain(Path::new("/d/other/aaaa.sock")), None);
     }
 
     #[test]
