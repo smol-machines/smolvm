@@ -66,6 +66,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 /// - `SMOLVM_NETWORK_GUEST_MAC`
 /// - `SMOLVM_NETWORK_GATEWAY_MAC` (optional, pod networking: install the
 ///   gateway as a static neighbor entry)
+/// - `SMOLVM_NETWORK_NO_DEFAULT_ROUTE` (optional, pod networking: `1` means
+///   the pod has no default route, so the guest adds none)
 /// - `SMOLVM_NETWORK_DNS`
 /// - `SMOLVM_NETWORK_GUEST_IP6` / `SMOLVM_NETWORK_GATEWAY6` /
 ///   `SMOLVM_NETWORK_PREFIX_LEN6` (optional trio — absent means IPv4-only)
@@ -115,7 +117,10 @@ pub fn configure_from_env() -> Result<bool, String> {
     }
 
     let guest_ip = env_ipv4(guest_env::GUEST_IP)?;
-    let gateway = env_ipv4(guest_env::GATEWAY)?;
+    let gateway = match std::env::var(guest_env::NO_DEFAULT_ROUTE).as_deref() {
+        Ok("1") => None,
+        _ => Some(env_ipv4(guest_env::GATEWAY)?),
+    };
     let prefix_len = env_u8(guest_env::PREFIX_LEN)?;
     let guest_mac = env_mac(guest_env::GUEST_MAC)?;
     let gateway_mac = env_optional_mac(guest_env::GATEWAY_MAC)?;
@@ -318,7 +323,7 @@ mod linux {
         _mtu: u16,
         _address: Ipv4Addr,
         _prefix_len: u8,
-        _gateway: Ipv4Addr,
+        _gateway: Option<Ipv4Addr>,
         _gateway_mac: Option<[u8; 6]>,
         _ipv6: Option<(Ipv6Addr, u8, Ipv6Addr)>,
         _dns_server: Ipv4Addr,

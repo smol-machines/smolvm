@@ -71,7 +71,7 @@ pub fn configure_interface(
     mtu: u16,
     address: Ipv4Addr,
     prefix_len: u8,
-    gateway: Ipv4Addr,
+    gateway: Option<Ipv4Addr>,
     gateway_mac: Option<[u8; 6]>,
     ipv6: Option<(Ipv6Addr, u8, Ipv6Addr)>,
     dns_server: Ipv4Addr,
@@ -84,11 +84,13 @@ pub fn configure_interface(
         .lock()
         .map_err(|_| "address table lock poisoned".to_string())? = Some((address, prefix_len));
     bring_interface_up(ifname)?;
-    if let Some(gateway_mac) = gateway_mac {
-        add_neigh_static_v4(gateway, gateway_mac, ifindex)?;
-        add_onlink_route_v4(gateway, ifindex)?;
+    if let Some(gateway) = gateway {
+        if let Some(gateway_mac) = gateway_mac {
+            add_neigh_static_v4(gateway, gateway_mac, ifindex)?;
+            add_onlink_route_v4(gateway, ifindex)?;
+        }
+        add_default_route_v4(gateway, ifindex)?;
     }
-    add_default_route_v4(gateway, ifindex)?;
     if let Some((address6, prefix_len6, gateway6)) = ipv6 {
         add_address_v6(ifindex, address6, prefix_len6)?;
         add_default_route_v6(gateway6, ifindex)?;

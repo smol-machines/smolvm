@@ -325,11 +325,18 @@ fn idle_poll_env(host_is_macos: bool) -> Vec<std::ffi::CString> {
 /// `dns_server`, the gateway address). For TSI it is `None`: there is no host
 /// gateway to route a resolver through, so the effective resolver is passed
 /// straight through for the agent to write into resolv.conf.
+/// The MTU to hand a pod's guest, or `None` to leave it at 1500: the agent
+/// refuses a link below IPv6's minimum of 1280, and a pod interface reporting
+/// less (or more than fits) is not one to copy.
+fn pod_link_mtu(mtu: u32) -> Option<u16> {
+    u16::try_from(mtu).ok().filter(|mtu| *mtu >= 1280)
+}
+
 pub(crate) fn guest_network_env(
     guest_network: Option<smolvm_network::GuestNetworkConfig>,
     dns_override: Option<std::net::Ipv4Addr>,
     dns_options: &[String],
-    gateway_mac: Option<[u8; 6]>,
+    pod_net: Option<&pod_net::PodNetLaunch>,
 ) -> Vec<std::ffi::CString> {
     use smolvm_protocol::guest_env;
     let mut env: Vec<std::ffi::CString> = Vec::new();
@@ -349,8 +356,14 @@ pub(crate) fn guest_network_env(
         // neighbor entry answer no ARP, so the guest must
         // install the entry itself. The fabric path hands the guest no MAC and
         // keeps resolving the gateway over ARP as before.
-        if let Some(gateway_mac) = gateway_mac {
+        if let Some(gateway_mac) = pod_net.and_then(|p| p.gateway_mac) {
             push(guest_env::GATEWAY_MAC, format_mac(gateway_mac));
+        }
+        // A pod namespace without a default route reaches its own subnet and
+        // nothing else; the guest gets the same, not a route through smolvm's
+        // gateway address, which is not on this link.
+        if pod_net.is_some_and(|p| p.gateway.is_none()) {
+            push(guest_env::NO_DEFAULT_ROUTE, "1".to_string());
         }
         // Only hand the guest an IPv6 identity when the host can actually
         // route v6: a global-scope guest address makes dual-stack clients
@@ -363,10 +376,16 @@ pub(crate) fn guest_network_env(
             push(guest_env::PREFIX_LEN6, n.prefix_len6.to_string());
         }
         push(guest_env::DNS, n.dns_server.to_string());
-        // smolvm's own gateway takes large frames; a pod's tap is a real 1500
-        // link, so the guest keeps the default there.
-        if gateway_mac.is_none() {
-            push(guest_env::MTU, guest_env::GATEWAY_LINK_MTU.to_string());
+        // smolvm's own gateway takes large frames. A pod's tap is a real link:
+        // the guest takes the MTU the CNI gave the pod's interface, which an
+        // overlay network sets below 1500.
+        match pod_net {
+            None => push(guest_env::MTU, guest_env::GATEWAY_LINK_MTU.to_string()),
+            Some(pod) => {
+                if let Some(mtu) = pod_link_mtu(pod.mtu) {
+                    push(guest_env::MTU, mtu.to_string());
+                }
+            }
         }
     } else if let Some(dns) = crate::data::network::effective_dns(
         dns_override,
@@ -444,13 +463,58 @@ mod display_size_tests {
 
 #[cfg(test)]
 mod guest_network_env_tests {
-    use super::guest_network_env;
+    use super::{guest_network_env, pod_net};
     use smolvm_protocol::guest_env;
 
     fn value(env: &[std::ffi::CString], key: &str) -> Option<String> {
         env.iter()
             .filter_map(|entry| entry.to_str().ok())
             .find_map(|entry| entry.strip_prefix(&format!("{key}=")).map(str::to_string))
+    }
+
+    fn pod(gateway: Option<&str>, mtu: u32) -> pod_net::PodNetLaunch {
+        pod_net::PodNetLaunch {
+            tap_fd: -1,
+            ip: "10.42.0.7".parse().unwrap(),
+            prefix: 24,
+            gateway: gateway.map(|g| g.parse().unwrap()),
+            mac: [2, 0, 0, 0, 0, 7],
+            gateway_mac: None,
+            mtu,
+        }
+    }
+
+    // An overlay CNI gives the pod's interface less than 1500. A guest left
+    // at 1500 (or at the 64 KB of smolvm's own gateway link) sends frames the
+    // link drops, so uploads past the first packets stall.
+    #[test]
+    fn a_pods_guest_takes_the_mtu_of_the_pods_link() {
+        let network = Some(smolvm_network::GuestNetworkConfig::default());
+        let overlay = pod(Some("10.42.0.1"), 1450);
+        let env = guest_network_env(network, None, &[], Some(&overlay));
+        assert_eq!(value(&env, guest_env::MTU).as_deref(), Some("1450"));
+        assert_eq!(value(&env, guest_env::NO_DEFAULT_ROUTE), None);
+        // Off a pod network the guest talks to smolvm's gateway, as before.
+        let env = guest_network_env(network, None, &[], None);
+        assert_eq!(
+            value(&env, guest_env::MTU),
+            Some(guest_env::GATEWAY_LINK_MTU.to_string())
+        );
+        // A value the agent would refuse is left out, so the guest boots at 1500.
+        let odd = pod(Some("10.42.0.1"), 576);
+        let env = guest_network_env(network, None, &[], Some(&odd));
+        assert_eq!(value(&env, guest_env::MTU), None);
+    }
+
+    #[test]
+    fn a_pod_network_without_a_default_route_gives_the_guest_none() {
+        let network = Some(smolvm_network::GuestNetworkConfig::default());
+        let isolated = pod(None, 1500);
+        let env = guest_network_env(network, None, &[], Some(&isolated));
+        assert_eq!(
+            value(&env, guest_env::NO_DEFAULT_ROUTE).as_deref(),
+            Some("1")
+        );
     }
 
     // `--dns-option` reaches the agent as one ordered, space-separated value;

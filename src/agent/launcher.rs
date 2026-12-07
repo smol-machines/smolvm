@@ -2826,7 +2826,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             guest_network,
             resources.dns,
             &resources.dns_options,
-            pod_net.as_ref().and_then(|p| p.gateway_mac),
+            pod_net.as_ref(),
         ));
         env_strings.extend(crate::agent::guest_idle_poll_env());
         env_strings.extend(crate::agent::guest_workload_env(
