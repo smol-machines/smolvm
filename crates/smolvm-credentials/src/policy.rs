@@ -45,6 +45,27 @@ pub fn generate_placeholder(binding: &str) -> String {
     format!("{PLACEHOLDER_PREFIX}{tag}_{suffix}")
 }
 
+/// Whether `token` has the shape [`generate_placeholder`] gives every
+/// placeholder: the prefix, an uppercase tag, `_`, and 32 uppercase hex digits.
+/// Text that only begins like one — a tool's masked or truncated print, such
+/// as `SMOL_PLACEHOLDER_GITHUB_` before `gh auth status`'s asterisks — is not.
+pub fn placeholder_shaped(token: &str) -> bool {
+    let Some((tag, suffix)) = token
+        .strip_prefix(PLACEHOLDER_PREFIX)
+        .and_then(|rest| rest.rsplit_once('_'))
+    else {
+        return false;
+    };
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        && suffix.len() == 32
+        && suffix
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c))
+}
+
 /// Mint one placeholder per binding. Callers persist the result with the
 /// machine: placeholders must stay stable for the machine's lifetime so
 /// processes captured in a checkpoint or fork keep working after restore.
@@ -66,6 +87,28 @@ mod tests {
         let long = "y".repeat(MAX_CREDENTIAL_VALUE_BYTES + 1);
         let why = check_credential_value("svc", &long).unwrap_err();
         assert!(why.contains("'svc'") && why.contains("8192") && !why.contains("yyyy"));
+    }
+
+    #[test]
+    fn only_the_minted_shape_is_a_placeholder() {
+        for binding in ["github", "svc", "my-api.key", "x"] {
+            assert!(
+                placeholder_shaped(&generate_placeholder(binding)),
+                "{binding}"
+            );
+        }
+        let whole = generate_placeholder("github");
+        for text in [
+            "SMOL_PLACEHOLDER_GITHUB_",
+            "SMOL_PLACEHOLDER_GITHUB",
+            "SMOL_PLACEHOLDER_",
+            &whole[..whole.len() - 1],
+            &format!("{whole}0"),
+            &whole.to_lowercase(),
+            "SMOL_PLACEHOLDER__0123456789ABCDEF0123456789ABCDEF",
+        ] {
+            assert!(!placeholder_shaped(text), "{text}");
+        }
     }
 
     #[test]
