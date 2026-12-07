@@ -4233,12 +4233,16 @@ impl AgentManager {
             let shared_setting = std::env::var("SMOLVM_CUDA_SHARED").ok();
             let external_daemon = std::env::var_os("SMOLVM_CUDA_DAEMON").is_some();
             let fork_context = features.forkable || features.snapshot_dir.is_some();
+            // A sandboxed (`enforce`) boot cannot exec, so its CUDA daemon is
+            // started here, while this process may still create it.
+            let sandboxed = std::env::var("SMOLVM_SECCOMP").as_deref() == Ok("enforce");
             if needs_managed_cuda_daemon(
                 features.cuda || resources.cuda,
                 fork_context,
                 shared_setting.as_deref(),
                 external_daemon,
-            ) {
+            ) || ((features.cuda || resources.cuda) && sandboxed && !external_daemon)
+            {
                 let daemon_executable = match crate::embedded::bundle::boot_binary() {
                     Some(path) => path,
                     None => crate::process::self_exe_for_spawn()
