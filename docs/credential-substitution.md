@@ -339,6 +339,13 @@ written and never counts toward the one-placeholder rule. An agent whose
 conversation history quotes a placeholder, or a tool's masked print of one
 (`gh auth status` shows `SMOL_PLACEHOLDER_GITHUB_****`), keeps working.
 
+Anywhere in a request, only a whole placeholder counts: one the machine
+minted, or text in the shape every placeholder has (`SMOL_PLACEHOLDER_`, an
+uppercase tag, `_`, 32 uppercase hex digits), which is refused as unknown if
+the machine did not mint it. Text that only begins like one, such as that
+masked print or a truncated copy, is data in the path, the query, a header or
+a form body alike, and is forwarded as written.
+
 `502 smolvm credentials: upstream request failed: …` means the request could
 not be forwarded, and says why: a refused upstream certificate (add its CA as
 an [extra CA root](#extra-ca-roots)), a connection that failed, and so on.
