@@ -652,6 +652,11 @@ fn paused_holder(stored: &str, paused: &[(String, PathBuf)]) -> Option<String> {
 fn key_of_stored(name: &str) -> Option<PathBuf> {
     let settings = crate::settings::SmolSettings::load().unwrap_or_default();
     let (namespace, _) = name.split_once('.')?;
+    // A volume in no namespace may have a dot in its name: what stands before
+    // it is then no namespace, and the key command is not asked for its key.
+    if !is_namespace(namespace) {
+        return None;
+    }
     let dir = settings.volumes.key_dir?;
     // With a key command the key is the same wherever it is asked for, and a
     // host that has not had this namespace before can have it now. Without
@@ -1129,13 +1134,20 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
             // machine's directory is the machine's to write.
             Served::Socket(socket) => {
                 let disk = socket_disk_path(vm_dir, &mount.volume.name);
-                std::fs::write(&disk, b"")?;
+                // Never through a link: the machine's VMM can leave one at
+                // either name, and this is written by the engine's own user,
+                // which on a worker is root.
+                crate::nofollow::replace_file(&disk, b"", 0o644)?;
                 let descriptor = serde_json::json!({
                     "version": 1,
                     "socket": socket,
                     "export": mount.volume.name,
                 });
-                std::fs::write(format!("{}.nbd", disk.display()), descriptor.to_string())?;
+                crate::nofollow::replace_file(
+                    Path::new(&format!("{}.nbd", disk.display())),
+                    descriptor.to_string().as_bytes(),
+                    0o644,
+                )?;
             }
         }
     }
@@ -1689,6 +1701,20 @@ pub fn clone_for_restore(
         if volume.target != STORAGE_DISK {
             check_target(&volume.target)?;
         }
+        // The snapshot's name too: it is said to the engine as part of the
+        // volume to clone from.
+        let named = volume
+            .snapshot
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !volume.snapshot.starts_with('.')
+            && volume.snapshot.len() <= 128;
+        if !named {
+            return Err(Error::config(
+                "storage volume",
+                format!("{:?} is not a snapshot's name", volume.snapshot),
+            ));
+        }
     }
     let daemon_dir = default_daemon_dir();
     // A pause's volumes are the machine's own, taken as they are.
@@ -1961,6 +1987,12 @@ mod tests {
         };
         assert!(clone_for_restore(&dir, "a", &[named(forged)]).is_err());
         assert!(recorded_mounts(&dir).unwrap().is_empty());
+        for bad in ["../x", "a/b", "a b", ".hidden"] {
+            let mut volume = named("/data");
+            volume.snapshot = bad.to_string();
+            assert!(clone_for_restore(&dir, "a", &[volume]).is_err(), "{bad}");
+        }
+        assert!(recorded_mounts(&dir).unwrap().is_empty());
 
         // The storage disk's place is no path and is recorded as it is.
         let storage = Mount {
@@ -1972,6 +2004,48 @@ mod tests {
             recorded_mounts(&dir).unwrap(),
             vec![mount("/data"), storage]
         );
+    }
+
+    #[test]
+    fn a_socket_volumes_files_are_not_written_through_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("machines").join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let kept = root.path().join("kept");
+        std::fs::write(&kept, b"the host's own").unwrap();
+        let disk = socket_disk_path(&dir, "db");
+        let descriptor = PathBuf::from(format!("{}.nbd", disk.display()));
+        for name in [&disk, &descriptor] {
+            std::os::unix::fs::symlink(&kept, name).unwrap();
+        }
+        // A daemon that serves the volume over a socket, and answers the
+        // launch's two requests.
+        let daemon = root.path().join("daemon");
+        std::fs::create_dir_all(daemon.join("db")).unwrap();
+        std::fs::write(daemon.join("db").join("nbd.sock"), b"").unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(daemon.join("ctl.sock")).unwrap();
+        let answering = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                writeln!(stream, "ok").unwrap();
+            }
+        });
+        let mount = Mount {
+            volume: StorageVolume::new("db", Some(&daemon), None).unwrap(),
+            target: "/data".to_string(),
+            read_only: false,
+        };
+        prepare_mount(&dir, &mount, false).unwrap();
+        answering.join().unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"the host's own");
+        assert!(std::fs::symlink_metadata(&disk).unwrap().is_file());
+        assert!(std::fs::read_to_string(&descriptor)
+            .unwrap()
+            .contains("\"export\":\"db\""));
     }
 
     #[test]
