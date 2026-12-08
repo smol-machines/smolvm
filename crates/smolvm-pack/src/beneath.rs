@@ -115,7 +115,6 @@ mod unix {
     }
 }
 
-#[cfg(unix)]
 fn split<'a>(rel: &'a [&'a str]) -> std::io::Result<(&'a str, &'a [&'a str])> {
     rel.split_last()
         .map(|(name, dirs)| (*name, dirs))
@@ -152,9 +151,25 @@ pub(crate) fn write(base: &Path, rel: &[&str], bytes: &[u8]) -> std::io::Result<
     written
 }
 
+/// Replace `base/<rel…>` with `bytes`: a new file beside it renamed over it,
+/// so another process reading the name sees the old bytes or the new ones,
+/// never a file half written.
 #[cfg(not(unix))]
 pub(crate) fn write(base: &Path, rel: &[&str], bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(rel.iter().fold(base.to_path_buf(), |p, n| p.join(n)), bytes)
+    let (file_name, dirs) = split(rel)?;
+    let dir = dirs.iter().fold(base.to_path_buf(), |p, n| p.join(n));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written =
+        std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, dir.join(file_name)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Read `base/<rel…>`, a regular file of at most `max` bytes, never through a
