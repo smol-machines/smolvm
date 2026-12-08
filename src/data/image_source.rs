@@ -376,26 +376,34 @@ fn is_private_entry(path: &Path, len: u64) -> bool {
     })
 }
 
-/// Copy `src` into the cache at `dst`, never as a link, hashing the bytes as
-/// they are copied: a file changed after it was hashed must not be staged
-/// under the hash it no longer has.
+/// Copy `src` into the cache at `dst`, never as a link, then hash the copy: a
+/// file changed after it was hashed must not be staged under the hash it no
+/// longer has. `fs::copy` clones where the filesystem can (APFS, and reflinks
+/// on Linux), so a large archive is not written out a second time.
 fn copy_verified_archive(src: &Path, dst: &Path, hash: &str) -> Result<()> {
     let dir = dst
         .parent()
         .expect("an archive lives in its hash directory");
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let mut input = std::fs::File::open(src)?;
+    let tmp = tempfile::Builder::new().make_in(dir, |path| {
+        if path.exists() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        if let Err(error) = std::fs::copy(src, path) {
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+        std::fs::File::open(path)
+    })?;
+    let mut copy = tmp.as_file();
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; COPY_CHUNK];
     loop {
-        let n = input.read(&mut buf)?;
+        let n = copy.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
-        tmp.write_all(&buf[..n])?;
     }
-    tmp.flush()?;
     if hex::encode(hasher.finalize()) != hash {
         return Err(Error::config(
             "--image",
@@ -796,6 +804,28 @@ mod tests {
                 .ino(),
             std::fs::metadata(&built).unwrap().ino()
         );
+    }
+
+    #[test]
+    fn an_archive_that_no_longer_matches_its_hash_is_not_staged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("image.tar");
+        std::fs::write(&archive, b"the image").expect("write archive");
+        let entry = dir.path().join("cache");
+        std::fs::create_dir_all(&entry).unwrap();
+        let staged = entry.join(ARCHIVE_FILE);
+
+        let stale = hex::encode(Sha256::digest(b"what it held before"));
+        assert!(copy_verified_archive(&archive, &staged, &stale).is_err());
+        assert_eq!(
+            std::fs::read_dir(&entry).unwrap().count(),
+            0,
+            "nothing is left behind"
+        );
+
+        let hash = hex::encode(Sha256::digest(b"the image"));
+        copy_verified_archive(&archive, &staged, &hash).expect("stage");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"the image");
     }
 
     #[test]
