@@ -9150,6 +9150,16 @@ mod tests {
         );
 
         fs::write(&pack, b"the pack").unwrap();
+        // With no inode or change time to go by, a rewrite shows only in the
+        // modification time, and two writes inside one tick of that clock read
+        // the same: give this one a later time, as a real rewrite has.
+        #[cfg(not(unix))]
+        {
+            let later = fs::metadata(&pack).unwrap().modified().unwrap()
+                + std::time::Duration::from_secs(1);
+            let file = fs::OpenOptions::new().write(true).open(&pack).unwrap();
+            file.set_modified(later).unwrap();
+        }
         assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
     }
 
