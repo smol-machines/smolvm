@@ -204,7 +204,7 @@ impl Drop for Defending {
 /// reserve is gone, give idle bases' space back ([`make_room`]). The bases'
 /// own budget is not looked at here; a fetch or publish keeps that.
 ///
-/// The caller does not wait for it. The reserve is a tenth of the disk, so the
+/// The caller does not wait for it. The reserve is a fifth of the disk, so the
 /// operation has room to go on while bases are removed, and removing tens of
 /// GiB takes seconds a resume or a branch should not pay. One pass runs at a
 /// time: a burst of requests that all find the reserve gone starts one.
