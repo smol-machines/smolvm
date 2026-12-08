@@ -51,6 +51,23 @@ pub fn record_named(layer: &Path) {
     let _ = layer;
 }
 
+/// Have the grants naming a layer admit `staged` too, a file root wrote and is
+/// about to rename over it (a flatten in place). Called before the rename, so
+/// no walk between the rename and [`rebind_backing`] finds a backing no grant
+/// names: on 2026-12-08 seven branches of one source were refused in the
+/// tenth of a second its flattened layer took to get its grants.
+/// `previous` is the layer's metadata, taken before the rename.
+pub fn expect_replacement(previous: &std::fs::Metadata, staged: &std::fs::File) {
+    #[cfg(target_os = "linux")]
+    if let Some(root) = enforced_grants() {
+        if let Err(error) = imp::expect_replacement_in(&root, previous, staged) {
+            tracing::warn!(%error, "could not have disk backing grants admit a layer's replacement");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (previous, staged);
+}
+
 /// Carry the grants naming a layer over to `replacement`, a file root wrote and
 /// has just renamed over it (a flatten in place: the same guest bytes in a new
 /// file). Grants are keyed by identity, so without this every layer above it,
@@ -424,6 +441,13 @@ mod imp {
         layer: Identity,
         backing: Identity,
         backing_path: PathBuf,
+        /// A file root is about to rename over the backing (a flatten in
+        /// place): the layer is admitted on it as on the backing, from before
+        /// the rename until the grant is moved to it ([`rebind_in`]). Without
+        /// it every walk between the rename and that move found a backing the
+        /// grant did not name and refused the chain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replacement: Option<Identity>,
     }
 
     /// Why a walk refused a chain: `layer` names `backing`, or for a refused
@@ -577,6 +601,51 @@ mod imp {
         record_file(root, &open_layer(layer)?, layer, backing)
     }
 
+    /// Have every grant whose backing is the file `previous` describes admit
+    /// `staged` as well: the file root is about to rename over that backing.
+    /// A rename keeps a file's identity, so the grants hold for whichever of
+    /// the two a walk finds at the path, at every moment of the rename and of
+    /// the move that follows it ([`rebind_in`]). Returns how many grants did.
+    pub(super) fn expect_replacement_in(
+        root: &Path,
+        previous: &std::fs::Metadata,
+        staged: &File,
+    ) -> std::io::Result<usize> {
+        let previous = Identity::of(previous);
+        let replacement = Identity::of(&staged.metadata()?);
+        if replacement == previous {
+            return Ok(0);
+        }
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let mut expecting = 0;
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| name.starts_with('.'))
+            {
+                continue;
+            }
+            let Ok(body) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let Ok(mut grant) = serde_json::from_slice::<Grant>(&body) else {
+                continue;
+            };
+            if grant.backing != previous {
+                continue;
+            }
+            grant.replacement = Some(replacement);
+            write_grant(root, &grant)?;
+            expecting += 1;
+        }
+        Ok(expecting)
+    }
+
     /// Point every grant whose backing is the file `previous` described at
     /// `replacement`, the file now at its path. Matched by identity, so only
     /// layers root granted the replaced file move, and returns how many did.
@@ -617,6 +686,7 @@ mod imp {
             }
             grant.backing = backing;
             grant.backing_path = backing_path.clone();
+            grant.replacement = None;
             write_grant(root, &grant)?;
             rebound += 1;
         }
@@ -638,6 +708,7 @@ mod imp {
                 layer,
                 backing,
                 backing_path,
+                replacement: None,
             },
         )
     }
@@ -675,10 +746,12 @@ mod imp {
         Ok(())
     }
 
-    fn granted(root: &Path, layer: &Identity) -> Option<Identity> {
+    /// The grant recorded for `layer`: the backing it names, and the file
+    /// about to replace that backing when a flatten is publishing one.
+    fn granted(root: &Path, layer: &Identity) -> Option<(Identity, Option<Identity>)> {
         let body = std::fs::read(root.join(layer.file_name())).ok()?;
         let grant: Grant = serde_json::from_slice(&body).ok()?;
-        (grant.layer == *layer).then_some(grant.backing)
+        (grant.layer == *layer).then_some((grant.backing, grant.replacement))
     }
 
     /// Whether this node's chains from before grants have been recorded.
@@ -779,8 +852,12 @@ mod imp {
             let admitted = next_metadata.is_file()
                 && (next_metadata.uid() == owner
                     || root_wrote_layer
-                    || granted(root, &Identity::of(&metadata))
-                        == Some(Identity::of(&next_metadata)));
+                    || granted(root, &Identity::of(&metadata)).is_some_and(
+                        |(backing, replacement)| {
+                            let next = Identity::of(&next_metadata);
+                            backing == next || replacement == Some(next)
+                        },
+                    ));
             if !admitted {
                 return Err(Refusal {
                     layer: current,
@@ -1180,6 +1257,81 @@ mod imp {
             let refusal = admit_in(&grants, &top, Some(other), true).unwrap_err();
             assert_eq!(refusal.backing, theirs);
             assert!(refusal.to_string().contains("did not attach"), "{refusal}");
+        }
+
+        /// A flatten in place writes a layer's bytes into a new file and
+        /// renames it over the layer. The layers above are admitted on it at
+        /// every moment: before the rename, between the rename and the move
+        /// of their grants, and after. Moving the grants only after the
+        /// rename refused every walk in between.
+        #[test]
+        fn a_backing_replaced_in_place_is_admitted_at_every_moment() {
+            if running_as_root() {
+                return;
+            }
+            let other = unsafe { libc::geteuid() } + 1;
+            // A layer, the overlay on it with its grant, and the flattened
+            // file staged beside the layer.
+            let chain = |dir: &Path| {
+                let grants = dir.join("grants");
+                let layer = dir.join("layer.qcow2");
+                qcow2(&layer, None, false);
+                let top = dir.join("overlay.qcow2");
+                qcow2(&top, Some(layer.to_str().unwrap()), false);
+                record_in(&grants, &top, &layer).unwrap();
+                let staged = dir.join("layer.qcow2.flatten.partial");
+                qcow2(&staged, None, false);
+                (grants, layer, top, staged)
+            };
+
+            // The rename alone leaves a backing no grant names.
+            let dir = tempfile::tempdir().unwrap();
+            let (grants, layer, top, staged) = chain(dir.path());
+            let previous = std::fs::metadata(&layer).unwrap();
+            std::fs::rename(&staged, &layer).unwrap();
+            let refusal = admit_in(&grants, &top, Some(other), true).unwrap_err();
+            assert!(refusal.to_string().contains("did not attach"), "{refusal}");
+            assert_eq!(rebind_in(&grants, &previous, &layer).unwrap(), 1);
+            admit_in(&grants, &top, Some(other), true).unwrap().unwrap();
+
+            // Announced first, the chain is admitted throughout.
+            let dir = tempfile::tempdir().unwrap();
+            let (grants, layer, top, staged) = chain(dir.path());
+            let previous = std::fs::metadata(&layer).unwrap();
+            let announced =
+                expect_replacement_in(&grants, &previous, &File::open(&staged).unwrap()).unwrap();
+            assert_eq!(announced, 1);
+            admit_in(&grants, &top, Some(other), true).unwrap().unwrap();
+            std::fs::rename(&staged, &layer).unwrap();
+            admit_in(&grants, &top, Some(other), true).unwrap().unwrap();
+            assert_eq!(rebind_in(&grants, &previous, &layer).unwrap(), 1);
+            let walk = admit_in(&grants, &top, Some(other), true).unwrap().unwrap();
+            assert_eq!(walk.backings, vec![layer.canonicalize().unwrap()]);
+            // The grant names the flattened file alone again.
+            let record = std::fs::read_dir(&grants)
+                .unwrap()
+                .flatten()
+                .find(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                .unwrap();
+            let grant: Grant =
+                serde_json::from_slice(&std::fs::read(record.path()).unwrap()).unwrap();
+            assert_eq!(grant.replacement, None);
+            assert_eq!(
+                grant.backing,
+                Identity::of(&std::fs::metadata(&layer).unwrap())
+            );
+
+            // Only the staged file is admitted beside the layer: any other
+            // file the header names meanwhile is still refused.
+            let dir = tempfile::tempdir().unwrap();
+            let (grants, layer, top, staged) = chain(dir.path());
+            let previous = std::fs::metadata(&layer).unwrap();
+            expect_replacement_in(&grants, &previous, &File::open(&staged).unwrap()).unwrap();
+            let theirs = dir.path().join("theirs.qcow2");
+            qcow2(&theirs, None, false);
+            rename_backing(&top, theirs.to_str().unwrap());
+            let refusal = admit_in(&grants, &top, Some(other), true).unwrap_err();
+            assert_eq!(refusal.backing, theirs);
         }
 
         #[test]
