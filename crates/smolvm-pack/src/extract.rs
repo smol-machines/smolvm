@@ -2078,13 +2078,71 @@ pub fn extracted_from(
     source: &Path,
     digest: impl FnOnce() -> std::io::Result<String>,
 ) -> std::io::Result<(bool, String)> {
+    extracted_from_at(cache_dir, source, digest, std::time::SystemTime::now())
+}
+
+fn extracted_from_at(
+    cache_dir: &Path,
+    source: &Path,
+    digest: impl FnOnce() -> std::io::Result<String>,
+    now: std::time::SystemTime,
+) -> std::io::Result<(bool, String)> {
     if let Some(recorded) = extracted_unchanged(cache_dir, source)? {
         return Ok((true, recorded));
     }
     let recorded = crate::beneath::read_to_string(cache_dir, &[EXTRACTED_FROM]).unwrap_or_default();
+    // Taken before the file is read: a change while it is hashed then shows.
+    let identity = settled_identity(source, now)?;
     let actual = digest()?;
-    let reusable = is_extracted(cache_dir) && recorded.lines().next() == Some(actual.as_str());
+    let mut lines = recorded.lines();
+    let reusable = is_extracted(cache_dir) && lines.next() == Some(actual.as_str());
+    // The file was too new to be known by its identity when this cache was
+    // recorded, and has been left alone since: it is known by it from now on.
+    if reusable && lines.next().is_none_or(str::is_empty) {
+        if let Some(identity) = identity {
+            let _ = crate::beneath::write(
+                cache_dir,
+                &[EXTRACTED_FROM],
+                format!("{actual}\n{identity}\n").as_bytes(),
+            );
+        }
+    }
     Ok((reusable, actual))
+}
+
+/// How long a file must have been left alone before its identity stands for
+/// its contents. A timestamp moves in ticks (milliseconds on most filesystems,
+/// two seconds on FAT), and a file rewritten within the tick of its last
+/// write, at the same size, has the identity it had before.
+const SETTLED_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`file_identity`] of `path`, or `None` while the file was written or
+/// changed too recently (as of `now`) for that identity to tell a later
+/// rewrite from this one.
+fn settled_identity(path: &Path, now: std::time::SystemTime) -> std::io::Result<Option<String>> {
+    let meta = fs::metadata(path)?;
+    let mut latest = meta.modified()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let changed = u64::try_from(meta.ctime()).ok().and_then(|secs| {
+            std::time::UNIX_EPOCH
+                .checked_add(std::time::Duration::new(secs, meta.ctime_nsec() as u32))
+        });
+        latest = latest.max(changed.unwrap_or(now));
+    }
+    #[cfg(not(unix))]
+    if let Ok(created) = meta.created() {
+        latest = latest.max(created);
+    }
+    let settled = now
+        .duration_since(latest)
+        .is_ok_and(|age| age >= SETTLED_AFTER);
+    if settled {
+        file_identity(path).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// The SHA-256 recorded for `cache_dir` when it is a complete extraction of
@@ -2105,12 +2163,24 @@ pub fn extracted_unchanged(cache_dir: &Path, source: &Path) -> std::io::Result<O
 }
 
 /// Record that `cache_dir` holds the extraction of the artifact `sha256` names,
-/// read from `source`.
+/// read from `source`. A file written too recently is recorded by its digest
+/// alone and hashed at its next use ([`extracted_from`] records its identity
+/// once it has been left alone).
 pub fn record_extracted_from(cache_dir: &Path, sha256: &str, source: &Path) -> std::io::Result<()> {
+    record_extracted_from_at(cache_dir, sha256, source, std::time::SystemTime::now())
+}
+
+fn record_extracted_from_at(
+    cache_dir: &Path,
+    sha256: &str,
+    source: &Path,
+    now: std::time::SystemTime,
+) -> std::io::Result<()> {
+    let identity = settled_identity(source, now)?.unwrap_or_default();
     crate::beneath::write(
         cache_dir,
         &[EXTRACTED_FROM],
-        format!("{sha256}\n{}\n", file_identity(source)?).as_bytes(),
+        format!("{sha256}\n{identity}\n").as_bytes(),
     )
 }
 
@@ -9108,7 +9178,9 @@ mod tests {
             .0
         };
         assert!(!reuse(&trusted), "an unrecorded cache is extracted again");
-        record_extracted_from(&cache, &file_sha256(&colliding).unwrap(), &colliding).unwrap();
+        let later = std::time::SystemTime::now() + 5 * SETTLED_AFTER;
+        record_extracted_from_at(&cache, &file_sha256(&colliding).unwrap(), &colliding, later)
+            .unwrap();
         assert!(
             !reuse(&trusted),
             "another artifact's extraction is not reused"
@@ -9126,6 +9198,17 @@ mod tests {
         assert!(!cache.exists(), "nothing the other artifact left survives");
     }
 
+    /// Rewrite `pack` in place with the bytes it has, as a later rewrite: one
+    /// inside the tick of the write before it is what `SETTLED_AFTER` is for.
+    fn rewrite_later(pack: &Path) {
+        let contents = fs::read(pack).unwrap();
+        let before = fs::metadata(pack).unwrap().modified().unwrap();
+        fs::write(pack, contents).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(pack).unwrap();
+        file.set_modified(before + std::time::Duration::from_secs(1))
+            .unwrap();
+    }
+
     /// A launch skips re-checking a pack only while the file it extracted
     /// from is untouched: a rewrite in place is a different file.
     #[test]
@@ -9137,7 +9220,8 @@ mod tests {
         fs::write(&pack, b"the pack").unwrap();
         assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
 
-        record_extracted_from(&cache, "abc", &pack).unwrap();
+        let later = std::time::SystemTime::now() + 5 * SETTLED_AFTER;
+        record_extracted_from_at(&cache, "abc", &pack, later).unwrap();
         assert_eq!(
             extracted_unchanged(&cache, &pack).unwrap(),
             None,
@@ -9149,17 +9233,62 @@ mod tests {
             Some("abc")
         );
 
+        rewrite_later(&pack);
+        assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
+    }
+
+    /// A pack just written is not known by its identity: a rewrite within the
+    /// tick of that write would have the same one. It is hashed until it has
+    /// been left alone, and known by its identity from then on.
+    #[test]
+    fn a_pack_just_written_is_hashed_until_it_has_been_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("deadbeef");
+        fs::create_dir_all(&cache).unwrap();
+        mark_extracted(&cache).unwrap();
+        let pack = temp.path().join("app.smolmachine");
         fs::write(&pack, b"the pack").unwrap();
-        // With no inode or change time to go by, a rewrite shows only in the
-        // modification time, and two writes inside one tick of that clock read
-        // the same: give this one a later time, as a real rewrite has.
-        #[cfg(not(unix))]
-        {
-            let later = fs::metadata(&pack).unwrap().modified().unwrap()
-                + std::time::Duration::from_secs(1);
-            let file = fs::OpenOptions::new().write(true).open(&pack).unwrap();
-            file.set_modified(later).unwrap();
-        }
+        let digest = file_sha256(&pack).unwrap();
+        let hashed = std::cell::Cell::new(0);
+        let reuse = |now: std::time::SystemTime| {
+            extracted_from_at(
+                &cache,
+                &pack,
+                || {
+                    hashed.set(hashed.get() + 1);
+                    file_sha256(&pack)
+                },
+                now,
+            )
+            .unwrap()
+            .0
+        };
+        let now = std::time::SystemTime::now();
+
+        record_extracted_from(&cache, &digest, &pack).unwrap();
+        assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
+        assert!(reuse(now), "the same bytes are still reused");
+        assert!(reuse(now));
+        assert_eq!(hashed.get(), 2, "and read each time while the file is new");
+
+        // Left alone long enough, one more read records its identity.
+        let later = now + 5 * SETTLED_AFTER;
+        assert!(reuse(later));
+        assert_eq!(hashed.get(), 3);
+        assert_eq!(
+            extracted_unchanged(&cache, &pack).unwrap(),
+            Some(digest.clone())
+        );
+        assert!(reuse(later));
+        assert_eq!(hashed.get(), 3, "the unchanged file is not read again");
+
+        rewrite_later(&pack);
+        assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
+
+        // A file whose time is ahead of the clock never settles.
+        let ahead = fs::OpenOptions::new().write(true).open(&pack).unwrap();
+        ahead.set_modified(later + 5 * SETTLED_AFTER).unwrap();
+        record_extracted_from_at(&cache, &digest, &pack, later).unwrap();
         assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
     }
 
