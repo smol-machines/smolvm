@@ -2078,18 +2078,30 @@ pub fn extracted_from(
     source: &Path,
     digest: impl FnOnce() -> std::io::Result<String>,
 ) -> std::io::Result<(bool, String)> {
+    if let Some(recorded) = extracted_unchanged(cache_dir, source)? {
+        return Ok((true, recorded));
+    }
+    let recorded = crate::beneath::read_to_string(cache_dir, &[EXTRACTED_FROM]).unwrap_or_default();
+    let actual = digest()?;
+    let reusable = is_extracted(cache_dir) && recorded.lines().next() == Some(actual.as_str());
+    Ok((reusable, actual))
+}
+
+/// The SHA-256 recorded for `cache_dir` when it is a complete extraction of
+/// `source` and `source` is the very file it was read from, unchanged since.
+/// Known from the file's identity alone, without reading it.
+pub fn extracted_unchanged(cache_dir: &Path, source: &Path) -> std::io::Result<Option<String>> {
     let identity = file_identity(source)?;
     let recorded = crate::beneath::read_to_string(cache_dir, &[EXTRACTED_FROM]).unwrap_or_default();
     let mut lines = recorded.lines();
     let (recorded_digest, recorded_identity) = (lines.next(), lines.next());
-    let complete = is_extracted(cache_dir);
-    if let (true, Some(d), Some(i)) = (complete, recorded_digest, recorded_identity) {
+    if let (true, Some(d), Some(i)) = (is_extracted(cache_dir), recorded_digest, recorded_identity)
+    {
         if i == identity && !d.is_empty() {
-            return Ok((true, d.to_string()));
+            return Ok(Some(d.to_string()));
         }
     }
-    let actual = digest()?;
-    Ok((complete && recorded_digest == Some(actual.as_str()), actual))
+    Ok(None)
 }
 
 /// Record that `cache_dir` holds the extraction of the artifact `sha256` names,
@@ -2718,6 +2730,35 @@ pub fn extract_sidecar_for_agent(
             defer_memory_sync: None,
         },
     )
+}
+
+/// [`extract_sidecar_for_agent`], also returning the sidecar's SHA-256 when
+/// this call extracted it. It is hashed from the bytes extraction reads, so a
+/// first run does not read the whole pack again just to name it. `None` when
+/// nothing was extracted, or the file changed while it was read.
+pub fn extract_sidecar_for_agent_hashed(
+    sidecar_path: &Path,
+    cache_dir: &Path,
+    footer: &PackFooter,
+    force: bool,
+    debug: bool,
+    agent_version: Option<&str>,
+) -> std::io::Result<Option<String>> {
+    let mut observed = None;
+    extract_sidecar_capped(
+        sidecar_path,
+        cache_dir,
+        footer,
+        force,
+        debug,
+        true,
+        ExtractContext {
+            agent_version,
+            digest_out: cfg!(unix).then_some(&mut observed),
+            defer_memory_sync: None,
+        },
+    )?;
+    Ok(observed.and_then(|mut proof| proof.digest_for(sidecar_path)))
 }
 
 struct ExtractContext<'a> {
@@ -4703,6 +4744,29 @@ mod resume_extract_tests {
             .write_all(&footer.to_bytes())
             .unwrap();
         footer
+    }
+
+    /// A first extraction names the pack by the bytes it read, so the caller
+    /// need not hash the whole file again; one that extracts nothing names
+    /// nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_extraction_hashes_the_pack_it_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let artifact = temp.path().join("app.smolmachine");
+        let footer = sidecar_with_memory(&artifact, &[7; 3 * 1024 * 1024]);
+        let cache = temp.path().join("cache");
+
+        let digest =
+            extract_sidecar_for_agent_hashed(&artifact, &cache, &footer, false, false, None)
+                .unwrap();
+        assert_eq!(digest, Some(file_sha256(&artifact).unwrap()));
+        assert!(is_extracted(&cache));
+
+        let again =
+            extract_sidecar_for_agent_hashed(&artifact, &cache, &footer, false, false, None)
+                .unwrap();
+        assert_eq!(again, None);
     }
 
     /// A resume extracts its pause while an off-host export links and unlinks
@@ -9060,6 +9124,43 @@ mod tests {
         fs::write(cache.join("planted"), b"x").unwrap();
         clear_for_extraction(&cache);
         assert!(!cache.exists(), "nothing the other artifact left survives");
+    }
+
+    /// A launch skips re-checking a pack only while the file it extracted
+    /// from is untouched: a rewrite in place is a different file.
+    #[test]
+    fn a_pack_is_unchanged_only_until_it_is_rewritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("deadbeef");
+        fs::create_dir_all(&cache).unwrap();
+        let pack = temp.path().join("app.smolmachine");
+        fs::write(&pack, b"the pack").unwrap();
+        assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
+
+        record_extracted_from(&cache, "abc", &pack).unwrap();
+        assert_eq!(
+            extracted_unchanged(&cache, &pack).unwrap(),
+            None,
+            "an incomplete extraction is not reused"
+        );
+        mark_extracted(&cache).unwrap();
+        assert_eq!(
+            extracted_unchanged(&cache, &pack).unwrap().as_deref(),
+            Some("abc")
+        );
+
+        fs::write(&pack, b"the pack").unwrap();
+        // With no inode or change time to go by, a rewrite shows only in the
+        // modification time, and two writes inside one tick of that clock read
+        // the same: give this one a later time, as a real rewrite has.
+        #[cfg(not(unix))]
+        {
+            let later = fs::metadata(&pack).unwrap().modified().unwrap()
+                + std::time::Duration::from_secs(1);
+            let file = fs::OpenOptions::new().write(true).open(&pack).unwrap();
+            file.set_modified(later).unwrap();
+        }
+        assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
     }
 
     #[test]

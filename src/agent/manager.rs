@@ -4209,17 +4209,40 @@ impl AgentManager {
         // the isolated VMM then only needs permission to connect to its socket.
         // Forkable CUDA cannot safely fall back in-process because restored
         // clones must reconnect to the golden's daemon-owned device state.
+        // A CUDA machine's domain: its golden's for a fork clone, its own
+        // otherwise. The boot dials that domain's daemon and no other.
+        #[cfg(unix)]
+        let cuda_domain = if (features.cuda || resources.cuda)
+            && std::env::var_os("SMOLVM_CUDA_DAEMON").is_none()
+        {
+            match self.name() {
+                Some(name) => Some(
+                    crate::cuda_daemon::assign_machine_domain(
+                        &vm_data_dir(name),
+                        features.snapshot_dir.as_deref(),
+                    )
+                    .map_err(|error| Error::agent("assign CUDA domain", error.to_string()))?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
         #[cfg(unix)]
         {
             let shared_setting = std::env::var("SMOLVM_CUDA_SHARED").ok();
             let external_daemon = std::env::var_os("SMOLVM_CUDA_DAEMON").is_some();
             let fork_context = features.forkable || features.snapshot_dir.is_some();
+            // A sandboxed (`enforce`) boot cannot exec, so its CUDA daemon is
+            // started here, while this process may still create it.
+            let sandboxed = std::env::var("SMOLVM_SECCOMP").as_deref() == Ok("enforce");
             if needs_managed_cuda_daemon(
                 features.cuda || resources.cuda,
                 fork_context,
                 shared_setting.as_deref(),
                 external_daemon,
-            ) {
+            ) || ((features.cuda || resources.cuda) && sandboxed && !external_daemon)
+            {
                 let daemon_executable = match crate::embedded::bundle::boot_binary() {
                     Some(path) => path,
                     None => crate::process::self_exe_for_spawn()
@@ -4228,6 +4251,7 @@ impl AgentManager {
                 crate::cuda_daemon::ensure_running_with_executable(
                     &daemon_executable,
                     fork_context,
+                    crate::cuda_daemon::socket_path_for(cuda_domain.as_deref()),
                 )
                 .map_err(|error| Error::agent("start shared CUDA daemon", error.to_string()))?;
             }
@@ -4482,6 +4506,10 @@ impl AgentManager {
             // exposure the forkable golden already accepts (single-tenant).
             if cuda_clone {
                 v.push(("SMOLVM_CUDA_CLONE_PTRACEABLE", "1".to_string()));
+            }
+            #[cfg(unix)]
+            if let Some(domain) = &cuda_domain {
+                v.push((crate::cuda_daemon::CUDA_DOMAIN_ENV, domain.clone()));
             }
             // Shared CUDA daemon: forward an explicit operator setting as-is.
             // SHARED=1 => smolvm spawns/manages the daemon; DAEMON=X => external.

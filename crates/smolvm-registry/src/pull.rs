@@ -10,7 +10,7 @@
 
 use crate::cache::BlobCache;
 use crate::client::RegistryClient;
-use crate::{OciManifest, RegistryError, Result, LAYER_MEDIA_TYPE};
+use crate::{OciDescriptor, OciManifest, RegistryError, Result, LAYER_MEDIA_TYPE};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -119,6 +119,29 @@ async fn pull_unrecorded(
     blob_peers: &[String],
     on_progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PullResult> {
+    let layer = resolve_layer(client, repo, reference, cache).await?;
+    fetch_layer(
+        client,
+        repo,
+        &layer.digest,
+        layer.size,
+        output,
+        cache,
+        blob_peers,
+        on_progress,
+    )
+    .await
+}
+
+/// The `.smolmachine` layer `reference` names in `repo`, read from its
+/// manifest without fetching the blob. A caller that needs one particular pack
+/// can check what a tag names now before downloading it.
+pub async fn resolve_layer(
+    client: &RegistryClient,
+    repo: &str,
+    reference: &str,
+    cache: &BlobCache,
+) -> Result<OciDescriptor> {
     // 1. Fetch the manifest, resolving a multi-platform index to this machine's
     //    host-platform entry (Docker-style fan-out). Shared with `inspect`.
     //    A manifest already fetched from this repo by digest cannot have changed,
@@ -146,28 +169,16 @@ async fn pull_unrecorded(
     let manifest: OciManifest = serde_json::from_slice(&manifest_bytes)?;
 
     // 2. Find the smolmachine layer.
-    let layer = manifest
+    manifest
         .layers
-        .iter()
+        .into_iter()
         .find(|l| l.media_type == LAYER_MEDIA_TYPE)
         .ok_or_else(|| {
             RegistryError::InvalidManifest(format!(
                 "no layer with media type {} in manifest",
                 LAYER_MEDIA_TYPE
             ))
-        })?;
-
-    fetch_layer(
-        client,
-        repo,
-        &layer.digest,
-        layer.size,
-        output,
-        cache,
-        blob_peers,
-        on_progress,
-    )
-    .await
+        })
 }
 
 /// Fetch the `.smolmachine` blob `digest` of `size` bytes that `repo` holds:
@@ -1088,6 +1099,38 @@ mod tests {
             .expect("the older pack is still in the repository");
         assert_eq!(by_digest.digest, old_digest);
         assert_eq!(std::fs::read(&by_digest.path).unwrap(), old);
+    }
+
+    /// What a tag names now is read from its manifest alone: a restore whose
+    /// pack the tag no longer names learns so without downloading the new one.
+    #[tokio::test]
+    async fn the_layer_a_tag_names_is_resolved_without_fetching_it() {
+        let new_digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/myrepo/manifests/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                serde_json::to_vec(&manifest_for(new_digest, 1 << 30)).unwrap(),
+                MANIFEST_MEDIA_TYPE,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{new_digest}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let client = RegistryClient::new(server.uri());
+        let layer = resolve_layer(&client, "myrepo", "latest", &cache)
+            .await
+            .unwrap();
+        assert_eq!(layer.digest, new_digest);
+        assert_eq!(layer.size, 1 << 30);
     }
 
     /// What arrives for a digest is checked against it: a body that is not the

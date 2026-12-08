@@ -3338,6 +3338,21 @@ impl Drop for RingFileMapping {
     }
 }
 
+/// The largest ring page a guest may declare (a 2 MiB huge page), and the
+/// most pages each ring may have: ring capacity and sizes are computed from
+/// these, so a guest's values must stay where that arithmetic is exact.
+const MAX_RING_PAGE: usize = 2 * 1024 * 1024;
+const MAX_RING_PAGES: usize = 1024;
+const MAX_BOUNCE_PAGES: usize = 4096;
+
+/// Whether a guest's ring layout is one the host will map.
+fn ring_layout_ok(page_size: usize, req_n: usize, resp_n: usize, bounce_n: usize) -> bool {
+    (crate::ring::HEADER_SIZE + crate::ring::RECORD_SIZE..=MAX_RING_PAGE).contains(&page_size)
+        && (1..=MAX_RING_PAGES).contains(&req_n)
+        && (1..=MAX_RING_PAGES).contains(&resp_n)
+        && bounce_n <= MAX_BOUNCE_PAGES
+}
+
 impl HostRings {
     fn map(
         backend: &mut dyn Backend,
@@ -3347,10 +3362,7 @@ impl HostRings {
         bounce_pages: &[u64],
     ) -> Result<HostRings, i32> {
         let ps = page_size as usize;
-        if ps < crate::ring::HEADER_SIZE + crate::ring::RECORD_SIZE
-            || req_pages.is_empty()
-            || resp_pages.is_empty()
-        {
+        if !ring_layout_ok(ps, req_pages.len(), resp_pages.len(), bounce_pages.len()) {
             return Err(1); // CUDA_ERROR_INVALID_VALUE
         }
         let mut map_all = |gpas: &[u64]| -> Result<Vec<*mut u8>, i32> {
@@ -3389,13 +3401,7 @@ impl HostRings {
         fname: &[u8],
     ) -> Result<HostRings, i32> {
         let ps = page_size as usize;
-        if ps < crate::ring::HEADER_SIZE + crate::ring::RECORD_SIZE
-            || req_n == 0
-            || resp_n == 0
-            || req_n > 1024
-            || resp_n > 1024
-            || bounce_n > 4096
-        {
+        if !ring_layout_ok(ps, req_n as usize, resp_n as usize, bounce_n as usize) {
             return Err(1);
         }
         let total = (req_n + resp_n + bounce_n) as usize * ps;
@@ -3449,6 +3455,77 @@ impl HostRings {
             }
         }
         true
+    }
+}
+
+/// Consecutive times the request ring may claim a record it never publishes
+/// (the guest moved the head, not the slot) before the wait sleeps on the
+/// doorbell anyway. A real producer finishes publishing within one spin round.
+const STALLED_PARKS: u32 = 64;
+
+/// The guest's next request record: spin briefly, then park and sleep on its
+/// doorbell. The ring header is guest memory, so a guest can make it claim a
+/// record forever; past [`STALLED_PARKS`] such claims the wait sleeps on the
+/// doorbell with the parked flag left set, so a real publish still kicks and a
+/// guest that has gone is noticed. `None` when the guest closed the socket.
+fn next_request<S: Read>(
+    ring: &crate::ring::Ring,
+    stream: &mut S,
+) -> std::io::Result<Option<(Vec<u8>, u32)>> {
+    let mut stalled = 0u32;
+    loop {
+        for _ in 0..20_000 {
+            if let Some(rec) = ring.try_pop() {
+                return Ok(Some(rec));
+            }
+            std::hint::spin_loop();
+        }
+        if ring.park() {
+            stalled += 1;
+            if stalled < STALLED_PARKS {
+                continue;
+            }
+            ring.park_regardless();
+        }
+        stalled = 0;
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Ok(0) => return Ok(None),
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        ring.unpark();
+    }
+}
+
+/// How long a chunked response waits for the guest to free the bounce pages.
+const CONTINUE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The guest's continue record during a chunked response. The guest posts it
+/// without a doorbell, so this polls: briefly hot, then backing off to short
+/// sleeps, and gives up after [`CONTINUE_DEADLINE`] rather than holding a
+/// thread for a guest that stopped or went away.
+fn await_continue(ring: &crate::ring::Ring) -> std::io::Result<(Vec<u8>, u32)> {
+    for _ in 0..20_000 {
+        if let Some(rec) = ring.try_pop() {
+            return Ok(rec);
+        }
+        std::hint::spin_loop();
+    }
+    let started = std::time::Instant::now();
+    let mut nap = std::time::Duration::from_micros(10);
+    loop {
+        if let Some(rec) = ring.try_pop() {
+            return Ok(rec);
+        }
+        if started.elapsed() >= CONTINUE_DEADLINE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "ring: no continue record from the guest",
+            ));
+        }
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(std::time::Duration::from_millis(1));
     }
 }
 
@@ -3555,6 +3632,8 @@ fn serve_rings<S: Read + Write>(
     };
     // Reassembly buffer for oversized frames arriving as bounce chunks.
     let mut pending: Vec<u8> = Vec::new();
+    // The size the frame being chunked in declared with its first chunk.
+    let mut pending_total = 0usize;
     // Push one response. Oversized ones chunk through the bounce pages: the
     // guest posts a continue record (16×0xFF, LEN_INDIRECT) on the request
     // ring after copying each non-final chunk out — unambiguous because a
@@ -3598,14 +3677,9 @@ fn serve_rings<S: Read + Write>(
             off += chunk;
             if off < total {
                 // Await the guest's continue record before refilling.
-                loop {
-                    if let Some((p, f)) = rings.req.try_pop() {
-                        if f & LEN_INDIRECT != 0 && p == [0xFF; 16] {
-                            break;
-                        }
-                        return Err(std::io::Error::other("ring: expected continue"));
-                    }
-                    std::hint::spin_loop();
+                let (p, f) = await_continue(&rings.req)?;
+                if f & LEN_INDIRECT == 0 || p != [0xFF; 16] {
+                    return Err(std::io::Error::other("ring: expected continue"));
                 }
             }
         }
@@ -3615,33 +3689,12 @@ fn serve_rings<S: Read + Write>(
         let t_idle = std::time::Instant::now();
         let (payload, flags) = match rings.req.try_pop() {
             Some(rec) => rec,
-            None => {
-                // Adaptive wait: spin briefly, then park and block on a
-                // doorbell byte from the guest.
-                let mut found = None;
-                for _ in 0..20_000 {
-                    if let Some(rec) = rings.req.try_pop() {
-                        found = Some(rec);
-                        break;
-                    }
-                    std::hint::spin_loop();
-                }
-                match found {
-                    Some(rec) => rec,
-                    None => {
-                        if !rings.req.park() {
-                            let mut byte = [0u8; 1];
-                            match stream.read(&mut byte) {
-                                Ok(0) => return Ok(()), // guest closed
-                                Ok(_) => {}
-                                Err(e) => return Err(e),
-                            }
-                            rings.req.unpark();
-                        }
-                        continue;
-                    }
-                }
-            }
+            // Adaptive wait: spin briefly, then park and block on a doorbell
+            // byte from the guest.
+            None => match next_request(&rings.req, &mut stream)? {
+                Some(rec) => rec,
+                None => return Ok(()), // guest closed
+            },
         };
         if prof.on {
             prof.idle += t_idle.elapsed().as_micros();
@@ -3659,6 +3712,15 @@ fn serve_rings<S: Read + Write>(
             let chunk = u64::from_le_bytes(payload[8..16].try_into().unwrap()) as usize;
             if total > crate::proto::MAX_MSG || chunk > rings.bounce.len() * rings.page_size {
                 return Err(std::io::Error::other("ring: oversized chunk"));
+            }
+            // Every chunk of a frame names the size the first one declared, and
+            // together they may not run past it: the frame stays within
+            // MAX_MSG however the guest splits it.
+            if pending.is_empty() {
+                pending_total = total;
+            }
+            if total != pending_total || pending.len() + chunk > total {
+                return Err(std::io::Error::other("ring: chunk past its frame"));
             }
             let mut left = chunk;
             for &page in &rings.bounce {
@@ -8335,5 +8397,81 @@ mod tests {
             st, CUDA_ERROR_NOT_SUPPORTED,
             "mismatched proto hash must be rejected"
         );
+    }
+}
+
+#[cfg(test)]
+mod ring_layout_tests {
+    use super::*;
+
+    #[test]
+    fn a_ring_layout_is_mapped_only_within_its_bounds() {
+        assert!(ring_layout_ok(4096, 1, 1, 0));
+        assert!(ring_layout_ok(
+            MAX_RING_PAGE,
+            MAX_RING_PAGES,
+            MAX_RING_PAGES,
+            MAX_BOUNCE_PAGES
+        ));
+        // A page too small for the header and one record, or past a huge page.
+        assert!(!ring_layout_ok(crate::ring::HEADER_SIZE, 1, 1, 0));
+        assert!(!ring_layout_ok(MAX_RING_PAGE + 1, 1, 1, 0));
+        assert!(!ring_layout_ok(u32::MAX as usize, 1, 1, 0));
+        // Empty or oversized rings.
+        assert!(!ring_layout_ok(4096, 0, 1, 0));
+        assert!(!ring_layout_ok(4096, 1, 0, 0));
+        assert!(!ring_layout_ok(4096, MAX_RING_PAGES + 1, 1, 0));
+        assert!(!ring_layout_ok(4096, 1, 1, MAX_BOUNCE_PAGES + 1));
+    }
+
+    #[test]
+    fn the_largest_ring_has_a_capacity_that_fits_its_counter() {
+        let capacity = crate::ring::Ring::capacity_for(MAX_RING_PAGES, MAX_RING_PAGE) as usize;
+        let exact = (MAX_RING_PAGE - crate::ring::HEADER_SIZE) / crate::ring::RECORD_SIZE
+            + (MAX_RING_PAGES - 1) * (MAX_RING_PAGE / crate::ring::RECORD_SIZE);
+        assert_eq!(capacity, exact, "no truncation to u32 within the bounds");
+    }
+}
+
+#[cfg(test)]
+mod ring_wait_tests {
+    use super::*;
+
+    fn ring(backing: &mut [Vec<u8>]) -> crate::ring::Ring {
+        let pages: Vec<*mut u8> = backing.iter_mut().map(|p| p.as_mut_ptr()).collect();
+        // SAFETY: each test keeps `backing` alive past the ring.
+        unsafe { crate::ring::Ring::from_pages(pages, 4096) }
+    }
+
+    #[test]
+    fn a_ring_claiming_a_record_it_never_publishes_does_not_hold_the_wait() {
+        let mut backing = vec![vec![0u8; 4096]; 2];
+        let ring = ring(&mut backing);
+        // The guest moves the producer head (header offset 0) without
+        // publishing the slot, then goes away.
+        unsafe { (backing[0].as_mut_ptr() as *mut u32).write_volatile(5) };
+        let mut gone = std::io::Cursor::new(Vec::<u8>::new());
+        assert!(next_request(&ring, &mut gone).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_published_record_is_returned_and_a_doorbell_wakes_the_wait() {
+        let mut backing = vec![vec![0u8; 4096]; 2];
+        let ring = ring(&mut backing);
+        assert!(ring.try_push(b"req", 0));
+        let mut quiet = std::io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(next_request(&ring, &mut quiet).unwrap().unwrap().0, b"req");
+        // Empty ring, guest gone: the wait ends instead of spinning.
+        assert!(next_request(&ring, &mut quiet).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_continue_record_is_taken_when_it_arrives() {
+        let mut backing = vec![vec![0u8; 4096]; 2];
+        let ring = ring(&mut backing);
+        assert!(ring.try_push(&[0xFF; 16], crate::ring::LEN_INDIRECT));
+        let (payload, flags) = await_continue(&ring).unwrap();
+        assert_eq!(payload, vec![0xFF; 16]);
+        assert_ne!(flags & crate::ring::LEN_INDIRECT, 0);
     }
 }
