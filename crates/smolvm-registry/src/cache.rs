@@ -197,20 +197,31 @@ impl BlobCache {
         if let Some(path) = self.get(digest) {
             return Ok(path);
         }
-        let mut source = fs::File::open(source)?;
         // A `.partial` file is excluded from eviction until it is published.
-        let mut staged = tempfile::Builder::new()
+        // `fs::copy` clones where the filesystem can (APFS, and reflinks on
+        // Linux), so a pack of gigabytes is not written out again; the copy
+        // is then hashed, so what gets published is what was checked.
+        let staged = tempfile::Builder::new()
             .suffix(".partial")
-            .tempfile_in(&self.root)?;
+            .make_in(&self.root, |path| {
+                if path.exists() {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                if let Err(error) = fs::copy(source, path) {
+                    let _ = fs::remove_file(path);
+                    return Err(error);
+                }
+                fs::OpenOptions::new().read(true).write(true).open(path)
+            })?;
         let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 1024 * 1024];
+        let mut buffer = vec![0u8; 1024 * 1024];
         let mut size = 0u64;
+        let mut copy = staged.as_file();
         loop {
-            let count = source.read(&mut buffer)?;
+            let count = copy.read(&mut buffer)?;
             if count == 0 {
                 break;
             }
-            staged.write_all(&buffer[..count])?;
             hasher.update(&buffer[..count]);
             size += count as u64;
         }
@@ -606,6 +617,11 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         assert!(cache.get(&wrong).is_none());
+        assert_eq!(
+            fs::read_dir(tmp.path().join("cache")).unwrap().count(),
+            0,
+            "a refused import leaves no staged copy behind"
+        );
 
         let cached = cache.put_file_verified(&digest, &source).unwrap();
         fs::remove_file(&source).unwrap();
