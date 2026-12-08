@@ -388,11 +388,13 @@ fn copy_verified_archive(src: &Path, dst: &Path, hash: &str) -> Result<()> {
         if path.exists() {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
-        if let Err(error) = std::fs::copy(src, path) {
+        let staged = std::fs::copy(src, path)
+            .and_then(|_| private_to_owner(path))
+            .and_then(|()| std::fs::File::open(path));
+        if staged.is_err() {
             let _ = std::fs::remove_file(path);
-            return Err(error);
         }
-        std::fs::File::open(path)
+        staged
     })?;
     let mut copy = tmp.as_file();
     let mut hasher = Sha256::new();
@@ -414,6 +416,24 @@ fn copy_verified_archive(src: &Path, dst: &Path, hash: &str) -> Result<()> {
     tmp.persist(dst)
         .map_err(|e| Error::storage("image archive cache", e.to_string()))?;
     Ok(())
+}
+
+/// Give a copied file the mode a new file of the cache has. `fs::copy` brings
+/// the source's mode with it, and an archive anyone may write would leave a
+/// cache entry anyone may change after its hash was checked.
+fn private_to_owner(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)
+    }
 }
 
 /// Create `dir` and its missing parents, and leave `dir` enterable by every
@@ -804,6 +824,31 @@ mod tests {
                 .ino(),
             std::fs::metadata(&built).unwrap().ino()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_archive_does_not_take_its_source_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entry = dir.path().join("cache");
+        std::fs::create_dir_all(&entry).unwrap();
+        let hash = hex::encode(Sha256::digest(b"the image"));
+        // Staged for the owner alone whatever the archive allowed; the caller
+        // then opens it to readers, never to writers.
+        for mode in [0o444, 0o666] {
+            let archive = dir.path().join(format!("image-{mode:o}.tar"));
+            std::fs::write(&archive, b"the image").expect("write archive");
+            std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(mode)).unwrap();
+            let staged = entry.join(ARCHIVE_FILE);
+
+            copy_verified_archive(&archive, &staged, &hash).expect("stage");
+            let staged_mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+            assert_eq!(staged_mode, 0o600, "source mode {mode:o}");
+            make_archive_readable(&staged).unwrap();
+            let shared_mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+            assert_eq!(shared_mode, 0o644, "source mode {mode:o}");
+        }
     }
 
     #[test]
