@@ -471,13 +471,13 @@ pub enum MachineCmd {
     #[command(hide = true)]
     ImageFeed(ImageFeedCmd),
     /// Run a container image in an ephemeral machine
-    Run(RunCmd),
+    Run(Box<RunCmd>),
 
     /// Run a command in a machine (inside its image's container, if it has one)
     Exec(ExecCmd),
 
     /// Create a new named machine configuration
-    Create(CreateCmd),
+    Create(Box<CreateCmd>),
 
     /// Start a machine
     Start(StartCmd),
@@ -538,7 +538,7 @@ pub enum MachineCmd {
     Resize(ResizeCmd),
 
     /// Modify settings on a stopped machine (mounts, ports, resources, disks, command)
-    Update(UpdateCmd),
+    Update(Box<UpdateCmd>),
 
     /// List cached images and storage usage
     Images(ImagesCmd),
@@ -4411,7 +4411,7 @@ mod tests {
         let MachineCmd::Update(cmd) = TestMachineCli::parse_from(argv).command else {
             panic!("expected machine update command");
         };
-        cmd
+        *cmd
     }
 
     /// smolvm#2476: the private allow list is a stopped-machine change, never
