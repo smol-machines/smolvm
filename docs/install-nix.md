@@ -39,6 +39,11 @@ Running microVMs needs `/dev/kvm` on Linux; on NixOS enable it with
 `virtualisation.kvmgt.enable = true;` (Intel) or ensure the `kvm` module is
 loaded and your user is in the `kvm` group.
 
+## Developing smolvm
+
+`nix develop` in a checkout opens a shell for building smolvm from source; see
+[DEVELOPMENT.md](DEVELOPMENT.md#with-nix).
+
 ## Notes
 
 - It is a **binary repackage** (`sourceProvenance = binaryNativeCode`): the same
