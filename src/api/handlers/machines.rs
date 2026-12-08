@@ -5170,8 +5170,9 @@ async fn batch_branch(
         .map(|(name, _)| name)
         .collect();
     let names = batch_child_names(&req, &source, &taken)?;
+    state.ensure_nested_virt_allowed(record.nested_virt.unwrap_or(false))?;
     let labels = req.labels.clone().unwrap_or_else(|| record.labels.clone());
-    let mut clones = Vec::with_capacity(names.len());
+    let mut children = Vec::with_capacity(names.len());
     for name in names {
         let child: ForkRequest = serde_json::from_value(serde_json::json!({
             "name": name,
@@ -5182,23 +5183,49 @@ async fn batch_branch(
             "ports": req.ports,
         }))
         .map_err(|error| ApiError::internal(format!("build branch request: {error}")))?;
-        match fork_machine_inner(state.clone(), source.clone(), child).await {
+        children.push(child);
+    }
+    // Queue every child before serving any, so they share one checkpoint of
+    // the source and boot together, as concurrent branch requests do. Waiting
+    // on each child before asking for the next made every child a batch of one.
+    let mut replies = Vec::with_capacity(children.len());
+    for child in children {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        state.queue_branch(
+            &source,
+            crate::api::state::QueuedBranch { req: child, reply },
+        );
+        replies.push(result);
+    }
+    tokio::spawn(serve_queued_branches(state.clone(), source.clone()));
+    let mut clones = Vec::with_capacity(replies.len());
+    let mut failed = None;
+    for result in replies {
+        let outcome = result.await.unwrap_or_else(|error| {
+            Err(ApiError::internal(format!(
+                "machine lifecycle task failed: {error}"
+            )))
+        });
+        match outcome {
             Ok(info) => clones.push(info),
             Err(error) => {
-                for made in &clones {
-                    let _ = delete_machine_transaction(
-                        state.clone(),
-                        made.name.clone(),
-                        DeleteQuery {
-                            force: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                }
-                return Err(error);
+                failed.get_or_insert(error);
             }
         }
+    }
+    if let Some(error) = failed {
+        for made in &clones {
+            let _ = delete_machine_transaction(
+                state.clone(),
+                made.name.clone(),
+                DeleteQuery {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+        return Err(error);
     }
     Ok((
         axum::http::StatusCode::CREATED,
