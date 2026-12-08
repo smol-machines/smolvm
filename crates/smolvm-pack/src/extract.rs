@@ -2732,6 +2732,35 @@ pub fn extract_sidecar_for_agent(
     )
 }
 
+/// [`extract_sidecar_for_agent`], also returning the sidecar's SHA-256 when
+/// this call extracted it. It is hashed from the bytes extraction reads, so a
+/// first run does not read the whole pack again just to name it. `None` when
+/// nothing was extracted, or the file changed while it was read.
+pub fn extract_sidecar_for_agent_hashed(
+    sidecar_path: &Path,
+    cache_dir: &Path,
+    footer: &PackFooter,
+    force: bool,
+    debug: bool,
+    agent_version: Option<&str>,
+) -> std::io::Result<Option<String>> {
+    let mut observed = None;
+    extract_sidecar_capped(
+        sidecar_path,
+        cache_dir,
+        footer,
+        force,
+        debug,
+        true,
+        ExtractContext {
+            agent_version,
+            digest_out: cfg!(unix).then_some(&mut observed),
+            defer_memory_sync: None,
+        },
+    )?;
+    Ok(observed.and_then(|mut proof| proof.digest_for(sidecar_path)))
+}
+
 struct ExtractContext<'a> {
     agent_version: Option<&'a str>,
     digest_out: Option<&'a mut Option<ArtifactDigestProof>>,
@@ -4715,6 +4744,29 @@ mod resume_extract_tests {
             .write_all(&footer.to_bytes())
             .unwrap();
         footer
+    }
+
+    /// A first extraction names the pack by the bytes it read, so the caller
+    /// need not hash the whole file again; one that extracts nothing names
+    /// nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_extraction_hashes_the_pack_it_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let artifact = temp.path().join("app.smolmachine");
+        let footer = sidecar_with_memory(&artifact, &[7; 3 * 1024 * 1024]);
+        let cache = temp.path().join("cache");
+
+        let digest =
+            extract_sidecar_for_agent_hashed(&artifact, &cache, &footer, false, false, None)
+                .unwrap();
+        assert_eq!(digest, Some(file_sha256(&artifact).unwrap()));
+        assert!(is_extracted(&cache));
+
+        let again =
+            extract_sidecar_for_agent_hashed(&artifact, &cache, &footer, false, false, None)
+                .unwrap();
+        assert_eq!(again, None);
     }
 
     /// A resume extracts its pause while an off-host export links and unlinks
