@@ -4726,7 +4726,8 @@ pub fn materialize_pack_layers(name: &str, sidecar: &Path) -> Result<()> {
 ///
 /// Uses [`smolvm_pack::extract::extract_verified_checkpoint_sidecar`] so the
 /// full sidecar checksum is still verified in one sequential read before any
-/// extracted file is installed.
+/// extracted file is installed, unless this process already verified the
+/// same unchanged file.
 pub fn extract_checkpoint_for_restore(
     sidecar: &Path,
     dest: &Path,
@@ -4735,10 +4736,36 @@ pub fn extract_checkpoint_for_restore(
     checkpoint: &PortableCheckpointManifest,
 ) -> Result<()> {
     let (skip, required) = restore_extract_filter(manifest, checkpoint, false, &[]);
-    smolvm_pack::extract::extract_verified_checkpoint_sidecar(
-        sidecar, dest, footer, &skip, &required,
-    )
-    .map_err(|error| Error::agent("extract checkpoint sidecar", error.to_string()))
+    extract_restore_sidecar(sidecar, dest, footer, &skip, &required)
+}
+
+/// Extract `sidecar` for a restore, verifying its full checksum on the way
+/// unless this process already verified the same unchanged file.
+fn extract_restore_sidecar(
+    sidecar: &Path,
+    dest: &Path,
+    footer: &smolvm_pack::PackFooter,
+    skip: &[PathBuf],
+    required: &[PathBuf],
+) -> Result<()> {
+    // A full verification this process already made of this very file covers
+    // its bytes (one is remembered only when nobody else can write the file),
+    // so they are not read through a second time for the checksum. The file
+    // must still be that one once extracted, or what came out may not be.
+    #[cfg(unix)]
+    if remembered_verification(sidecar).is_some_and(|known| known.to_bytes() == footer.to_bytes()) {
+        smolvm_pack::extract::extract_checkpoint_sidecar(sidecar, dest, footer, skip, required)
+            .map_err(|error| Error::agent("extract checkpoint sidecar", error.to_string()))?;
+        if remembered_verification(sidecar).is_none() {
+            return Err(Error::agent(
+                "extract checkpoint sidecar",
+                format!("{} changed while it was being extracted", sidecar.display()),
+            ));
+        }
+        return Ok(());
+    }
+    smolvm_pack::extract::extract_verified_checkpoint_sidecar(sidecar, dest, footer, skip, required)
+        .map_err(|error| Error::agent("extract checkpoint sidecar", error.to_string()))
 }
 
 /// Build the `(skip, required)` path lists for selective checkpoint sidecar
@@ -9880,6 +9907,38 @@ mod tests {
         assert!(matches!(outcome, SidecarVerification::ChangedDuringRead));
         assert!(verified_sidecar_footer(&artifact).is_ok());
         assert!(verified_sidecar_footer(&alias).is_ok());
+    }
+
+    /// A restore of a file this process already verified extracts it without
+    /// checking every byte again; one changed since is checked in full, so a
+    /// corrupted byte is still refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_reuses_its_verification_only_while_the_file_is_unchanged() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let artifact = packed_sidecar(dir.path(), "a.smolcheckpoint", "restore-once");
+        std::fs::set_permissions(&artifact, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let footer = verified_sidecar_footer(&artifact).unwrap();
+        assert!(remembered_verification(&artifact).is_some());
+        extract_restore_sidecar(&artifact, &dir.path().join("first"), &footer, &[], &[]).unwrap();
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&artifact)
+            .unwrap();
+        file.seek(SeekFrom::Start(footer.assets_size / 2)).unwrap();
+        file.write_all(&[0xff; 16]).unwrap();
+        drop(file);
+        assert!(remembered_verification(&artifact).is_none());
+        let refused =
+            extract_restore_sidecar(&artifact, &dir.path().join("second"), &footer, &[], &[]);
+        assert!(
+            refused.is_err(),
+            "a corrupted file must not extract cleanly"
+        );
     }
 
     /// Creates from one private pack verify it once, not on every create
