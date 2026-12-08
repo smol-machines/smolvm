@@ -2078,18 +2078,30 @@ pub fn extracted_from(
     source: &Path,
     digest: impl FnOnce() -> std::io::Result<String>,
 ) -> std::io::Result<(bool, String)> {
+    if let Some(recorded) = extracted_unchanged(cache_dir, source)? {
+        return Ok((true, recorded));
+    }
+    let recorded = crate::beneath::read_to_string(cache_dir, &[EXTRACTED_FROM]).unwrap_or_default();
+    let actual = digest()?;
+    let reusable = is_extracted(cache_dir) && recorded.lines().next() == Some(actual.as_str());
+    Ok((reusable, actual))
+}
+
+/// The SHA-256 recorded for `cache_dir` when it is a complete extraction of
+/// `source` and `source` is the very file it was read from, unchanged since.
+/// Known from the file's identity alone, without reading it.
+pub fn extracted_unchanged(cache_dir: &Path, source: &Path) -> std::io::Result<Option<String>> {
     let identity = file_identity(source)?;
     let recorded = crate::beneath::read_to_string(cache_dir, &[EXTRACTED_FROM]).unwrap_or_default();
     let mut lines = recorded.lines();
     let (recorded_digest, recorded_identity) = (lines.next(), lines.next());
-    let complete = is_extracted(cache_dir);
-    if let (true, Some(d), Some(i)) = (complete, recorded_digest, recorded_identity) {
+    if let (true, Some(d), Some(i)) = (is_extracted(cache_dir), recorded_digest, recorded_identity)
+    {
         if i == identity && !d.is_empty() {
-            return Ok((true, d.to_string()));
+            return Ok(Some(d.to_string()));
         }
     }
-    let actual = digest()?;
-    Ok((complete && recorded_digest == Some(actual.as_str()), actual))
+    Ok(None)
 }
 
 /// Record that `cache_dir` holds the extraction of the artifact `sha256` names,
@@ -9060,6 +9072,33 @@ mod tests {
         fs::write(cache.join("planted"), b"x").unwrap();
         clear_for_extraction(&cache);
         assert!(!cache.exists(), "nothing the other artifact left survives");
+    }
+
+    /// A launch skips re-checking a pack only while the file it extracted
+    /// from is untouched: a rewrite in place is a different file.
+    #[test]
+    fn a_pack_is_unchanged_only_until_it_is_rewritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("deadbeef");
+        fs::create_dir_all(&cache).unwrap();
+        let pack = temp.path().join("app.smolmachine");
+        fs::write(&pack, b"the pack").unwrap();
+        assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
+
+        record_extracted_from(&cache, "abc", &pack).unwrap();
+        assert_eq!(
+            extracted_unchanged(&cache, &pack).unwrap(),
+            None,
+            "an incomplete extraction is not reused"
+        );
+        mark_extracted(&cache).unwrap();
+        assert_eq!(
+            extracted_unchanged(&cache, &pack).unwrap().as_deref(),
+            Some("abc")
+        );
+
+        fs::write(&pack, b"the pack").unwrap();
+        assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
     }
 
     #[test]

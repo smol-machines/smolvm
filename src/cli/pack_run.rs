@@ -563,27 +563,35 @@ impl PackRunCmd {
         let footer = read_footer_from_sidecar(&sidecar_path)
             .map_err(|e| Error::agent("read footer", e.to_string()))?;
 
-        match verify_sidecar_checksum(&sidecar_path, &footer) {
-            Ok(true) => {
-                if self.debug {
-                    eprintln!("debug: sidecar checksum verified ({:08x})", footer.checksum);
+        // A cache extracted from this very file, unchanged since, was checked
+        // then; checking it again reads the whole pack on every launch.
+        let unchanged = !self.force_extract
+            && extract::get_cache_dir(footer.checksum)
+                .and_then(|dir| extract::extracted_unchanged(&dir, &sidecar_path))
+                .is_ok_and(|recorded| recorded.is_some());
+        if !unchanged {
+            match verify_sidecar_checksum(&sidecar_path, &footer) {
+                Ok(true) => {
+                    if self.debug {
+                        eprintln!("debug: sidecar checksum verified ({:08x})", footer.checksum);
+                    }
                 }
-            }
-            Ok(false) => {
-                return Err(Error::agent(
-                    "verify sidecar",
-                    format!(
-                        "checksum mismatch for {}: sidecar may be corrupt or tampered with.\n\
-                         Try re-packing the image with `smolvm pack`.",
-                        sidecar_path.display()
-                    ),
-                ));
-            }
-            Err(e) => {
-                return Err(Error::agent(
-                    "verify sidecar",
-                    format!("failed to verify checksum: {}", e),
-                ));
+                Ok(false) => {
+                    return Err(Error::agent(
+                        "verify sidecar",
+                        format!(
+                            "checksum mismatch for {}: sidecar may be corrupt or tampered with.\n\
+                             Try re-packing the image with `smolvm pack`.",
+                            sidecar_path.display()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Err(Error::agent(
+                        "verify sidecar",
+                        format!("failed to verify checksum: {}", e),
+                    ));
+                }
             }
         }
 
