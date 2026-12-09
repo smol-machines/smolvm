@@ -671,3 +671,45 @@ fn deletion_intent_migration_is_atomic_for_concurrent_legacy_openers() {
         },
     );
 }
+
+/// A deletion that finishes never fails another machine's operation. Every
+/// start, branch, exec and health check first reads the deletions in progress
+/// and then each one's machine. Read as two statements with no snapshot
+/// around them, a deletion finishing in between left an intent whose machine
+/// was gone, and the operation failed with "vm not found" naming the deleted
+/// machine: on 2026-12-08 one such read failed a branch whose batch then
+/// discarded 63 running children.
+#[test]
+fn a_deletion_finishing_never_fails_another_machines_admission() {
+    isolated(
+        "a_deletion_finishing_never_fails_another_machines_admission",
+        || {
+            let db = SmolvmDb::open().unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let checker = {
+                let (db, stop) = (db.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut checks = 0_u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        db.check_deletion_admission(Some("bystander"), &[], false)
+                            .map_err(|error| format!("after {checks} checks: {error}"))?;
+                        checks += 1;
+                    }
+                    Ok::<_, String>(checks)
+                })
+            };
+            for round in 0..300 {
+                let name = format!("gone-{round}");
+                let record = VmRecord::new(name.clone(), 1, 128, vec![], vec![], false);
+                db.insert_vm(&name, &record).unwrap();
+                let record = db.get_vm(&name).unwrap().unwrap();
+                fs::create_dir_all(crate::agent::vm_data_dir(&name)).unwrap();
+                crate::deletion::delete_machine_locked(&db, &record, None, true, false).unwrap();
+                assert!(db.get_vm(&name).unwrap().is_none());
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let checks = checker.join().unwrap().unwrap();
+            assert!(checks > 0);
+        },
+    );
+}
