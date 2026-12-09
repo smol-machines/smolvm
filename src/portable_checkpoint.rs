@@ -3640,11 +3640,17 @@ fn cpu_vendor() -> Result<Option<String>> {
 /// `Features` line in `/proc/cpuinfo`.
 #[cfg(target_arch = "aarch64")]
 fn aarch64_guest_features() -> Result<Vec<String>> {
+    // The host's CPU does not change under a running process, and a restore
+    // or resume asks more than once.
+    static FEATURES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    if let Some(features) = FEATURES.get() {
+        return Ok(features.clone());
+    }
     let mut features = collect_aarch64_host_features()?;
     features.retain(|name| !is_masked_from_guest(name));
     features.sort();
     features.dedup();
-    Ok(features)
+    Ok(FEATURES.get_or_init(|| features).clone())
 }
 
 /// Features the VMM removes before the guest ever sees them. Keep in step with
@@ -3663,8 +3669,10 @@ const MACOS_SYSCTL: &str = "/usr/sbin/sysctl";
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn collect_aarch64_host_features() -> Result<Vec<String>> {
+    // Only the `hw.optional` subtree is read below, and asking for it alone
+    // is several times quicker than `sysctl -a`.
     let output = std::process::Command::new(MACOS_SYSCTL)
-        .arg("-a")
+        .arg("hw.optional")
         .output()
         .map_err(|error| Error::agent("read CPU features", error.to_string()))?;
     if !output.status.success() {
@@ -3678,7 +3686,7 @@ fn collect_aarch64_host_features() -> Result<Vec<String>> {
     )))
 }
 
-/// Pull the enabled `FEAT_*` names out of `sysctl -a`.
+/// Pull the enabled `FEAT_*` names out of `sysctl hw.optional`.
 ///
 /// macOS reports one line per feature, `hw.optional.arm.FEAT_X: 1`, where 0
 /// means the silicon lacks it. Separated from the command so the parsing is
@@ -13566,6 +13574,24 @@ mod aarch64_feature_contract_tests {
     //! Fixtures are real `sysctl -a` output shapes from an M1 Pro
     //! (MacBookPro18,3) and an M4 Max (Mac16,6), captured 2026-08-30.
     use super::missing_features;
+
+    /// Asking for the `hw.optional` subtree reads the same features as
+    /// parsing all of `sysctl -a`, and a repeat answers from the cache.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn host_features_match_a_full_sysctl_read() {
+        let all = std::process::Command::new(super::MACOS_SYSCTL)
+            .arg("-a")
+            .output()
+            .unwrap();
+        let mut expected = super::parse_macos_features(&String::from_utf8_lossy(&all.stdout));
+        expected.retain(|name| !super::is_masked_from_guest(name));
+        expected.sort();
+        expected.dedup();
+        assert!(!expected.is_empty());
+        assert_eq!(super::aarch64_guest_features().unwrap(), expected);
+        assert_eq!(super::aarch64_guest_features().unwrap(), expected);
+    }
 
     fn v(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
