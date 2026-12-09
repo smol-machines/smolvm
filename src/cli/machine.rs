@@ -5684,8 +5684,9 @@ pub struct CreateCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB the machine may use [default: half the host's
-    /// RAM, at most 8192, or the Smolfile/pack value]. Elastic: only touched
-    /// memory is committed.
+    /// RAM, at most 8192, or the Smolfile/pack value]. On Windows, budget the full
+    /// configured guest RAM plus process overhead for each running non-branchable
+    /// machine, even when idle.
     #[arg(long, value_name = "MiB")]
     pub mem: Option<u32>,
 
