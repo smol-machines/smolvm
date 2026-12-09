@@ -1488,6 +1488,21 @@ mod imp {
             .find(|(path, _)| path.is_file())
     }
 
+    #[cfg(test)]
+    pub(super) fn attach_for_test(
+        staging: &Path,
+        seed: &Path,
+        format: DiskFormat,
+        key: &str,
+    ) -> Result<()> {
+        attach(staging, seed, format, key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_base_name_for_test(key: &str) -> String {
+        seed_base_name(key)
+    }
+
     /// Where a raw clone records the seed it came from.
     /// Machine-local hard link of the seed a storage overlay backs onto.
     fn seed_base_name(key: &str) -> String {
@@ -1522,11 +1537,15 @@ mod imp {
             if !link.exists() && std::fs::hard_link(seed, &link).is_err() {
                 crate::disk_utils::clone_or_copy_file(seed, &link)?;
             }
-            return crate::agent::create_disk_overlays(&[(
+            // Created against the link's full path, which the overlay library
+            // opens relative to this process's directory otherwise, then
+            // renamed to the relative name the chain keeps.
+            crate::agent::create_disk_overlays(&[(
                 staging.to_path_buf(),
-                PathBuf::from(base_name),
+                link,
                 DiskFormat::Qcow2,
-            )]);
+            )])?;
+            return crate::disk_utils::rewrite_qcow2_backing(staging, &base_name);
         }
         clone_raw(seed, staging)?;
         // The clone keeps the seed's read-only mode; the machine writes its disk.
@@ -2142,6 +2161,50 @@ mod tests {
         let seedable = seedable_image(&name, Some(&image), None);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(seedable.as_deref(), Some(image.as_str()));
+    }
+
+    /// A qcow2 seed attaches from any working directory and leaves the chain
+    /// naming its link relatively, so the machine directory can still move.
+    #[test]
+    fn a_seed_attaches_from_any_directory_and_backs_onto_its_link_by_name() {
+        use crate::storage::DiskFormat;
+        use imago::{FormatCreateBuilder, FormatDriverBuilder};
+        const MIB: u64 = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("cache").join("storage.qcow2");
+        std::fs::create_dir_all(seed.parent().unwrap()).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&seed)
+            .unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(
+                imago::qcow2::Qcow2::<imago::file::File>::create_builder(
+                    imago::file::File::try_from(file).unwrap(),
+                )
+                .size(16 * MIB)
+                .create(),
+            )
+            .unwrap();
+        let machine = dir.path().join("vms").join("m");
+        std::fs::create_dir_all(&machine).unwrap();
+        let staging = machine.join("storage.qcow2");
+        let key = "0123456789abcdef";
+
+        // the process works from somewhere else, as a real create does
+        assert_ne!(std::env::current_dir().unwrap(), machine);
+        attach_for_test(&staging, &seed, DiskFormat::Qcow2, key).unwrap();
+
+        let (backing, _, _) = crate::disk_utils::qcow2_backing_entry(&staging).unwrap();
+        assert_eq!(backing, PathBuf::from(seed_base_name_for_test(key)));
+        assert!(machine.join(seed_base_name_for_test(key)).is_file());
+        let qcow = imago::qcow2::Qcow2::<imago::file::File>::builder_path(&staging)
+            .open_sync(imago::PermissiveImplicitOpenGate::default())
+            .unwrap();
+        assert_eq!(imago::SyncFormatAccess::new(qcow).unwrap().size(), 16 * MIB);
     }
 
     #[test]
