@@ -183,8 +183,12 @@ pub fn parse_stop_signal(signal: &str) -> Option<i32> {
     let upper = signal.to_ascii_uppercase();
     let name = upper.strip_prefix("SIG").unwrap_or(&upper);
     if let Some(offset) = name.strip_prefix("RTMIN") {
+        // The offset counts up from SIGRTMIN, so it is unsigned: a `-` after
+        // the `+` would reach below the real-time range, down to 0 (which
+        // `kill` treats as "send nothing") and negative numbers.
         let offset = match offset.strip_prefix('+') {
-            Some(n) => n.parse::<i32>().ok()?,
+            Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => n.parse::<i32>().ok()?,
+            Some(_) => return None,
             None if offset.is_empty() => 0,
             None => return None,
         };
@@ -415,6 +419,11 @@ mod shutdown_compat_tests {
             "SIGRTMIN+31",
             "SIGRTMIN3",
             "RTMIN+x",
+            "SIGRTMIN+",
+            "SIGRTMIN+-1",
+            "SIGRTMIN+-34",
+            "SIGRTMIN+-40",
+            "SIGRTMIN++3",
         ] {
             assert_eq!(parse_stop_signal(bad), None, "{bad}");
         }
