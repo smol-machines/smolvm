@@ -385,16 +385,17 @@ struct AgentInner {
 /// `sockaddr_un.sun_path` limit (~104 bytes) applies to the full socket
 /// path, and a 16-char hash keeps that path bounded.
 ///
-/// Layout: `<cache_dir>/smolvm/vms/<hash16>/`
+/// Layout: `<data_local_dir>/smolvm/vms/<hash16>/`
 ///   - `<hash16>` = first 16 hex chars (8 bytes) of SHA-256 of the name
 ///   - A plaintext `name` file inside the directory records the original
 ///     name. This is load-bearing: [`ensure_vm_dir`] reads it to detect
 ///     hash collisions. External tooling can use it for debugging too.
 ///
-/// **No legacy fallback, no migration**: smolvm is alpha. VMs created under
-/// any older layout scheme are not readable by this version — users recreate
-/// them. Dual-path support would silently expire VMs when their legacy
-/// name-path exceeds the kernel socket budget, so we don't offer it.
+/// Machines made before the root moved out of the cache are migrated when
+/// [`vm_cache_root`] is first touched; one that was running then still
+/// resolves to its directory under `<cache_dir>/smolvm/vms/` until it stops.
+/// Older naming schemes (by name rather than hash) are still not read: users
+/// recreate those machines, since a name-path can exceed the socket budget.
 pub fn vm_data_dir(name: &str) -> PathBuf {
     let hash = vm_dir_hash(name);
     let dir = vm_cache_root().join(&hash);
@@ -1936,6 +1937,12 @@ pub fn data_root() -> PathBuf {
         .join("smolvm")
 }
 
+/// Whether touching the machine root migrates the legacy one. Unit tests reach
+/// the root in the user's own directories, as they always have, and must not
+/// move the user's machines or sweep their cache; the migration is tested on
+/// temporary roots of its own.
+const MIGRATE_LEGACY_ROOT: bool = !cfg!(test);
+
 /// Root holding every machine's directory: `<data_local_dir>/smolvm/vms/`.
 ///
 /// Machine disks are irreplaceable user state, so they live in the data
@@ -1956,7 +1963,7 @@ pub fn vm_cache_root() -> PathBuf {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if migrated.insert(root.clone()) {
+    if MIGRATE_LEGACY_ROOT && migrated.insert(root.clone()) {
         super::vm_root_migrate::migrate_legacy_vm_root(
             &cache_root().join("vms"),
             &root,
@@ -2107,12 +2114,14 @@ pub fn ensure_vm_dir(name: &str) -> std::io::Result<PathBuf> {
     // A machine that was running during the bulk migration stayed in the
     // legacy cache root. Catch it here, before a fresh empty dir in the new
     // root could shadow its real disks forever.
-    super::vm_root_migrate::ensure_machine_migrated(
-        &cache_root().join("vms"),
-        &vm_cache_root(),
-        &cache_root().join("image-seeds"),
-        &vm_dir_hash(name),
-    );
+    if MIGRATE_LEGACY_ROOT {
+        super::vm_root_migrate::ensure_machine_migrated(
+            &cache_root().join("vms"),
+            &vm_cache_root(),
+            &cache_root().join("image-seeds"),
+            &vm_dir_hash(name),
+        );
+    }
     ensure_vm_dir_at(&vm_data_dir(name), name)
 }
 
@@ -2421,12 +2430,14 @@ impl AgentManager {
         // the platform runtime dir (`/run/user/<uid>/smolvm` on Linux,
         // `~/Library/Caches/smolvm` on macOS) — shared across ephemeral runs.
         let smolvm_runtime = if let Some(ref vm_name) = name {
-            super::vm_root_migrate::ensure_machine_migrated(
-                &cache_root().join("vms"),
-                &vm_cache_root(),
-                &cache_root().join("image-seeds"),
-                &vm_dir_hash(vm_name),
-            );
+            if MIGRATE_LEGACY_ROOT {
+                super::vm_root_migrate::ensure_machine_migrated(
+                    &cache_root().join("vms"),
+                    &vm_cache_root(),
+                    &cache_root().join("image-seeds"),
+                    &vm_dir_hash(vm_name),
+                );
+            }
             vm_data_dir(vm_name)
         } else {
             smolvm_paths::runtime_dir()

@@ -1565,8 +1565,9 @@ mod imp {
         seed: &Path,
         format: DiskFormat,
         key: &str,
+        create_overlays: impl FnOnce(&[crate::agent::DiskOverlaySpec]) -> Result<()>,
     ) -> Result<()> {
-        attach(staging, seed, format, key)
+        attach_with(staging, seed, format, key, create_overlays)
     }
 
     #[cfg(test)]
@@ -1594,6 +1595,34 @@ mod imp {
     /// Make `staging` a new machine's storage on `seed`: a qcow2 overlay on a
     /// template-overlay seed, a copy-on-write clone of a raw one.
     fn attach(staging: &Path, seed: &Path, format: DiskFormat, key: &str) -> Result<()> {
+        attach_with(
+            staging,
+            seed,
+            format,
+            key,
+            crate::agent::create_disk_overlays,
+        )
+    }
+
+    /// [`attach`] with the qcow2 overlay made by `create_overlays`.
+    fn attach_with(
+        staging: &Path,
+        seed: &Path,
+        format: DiskFormat,
+        key: &str,
+        create_overlays: impl FnOnce(&[crate::agent::DiskOverlaySpec]) -> Result<()>,
+    ) -> Result<()> {
+        if matches!(format, DiskFormat::Qcow2) && crate::process::vm_uid_drop_active() {
+            // Under the per-machine uid drop the machine's directory is handed
+            // to its own uid, and a hard link would hand over the seed every
+            // machine shares with it. Back onto the cache seed by its path,
+            // which the VMM reads through the idmapped seed mount.
+            return create_overlays(&[(
+                staging.to_path_buf(),
+                seed.to_path_buf(),
+                DiskFormat::Qcow2,
+            )]);
+        }
         if matches!(format, DiskFormat::Qcow2) {
             // Hard link the seed beside the overlay and back onto the link by
             // a relative name. The chain then survives a cache purge, seed
@@ -1611,11 +1640,7 @@ mod imp {
             // Created against the link's full path, which the overlay library
             // opens relative to this process's directory otherwise, then
             // renamed to the relative name the chain keeps.
-            crate::agent::create_disk_overlays(&[(
-                staging.to_path_buf(),
-                link,
-                DiskFormat::Qcow2,
-            )])?;
+            create_overlays(&[(staging.to_path_buf(), link, DiskFormat::Qcow2)])?;
             return crate::disk_utils::rewrite_qcow2_backing(staging, &base_name);
         }
         clone_raw(seed, staging)?;
@@ -2239,43 +2264,38 @@ mod tests {
     #[test]
     fn a_seed_attaches_from_any_directory_and_backs_onto_its_link_by_name() {
         use crate::storage::DiskFormat;
-        use imago::{FormatCreateBuilder, FormatDriverBuilder};
-        const MIB: u64 = 1024 * 1024;
         let dir = tempfile::tempdir().unwrap();
         let seed = dir.path().join("cache").join("storage.qcow2");
         std::fs::create_dir_all(seed.parent().unwrap()).unwrap();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&seed)
-            .unwrap();
-        tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(
-                imago::qcow2::Qcow2::<imago::file::File>::create_builder(
-                    imago::file::File::try_from(file).unwrap(),
-                )
-                .size(16 * MIB)
-                .create(),
-            )
-            .unwrap();
+        std::fs::write(&seed, b"seed").unwrap();
         let machine = dir.path().join("vms").join("m");
         std::fs::create_dir_all(&machine).unwrap();
         let staging = machine.join("storage.qcow2");
         let key = "0123456789abcdef";
 
-        // the process works from somewhere else, as a real create does
-        assert_ne!(std::env::current_dir().unwrap(), machine);
-        attach_for_test(&staging, &seed, DiskFormat::Qcow2, key).unwrap();
+        // The overlay library opens the base it is handed from the process's
+        // working directory, which is not the machine's: a bare link name is
+        // not found there (the seed fell back to a guest pull).
+        attach_for_test(&staging, &seed, DiskFormat::Qcow2, key, |specs| {
+            let (overlay, base, _) = &specs[0];
+            assert!(base.is_absolute() && base.is_file(), "{}", base.display());
+            let base = base.to_str().unwrap().as_bytes();
+            let mut image = vec![0u8; 512 + base.len()];
+            image[..4].copy_from_slice(b"QFI\xfb");
+            image[8..16].copy_from_slice(&512u64.to_be_bytes());
+            image[16..20].copy_from_slice(&(base.len() as u32).to_be_bytes());
+            image[512..].copy_from_slice(base);
+            std::fs::write(overlay, image).unwrap();
+            Ok(())
+        })
+        .unwrap();
 
         let (backing, _, _) = crate::disk_utils::qcow2_backing_entry(&staging).unwrap();
         assert_eq!(backing, PathBuf::from(seed_base_name_for_test(key)));
-        assert!(machine.join(seed_base_name_for_test(key)).is_file());
-        let qcow = imago::qcow2::Qcow2::<imago::file::File>::builder_path(&staging)
-            .open_sync(imago::PermissiveImplicitOpenGate::default())
-            .unwrap();
-        assert_eq!(imago::SyncFormatAccess::new(qcow).unwrap().size(), 16 * MIB);
+        assert_eq!(
+            std::fs::read(machine.join(seed_base_name_for_test(key))).unwrap(),
+            b"seed"
+        );
     }
 
     #[test]
