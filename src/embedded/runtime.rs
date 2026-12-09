@@ -1661,13 +1661,17 @@ impl EmbeddedRuntime {
                 on_event(event);
             }
         };
+        // The stdin is written while the output is read, then closed, so the
+        // command sees end of input; a cancel closes the connection under both.
+        let stdin = options.stdin.map(String::into_bytes);
         let result = match config {
-            Some(config) => client.run_streaming_with(config, on_event),
-            None => client.vm_exec_streaming_with(
+            Some(config) => client.run_streaming_with_stdin(config, stdin, on_event),
+            None => client.vm_exec_streaming_with_stdin(
                 command,
                 options.env,
                 options.workdir,
                 options.timeout,
+                stdin,
                 on_event,
             ),
         };
