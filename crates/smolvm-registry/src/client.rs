@@ -73,6 +73,14 @@ const UPLOAD_MIN_RATE: u64 = 256 * 1024;
 /// multipart backends require.
 const FALLBACK_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
+/// How many times one chunk of a chunked upload is sent before the upload is
+/// given up, and the pause before the second (doubled before each later one).
+const CHUNK_ATTEMPTS: usize = 5;
+#[cfg(not(test))]
+const CHUNK_RETRY_PAUSE: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const CHUNK_RETRY_PAUSE: Duration = Duration::from_millis(5);
+
 /// Use the host's installed roots alongside the bundled public roots. When a
 /// caller explicitly supplies the same bundle used by `--trust-host-certs`,
 /// add its certificates to both registry and auth-service requests as well.
@@ -775,24 +783,7 @@ impl RegistryClient {
             if filled == 0 {
                 break;
             }
-            let start = offset;
-            let end = offset + filled as u64 - 1;
-            let resp = self
-                .send_replayable(
-                    self.upload_request(reqwest::Method::PATCH, &location, filled as u64)
-                        .header(CONTENT_TYPE, "application/octet-stream")
-                        .header(CONTENT_RANGE, format!("{start}-{end}"))
-                        .header(CONTENT_LENGTH, filled)
-                        .body(buf[..filled].to_vec()),
-                )
-                .await?;
-            if resp.status() != reqwest::StatusCode::ACCEPTED {
-                return Err(RegistryError::ApiError {
-                    status: resp.status().as_u16(),
-                    body: error_body(resp).await,
-                });
-            }
-            location = self.upload_location(&resp)?;
+            location = self.patch_chunk(&location, &buf[..filled], offset).await?;
             offset += filled as u64;
         }
 
@@ -830,6 +821,107 @@ impl RegistryClient {
             return Ok(());
         }
         Err(failure)
+    }
+
+    /// Send one chunk of a chunked upload and return the URL for the next.
+    ///
+    /// An upload of ten gigabytes is over a thousand requests through whatever
+    /// stands in front of the registry, and one of them failing must not cost
+    /// the whole blob. A dropped connection or a 5xx says nothing about the
+    /// chunk itself, so the registry is asked how many bytes the upload holds:
+    /// the chunk either arrived, and the upload moves on, or it did not, and it
+    /// is sent again. Any other answer, or any 4xx, ends the upload.
+    async fn patch_chunk(&self, location: &str, chunk: &[u8], start: u64) -> Result<String> {
+        let end = start + chunk.len() as u64 - 1;
+        let mut location = location.to_string();
+        let mut pause = CHUNK_RETRY_PAUSE;
+        for attempt in 1.. {
+            let sent = self
+                .send_replayable(
+                    self.upload_request(reqwest::Method::PATCH, &location, chunk.len() as u64)
+                        .header(CONTENT_TYPE, "application/octet-stream")
+                        .header(CONTENT_RANGE, format!("{start}-{end}"))
+                        .header(CONTENT_LENGTH, chunk.len())
+                        .body(chunk.to_vec()),
+                )
+                .await;
+            let failure = match sent {
+                Ok(resp) if resp.status() == reqwest::StatusCode::ACCEPTED => {
+                    return self.upload_location(&resp);
+                }
+                Ok(resp) => {
+                    let failure = RegistryError::ApiError {
+                        status: resp.status().as_u16(),
+                        body: error_body(resp).await,
+                    };
+                    if !matches!(
+                        failure,
+                        RegistryError::ApiError {
+                            status: 500..=599,
+                            ..
+                        }
+                    ) {
+                        return Err(failure);
+                    }
+                    failure
+                }
+                Err(e @ RegistryError::Http(_)) => e,
+                Err(e) => return Err(e),
+            };
+            if attempt == CHUNK_ATTEMPTS {
+                return Err(failure);
+            }
+            tracing::warn!(start, end, attempt, error = %failure, "a chunk of the upload failed; asking the registry where the upload stands");
+            tokio::time::sleep(pause).await;
+            pause *= 2;
+            match self.upload_progress(&location).await {
+                // An upload reports its last byte, so an empty one and one of a
+                // single byte read the same; a first chunk is longer than that.
+                Ok((1, next)) if start == 0 && chunk.len() > 1 => location = next,
+                Ok((held, next)) if held == end + 1 => return Ok(next),
+                Ok((held, next)) if held == start => location = next,
+                Ok((held, _)) => {
+                    return Err(RegistryError::ApiError {
+                        status: 416,
+                        body: format!(
+                            "the upload holds {held} bytes after chunk {start}-{end} failed ({failure}); it cannot be continued"
+                        ),
+                    });
+                }
+                // The registry could not say either: send the chunk again. It
+                // refuses a chunk that is out of place, so nothing is doubled.
+                Err(_) => {}
+            }
+        }
+        unreachable!("the loop returns on its last attempt")
+    }
+
+    /// How many bytes a chunked upload holds, and the URL to continue it at.
+    async fn upload_progress(&self, location: &str) -> Result<(u64, String)> {
+        let resp = self
+            .send_replayable(self.request(reqwest::Method::GET, location))
+            .await?;
+        if !resp.status().is_success() {
+            return Err(RegistryError::ApiError {
+                status: resp.status().as_u16(),
+                body: error_body(resp).await,
+            });
+        }
+        let last = resp
+            .headers()
+            .get(RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("bytes=").unwrap_or(v).strip_prefix("0-"))
+            .and_then(|last| last.trim().parse::<i64>().ok())
+            .ok_or_else(|| RegistryError::ApiError {
+                status: resp.status().as_u16(),
+                body: "upload status without a Range header".into(),
+            })?;
+        let next = match resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
+            Some(next) => self.resolve_location(next)?,
+            None => location.to_string(),
+        };
+        Ok(((last + 1).max(0) as u64, next))
     }
 
     /// Extract and resolve the `Location` (next upload URL) from an upload-step
@@ -2778,6 +2870,135 @@ mod http_tests {
 
         std::fs::remove_dir_all(&dir).ok();
         // MockServer drop asserts PATCH expect(4) and PUT expect(1) were satisfied.
+    }
+
+    /// A registry that keeps a chunked upload's bytes, and fails chosen PATCH
+    /// requests with a 502: before taking the chunk, or after taking it.
+    struct FlakyUpload {
+        held: std::sync::Mutex<Vec<u8>>,
+        patches: std::sync::atomic::AtomicUsize,
+        lose: Vec<usize>,
+        take_then_fail: Vec<usize>,
+    }
+    struct Patch(std::sync::Arc<FlakyUpload>);
+    impl wiremock::Respond for Patch {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            let nth = self
+                .0
+                .patches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if self.0.lose.contains(&nth) {
+                return ResponseTemplate::new(502);
+            }
+            let range = req.headers.get("content-range").unwrap().to_str().unwrap();
+            let start: usize = range.split('-').next().unwrap().parse().unwrap();
+            let mut held = self.0.held.lock().unwrap();
+            if start != held.len() {
+                return ResponseTemplate::new(416);
+            }
+            held.extend_from_slice(&req.body);
+            if self.0.take_then_fail.contains(&nth) {
+                return ResponseTemplate::new(502);
+            }
+            ResponseTemplate::new(202).insert_header("Location", "/v2/myrepo/blobs/uploads/sess-1")
+        }
+    }
+    struct Progress(std::sync::Arc<FlakyUpload>);
+    impl wiremock::Respond for Progress {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            let held = self.0.held.lock().unwrap().len() as i64;
+            ResponseTemplate::new(204)
+                .insert_header("Location", "/v2/myrepo/blobs/uploads/sess-1")
+                .insert_header("Range", format!("0-{}", (held - 1).max(0)))
+        }
+    }
+
+    /// Push `content` in chunks of 4 through a registry failing as told; returns
+    /// the result, what the registry held at the end, and the PATCHes it saw.
+    async fn chunked_push_through(
+        content: &[u8],
+        lose: &[usize],
+        take_then_fail: &[usize],
+    ) -> (Result<()>, Vec<u8>, usize) {
+        let upload = std::sync::Arc::new(FlakyUpload {
+            held: Default::default(),
+            patches: Default::default(),
+            lose: lose.to_vec(),
+            take_then_fail: take_then_fail.to_vec(),
+        });
+        let server = MockServer::start().await;
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(content)));
+        Mock::given(method("HEAD"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/myrepo/blobs/uploads/"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .insert_header("Location", "/v2/myrepo/blobs/uploads/sess-1"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/v2/myrepo/blobs/uploads/sess-1"))
+            .respond_with(Patch(upload.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/myrepo/blobs/uploads/sess-1"))
+            .respond_with(Progress(upload.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/v2/myrepo/blobs/uploads/sess-1"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let blob_path = dir.path().join("blob.bin");
+        std::fs::write(&blob_path, content).unwrap();
+        let pushed = RegistryClient::new(server.uri().to_string())
+            .with_identity_token("jwt".to_string())
+            .push_blob_chunked("myrepo", &digest, &blob_path, 4)
+            .await;
+        let held = upload.held.lock().unwrap().clone();
+        let patches = upload.patches.load(std::sync::atomic::Ordering::SeqCst);
+        (pushed, held, patches)
+    }
+
+    // One failed request in a thousand must not cost the blob (a recovery
+    // export of 11 GB died on a single 502 five minutes in, 2026-12-09).
+    #[tokio::test]
+    async fn a_chunk_that_fails_is_sent_again_and_one_that_landed_is_not() {
+        let content: &[u8] = b"abcdefghijklmn"; // chunks of 4: 4 PATCHes
+                                                // The first chunk and the third are lost on the way, twice for the third.
+        let (pushed, held, patches) = chunked_push_through(content, &[1, 4, 5], &[]).await;
+        pushed.unwrap();
+        assert_eq!(held, content);
+        assert_eq!(patches, 4 + 3);
+
+        // The second chunk and the last are taken, and their answers lost.
+        let (pushed, held, patches) = chunked_push_through(content, &[], &[2, 4]).await;
+        pushed.unwrap();
+        assert_eq!(held, content, "a chunk the registry took is not sent twice");
+        assert_eq!(patches, 4);
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_keeps_failing_ends_the_upload() {
+        let lose: Vec<usize> = (2..=40).collect();
+        let (pushed, held, patches) = chunked_push_through(b"abcdefghijklmn", &lose, &[]).await;
+        let err = pushed.unwrap_err();
+        assert!(
+            matches!(err, RegistryError::ApiError { status: 502, .. }),
+            "{err}"
+        );
+        assert_eq!(held, b"abcd");
+        assert_eq!(patches, 1 + CHUNK_ATTEMPTS);
     }
 
     /// A chunked upload of `content` against a registry whose close answers
