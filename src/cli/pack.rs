@@ -13,7 +13,6 @@ use smolvm::agent::{AgentClient, AgentManager, LaunchFeatures, VmResources};
 /// Default memory for packed VMs. Same as machine create — memory is elastic
 /// via virtio balloon, so the host only commits what the guest actually uses.
 pub(crate) const PACK_DEFAULT_MEMORY_MIB: u32 = 8192;
-use sha2::{Digest, Sha256};
 use smolvm::config::{RecordState, SmolvmConfig};
 use smolvm::platform::{Arch, Os, Platform, VmExecutor};
 use smolvm::Error;
@@ -1073,21 +1072,16 @@ impl PackCreateCmd {
             };
 
             // Stream the merged tar to disk (never buffered whole in memory,
-            // never staged in the guest), then content-address it. Stage in
-            // the layers dir so the final rename is atomic on the same
-            // filesystem.
+            // never staged in the guest), content-addressing it on the way
+            // past. Stage in the layers dir so the final rename is atomic on
+            // the same filesystem.
             print!("  Exporting merged layer...");
             let _ = std::io::Write::flush(&mut std::io::stdout());
             let tmp_file = collector
                 .layer_staging_path(&format!("sha256:{}", "0".repeat(64)))
                 .with_file_name("merged-layers.tmp");
-            let total_bytes = client
-                .flatten_layers_to_path(
-                    &stack,
-                    &tmp_file,
-                    smolvm::agent::pack_export_max_total(),
-                    |_| {},
-                )
+            let (total_bytes, merged_digest) = client
+                .flatten_layers_to_path(&stack, &tmp_file, smolvm::agent::pack_export_max_total())
                 .map_err(|e| Error::agent("export merged layer", e.to_string()))?;
             if total_bytes == 0 {
                 let _ = std::fs::remove_file(&tmp_file);
@@ -1097,23 +1091,6 @@ impl PackCreateCmd {
                 ));
             }
 
-            let mut hasher = Sha256::new();
-            {
-                use std::io::Read;
-                let mut f = std::fs::File::open(&tmp_file)
-                    .map_err(|e| Error::agent("read merged layer", e.to_string()))?;
-                let mut buf = vec![0u8; 4 * 1024 * 1024];
-                loop {
-                    let n = f
-                        .read(&mut buf)
-                        .map_err(|e| Error::agent("hash merged layer", e.to_string()))?;
-                    if n == 0 {
-                        break;
-                    }
-                    hasher.update(&buf[..n]);
-                }
-            }
-            let merged_digest = format!("sha256:{}", hex::encode(hasher.finalize()));
             let merged_file = collector.layer_staging_path(&merged_digest);
             std::fs::rename(&tmp_file, &merged_file)
                 .map_err(|e| Error::agent("write merged layer", e.to_string()))?;
