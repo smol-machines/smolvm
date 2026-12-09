@@ -801,19 +801,35 @@ impl RegistryClient {
         // responding, so the deadline is sized to the full blob, not the body.
         let separator = if location.contains('?') { "&" } else { "?" };
         let put_url = format!("{location}{separator}digest={digest}");
-        let resp = self
+        let closed = self
             .send_replayable(
                 self.upload_request(reqwest::Method::PUT, &put_url, offset)
                     .header(CONTENT_LENGTH, 0),
             )
-            .await?;
-        if resp.status() != reqwest::StatusCode::CREATED {
-            return Err(RegistryError::ApiError {
+            .await;
+        let failure = match closed {
+            Ok(resp) if resp.status() == reqwest::StatusCode::CREATED => return Ok(()),
+            Ok(resp) => RegistryError::ApiError {
                 status: resp.status().as_u16(),
                 body: error_body(resp).await,
-            });
+            },
+            Err(e) => e,
+        };
+        // The answer to the close is not the last word on the blob. A registry
+        // can take minutes to commit a large one, and a front end that gives up
+        // on that request and sends it again to another instance gets "upload
+        // unknown" from it once the first has committed: the blob is there and
+        // the caller is told it is not. The blob is addressed by its digest,
+        // which the registry checked when it committed, so finding it is proof.
+        if matches!(self.blob_exists(repo, digest).await, Ok(true)) {
+            tracing::warn!(
+                digest = %digest,
+                error = %failure,
+                "closing the chunked upload failed, but the registry holds the blob; treating it as pushed"
+            );
+            return Ok(());
         }
-        Ok(())
+        Err(failure)
     }
 
     /// Extract and resolve the `Location` (next upload URL) from an upload-step
@@ -2762,6 +2778,109 @@ mod http_tests {
 
         std::fs::remove_dir_all(&dir).ok();
         // MockServer drop asserts PATCH expect(4) and PUT expect(1) were satisfied.
+    }
+
+    /// A chunked upload of `content` against a registry whose close answers
+    /// `close_status`, and whose blob check answers 404 before the close and
+    /// `after_close` once it has been asked to close.
+    async fn chunked_push_with_close(close_status: u16, after_close: u16) -> Result<()> {
+        use wiremock::{Request, Respond};
+        struct BlobCheck {
+            closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            after_close: u16,
+        }
+        impl Respond for BlobCheck {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    ResponseTemplate::new(self.after_close)
+                } else {
+                    ResponseTemplate::new(404)
+                }
+            }
+        }
+        struct Close {
+            closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            status: u16,
+        }
+        impl Respond for Close {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(self.status).set_body_string(
+                    r#"{"errors":[{"code":"BLOB_UPLOAD_UNKNOWN","message":"blob upload unknown to registry"}]}"#,
+                )
+            }
+        }
+
+        let server = MockServer::start().await;
+        let content: &[u8] = b"abcdefghij";
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(content)));
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        Mock::given(method("HEAD"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(BlobCheck {
+                closed: closed.clone(),
+                after_close,
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/myrepo/blobs/uploads/"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .insert_header("Location", "/v2/myrepo/blobs/uploads/sess-1"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/v2/myrepo/blobs/uploads/sess-1"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .insert_header("Location", "/v2/myrepo/blobs/uploads/sess-1"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/v2/myrepo/blobs/uploads/sess-1"))
+            .respond_with(Close {
+                closed,
+                status: close_status,
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let blob_path = dir.path().join("blob.bin");
+        std::fs::write(&blob_path, content).unwrap();
+        RegistryClient::new(server.uri().to_string())
+            .with_identity_token("jwt".to_string())
+            .push_blob_chunked("myrepo", &digest, &blob_path, 4)
+            .await
+    }
+
+    // A registry behind a front end that sent the close a second time answers
+    // "upload unknown" for a blob the first close committed (two recovery
+    // exports of 10 GB failed this way, 2026-12-09).
+    #[tokio::test]
+    async fn a_close_refused_for_a_blob_the_registry_holds_is_a_push() {
+        chunked_push_with_close(404, 200).await.unwrap();
+        chunked_push_with_close(504, 200).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_close_refused_for_a_blob_the_registry_lacks_stays_an_error() {
+        let err = chunked_push_with_close(404, 404).await.unwrap_err();
+        assert!(
+            matches!(err, RegistryError::ApiError { status: 404, ref body } if body.contains("BLOB_UPLOAD_UNKNOWN")),
+            "{err}"
+        );
+        // A blob check that cannot answer is not proof of the blob.
+        let err = chunked_push_with_close(404, 503).await.unwrap_err();
+        assert!(
+            matches!(err, RegistryError::ApiError { status: 404, .. }),
+            "{err}"
+        );
     }
 
     // -----------------------------------------------------------------------
