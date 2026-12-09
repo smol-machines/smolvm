@@ -280,6 +280,59 @@ fn recovery_reviews_competing_owners_of_disks_outside_the_runtime_directory() {
 }
 
 #[test]
+fn another_machine_sharing_a_folder_that_contains_the_runtime_does_not_block_control() {
+    isolated(
+        "another_machine_sharing_a_folder_that_contains_the_runtime_does_not_block_control",
+        || {
+            let (db, record) = fixture();
+            let sharer = VmRecord::new("home-sharer".into(), 1, 128, vec![], vec![], false);
+            db.insert_vm(&sharer.name, &sharer).unwrap();
+            let sharer = db.get_vm(&sharer.name).unwrap().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let disk = root.path().join("sharer-disk");
+            fs::write(&disk, b"sharer disk").unwrap();
+            // Like a container machine that mounts the home directory, which
+            // holds every other machine's runtime directory.
+            let runtime = crate::agent::vm_data_dir(&record.name);
+            fs::create_dir_all(&runtime).unwrap();
+            let home = std::path::PathBuf::from(std::env::var_os("SMOLVM_DATA_DIR").unwrap());
+            assert!(runtime
+                .canonicalize()
+                .unwrap()
+                .starts_with(home.canonicalize().unwrap()));
+            let review = LaunchReview::from_record(&sharer).unwrap();
+            let launch = db
+                .reserve_reviewed_vm_launch(&review, Some(sharer), &disk, &[home], &[])
+                .unwrap();
+            db.admit_vm_boot(&launch.ticket.token).unwrap();
+
+            let guard = db.reserve_vm_recovery(&record).unwrap();
+            drop(guard);
+
+            // A folder shared from inside the runtime directory still targets it.
+            let inside = runtime.join("shared");
+            fs::create_dir_all(&inside).unwrap();
+            let raw = Connection::open(&db.path).unwrap();
+            let bytes: Vec<u8> = raw
+                .query_row(
+                    "SELECT data FROM vm_launch_admission WHERE token=?1",
+                    [&launch.ticket.token],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut targeted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            targeted["roots"] = serde_json::json!([inside.canonicalize().unwrap()]);
+            raw.execute(
+                "UPDATE vm_launch_admission SET data=?2 WHERE token=?1",
+                params![&launch.ticket.token, serde_json::to_vec(&targeted).unwrap()],
+            )
+            .unwrap();
+            assert!(db.reserve_vm_recovery(&record).is_err());
+        },
+    );
+}
+
+#[test]
 fn deletion_keeps_identity_and_disk_fences_after_stopped_publication() {
     isolated(
         "deletion_keeps_identity_and_disk_fences_after_stopped_publication",
@@ -615,6 +668,48 @@ fn deletion_intent_migration_is_atomic_for_concurrent_legacy_openers() {
             assert!(db.admit_machine_mutation(&record.name).is_err());
             let stopped = db.get_vm(&record.name).unwrap().unwrap();
             crate::deletion::delete_machine_locked(&db, &stopped, None, true, false).unwrap();
+        },
+    );
+}
+
+/// A deletion that finishes never fails another machine's operation. Every
+/// start, branch, exec and health check first reads the deletions in progress
+/// and then each one's machine. Read as two statements with no snapshot
+/// around them, a deletion finishing in between left an intent whose machine
+/// was gone, and the operation failed with "vm not found" naming the deleted
+/// machine: on 2026-12-08 one such read failed a branch whose batch then
+/// discarded 63 running children.
+#[test]
+fn a_deletion_finishing_never_fails_another_machines_admission() {
+    isolated(
+        "a_deletion_finishing_never_fails_another_machines_admission",
+        || {
+            let db = SmolvmDb::open().unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let checker = {
+                let (db, stop) = (db.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut checks = 0_u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        db.check_deletion_admission(Some("bystander"), &[], false)
+                            .map_err(|error| format!("after {checks} checks: {error}"))?;
+                        checks += 1;
+                    }
+                    Ok::<_, String>(checks)
+                })
+            };
+            for round in 0..300 {
+                let name = format!("gone-{round}");
+                let record = VmRecord::new(name.clone(), 1, 128, vec![], vec![], false);
+                db.insert_vm(&name, &record).unwrap();
+                let record = db.get_vm(&name).unwrap().unwrap();
+                fs::create_dir_all(crate::agent::vm_data_dir(&name)).unwrap();
+                crate::deletion::delete_machine_locked(&db, &record, None, true, false).unwrap();
+                assert!(db.get_vm(&name).unwrap().is_none());
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let checks = checker.join().unwrap().unwrap();
+            assert!(checks > 0);
         },
     );
 }

@@ -2398,6 +2398,7 @@ pub async fn restore_portable_checkpoint(
     Query(options): Query<RestoreCheckpointQuery>,
     request: axum::extract::Request,
 ) -> Result<Response<Body>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     validate_vm_name(&name, "machine name").map_err(ApiError::BadRequest)?;
     // Pull credential for the pack a checkpoint's layers come from, sent as a
     // header so it stays out of URLs and request logs.
@@ -3043,6 +3044,7 @@ pub async fn create_machine(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<CreateMachineRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     create_machine_inner(State(state), Json(req), None, false).await
 }
 
@@ -4338,6 +4340,7 @@ pub async fn start_machine(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     with_owned_operation(move |reply| async move {
         let result = start_machine_transaction(state, name, query, headers, body).await;
         let _ = reply.send(result);
@@ -5033,6 +5036,7 @@ pub async fn fork_machine(
     Path(golden): Path<String>,
     Json(req): Json<ForkRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     fork_machine_inner(state, golden, req).await.map(Json)
 }
 
@@ -5058,6 +5062,7 @@ pub async fn branch_machine(
     Path(source): Path<String>,
     Json(req): Json<ForkRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     fork_machine_inner(state, source, req).await.map(Json)
 }
 
@@ -5121,6 +5126,7 @@ pub async fn branch_machines_batch(
     Path(source): Path<String>,
     Json(req): Json<ForkBatchRequest>,
 ) -> Result<(axum::http::StatusCode, Json<ForkBatchResponse>), ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     batch_branch(state, source, req).await
 }
 
@@ -5143,6 +5149,7 @@ pub async fn fork_machines_batch(
     Path(source): Path<String>,
     Json(req): Json<ForkBatchRequest>,
 ) -> Result<(axum::http::StatusCode, Json<ForkBatchResponse>), ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     batch_branch(state, source, req).await
 }
 
@@ -6299,6 +6306,7 @@ pub async fn resume_machine(
     Path(name): Path<String>,
     Query(query): Query<PauseOperationQuery>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     saved_execution_operation(state, name, true, query.operation_id).await
 }
 
@@ -8507,16 +8515,54 @@ async fn checkpoint_pack_sidecar(
              list it under [machines] to restore from it"
         )));
     }
-    let pulled = pull_smolmachine(reference, identity_token, blob_peers).await?;
+    // By the digest the checkpoint recorded, not by the tag: a tag names
+    // whatever was published last (an image rebuilt under the same name), and
+    // the machine's memory and disk layers belong to the pack it booted from,
+    // which its repository still holds under its digest.
     let expected = format!("sha256:{}", packed.artifact_sha256);
-    if pulled.digest != expected {
-        return Err(ApiError::Conflict(format!(
-            "{reference} now resolves to {} but this checkpoint was captured with {expected}; \
-             the pack it needs is no longer published under that reference",
-            pulled.digest
-        )));
+    if let Some(by_digest) =
+        pull_smolmachine_blob(reference, &expected, identity_token, blob_peers).await?
+    {
+        return Ok(by_digest.path);
     }
-    Ok(pulled.path)
+    // Not available by digest. The reference is still that pack unless it was
+    // published again; if it was, say what it names now, which is what the
+    // caller can act on. Its manifest says so without downloading a pack this
+    // restore cannot use.
+    let named = smolmachine_layer_digest(reference, identity_token).await?;
+    let now = if named == expected {
+        let pulled = pull_smolmachine(reference, identity_token, blob_peers).await?;
+        if pulled.digest == expected {
+            return Ok(pulled.path);
+        }
+        pulled.digest
+    } else {
+        named
+    };
+    Err(ApiError::Conflict(format!(
+        "{reference} now resolves to {now} but this checkpoint was captured with \
+         {expected}, and that pack could not be fetched from its repository by digest"
+    )))
+}
+
+/// The digest of the `.smolmachine` blob `registry_ref` names now, read from
+/// its manifest without pulling the blob.
+async fn smolmachine_layer_digest(
+    registry_ref: &str,
+    identity_token: Option<&str>,
+) -> Result<String, ApiError> {
+    let (client, parsed) = smolmachine_registry_client(registry_ref, identity_token).await?;
+    let cache = smolvm_registry::BlobCache::open_default()
+        .map_err(|e| ApiError::internal(format!("blob cache: {}", e)))?;
+    let layer = smolvm_registry::resolve_layer(
+        &client,
+        &parsed.repository(),
+        registry_reference_tag_or_digest(&parsed),
+        &cache,
+    )
+    .await
+    .map_err(registry_pull_error)?;
+    Ok(layer.digest)
 }
 
 async fn pull_from_registry(
@@ -8543,6 +8589,83 @@ pub(crate) async fn pull_smolmachine(
     identity_token: Option<&str>,
     blob_peers: &[String],
 ) -> Result<smolvm_registry::PullResult, ApiError> {
+    let (client, parsed) = smolmachine_registry_client(registry_ref, identity_token).await?;
+
+    let cache = smolvm_registry::BlobCache::open_default()
+        .map_err(|e| ApiError::internal(format!("blob cache: {}", e)))?;
+
+    let repo = parsed.repository();
+    let tag_or_digest = registry_reference_tag_or_digest(&parsed);
+
+    tracing::info!(
+        registry_ref = %registry_ref,
+        repo = %repo,
+        reference = %tag_or_digest,
+        "pulling .smolmachine from registry"
+    );
+
+    let result = smolvm_registry::pull(&client, &repo, tag_or_digest, None, &cache, blob_peers)
+        .await
+        .map_err(registry_pull_error)?;
+
+    Ok(result)
+}
+
+/// A missing image/manifest is the caller's mistake (typo'd ref, or a bare
+/// name that resolved to an empty repo): 404, not a 500. A 500 here misreports
+/// a client error as a server fault and pollutes the fleet error-rate SLO on
+/// every bad reference.
+fn registry_pull_error(e: smolvm_registry::RegistryError) -> ApiError {
+    match &e {
+        smolvm_registry::RegistryError::BlobNotFound(_)
+        | smolvm_registry::RegistryError::ApiError { status: 404, .. } => {
+            ApiError::NotFound(format!("image not found in registry: {}", e))
+        }
+        _ => ApiError::internal(format!("registry pull failed: {}", e)),
+    }
+}
+
+/// The pack a checkpoint was captured with, fetched by the digest of its blob
+/// from the repository `registry_ref` names. For a reference whose tag has
+/// moved on since the capture: the pack is still in the repository, only no
+/// longer under that tag.
+/// `None` when it could not be fetched that way, which leaves the caller no
+/// worse off than pulling by reference.
+async fn pull_smolmachine_blob(
+    registry_ref: &str,
+    digest: &str,
+    identity_token: Option<&str>,
+    blob_peers: &[String],
+) -> Result<Option<smolvm_registry::PullResult>, ApiError> {
+    let (client, parsed) = smolmachine_registry_client(registry_ref, identity_token).await?;
+    let cache = smolvm_registry::BlobCache::open_default()
+        .map_err(|e| ApiError::internal(format!("blob cache: {}", e)))?;
+    let repo = parsed.repository();
+    tracing::info!(registry_ref = %registry_ref, repo = %repo, digest = %digest, "pulling .smolmachine by digest");
+    match smolvm_registry::pull_blob(&client, &repo, digest, &cache, blob_peers).await {
+        Ok(pulled) => Ok(Some(pulled)),
+        // What the registry sent for that digest is not that pack: refuse,
+        // and do not go looking for it under the tag.
+        Err(e @ smolvm_registry::RegistryError::DigestMismatch { .. }) => {
+            Err(registry_pull_error(e))
+        }
+        // The repository does not hold the blob, or this registry does not
+        // answer for blobs the way it answers for the tag (a mirror, a token
+        // scoped to the manifest): the pull by reference decides.
+        Err(error) => {
+            tracing::info!(registry_ref = %registry_ref, digest = %digest, %error, "could not fetch the pack by digest; pulling by reference");
+            Ok(None)
+        }
+    }
+}
+
+/// The registry client a pull of `registry_ref` goes through, with the
+/// reference parsed: mirror lookup, the refusal of private hosts, and the
+/// credential precedence every pull shares.
+async fn smolmachine_registry_client(
+    registry_ref: &str,
+    identity_token: Option<&str>,
+) -> Result<(smolvm_registry::RegistryClient, crate::registry::Reference), ApiError> {
     let parsed = crate::registry::Reference::parse(registry_ref)
         .map_err(|e| ApiError::BadRequest(format!("invalid registry reference: {}", e)))?;
 
@@ -8596,34 +8719,8 @@ pub(crate) async fn pull_smolmachine(
         }
     }
 
-    let cache = smolvm_registry::BlobCache::open_default()
-        .map_err(|e| ApiError::internal(format!("blob cache: {}", e)))?;
-
-    let repo = parsed.repository();
-    let tag_or_digest = registry_reference_tag_or_digest(&parsed);
-
-    tracing::info!(
-        registry_ref = %registry_ref,
-        repo = %repo,
-        reference = %tag_or_digest,
-        "pulling .smolmachine from registry"
-    );
-
-    let result = smolvm_registry::pull(&client, &repo, tag_or_digest, None, &cache, blob_peers)
-        .await
-        .map_err(|e| match &e {
-            // A missing image/manifest is the caller's mistake (typo'd ref, or a
-            // bare name that resolved to an empty repo) — surface it as 404, not a
-            // 500. A 500 here misreports a client error as a server fault and
-            // pollutes the fleet error-rate SLO on every bad reference.
-            smolvm_registry::RegistryError::BlobNotFound(_)
-            | smolvm_registry::RegistryError::ApiError { status: 404, .. } => {
-                ApiError::NotFound(format!("image not found in registry: {}", e))
-            }
-            _ => ApiError::internal(format!("registry pull failed: {}", e)),
-        })?;
-
-    Ok(result)
+    drop(settings);
+    Ok((client, parsed))
 }
 
 fn registry_reference_tag_or_digest(parsed: &crate::registry::Reference) -> &str {

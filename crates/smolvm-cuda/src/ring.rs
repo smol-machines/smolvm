@@ -182,6 +182,13 @@ impl Ring {
         false
     }
 
+    /// Consumer: about to block whatever the ring claims — set the parked
+    /// flag and leave it set, so any record published from here on kicks.
+    pub fn park_regardless(&self) {
+        self.header_atomic(OFF_FLAGS)
+            .fetch_or(FLAG_PARKED, Ordering::SeqCst);
+    }
+
     pub fn unpark(&self) {
         self.header_atomic(OFF_FLAGS)
             .fetch_and(!FLAG_PARKED, Ordering::SeqCst);

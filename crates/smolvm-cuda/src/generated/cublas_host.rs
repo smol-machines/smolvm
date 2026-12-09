@@ -137,16 +137,16 @@ impl GenLib {
                 let m = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f32;
                 let lda = __c.i32();
                 let B = super::dptr_resolve(__c.u64()) as *const f32;
                 let ldb = __c.i32();
-                let beta_v = __c.f32();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let C = super::dptr_resolve(__c.u64()) as *mut f32;
                 let ldc = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasSgemm_v2)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, &alpha_v, A, lda as c_int, B, ldb as c_int, &beta_v, C, ldc as c_int) };
+                let st = unsafe { (self.f_cublasSgemm_v2)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, B, ldb as c_int, beta_v.as_ptr().cast(), C, ldc as c_int) };
                 (st, out)
             }
             3 => {
@@ -156,16 +156,16 @@ impl GenLib {
                 let m = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.u16();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<u16>(), __c.u16()) };
                 let A = super::dptr_resolve(__c.u64()) as *const u16;
                 let lda = __c.i32();
                 let B = super::dptr_resolve(__c.u64()) as *const u16;
                 let ldb = __c.i32();
-                let beta_v = __c.u16();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<u16>(), __c.u16()) };
                 let C = super::dptr_resolve(__c.u64()) as *mut u16;
                 let ldc = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasHgemm)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, &alpha_v, A, lda as c_int, B, ldb as c_int, &beta_v, C, ldc as c_int) };
+                let st = unsafe { (self.f_cublasHgemm)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, B, ldb as c_int, beta_v.as_ptr().cast(), C, ldc as c_int) };
                 (st, out)
             }
             4 => {
@@ -175,16 +175,16 @@ impl GenLib {
                 let m = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.f64();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f64;
                 let lda = __c.i32();
                 let B = super::dptr_resolve(__c.u64()) as *const f64;
                 let ldb = __c.i32();
-                let beta_v = __c.f64();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let C = super::dptr_resolve(__c.u64()) as *mut f64;
                 let ldc = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasDgemm_v2)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, &alpha_v, A, lda as c_int, B, ldb as c_int, &beta_v, C, ldc as c_int) };
+                let st = unsafe { (self.f_cublasDgemm_v2)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, B, ldb as c_int, beta_v.as_ptr().cast(), C, ldc as c_int) };
                 (st, out)
             }
             5 => {
@@ -194,20 +194,20 @@ impl GenLib {
                 let m = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f32;
                 let lda = __c.i32();
                 let strideA = __c.i64();
                 let B = super::dptr_resolve(__c.u64()) as *const f32;
                 let ldb = __c.i32();
                 let strideB = __c.i64();
-                let beta_v = __c.f32();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let C = super::dptr_resolve(__c.u64()) as *mut f32;
                 let ldc = __c.i32();
                 let strideC = __c.i64();
                 let batchCount = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasSgemmStridedBatched)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, &alpha_v, A, lda as c_int, strideA as i64, B, ldb as c_int, strideB as i64, &beta_v, C, ldc as c_int, strideC as i64, batchCount as c_int) };
+                let st = unsafe { (self.f_cublasSgemmStridedBatched)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, strideA as i64, B, ldb as c_int, strideB as i64, beta_v.as_ptr().cast(), C, ldc as c_int, strideC as i64, batchCount as c_int) };
                 (st, out)
             }
             6 => {
@@ -217,20 +217,20 @@ impl GenLib {
                 let m = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.f64();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f64;
                 let lda = __c.i32();
                 let strideA = __c.i64();
                 let B = super::dptr_resolve(__c.u64()) as *const f64;
                 let ldb = __c.i32();
                 let strideB = __c.i64();
-                let beta_v = __c.f64();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let C = super::dptr_resolve(__c.u64()) as *mut f64;
                 let ldc = __c.i32();
                 let strideC = __c.i64();
                 let batchCount = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasDgemmStridedBatched)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, &alpha_v, A, lda as c_int, strideA as i64, B, ldb as c_int, strideB as i64, &beta_v, C, ldc as c_int, strideC as i64, batchCount as c_int) };
+                let st = unsafe { (self.f_cublasDgemmStridedBatched)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, strideA as i64, B, ldb as c_int, strideB as i64, beta_v.as_ptr().cast(), C, ldc as c_int, strideC as i64, batchCount as c_int) };
                 (st, out)
             }
             7 => {
@@ -278,21 +278,21 @@ impl GenLib {
                 let m = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.f32();
+                let alpha_f = __c.f32();
                 let A = super::dptr_resolve(__c.u64()) as *const c_void;
                 let Atype = __c.i32();
                 let lda = __c.i32();
                 let B = super::dptr_resolve(__c.u64()) as *const c_void;
                 let Btype = __c.i32();
                 let ldb = __c.i32();
-                let beta_v = __c.f32();
+                let beta_f = __c.f32();
                 let C = super::dptr_resolve(__c.u64()) as *mut c_void;
                 let Ctype = __c.i32();
                 let ldc = __c.i32();
                 let computeType = __c.i32();
                 let algo = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasGemmEx)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, &alpha_v, A, Atype as c_int, lda as c_int, B, Btype as c_int, ldb as c_int, &beta_v, C, Ctype as c_int, ldc as c_int, computeType as c_int, algo as c_int) };
+                let st = unsafe { (self.f_cublasGemmEx)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, super::gemm_scale(alpha_f, computeType as i32, Ctype as i32).as_ptr().cast(), A, Atype as c_int, lda as c_int, B, Btype as c_int, ldb as c_int, super::gemm_scale(beta_f, computeType as i32, Ctype as i32).as_ptr().cast(), C, Ctype as c_int, ldc as c_int, computeType as c_int, algo as c_int) };
                 (st, out)
             }
             13 => {
@@ -302,7 +302,7 @@ impl GenLib {
                 let m = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.f32();
+                let alpha_f = __c.f32();
                 let A = super::dptr_resolve(__c.u64()) as *const c_void;
                 let Atype = __c.i32();
                 let lda = __c.i32();
@@ -311,7 +311,7 @@ impl GenLib {
                 let Btype = __c.i32();
                 let ldb = __c.i32();
                 let strideB = __c.i64();
-                let beta_v = __c.f32();
+                let beta_f = __c.f32();
                 let C = super::dptr_resolve(__c.u64()) as *mut c_void;
                 let Ctype = __c.i32();
                 let ldc = __c.i32();
@@ -320,7 +320,7 @@ impl GenLib {
                 let computeType = __c.i32();
                 let algo = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasGemmStridedBatchedEx)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, &alpha_v, A, Atype as c_int, lda as c_int, strideA as i64, B, Btype as c_int, ldb as c_int, strideB as i64, &beta_v, C, Ctype as c_int, ldc as c_int, strideC as i64, batchCount as c_int, computeType as c_int, algo as c_int) };
+                let st = unsafe { (self.f_cublasGemmStridedBatchedEx)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, super::gemm_scale(alpha_f, computeType as i32, Ctype as i32).as_ptr().cast(), A, Atype as c_int, lda as c_int, strideA as i64, B, Btype as c_int, ldb as c_int, strideB as i64, super::gemm_scale(beta_f, computeType as i32, Ctype as i32).as_ptr().cast(), C, Ctype as c_int, ldc as c_int, strideC as i64, batchCount as c_int, computeType as c_int, algo as c_int) };
                 (st, out)
             }
             14 => {
@@ -330,14 +330,14 @@ impl GenLib {
                 let m = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let Aarray = super::dptr_resolve(__c.u64()) as *const c_void;
                 let Atype = __c.i32();
                 let lda = __c.i32();
                 let Barray = super::dptr_resolve(__c.u64()) as *const c_void;
                 let Btype = __c.i32();
                 let ldb = __c.i32();
-                let beta_v = __c.f32();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let Carray = super::dptr_resolve(__c.u64()) as *mut c_void;
                 let Ctype = __c.i32();
                 let ldc = __c.i32();
@@ -345,51 +345,51 @@ impl GenLib {
                 let computeType = __c.i32();
                 let algo = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasGemmBatchedEx)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, &alpha_v, Aarray, Atype as c_int, lda as c_int, Barray, Btype as c_int, ldb as c_int, &beta_v, Carray, Ctype as c_int, ldc as c_int, batchCount as c_int, computeType as c_int, algo as c_int) };
+                let st = unsafe { (self.f_cublasGemmBatchedEx)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, k as c_int, alpha_v.as_ptr().cast(), Aarray, Atype as c_int, lda as c_int, Barray, Btype as c_int, ldb as c_int, beta_v.as_ptr().cast(), Carray, Ctype as c_int, ldc as c_int, batchCount as c_int, computeType as c_int, algo as c_int) };
                 (st, out)
             }
             15 => {
                 let handle = super::vh_resolve(__vh, __c.u64(), super::VhKind::CublasHandle) as *mut c_void;
                 let n = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let x = super::dptr_resolve(__c.u64()) as *const f32;
                 let incx = __c.i32();
                 let y = super::dptr_resolve(__c.u64()) as *mut f32;
                 let incy = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasSaxpy_v2)(handle, n as c_int, &alpha_v, x, incx as c_int, y, incy as c_int) };
+                let st = unsafe { (self.f_cublasSaxpy_v2)(handle, n as c_int, alpha_v.as_ptr().cast(), x, incx as c_int, y, incy as c_int) };
                 (st, out)
             }
             16 => {
                 let handle = super::vh_resolve(__vh, __c.u64(), super::VhKind::CublasHandle) as *mut c_void;
                 let n = __c.i32();
-                let alpha_v = __c.f64();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let x = super::dptr_resolve(__c.u64()) as *const f64;
                 let incx = __c.i32();
                 let y = super::dptr_resolve(__c.u64()) as *mut f64;
                 let incy = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasDaxpy_v2)(handle, n as c_int, &alpha_v, x, incx as c_int, y, incy as c_int) };
+                let st = unsafe { (self.f_cublasDaxpy_v2)(handle, n as c_int, alpha_v.as_ptr().cast(), x, incx as c_int, y, incy as c_int) };
                 (st, out)
             }
             17 => {
                 let handle = super::vh_resolve(__vh, __c.u64(), super::VhKind::CublasHandle) as *mut c_void;
                 let n = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let x = super::dptr_resolve(__c.u64()) as *mut f32;
                 let incx = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasSscal_v2)(handle, n as c_int, &alpha_v, x, incx as c_int) };
+                let st = unsafe { (self.f_cublasSscal_v2)(handle, n as c_int, alpha_v.as_ptr().cast(), x, incx as c_int) };
                 (st, out)
             }
             18 => {
                 let handle = super::vh_resolve(__vh, __c.u64(), super::VhKind::CublasHandle) as *mut c_void;
                 let n = __c.i32();
-                let alpha_v = __c.f64();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let x = super::dptr_resolve(__c.u64()) as *mut f64;
                 let incx = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasDscal_v2)(handle, n as c_int, &alpha_v, x, incx as c_int) };
+                let st = unsafe { (self.f_cublasDscal_v2)(handle, n as c_int, alpha_v.as_ptr().cast(), x, incx as c_int) };
                 (st, out)
             }
             19 => {
@@ -441,16 +441,16 @@ impl GenLib {
                 let trans = __c.i32();
                 let m = __c.i32();
                 let n = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f32;
                 let lda = __c.i32();
                 let x = super::dptr_resolve(__c.u64()) as *const f32;
                 let incx = __c.i32();
-                let beta_v = __c.f32();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let y = super::dptr_resolve(__c.u64()) as *mut f32;
                 let incy = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasSgemv_v2)(handle, trans as c_int, m as c_int, n as c_int, &alpha_v, A, lda as c_int, x, incx as c_int, &beta_v, y, incy as c_int) };
+                let st = unsafe { (self.f_cublasSgemv_v2)(handle, trans as c_int, m as c_int, n as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, x, incx as c_int, beta_v.as_ptr().cast(), y, incy as c_int) };
                 (st, out)
             }
             24 => {
@@ -458,23 +458,23 @@ impl GenLib {
                 let trans = __c.i32();
                 let m = __c.i32();
                 let n = __c.i32();
-                let alpha_v = __c.f64();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f64;
                 let lda = __c.i32();
                 let x = super::dptr_resolve(__c.u64()) as *const f64;
                 let incx = __c.i32();
-                let beta_v = __c.f64();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let y = super::dptr_resolve(__c.u64()) as *mut f64;
                 let incy = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasDgemv_v2)(handle, trans as c_int, m as c_int, n as c_int, &alpha_v, A, lda as c_int, x, incx as c_int, &beta_v, y, incy as c_int) };
+                let st = unsafe { (self.f_cublasDgemv_v2)(handle, trans as c_int, m as c_int, n as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, x, incx as c_int, beta_v.as_ptr().cast(), y, incy as c_int) };
                 (st, out)
             }
             25 => {
                 let handle = super::vh_resolve(__vh, __c.u64(), super::VhKind::CublasHandle) as *mut c_void;
                 let m = __c.i32();
                 let n = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let x = super::dptr_resolve(__c.u64()) as *const f32;
                 let incx = __c.i32();
                 let y = super::dptr_resolve(__c.u64()) as *const f32;
@@ -482,14 +482,14 @@ impl GenLib {
                 let A = super::dptr_resolve(__c.u64()) as *mut f32;
                 let lda = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasSger_v2)(handle, m as c_int, n as c_int, &alpha_v, x, incx as c_int, y, incy as c_int, A, lda as c_int) };
+                let st = unsafe { (self.f_cublasSger_v2)(handle, m as c_int, n as c_int, alpha_v.as_ptr().cast(), x, incx as c_int, y, incy as c_int, A, lda as c_int) };
                 (st, out)
             }
             26 => {
                 let handle = super::vh_resolve(__vh, __c.u64(), super::VhKind::CublasHandle) as *mut c_void;
                 let m = __c.i32();
                 let n = __c.i32();
-                let alpha_v = __c.f64();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let x = super::dptr_resolve(__c.u64()) as *const f64;
                 let incx = __c.i32();
                 let y = super::dptr_resolve(__c.u64()) as *const f64;
@@ -497,7 +497,7 @@ impl GenLib {
                 let A = super::dptr_resolve(__c.u64()) as *mut f64;
                 let lda = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasDger_v2)(handle, m as c_int, n as c_int, &alpha_v, x, incx as c_int, y, incy as c_int, A, lda as c_int) };
+                let st = unsafe { (self.f_cublasDger_v2)(handle, m as c_int, n as c_int, alpha_v.as_ptr().cast(), x, incx as c_int, y, incy as c_int, A, lda as c_int) };
                 (st, out)
             }
             27 => {
@@ -506,16 +506,16 @@ impl GenLib {
                 let transb = __c.i32();
                 let m = __c.i32();
                 let n = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f32;
                 let lda = __c.i32();
-                let beta_v = __c.f32();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let B = super::dptr_resolve(__c.u64()) as *const f32;
                 let ldb = __c.i32();
                 let C = super::dptr_resolve(__c.u64()) as *mut f32;
                 let ldc = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasSgeam)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, &alpha_v, A, lda as c_int, &beta_v, B, ldb as c_int, C, ldc as c_int) };
+                let st = unsafe { (self.f_cublasSgeam)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, beta_v.as_ptr().cast(), B, ldb as c_int, C, ldc as c_int) };
                 (st, out)
             }
             28 => {
@@ -524,16 +524,16 @@ impl GenLib {
                 let transb = __c.i32();
                 let m = __c.i32();
                 let n = __c.i32();
-                let alpha_v = __c.f64();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f64;
                 let lda = __c.i32();
-                let beta_v = __c.f64();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let B = super::dptr_resolve(__c.u64()) as *const f64;
                 let ldb = __c.i32();
                 let C = super::dptr_resolve(__c.u64()) as *mut f64;
                 let ldc = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasDgeam)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, &alpha_v, A, lda as c_int, &beta_v, B, ldb as c_int, C, ldc as c_int) };
+                let st = unsafe { (self.f_cublasDgeam)(handle, transa as c_int, transb as c_int, m as c_int, n as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, beta_v.as_ptr().cast(), B, ldb as c_int, C, ldc as c_int) };
                 (st, out)
             }
             29 => {
@@ -542,14 +542,14 @@ impl GenLib {
                 let trans = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f32;
                 let lda = __c.i32();
-                let beta_v = __c.f32();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let C = super::dptr_resolve(__c.u64()) as *mut f32;
                 let ldc = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasSsyrk_v2)(handle, uplo as c_int, trans as c_int, n as c_int, k as c_int, &alpha_v, A, lda as c_int, &beta_v, C, ldc as c_int) };
+                let st = unsafe { (self.f_cublasSsyrk_v2)(handle, uplo as c_int, trans as c_int, n as c_int, k as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, beta_v.as_ptr().cast(), C, ldc as c_int) };
                 (st, out)
             }
             30 => {
@@ -558,14 +558,14 @@ impl GenLib {
                 let trans = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.f64();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f64;
                 let lda = __c.i32();
-                let beta_v = __c.f64();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let C = super::dptr_resolve(__c.u64()) as *mut f64;
                 let ldc = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasDsyrk_v2)(handle, uplo as c_int, trans as c_int, n as c_int, k as c_int, &alpha_v, A, lda as c_int, &beta_v, C, ldc as c_int) };
+                let st = unsafe { (self.f_cublasDsyrk_v2)(handle, uplo as c_int, trans as c_int, n as c_int, k as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, beta_v.as_ptr().cast(), C, ldc as c_int) };
                 (st, out)
             }
             31 => {
@@ -574,16 +574,16 @@ impl GenLib {
                 let uplo = __c.i32();
                 let m = __c.i32();
                 let n = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f32;
                 let lda = __c.i32();
                 let B = super::dptr_resolve(__c.u64()) as *const f32;
                 let ldb = __c.i32();
-                let beta_v = __c.f32();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let C = super::dptr_resolve(__c.u64()) as *mut f32;
                 let ldc = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasSsymm_v2)(handle, side as c_int, uplo as c_int, m as c_int, n as c_int, &alpha_v, A, lda as c_int, B, ldb as c_int, &beta_v, C, ldc as c_int) };
+                let st = unsafe { (self.f_cublasSsymm_v2)(handle, side as c_int, uplo as c_int, m as c_int, n as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, B, ldb as c_int, beta_v.as_ptr().cast(), C, ldc as c_int) };
                 (st, out)
             }
             32 => {
@@ -592,16 +592,16 @@ impl GenLib {
                 let uplo = __c.i32();
                 let m = __c.i32();
                 let n = __c.i32();
-                let alpha_v = __c.f64();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f64;
                 let lda = __c.i32();
                 let B = super::dptr_resolve(__c.u64()) as *const f64;
                 let ldb = __c.i32();
-                let beta_v = __c.f64();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let C = super::dptr_resolve(__c.u64()) as *mut f64;
                 let ldc = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasDsymm_v2)(handle, side as c_int, uplo as c_int, m as c_int, n as c_int, &alpha_v, A, lda as c_int, B, ldb as c_int, &beta_v, C, ldc as c_int) };
+                let st = unsafe { (self.f_cublasDsymm_v2)(handle, side as c_int, uplo as c_int, m as c_int, n as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, B, ldb as c_int, beta_v.as_ptr().cast(), C, ldc as c_int) };
                 (st, out)
             }
             33 => {
@@ -612,13 +612,13 @@ impl GenLib {
                 let diag = __c.i32();
                 let m = __c.i32();
                 let n = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f32;
                 let lda = __c.i32();
                 let B = super::dptr_resolve(__c.u64()) as *mut f32;
                 let ldb = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasStrsm_v2)(handle, side as c_int, uplo as c_int, trans as c_int, diag as c_int, m as c_int, n as c_int, &alpha_v, A, lda as c_int, B, ldb as c_int) };
+                let st = unsafe { (self.f_cublasStrsm_v2)(handle, side as c_int, uplo as c_int, trans as c_int, diag as c_int, m as c_int, n as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, B, ldb as c_int) };
                 (st, out)
             }
             34 => {
@@ -629,13 +629,13 @@ impl GenLib {
                 let diag = __c.i32();
                 let m = __c.i32();
                 let n = __c.i32();
-                let alpha_v = __c.f64();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f64;
                 let lda = __c.i32();
                 let B = super::dptr_resolve(__c.u64()) as *mut f64;
                 let ldb = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasDtrsm_v2)(handle, side as c_int, uplo as c_int, trans as c_int, diag as c_int, m as c_int, n as c_int, &alpha_v, A, lda as c_int, B, ldb as c_int) };
+                let st = unsafe { (self.f_cublasDtrsm_v2)(handle, side as c_int, uplo as c_int, trans as c_int, diag as c_int, m as c_int, n as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, B, ldb as c_int) };
                 (st, out)
             }
             35 => {
@@ -726,16 +726,16 @@ impl GenLib {
                 let uplo = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f32;
                 let lda = __c.i32();
                 let x = super::dptr_resolve(__c.u64()) as *const f32;
                 let incx = __c.i32();
-                let beta_v = __c.f32();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let y = super::dptr_resolve(__c.u64()) as *mut f32;
                 let incy = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasSsbmv_v2)(handle, uplo as c_int, n as c_int, k as c_int, &alpha_v, A, lda as c_int, x, incx as c_int, &beta_v, y, incy as c_int) };
+                let st = unsafe { (self.f_cublasSsbmv_v2)(handle, uplo as c_int, n as c_int, k as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, x, incx as c_int, beta_v.as_ptr().cast(), y, incy as c_int) };
                 (st, out)
             }
             43 => {
@@ -743,16 +743,16 @@ impl GenLib {
                 let uplo = __c.i32();
                 let n = __c.i32();
                 let k = __c.i32();
-                let alpha_v = __c.f64();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let A = super::dptr_resolve(__c.u64()) as *const f64;
                 let lda = __c.i32();
                 let x = super::dptr_resolve(__c.u64()) as *const f64;
                 let incx = __c.i32();
-                let beta_v = __c.f64();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f64>(), __c.f64()) };
                 let y = super::dptr_resolve(__c.u64()) as *mut f64;
                 let incy = __c.i32();
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cublasDsbmv_v2)(handle, uplo as c_int, n as c_int, k as c_int, &alpha_v, A, lda as c_int, x, incx as c_int, &beta_v, y, incy as c_int) };
+                let st = unsafe { (self.f_cublasDsbmv_v2)(handle, uplo as c_int, n as c_int, k as c_int, alpha_v.as_ptr().cast(), A, lda as c_int, x, incx as c_int, beta_v.as_ptr().cast(), y, incy as c_int) };
                 (st, out)
             }
             44 => {

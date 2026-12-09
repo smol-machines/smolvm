@@ -45,12 +45,12 @@
         "sha256": "a24ffea3a4ae6145d29cb24492633a4777018de183aad8bb101f8b94d7923fac"
       },
       "libseccomp": {
-        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libseccomp-2.6.1-r0.apk",
-        "sha256": "9a2a2a5ff3b17ca394a484a5905bceaa57c7d4d392079f07d68a03e44cdcdcd6"
+        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libseccomp-2.6.2-r0.apk",
+        "sha256": "767decea988a5946595473934c5568145a41741008205bf1b4952860dfc7a9c3"
       },
       "libseccomp-dev": {
-        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libseccomp-dev-2.6.1-r0.apk",
-        "sha256": "72e899fe57fe563a5ad821b6bf5974a6a0dda8006a43f4e225a13d249d60c123"
+        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libseccomp-dev-2.6.2-r0.apk",
+        "sha256": "06741c8dee2722ab7d4df5f670746bd79a79f9cc6ae7b0c7fcf25fc327de63f5"
       },
       "linux-headers": {
         "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/linux-headers-7.0.0-r1.apk",
@@ -87,12 +87,12 @@
         "sha256": "b9dd5ca2a572aa94fed4d3678101ea78a1d915fa9de045d7cc74dffb7bdcb6e5"
       },
       "libseccomp": {
-        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libseccomp-2.6.1-r0.apk",
-        "sha256": "b22ccfe8cb072e4c8d3bc17222eeda132e270ce6258c27622acb193bf27b48e1"
+        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libseccomp-2.6.2-r0.apk",
+        "sha256": "b88b940963e93a47efbb5c2fde0f9f00892f9e00707e68143738784b9f027476"
       },
       "libseccomp-dev": {
-        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libseccomp-dev-2.6.1-r0.apk",
-        "sha256": "487f4f1754b0921ce13ff706b4754cacafa0d1b66c0b28ef2a806dde1735c10e"
+        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libseccomp-dev-2.6.2-r0.apk",
+        "sha256": "970d724ea5fcb3ba2ddcd2708ad81fdfdaa6110dc05c819fe1563813c1b57dd9"
       },
       "linux-headers": {
         "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/linux-headers-7.0.0-r1.apk",

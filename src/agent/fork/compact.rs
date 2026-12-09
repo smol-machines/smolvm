@@ -1176,9 +1176,12 @@ fn flatten_in_place(
             .map_err(|error| compact_err("sync flat layer and metadata", error))?;
         #[cfg(test)]
         pause_publication_for_qa(gdir, "before-rename");
+        // The layers above name the target by path and hold grants for the
+        // file about to be replaced. They admit the flattened one before it
+        // takes the name, and are moved to it after, so a walk finds a backing
+        // its grant names whichever file is at the path.
+        crate::disk_grants::expect_replacement(&meta, &file);
         std::fs::rename(&partial, target).map_err(|e| compact_err("publish flat layer", e))?;
-        // The layers above name the target by path but hold grants for the
-        // file just replaced: move them to the flattened one.
         crate::disk_grants::rebind_backing(&meta, target);
         #[cfg(test)]
         pause_publication_for_qa(gdir, "after-rename");
