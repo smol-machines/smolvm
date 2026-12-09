@@ -11,6 +11,53 @@
   },
   "paths": {
     "/api/v1/cache-bases/{base}": {
+      "put": {
+        "tags": [
+          "Machines"
+        ],
+        "summary": "Fetch a cache base this server does not have yet, ahead of the first\nmachine that needs it.",
+        "description": "A base is fetched whole before a machine on it can start, and one of tens\nof GiB is minutes: the first start on each server after a new version was\npublished waited 100 to 220 s for it (2026-12-09). The control plane asks\nhere when a version is published, so the fetch is over before that start.\nAnswers at once: the fetch goes on in the background, is the one a create\nthat needs the base meanwhile waits for, and is verified against `sha256`\nbefore the base appears under its name.",
+        "operationId": "prefetch_cache_base",
+        "parameters": [
+          {
+            "name": "base",
+            "in": "path",
+            "description": "Cache base file name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrefetchCacheBaseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "The fetch has started"
+          },
+          "204": {
+            "description": "The base is already here"
+          },
+          "400": {
+            "description": "Invalid name, source or digest, or cache disks disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
       "delete": {
         "tags": [
           "Machines"
@@ -7938,6 +7985,25 @@
           "protocol": {
             "$ref": "#/components/schemas/PortProtocol",
             "description": "Transport to forward: `tcp` (the default) or `udp`. A UDP port is\nforwarded per remote client, and the machine answers each client\nthrough the same host port."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PrefetchCacheBaseRequest": {
+        "type": "object",
+        "description": "Fetch a cache base ahead of the first machine that needs it.",
+        "required": [
+          "sourceUrl",
+          "sha256"
+        ],
+        "properties": {
+          "sha256": {
+            "type": "string",
+            "description": "SHA-256 (hex) the fetched base must have."
+          },
+          "sourceUrl": {
+            "type": "string",
+            "description": "Where to fetch the base: a signed https URL on an allowed object store."
           }
         },
         "additionalProperties": false

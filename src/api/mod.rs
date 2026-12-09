@@ -126,6 +126,7 @@ use state::ApiState;
         handlers::mounts::detach_mount,
         handlers::machines::publish_cache_disk,
         handlers::machines::delete_cache_base,
+        handlers::machines::prefetch_cache_base,
         handlers::machines::update_machine_egress,
         handlers::machines::set_machine_env,
         handlers::machines::set_machine_extra_ca_roots,
@@ -185,6 +186,7 @@ use state::ApiState;
         types::SetCpuLimitRequest,
         types::CacheDiskSpec,
         types::PublishCacheDiskRequest,
+        types::PrefetchCacheBaseRequest,
         types::PublishCacheDiskResponse,
         types::UpdateEgressRequest,
         types::SetMachineEnvRequest,
@@ -628,9 +630,12 @@ pub fn create_router(state: Arc<ApiState>, cors_origins: Vec<String>) -> Router 
         .layer(DefaultBodyLimit::max(MAX_ROLLOUT_REQUEST_BYTES));
 
     // Cache bases this server holds: the control plane removes one a failed
-    // publish left behind, or one whose cache disk was deleted.
-    let cache_base_routes =
-        Router::new().route("/{base}", delete(handlers::machines::delete_cache_base));
+    // publish left behind, or one whose cache disk was deleted, and has one
+    // fetched ahead of the first machine that needs it.
+    let cache_base_routes = Router::new().route(
+        "/{base}",
+        delete(handlers::machines::delete_cache_base).put(handlers::machines::prefetch_cache_base),
+    );
 
     // API v1 routes
     let api_v1 = Router::new()
