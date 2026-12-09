@@ -1389,6 +1389,30 @@ fn check_checkpoint_layout(footer: &smolvm_pack::format::PackFooter, len: u64) -
     Ok(())
 }
 
+/// The footer of a single-file artifact about to be restored on this host,
+/// verified in full first unless the artifact is a plain checkpoint that
+/// [`extract_checkpoint_for_restore`] extracts here. That extraction checks
+/// every byte against the footer before anything it extracted is installed,
+/// so reading the whole file up front as well only repeats it. Its manifest
+/// is read before then, which is why a checkpoint naming volumes, which are
+/// cloned ahead of the extraction, is still verified first.
+pub fn restore_footer(artifact: &Path) -> Result<smolvm_pack::format::PackFooter> {
+    let checked_on_extract = !smolvm_pack::extract::shared_extract_enabled()
+        && smolvm_pack::packer::read_manifest_from_sidecar(artifact)
+            .ok()
+            .and_then(|manifest| manifest.checkpoint)
+            .is_some_and(|checkpoint| {
+                checkpoint.payload != smolvm_pack::format::CheckpointLayout::Chunked
+                    && checkpoint.base.is_none()
+                    && checkpoint.volumes.is_empty()
+            });
+    if !checked_on_extract {
+        return verified_sidecar_footer(artifact);
+    }
+    smolvm_pack::packer::read_footer_from_sidecar(artifact)
+        .map_err(|error| Error::agent("read checkpoint footer", error.to_string()))
+}
+
 /// Verify a single-file artifact before reading its manifest or extracting it.
 pub fn verified_sidecar_footer(artifact: &Path) -> Result<smolvm_pack::format::PackFooter> {
     #[cfg(unix)]
@@ -9880,6 +9904,58 @@ mod tests {
         assert!(matches!(outcome, SidecarVerification::ChangedDuringRead));
         assert!(verified_sidecar_footer(&artifact).is_ok());
         assert!(verified_sidecar_footer(&alias).is_ok());
+    }
+
+    /// A plain checkpoint restored here is left to its extraction, which
+    /// checks every byte, instead of being read through once more up front; a
+    /// pack, whose extraction checks nothing, is still verified first. Either
+    /// way a corrupted file is refused before anything is installed.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_checkpoint_is_verified_by_its_extraction_alone() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = |path: &Path| {
+            let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.seek(SeekFrom::Start(8)).unwrap();
+            file.write_all(&[0xff; 8]).unwrap();
+        };
+
+        let pack = packed_sidecar(dir.path(), "p.smolmachine", "verified-first");
+        corrupt(&pack);
+        assert!(
+            restore_footer(&pack).is_err(),
+            "a pack is still verified up front"
+        );
+
+        let mut manifest = smolvm_pack::format::PackManifest::new(
+            "vm://checkpoint".into(),
+            "none".into(),
+            "linux/arm64".into(),
+            "linux/arm64".into(),
+        );
+        manifest.checkpoint = Some(test_checkpoint_manifest());
+        let checkpoint = dir.path().join("c.smolmachine");
+        Packer::new(manifest).pack_artifact(&checkpoint).unwrap();
+        let intact = restore_footer(&checkpoint).unwrap();
+        assert_eq!(
+            intact.to_bytes(),
+            verified_sidecar_footer(&checkpoint).unwrap().to_bytes()
+        );
+
+        corrupt(&checkpoint);
+        let footer = restore_footer(&checkpoint).expect("left to the extraction");
+        let refused = smolvm_pack::extract::extract_verified_checkpoint_sidecar(
+            &checkpoint,
+            &dir.path().join("out"),
+            &footer,
+            &[],
+            &[],
+        );
+        assert!(
+            refused.is_err(),
+            "its extraction refuses the corrupted file"
+        );
     }
 
     /// Creates from one private pack verify it once, not on every create

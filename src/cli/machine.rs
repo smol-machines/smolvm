@@ -6658,9 +6658,7 @@ impl CreateCmd {
         let footer = if sidecar_path.is_dir() {
             None
         } else {
-            Some(smolvm::portable_checkpoint::verified_sidecar_footer(
-                sidecar_path,
-            )?)
+            Some(smolvm::portable_checkpoint::restore_footer(sidecar_path)?)
         };
         // A delta carries only changed objects. Complete it from the held base
         // before the stored-checkpoint path attempts to materialize its files.
