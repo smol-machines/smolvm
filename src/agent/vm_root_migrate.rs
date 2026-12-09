@@ -28,8 +28,10 @@ use std::path::{Component, Path, PathBuf};
 use crate::disk_utils::{qcow2_backing_entry, rewrite_qcow2_backing};
 
 /// Subdirectories of the legacy root that are re-creatable scratch, not
-/// machines. They are left behind and die with the legacy root.
-const SCRATCH_DIRS: &[&str] = &["_restore-base", "_cow-bases", "checkpoint-unpack"];
+/// machines. They are left behind and die with the legacy root. `_cow-bases`
+/// is not among them: VM-mode machines back onto the bases in it, so it moves
+/// with them.
+const SCRATCH_DIRS: &[&str] = &["_restore-base", "checkpoint-unpack"];
 
 /// Move every stopped machine from `legacy` to `root` and make its disk
 /// chain location-independent. Best effort throughout: a machine that cannot
@@ -316,10 +318,15 @@ fn fix_backing_paths(machine_dir: &Path, legacy: &Path, root: &Path, seed_root: 
                         tracing::warn!(disk = %path.display(), %error, "could not rewrite backing path");
                     }
                 }
-            } else if strip_either(&backing, seed_root, &seed_root_resolved).is_some() {
+            } else if !crate::process::vm_uid_drop_active()
+                && strip_either(&backing, seed_root, &seed_root_resolved).is_some()
+            {
                 // A cache seed. Hard link it beside the overlay (copy across
                 // filesystems) and use the link, so evicting the seed cache
-                // can no longer break this machine.
+                // can no longer break this machine. Not under the per-machine
+                // uid drop: the machine's directory is handed to its own uid
+                // there, and a link would hand over the seed every machine
+                // shares with it.
                 let link_name = match (path.file_stem(), backing.extension()) {
                     (Some(stem), Some(ext)) => {
                         format!("{}.base.{}", stem.to_string_lossy(), ext.to_string_lossy())
@@ -661,6 +668,29 @@ mod tests {
         assert!(root.join("ffff/overlay.raw").exists());
         assert!(!root.join("_restore-base").exists());
         assert!(!legacy.exists(), "free lock dotfiles are swept too");
+    }
+
+    #[test]
+    fn cow_bases_move_with_the_machines_that_back_onto_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("cache/vms");
+        let root = tmp.path().join("data/vms");
+        let seeds = tmp.path().join("seeds");
+        let base = legacy.join("_cow-bases/abc/overlay-4096");
+        fs::create_dir_all(base.parent().unwrap()).unwrap();
+        fs::write(&base, b"base").unwrap();
+        fs::create_dir_all(legacy.join("cccc")).unwrap();
+        qcow2_with_backing(&legacy.join("cccc/overlay.qcow2"), base.to_str().unwrap());
+
+        migrate_legacy_vm_root(&legacy, &root, &seeds);
+
+        let overlay = root.join("cccc/overlay.qcow2");
+        let backing = backing_of(&overlay);
+        assert!(backing.is_relative());
+        assert_eq!(
+            fs::read(overlay.parent().unwrap().join(&backing)).unwrap(),
+            b"base"
+        );
     }
 
     #[test]
