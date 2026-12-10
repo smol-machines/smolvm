@@ -92,8 +92,9 @@ smolvm machine create --name myvm --image ./myapp.tar     # persistent, from a l
 `machine run` is ephemeral unless `-d` keeps the machine as a named one that
 `exec` and `stop` act on. `machine exec` changes persist in an overlay on the
 machine's storage disk, bare or image-based, across exec sessions and a stop and
-start. `pack run` starts fresh each time, while `pack start` + `exec` and
-`machine create --from .smolmachine` persist. `/run` and `/dev/shm` are tmpfs;
+start. `pack run` starts fresh each time, while the packed executable's
+`start` + `exec` (`./my-app start`) and `machine create --from .smolmachine`
+persist. `/run` and `/dev/shm` are tmpfs;
 `/tmp` is a directory on the machine's root filesystem, so it holds as much as the
 disk does and a `rename(2)` from it into `/root`, `/home` or `/opt` works as on a
 GitHub-hosted runner, while `/workspace` is its own mount and a rename into it

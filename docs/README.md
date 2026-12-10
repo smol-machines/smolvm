@@ -3,7 +3,7 @@
 The flat pages here, listed under [Reference pages](#reference-pages), are the reference for each
 feature. A skill packet is a tested procedure for one task and links the
 reference page it builds on. Each folder below is one: a `README.md` with the facts and why they
-hold, and a `SKILL.md` an agent can follow, with its own `scripts/` and `references/`.
+hold, and a `SKILL.md` an agent can follow, most with their own `scripts/` and `references/`.
 Each packet's `SKILL.md` opens with the release and platforms it last ran on. No CI runs the packet scripts.
 
 `llms.txt` lists every packet's `SKILL.md` for agents that read the tree directly.

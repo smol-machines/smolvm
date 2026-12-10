@@ -114,8 +114,12 @@ GCP_CREDS    = { from_file = "/abs/creds.json" }  # absolute host file (at launc
 Credential bindings are `[[network.credentials]]` tables, described in
 [credential substitution](credential-substitution.md). The other accepted keys
 are `net_backend`, `rosetta`, `cuda`, `auto_graph`, `docker_socket`,
-`auto_ports`, `auto_ports_exclude`, `block_io`, `disk_durability` and the `[branch]` (or `[fork]`) and `[service]`
-tables; `machine create --help` describes the flag each one mirrors.
+`auto_ports`, `auto_ports_exclude`, `block_io` and `disk_durability`;
+`machine create --help` describes the flag each one mirrors. The `[branch]` (or
+`[fork]`) table takes `enabled`, `pool_size` and `cuda_vram_limit_mib`, the
+Smolfile form of `machine start`'s `--branchable`, `--branch-pool-size` and
+`--cuda-vram-limit-mib`. A `[service]` table (`port`, `protocol`) is accepted as
+deployment metadata and does not change the machine.
 
 ## User names and numeric IDs
 

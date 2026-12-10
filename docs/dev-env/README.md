@@ -17,7 +17,7 @@ session are there in the second. That is the whole use case, and it turns on one
 | `machine stop` then `start` | changes persist; the overlay is remounted |
 | `machine create --stop-on-exit` (Smolfile `stop_on_exit = true`) | the machine stops itself when its workload exits, whatever the exit status, with storage flushed as for `machine stop`; the rest is in [smolfile.md](../smolfile.md#stopping-when-the-workload-exits) |
 | `pack run` | ephemeral, each run starts fresh from the packed image |
-| `pack start` then `exec` | daemon mode: package installs and file writes persist across exec sessions, and `/workspace` across a stop and start too |
+| the packed executable's `start` then `exec` (`./my-app start`) | daemon mode: package installs and file writes persist across exec sessions, and `/workspace` across a stop and start too |
 | `machine create --from <artifact>.smolmachine` | a persistent named machine from a packed artifact, booting from pre-extracted layers (the agent ready in about 150 ms on v1.29.0 on macOS arm64, no image pull), with full `exec` persistence |
 
 `/run` and `/dev/shm` are tmpfs whatever the mode, except that `machine run --unprivileged`
