@@ -24,6 +24,7 @@ impl Gateway {
             prefix_len6: 64,
             upstream_dns: Ipv4Addr::new(1, 1, 1, 1),
             upstream_resolvers: [None; crate::MAX_UPSTREAM_RESOLVERS],
+            upstream_lookup: None,
             host_service: None,
             intercept: None,
             mtu: 1500,

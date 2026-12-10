@@ -371,12 +371,68 @@ pub fn start_udp_query(upstream: SocketAddr, query: &[u8]) -> std::io::Result<Ud
     Ok(socket)
 }
 
+/// How often a forwarder that follows the host reads the host's resolvers
+/// again, at most, and only while queries arrive.
+pub const UPSTREAM_REFRESH: Duration = Duration::from_secs(1);
+
+/// The resolvers a forwarder asks: a list fixed for its life, or one that
+/// follows the host's own ([`crate::ResolverLookup`]).
+pub struct Upstreams {
+    list: Vec<SocketAddr>,
+    lookup: Option<crate::ResolverLookup>,
+    checked: Instant,
+}
+
+impl Upstreams {
+    /// `list` to begin with; with a `lookup`, the host's own from then on.
+    pub fn new(list: Vec<SocketAddr>, lookup: Option<crate::ResolverLookup>) -> Self {
+        Self {
+            list,
+            lookup,
+            checked: Instant::now(),
+        }
+    }
+
+    /// The resolvers to ask at `now`, read again from the host when the last
+    /// reading is older than [`UPSTREAM_REFRESH`]. A reading that names none
+    /// (the host between two networks) keeps the ones there are.
+    pub fn current(&mut self, now: Instant) -> &[SocketAddr] {
+        if let Some(lookup) = self.lookup {
+            if now.saturating_duration_since(self.checked) >= UPSTREAM_REFRESH {
+                self.checked = now;
+                let mut fresh: Vec<SocketAddr> = Vec::new();
+                for addr in (lookup.0)() {
+                    if !fresh.contains(&addr) && fresh.len() < crate::MAX_UPSTREAM_RESOLVERS {
+                        fresh.push(addr);
+                    }
+                }
+                if !fresh.is_empty() && fresh != self.list {
+                    tracing::info!(
+                        from = ?self.list,
+                        to = ?fresh,
+                        "the host's resolvers changed: the DNS forwarder follows them"
+                    );
+                    self.list = fresh;
+                }
+            }
+        }
+        &self.list
+    }
+
+    /// Whether these follow the host.
+    pub fn follows_host(&self) -> bool {
+        self.lookup.is_some()
+    }
+}
+
 /// Serve DNS for a TSI machine on a loopback UDP port: the hypervisor sends
 /// each guest query here and relays the answer back. Queries go to
-/// `upstreams`, in order. Returns the bound address; the thread stops once
-/// `stop` says so (checked at least every 250 ms).
+/// `upstreams`, in order, and with a `lookup` to the host's own resolvers as
+/// they change. Returns the bound address; the thread stops once `stop` says
+/// so (checked at least every 250 ms).
 pub fn serve_loopback(
     upstreams: Vec<SocketAddr>,
+    lookup: Option<crate::ResolverLookup>,
     stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> std::io::Result<SocketAddr> {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -387,13 +443,13 @@ pub fn serve_loopback(
     let local = socket.local_addr()?;
     std::thread::Builder::new()
         .name("smolvm-dns".into())
-        .spawn(move || run_loopback(socket, upstreams, stop))?;
+        .spawn(move || run_loopback(socket, Upstreams::new(upstreams, lookup), stop))?;
     Ok(local)
 }
 
 fn run_loopback(
     socket: UdpSocket,
-    upstreams: Vec<SocketAddr>,
+    mut upstreams: Upstreams,
     stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
     use polling::{Event, Events, Poller};
@@ -420,7 +476,7 @@ fn run_loopback(
             match socket.recv_from(&mut buf) {
                 Ok((len, peer)) if peer.ip().is_loopback() => {
                     if let Some(answer) =
-                        forwarder.submit(peer, buf[..len].to_vec(), &upstreams, now)
+                        forwarder.submit(peer, buf[..len].to_vec(), upstreams.current(now), now)
                     {
                         reply(&socket, answer);
                     }
@@ -718,6 +774,126 @@ mod tests {
         assert!(f.service(&slots, Instant::now()).is_empty());
     }
 
+    /// A forwarder that follows the host reads its resolvers again, no more
+    /// than once every `UPSTREAM_REFRESH`; a reading that names none keeps the
+    /// ones there are; and one given no lookup keeps its list for its life.
+    #[test]
+    fn upstreams_follow_the_hosts_resolvers() {
+        static HOST: std::sync::Mutex<Vec<SocketAddr>> = std::sync::Mutex::new(Vec::new());
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        fn host() -> Vec<SocketAddr> {
+            READS.fetch_add(1, Ordering::Relaxed);
+            HOST.lock().unwrap().clone()
+        }
+        let home: SocketAddr = "192.168.1.1:53".parse().unwrap();
+        let cafe: SocketAddr = "172.21.0.1:53".parse().unwrap();
+        let mut followed = Upstreams::new(vec![home], Some(crate::ResolverLookup(host)));
+        // counted from after it was made, as its own clock is
+        let t = Instant::now();
+        *HOST.lock().unwrap() = vec![cafe];
+        assert_eq!(
+            followed.current(t + Duration::from_millis(500)),
+            [home],
+            "not read again yet"
+        );
+        assert_eq!(READS.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            followed.current(t + UPSTREAM_REFRESH),
+            [cafe],
+            "the host moved to another network"
+        );
+        for ms in 1..=9 {
+            followed.current(t + UPSTREAM_REFRESH + Duration::from_millis(ms * 100));
+        }
+        assert_eq!(
+            READS.load(Ordering::Relaxed),
+            1,
+            "one reading for a second of queries"
+        );
+        // between two networks the host names no resolver: the last ones stay
+        HOST.lock().unwrap().clear();
+        assert_eq!(followed.current(t + UPSTREAM_REFRESH * 3), [cafe]);
+        // back home, with a repeated entry and more than a forwarder takes
+        *HOST.lock().unwrap() = vec![
+            home,
+            home,
+            cafe,
+            "10.0.0.1:53".parse().unwrap(),
+            "10.0.0.2:53".parse().unwrap(),
+        ];
+        assert_eq!(
+            followed.current(t + UPSTREAM_REFRESH * 5).len(),
+            crate::MAX_UPSTREAM_RESOLVERS
+        );
+        assert_eq!(
+            followed.current(t + UPSTREAM_REFRESH * 5)[..2],
+            [home, cafe]
+        );
+
+        let mut pinned = Upstreams::new(vec![home], None);
+        assert_eq!(
+            pinned.current(t + UPSTREAM_REFRESH * 10),
+            [home],
+            "--dns is kept for the machine's life"
+        );
+        assert!(!pinned.follows_host() && followed.follows_host());
+    }
+
+    /// The report this fixes: a machine started on one network, the laptop
+    /// moved to another, and every name failed until the machine was paused
+    /// and resumed. The first network's resolver stops answering and the host
+    /// names another: the next name is answered by it, with the server
+    /// untouched.
+    #[test]
+    fn the_loopback_server_follows_the_host_to_another_network() {
+        static HOST: std::sync::Mutex<Vec<SocketAddr>> = std::sync::Mutex::new(Vec::new());
+        fn host() -> Vec<SocketAddr> {
+            HOST.lock().unwrap().clone()
+        }
+        let home = resolver(Mode::DropFirst(0));
+        let cafe = resolver(Mode::DropFirst(0));
+        *HOST.lock().unwrap() = vec![home.addr];
+        let halt = Arc::new(AtomicBool::new(false));
+        let halt2 = halt.clone();
+        let addr = serve_loopback(
+            vec![home.addr],
+            Some(crate::ResolverLookup(host)),
+            Arc::new(move || halt2.load(Ordering::Relaxed)),
+        )
+        .unwrap();
+        let ask = |id: u16, name: &str| {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.send_to(&query(id, name, 1, false), addr).unwrap();
+            let mut buf = [0u8; 512];
+            s.recv_from(&mut buf).map(|(n, _)| n).ok()
+        };
+        assert!(ask(1, "at-home.example").is_some());
+        assert_eq!(
+            (
+                home.seen.load(Ordering::Relaxed),
+                cafe.seen.load(Ordering::Relaxed)
+            ),
+            (1, 0)
+        );
+        // the laptop moves: the host names the cafe's resolver now
+        *HOST.lock().unwrap() = vec![cafe.addr];
+        std::thread::sleep(UPSTREAM_REFRESH + Duration::from_millis(100));
+        assert!(
+            ask(2, "at-the-cafe.example").is_some(),
+            "answered without a restart"
+        );
+        assert_eq!(
+            (
+                home.seen.load(Ordering::Relaxed),
+                cafe.seen.load(Ordering::Relaxed)
+            ),
+            (1, 1),
+            "by the new network's resolver"
+        );
+        halt.store(true, Ordering::Relaxed);
+    }
+
     #[test]
     fn the_loopback_server_answers_a_burst() {
         let r = resolver(Mode::DropFirst(0));
@@ -725,6 +901,7 @@ mod tests {
         let halt2 = halt.clone();
         let addr = serve_loopback(
             vec![dead().addr, r.addr],
+            None,
             Arc::new(move || halt2.load(Ordering::Relaxed)),
         )
         .unwrap();
