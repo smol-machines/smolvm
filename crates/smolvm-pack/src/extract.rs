@@ -1205,6 +1205,21 @@ fn safe_unpack_with_policy<R: Read>(
 /// keeps a few-KiB entry from claiming a hole the host then hashes for hours.
 const MAX_RUNTIME_IMAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
 
+/// The directory a checkpoint keeps its own state in (`checkpoint/memory.bin`
+/// and the files beside it), as an archive may spell it.
+const CHECKPOINT_STATE_DIR: &str = "checkpoint";
+
+/// Whether `entry_path` is [`CHECKPOINT_STATE_DIR`] at the archive's root.
+fn is_checkpoint_state_dir(entry_path: &Path) -> bool {
+    let mut names = entry_path
+        .components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir));
+    matches!(
+        (names.next(), names.next()),
+        (Some(std::path::Component::Normal(name)), None) if name == CHECKPOINT_STATE_DIR
+    )
+}
+
 /// [`safe_unpack_with_policy`], leaving out the archive paths in `skip` and
 /// everything under them.
 #[allow(clippy::too_many_arguments)]
@@ -1604,6 +1619,16 @@ fn safe_unpack_skipping<R: Read>(
                 0o700
             } else {
                 entry.header().mode().unwrap_or(0o755) & 0o777
+            };
+            // The directory of a checkpoint's own state is the host's, not the
+            // guest's: the restore opens the RAM image in it and refuses one
+            // whose directory group or others may write. Its mode came from
+            // the computer the checkpoint was made on, so one made under umask
+            // 002 could not be restored here. Never taken from the archive.
+            let mode = if checkpoint && is_checkpoint_state_dir(&entry_path) {
+                mode & !0o022
+            } else {
+                mode
             };
             if mode != 0o755 {
                 deferred_dir_modes.push((
@@ -7635,6 +7660,76 @@ mod tests {
             &[],
             &[],
         )
+    }
+
+    /// A checkpoint made on another computer brings its directories' modes
+    /// with it, and one made where new directories are group-writable (umask
+    /// 002, the default on many Linux systems) arrived with its `checkpoint`
+    /// directory group-writable. The restore then refused the RAM image in it
+    /// ("a shared file in a directory others may write"): a new account's first
+    /// two restores of an uploaded checkpoint failed that way (2026-12-10).
+    /// That directory is the host's, so it never arrives writable by group or
+    /// others. A directory of the guest's own tree keeps the mode it had.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkpoints_state_directory_never_arrives_group_or_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        for (given, expected) in [
+            (0o775, 0o755),
+            (0o777, 0o755),
+            (0o770, 0o750),
+            (0o700, 0o700),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let dest = temp_dir.path().join("dest");
+            fs::create_dir(&dest).unwrap();
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut dir = |path: &str, mode: u32| {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_mode(mode);
+                header.set_size(0);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, std::io::empty())
+                    .unwrap();
+            };
+            dir("checkpoint/", given);
+            dir("layers/", 0o755);
+            dir("layers/guest-tmp/", 0o777);
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(3);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "checkpoint/memory.bin", &b"ram"[..])
+                .unwrap();
+            let bytes = builder.into_inner().unwrap();
+            safe_unpack_skipping(
+                &mut tar::Archive::new(&bytes[..]),
+                &dest,
+                &SafeUnpackLimits::from_env(),
+                true,
+                false,
+                true,
+                false,
+                &[],
+                &[],
+            )
+            .unwrap();
+            let mode =
+                |path: &str| fs::metadata(dest.join(path)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode("checkpoint"), expected, "given {given:o}");
+            assert_eq!(
+                fs::read(dest.join("checkpoint/memory.bin")).unwrap(),
+                b"ram"
+            );
+            assert_eq!(
+                mode("layers/guest-tmp"),
+                0o777,
+                "a guest directory keeps its mode"
+            );
+        }
     }
 
     // A pack's or checkpoint's own files are opened by the host, which would
