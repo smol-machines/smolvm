@@ -25,7 +25,9 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::disk_utils::{qcow2_backing_entry, rewrite_qcow2_backing};
+use crate::disk_utils::{
+    qcow2_backing_entry, recover_qcow2_backing_rewrite, rewrite_qcow2_backing,
+};
 
 /// Subdirectories of the legacy root that are re-creatable scratch, not
 /// machines. They are left behind and die with the legacy root. `_cow-bases`
@@ -301,6 +303,13 @@ fn fix_backing_paths(machine_dir: &Path, legacy: &Path, root: &Path, seed_root: 
             if path.extension().is_none_or(|e| e != "qcow2") {
                 continue;
             }
+            // A stopped rewrite can leave a relative prefix with the tail of
+            // the old absolute name. Replay the intent before deciding that
+            // a relative backing is already fixed (or trusting its length).
+            if let Err(error) = recover_qcow2_backing_rewrite(&path) {
+                tracing::warn!(disk = %path.display(), %error, "could not recover backing path rewrite");
+                continue;
+            }
             let Some((backing, _, _)) = qcow2_backing_entry(&path) else {
                 continue;
             };
@@ -440,6 +449,35 @@ mod tests {
 
     fn backing_of(path: &Path) -> PathBuf {
         qcow2_backing_entry(path).unwrap().0
+    }
+
+    #[test]
+    fn an_interrupted_relative_rewrite_is_recovered_before_fixup_skips_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("cache/vms");
+        let root = tmp.path().join("data/vms");
+        let seeds = tmp.path().join("cache/image-seeds");
+        let base = root.join("base");
+        let clone = root.join("clone");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&clone).unwrap();
+        fs::write(base.join("storage.qcow2"), b"base").unwrap();
+        let disk = clone.join("storage.qcow2");
+        qcow2_with_backing(&disk, legacy.join("base/storage.qcow2").to_str().unwrap());
+        let desired = "../base/storage.qcow2";
+        crate::disk_utils::interrupt_backing_rewrite_for_test(&disk, desired);
+        // The new prefix plus the old name's tail looks relative. The old
+        // fixup skipped it forever instead of repairing the broken chain.
+        let partial = backing_of(&disk);
+        assert!(partial.is_relative());
+        assert_ne!(partial, Path::new(desired));
+
+        migrate_legacy_vm_root(&legacy, &root, &seeds);
+
+        assert_eq!(backing_of(&disk), Path::new(desired));
+        assert!(clone.join(backing_of(&disk)).is_file());
+        migrate_legacy_vm_root(&legacy, &root, &seeds);
+        assert_eq!(backing_of(&disk), Path::new(desired));
     }
 
     #[test]
