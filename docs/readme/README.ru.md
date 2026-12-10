@@ -169,7 +169,7 @@ Windows поддерживает переносимые контрольные �
 * [Именованные сети](../named-networks.md): машины, которые могут обращаться друг к другу по IP.
 * [Вложенная виртуализация](../nested-virtualization.md): запускайте KVM, smolvm или QEMU внутри машины.
 * [Отображение в браузере](../browser-display.md): рабочий стол машины в браузере с поддержкой клавиатуры и мыши.
-* [Примеры](../../examples/): python, node, docker-in-vm, local-llm, headless-browser, doom.
+* [Примеры](../../examples/): python, node, local-llm, headless-browser, doom.
 * [Разработка](../DEVELOPMENT.md) · Документация для пользователей на [smolmachines.com/docs](https://smolmachines.com/docs/), её исходные файлы находятся в [smol-machines/docs](https://github.com/smol-machines/docs) (исправления в том репозитории приветствуются; об ошибках в самой среде выполнения сообщайте здесь).
 
 smolvm — среда выполнения с открытым исходным кодом, лежащая в основе [smol machines](https://smolmachines.com) и не связанная с другими проектами под названием SmolVM.
