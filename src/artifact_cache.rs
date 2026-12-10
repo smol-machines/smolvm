@@ -362,6 +362,53 @@ pub fn materialize_shared_pack_lease_with_options(
     Ok(lease)
 }
 
+/// Extract the container pack at `sidecar_path` into the shared store ahead of
+/// the first machine made from it, and say whether this call did the work
+/// (`false`: it was there already, or it is not a pack a machine is made from).
+///
+/// The first machine made from a pack on a node pays for unpacking it: the
+/// archive is decompressed, its layers staged and unpacked, its disks written
+/// out and all of it synced, before the machine's VM exists. For a customer's
+/// 1.2 GB export that was 204 s of a 220 s start on a node that had downloaded
+/// the pack in 7 s (2026-12-09), and nothing is said in the log meanwhile. A
+/// pre-warm that only downloaded the pack left that wait where it was. Done
+/// here, the same extraction runs when the pack arrives, and a machine made
+/// during it waits on the entry's lock for the rest of it, as two machines
+/// made at once from one pack do.
+///
+/// No machine leases the entry yet, so it is kept as the most recently used of
+/// the unleased ones ([`trim_unleased_shared_packs`]) and can be trimmed if a
+/// node goes through more of those than its policy keeps before the first
+/// machine comes.
+pub fn prepare_shared_pack(sidecar_path: &Path) -> io::Result<bool> {
+    if !smolvm_pack::extract::shared_extract_enabled() {
+        return Ok(false);
+    }
+    let manifest = smolvm_pack::packer::read_manifest_from_sidecar(sidecar_path)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    // A checkpoint is prepared by the restore that asks for it.
+    if manifest.checkpoint.is_some() {
+        return Ok(false);
+    }
+    let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar_path)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let vm_root = vm_cache_root();
+    let shared_root = shared_pack_cache_root();
+    let _lock = lock_artifact_cache(&vm_root, false)?;
+    let shared_dir = smolvm_pack::extract::shared_pack_dir(&shared_root, footer.checksum);
+    if smolvm_pack::extract::is_extracted(&shared_dir) {
+        return Ok(false);
+    }
+    smolvm_pack::extract::extract_sidecar_shared_with_options(
+        sidecar_path,
+        &shared_root,
+        &footer,
+        false,
+        smolvm_pack::extract::SharedExtractOptions::default(),
+    )?;
+    Ok(true)
+}
+
 /// Publish capture-owned prepared state without racing explicit cache pruning.
 pub fn retain_prepared_checkpoint(sidecar: &Path, prepared: &Path) -> io::Result<()> {
     retain_prepared_checkpoint_with_identity(sidecar, prepared, None)
