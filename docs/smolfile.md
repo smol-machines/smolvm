@@ -47,7 +47,7 @@ stop_timeout = 30                     # seconds it gets to exit before it is kil
 
 # Resources
 cpus = 2                              # vCPUs (default: 4)
-memory = 1024                         # MiB (default: half the host's RAM, at most 8192; elastic via balloon)
+memory = 1024                         # MiB (default: half the host's RAM, at most 8192; elastic on macOS and Linux)
 net = true                            # outbound networking (default: false)
 gpu = true                            # GPU acceleration, Vulkan via virtio-gpu (default: false)
 gpu_vram = 4096                       # GPU shared-memory region in MiB (default: 4096, ignored unless gpu = true)

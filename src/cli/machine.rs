@@ -953,8 +953,10 @@ pub struct RunCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB the machine may use [default: half the host's
-    /// RAM, at most 8192]. Memory is elastic: the host commits only what the
-    /// guest touches, up to this cap.
+    /// RAM, at most 8192]. On macOS and Linux the host commits only what the
+    /// guest uses. On Windows a running machine that is not branchable reserves
+    /// the full amount against the commit limit (RAM plus page file), and hands
+    /// unused RAM back once idle.
     #[arg(long, value_name = "MiB", help_heading = "Resources")]
     pub mem: Option<u32>,
 
@@ -5684,9 +5686,10 @@ pub struct CreateCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB the machine may use [default: half the host's
-    /// RAM, at most 8192, or the Smolfile/pack value]. On Windows, budget the full
-    /// configured guest RAM plus process overhead for each running non-branchable
-    /// machine, even when idle.
+    /// RAM, at most 8192, or the Smolfile/pack value]. On macOS and Linux the
+    /// host commits only what the guest uses. On Windows a running machine that
+    /// is not branchable reserves the full amount against the commit limit (RAM
+    /// plus page file), and hands unused RAM back once idle.
     #[arg(long, value_name = "MiB")]
     pub mem: Option<u32>,
 

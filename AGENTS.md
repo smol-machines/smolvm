@@ -706,7 +706,7 @@ to synchronize and then ends the guest without its shutdown handshake.
 - Network is **off** by default (security-first)
 - CPUs: 4, Memory: half the host's RAM up to 8192 MiB, Storage: 20 GiB, Overlay: 10 GiB
 - Packed binaries default to CPUs: 4, Memory: 8192 MiB
-- Memory and CPU are elastic via virtio balloon — the host only commits what the guest actually uses and reclaims the rest
+- Memory is elastic on macOS and Linux: the host only commits what the guest uses. On Windows a running machine that is not branchable reserves its full memory against the commit limit (RAM plus page file), and hands unused RAM back once idle. Idle vCPUs cost nothing
 
 ## Important Behaviors
 

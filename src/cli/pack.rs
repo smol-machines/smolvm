@@ -10,8 +10,7 @@
 use clap::{Args, Subcommand};
 use smolvm::agent::{AgentClient, AgentManager, LaunchFeatures, VmResources};
 
-/// Default guest RAM for packed VMs. On Windows, budget this full amount plus
-/// process overhead for each running non-branchable VM, even when idle.
+/// Default guest RAM for packed VMs, in MiB.
 pub(crate) const PACK_DEFAULT_MEMORY_MIB: u32 = 8192;
 use sha2::{Digest, Sha256};
 use smolvm::config::{RecordState, SmolvmConfig};
@@ -483,9 +482,10 @@ pub struct PackCreateCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB machines from this pack may use [default: 8192,
-    /// or the Smolfile/source VM value]. On Windows, budget the full
-    /// configured guest RAM plus process overhead for each running non-branchable
-    /// machine, even when idle.
+    /// or the Smolfile/source VM value]. On macOS and Linux the host commits
+    /// only what the guest uses. On Windows a running machine that is not
+    /// branchable reserves the full amount against the commit limit (RAM plus
+    /// page file), and hands unused RAM back once idle.
     #[arg(long, value_name = "MiB")]
     pub mem: Option<u32>,
 
