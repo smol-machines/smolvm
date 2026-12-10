@@ -16,6 +16,9 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Where the cancel test's command counts while it runs.
+const BEAT: &str = "/stream-stdin-beat";
+
 /// A machine deleted when the test ends, however it ends.
 struct Machine {
     runtime: Arc<EmbeddedRuntime>,
@@ -25,7 +28,8 @@ struct Machine {
 impl Machine {
     fn create(name: &str, image: Option<&str>) -> Self {
         let runtime = runtime().expect("embedded runtime");
-        let _ = runtime.delete_machine(name);
+        // Named for this run, so no machine that already exists is replaced.
+        let name = &format!("{name}-{}", std::process::id());
         let spec = MachineSpec {
             name: name.to_string(),
             image: image.map(str::to_string),
@@ -87,8 +91,22 @@ impl Machine {
         assert_eq!(code, Some(0));
     }
 
+    /// The count the cancel test's command keeps writing in the machine.
+    fn beat(&self) -> String {
+        let (code, stdout, _) = self
+            .runtime
+            .exec_with_options(
+                &self.name,
+                vec!["cat".into(), BEAT.into()],
+                ExecOptions::default(),
+            )
+            .expect("read the beat");
+        assert_eq!(code, 0, "the command never wrote its beat");
+        String::from_utf8_lossy(&stdout).into_owned()
+    }
+
     /// A cancel ends a streamed command that was given stdin and is still
-    /// running after reading it.
+    /// running after reading it: the call returns and the command stops.
     fn assert_cancel_ends_a_command_with_stdin(&self) {
         let cancel = ExecCancel::default();
         let (read, wait_read) = mpsc::channel();
@@ -103,7 +121,10 @@ impl Machine {
                     vec![
                         "sh".into(),
                         "-c".into(),
-                        "read line; echo \"got $line\"; sleep 60".into(),
+                        format!(
+                            "read line; echo \"got $line\"; i=0; \
+                             while :; do i=$((i+1)); echo $i > {BEAT}; sleep 0.1; done"
+                        ),
                     ],
                     ExecOptions {
                         stdin: Some("hello\n".into()),
@@ -136,6 +157,17 @@ impl Machine {
             "the cancel took {:?}",
             cancelled.elapsed()
         );
+        // The agent kills the command when its client leaves: the count it
+        // was writing stops changing.
+        let mut last = self.beat();
+        let stopped = (0..20).any(|_| {
+            thread::sleep(Duration::from_millis(500));
+            let now = self.beat();
+            let same = now == last;
+            last = now;
+            same
+        });
+        assert!(stopped, "the command kept running after the cancel");
     }
 }
 
