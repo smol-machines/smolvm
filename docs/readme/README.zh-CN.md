@@ -166,7 +166,7 @@ Windows 支持可移植检查点、暂停/恢复，以及使用 `--freeze-source
 * [命名网络](../named-networks.md)：机器通过 IP 相互访问。
 * [嵌套虚拟化](../nested-virtualization.md)：在机器里运行 KVM、smolvm 或 QEMU。
 * [浏览器显示](../browser-display.md)：在浏览器里显示机器的桌面，支持键盘和鼠标。
-* [示例](../../examples/)：python、node、docker-in-vm、local-llm、headless-browser、doom。
+* [示例](../../examples/)：python、node、local-llm、headless-browser、doom。
 * [开发](../DEVELOPMENT.md) · 用户文档位于 [smolmachines.com/docs](https://smolmachines.com/docs/)，源文件在 [smol-machines/docs](https://github.com/smol-machines/docs)（欢迎在那里提交修正；运行时的问题请在本仓库提出）。
 
 smolvm 是 [smol machines](https://smolmachines.com) 背后的开源运行时，与其他名为 SmolVM 的项目无关。

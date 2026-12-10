@@ -166,7 +166,7 @@ Windows는 이식 가능한 체크포인트, 일시 정지와 재개, `--freeze-
 * [이름 있는 네트워크](../named-networks.md): 머신끼리 IP로 통신할 수 있습니다.
 * [중첩된 가상화](../nested-virtualization.md): 머신 안에서 KVM, smolvm 또는 QEMU를 실행합니다.
 * [브라우저 디스플레이](../browser-display.md): 브라우저에서 머신의 데스크톱을 보고 키보드와 마우스로 조작합니다.
-* [예제](../../examples/): python, node, docker-in-vm, local-llm, headless-browser, doom.
+* [예제](../../examples/): python, node, local-llm, headless-browser, doom.
 * [개발](../DEVELOPMENT.md) · 사용자 문서는 [smolmachines.com/docs](https://smolmachines.com/docs/)에 있고 [smol-machines/docs](https://github.com/smol-machines/docs)에서 작성됩니다(수정은 그쪽으로, 런타임 버그는 이 저장소로).
 
 smolvm은 [smol machines](https://smolmachines.com)를 움직이는 오픈 소스 런타임이며, SmolVM이라는 이름의 다른 프로젝트와는 관련이 없습니다.

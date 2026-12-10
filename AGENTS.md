@@ -10,7 +10,7 @@ A tool to build and run portable, self-contained virtual machines locally. <200m
 | Linux x86_64 / aarch64 | matching Linux | KVM | `/dev/kvm` |
 | Windows x86_64 | x86_64 Linux | Windows Hypervisor Platform (WHP) | WHP feature enabled |
 
-Windows caveats (branches need `--freeze-source`, checkpoint capture rejects active virtiofs DAX mappings, no GPU acceleration, the pack templates): `docs/limitations.md`. Set `SMOLVM_LIB_DIR` (folder holding `krun.dll` + `libkrunfw.dll`) and `SMOLVM_AGENT_ROOTFS` when running from a non-standard layout.
+Windows caveats (branches need `--freeze-source`, checkpoint capture rejects active virtiofs DAX mappings, no Vulkan `--gpu` though `--cuda` works, the pack templates): `docs/limitations.md`. Set `SMOLVM_LIB_DIR` (folder holding `krun.dll` + `libkrunfw.dll`) and `SMOLVM_AGENT_ROOTFS` when running from a non-standard layout.
 
 ## Documentation
 
@@ -46,7 +46,7 @@ smolvm machine exec --name myvm -- which python3      # still there after exit+r
 smolvm machine run --ssh-agent --net --image alpine -- sh -c "apk add -q openssh-client && ssh-add -l"
 smolvm machine create --name myvm --image alpine --ssh-agent --net   # persistent: then start + exec git/ssh
 
-# Inject secrets into workload env (referenced from host env var / file)
+# Inject secrets into workload env (referenced from host env var / file / keychain)
 smolvm machine run --secret-env OPENAI_API_KEY=OPENAI_API_KEY -- ./app
 smolvm machine run -s Smolfile -- ./app   # Smolfile [secrets] resolves at launch
 
@@ -79,7 +79,7 @@ smolvm machine create --name myvm --image ./myapp.tar     # persistent, from a l
 | Fast persistent machine from packed artifact | `machine create --name NAME --from FILE.smolmachine` |
 | Use local container images (CI / air-gapped / fast iteration) | `--image ./archive.tar`, `--image -` (stdin), or `--image ./rootfs/` |
 | Use git/ssh with private keys safely | Add `--ssh-agent` to run or create |
-| Inject API keys / tokens without putting them on the command line | `--secret-env`/`--secret-file` flags or Smolfile `[secrets]` |
+| Inject API keys / tokens without putting them on the command line | `--secret-env`/`--secret-file`/`--secret-keychain` flags or Smolfile `[secrets]` |
 | Minimal VM without image | `smolvm machine run -s Smolfile` (bare VM) |
 | A disk that outlives the machine and moves between Linux hosts | `machine create -v NAME:/path` (see Named Volumes) |
 | Change mounts/ports/resources on existing VM | `machine update --name NAME -v ./src:/app -p 8080:8080` |
@@ -92,8 +92,9 @@ smolvm machine create --name myvm --image ./myapp.tar     # persistent, from a l
 `machine run` is ephemeral unless `-d` keeps the machine as a named one that
 `exec` and `stop` act on. `machine exec` changes persist in an overlay on the
 machine's storage disk, bare or image-based, across exec sessions and a stop and
-start. `pack run` starts fresh each time, while `pack start` + `exec` and
-`machine create --from .smolmachine` persist. `/run` and `/dev/shm` are tmpfs;
+start. `pack run` starts fresh each time, while the packed executable's
+`start` + `exec` (`./my-app start`) and `machine create --from .smolmachine`
+persist. `/run` and `/dev/shm` are tmpfs;
 `/tmp` is a directory on the machine's root filesystem, so it holds as much as the
 disk does and a `rename(2)` from it into `/root`, `/home` or `/opt` works as on a
 GitHub-hosted runner, while `/workspace` is its own mount and a rename into it
@@ -412,6 +413,10 @@ smolvm machine credentials remove --name web gh
 # From a host file (GUEST_VAR=/absolute/path)
 smolvm machine run --secret-file GCP_CREDS=/abs/creds.json -- ./app
 
+# From the host keychain (GUEST_VAR=SERVICE or SERVICE/ACCOUNT): a macOS Keychain
+# generic password or a Linux Secret Service item
+smolvm machine run --secret-keychain API_TOKEN=acme-api/ci -- ./app
+
 # Bridge any external manager through the env/file seam, e.g. 1Password:
 op run --env-file=secrets.env -- smolvm machine run -- ./app
 ```
@@ -423,12 +428,14 @@ the guest workload:
 [secrets]
 DATABASE_URL = { from_env  = "PROD_DB_URL" }    # host env var (at launch)
 GCP_CREDS    = { from_file = "/abs/creds.json" } # absolute host file (at launch)
+API_TOKEN    = { from_keychain = "acme-api/ci" } # host keychain SERVICE[/ACCOUNT] (at launch)
 ```
 
-Exactly one of `from_env`, `from_file` must be set per entry; `from_file` paths
-must be absolute. Resolved values are appended *after* top-level `env` and CLI
-`-e` flags. Resolution is late-bound, so rotating the underlying env var or file
-takes effect at the next launch with nothing to re-sync.
+Exactly one of `from_env`, `from_file`, `from_keychain` must be set per entry;
+`from_file` paths must be absolute. Resolved values are appended *after*
+top-level `env` and CLI `-e` flags. Resolution is late-bound, so rotating the
+underlying env var, file or keychain item takes effect at the next launch with
+nothing to re-sync.
 
 **Threat model:** this is defense-in-depth, not zero-knowledge. The target
 process sees plaintext in its own environment, and root inside the guest can
@@ -439,8 +446,9 @@ never leave the host.
 and `machine exec` resolve refs against *this host* under a trusted-local scope.
 Untrusted surfaces — HTTP API request bodies and portable `.smolmachine` packs —
 are treated as untrusted callers and may carry **no** resolvable secret ref:
-`from_env` would expose the server's env and `from_file` would be an arbitrary
-host-file read, so both are rejected. Configure secrets locally instead.
+`from_env` would expose the server's env, `from_file` would be an arbitrary
+host-file read and `from_keychain` would read the host keychain, so all three
+are rejected. Configure secrets locally instead.
 
 ## Named Volumes (Linux, experimental)
 
@@ -706,7 +714,7 @@ to synchronize and then ends the guest without its shutdown handshake.
 - Network is **off** by default (security-first)
 - CPUs: 4, Memory: half the host's RAM up to 8192 MiB, Storage: 20 GiB, Overlay: 10 GiB
 - Packed binaries default to CPUs: 4, Memory: 8192 MiB
-- Memory and CPU are elastic via virtio balloon — the host only commits what the guest actually uses and reclaims the rest
+- Memory is elastic on macOS and Linux: the host only commits what the guest uses. On Windows a running machine that is not branchable reserves its full memory against the commit limit (RAM plus page file), and hands unused RAM back once idle. Idle vCPUs cost nothing
 
 ## Important Behaviors
 
