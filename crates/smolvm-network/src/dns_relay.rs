@@ -109,11 +109,13 @@ pub struct DnsRelayChannels {
 /// [`RELAY_POLL_MAX_MS`]).
 ///
 /// `upstreams` are the resolvers UDP queries go to, in order, failing over
-/// between them; empty means each query's own [`DnsQuery::upstream`].
+/// between them; empty means each query's own [`DnsQuery::upstream`]. With a
+/// `lookup` they are the host's own resolvers as they change.
 pub fn start_dns_relay(
     reply_wake: Arc<WakePipe>,
     shutdown: Arc<dyn Fn() -> bool + Send + Sync>,
     upstreams: Vec<SocketAddr>,
+    lookup: Option<crate::ResolverLookup>,
 ) -> DnsRelayChannels {
     let (to_relay_tx, to_relay_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let (from_relay_tx, from_relay_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
@@ -129,7 +131,7 @@ pub fn start_dns_relay(
                 thread_wake,
                 reply_wake,
                 shutdown,
-                upstreams,
+                crate::dns_forward::Upstreams::new(upstreams, lookup),
             );
         });
 
@@ -162,7 +164,7 @@ fn run_dns_relay(
     wake: WakePipe,
     reply_wake: Arc<WakePipe>,
     shutdown: Arc<dyn Fn() -> bool + Send + Sync>,
-    upstreams: Vec<SocketAddr>,
+    mut upstreams: crate::dns_forward::Upstreams,
 ) {
     // Cache, coalescing and resends for every UDP query (see `dns_forward`).
     let mut forwarder: Forwarder<u64> = Forwarder::new();
@@ -181,19 +183,27 @@ fn run_dns_relay(
                 Ok(query) => match query.transport {
                     DnsTransport::Udp => {
                         let own = [SocketAddr::new(IpAddr::V4(query.upstream), DNS_PORT)];
-                        let targets = if upstreams.is_empty() {
+                        let now = Instant::now();
+                        let current = upstreams.current(now);
+                        let targets = if current.is_empty() {
                             &own[..]
                         } else {
-                            &upstreams[..]
+                            current
                         };
                         if let Some((id, answer)) =
-                            forwarder.submit(query.id, query.query, targets, Instant::now())
+                            forwarder.submit(query.id, query.query, targets, now)
                         {
                             woke_reply |= deliver_answer(&inbound, id, answer);
                         }
                     }
                     DnsTransport::Tcp => {
-                        spawn_tcp_query(&inbound, &reply_wake, &tcp_inflight, query);
+                        // The query's own resolver was read at start too: one
+                        // that follows the host asks the host's first.
+                        let followed = upstreams
+                            .follows_host()
+                            .then(|| upstreams.current(Instant::now()).first().copied())
+                            .flatten();
+                        spawn_tcp_query(&inbound, &reply_wake, &tcp_inflight, query, followed);
                     }
                 },
                 Err(TryRecvError::Empty) => break,
@@ -253,6 +263,7 @@ fn spawn_tcp_query(
     reply_wake: &Arc<WakePipe>,
     tcp_inflight: &Arc<AtomicUsize>,
     query: DnsQuery,
+    followed: Option<SocketAddr>,
 ) {
     if tcp_inflight.load(Ordering::Relaxed) >= MAX_INFLIGHT_TCP {
         virtio_net_log!(
@@ -272,7 +283,8 @@ fn spawn_tcp_query(
     let spawned = thread::Builder::new()
         .name("smolvm-dns-tcp".into())
         .spawn(move || {
-            let upstream = SocketAddr::new(IpAddr::V4(query.upstream), DNS_PORT);
+            let upstream =
+                followed.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(query.upstream), DNS_PORT));
             let answer = forward_dns_query_tcp(upstream, &query.query).ok();
             if deliver_answer(&worker_inbound, id, answer) {
                 worker_wake.wake();
@@ -358,6 +370,90 @@ mod tests {
         resolver.join().unwrap();
     }
 
+    /// A virtio-net machine's gateway follows the host to another network: the
+    /// host names another resolver, and the next name goes to it, with the
+    /// relay untouched. Before, the relay kept the resolvers it read at start,
+    /// and every name failed until the machine was paused and resumed.
+    #[test]
+    fn the_relay_follows_the_host_to_another_network() {
+        use crate::dns_cache::tests::{answer, query};
+        static HOST: std::sync::Mutex<Vec<SocketAddr>> = std::sync::Mutex::new(Vec::new());
+        fn host() -> Vec<SocketAddr> {
+            HOST.lock().unwrap().clone()
+        }
+        // a resolver that answers every query and counts them
+        let resolver = || {
+            let socket = HostUdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = socket.local_addr().unwrap();
+            let seen = Arc::new(AtomicUsize::new(0));
+            let count = seen.clone();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                for _ in 0..80 {
+                    if let Ok((n, peer)) = socket.recv_from(&mut buf) {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        let _ = socket.send_to(&answer(&buf[..n], &[(60, [1, 2, 3, 4])]), peer);
+                    }
+                }
+            });
+            (addr, seen)
+        };
+        let (home, home_seen) = resolver();
+        let (cafe, cafe_seen) = resolver();
+        *HOST.lock().unwrap() = vec![home];
+        let reply_wake = Arc::new(WakePipe::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let channels = start_dns_relay(
+            reply_wake,
+            Arc::new(move || stop_flag.load(Ordering::Relaxed)),
+            vec![home],
+            Some(crate::ResolverLookup(host)),
+        );
+        let ask = |id: u64, name: &str| {
+            channels
+                .to_relay
+                .send(DnsQuery {
+                    id,
+                    transport: DnsTransport::Udp,
+                    upstream: Ipv4Addr::new(192, 0, 2, 1),
+                    query: query(id as u16, name, 1, false),
+                })
+                .unwrap();
+            channels.relay_thread_wake.wake();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match channels.from_relay.try_recv() {
+                    Ok(response) => return response.answer.is_some(),
+                    Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => return false,
+                }
+            }
+        };
+        assert!(ask(1, "at-home.example"));
+        assert_eq!(
+            (
+                home_seen.load(Ordering::Relaxed),
+                cafe_seen.load(Ordering::Relaxed)
+            ),
+            (1, 0)
+        );
+        *HOST.lock().unwrap() = vec![cafe];
+        thread::sleep(crate::dns_forward::UPSTREAM_REFRESH + Duration::from_millis(100));
+        assert!(ask(2, "at-the-cafe.example"), "answered without a restart");
+        assert_eq!(
+            (
+                home_seen.load(Ordering::Relaxed),
+                cafe_seen.load(Ordering::Relaxed)
+            ),
+            (1, 1)
+        );
+        stop.store(true, Ordering::Relaxed);
+    }
+
     /// End-to-end through the relay thread: a live upstream on port 53 needs
     /// privileges, so this proves the *offload contract* — the poll thread only
     /// sends/receives channel messages and never blocks — using an unreachable
@@ -371,6 +467,7 @@ mod tests {
             reply_wake.clone(),
             Arc::new(move || stop_flag.load(Ordering::Relaxed)),
             Vec::new(),
+            None,
         );
 
         // 192.0.2.1 is TEST-NET-1 (RFC 5737): guaranteed unroutable, so the

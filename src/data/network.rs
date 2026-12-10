@@ -213,6 +213,25 @@ pub fn dns_forwarder_upstreams(
     select_forwarder_upstreams(dns_override, &host_nameservers(), &uplink)
 }
 
+/// The host's own resolvers as a DNS forwarder asks them, read now: what a
+/// machine without `--dns` follows from one network to the next
+/// ([`smolvm_network::ResolverLookup`]).
+pub fn host_forwarder_upstreams() -> Vec<std::net::SocketAddr> {
+    dns_forwarder_upstreams(None)
+        .into_iter()
+        .flatten()
+        .map(|addr| std::net::SocketAddr::new(addr, 53))
+        .collect()
+}
+
+/// What a machine's DNS forwarder follows: the host's resolvers as they
+/// change, unless `--dns` chose one for the machine's life.
+pub fn forwarder_lookup(dns_override: Option<Ipv4Addr>) -> Option<smolvm_network::ResolverLookup> {
+    dns_override
+        .is_none()
+        .then_some(smolvm_network::ResolverLookup(host_forwarder_upstreams))
+}
+
 /// The pure half of [`dns_forwarder_upstreams`].
 fn select_forwarder_upstreams(
     dns_override: Option<Ipv4Addr>,
