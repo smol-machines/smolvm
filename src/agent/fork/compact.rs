@@ -678,9 +678,40 @@ const WRITTEN_LAST: u64 = 1 << 20;
 /// not written. The disk's first megabyte is written last: a copy that is cut
 /// short leaves a disk that still holds no filesystem, and is copied again.
 pub(crate) fn copy_onto(top: &Path, out: &Path) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    // A machine that was never branched keeps its disk in a raw file, which
+    // is no chain to open: its data is read from the file itself.
+    if probed_format(top)? == DiskFormat::Raw {
+        let raw = super::open_disk_header(top).map_err(|e| compact_err("open raw disk", e))?;
+        let size = raw
+            .metadata()
+            .map_err(|e| compact_err("stat raw disk", e))?
+            .len();
+        let mut ranges = Vec::new();
+        raw_data_ranges(top, size, &mut ranges)?;
+        return copy_ranges_onto(top, out, size, ranges, |chunk, offset| {
+            raw.read_exact_at(chunk, offset)
+                .map_err(|e| compact_err("read raw disk", e))
+        });
+    }
+    let ChainData { view, size, ranges } = chain_data(top)?;
+    copy_ranges_onto(top, out, size, ranges, |chunk, offset| {
+        view.read(chunk, offset)
+            .map_err(|e| compact_err("read chain", e))
+    })
+}
+
+/// [`copy_onto`] for a disk of `size` bytes whose data is in `ranges` and is
+/// read with `read`.
+fn copy_ranges_onto(
+    top: &Path,
+    out: &Path,
+    size: u64,
+    ranges: Vec<(u64, u64)>,
+    mut read: impl FnMut(&mut [u8], u64) -> Result<()>,
+) -> Result<()> {
     use std::io::{Seek, SeekFrom};
     use std::os::unix::fs::FileExt;
-    let ChainData { view, size, ranges } = chain_data(top)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .open(out)
@@ -704,8 +735,7 @@ pub(crate) fn copy_onto(top: &Path, out: &Path) -> Result<()> {
         while offset < to {
             let length = (to - offset).min(COPY_CHUNK);
             let chunk = &mut buffer[..length as usize];
-            view.read(&mut *chunk, offset)
-                .map_err(|e| compact_err("read chain", e))?;
+            read(&mut *chunk, offset)?;
             if chunk.iter().any(|byte| *byte != 0) {
                 file.write_all_at(chunk, offset)
                     .map_err(|e| compact_err("write data", e))?;
@@ -2010,6 +2040,40 @@ mod tests {
             .unwrap();
         assert!(copy_onto(&top, &small).is_err());
         assert!(std::fs::read(&small).unwrap().iter().all(|byte| *byte == 0));
+    }
+
+    /// A machine that was never branched keeps its storage disk in a raw
+    /// file, and that is the disk a new machine on a storage volume has: the
+    /// copy onto the volume failed with "Not a qcow2 file" and the volume was
+    /// formatted empty, so the guest fetched its image a second time.
+    #[test]
+    fn copy_onto_takes_a_raw_disk_as_it_takes_a_chain() {
+        use std::os::unix::fs::FileExt;
+        const BIG: u64 = 64 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("storage.raw");
+        let file = std::fs::File::create(&raw).unwrap();
+        file.set_len(BIG).unwrap();
+        // In the first megabyte, across its end, and far from it.
+        file.write_all_at(&[0xAB; 4096], 1024).unwrap();
+        file.write_all_at(&[0xEF; 8192], (1 << 20) - 4096).unwrap();
+        file.write_all_at(&[0xCD; 4096], 40 << 20).unwrap();
+        file.sync_all().unwrap();
+        let out = dir.path().join("device");
+        std::fs::File::create(&out)
+            .unwrap()
+            .set_len(BIG + 4096)
+            .unwrap();
+        copy_onto(&raw, &out).unwrap();
+        let copied = std::fs::read(&out).unwrap();
+        assert_eq!(copied[..BIG as usize], std::fs::read(&raw).unwrap()[..]);
+        assert!(copied[BIG as usize..].iter().all(|byte| *byte == 0));
+        let small = dir.path().join("small");
+        std::fs::File::create(&small)
+            .unwrap()
+            .set_len(BIG - 4096)
+            .unwrap();
+        assert!(copy_onto(&raw, &small).is_err());
     }
 
     #[test]
