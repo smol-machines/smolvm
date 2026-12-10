@@ -8,6 +8,18 @@ use crate::platform::Os;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
+mod backing_rewrite;
+
+#[cfg(test)]
+pub(crate) use backing_rewrite::interrupt_backing_rewrite_for_test;
+
+/// Complete a backing-path update interrupted during migration before its
+/// possibly partial header is inspected. Migration serializes these operations.
+pub(crate) fn recover_qcow2_backing_rewrite(path: &Path) -> Result<()> {
+    backing_rewrite::recover(path)
+        .map_err(|e| Error::storage("recover qcow2 backing", e.to_string()))
+}
+
 /// Common search paths for e2fsprogs tools (mkfs.ext4, e2fsck, resize2fs).
 const E2FSPROGS_PATH_PREFIXES: &[&str] = &[
     "/opt/homebrew/opt/e2fsprogs/sbin", // macOS ARM (Homebrew)
@@ -1058,45 +1070,14 @@ pub fn qcow2_backing_entry(path: &Path) -> Option<(std::path::PathBuf, u64, usiz
 
 /// Rewrite a qcow2 image's backing file name in place.
 ///
-/// The new name must be no longer than the stored one, which is why callers
-/// rewrite absolute paths into relative ones and never the other way around.
-/// The string is overwritten at its existing offset and the header length
-/// field updated, so no other header structure moves. Returns an error when
-/// the file is not a qcow2 with a backing file or the new name does not fit.
+/// The new name must fit the stored one. A durable intent beside the image
+/// lets migration replay both the name and length after an interruption; the
+/// intent is removed only after the image is synced. Callers must serialize
+/// updates, as the migration lock does. The image's inode and sparse data stay
+/// in place, including any hard links to it.
 pub fn rewrite_qcow2_backing(path: &Path, new_backing: &str) -> Result<()> {
-    let (_, offset, len) = qcow2_backing_entry(path).ok_or_else(|| {
-        Error::storage(
-            "rewrite qcow2 backing",
-            format!("{} is not a qcow2 with a backing file", path.display()),
-        )
-    })?;
-    if new_backing.is_empty() || new_backing.len() > len {
-        return Err(Error::storage(
-            "rewrite qcow2 backing",
-            format!(
-                "new backing name ({} bytes) does not fit the stored one ({} bytes) in {}",
-                new_backing.len(),
-                len,
-                path.display()
-            ),
-        ));
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| Error::storage("rewrite qcow2 backing", e.to_string()))?;
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| Error::storage("rewrite qcow2 backing", e.to_string()))?;
-    file.write_all(new_backing.as_bytes())
-        .map_err(|e| Error::storage("rewrite qcow2 backing", e.to_string()))?;
-    file.seek(SeekFrom::Start(16))
-        .map_err(|e| Error::storage("rewrite qcow2 backing", e.to_string()))?;
-    file.write_all(&(new_backing.len() as u32).to_be_bytes())
-        .map_err(|e| Error::storage("rewrite qcow2 backing", e.to_string()))?;
-    file.sync_all()
-        .map_err(|e| Error::storage("rewrite qcow2 backing", e.to_string()))?;
-    Ok(())
+    backing_rewrite::rewrite(path, new_backing)
+        .map_err(|e| Error::storage("rewrite qcow2 backing", e.to_string()))
 }
 
 #[cfg(all(test, unix))]
