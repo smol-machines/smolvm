@@ -86,6 +86,8 @@ pub fn builder_exe() -> std::io::Result<std::path::PathBuf> {
     }
 }
 
+/// Image seeding is not built for this platform: nothing is seeded and the
+/// notice is never given, as [`seed_first_start`] does nothing here.
 #[cfg(not(unix))]
 pub fn seed_first_start_with_download_notice(
     _: &str,
