@@ -405,27 +405,24 @@ impl ServeStartCmd {
             }
             // Host services keep a memory reserve no VM can take: an OOM then
             // kills a VM inside the slice instead of wedging the host.
-            match smolvm::systemd_scope::configure_vm_slice_memory() {
-                Ok(cap) if cap.limits.raised_to_current => tracing::warn!(
-                    slice = smolvm::systemd_scope::VM_SLICE,
-                    host_total_mib = cap.host_total_mib,
-                    reserved_mib = cap.reserved_mib,
-                    memory_high_bytes = cap.limits.high_bytes,
-                    memory_max_bytes = cap.limits.max_bytes,
-                    "VM slice memory cap raised to what running VMs already hold; the full reserve applies on a later serve start"
-                ),
-                Ok(cap) => tracing::info!(
-                    slice = smolvm::systemd_scope::VM_SLICE,
-                    host_total_mib = cap.host_total_mib,
-                    reserved_mib = cap.reserved_mib,
-                    memory_high_bytes = cap.limits.high_bytes,
-                    memory_max_bytes = cap.limits.max_bytes,
-                    "VM slice memory cap"
-                ),
-                Err(error) => tracing::warn!(
-                    %error,
-                    "could not cap the VM slice's memory; VMs may use all host memory"
-                ),
+            if !cap_vm_slice_memory() {
+                // Asked while the host is still booting, systemd can take
+                // longer to answer than the call waits, and the slice then
+                // has no cap until the next serve start: asked again here
+                // until it has one.
+                std::thread::spawn(|| {
+                    for attempt in 1..=CAP_RETRIES {
+                        std::thread::sleep(CAP_RETRY_EVERY);
+                        if cap_vm_slice_memory() {
+                            tracing::info!(attempt, "VM slice memory cap set after a retry");
+                            return;
+                        }
+                    }
+                    tracing::error!(
+                        attempts = CAP_RETRIES,
+                        "the VM slice has no memory cap; VMs may use all host memory until serve is restarted"
+                    );
+                });
             }
         } else if let Some(root) = smolvm::process::setup_cgroup_delegation_root() {
             tracing::info!(cgroup_root = %root.display(), "per-VM cgroup resource caps enabled");
@@ -1390,6 +1387,45 @@ async fn shutdown_signal_or_internal(shutdown: tokio::sync::watch::Receiver<bool
         () = shutdown_signal() => {},
         () = wait_for_shutdown(shutdown) => {},
     }
+}
+
+/// How often, and how many times, a VM slice memory cap that could not be set
+/// at start is asked for again: half an hour in all.
+#[cfg(target_os = "linux")]
+const CAP_RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(target_os = "linux")]
+const CAP_RETRIES: u32 = 60;
+
+/// Cap the VM slice's memory and say in the log what it was set to; `false`
+/// when it could not be set.
+#[cfg(target_os = "linux")]
+fn cap_vm_slice_memory() -> bool {
+    match smolvm::systemd_scope::configure_vm_slice_memory() {
+        Ok(cap) if cap.limits.raised_to_current => tracing::warn!(
+            slice = smolvm::systemd_scope::VM_SLICE,
+            host_total_mib = cap.host_total_mib,
+            reserved_mib = cap.reserved_mib,
+            memory_high_bytes = cap.limits.high_bytes,
+            memory_max_bytes = cap.limits.max_bytes,
+            "VM slice memory cap raised to what running VMs already hold; the full reserve applies on a later serve start"
+        ),
+        Ok(cap) => tracing::info!(
+            slice = smolvm::systemd_scope::VM_SLICE,
+            host_total_mib = cap.host_total_mib,
+            reserved_mib = cap.reserved_mib,
+            memory_high_bytes = cap.limits.high_bytes,
+            memory_max_bytes = cap.limits.max_bytes,
+            "VM slice memory cap"
+        ),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "could not cap the VM slice's memory; VMs may use all host memory"
+            );
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
