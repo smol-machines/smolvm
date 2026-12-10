@@ -155,6 +155,7 @@
 //! |--------|------|-------------|
 //! | `from_env` | string | Host environment variable to read at exec time |
 //! | `from_file` | string | Absolute host file path to read at exec time |
+//! | `from_keychain` | string | Host keychain item (`SERVICE` or `SERVICE/ACCOUNT`) to read at exec time |
 //!
 //! # Command Model
 //!

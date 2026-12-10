@@ -109,6 +109,7 @@ ssh_agent = true                      # forward the host SSH agent into the VM
 [secrets]
 DATABASE_URL = { from_env  = "PROD_DB_URL" }      # host env var (at launch)
 GCP_CREDS    = { from_file = "/abs/creds.json" }  # absolute host file (at launch)
+API_TOKEN    = { from_keychain = "acme-api/ci" }  # macOS Keychain or Linux Secret Service item, SERVICE[/ACCOUNT] (at launch)
 ```
 
 Credential bindings are `[[network.credentials]]` tables, described in
