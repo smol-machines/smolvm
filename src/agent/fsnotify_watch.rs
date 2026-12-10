@@ -32,12 +32,11 @@ use notify::{RecursiveMode, Watcher};
 use smolvm_protocol::{fsnotify_mask, FsNotifyEvent};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
+use std::time::{Duration, SystemTime};
 use tracing::{debug, info, warn};
 
 mod queue;
@@ -64,6 +63,11 @@ const GUEST_VIRTIOFS_ROOT: &str = "/run/smolvm/virtiofs";
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_BATCH_EVENTS: usize = 256;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+/// How far before the watcher's start an entry's change time may fall and
+/// still be treated as possibly after it: covers file systems with coarse
+/// times (FAT keeps two seconds) and a little clock disagreement on network
+/// file systems, whose times come from the server.
+const UNSETTLED_MARGIN: Duration = Duration::from_secs(2);
 
 /// A single watched mount: host source directory → guest virtiofs staging base.
 struct WatchTarget {
@@ -84,9 +88,11 @@ impl FsNotifyWatcher {
     /// into the guest. `mounts` must be in the same order passed to VM start, so
     /// index `i` maps to virtiofs tag `smolvm{i}`.
     ///
-    /// Returns `None` (non-fatal) when there is nothing to watch or the watcher
-    /// thread or watch initialization fails — the mount still works, only live change
-    /// notifications are unavailable.
+    /// Returns at once: the guest boots while the watcher records the tree and
+    /// registers its watches, which for millions of files takes longer than a
+    /// boot may stall. Returns `None` (non-fatal) when there is nothing to
+    /// watch or the watcher thread cannot start — the mount still works, only
+    /// live change notifications are unavailable.
     pub fn start(socket_path: PathBuf, mounts: &[HostMount]) -> Option<Self> {
         Self::start_tagged(
             socket_path,
@@ -152,26 +158,26 @@ impl FsNotifyWatcher {
             return None;
         }
 
+        // Taken before the guest can read anything: an entry that changed at or
+        // after it may have been read by the guest before the change.
+        let unsettled_since = SystemTime::now()
+            .checked_sub(UNSETTLED_MARGIN)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         let stop = Arc::new(AtomicBool::new(false));
         let queue = Arc::new(EventQueue::new(stop));
         let queue_thread = queue.clone();
-        let (initialized, ready) = mpsc::sync_channel(1);
         let handle = std::thread::Builder::new()
             .name("fsnotify-watch".into())
-            .spawn(move || run_watch(socket_path, targets, queue_thread, poll, initialized))
+            .spawn(move || run_watch(socket_path, targets, queue_thread, poll, unsettled_since))
             .ok()?;
-
-        let watcher = Self {
+        // Nothing here waits for the walk: the baseline marks what changed
+        // since `unsettled_since` as unknown, and the full pass after
+        // registration reports those entries and anything changed before a
+        // watch was in place, so no edit made after boot is absorbed.
+        Some(Self {
             queue,
             handle: Some(handle),
-        };
-        // Establish the baseline and OS watches before the guest can read or
-        // watch these files. An asynchronous baseline can silently absorb an
-        // edit made just after boot, leaving the guest's cached content stale.
-        // Registration never waits for guest delivery: callbacks only mark
-        // bounded dirty paths, so a cold guest cannot deadlock initialization.
-        ready.recv().ok()?;
-        Some(watcher)
+        })
     }
 }
 
@@ -202,15 +208,15 @@ fn run_watch(
     targets: Vec<WatchTarget>,
     queue: Arc<EventQueue>,
     poll: bool,
-    initialized: mpsc::SyncSender<()>,
+    unsettled_since: SystemTime,
 ) {
-    run_with_registration(socket_path, targets, queue, move |queue, targets, stop| {
-        let watcher = register_watches(queue, targets, stop, poll);
-        if watcher.is_some() {
-            let _ = initialized.send(());
-        }
-        watcher
-    });
+    run_with_registration(
+        socket_path,
+        targets,
+        queue,
+        unsettled_since,
+        move |queue, targets, stop| register_watches(queue, targets, stop, poll),
+    );
 }
 
 /// Register mounts alongside delivery; native callbacks only mark dirty paths
@@ -219,6 +225,7 @@ fn run_with_registration<R: Send>(
     socket_path: PathBuf,
     targets: Vec<WatchTarget>,
     rx: Arc<EventQueue>,
+    unsettled_since: SystemTime,
     register: impl FnOnce(Arc<EventQueue>, &[WatchTarget], &Arc<AtomicBool>) -> Option<R> + Send,
 ) {
     let stop = rx.stop_flag().clone();
@@ -230,10 +237,13 @@ fn run_with_registration<R: Send>(
         }
     };
     // Prime before installing OS watches, then reconcile once registration is
-    // complete to cover changes between the baseline and watch installation.
-    // The worker signals readiness after registration, before guest launch.
+    // complete (`retry_all`) to cover changes between the baseline and watch
+    // installation. The guest is already booting: entries changed since
+    // `unsettled_since` stay unknown until that pass reports them.
     let roots = watched_roots(&targets);
-    if let Err(error) = snapshot.reconcile(&roots, &stop, |_| true) {
+    #[cfg(test)]
+    tests::hold_baseline();
+    if let Err(error) = snapshot.baseline(&roots, &stop, unsettled_since) {
         if stop.load(Ordering::SeqCst) {
             return;
         }
@@ -570,6 +580,83 @@ fn dedup(batch: &mut Vec<FsNotifyEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    /// Held by a test to stop every watcher just before its baseline walk.
+    static BASELINE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(super) fn hold_baseline() {
+        drop(BASELINE_GATE.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// The guest boots before the walk of a mounted tree, and an edit made
+    /// before the walk reaches the file is still reported, not absorbed into
+    /// the baseline (the walk is held to force that order).
+    #[cfg(unix)]
+    #[test]
+    fn the_guest_boots_before_the_walk_and_an_edit_during_it_still_arrives() {
+        use smolvm_protocol::{encode_message, AgentRequest, AgentResponse, Envelope};
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("agent.sock");
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        for index in 0..64 {
+            std::fs::write(source.join(format!("old-{index}")), b"old").unwrap();
+        }
+        std::fs::write(source.join("late"), b"before").unwrap();
+        // Older than the watcher's start, so only the edit below is unsettled.
+        std::thread::sleep(UNSETTLED_MARGIN + Duration::from_millis(300));
+
+        let gate = BASELINE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let started = Instant::now();
+        let watcher =
+            FsNotifyWatcher::start_tagged(socket.clone(), [(source.clone(), "smolvm0".into())])
+                .expect("watcher");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "start waited for the walk"
+        );
+        // The guest may have read `late` already; the walk has not reached it.
+        std::fs::write(source.join("late"), b"after").unwrap();
+        drop(gate);
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut peer = loop {
+            if let Ok((peer, _)) = listener.accept() {
+                break peer;
+            }
+            assert!(Instant::now() < deadline, "watcher did not connect");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut seen = std::collections::HashSet::new();
+        while !seen.contains("/run/smolvm/virtiofs/smolvm0/late") {
+            let mut header = [0; 4];
+            peer.read_exact(&mut header)
+                .expect("the edit made during the walk never arrived");
+            let mut frame = vec![0; u32::from_be_bytes(header) as usize];
+            peer.read_exact(&mut frame).unwrap();
+            let request: Envelope<AgentRequest> = serde_json::from_slice(&frame).unwrap();
+            let AgentRequest::FsNotify { events } = request.body else {
+                panic!("unexpected request");
+            };
+            seen.extend(events.into_iter().map(|event| event.path));
+            peer.write_all(&encode_message(&AgentResponse::Ok { data: None }).unwrap())
+                .unwrap();
+        }
+        assert!(
+            !seen.iter().any(|path| path.contains("/old-")),
+            "unchanged files were reported: {seen:?}"
+        );
+        drop(watcher);
+    }
 
     #[test]
     #[cfg(unix)]
@@ -632,6 +719,7 @@ mod tests {
                     guest_base: "/run/smolvm/virtiofs/smolvm0".into(),
                 }],
                 stopped,
+                SystemTime::now(),
                 move |queue, targets, _| {
                     // Models a backend's callback filling the queue before
                     // watch() can finish registering another mount.
@@ -696,10 +784,16 @@ mod tests {
             let stopped = queue.clone();
             let (finished, done) = mpsc::channel();
             let handle = std::thread::spawn(move || {
-                run_with_registration(socket, vec![], stopped, move |_, _, _| {
-                    assert!(!panic, "injected backend setup panic");
-                    None::<()>
-                });
+                run_with_registration(
+                    socket,
+                    vec![],
+                    stopped,
+                    SystemTime::now(),
+                    move |_, _, _| {
+                        assert!(!panic, "injected backend setup panic");
+                        None::<()>
+                    },
+                );
                 finished.send(()).unwrap();
             });
             let watcher = FsNotifyWatcher {

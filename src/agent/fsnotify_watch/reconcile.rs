@@ -6,6 +6,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
 };
 
 #[derive(Debug)]
@@ -76,6 +77,7 @@ impl Snapshot {
         Ok(Self { db, generation: 0 })
     }
 
+    #[cfg(test)]
     pub fn reconcile(
         &mut self,
         roots: &[PathBuf],
@@ -89,7 +91,31 @@ impl Snapshot {
         &mut self,
         roots: &[PathBuf],
         stop: &AtomicBool,
+        emit: impl Sink,
+    ) -> Result<(), Error> {
+        self.walk(roots, stop, emit, None)
+    }
+
+    /// Record the tree without telling anyone, while the guest may already be
+    /// reading it. An entry that changed at or after `unsettled_since` is
+    /// recorded as unknown, so the next pass reports it: this walk may have
+    /// reached it after an edit the guest never heard of, and its stamp alone
+    /// cannot tell the two apart.
+    pub fn baseline(
+        &mut self,
+        roots: &[PathBuf],
+        stop: &AtomicBool,
+        unsettled_since: SystemTime,
+    ) -> Result<(), Error> {
+        self.walk(roots, stop, Callback(|_| true), Some(unsettled_since))
+    }
+
+    fn walk(
+        &mut self,
+        roots: &[PathBuf],
+        stop: &AtomicBool,
         mut emit: impl Sink,
+        unsettled_since: Option<SystemTime>,
     ) -> Result<(), Error> {
         let generation = self
             .generation
@@ -138,7 +164,13 @@ impl Snapshot {
                         }
                     };
                     let key = encode_path(&path);
-                    let stamp = stamp(&metadata);
+                    // An empty stamp matches no real one (those are never empty).
+                    let stamp = match unsettled_since {
+                        Some(since) if changed_at(&metadata).is_none_or(|at| at >= since) => {
+                            Vec::new()
+                        }
+                        _ => stamp(&metadata),
+                    };
                     let directory = metadata.is_dir();
                     let old: Option<(Vec<u8>, bool)> = previous
                         .query_row([&key], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -242,6 +274,25 @@ fn preserve_scope(
     Ok(())
 }
 
+/// When an entry last changed in any way: its status-change time on Unix,
+/// which no caller can set back. Elsewhere the later of its write and creation
+/// times. `None` when the platform does not say.
+fn changed_at(m: &std::fs::Metadata) -> Option<SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let since_epoch = std::time::Duration::new(
+            u64::try_from(m.ctime()).unwrap_or(0),
+            u32::try_from(m.ctime_nsec()).unwrap_or(0),
+        );
+        SystemTime::UNIX_EPOCH.checked_add(since_epoch)
+    }
+    #[cfg(not(unix))]
+    {
+        m.modified().ok().max(m.created().ok())
+    }
+}
+
 fn stamp(m: &std::fs::Metadata) -> Vec<u8> {
     let mut s = Vec::with_capacity(72);
     s.push(u8::from(m.is_dir()));
@@ -315,6 +366,49 @@ fn decode_path(p: Vec<u8>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A baseline taken while the guest runs reports, on the next pass, what
+    /// changed since the watcher started (it may have absorbed an edit), and
+    /// nothing older.
+    #[test]
+    fn a_baseline_leaves_what_changed_since_the_start_for_the_next_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old");
+        let edited = root.path().join("edited");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&edited, b"before").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let since = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::fs::write(&edited, b"after").unwrap();
+
+        let stop = AtomicBool::new(false);
+        let mut snapshot = Snapshot::new().unwrap();
+        snapshot
+            .baseline(&[root.path().into()], &stop, since)
+            .unwrap();
+        let mut reported = Vec::new();
+        snapshot
+            .reconcile(&[root.path().into()], &stop, |c| {
+                reported.push(c);
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            reported,
+            vec![Change::Present {
+                path: edited,
+                created: false,
+                directory: false,
+            }]
+        );
+        // Reported once: the next pass has the real stamp.
+        snapshot
+            .reconcile(&[root.path().into()], &stop, |c| {
+                panic!("reported again: {c:?}")
+            })
+            .unwrap();
+    }
 
     /// Child half of `reconcile_runs_under_the_vmm_seccomp_filter`: confines this
     /// fresh process with the VMM's enforcing filter, then reconciles the tree
