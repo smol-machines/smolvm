@@ -1511,13 +1511,21 @@ mod tests {
         let root = temp.path().join("vms");
         fs::create_dir_all(&root).unwrap();
         let unpacking = lock_artifact_cache(&root, false).unwrap();
-        assert!(!prune_prepared_checkpoints_within(&root, 0, Duration::from_millis(100)).unwrap());
+        assert!(!prune_prepared_checkpoints_within(
+            &root,
+            0,
+            std::time::Duration::from_millis(100)
+        )
+        .unwrap());
         std::thread::scope(|scope| {
             scope.spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(std::time::Duration::from_millis(200));
                 drop(unpacking);
             });
-            assert!(prune_prepared_checkpoints_within(&root, 0, Duration::from_secs(5)).unwrap());
+            assert!(
+                prune_prepared_checkpoints_within(&root, 0, std::time::Duration::from_secs(5))
+                    .unwrap()
+            );
         });
     }
 
