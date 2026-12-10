@@ -5107,7 +5107,7 @@ fn batch_child_names(
 }
 
 /// Branch a running source into many children, in the cloud API's shape. All
-/// or nothing: a child that fails deletes every child made before it.
+/// or nothing: when any child fails, every child that was made is deleted.
 #[utoipa::path(
     post,
     path = "/api/v1/machines/{name}/branches/batch",
@@ -5185,27 +5185,12 @@ async fn batch_branch(
         .map_err(|error| ApiError::internal(format!("build branch request: {error}")))?;
         children.push(child);
     }
-    // Queue every child before serving any, so they share one checkpoint of
-    // the source and boot together, as concurrent branch requests do. Waiting
-    // on each child before asking for the next made every child a batch of one.
-    let mut replies = Vec::with_capacity(children.len());
-    for child in children {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        state.queue_branch(
-            &source,
-            crate::api::state::QueuedBranch { req: child, reply },
-        );
-        replies.push(result);
-    }
-    tokio::spawn(serve_queued_branches(state.clone(), source.clone()));
-    let mut clones = Vec::with_capacity(replies.len());
+    // All of them queued at once, so they share one checkpoint of the source
+    // and boot together. Waiting on each child before asking for the next
+    // made every child a batch of one.
+    let mut clones = Vec::with_capacity(children.len());
     let mut failed = None;
-    for result in replies {
-        let outcome = result.await.unwrap_or_else(|error| {
-            Err(ApiError::internal(format!(
-                "machine lifecycle task failed: {error}"
-            )))
-        });
+    for outcome in branch_queued(state.clone(), source.clone(), children).await {
         match outcome {
             Ok(info) => clones.push(info),
             Err(error) => {
@@ -5245,11 +5230,10 @@ pub(crate) async fn fork_machine_inner(
         state.ensure_nested_virt_allowed(source.nested_virt.unwrap_or(false))?;
     }
     if coalescable_branch(&req) {
-        return with_owned_operation(move |reply| async move {
-            state.queue_branch(&golden, crate::api::state::QueuedBranch { req, reply });
-            serve_queued_branches(state, golden).await;
-        })
-        .await;
+        return branch_queued(state, golden, vec![req])
+            .await
+            .pop()
+            .expect("one result per request");
     }
     // A disconnected request must not drop lifecycle guards while its blocking
     // preparation still creates disks and registers the child. Once preparation
@@ -5259,6 +5243,38 @@ pub(crate) async fn fork_machine_inner(
         let _ = reply.send(outcome);
     })
     .await
+}
+
+/// Queue `requests` to branch from `golden`, then serve its queue, so they
+/// share a transaction with each other and with whatever else is queued for
+/// it: one checkpoint of the source, and children that boot together. Each
+/// result comes back in the order of `requests`. The queue is served on a task
+/// of its own, so a caller that goes away does not drop lifecycle guards
+/// partway; its requests are dropped from the queue before any is prepared.
+async fn branch_queued(
+    state: Arc<ApiState>,
+    golden: String,
+    requests: Vec<ForkRequest>,
+) -> Vec<Result<MachineInfo, ApiError>> {
+    debug_assert!(requests.iter().all(coalescable_branch));
+    let replies: Vec<_> = requests
+        .into_iter()
+        .map(|req| {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            state.queue_branch(&golden, crate::api::state::QueuedBranch { req, reply });
+            result
+        })
+        .collect();
+    tokio::spawn(serve_queued_branches(state, golden));
+    let mut results = Vec::with_capacity(replies.len());
+    for result in replies {
+        results.push(result.await.unwrap_or_else(|error| {
+            Err(ApiError::internal(format!(
+                "machine lifecycle task failed: {error}"
+            )))
+        }));
+    }
+    results
 }
 
 /// Upper bound on the children of one branch batch that boot at once.
