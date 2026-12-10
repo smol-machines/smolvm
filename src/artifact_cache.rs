@@ -1334,18 +1334,34 @@ fn unshared_usage_in(
     Ok(own)
 }
 
+/// How long a prune waits for the cache. A machine's create or restore holds
+/// it for the milliseconds its lease takes; a pack being unpacked holds it for
+/// minutes ([`prepare_shared_pack`], a first machine's create).
+const PRUNE_WAITS: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Bound unused prepared state without removing inputs leased by machines,
-/// and say whether it was done. It is left for the next capture (`false`)
-/// while anything holds the cache: a pack being unpacked holds it for minutes
-/// ([`prepare_shared_pack`], a first machine's create), and the capture that
-/// asks for this would wait that long to finish.
+/// and say whether it was done. The capture that asks for this waits out a
+/// lease being taken ([`PRUNE_WAITS`]) but not an unpack: then it is left for
+/// the next capture (`false`). Prepared state is bounded only here, so a
+/// prune is not given up because the cache was busy for a moment.
 pub fn prune_prepared_checkpoints(max_bytes: u64) -> io::Result<bool> {
-    prune_prepared_checkpoints_unless_held(&vm_cache_root(), max_bytes)
+    prune_prepared_checkpoints_within(&vm_cache_root(), max_bytes, PRUNE_WAITS)
 }
 
-fn prune_prepared_checkpoints_unless_held(vm_root: &Path, max_bytes: u64) -> io::Result<bool> {
-    let Some(_lock) = try_lock_artifact_cache(vm_root, true)? else {
-        return Ok(false);
+fn prune_prepared_checkpoints_within(
+    vm_root: &Path,
+    max_bytes: u64,
+    wait: std::time::Duration,
+) -> io::Result<bool> {
+    let deadline = std::time::Instant::now() + wait;
+    let _lock = loop {
+        if let Some(lock) = try_lock_artifact_cache(vm_root, true)? {
+            break lock;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     };
     prune_prepared_checkpoints_locked(vm_root, max_bytes).map(|()| true)
 }
@@ -1486,15 +1502,23 @@ mod tests {
 
     /// A capture that prunes while a pack is being unpacked does not wait the
     /// minutes the unpack holds the cache: it leaves the prune to the next one.
+    /// A machine taking its lease holds the cache for a moment, and that never
+    /// costs a prune: on a busy node there is nearly always one, and prepared
+    /// state is bounded by nothing else.
     #[test]
-    fn a_prune_is_left_for_later_while_the_cache_is_held() {
+    fn a_prune_waits_out_a_lease_but_not_an_unpack() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vms");
         fs::create_dir_all(&root).unwrap();
         let unpacking = lock_artifact_cache(&root, false).unwrap();
-        assert!(!prune_prepared_checkpoints_unless_held(&root, 0).unwrap());
-        drop(unpacking);
-        assert!(prune_prepared_checkpoints_unless_held(&root, 0).unwrap());
+        assert!(!prune_prepared_checkpoints_within(&root, 0, Duration::from_millis(100)).unwrap());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(unpacking);
+            });
+            assert!(prune_prepared_checkpoints_within(&root, 0, Duration::from_secs(5)).unwrap());
+        });
     }
 
     #[test]
