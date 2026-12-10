@@ -19,6 +19,49 @@ echo "  Image-Backed Machine Tests"
 echo "=========================================="
 echo ""
 
+test_image_download_hint() (
+    local work hint='Downloading the image for this machine. This start can take longer than usual.'
+    work=$(mktemp -d /tmp/smolvm-image-hint.XXXXXX) || return 1
+    export SMOLVM_DATA_DIR="$work/data" SMOLVM_IMAGE_SEEDS=1
+    trap '
+        for name in cold cached; do
+            "$SMOLVM" machine delete --name "$name" -f >/dev/null 2>&1 || true
+        done
+        rm -rf "$work"
+    ' EXIT
+
+    # A fresh state directory makes the first pull cold, regardless of prior tests.
+    local image=alpine:latest
+    "$SMOLVM" machine create --name cold --image "$image" "$@" || return 1
+    # run_with_timeout combines output; save stderr before it does.
+    run_with_timeout 120 bash -c 'exec "$@" 2>&3' _ \
+        "$SMOLVM" machine start --name cold --no-workload \
+        3>"$work/cold.err" >"$work/cold.out" || {
+        cat "$work/cold.out" "$work/cold.err"
+        return 1
+    }
+    [[ $(grep -Fxc "$hint" "$work/cold.err") == 1 ]] || {
+        echo 'Expected one download hint on stderr during the cold start'
+        cat "$work/cold.err"
+        return 1
+    }
+    if grep -Fq "$hint" "$work/cold.out"; then return 1; fi
+    "$SMOLVM" machine stop --name cold || return 1
+
+    # A different VM can reuse the shared image; the original VM keeps its disk.
+    "$SMOLVM" machine create --name cached --image "$image" "$@" || return 1
+    local name output
+    for name in cached cold; do
+        output=$(run_with_timeout 120 "$SMOLVM" machine start --name "$name" --no-workload 2>&1) || {
+            echo "$output"; return 1
+        }
+        if [[ $output == *"$hint"* ]]; then
+            echo "Unexpected download hint on $name: $output"
+            return 1
+        fi
+    done
+)
+
 test_create_with_image() {
     local vm_name="create-image-test-$$"
 
@@ -513,6 +556,8 @@ test_exec_does_not_write_disks() (
     (( delta < 120 )) || { echo "Execs wrote $delta sectors on one disk: '$a' -> '$b'"; return 1; }
 )
 
+run_test "Guest image download hint only on cold start" test_image_download_hint --net || true
+run_test "Host image download hint only on cold start" test_image_download_hint || true
 run_test "Create with --image" test_create_with_image || true
 run_test "Mirrored pull keeps original image reference" test_mirrored_image_is_cached_under_original_reference || true
 run_test "cp: reads and writes the container filesystem exec uses" test_cp_matches_exec_on_image_machine || true
