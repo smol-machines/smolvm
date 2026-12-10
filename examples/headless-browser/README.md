@@ -59,12 +59,12 @@ smolvm machine create --name browser-golden \
     -- ./headless-shell --headless=new --no-zygote --no-sandbox \
        --disable-dev-shm-usage --remote-debugging-port=9222 --user-data-dir=/tmp/cd
 
-# --forkable enables the CoW-fork machinery (memfd-backed RAM + control socket).
-smolvm machine start --name browser-golden --forkable
+# --branchable enables copy-on-write branching (memfd-backed RAM + control socket).
+smolvm machine start --name browser-golden --branchable
 
-# Fork a warm clone on demand (one golden → N clones):
-smolvm machine fork --golden browser-golden --name worker-1
-smolvm machine fork --golden browser-golden --name worker-2
+# Branch a warm clone on demand (one golden → N clones):
+smolvm machine branch --from browser-golden --name worker-1
+smolvm machine branch --from browser-golden --name worker-2
 
 # Each clone's browser is already up; exec / drive it:
 smolvm machine exec --name worker-1 -- /bin/sh -c 'echo ready'
@@ -101,7 +101,7 @@ JSON body back reliably, and the WebSocket CDP path needs
 
 Measured on Apple M4 Max (APFS, instant `clonefile` CoW disks):
 
-- End-to-end `machine fork` to a usable, agent-reachable warm clone: **~50–130 ms**.
+- End-to-end `machine branch` to a usable, agent-reachable warm clone: **~50 to 130 ms**.
 - Clone boot-from-snapshot to agent-ready: **~90 ms**.
 - Density: golden ~300 MB RSS, each clone only ~30–40 MB (RAM CoW-shared).
 
@@ -110,9 +110,9 @@ On Linux the per-fork time is the same class on a reflink-capable filesystem
 
 ## Status
 
-Forking (`--forkable`, `machine fork`) is part of the fast-fork work and is
-validated on both Linux/KVM (x86_64) and macOS/HVF (aarch64). The persistent
-warm browser → fork → drive path is validated end-to-end with the flags above.
+Branching (`--branchable`, `machine branch`) is validated on both Linux/KVM
+(x86_64) and macOS/HVF (aarch64). The persistent
+warm browser → branch → drive path is validated end-to-end with the flags above.
 The cross-arch caveat is fundamental: a clone runs on the **same CPU arch +
-hypervisor + host** as its golden (a fork is a live CoW clone, not a portable
-snapshot). For portable, cold artifacts use `smolvm pack` instead.
+hypervisor + host** as its source machine (a branch is a live CoW clone, not a
+portable snapshot). For portable, cold artifacts use `smolvm pack` instead.

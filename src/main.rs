@@ -41,7 +41,7 @@ enum ErrorFormat {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Manage machines (create, start, stop, exec)
-    /// (boxed: the machine arg structs dwarf every other variant)
+    // Boxed: the machine arg structs dwarf every other variant.
     #[command(subcommand, visible_alias = "vm")]
     Machine(Box<cli::machine::MachineCmd>),
 

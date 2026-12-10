@@ -44,7 +44,7 @@ smolvm machine run --net -it --image alpine -- /bin/sh       # interactive shell
 Local
 -----
 
-Real VMs with their own kernel, free on your laptop or your own servers. They boot in under a second. On Windows, budget the full configured guest RAM plus process overhead for each running non-branchable machine, even when the guest is idle. Machines persist across restarts, and any OCI image works, including ones you build locally.
+Real VMs with their own kernel, free on your laptop or your own servers. They boot in under a second, and on macOS and Linux memory is elastic, so the host only commits what the guest uses. Machines persist across restarts, and any OCI image works, including ones you build locally.
 
 ```bash
 smolvm machine create --net --name dev && smolvm machine start --name dev
@@ -137,9 +137,7 @@ How It Works
 
 Each workload runs in a hardware-virtualized VM with its own guest kernel on [Hypervisor.framework](https://developer.apple.com/documentation/hypervisor) (macOS), KVM (Linux), or the [Windows Hypervisor Platform](https://learn.microsoft.com/en-us/virtualization/api/) (Windows). [libkrun](https://github.com/containers/libkrun) is the VMM and [libkrunfw](https://github.com/smol-machines/libkrunfw) supplies the guest kernel. Images use the [OCI](https://opencontainers.org/) format, so anything on Docker Hub, ghcr.io or another registry boots as a microVM, with no Docker daemon.
 
-Defaults: 4 vCPUs, and half the host's RAM up to 8 GiB. Idle vCPUs sleep in the hypervisor. On Windows, budget the full configured guest RAM plus process overhead for each running non-branchable machine, even when the guest is idle. Override with `--cpus` and `--mem`.
-
-On Windows, the reporter observed a much smaller initial footprint for a machine using file-backed RAM with `--branchable`. They did not measure growth under load or how much memory the host reclaimed after the guest freed it.
+Defaults: 4 vCPUs, and half the host's RAM up to 8 GiB. Idle vCPUs sleep in the hypervisor, and on macOS and Linux memory is elastic via virtio balloon, so over-provisioning costs almost nothing. On Windows a running machine reserves its full `--mem` against the commit limit (RAM plus page file) for as long as it runs, so budget that much commit for each one. The RAM it keeps resident drops once it sits idle, as idle reclaim hands much of it back within a few minutes. A machine started with `--branchable` backs its RAM with a file and reserves almost no commit. Override with `--cpus` and `--mem`.
 
 Comparison
 ----------
@@ -165,7 +163,7 @@ Platform Support
 | Linux aarch64 | aarch64 Linux | KVM (`/dev/kvm`) |
 | Windows x86_64 | x86_64 Linux | Windows Hypervisor Platform (WHP) enabled |
 
-Windows supports portable checkpoints, pause/resume, and branches with `--freeze-source`. GPU acceleration remains unavailable; see [known limitations](docs/limitations.md).
+Windows supports portable checkpoints, pause/resume, and branches with `--freeze-source`. Vulkan `--gpu` is unavailable there, and `--cuda` works; see [known limitations](docs/limitations.md).
 
 More
 ----
@@ -175,7 +173,7 @@ More
 * [Named networks](docs/named-networks.md): machines that reach each other by IP.
 * [Nested virtualization](docs/nested-virtualization.md): run KVM, smolvm or QEMU inside a machine.
 * [Browser display](docs/browser-display.md): a machine's desktop in the browser, with keyboard and mouse.
-* [Examples](examples/): python, node, docker-in-vm, local-llm, headless-browser, doom.
+* [Examples](examples/): python, node, local-llm, headless-browser, gpu-chrome, desktop, doom, openclaw, amp-orbs.
 * [Development](docs/DEVELOPMENT.md) · User docs at [smolmachines.com/docs](https://smolmachines.com/docs/), written in [smol-machines/docs](https://github.com/smol-machines/docs) (corrections welcome there; runtime bugs stay here).
 
 smolvm is the open-source runtime behind [smol machines](https://smolmachines.com), and is not affiliated with other projects named SmolVM.

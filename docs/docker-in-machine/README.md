@@ -6,10 +6,6 @@ containers of its own.
 
 `SKILL.md` is the procedure, `assets/docker.smolfile` the machine definition its scripts use, and
 `references/traps.md` the measurements behind each trap.
-[`examples/docker-in-vm/docker.smolfile`](../../examples/docker-in-vm/docker.smolfile) is the
-longer commented version, with the kernel requirements, a TCP
-endpoint recipe, a K3d cluster and the managed-cloud variant where each exec has its own mount
-namespace.
 
 ## The short version: two disk volumes
 
@@ -52,7 +48,7 @@ which filesystem you ended up on**, so check the device, not the daemon.
 ## The bind mounts are gone on the second boot
 
 `init` runs once, so after a stop and start the bind mounts are gone and `dockerd` is down.
-`scripts/start-dockerd.sh`, the upstream example's "Start dockerd" recipe, re-applies them; run it
+`scripts/start-dockerd.sh` re-applies them; run it
 after every start. The images are on `/storage` and survive.
 
 ## Reaching the daemon from the host
@@ -69,7 +65,7 @@ That exposes the daemon **inside** the guest to host clients, and containers sta
 kernel. It is not the same as mounting the host's own `/var/run/docker.sock` into the machine,
 which hands guest code control of the host daemon and removes the isolation the machine is for. Do
 not do the second with an untrusted guest. Prefer the vsock-backed Unix socket. If a client needs
-TCP, the upstream example's recipe has `dockerd` listen on `0.0.0.0` inside the guest, which is what
+TCP, have `dockerd` listen on `0.0.0.0` inside the guest, which is what
 a published port reaches (Networking in `AGENTS.md`), and the host client connect to
 `127.0.0.1:<published port>`; the TCP API has no authentication of its own, so keep it off any
 address other hosts can reach.

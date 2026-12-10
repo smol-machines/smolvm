@@ -70,15 +70,15 @@ test_pack_help() {
     [[ "$output" == *"--output"* ]]
 }
 
-test_create_memory_help() {
+test_memory_help() {
     local command entry
-    for command in machine pack; do
-        entry=$($SMOLVM "$command" create --help | awk '
+    for command in "machine create" "machine run" "pack create"; do
+        entry=$($SMOLVM $command --help | awk '
             /--mem <MiB>/ { found = 1 }
             found && /^[[:space:]]*$/ { exit }
             found { print }
         ' | tr -s '[:space:]' ' ')
-        [[ "$entry" == *"On Windows, budget the full configured guest RAM plus process overhead for each running non-branchable machine, even when idle."* ]] || return 1
+        [[ "$entry" == *"On macOS and Linux the host commits only what the guest uses. On Windows a running machine that is not branchable reserves the full amount against the commit limit (RAM plus page file), and hands unused RAM back once idle"* ]] || return 1
     done
 }
 
@@ -230,7 +230,7 @@ run_test "Help command" test_help || true
 run_test "Machine help" test_machine_help || true
 run_test "Machine run help" test_machine_run_help || true
 run_test "No container command" test_no_container_command || true
-run_test "Create memory help" test_create_memory_help || true
+run_test "Memory help" test_memory_help || true
 run_test "Pack help" test_pack_help || true
 run_test "Completion scripts" test_completion || true
 run_test "vm alias works" test_vm_alias || true

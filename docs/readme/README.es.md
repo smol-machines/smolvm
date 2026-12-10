@@ -169,7 +169,7 @@ Más
 * [Redes con nombre](../named-networks.md): máquinas que se comunican entre sí por IP.
 * [Virtualización anidada](../nested-virtualization.md): ejecuta KVM, smolvm o QEMU dentro de una máquina.
 * [Visualización en el navegador](../browser-display.md): el escritorio de una máquina en el navegador, con teclado y mouse.
-* [Ejemplos](../../examples/): python, node, docker-in-vm, local-llm, headless-browser, doom.
+* [Ejemplos](../../examples/): python, node, local-llm, headless-browser, doom.
 * [Desarrollo](../DEVELOPMENT.md) · Documentación para usuarios en [smolmachines.com/docs](https://smolmachines.com/docs/), escrita en [smol-machines/docs](https://github.com/smol-machines/docs) (las correcciones son bienvenidas allí; los errores del runtime se notifican aquí).
 
 smolvm es el runtime de código abierto en el que se basa [smol machines](https://smolmachines.com) y no está afiliado a otros proyectos llamados SmolVM.
