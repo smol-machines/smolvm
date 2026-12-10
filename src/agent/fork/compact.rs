@@ -680,7 +680,10 @@ const WRITTEN_LAST: u64 = 1 << 20;
 pub(crate) fn copy_onto(top: &Path, out: &Path) -> Result<()> {
     use std::os::unix::fs::FileExt;
     // A machine that was never branched keeps its disk in a raw file, which
-    // is no chain to open: its data is read from the file itself.
+    // is no chain to open: its data is read from the file itself. Nothing
+    // writes that file meanwhile: a volume is filled before its machine's
+    // first start. Where the filesystem cannot say which ranges hold data,
+    // the whole file is one ([`raw_data_ranges`]).
     if probed_format(top)? == DiskFormat::Raw {
         let raw = super::open_disk_header(top).map_err(|e| compact_err("open raw disk", e))?;
         let size = raw
