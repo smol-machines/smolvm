@@ -1209,6 +1209,26 @@ const MAX_RUNTIME_IMAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
 /// and the files beside it), as an archive may spell it.
 const CHECKPOINT_STATE_DIR: &str = "checkpoint";
 
+/// Whether `entry_path` is [`CHECKPOINT_STATE_DIR`] at the archive's root or
+/// something inside it: what a restore reads on the host, as against the
+/// guest's own tree. A worker restores as root, and an entry extracted there
+/// takes the owner its archive gives it; the directory of a checkpoint uploaded
+/// from a customer's computer so arrived owned by that computer's user (501 on
+/// a Mac, 1000 on most Linux systems), and the restore refused the RAM image in
+/// it as "a shared file in a directory others may write", which it also says
+/// of a directory owned by neither root nor the restoring user. Every restore
+/// of a checkpoint uploaded from another computer failed that way
+/// (2026-12-10). The RAM image and the disks in that directory were already
+/// the host's; the directory itself, and the files beside them, were not.
+fn in_checkpoint_state_dir(entry_path: &Path) -> bool {
+    entry_path
+        .components()
+        .find(|part| !matches!(part, std::path::Component::CurDir))
+        .is_some_and(
+            |part| matches!(part, std::path::Component::Normal(name) if name == CHECKPOINT_STATE_DIR),
+        )
+}
+
 /// Whether `entry_path` is [`CHECKPOINT_STATE_DIR`] at the archive's root.
 fn is_checkpoint_state_dir(entry_path: &Path) -> bool {
     let mut names = entry_path
@@ -1663,12 +1683,16 @@ fn safe_unpack_skipping<R: Read>(
         // Read the owner off the header before the entry is consumed: the
         // sparse path streams `entry` to exhaustion, after which the header is
         // still available but reading it here keeps both branches symmetric.
-        let uid = if host_runtime {
+        // A checkpoint's own state (its directory and everything in it) is
+        // the host's, and never takes the owner it had on the computer that
+        // made it.
+        let host_owned = host_runtime || (checkpoint && in_checkpoint_state_dir(&entry_path));
+        let uid = if host_owned {
             0
         } else {
             entry.header().uid().unwrap_or(0)
         };
-        let gid = if host_runtime {
+        let gid = if host_owned {
             0
         } else {
             entry.header().gid().unwrap_or(0)
@@ -7670,6 +7694,96 @@ mod tests {
     /// two restores of an uploaded checkpoint failed that way (2026-12-10).
     /// That directory is the host's, so it never arrives writable by group or
     /// others. A directory of the guest's own tree keeps the mode it had.
+    /// What a checkpoint keeps for the host is told from the guest's tree by
+    /// where it is in the archive: the `checkpoint` directory at the root and
+    /// all inside it, however the archive spells the path, and nothing else.
+    #[test]
+    fn a_checkpoints_own_state_is_told_from_the_guests_tree() {
+        for path in [
+            "checkpoint",
+            "checkpoint/",
+            "./checkpoint/",
+            "checkpoint/memory.bin",
+            "./checkpoint/state.json",
+            "checkpoint/disks/storage.img",
+        ] {
+            assert!(in_checkpoint_state_dir(Path::new(path)), "{path}");
+        }
+        for path in [
+            "layers/",
+            "layers/checkpoint/",
+            "layers/home/checkpoint/memory.bin",
+            "checkpoint2/",
+            "checkpoints/memory.bin",
+            "agent-rootfs/checkpoint",
+        ] {
+            assert!(!in_checkpoint_state_dir(Path::new(path)), "{path}");
+        }
+    }
+
+    /// A checkpoint made by an ordinary user brings that user's id on every
+    /// entry. Restored by root, as a worker restores, its own state belongs to
+    /// root, so the restore will open the RAM image in it; the guest's tree
+    /// keeps the owners it had. Needs root: only root may give a file away.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkpoints_own_state_never_takes_the_owner_it_was_made_under() {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: only root can chown to another user");
+            return;
+        }
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut entry = |path: &str, kind: tar::EntryType, body: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_mode(if kind == tar::EntryType::Directory {
+                0o755
+            } else {
+                0o644
+            });
+            header.set_uid(501);
+            header.set_gid(20);
+            header.set_size(body.len() as u64);
+            header.set_cksum();
+            builder.append_data(&mut header, path, body).unwrap();
+        };
+        entry("checkpoint/", tar::EntryType::Directory, b"");
+        entry("checkpoint/memory.bin", tar::EntryType::Regular, b"ram");
+        entry("checkpoint/state.json", tar::EntryType::Regular, b"{}");
+        entry("layers/", tar::EntryType::Directory, b"");
+        entry("layers/owned-by-the-guest", tar::EntryType::Regular, b"x");
+        let bytes = builder.into_inner().unwrap();
+        safe_unpack_skipping(
+            &mut tar::Archive::new(&bytes[..]),
+            &dest,
+            &SafeUnpackLimits::from_env(),
+            true,
+            false,
+            true,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let owner = |path: &str| {
+            let meta = fs::metadata(dest.join(path)).unwrap();
+            (meta.uid(), meta.gid())
+        };
+        for path in [
+            "checkpoint",
+            "checkpoint/memory.bin",
+            "checkpoint/state.json",
+        ] {
+            assert_eq!(owner(path), (0, 0), "{path}");
+        }
+        assert_eq!(owner("layers/owned-by-the-guest"), (501, 20));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_checkpoints_state_directory_never_arrives_group_or_world_writable() {
