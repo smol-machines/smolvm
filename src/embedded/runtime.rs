@@ -1410,8 +1410,15 @@ impl EmbeddedRuntime {
 
     /// `options` completed from the machine: its env, then its credential
     /// placeholders, then the caller's env, so a command sees the machine's
-    /// variables unless it sets them itself; and the machine's workdir unless
-    /// the caller gave one.
+    /// variables unless it sets them itself; and the machine's workdir and
+    /// user unless the caller gave one.
+    ///
+    /// The user is the one the machine was made to run as. `smolvm machine
+    /// exec` always fell back to it; a command through this runtime, and so
+    /// through every SDK, did not, and ran as root in a machine made with
+    /// `user = "1000:1000"`. Only an image machine has a per-command user (a
+    /// bare VM's agent runs every command as root, and refuses one that asks
+    /// otherwise), so only there is it filled in.
     fn with_machine_context(&self, name: &str, mut options: ExecOptions) -> Result<ExecOptions> {
         let record = control::get_record(&self.db, name)?;
         // The machine's own env is the baseline, as for every other way a
@@ -1423,6 +1430,9 @@ impl EmbeddedRuntime {
         options.env = env;
         if options.workdir.is_none() {
             options.workdir = record.workdir.clone();
+        }
+        if options.user.is_none() && record.image.is_some() {
+            options.user = record.user.clone();
         }
         Ok(options)
     }
@@ -2389,6 +2399,54 @@ mod tests {
             )
             .unwrap();
         assert_eq!(options.workdir.as_deref(), Some("/tmp"));
+    }
+
+    // A machine made to run as a user runs its commands as that user, as an
+    // exec through the CLI does, unless the caller names another: a command
+    // through an SDK ran as root in a machine made with `user = "1000:1000"`.
+    #[test]
+    fn an_exec_runs_as_the_machines_user_unless_the_caller_names_one() {
+        let db = test_db();
+        let runtime = EmbeddedRuntime::with_db(db.clone());
+        runtime.create_machine(test_spec("as-user", true)).unwrap();
+        db.update_vm_durable("as-user", |r| {
+            r.image = Some("alpine:3.20".into());
+            r.user = Some("1000:1000".into());
+        })
+        .unwrap();
+        let as_machine = runtime
+            .with_machine_context("as-user", ExecOptions::default())
+            .unwrap();
+        assert_eq!(as_machine.user.as_deref(), Some("1000:1000"));
+        let as_caller = runtime
+            .with_machine_context(
+                "as-user",
+                ExecOptions {
+                    user: Some("0".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(as_caller.user.as_deref(), Some("0"), "the caller's wins");
+
+        // no user recorded: nothing is made up
+        db.update_vm_durable("as-user", |r| r.user = None).unwrap();
+        let none = runtime
+            .with_machine_context("as-user", ExecOptions::default())
+            .unwrap();
+        assert_eq!(none.user, None);
+
+        // a bare VM has no per-command user: its commands are not turned into
+        // ones it refuses
+        db.update_vm_durable("as-user", |r| {
+            r.image = None;
+            r.user = Some("1000:1000".into());
+        })
+        .unwrap();
+        let bare = runtime
+            .with_machine_context("as-user", ExecOptions::default())
+            .unwrap();
+        assert_eq!(bare.user, None);
     }
 
     #[test]
