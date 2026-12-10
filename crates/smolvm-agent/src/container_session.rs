@@ -21,6 +21,10 @@ mod io;
 use io::{invalid, poll, watch, Frame, Wake, WriteFrame};
 
 const MAX_SESSIONS: usize = 64;
+/// Most command executions one VM holds, running or not yet forgotten. Each
+/// keeps up to [`smolvm_protocol::container_session::MAX_OUTPUT_BYTES`] of
+/// output in the guest's own memory while nobody reads it.
+const MAX_EXEC_SESSIONS: usize = 32;
 static SESSIONS: LazyLock<Registry> = LazyLock::new(Registry::default);
 
 #[derive(Default)]
@@ -35,6 +39,9 @@ impl Registry {
         if origin.generation == 0 || origin.started_at.is_empty() || origin.started_at.len() > 64 {
             return Err(invalid("invalid container start origin"));
         }
+        // A command execution's key is no overlay id, and no container start
+        // may take one.
+        smolvm_protocol::workload_target::validate_overlay_id(&spec.overlay_id).map_err(invalid)?;
         let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&spec)?).into();
         let mut sessions = self.0.lock();
         if let Some(session) = sessions.get(&spec.overlay_id) {
@@ -82,6 +89,78 @@ impl Registry {
             },
         )?;
         sessions.insert(overlay, session.clone());
+        Ok(session)
+    }
+    /// Run `request` as an execution this VM owns, under its [`exec_key`]. The
+    /// same identity again is the same execution, never a second run; an
+    /// identity that ran and was not forgotten is refused with another command.
+    fn start_exec(
+        &self,
+        execution: ExecutionId,
+        origin: Origin,
+        request: Box<AgentRequest>,
+    ) -> stdio::Result<Arc<Session>> {
+        if origin.generation == 0 || origin.started_at.is_empty() || origin.started_at.len() > 64 {
+            return Err(invalid("invalid command start origin"));
+        }
+        // Only a command that streams: its pump speaks what the broker reads.
+        // A controlled exec answers with messages of its own.
+        let run_in_image = match &*request {
+            AgentRequest::VmExec {
+                interactive,
+                tty,
+                background: false,
+                stdin_data: None,
+                ..
+            } if *interactive || *tty => false,
+            AgentRequest::Run {
+                interactive,
+                tty,
+                detached: false,
+                ..
+            } if *interactive || *tty => true,
+            _ => {
+                return Err(invalid(
+                    "a command execution takes an interactive or terminal VmExec or Run",
+                ))
+            }
+        };
+        let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&request)?).into();
+        let key = smolvm_protocol::container_session::exec_key(&execution);
+        let mut sessions = self.0.lock();
+        if let Some(session) = sessions.get(&key) {
+            if session.fingerprint == fingerprint && session.origin == origin {
+                return Ok(session.clone());
+            }
+            return Err(invalid(
+                "this command execution identity already ran another command",
+            ));
+        }
+        let execs = sessions
+            .keys()
+            .filter(|key| key.starts_with(smolvm_protocol::container_session::EXEC_KEY_PREFIX))
+            .count();
+        if execs >= MAX_EXEC_SESSIONS {
+            return Err(invalid(
+                "command execution limit reached; release completed executions",
+            ));
+        }
+        let session = Session::spawn(execution, origin, fingerprint, true, move |socket| {
+            let mut wire = crate::WireStream::new(socket);
+            wire.binary = true;
+            let result = if run_in_image {
+                crate::handle_interactive_run(&mut wire, *request)
+            } else {
+                crate::handle_interactive_vm_exec(&mut wire, *request)
+            };
+            if let Err(error) = result {
+                let _ = crate::send_response(
+                    &mut wire,
+                    &AgentResponse::error(error.to_string(), error_codes::INTERNAL_ERROR),
+                );
+            }
+        })?;
+        sessions.insert(key, session.clone());
         Ok(session)
     }
     fn find(&self, overlay: &str, execution: &ExecutionId) -> stdio::Result<Arc<Session>> {
@@ -377,6 +456,20 @@ pub(crate) fn serve(
             };
             SESSIONS
                 .start(execution, origin, spec)
+                .and_then(|session| session.attach(stream.as_raw_fd(), stream.binary, resume))
+        }
+        Control::StartExec {
+            execution,
+            origin,
+            request,
+        } => {
+            let resume = Resume {
+                execution: execution.clone(),
+                output_next: 1,
+                input_next: 1,
+            };
+            SESSIONS
+                .start_exec(execution, origin, request)
                 .and_then(|session| session.attach(stream.as_raw_fd(), stream.binary, resume))
         }
         Control::Attach { overlay_id, resume } => SESSIONS

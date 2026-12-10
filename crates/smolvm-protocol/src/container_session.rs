@@ -15,6 +15,22 @@ pub use output::{
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 /// Guest-owned execution and sequenced reconnect support.
 pub const CAPABILITY: &str = "container-session-v2";
+/// Guest-owned command executions ([`Control::StartExec`]): a command started
+/// this way is not killed when the host's connection closes, so the host can
+/// restart and attach to it again. Not announced by any agent yet: a host may
+/// rely on it only once the guest also ends these executions in a branch or a
+/// restore into another machine, and reports output by byte offset.
+pub const EXEC_CAPABILITY: &str = "exec-session-v1";
+/// What every command execution's key begins with. An overlay id holds only
+/// ASCII letters, digits, `.`, `_` and `-` ([`crate::workload_target::validate_overlay_id`]),
+/// so a key with a colon never names a container's overlay.
+pub const EXEC_KEY_PREFIX: &str = "exec:";
+/// The key a command execution is found under, where a container's is its
+/// overlay id: what `Inspect`, `Attach`, `Cancel` and `Forget` take as
+/// `overlay_id` for it.
+pub fn exec_key(execution: &ExecutionId) -> String {
+    format!("{EXEC_KEY_PREFIX}{}", execution.as_str())
+}
 /// A previous attachment has not observed its transport closing yet.
 pub const BUSY: &str = "CONTAINER_SESSION_BUSY";
 /// No execution exists on the requested overlay in this VM state.
@@ -70,6 +86,18 @@ pub enum Control {
         origin: Origin,
         /// OCI configuration, including the owning overlay.
         spec: Box<crate::ContainerStartSpec>,
+    },
+    /// Run one command as an execution the guest owns: closing this connection
+    /// detaches from it and leaves it running. Retrying the same identity never
+    /// runs the command twice. Found afterwards under [`exec_key`].
+    StartExec {
+        /// Host-generated identity for this start.
+        execution: ExecutionId,
+        /// Persisted host start generation and original timestamp.
+        origin: Origin,
+        /// The command: an interactive or terminal `VmExec` or `Run`, with the
+        /// timeout the guest enforces from the moment it starts.
+        request: Box<crate::AgentRequest>,
     },
     /// Reconnect to an existing execution without starting a replacement.
     Attach {
