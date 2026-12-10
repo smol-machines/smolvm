@@ -73,18 +73,26 @@ pub async fn warm_artifact(
 }
 
 /// Unpack the pulled pack into the shared store on a blocking thread, and say
-/// in the log how long it took (`crate::artifact_cache::prepare_shared_pack`).
+/// in the log how long it took and what it takes on disk
+/// (`crate::artifact_cache::prepare_shared_pack`). One pack at a time on a
+/// node: an unpack is all disk writes and syncs, and several at once would
+/// take the disk from the machines running there.
 #[cfg(target_os = "linux")]
 fn prepare_in_background(reference: String, sidecar: std::path::PathBuf) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     tokio::task::spawn_blocking(move || {
+        let _turn = ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let started = std::time::Instant::now();
         match crate::artifact_cache::prepare_shared_pack(&sidecar) {
-            Ok(true) => tracing::info!(
+            Ok(Some(unpacked)) => tracing::info!(
                 reference = %reference,
                 elapsed_ms = started.elapsed().as_millis() as u64,
+                unpacked_bytes = crate::nofollow::tree_blocks(&unpacked),
                 "pre-warmed pack unpacked into the shared store"
             ),
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => tracing::warn!(
                 reference = %reference,
                 %error,

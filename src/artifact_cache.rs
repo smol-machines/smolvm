@@ -363,14 +363,15 @@ pub fn materialize_shared_pack_lease_with_options(
 }
 
 /// Extract the container pack at `sidecar_path` into the shared store ahead of
-/// the first machine made from it, and say whether this call did the work
-/// (`false`: it was there already, or it is not a pack a machine is made from).
+/// the first machine made from it, and give where it now is when this call did
+/// the work (`None`: it was there already, or it is not a pack a machine is
+/// made from).
 ///
 /// The first machine made from a pack on a node pays for unpacking it: the
 /// archive is decompressed, its layers staged and unpacked, its disks written
-/// out and all of it synced, before the machine's VM exists. For a customer's
-/// 1.2 GB export that was 204 s of a 220 s start on a node that had downloaded
-/// the pack in 7 s (2026-12-09), and nothing is said in the log meanwhile. A
+/// out and all of it synced, before the machine's VM exists. For a 3 GB pack of
+/// 258,000 files that is 44 to 65 s of the create on a lab node, after a
+/// download of seconds, and nothing is said in the log meanwhile. A
 /// pre-warm that only downloaded the pack left that wait where it was. Done
 /// here, the same extraction runs when the pack arrives, and a machine made
 /// during it waits on the entry's lock for the rest of it, as two machines
@@ -380,15 +381,15 @@ pub fn materialize_shared_pack_lease_with_options(
 /// the unleased ones ([`trim_unleased_shared_packs`]) and can be trimmed if a
 /// node goes through more of those than its policy keeps before the first
 /// machine comes.
-pub fn prepare_shared_pack(sidecar_path: &Path) -> io::Result<bool> {
+pub fn prepare_shared_pack(sidecar_path: &Path) -> io::Result<Option<PathBuf>> {
     if !smolvm_pack::extract::shared_extract_enabled() {
-        return Ok(false);
+        return Ok(None);
     }
     let manifest = smolvm_pack::packer::read_manifest_from_sidecar(sidecar_path)
         .map_err(|error| io::Error::other(error.to_string()))?;
     // A checkpoint is prepared by the restore that asks for it.
     if manifest.checkpoint.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
     let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar_path)
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -397,7 +398,7 @@ pub fn prepare_shared_pack(sidecar_path: &Path) -> io::Result<bool> {
     let _lock = lock_artifact_cache(&vm_root, false)?;
     let shared_dir = smolvm_pack::extract::shared_pack_dir(&shared_root, footer.checksum);
     if smolvm_pack::extract::is_extracted(&shared_dir) {
-        return Ok(false);
+        return Ok(None);
     }
     smolvm_pack::extract::extract_sidecar_shared_with_options(
         sidecar_path,
@@ -406,7 +407,7 @@ pub fn prepare_shared_pack(sidecar_path: &Path) -> io::Result<bool> {
         false,
         smolvm_pack::extract::SharedExtractOptions::default(),
     )?;
-    Ok(true)
+    Ok(Some(shared_dir))
 }
 
 /// Publish capture-owned prepared state without racing explicit cache pruning.
@@ -1333,13 +1334,31 @@ fn unshared_usage_in(
     Ok(own)
 }
 
-/// Bound unused prepared state without removing inputs leased by machines.
-pub fn prune_prepared_checkpoints(max_bytes: u64) -> io::Result<()> {
-    prune_prepared_checkpoints_in(&vm_cache_root(), max_bytes)
+/// Bound unused prepared state without removing inputs leased by machines,
+/// and say whether it was done. It is left for the next capture (`false`)
+/// while anything holds the cache: a pack being unpacked holds it for minutes
+/// ([`prepare_shared_pack`], a first machine's create), and the capture that
+/// asks for this would wait that long to finish.
+pub fn prune_prepared_checkpoints(max_bytes: u64) -> io::Result<bool> {
+    prune_prepared_checkpoints_unless_held(&vm_cache_root(), max_bytes)
 }
 
+fn prune_prepared_checkpoints_unless_held(vm_root: &Path, max_bytes: u64) -> io::Result<bool> {
+    let Some(_lock) = try_lock_artifact_cache(vm_root, true)? else {
+        return Ok(false);
+    };
+    prune_prepared_checkpoints_locked(vm_root, max_bytes).map(|()| true)
+}
+
+#[cfg(test)]
 fn prune_prepared_checkpoints_in(vm_root: &Path, max_bytes: u64) -> io::Result<()> {
     let _lock = lock_artifact_cache(vm_root, true)?;
+    prune_prepared_checkpoints_locked(vm_root, max_bytes)
+}
+
+/// [`prune_prepared_checkpoints`] under the cache's exclusive lock, which the
+/// caller holds.
+fn prune_prepared_checkpoints_locked(vm_root: &Path, max_bytes: u64) -> io::Result<()> {
     let shared = vm_root.join("_shared");
     let (digests, leases) = collect_machine_leases(vm_root, &shared)?;
     // Interrupted publication may leave metadata without a prepared tree.
@@ -1463,6 +1482,19 @@ mod tests {
             published.recv_timeout(Duration::from_secs(5)).unwrap();
             pruned.recv_timeout(Duration::from_secs(5)).unwrap();
         });
+    }
+
+    /// A capture that prunes while a pack is being unpacked does not wait the
+    /// minutes the unpack holds the cache: it leaves the prune to the next one.
+    #[test]
+    fn a_prune_is_left_for_later_while_the_cache_is_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        fs::create_dir_all(&root).unwrap();
+        let unpacking = lock_artifact_cache(&root, false).unwrap();
+        assert!(!prune_prepared_checkpoints_unless_held(&root, 0).unwrap());
+        drop(unpacking);
+        assert!(prune_prepared_checkpoints_unless_held(&root, 0).unwrap());
     }
 
     #[test]
