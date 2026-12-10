@@ -163,7 +163,7 @@ Platform Support
 | Linux aarch64 | aarch64 Linux | KVM (`/dev/kvm`) |
 | Windows x86_64 | x86_64 Linux | Windows Hypervisor Platform (WHP) enabled |
 
-Windows supports portable checkpoints, pause/resume, and branches with `--freeze-source`. GPU acceleration remains unavailable; see [known limitations](docs/limitations.md).
+Windows supports portable checkpoints, pause/resume, and branches with `--freeze-source`. Vulkan `--gpu` is unavailable there, and `--cuda` works; see [known limitations](docs/limitations.md).
 
 More
 ----
