@@ -90,6 +90,12 @@ pub enum Control {
     /// Run one command as an execution the guest owns: closing this connection
     /// detaches from it and leaves it running. Retrying the same identity never
     /// runs the command twice. Found afterwards under [`exec_key`].
+    ///
+    /// The command's stdin is open until the host closes it: a host whose
+    /// caller gave no input sends [`Input::Eof`] itself, and sends it again
+    /// after attaching anew while [`Event::Attached`] says `stdin_closed` is
+    /// false (the input sequence makes the second one a no-op when the first
+    /// landed). Otherwise a command that reads stdin waits for ever.
     StartExec {
         /// Host-generated identity for this start.
         execution: ExecutionId,

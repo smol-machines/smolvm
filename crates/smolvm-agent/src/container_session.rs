@@ -27,6 +27,14 @@ const MAX_SESSIONS: usize = 64;
 const MAX_EXEC_SESSIONS: usize = 32;
 static SESSIONS: LazyLock<Registry> = LazyLock::new(Registry::default);
 
+/// How many of `sessions` are command executions; the rest are containers'.
+fn command_executions(sessions: &HashMap<String, Arc<Session>>) -> usize {
+    sessions
+        .keys()
+        .filter(|key| key.starts_with(smolvm_protocol::container_session::EXEC_KEY_PREFIX))
+        .count()
+}
+
 #[derive(Default)]
 struct Registry(Mutex<HashMap<String, Arc<Session>>>);
 impl Registry {
@@ -66,7 +74,8 @@ impl Registry {
             }
             sessions.remove(&spec.overlay_id);
         }
-        if sessions.len() >= MAX_SESSIONS {
+        // Command executions share this map and have a limit of their own.
+        if sessions.len() - command_executions(&sessions) >= MAX_SESSIONS {
             return Err(invalid(
                 "container session limit reached; release completed executions",
             ));
@@ -136,11 +145,7 @@ impl Registry {
                 "this command execution identity already ran another command",
             ));
         }
-        let execs = sessions
-            .keys()
-            .filter(|key| key.starts_with(smolvm_protocol::container_session::EXEC_KEY_PREFIX))
-            .count();
-        if execs >= MAX_EXEC_SESSIONS {
+        if command_executions(&sessions) >= MAX_EXEC_SESSIONS {
             return Err(invalid(
                 "command execution limit reached; release completed executions",
             ));

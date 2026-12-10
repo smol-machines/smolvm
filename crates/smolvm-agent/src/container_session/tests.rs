@@ -757,6 +757,40 @@ fn a_command_execution_takes_only_a_streaming_command_and_its_own_key() {
     assert!(registry
         .start_exec(extra, origin(), vm_exec("true"))
         .is_err());
+    // They take none of the containers' places: with every command execution
+    // held, a container start is refused only once the containers alone fill
+    // their limit, and says so.
+    let container = |overlay: &str| {
+        Box::new(smolvm_protocol::ContainerStartSpec {
+            overlay_id: overlay.into(),
+            ..Default::default()
+        })
+    };
+    let held = sessions[0].1.clone();
+    for n in 0..MAX_SESSIONS {
+        registry
+            .0
+            .lock()
+            .insert(format!("reserved-{n}"), held.clone());
+    }
+    assert_eq!(
+        command_executions(&registry.0.lock()),
+        MAX_EXEC_SESSIONS,
+        "containers are not counted as command executions"
+    );
+    let full = registry
+        .start(execution(), origin(), container("another"))
+        .err()
+        .expect("the containers' own limit is reached");
+    assert!(full.to_string().contains("container session limit"));
+    // A container may not take a command execution's key.
+    registry.0.lock().remove("reserved-0");
+    assert!(registry
+        .start(execution(), origin(), container("exec:abc"))
+        .is_err());
+    for n in 1..MAX_SESSIONS {
+        registry.0.lock().remove(&format!("reserved-{n}"));
+    }
     for (id, session) in sessions {
         session.state.lock().cancelled = true;
         session.owner_wake.signal();
