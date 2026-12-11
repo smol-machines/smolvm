@@ -6387,14 +6387,35 @@ async fn saved_execution_operation(
             options.operation_id = operation;
             let options_endpoint = options.external_interceptor;
             let launched = runtime.resume_machine_with(&name, options)?;
-            // Branches of a resumed source must inherit this launch's
-            // binding, including after the server forgot its old registry.
-            if let Some(endpoint) = options_endpoint.filter(|_| launched) {
+            if launched {
+                // The server's entry for the machine is the one from before the
+                // pause, which the pause marked stopped. Exec asks that entry
+                // whether the machine runs, so it is rebuilt from the resumed
+                // record on every resume, not only when an interceptor is bound:
+                // left stale, an exec right after a 200 answered "not running"
+                // for about a second (issue #2692).
                 let record = state.db().get_vm(&name)?.ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
                 let manager = AgentManager::for_existing_vm_record(&record)?;
                 let mut entry = machine_entry_from_record(&record, manager);
-                entry.external_interceptor = Some(endpoint);
+                // Branches of a resumed source must inherit this launch's
+                // binding, including after the server forgot its old registry;
+                // without a new one the machine keeps the binding it had.
+                entry.external_interceptor = options_endpoint.or_else(|| {
+                    state.get_machine(&name).ok().and_then(|old| old.lock().external_interceptor)
+                });
                 state.insert_machine(&name, entry);
+                // A 200 means ready for exec, as after a start: wait until the
+                // entry exec consults reaches the resumed agent.
+                let entry = state.get_machine(&name)?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while entry.lock().manager.try_connect_existing().is_none() {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(ApiError::internal(format!(
+                            "machine '{name}' resumed but its agent did not answer within 30 s"
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
             }
             Ok(())
         } else if let Some(operation) = operation {

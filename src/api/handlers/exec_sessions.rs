@@ -266,7 +266,7 @@ async fn start_session(
             .await
             .map_err(classify_ensure_running_error)?;
     } else {
-        crate::api::handlers::exec::require_running(entry).await?;
+        crate::api::handlers::exec::require_running(state, id, entry).await?;
     }
     let machine_rec = state.lookup_vm(id).await?;
     let (env, workdir) = crate::api::handlers::machine_command_context(
