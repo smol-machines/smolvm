@@ -366,6 +366,11 @@ pub mod fsnotify_mask {
     pub const FS_DELETE: u32 = 0x0000_0200;
     /// Event occurred against a directory.
     pub const FS_ISDIR: u32 = 0x4000_0000;
+    /// Not a kernel bit: the directory's listing changed and the host may not
+    /// be able to name what left it. The guest checks each name it holds under
+    /// the directory and reports a delete for those that are gone. Kernels
+    /// without support drop the bit.
+    pub const SMOLVM_RECHECK: u32 = 0x8000_0000;
 }
 
 /// A single host-originated filesystem change to replay into the guest.
