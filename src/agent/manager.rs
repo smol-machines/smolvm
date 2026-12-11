@@ -1983,10 +1983,14 @@ pub fn network_registry_dir(network: &str) -> PathBuf {
 }
 
 /// Per-node registry for the collision-free per-VM uid allocator
-/// (`<cache_dir>/smolvm/uids/`), where every version allocates from it.
+/// (`<data_local_dir>/smolvm/uids/`), beside the machines whose uids it
+/// records, so a cache purge cannot free a stopped machine's uid.
 /// Root-managed; the dropped VMMs never touch it. See `process::allocate_vm_uid`.
 pub fn vm_uid_registry_dir() -> PathBuf {
-    cache_root().join("uids")
+    vm_cache_root()
+        .parent()
+        .map(|p| p.join("uids"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/smolvm-uids"))
 }
 
 /// Compute the 16-hex-char directory name for a VM.

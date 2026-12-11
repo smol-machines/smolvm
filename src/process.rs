@@ -2052,7 +2052,33 @@ pub fn allocate_vm_uid(
     key_dir: &std::path::Path,
     vm_key: &str,
 ) -> std::io::Result<u32> {
-    allocate_vm_uid_unless(registry_dir, key_dir, vm_key, uid_has_processes)
+    // A uid that owns another machine's directory is that machine's, whether
+    // or not this registry still records it (an older smolvm keeps its own).
+    let owners = std::cell::OnceCell::new();
+    allocate_vm_uid_unless(registry_dir, key_dir, vm_key, |uid| {
+        Ok(owners
+            .get_or_init(|| uids_owning_machines(key_dir))
+            .contains(&uid)
+            || uid_has_processes(uid)?)
+    })
+}
+
+/// The per-VM uids owning a machine directory other than `machine`. Only root
+/// sets a directory's owner, so a VMM cannot claim a uid this way.
+#[cfg(target_os = "linux")]
+fn uids_owning_machines(machine: &std::path::Path) -> std::collections::HashSet<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let range = VM_UID_BASE..VM_UID_BASE.saturating_add(VM_UID_SPAN);
+    machine_roots(machine)
+        .filter_map(|root| std::fs::read_dir(root).ok())
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path() != machine)
+        // the entry itself, never a link's target
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(|metadata| metadata.is_dir() && range.contains(&metadata.uid()))
+        .map(|metadata| metadata.uid())
+        .collect()
 }
 
 /// Whether any process runs as `uid`. A uid freed with its machine is free
@@ -2112,7 +2138,7 @@ fn allocate_vm_uid_unless(
     for uid in VM_UID_BASE..VM_UID_BASE.saturating_add(VM_UID_SPAN) {
         let marker = registry_dir.join(uid.to_string());
         if let Some(key) = uid_marker_key(registry_dir, uid) {
-            if uid_marker_machine(registry_dir, key_dir, &key).is_some() {
+            if uid_marker_machine(key_dir, &key).is_some() {
                 continue; // held by a live VM
             }
             let _ = std::fs::remove_file(&marker); // stale → reclaim below
@@ -2225,7 +2251,7 @@ fn shared_uid_owner_dir(
             "shared VM UID registry contains an invalid owner key",
         ));
     }
-    uid_marker_machine(registry_dir, directory, &key).ok_or_else(|| {
+    uid_marker_machine(directory, &key).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("registered owner of shared VM UID {uid} no longer exists"),
@@ -2233,18 +2259,24 @@ fn shared_uid_owner_dir(
     })
 }
 
-/// The machine directory a uid marker's key names: beside `machine`, or in the
-/// legacy root beside the registry, which stays in the cache while the machines
-/// move to the data directory and keeps a machine the move skipped while it ran.
+/// The machine directory a uid marker's key names, in one of [`machine_roots`].
 #[cfg(target_os = "linux")]
-fn uid_marker_machine(
-    registry_dir: &std::path::Path,
-    machine: &std::path::Path,
-    key: &str,
-) -> Option<std::path::PathBuf> {
-    let beside = machine.parent().map(|dir| dir.join(key));
-    let legacy = registry_dir.parent().map(|dir| dir.join("vms").join(key));
-    beside.into_iter().chain(legacy).find(|dir| dir.is_dir())
+fn uid_marker_machine(machine: &std::path::Path, key: &str) -> Option<std::path::PathBuf> {
+    machine_roots(machine)
+        .map(|root| root.join(key))
+        .find(|dir| dir.is_dir())
+}
+
+/// Where machines holding a uid live: beside `machine`, and in the legacy root
+/// in the cache, which keeps a machine the move skipped while it ran.
+#[cfg(target_os = "linux")]
+fn machine_roots(machine: &std::path::Path) -> impl Iterator<Item = std::path::PathBuf> {
+    let legacy = crate::agent::cache_root().join("vms");
+    machine
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .into_iter()
+        .chain([legacy])
 }
 
 /// The directory whose name keys a VM's uid allocation. A live-fork snapshot
@@ -7035,14 +7067,14 @@ mod tests {
         );
     }
 
-    /// `(base, registry, vms)` laid out as production: the registry in the cache
-    /// and the machines in the data directory. A VM's data dir is `vms/<vm_key>`.
+    /// `(base, registry, vms)` laid out as production: the registry beside the
+    /// machines in the data directory. A VM's data dir is `vms/<vm_key>`.
     #[cfg(target_os = "linux")]
     fn tmp_uid_dirs(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
         let base =
             std::env::temp_dir().join(format!("smolvm-uidtest-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let reg = base.join("cache/smolvm/uids");
+        let reg = base.join("data/smolvm/uids");
         let vms = base.join("data/smolvm/vms");
         std::fs::create_dir_all(&reg).unwrap();
         std::fs::create_dir_all(&vms).unwrap();
@@ -7100,10 +7132,12 @@ mod tests {
         let b = vms.join("bbbb");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
-        // A machine the move skipped while it ran, still in the legacy root
-        // beside the registry, holding the uid an older version gave it.
-        std::fs::create_dir_all(reg.parent().unwrap().join("vms").join("old")).unwrap();
-        std::fs::write(reg.join(VM_UID_BASE.to_string()), "old").unwrap();
+        // A machine the move skipped while it ran, still in the legacy root in
+        // the cache, holding the uid an older version gave it.
+        let old = format!("legacy-{}", std::process::id());
+        let legacy = crate::agent::cache_root().join("vms").join(&old);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(reg.join(VM_UID_BASE.to_string()), &old).unwrap();
 
         let ua = allocate_vm_uid(&reg, &a, "aaaa").unwrap();
         let ub = allocate_vm_uid(&reg, &b, "bbbb").unwrap();
@@ -7130,6 +7164,7 @@ mod tests {
             "freed uid is reused"
         );
 
+        let _ = std::fs::remove_dir_all(&legacy);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -7169,6 +7204,26 @@ mod tests {
             "stale (data-dir-gone) uid must be reclaimed"
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A uid owning a machine's directory stays that machine's once the
+    /// registry no longer records it, as when an older smolvm kept its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root to hand a machine directory to a per-VM uid"]
+    fn a_uid_owning_a_machine_directory_is_not_given_to_another() {
+        let (base, reg, vms) = tmp_uid_dirs("owner");
+        let a = vms.join("aaaa");
+        let b = vms.join("bbbb");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let ua = allocate_vm_uid(&reg, &a, "aaaa").unwrap();
+        chown_tree(&a, ua, ua).unwrap();
+        std::fs::remove_dir_all(&reg).unwrap();
+
+        assert_ne!(allocate_vm_uid(&reg, &b, "bbbb").unwrap(), ua);
+        assert_eq!(allocate_vm_uid(&reg, &a, "aaaa").unwrap(), ua);
         let _ = std::fs::remove_dir_all(&base);
     }
 

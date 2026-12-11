@@ -69,6 +69,12 @@ pub(crate) fn migrate_legacy_vm_root(legacy: &Path, root: &Path, seed_root: &Pat
         }
     }
     carry_disk_grants(legacy, root);
+    // Root's uid registry moves once. An older smolvm run after this starts a
+    // registry of its own in the cache, and the allocator never hands out a
+    // uid a machine directory owns, so neither can give one machine's uid away.
+    if let (Some(from), Some(to)) = (legacy.parent(), root.parent()) {
+        let _ = fs::rename(from.join("uids"), to.join("uids"));
+    }
 
     if legacy.is_dir() {
         let mut moved = 0usize;
