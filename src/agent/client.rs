@@ -4981,7 +4981,9 @@ mod read_cap_tests {
     #[test]
     fn a_transfer_cap_that_is_not_a_size_is_refused_with_a_reason() {
         assert_eq!(parse_transfer_cap(" 256GiB\n"), Ok(256u64 << 30));
-        for raw in ["lots", "10X", "0", ""] {
+        // The last two are sizes too large for 64 bits, which once became the
+        // maximum and so read as "no cap".
+        for raw in ["lots", "10X", "0", "", "99999999999999T", "18446744073709551616"] {
             let reason = parse_transfer_cap(raw).expect_err(raw);
             assert!(!reason.is_empty(), "{raw:?} must say why it is not a size");
         }
