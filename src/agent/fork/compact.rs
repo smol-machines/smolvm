@@ -545,16 +545,26 @@ fn flatten_standalone_file(top: &Path, out: &Path, copied: &dyn Fn()) -> Result<
 ///
 /// A cache disk's next version is its base plus these ranges, so their total
 /// is what a node that already holds the base would have to be sent, where
-/// today it is sent the whole flattened image.
+/// today it is sent the whole flattened image. The ranges are whole clusters
+/// (64 KiB), and a cluster rewritten with what it already held counts, so
+/// their total is an upper bound on the change, not its exact size.
+///
+/// The base is told by which file it is, not by its path: a layer's header
+/// names its backing as the path was spelled when the layer was made, and a
+/// fetched or published base is a hard link put in place under its own name.
 pub(crate) fn defined_above(top: &Path, base: &Path) -> Result<Vec<(u64, u64)>> {
-    let base = base
-        .canonicalize()
-        .map_err(|e| compact_err(&format!("resolve {}", base.display()), e))?;
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: &Path| {
+        std::fs::metadata(path)
+            .map(|meta| (meta.dev(), meta.ino()))
+            .map_err(|e| compact_err(&format!("stat {}", path.display()), e))
+    };
+    let base_identity = identity(base)?;
     let layers = chain_formats(top, None)?;
     let size = open_readonly(top, true)?.size();
     let mut ranges = Vec::new();
     for (layer, format) in &layers {
-        if *layer == base {
+        if identity(layer)? == base_identity {
             return Ok(coalesce(ranges));
         }
         match format {
@@ -2059,6 +2069,15 @@ mod tests {
         assert_eq!(
             defined_above(&second, &base).unwrap(),
             vec![(2 * CLUSTER, 4 * CLUSTER), (5 * CLUSTER, 6 * CLUSTER)]
+        );
+
+        // The base under another name, as a fetch or a publish links it into
+        // place: the same file, so the same answer.
+        let linked = dir.path().join("linked.qcow2");
+        std::fs::hard_link(&base, &linked).unwrap();
+        assert_eq!(
+            defined_above(&second, &linked).unwrap(),
+            defined_above(&second, &base).unwrap()
         );
 
         // A base that is not under the layer is an error, not an empty answer.

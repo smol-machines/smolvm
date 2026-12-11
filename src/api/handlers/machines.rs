@@ -8020,8 +8020,9 @@ impl Drop for StagedBase {
 /// over it. Each version is published and fetched as a whole image, 100 to
 /// 150 GB for one customer every few minutes, while consecutive versions grew
 /// by about 5 GB (2026-12-11); this says what a node that holds the parent
-/// would need sent instead. `None` where it could not be read, which never
-/// fails a publish.
+/// would need sent instead: an upper bound, in whole 64 KiB clusters, a
+/// cluster rewritten with the same contents included. `None` where it could
+/// not be read, which is logged and never fails a publish.
 struct Written {
     parent: String,
     bytes: Option<u64>,
@@ -8035,7 +8036,19 @@ impl Written {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let ranges = crate::agent::fork::defined_above(top, base).ok();
+        let ranges = match crate::agent::fork::defined_above(top, base) {
+            Ok(ranges) => Some(ranges),
+            Err(error) => {
+                // Said, so a publish whose line carries no figure explains itself.
+                tracing::warn!(
+                    top = %top.display(),
+                    base = %base.display(),
+                    %error,
+                    "could not read what the machine wrote over its cache base"
+                );
+                None
+            }
+        };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let ranges: Option<Vec<(u64, u64)>> = {
             let _ = top;
