@@ -1975,14 +1975,18 @@ fn start_vm_named_locked(
         })?;
     }
 
+    let print_image_download_notice = || {
+        eprintln!("Downloading the image for this machine. This start can take longer than usual.");
+    };
     // A machine with no network cannot pull its registry image in-guest; the
     // host fetches it instead. A restore resumes a guest that already has it.
     if !from_snapshot {
-        record = smolvm::image_store::pin_for_start(
+        record = smolvm::image_store::pin_for_start_with_download_notice(
             db,
             name,
             record,
             &smolvm::registry::PullAuth::FromConfig,
+            print_image_download_notice,
         )?;
     }
 
@@ -2030,13 +2034,14 @@ fn start_vm_named_locked(
     // guest pulls as before. A Ctrl-C or SIGTERM during a seed build deletes
     // the builder machine and ends the command; this machine stays created.
     let interrupted = smolvm::image_seed::interruptible(|| {
-        smolvm::image_seed::seed_first_start(
+        smolvm::image_seed::seed_first_start_with_download_notice(
             name,
             &record,
             from_snapshot,
             seed_digest_ttl,
             proxy,
             no_proxy,
+            print_image_download_notice,
         )
     });
     if let Some(signal) = interrupted {
