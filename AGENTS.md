@@ -198,6 +198,7 @@ rejected with a hint to build first (`docker build … && docker save … | … 
 | `--allow-udp` | | run, create, update | Allow UDP to `CIDR[:PORT[-END]]`, also under an egress interceptor; a deny still wins (implies --net) |
 | `--allow-host` | | run, create, update | Hostname egress filter, resolved at VM start (implies --net) |
 | `--allow-host-pattern` | | run, create, update | Opt-in exact hostname or `*.domain` subdomains (implies --net) |
+| `--enforce-sni` | | run, create | Also hold each connection to the `--allow-host` names by TLS SNI or HTTP `Host`, not only by address; fails closed (needs an allow-host list) |
 | `--ssh-agent` | | run, create, pack run | Forward host SSH agent (git/ssh without exposing keys) |
 | `--extra-ca-roots` | | run, create, update | Trust the CA certificates in a PEM file for this machine only: added to its guest CA bundle (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …) and trusted by its credential interceptor (repeatable; `update --remove-extra-ca-roots`) |
 | `--rosetta` | | run, create | Run x86_64 Linux images on Apple Silicon through Rosetta 2. Pulls `linux/amd64` unless `--oci-platform` says otherwise. |
@@ -282,6 +283,20 @@ which otherwise denies every datagram. Every deny is checked first, the
 metadata floor and `--block-private` still apply (only `--allow-private`
 re-opens a private range), and DNS keeps its own path. It implies `--net`;
 the Smolfile form is `[network] allow_udp`.
+`--enforce-sni` holds each connection to the `--allow-host` names, not only to
+their addresses. An allowed host's address admits every site served from it,
+such as a shared CDN edge, so with the flag a connection's TLS SNI, or the
+`Host` header of a plain HTTP request, must name an allowed host. Otherwise the
+connection is reset, and `machine egress-events` lists it as a `connect`
+denial naming the server. It fails closed: a connection that names no host
+(SSH, a ClientHello with no SNI) is refused too. An `--allow-cidr` entry is not
+an exemption, because `--allow-host` stores the addresses it resolves a host to
+that way; a TCP allow rule is (`--allow-private` adds one), as is smolvm's own
+host service. A datagram names no host, so UDP to the allow list is dropped
+(HTTP/3 falls back to TCP) unless an `--allow-udp` rule admits it. It needs `--allow-host` or `--allow-host-pattern` and is refused
+without one. The Smolfile form is `[network] enforce_sni = true`. It cannot see
+inside TLS (Encrypted Client Hello, or another `Host` sent inside the encrypted
+stream), and it checks only the first request on a plain HTTP connection.
 Every rule, the Smolfile keys and `--guest-subnet`:
 `docs/throwaway-machine/README.md`.
 

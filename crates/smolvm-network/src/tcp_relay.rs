@@ -763,6 +763,20 @@ impl TcpRelayTable {
         destination
     }
 
+    /// The policy a new outbound flow's opening bytes are shown to. The
+    /// gateway's own host service is admitted outside the egress policy, so
+    /// only this table can exempt it from name enforcement: it is smolvm's own
+    /// service, not an outbound origin. Every other flow gets the table's
+    /// policy, which exempts flows an egress rule admits (see
+    /// [`EgressPolicy::admitted_by_rule`]).
+    fn opening_policy(&self, destination: SocketAddr) -> EgressPolicy {
+        if self.is_host_service_destination(destination) {
+            self.egress.clone().with_sni_enforcement(false)
+        } else {
+            self.egress.clone()
+        }
+    }
+
     /// Whether a relay socket already exists for the same guest source and destination.
     pub fn has_socket_for(&self, source: &SocketAddr, destination: &SocketAddr) -> bool {
         self.by_tuple.contains_key(&(*source, *destination))
@@ -1033,7 +1047,7 @@ impl TcpRelayTable {
                     to_smoltcp: from_proxy_tx,
                     relay_target: self.outbound_target(destination),
                     proxy_wake,
-                    watch_opening: Some(self.egress.clone()),
+                    watch_opening: Some(self.opening_policy(destination)),
                 }),
                 relay_spawned: false,
                 buffered_guest_data: None,
@@ -2517,6 +2531,123 @@ mod tests {
         assert!(log.contains("egress watch p1 pool.example"), "{log}");
     }
 
+    /// A host server for one connection that keeps what it is sent until the
+    /// connection ends, then reports it.
+    fn recording_server() -> (SocketAddr, Receiver<Vec<u8>>) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (received_tx, received_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let _ = stream.read_to_end(&mut received);
+            let _ = received_tx.send(received);
+        });
+        (address, received_rx)
+    }
+
+    /// A policy that allows `registry.test` by name and, when `enforce` is set,
+    /// holds each connection to it by TLS SNI and HTTP `Host`. Denials go to a
+    /// log in `dir`. Loopback, where the tests' servers are, is admitted by a
+    /// CIDR, as `--allow-host` stores the addresses it resolves a host to.
+    fn name_policy(dir: &std::path::Path, enforce: bool) -> EgressPolicy {
+        let hosts = ["registry.test".to_string()];
+        EgressPolicy::new(Some(&["127.0.0.0/8".to_string()]), Some(&hosts))
+            .with_sni_enforcement(enforce)
+            .with_denial_log(dir.join(crate::EGRESS_DENIALS_LOG))
+    }
+
+    /// Read `len` bytes from the relay's guest side.
+    fn read_echo(from_proxy: &Receiver<Vec<u8>>, len: usize) -> Vec<u8> {
+        let mut echoed = Vec::new();
+        while echoed.len() < len {
+            echoed.extend(from_proxy.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        echoed
+    }
+
+    #[test]
+    fn sni_enforcement_ends_a_flow_that_does_not_name_an_allowed_host() {
+        // The issue's case is the first: a guest that resolved an allowed host
+        // reaches the shared address and asks it for another site.
+        let cases: [(Vec<u8>, &str); 4] = [
+            (crate::opening::client_hello("example.com"), "example.com"),
+            (
+                b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
+                "example.com",
+            ),
+            (b"GET / HTTP/1.1\r\n\r\n".to_vec(), "none"),
+            (b"SSH-2.0-OpenSSH_9.6\r\n".to_vec(), "none"),
+        ];
+        for (opening, name) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, received) = recording_server();
+            let (to_proxy, _from_proxy, exit_state) =
+                spawn_watched_relay(server, Some(name_policy(dir.path(), true)));
+            to_proxy.try_send(opening.clone()).unwrap();
+            wait_for_exit_mode(&exit_state, RelayExitMode::Abort, Duration::from_secs(2));
+            let received = received.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(received.is_empty(), "{opening:?}: reached the server");
+            let log = std::fs::read_to_string(dir.path().join(crate::EGRESS_DENIALS_LOG)).unwrap();
+            let denial = format!("egress policy denied connect to {server} (server name {name})");
+            assert!(log.contains(&denial), "{opening:?}: {log}");
+        }
+    }
+
+    #[test]
+    fn sni_enforcement_relays_a_flow_that_names_an_allowed_host() {
+        let openings = [
+            crate::opening::client_hello("registry.test"),
+            // Subdomains and case follow the allow list's own matching.
+            crate::opening::client_hello("Cdn.Registry.test"),
+            b"GET / HTTP/1.1\r\nHost: registry.test:8080\r\n\r\n".to_vec(),
+        ];
+        for opening in openings {
+            let dir = tempfile::tempdir().unwrap();
+            let (to_proxy, from_proxy, exit_state) =
+                spawn_watched_relay(echo_server(), Some(name_policy(dir.path(), true)));
+            to_proxy.try_send(opening.clone()).unwrap();
+            assert_eq!(read_echo(&from_proxy, opening.len()), opening);
+            assert_eq!(exit_state.load(), RelayExitMode::Running);
+            assert!(
+                !dir.path().join(crate::EGRESS_DENIALS_LOG).exists(),
+                "an allowed name is not a denial"
+            );
+        }
+    }
+
+    #[test]
+    fn without_sni_enforcement_an_allowed_hosts_address_admits_any_name() {
+        // #2282: without enforcement the allow list matches addresses only, so
+        // the flow that asks for another site goes through.
+        let dir = tempfile::tempdir().unwrap();
+        let opening = crate::opening::client_hello("example.com");
+        let (to_proxy, from_proxy, exit_state) =
+            spawn_watched_relay(echo_server(), Some(name_policy(dir.path(), false)));
+        to_proxy.try_send(opening.clone()).unwrap();
+        assert_eq!(read_echo(&from_proxy, opening.len()), opening);
+        assert_eq!(exit_state.load(), RelayExitMode::Running);
+    }
+
+    #[test]
+    fn sni_enforcement_refuses_a_hello_split_across_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, received) = recording_server();
+        let (to_proxy, _from_proxy, exit_state) =
+            spawn_watched_relay(server, Some(name_policy(dir.path(), true)));
+        // The verdict waits for the whole hello, then ends the flow.
+        let hello = crate::opening::client_hello("example.com");
+        to_proxy.try_send(hello[..20].to_vec()).unwrap();
+        to_proxy.try_send(hello[20..].to_vec()).unwrap();
+        wait_for_exit_mode(&exit_state, RelayExitMode::Abort, Duration::from_secs(2));
+        // The first piece reaches the server before the verdict, but stops
+        // short of the name. Holding the opening back until the verdict would
+        // leave `leaked` empty, which this still allows.
+        let leaked = received.recv_timeout(Duration::from_secs(2)).unwrap();
+        let names_it = leaked.windows(11).any(|w| w == b"example.com");
+        assert!(hello.starts_with(&leaked) && !names_it, "{leaked:?}");
+    }
+
     #[test]
     fn an_idle_relay_forwards_both_ways_without_waiting_out_a_poll_interval() {
         let (to_proxy, from_proxy, _exit_state) = spawn_test_relay(echo_server());
@@ -2704,6 +2835,95 @@ mod tests {
             None,
         );
         assert!(open.destination_allowed(SocketAddr::new(gateway, 5432)));
+    }
+
+    /// Whether name enforcement applies to a flow to `destination`. Calls
+    /// `create_tcp_socket` on `table`, then asks the policy the flow was given
+    /// for its opening bytes to judge an opening that names no host: refused
+    /// means the flow is held to a name, relayed means it is exempt.
+    /// `destination` must be one the policy admits, or no flow is created.
+    fn enforces_names_for(table: &mut TcpRelayTable, destination: SocketAddr) -> bool {
+        let source = SocketAddr::from((Ipv4Addr::new(100, 96, 0, 2), 40_000));
+        assert!(
+            table.create_tcp_socket(source, destination),
+            "{destination}"
+        );
+        let id = table.by_tuple[&(source, destination)];
+        table.connections[&id]
+            .pending_proxy_endpoints
+            .as_ref()
+            .and_then(|endpoints| endpoints.watch_opening.as_ref())
+            .expect("an outbound flow is watched")
+            .observe_opening(destination, &crate::opening::Opening::Other)
+    }
+
+    #[test]
+    fn name_enforcement_exempts_only_flows_a_rule_or_the_host_service_admits() {
+        // The guest's gateway, and the port that reaches smolvm's host service.
+        let gateway = Ipv4Addr::new(100, 96, 0, 1);
+        let service = crate::GatewayHostService {
+            guest_port: 10_081,
+            host_port: 20_081,
+        };
+        let tcp_rule = |cidr: &str, action| smolvm_protocol::EgressRule {
+            transport: Some(FlowTransport::Tcp),
+            cidr: Some(cidr.into()),
+            ports: None,
+            action,
+        };
+        let hosts = ["registry.test".to_string()];
+        // 198.51.100.0/24 is part of the TEST-NET-2 documentation range
+        // (RFC 5737), which is reserved for examples. Here it is a static
+        // allow-cidr entry, as `--allow-host` stores resolved addresses.
+        let policy = EgressPolicy::new(Some(&["198.51.100.0/24".to_string()]), Some(&hosts))
+            .with_rules(&[
+                // 203.0.113.0/24 is part of the TEST-NET-3 documentation range
+                // (RFC 5737), which is reserved for examples. Here it is a TCP
+                // allow rule, as `--allow-private` adds.
+                tcp_rule("203.0.113.0/24", RuleAction::Allow),
+                // 192.0.2.128/25 is part of the TEST-NET-1 documentation range
+                // (RFC 5737), which is reserved for examples. Here it is routed
+                // to an interceptor.
+                tcp_rule("192.0.2.128/25", RuleAction::Redirect),
+            ])
+            .unwrap()
+            .with_sni_enforcement(true);
+        // 192.0.2.1 is also part of TEST-NET-1 (RFC 5737), reserved for
+        // examples. Only a learned DNS answer for an allowed name admits it.
+        let learned = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        policy.learn_ip_records(&[(learned, 300)]);
+        // A redirect rule only admits a flow under mediated egress, so the
+        // table has an interceptor too.
+        let mediated = crate::StreamInterception::Mediated(crate::MediatedBinding {
+            endpoint: crate::InterceptEndpoint {
+                addr: "127.0.0.1:43123".parse().unwrap(),
+                token: [9; 32],
+            },
+            machine_id: [7; 16],
+            parent_id: [0; 16],
+        });
+        let mut table = TcpRelayTable::new(None, policy, vec![IpAddr::V4(gateway)], Some(service))
+            .with_intercept(Some(mediated));
+        let at = |ip: [u8; 4], port: u16| SocketAddr::from((Ipv4Addr::from(ip), port));
+
+        // Admitted by a learned name or a static CIDR: held to a name.
+        assert!(enforces_names_for(&mut table, at([192, 0, 2, 1], 443)));
+        assert!(enforces_names_for(&mut table, at([198, 51, 100, 7], 22)));
+        // Admitted by a rule written for the address, or the gateway's own host
+        // service (not an outbound origin): no name to hold it to.
+        assert!(!enforces_names_for(&mut table, at([203, 0, 113, 5], 22)));
+        assert!(!enforces_names_for(&mut table, at([192, 0, 2, 200], 22)));
+        let host_service = SocketAddr::from((gateway, service.guest_port));
+        assert!(!enforces_names_for(&mut table, host_service));
+
+        // A gateway flow admitted only by a learned name (here one resolved to
+        // the gateway, with host loopback open by CIDR) is held to its name.
+        let mut by_name = EgressPolicy::new(Some(&["127.0.0.0/8".to_string()]), Some(&hosts))
+            .with_sni_enforcement(true);
+        by_name.floor_for_test_default();
+        by_name.learn_ip_records(&[(IpAddr::V4(gateway), 300)]);
+        let mut table = TcpRelayTable::new(None, by_name, vec![IpAddr::V4(gateway)], Some(service));
+        assert!(enforces_names_for(&mut table, (gateway, 8080).into()));
     }
 
     #[test]

@@ -66,6 +66,7 @@ allow_host_patterns = ["api.example.com", "*.files.example.com"]  # exact name, 
 allow_cidrs = ["10.0.0.0/8"]          # IP/CIDR ranges (implies net)
 block_private = true                  # public internet open; LAN, metadata, CGNAT, host loopback and the host's own addresses blocked
 allow_private = ["10.20.0.0/16"]      # private ranges re-opened under block_private (implies it)
+enforce_sni = true                    # also hold each connection to the allowed names by TLS SNI / HTTP Host; needs allow_hosts or allow_host_patterns
 deny_cidrs = ["169.254.169.254"]      # denied before any allow (implies net)
 allow_udp = ["1.1.1.1:123", "192.0.2.0/24:3478-3480"]  # UDP to CIDR[:PORT[-END]], also under an egress interceptor (implies net)
 extra_ca_roots = ["corp-root.pem"]    # PEM CA files (relative to the Smolfile) trusted by the guest's CA bundle and the credential interceptor; read at create, never packed

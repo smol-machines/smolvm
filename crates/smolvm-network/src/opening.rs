@@ -31,6 +31,23 @@ const STRATUM_METHODS: &[&str] = &[
     "eth_submitLogin",
 ];
 
+/// The longest request head read while looking for `Host`; a longer one is
+/// [`Opening::Other`].
+const MAX_HTTP_HEAD: usize = 16 * 1024;
+
+/// Methods read for a `Host` header, each with the space that ends it.
+/// `CONNECT` is left out: its target is a tunnel destination, not the `Host`.
+const HTTP_METHODS: &[&[u8]] = &[
+    b"GET ",
+    b"HEAD ",
+    b"POST ",
+    b"PUT ",
+    b"DELETE ",
+    b"PATCH ",
+    b"OPTIONS ",
+    b"TRACE ",
+];
+
 /// What a connection's opening bytes are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Opening {
@@ -42,6 +59,9 @@ pub enum Opening {
     /// fragmented past [`MAX_OPENING_BYTES`]. A lenient server may still read
     /// a name from it, so the name it asks for is unknown, not absent.
     UnreadableHello,
+    /// A plain HTTP request naming this server (lowercased, port removed) in
+    /// its one `Host` header.
+    HttpHost(String),
     /// Anything else, including a ClientHello without a name.
     Other,
 }
@@ -64,6 +84,7 @@ pub fn classify(bytes: &[u8]) -> Option<Opening> {
             None if bytes.len() >= MAX_STRATUM_LINE => Some(Opening::Other),
             None => None,
         },
+        first if first.is_ascii_uppercase() => classify_http(bytes),
         _ => Some(Opening::Other),
     };
     match verdict {
@@ -73,6 +94,76 @@ pub fn classify(bytes: &[u8]) -> Option<Opening> {
         None if bytes.len() >= MAX_OPENING_BYTES => Some(Opening::Other),
         verdict => verdict,
     }
+}
+
+/// Classify an opening that may be an HTTP/1 request: `None` while it could
+/// still become one, or while its headers are incomplete.
+fn classify_http(bytes: &[u8]) -> Option<Opening> {
+    let known = HTTP_METHODS.iter().any(|method| bytes.starts_with(method));
+    if !known {
+        // Still a prefix of a method (`GE`, `POS`): wait for the next bytes.
+        let partial = HTTP_METHODS.iter().any(|method| method.starts_with(bytes));
+        return if partial { None } else { Some(Opening::Other) };
+    }
+    let Some(end) = head_end(bytes) else {
+        // If the blank line is not found, either the headers are incomplete
+        // or this is not an HTTP/1 request.
+        return if bytes.len() >= MAX_HTTP_HEAD {
+            Some(Opening::Other)
+        } else {
+            None
+        };
+    };
+    if end > MAX_HTTP_HEAD {
+        return Some(Opening::Other);
+    }
+    Some(http_host(&bytes[..end]).map_or(Opening::Other, Opening::HttpHost))
+}
+
+/// Where a request head ends: at its first blank line, whether lines end in
+/// `\r\n` or, as lenient servers accept, a bare `\n`.
+fn head_end(bytes: &[u8]) -> Option<usize> {
+    let mut line_start = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' {
+            if matches!(&bytes[line_start..i], b"" | b"\r") {
+                return Some(line_start);
+            }
+            line_start = i + 1;
+        }
+    }
+    None
+}
+
+/// The `Host` of a request head (request line and headers, up to the final
+/// blank line), when the request names exactly one. Anything a server and a
+/// filter could read differently is refused rather than guessed at: a repeated
+/// `Host`, an absolute-form target (servers prefer the URI's host), or a
+/// request head that is not UTF-8.
+fn http_host(head: &[u8]) -> Option<String> {
+    let head = std::str::from_utf8(head).ok()?;
+    let mut lines = head.lines();
+    let target = lines.next()?.split(' ').nth(1)?;
+    if target.contains("://") {
+        return None;
+    }
+    let mut host = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("host") && host.replace(value.trim()).is_some() {
+            return None;
+        }
+    }
+    let host = host?;
+    // `[v6]:port`, `name:port`, or a bare name.
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']')?.0,
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    (!name.is_empty()).then_some(name)
 }
 
 /// The stratum method `line` requests, when it is a stratum request.
@@ -173,7 +264,8 @@ mod tests {
             opening.push(b'\n');
             assert_eq!(classify(&opening), Some(Opening::Other), "{opening:?}");
         }
-        assert_eq!(classify(b"GET / HTTP/1.1\r\n"), Some(Opening::Other));
+        // An HTTP request without a `Host` is not named.
+        assert_eq!(classify(b"GET / HTTP/1.1\r\n\r\n"), Some(Opening::Other));
         assert_eq!(classify(b"SSH-2.0-OpenSSH_9.6\r\n"), Some(Opening::Other));
     }
 
@@ -188,5 +280,70 @@ mod tests {
             classify(&hello),
             Some(Opening::ServerName("pool.example.com".into()))
         );
+    }
+
+    /// Classify a complete HTTP request whose request line and headers are
+    /// `head`, joined by `\r\n` and without the final blank line. This function
+    /// appends that blank line (`\r\n\r\n`), so the request is whole and
+    /// [`classify`] gives a verdict rather than waiting for more bytes.
+    fn http(head: &str) -> Option<Opening> {
+        classify(format!("{head}\r\n\r\n").as_bytes())
+    }
+
+    #[test]
+    fn an_http_request_is_named_by_its_host_header() {
+        // The verdict `classify` gives for a request naming `name`.
+        let host = |name: &str| Some(Opening::HttpHost(name.to_string()));
+        for (head, name) in [
+            ("GET / HTTP/1.1\r\nHost: Example.COM", "example.com"),
+            (
+                "POST /a HTTP/1.1\r\nAccept: */*\r\nhost:example.com:8080",
+                "example.com",
+            ),
+            ("GET / HTTP/1.1\r\nHost: example.com.", "example.com"),
+            ("GET / HTTP/1.1\r\nHost: [2001:db8::1]:443", "2001:db8::1"),
+        ] {
+            assert_eq!(http(head), host(name), "{head:?}");
+        }
+    }
+
+    #[test]
+    fn an_http_request_with_an_ambiguous_host_is_not_named() {
+        for head in [
+            "GET / HTTP/1.1\r\nAccept: */*",
+            "GET / HTTP/1.1\r\nHost: a.test\r\nHost: a.test",
+            "GET / HTTP/1.1\r\nHost: a.test\r\nHOST: b.test",
+            "GET http://b.test/ HTTP/1.1\r\nHost: a.test",
+            "CONNECT b.test:443 HTTP/1.1\r\nHost: a.test",
+            "GET / HTTP/1.1\r\nHost: ",
+        ] {
+            assert_eq!(http(head), Some(Opening::Other), "{head:?}");
+        }
+    }
+
+    #[test]
+    fn an_http_request_waits_for_its_headers_but_not_forever() {
+        assert_eq!(classify(b"G"), None);
+        assert_eq!(classify(b"POS"), None);
+        assert_eq!(classify(b"GET / HTTP/1.1\r\nHost: a.test\r\n"), None);
+        assert_eq!(classify(b"GETX / HTTP/1.1\r\n\r\n"), Some(Opening::Other));
+        // Lines may end in a bare LF; a body after the head is not read.
+        let host = Some(Opening::HttpHost("a.test".into()));
+        for head in [
+            &b"GET / HTTP/1.1\nHost: a.test\n\n"[..],
+            b"GET / HTTP/1.1\r\nHost: a.test\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.test\r\n\r\nx\ny",
+        ] {
+            assert_eq!(classify(head), host, "{head:?}");
+        }
+        assert_eq!(classify(b"GET / HTTP/1.1\nHost: a.test\n"), None);
+        assert_eq!(
+            classify(b"GET / HTTP/1.1\nHost: a.test\nHost: b.test\n\n"),
+            Some(Opening::Other)
+        );
+        assert_eq!(classify(b"SSH-2.0-OpenSSH_9.6\r\n"), Some(Opening::Other));
+        let mut long = b"GET / HTTP/1.1\r\nX: ".to_vec();
+        long.resize(MAX_OPENING_BYTES, b'a');
+        assert_eq!(classify(&long), Some(Opening::Other));
     }
 }

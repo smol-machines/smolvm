@@ -215,6 +215,13 @@ pub struct ResourceSpec {
     /// them by name. Combine with `allowed_cidrs` to also permit fixed ranges.
     #[serde(default)]
     pub allowed_hosts: Option<Vec<String>>,
+    /// Also hold a connection to the names in `allowed_hosts`, not only to
+    /// their addresses: the TLS SNI (or HTTP `Host`) of each connection must
+    /// name an allowed host. Without it an allowed host's address admits every
+    /// other site served from it, such as on a shared CDN. Fails closed: a
+    /// connection that names no host is refused. Needs `allowed_hosts`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce_sni: bool,
     /// Credential bindings substituted by the host: the workload receives a
     /// placeholder in each `environment_variable` and the real value is
     /// injected only on HTTPS requests to that binding's `allowed_hosts`.
