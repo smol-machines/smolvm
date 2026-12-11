@@ -59,11 +59,47 @@ pub async fn warm_artifact(
         "artifact pre-warm complete"
     );
 
+    // The download is the small part of a first start: unpacking the pack is
+    // minutes for a large one. It starts now and goes on after the answer, so
+    // the control's request is as long as it was and the node is ready sooner.
+    #[cfg(target_os = "linux")]
+    prepare_in_background(req.reference.clone(), result.path.clone());
+
     Ok(Json(WarmArtifactResponse {
         digest: result.digest,
         size_bytes: result.size,
         already_cached: result.cached,
     }))
+}
+
+/// Unpack the pulled pack into the shared store on a blocking thread, and say
+/// in the log how long it took and what it takes on disk
+/// (`crate::artifact_cache::prepare_shared_pack`). One pack at a time on a
+/// node: an unpack is all disk writes and syncs, and several at once would
+/// take the disk from the machines running there.
+#[cfg(target_os = "linux")]
+fn prepare_in_background(reference: String, sidecar: std::path::PathBuf) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    tokio::task::spawn_blocking(move || {
+        let _turn = ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let started = std::time::Instant::now();
+        match crate::artifact_cache::prepare_shared_pack(&sidecar) {
+            Ok(Some(unpacked)) => tracing::info!(
+                reference = %reference,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                unpacked_bytes = crate::nofollow::tree_blocks(&unpacked),
+                "pre-warmed pack unpacked into the shared store"
+            ),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                reference = %reference,
+                %error,
+                "could not unpack a pre-warmed pack; the first machine made from it will"
+            ),
+        }
+    });
 }
 
 #[cfg(test)]

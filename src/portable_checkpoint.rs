@@ -3473,8 +3473,12 @@ fn capture_with_completion(
             ) {
                 tracing::warn!(%error, "prepared checkpoint unavailable; durable artifact remains usable");
             }
-            if let Err(error) = crate::artifact_cache::prune_prepared_checkpoints(budget) {
-                tracing::warn!(%error, "could not prune prepared checkpoints");
+            match crate::artifact_cache::prune_prepared_checkpoints(budget) {
+                Ok(true) => {}
+                Ok(false) => tracing::info!(
+                    "prepared checkpoints not pruned: the cache is in use; the next capture prunes"
+                ),
+                Err(error) => tracing::warn!(%error, "could not prune prepared checkpoints"),
             }
             // The staging tree is consumed by retention or discarded here.
             drop(temp_dir);
