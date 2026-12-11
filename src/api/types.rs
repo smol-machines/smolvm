@@ -2084,7 +2084,18 @@ pub struct StartMachineRequest {
     pub cuda_vram_limit_mib: Option<u64>,
 }
 
-/// Host interceptor binding supplied in a machine start request.
+/// Optional body for `POST /machines/{name}/resume`.
+/// No body or `{}` preserves the existing behavior for unmediated machines.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeMachineRequest {
+    /// Per-launch host interceptor, validated as on start. Credentials are
+    /// never saved in the machine record or its checkpoint.
+    #[serde(default)]
+    pub egress_interceptor: Option<ExternalInterceptorSpec>,
+}
+
+/// Host interceptor binding supplied in a machine start or resume request.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ExternalInterceptorSpec {

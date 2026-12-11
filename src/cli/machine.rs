@@ -4906,6 +4906,44 @@ mod tests {
     }
 
     #[test]
+    fn resume_accepts_a_per_launch_mediated_interceptor() {
+        let token = "a5".repeat(32);
+        let cli = TestMachineCli::parse_from([
+            "machine",
+            "resume",
+            "--name",
+            "worker",
+            "--egress-interceptor",
+            "[::1]:43123",
+            "--mediated-egress",
+            "--egress-interceptor-token",
+            &token,
+        ]);
+        let MachineCmd::Resume(cmd) = cli.command else {
+            panic!("expected resume");
+        };
+        assert!(cmd.mediated_egress);
+        let endpoint = parse_external_interceptor(
+            cmd.egress_interceptor,
+            cmd.egress_interceptor_token.as_ref(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(endpoint.addr, "[::1]:43123".parse().unwrap());
+        assert_eq!(endpoint.token, [0xa5; 32]);
+        assert!(!format!("{cmd:?}").contains(&token));
+        assert!(TestMachineCli::try_parse_from([
+            "machine",
+            "resume",
+            "--name",
+            "worker",
+            "--mediated-egress"
+        ])
+        .is_err());
+        assert!(parse_external_interceptor(Some(endpoint.addr), None).is_err());
+    }
+
+    #[test]
     fn block_io_defaults_to_unset_and_accepts_async() {
         let cli = TestMachineCli::parse_from(["machine", "create", "--name", "default"]);
         let MachineCmd::Create(cmd) = cli.command else {
@@ -7623,10 +7661,31 @@ impl PauseCmd {
 pub struct ResumeCmd {
     #[arg(short = 'n', long, env = smolvm::data::consts::ENV_SMOLVM_MACHINE_NAME)]
     pub name: String,
+
+    /// Host loopback interceptor for this resume. Requires SMOLVM_INTERCEPTOR_TOKEN.
+    #[arg(long, value_name = "ADDR")]
+    pub egress_interceptor: Option<std::net::SocketAddr>,
+
+    /// Require a pre-dial host decision for each outbound TCP flow.
+    #[arg(long, requires = "egress_interceptor")]
+    pub mediated_egress: bool,
+
+    #[arg(
+        long,
+        env = "SMOLVM_INTERCEPTOR_TOKEN",
+        hide = true,
+        hide_env_values = true,
+        value_parser = clap::builder::StringValueParser::new().map(smolvm::secrets::Secret::new)
+    )]
+    pub egress_interceptor_token: Option<smolvm::secrets::Secret>,
 }
 
 impl ResumeCmd {
     pub fn run(self) -> smolvm::Result<()> {
+        let external_interceptor = parse_external_interceptor(
+            self.egress_interceptor,
+            self.egress_interceptor_token.as_ref(),
+        )?;
         // Resume is idempotent: a machine that is not paused but running is
         // left as it is and the call succeeds, so a retry after a resume that
         // already happened does not fail. Say which one happened, so a resume
@@ -7634,7 +7693,15 @@ impl ResumeCmd {
         let was_paused = smolvm::db::SmolvmDb::open()?
             .get_vm(&self.name)?
             .is_some_and(|record| record.paused_checkpoint.is_some());
-        smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_detached(&self.name)?;
+        smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_with(
+            &self.name,
+            smolvm::embedded::ResumeOptions {
+                detached: true,
+                external_interceptor,
+                mediated_egress: self.mediated_egress,
+                ..Default::default()
+            },
+        )?;
         if was_paused {
             println!("Machine '{}' resumed", self.name);
         } else {
