@@ -5114,7 +5114,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Allowed egress hostnames (and their subdomains); DNS answers for these\nnames are learned into the egress allow-list."
+            "description": "Allowed egress hostnames (and their subdomains); DNS answers for these\nnames are learned into the egress allow-list. An empty list denies all\nDNS lookups (except internal gateway/network names)."
           },
           "autoGraph": {
             "type": "boolean",
@@ -8416,7 +8416,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Allowed egress hostnames. When set, DNS answers for these names (and their\nsubdomains) are learned into the egress allow-list so the machine can reach\nthem by name. Combine with `allowed_cidrs` to also permit fixed ranges."
+            "description": "Allowed egress hostnames. When set, DNS answers for these names (and their\nsubdomains) are learned into the egress allow-list so the machine can reach\nthem by name. Combine with `allowed_cidrs` to also permit fixed ranges.\nEmpty list denies all DNS lookups (except internal gateway/network names)."
           },
           "blockIo": {
             "oneOf": [
@@ -9550,6 +9550,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "denyAllHosts": {
+            "type": "boolean",
+            "description": "Deny all DNS hostname lookups (except internal gateway/network names),\nreplacing any allowed hosts with an empty allow list. Cannot be combined\nwith host additions or removals. Mirrors `--deny-all-hosts` on `machine\nupdate`."
           },
           "outboundLocalhostOnly": {
             "type": "boolean",
