@@ -68,6 +68,7 @@ pub(crate) fn migrate_legacy_vm_root(legacy: &Path, root: &Path, seed_root: &Pat
             }
         }
     }
+    carry_disk_grants(legacy, root);
 
     if legacy.is_dir() {
         let mut moved = 0usize;
@@ -160,6 +161,32 @@ impl MigrateLock {
         }
         Some(Self(file))
     }
+}
+
+/// Move root's record of the disk backings it attached to the grants root
+/// beside `root`, where every walk now reads it: under the uid drop a chain
+/// without its record is refused. A grant names files by identity, which a
+/// renamed machine directory keeps. Records an older process still writes
+/// beside `legacy` are carried on a later run; where both roots hold one for
+/// the same layer, the later-written one is kept.
+fn carry_disk_grants(legacy: &Path, root: &Path) {
+    let from = crate::disk_grants::grants_root_beside(legacy);
+    let to = crate::disk_grants::grants_root_beside(root);
+    if !from.is_dir() || fs::rename(&from, &to).is_ok() {
+        return;
+    }
+    let written = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Ok(entries) = fs::read_dir(&from) {
+        for entry in entries.flatten() {
+            let target = to.join(entry.file_name());
+            if written(&target) >= written(&entry.path()) {
+                let _ = fs::remove_file(entry.path());
+            } else if let Err(error) = fs::rename(entry.path(), &target) {
+                tracing::warn!(grant = %entry.path().display(), %error, "could not carry disk grant");
+            }
+        }
+    }
+    let _ = fs::remove_dir(&from);
 }
 
 /// Move one legacy entry into `root`. Returns true when a directory moved.
@@ -506,6 +533,49 @@ mod tests {
             fs::rename(&top, &relocated).unwrap();
             let backing = generation.join(backing_of(&relocated));
             assert_eq!(fs::read(backing).unwrap(), b"base", "{machine}");
+        }
+    }
+
+    /// Under the uid drop root admits a backing another uid owns only on its
+    /// record, so a machine whose records stayed behind could not boot.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_grants_follow_the_machines_to_the_new_root() {
+        use crate::disk_grants::{admit_chain, enforce_on_this_thread, grants_root_beside};
+        // As root every file is one root wrote, which a walk trusts.
+        let me = unsafe { libc::geteuid() };
+        if me == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("cache/vms");
+        let root = tmp.path().join("data/vms");
+        let seeds = tmp.path().join("cache/image-seeds");
+        let base = tmp.path().join("base.raw");
+        fs::write(&base, b"base").unwrap();
+        let record = |machine: &str| {
+            fs::create_dir_all(legacy.join(machine)).unwrap();
+            let top = legacy.join(machine).join("storage.qcow2");
+            qcow2_with_backing(&top, base.to_str().unwrap());
+            enforce_on_this_thread(Some(grants_root_beside(&legacy)));
+            crate::disk_grants::record(&top, &base);
+        };
+        let admitted = |machine: &str| {
+            enforce_on_this_thread(Some(grants_root_beside(&root)));
+            let top = root.join(machine).join("storage.qcow2");
+            admit_chain(&top, Some(me + 1), "boot").map(drop)
+        };
+
+        record("aaaa");
+        migrate_legacy_vm_root(&legacy, &root, &seeds);
+        // An older process still running writes a record where it always has.
+        record("bbbb");
+        migrate_legacy_vm_root(&legacy, &root, &seeds);
+
+        let results = [admitted("aaaa"), admitted("bbbb")];
+        enforce_on_this_thread(None);
+        for result in results {
+            result.unwrap();
         }
     }
 
