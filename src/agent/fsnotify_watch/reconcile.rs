@@ -328,7 +328,7 @@ fn stamp(m: &std::fs::Metadata) -> Vec<u8> {
     }
     s
 }
-fn encode_path(p: &Path) -> Vec<u8> {
+pub(super) fn encode_path(p: &Path) -> Vec<u8> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -343,7 +343,7 @@ fn encode_path(p: &Path) -> Vec<u8> {
             .collect()
     }
 }
-fn decode_path(p: Vec<u8>) -> PathBuf {
+pub(super) fn decode_path(p: Vec<u8>) -> PathBuf {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;

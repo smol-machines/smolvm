@@ -64,6 +64,8 @@ const GUEST_VIRTIOFS_ROOT: &str = "/run/smolvm/virtiofs";
 /// exponential-backoff thread.
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_BATCH_EVENTS: usize = 256;
+/// Removed names checked at a time.
+const REMOVED_BATCH: usize = 4096;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 /// How far before the watcher's start an entry's change time may fall and
 /// still be treated as possibly after it: covers file systems with coarse
@@ -165,7 +167,6 @@ impl FsNotifyWatcher {
         let unsettled_since = SystemTime::now()
             .checked_sub(UNSETTLED_MARGIN)
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let watch_first = watches_whole_trees_at_once(poll);
         let stop = Arc::new(AtomicBool::new(false));
         let queue = Arc::new(EventQueue::new(stop));
         let queue_thread = queue.clone();
@@ -179,7 +180,7 @@ impl FsNotifyWatcher {
                     queue_thread,
                     poll,
                     unsettled_since,
-                    watch_first.then_some(registered),
+                    registered,
                 )
             })
             .ok()?;
@@ -187,16 +188,12 @@ impl FsNotifyWatcher {
             queue,
             handle: Some(handle),
         };
-        // Nothing here waits for the walk: the baseline marks what changed
-        // since `unsettled_since` as unknown, so no edit made after boot is
-        // absorbed. Where watches cover a whole tree at once, they are in
-        // place before the guest boots (which takes no time to wait for), so
-        // every later change has its own event and no second walk is needed.
-        // Elsewhere the full pass after registration finds what changed
-        // before a watch was in place.
-        if watch_first {
-            ready.recv().ok()?;
-        }
+        // The watches are in place before the guest boots, so every change it
+        // could have seen has its own event. Nothing here waits for the walk:
+        // the baseline marks what changed since `unsettled_since` as unknown,
+        // so no edit made after boot is absorbed, and a removal the walk never
+        // saw is reported from its event.
+        ready.recv().ok()?;
         Some(watcher)
     }
 }
@@ -223,31 +220,26 @@ impl Drop for StopOnExit {
     }
 }
 
-/// Whether the OS watches each tree whole from the moment its watch is added,
-/// with no walk of its own: FSEvents does. inotify adds a watch per directory
-/// as it walks, and polling compares scans, so changes made while they set
-/// up are only found by looking again.
-fn watches_whole_trees_at_once(poll: bool) -> bool {
-    cfg!(target_os = "macos") && !poll
-}
-
 fn run_watch(
     socket_path: PathBuf,
     targets: Vec<WatchTarget>,
     queue: Arc<EventQueue>,
     poll: bool,
     unsettled_since: SystemTime,
-    registered: Option<mpsc::SyncSender<()>>,
+    registered: mpsc::SyncSender<()>,
 ) {
     run_with_registration(
         socket_path,
         targets,
         queue,
         unsettled_since,
-        registered.is_some(),
+        // Polling compares modification times to the second, so it misses an
+        // edit made in the second it scanned the file: look once more after
+        // the walk. Native watchers report every change once they are in.
+        poll,
         move |queue, targets, stop| {
             let watcher = register_watches(queue, targets, stop, poll);
-            if let (Some(registered), Some(_)) = (&registered, &watcher) {
+            if watcher.is_some() {
                 let _ = registered.send(());
             }
             watcher
@@ -262,7 +254,7 @@ fn run_with_registration<R: Send>(
     targets: Vec<WatchTarget>,
     rx: Arc<EventQueue>,
     unsettled_since: SystemTime,
-    watch_first: bool,
+    look_again: bool,
     register: impl FnOnce(Arc<EventQueue>, &[WatchTarget], &Arc<AtomicBool>) -> Option<R> + Send,
 ) {
     let stop = rx.stop_flag().clone();
@@ -273,8 +265,10 @@ fn run_with_registration<R: Send>(
             return;
         }
     };
-    // The guest is already booting: entries changed since `unsettled_since`
-    // are recorded as unknown, so the change that reaches them is reported.
+    // Walked once the watches are in place, while the guest boots: every
+    // change after that has its own event, so one walk suffices. Entries
+    // changed since `unsettled_since` are recorded as unknown, so the change
+    // that reaches them is reported.
     let roots = watched_roots(&targets);
     let baseline = |snapshot: &mut Snapshot| {
         #[cfg(test)]
@@ -287,12 +281,6 @@ fn run_with_registration<R: Send>(
         }
         true
     };
-    // Without whole-tree watches, prime before installing them, then look
-    // again once registration is complete (`retry_all`) to cover changes
-    // between the baseline and watch installation.
-    if !watch_first && !baseline(&mut snapshot) {
-        return;
-    }
 
     std::thread::scope(|scope| {
         let (installed, wait_installed) = mpsc::sync_channel(1);
@@ -307,7 +295,7 @@ fn run_with_registration<R: Send>(
                 let watcher = register(rx.clone(), targets, stop);
                 if watcher.is_some() {
                     failed.0.take();
-                    if !watch_first {
+                    if look_again {
                         rx.retry_all();
                     }
                     let _ = installed.send(());
@@ -326,9 +314,7 @@ fn run_with_registration<R: Send>(
         // registration thread exits after setup; its result owns the watcher
         // for the rest of this VM's lifetime.
         let _stop_on_exit = StopOnExit(Some(rx.clone()));
-        // With whole-tree watches, walk once they are in place: every change
-        // after that has its own event, so the walk needs no second pass.
-        if !watch_first || (wait_installed.recv().is_ok() && baseline(&mut snapshot)) {
+        if wait_installed.recv().is_ok() && baseline(&mut snapshot) {
             run_delivery(&socket_path, &targets, &stop, &rx, &mut snapshot);
         }
         drop(_stop_on_exit);
@@ -397,6 +383,9 @@ fn run_delivery(
         let Some(work) = rx.wait() else {
             return;
         };
+        // Before the work: a name the queue let go of (overflow, or folded
+        // into its directory) that is gone is reported from its own event.
+        let reconciled = deliver_removed(&mut client, socket_path, targets, stop, rx, snapshot);
         let changed = matches!(work, Work::Paths(_));
         let roots: Vec<PathBuf> = match work {
             Work::All => watched_roots(targets),
@@ -405,21 +394,23 @@ fn run_delivery(
                 .filter(|p| matching_target(p, targets).is_some())
                 .collect(),
         };
-        if roots.is_empty() {
-            continue;
-        }
-        let sink = Delivery {
-            client: &mut client,
-            socket_path,
-            targets,
-            stop,
-            batch: Vec::new(),
-        };
-        let reconciled = if changed {
-            snapshot.reconcile_changed(&roots, stop, sink)
-        } else {
-            snapshot.reconcile_sink(&roots, stop, sink)
-        };
+        let reconciled = reconciled.and_then(|()| {
+            if roots.is_empty() {
+                return Ok(());
+            }
+            let sink = Delivery {
+                client: &mut client,
+                socket_path,
+                targets,
+                stop,
+                batch: Vec::new(),
+            };
+            if changed {
+                snapshot.reconcile_changed(&roots, stop, sink)
+            } else {
+                snapshot.reconcile_sink(&roots, stop, sink)
+            }
+        });
         match reconciled {
             Ok(()) => last_error = None,
             Err(error) => {
@@ -441,6 +432,47 @@ fn run_delivery(
                     std::thread::sleep(CONNECT_RETRY_INTERVAL);
                 }
             }
+        }
+    }
+}
+
+/// Report every name the host said it removed that is still gone, whether or
+/// not the snapshot recorded it. Names a failed delivery did not report are
+/// put back.
+fn deliver_removed(
+    client: &mut AgentClient,
+    socket_path: &Path,
+    targets: &[WatchTarget],
+    stop: &AtomicBool,
+    rx: &EventQueue,
+    snapshot: &mut Snapshot,
+) -> Result<(), reconcile::Error> {
+    loop {
+        let names = rx.take_removed(REMOVED_BATCH);
+        if names.is_empty() {
+            return Ok(());
+        }
+        let gone: Vec<PathBuf> = names
+            .into_iter()
+            .filter(|path| {
+                matching_target(path, targets).is_some()
+                    && std::fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+            .collect();
+        if gone.is_empty() {
+            continue;
+        }
+        let sink = Delivery {
+            client,
+            socket_path,
+            targets,
+            stop,
+            batch: Vec::new(),
+        };
+        if let Err(error) = snapshot.reconcile_changed(&gone, stop, sink) {
+            rx.put_back(&gone);
+            return Err(error);
         }
     }
 }
@@ -745,13 +777,14 @@ mod tests {
         assert!(!translate_change(change(mount.join("b/notes.txt")), &targets).is_empty());
     }
 
-    /// Where the OS watches a whole tree at once, its watch is in place before
-    /// the guest boots and the walk, so a name deleted and a file edited
-    /// before the walk reaches them both reach the guest, with no second walk
-    /// of the tree (the walk is held to force that order).
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn with_whole_tree_watches_one_walk_misses_nothing() {
+    /// Start a watcher on a tree of old files with its walk held, change the
+    /// tree with `change` (the guest may already hold every name), release
+    /// the walk, and return what the guest is told once `done` holds.
+    #[cfg(unix)]
+    fn changes_during_the_walk(
+        change: impl FnOnce(&Path),
+        done: impl Fn(&[FsNotifyEvent]) -> bool,
+    ) -> (Vec<FsNotifyEvent>, usize) {
         use smolvm_protocol::{encode_message, AgentRequest, AgentResponse, Envelope};
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
@@ -776,10 +809,8 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "start waited for the walk"
         );
-        // The guest may hold both names; the walk has reached neither.
-        std::fs::write(source.join("edited"), b"after").unwrap();
-        std::fs::remove_file(source.join("deleted")).unwrap();
-        // Let the OS report both before the walk starts.
+        change(&source);
+        // Let the OS report the changes before the walk starts.
         std::thread::sleep(Duration::from_millis(500));
         drop(gate);
 
@@ -796,12 +827,8 @@ mod tests {
         peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let edited = "/run/smolvm/virtiofs/smolvm0/edited".to_string();
-        let deleted = "/run/smolvm/virtiofs/smolvm0/deleted".to_string();
         let mut seen = Vec::new();
-        while !(seen.iter().any(|e: &FsNotifyEvent| e.path == edited)
-            && seen.iter().any(|e: &FsNotifyEvent| e.path == deleted))
-        {
+        while !done(&seen) {
             let mut header = [0; 4];
             peer.read_exact(&mut header)
                 .unwrap_or_else(|_| panic!("missing events, got {seen:?}"));
@@ -815,18 +842,60 @@ mod tests {
             peer.write_all(&encode_message(&AgentResponse::Ok { data: None }).unwrap())
                 .unwrap();
         }
-        let deletion = seen.iter().find(|e| e.path == deleted).unwrap();
-        assert_ne!(deletion.mask & fsnotify_mask::FS_DELETE, 0);
+        let full_passes = watcher.queue.full_passes.load(Ordering::SeqCst);
+        drop(watcher);
+        (seen, full_passes)
+    }
+
+    #[cfg(unix)]
+    fn deleted(events: &[FsNotifyEvent]) -> bool {
+        events.iter().any(|e| {
+            e.path == "/run/smolvm/virtiofs/smolvm0/deleted"
+                && e.mask & fsnotify_mask::FS_DELETE != 0
+        })
+    }
+
+    /// The watches are in place before the guest boots and the walk, so a
+    /// name deleted and a file edited before the walk reaches them both reach
+    /// the guest, with no second walk of the tree.
+    #[cfg(unix)]
+    #[test]
+    fn one_walk_after_the_watches_misses_nothing() {
+        let edited = |events: &[FsNotifyEvent]| {
+            events
+                .iter()
+                .any(|e| e.path == "/run/smolvm/virtiofs/smolvm0/edited")
+        };
+        let (seen, full_passes) = changes_during_the_walk(
+            |source| {
+                std::fs::write(source.join("edited"), b"after").unwrap();
+                std::fs::remove_file(source.join("deleted")).unwrap();
+            },
+            |events| edited(events) && deleted(events),
+        );
         assert!(
             !seen.iter().any(|e| e.path.contains("/old-")),
             "unchanged files were reported: {seen:?}"
         );
-        assert_eq!(
-            watcher.queue.full_passes.load(Ordering::SeqCst),
-            0,
-            "the tree was walked a second time"
+        assert_eq!(full_passes, 0, "the tree was walked a second time");
+    }
+
+    /// More changes during the walk than the queue holds turn into a full
+    /// pass, which cannot know a name the walk never recorded; the deleted
+    /// name still reaches the guest from its own event.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_deleted_during_the_walk_reaches_the_guest_through_overflow() {
+        let (_, full_passes) = changes_during_the_walk(
+            |source| {
+                std::fs::remove_file(source.join("deleted")).unwrap();
+                for index in 0..600 {
+                    std::fs::write(source.join(format!("new-{index}")), b"new").unwrap();
+                }
+            },
+            deleted,
         );
-        drop(watcher);
+        assert!(full_passes > 0, "the queue never overflowed");
     }
 
     #[cfg(unix)]

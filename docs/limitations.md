@@ -12,8 +12,8 @@ Host directory mounts propagate host-side changes into guest inotify, so tools
 such as Vite, nodemon, and file-watch test runners reload without polling. A
 machine starts without waiting for the host to record the mounted tree; until
 it has, host changes reach the guest's watchers late rather than at once. For
-four million files that is about 8 seconds on macOS; on Linux and for packed
-machines it takes longer, since the host looks over the tree a second time. Set `SMOL_NO_HOT_RELOAD=1` in the
+four million files that is about 8 seconds on macOS; packed machines on macOS
+take longer, since the host looks over the tree a second time. Set `SMOL_NO_HOT_RELOAD=1` in the
 host process to disable recursive watching, and that walk, for a machine with an
 unusually large directory tree.
 
