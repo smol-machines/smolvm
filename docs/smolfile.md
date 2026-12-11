@@ -87,7 +87,9 @@ entrypoint = ["/app/run"]             # override entrypoint for the packed binar
 cmd = ["serve"]                       # override cmd for the packed binary
 oci_platform = "linux/amd64"          # target OCI platform
 
-# Health check (used by `machine monitor`)
+# Health check (used by `machine monitor`). Durations here and in [restart]
+# are whole seconds, minutes or hours ("30s", "5m", "2h") or bare seconds;
+# any other value is refused.
 [health]
 exec = ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]  # runs in the agent, which has no curl
 interval = "10s"
