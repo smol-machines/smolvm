@@ -393,34 +393,31 @@ impl ServeStartCmd {
             tracing::info!("per-VM systemd transient scopes enabled (lossless serve restart)");
             // VMs run in their own slice so they can never starve this API; on
             // big hosts a few CPUs are kept free of VMs altogether.
-            match smolvm::systemd_scope::configure_vm_slice() {
-                Ok(reserved) => tracing::info!(
-                    slice = smolvm::systemd_scope::VM_SLICE,
-                    reserved_cpus = reserved,
-                    "VM slice ready"
-                ),
-                Err(error) => {
-                    tracing::warn!(%error, "could not limit the VM slice's CPUs; VMs may use every CPU")
-                }
-            }
+            let cpus_limited = limit_vm_slice_cpus();
             // Host services keep a memory reserve no VM can take: an OOM then
             // kills a VM inside the slice instead of wedging the host.
-            if !cap_vm_slice_memory() {
+            let memory_capped = cap_vm_slice_memory();
+            if !(cpus_limited && memory_capped) {
                 // Asked while the host is still booting, systemd can take
                 // longer to answer than the call waits, and the slice then
-                // has no cap until the next serve start: asked again here
-                // until it has one.
-                std::thread::spawn(|| {
-                    for attempt in 1..=CAP_RETRIES {
-                        std::thread::sleep(CAP_RETRY_EVERY);
-                        if cap_vm_slice_memory() {
-                            tracing::info!(attempt, "VM slice memory cap set after a retry");
+                // has no limit until the next serve start: what was not set
+                // is asked for again here until it is.
+                std::thread::spawn(move || {
+                    let (mut cpus_limited, mut memory_capped) = (cpus_limited, memory_capped);
+                    for attempt in 1..=SLICE_RETRIES {
+                        std::thread::sleep(SLICE_RETRY_EVERY);
+                        cpus_limited = cpus_limited || limit_vm_slice_cpus();
+                        memory_capped = memory_capped || cap_vm_slice_memory();
+                        if cpus_limited && memory_capped {
+                            tracing::info!(attempt, "VM slice limits set after a retry");
                             return;
                         }
                     }
                     tracing::error!(
-                        attempts = CAP_RETRIES,
-                        "the VM slice has no memory cap; VMs may use all host memory until serve is restarted"
+                        attempts = SLICE_RETRIES,
+                        cpus_limited,
+                        memory_capped,
+                        "the VM slice is missing a limit; VMs may use every CPU or all host memory until serve is restarted"
                     );
                 });
             }
@@ -1389,12 +1386,32 @@ async fn shutdown_signal_or_internal(shutdown: tokio::sync::watch::Receiver<bool
     }
 }
 
-/// How often, and how many times, a VM slice memory cap that could not be set
-/// at start is asked for again: half an hour in all.
+/// How often, and how many times, a limit on the VM slice that could not be
+/// set at start is asked for again: half an hour in all.
 #[cfg(target_os = "linux")]
-const CAP_RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+const SLICE_RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(target_os = "linux")]
-const CAP_RETRIES: u32 = 60;
+const SLICE_RETRIES: u32 = 60;
+
+/// Keep the VM slice off the CPUs reserved for the host and say so in the
+/// log; `false` when it could not be set.
+#[cfg(target_os = "linux")]
+fn limit_vm_slice_cpus() -> bool {
+    match smolvm::systemd_scope::configure_vm_slice() {
+        Ok(reserved) => {
+            tracing::info!(
+                slice = smolvm::systemd_scope::VM_SLICE,
+                reserved_cpus = reserved,
+                "VM slice ready"
+            );
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not limit the VM slice's CPUs; VMs may use every CPU");
+            false
+        }
+    }
+}
 
 /// Cap the VM slice's memory and say in the log what it was set to; `false`
 /// when it could not be set.
