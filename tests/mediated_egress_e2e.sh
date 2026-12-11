@@ -30,6 +30,9 @@ cleanup() {
       curl -sS --max-time 3 -X DELETE "$base/$name" >/dev/null 2>&1 || true
     done
   fi
+  # The broker is a subshell whose listener is its child: killed alone it
+  # leaves that `nc` holding the caller's output open after a failure.
+  if [[ -n $broker_pid ]]; then pkill -P "$broker_pid" 2>/dev/null || true; fi
   for pid in "$direct_pid" "$broker_pid" "$server_pid"; do
     if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   done
@@ -115,11 +118,14 @@ broker_pid=$!
 
 expect 400 POST '' '{"name":"invalid-rule","egressRules":[{"transport":"tcp","cidr":"bad-cidr","action":"allow"}]}'
 expect 400 POST '' '{"name":"tsi-rule","networkBackend":"tsi","egressRules":[{"transport":"tcp","action":"deny"}]}'
+# A flow to the gateway is dialed as host loopback and is held to the policy
+# on that address too, so the direct relay needs a rule naming 127.0.0.1.
 expect 200 POST '' "{\"name\":\"source\",\"network\":true,\"allowedCidrs\":[\"1.1.1.1/32\"],\"egressRules\":[
   {\"transport\":\"tcp\",\"cidr\":\"1.1.1.1/32\",\"ports\":{\"start\":80,\"end\":80},\"action\":\"deny\"},
   {\"transport\":\"tcp\",\"cidr\":\"1.1.1.1/32\",\"ports\":{\"start\":443,\"end\":443},\"action\":\"redirect\"},
   {\"transport\":\"tcp\",\"cidr\":\"1.1.1.1/32\",\"ports\":{\"start\":8443,\"end\":8443},\"action\":\"allow\"},
   {\"transport\":\"tcp\",\"cidr\":\"100.96.0.1/32\",\"ports\":{\"start\":$direct_port,\"end\":$direct_port},\"action\":\"allow\"},
+  {\"transport\":\"tcp\",\"cidr\":\"127.0.0.1/32\",\"ports\":{\"start\":$direct_port,\"end\":$direct_port},\"action\":\"allow\"},
   {\"transport\":\"udp\",\"cidr\":\"1.1.1.1/32\",\"ports\":{\"start\":124,\"end\":124},\"action\":\"allow\"}] }"
 expect 400 POST '/source/start'
 expect 200 POST '/source/start?branchable=true' "{\"egressInterceptor\":{\"address\":\"127.0.0.1:$broker_port\",\"token\":\"$token\",\"mediated\":true}}"
