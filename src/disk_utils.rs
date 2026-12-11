@@ -1070,11 +1070,12 @@ pub fn qcow2_backing_entry(path: &Path) -> Option<(std::path::PathBuf, u64, usiz
 
 /// Rewrite a qcow2 image's backing file name in place.
 ///
-/// The new name must fit the stored one. A durable intent beside the image
-/// lets migration replay both the name and length after an interruption; the
-/// intent is removed only after the image is synced. Callers must serialize
-/// updates, as the migration lock does. The image's inode and sparse data stay
-/// in place, including any hard links to it.
+/// The new name must fit the stored one or the zero padding after it in the
+/// header cluster. A durable intent beside the image lets migration replay
+/// both the name and length after an interruption; the intent is removed only
+/// after the image is synced. Callers must serialize updates, as the migration
+/// lock does. The image's inode and sparse data stay in place, including any
+/// hard links to it.
 pub fn rewrite_qcow2_backing(path: &Path, new_backing: &str) -> Result<()> {
     backing_rewrite::rewrite(path, new_backing)
         .map_err(|e| Error::storage("rewrite qcow2 backing", e.to_string()))
@@ -1685,12 +1686,28 @@ mod tests {
     }
 
     #[test]
-    fn backing_rewrite_rejects_a_longer_name() {
+    fn backing_rewrite_grows_only_into_header_padding() {
         let dir = tempfile::tempdir().unwrap();
         let path = qcow2_with_backing(dir.path(), b"short");
-        let before = std::fs::read(&path).unwrap();
+        // No header layout to check the padding against.
+        let mut image = std::fs::read(&path).unwrap();
         assert!(rewrite_qcow2_backing(&path, "much-longer-name").is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), image);
+        // Version 3 with 64 KiB clusters: the name is followed by padding.
+        image[4..8].copy_from_slice(&3u32.to_be_bytes());
+        image[20..24].copy_from_slice(&16u32.to_be_bytes());
+        image[100..104].copy_from_slice(&104u32.to_be_bytes());
+        std::fs::write(&path, &image).unwrap();
+        rewrite_qcow2_backing(&path, "much-longer-name").unwrap();
+        assert_eq!(
+            qcow2_backing_entry(&path).unwrap().0,
+            Path::new("much-longer-name")
+        );
+        // A byte after the name that is not padding is never overwritten.
+        image[256 + b"short".len()] = 1;
+        std::fs::write(&path, &image).unwrap();
+        assert!(rewrite_qcow2_backing(&path, "much-longer-name").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), image);
     }
 
     #[test]

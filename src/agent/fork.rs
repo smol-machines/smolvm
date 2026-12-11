@@ -2121,7 +2121,7 @@ fn copy_formatted_marker(golden: &Path, clone: &Path) {
 /// later launch hands to it, so each must be a backing root attached: the
 /// chain is walked first (`owner` is the machine's uid) and a link to any
 /// file the walk did not admit is removed and refused.
-fn stage_relocated_qcow2_backings(
+pub(super) fn stage_relocated_qcow2_backings(
     source_top: &Path,
     relocated_top: &Path,
     owner: Option<u32>,

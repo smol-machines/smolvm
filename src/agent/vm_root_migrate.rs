@@ -12,8 +12,10 @@
 //! machine's storage overlay names a seed file that stays in the cache, so
 //! the move is also the moment to hard link that seed next to the overlay
 //! and point the header at the link, after which evicting the cache cannot
-//! break the machine. Rewrites only ever shrink the stored string (absolute
-//! to relative), so they fit in place and no other header structure moves.
+//! break the machine. A disk in another directory is named by its absolute
+//! path in the new root, as a new clone's is, so branching treats a moved
+//! chain like any other; the longer name grows into the header cluster's
+//! padding and no other header structure moves.
 //!
 //! The work is two phases so a crash at any point heals on the next run.
 //! The move phase renames directories (staging name plus rename when a copy
@@ -23,7 +25,7 @@
 //! recovers a kill between the two phases.
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::disk_utils::{
     qcow2_backing_entry, recover_qcow2_backing_rewrite, rewrite_qcow2_backing,
@@ -36,11 +38,11 @@ use crate::disk_utils::{
 const SCRATCH_DIRS: &[&str] = &["_restore-base", "checkpoint-unpack"];
 
 /// Move every stopped machine from `legacy` to `root` and make its disk
-/// chain location-independent. Best effort throughout: a machine that cannot
+/// chain follow it. Best effort throughout: a machine that cannot
 /// be moved (running, or a copy failed) is left in place for
 /// [`ensure_machine_migrated`] to pick up when it is next touched, and a
 /// backing path that cannot be rewritten is left pointing at its old
-/// absolute target, which still resolves until the legacy root is deleted.
+/// absolute target, which stops resolving once that target has moved.
 pub(crate) fn migrate_legacy_vm_root(legacy: &Path, root: &Path, seed_root: &Path) {
     // On Windows the cache and local data dirs are the same place, so there
     // is nothing to move and nothing below runs.
@@ -282,10 +284,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> crate::Result<()> {
     Ok(())
 }
 
-/// Rewrite every absolute qcow2 backing path inside `machine_dir` so the
-/// machine stops depending on where other directories live. Idempotent:
-/// relative backings are left alone, so running this over an already-fixed
-/// directory reads one header per disk and writes nothing.
+/// Point every qcow2 backing inside `machine_dir` that names the legacy root at
+/// the new one, and pin cache seeds beside their overlays. Idempotent: any
+/// other name is left alone, so running this over an already-fixed directory
+/// reads one header per disk and writes nothing.
 fn fix_backing_paths(machine_dir: &Path, legacy: &Path, root: &Path, seed_root: &Path) {
     let legacy_resolved = resolved(legacy);
     let seed_root_resolved = resolved(seed_root);
@@ -303,9 +305,9 @@ fn fix_backing_paths(machine_dir: &Path, legacy: &Path, root: &Path, seed_root: 
             if path.extension().is_none_or(|e| e != "qcow2") {
                 continue;
             }
-            // A stopped rewrite can leave a relative prefix with the tail of
-            // the old absolute name. Replay the intent before deciding that
-            // a relative backing is already fixed (or trusting its length).
+            // A stopped rewrite can leave the new name's prefix with the tail
+            // of the old one. Replay the intent before deciding that a
+            // backing is already fixed (or trusting its length).
             if let Err(error) = recover_qcow2_backing_rewrite(&path) {
                 tracing::warn!(disk = %path.display(), %error, "could not recover backing path rewrite");
                 continue;
@@ -319,13 +321,13 @@ fn fix_backing_paths(machine_dir: &Path, legacy: &Path, root: &Path, seed_root: 
             let overlay_dir = path.parent().unwrap_or(machine_dir);
             if let Some(rest) = strip_either(&backing, legacy, &legacy_resolved) {
                 // A machine disk, this one's own or a fork base's. The
-                // target dir moved with this migration, so point at its new
-                // home by a path relative to the overlay.
+                // target dir moved with this migration: name its new home.
                 let target = root.join(rest);
-                if let Some(rel) = relative_between(overlay_dir, &target, root) {
-                    if let Err(error) = rewrite_qcow2_backing(&path, &rel) {
-                        tracing::warn!(disk = %path.display(), %error, "could not rewrite backing path");
-                    }
+                let Some(target) = target.to_str() else {
+                    continue;
+                };
+                if let Err(error) = rewrite_qcow2_backing(&path, target) {
+                    tracing::warn!(disk = %path.display(), %error, "could not rewrite backing path");
                 }
             } else if !crate::process::vm_uid_drop_active()
                 && strip_either(&backing, seed_root, &seed_root_resolved).is_some()
@@ -416,33 +418,21 @@ fn strip_either<'a>(path: &'a Path, base: &Path, base_resolved: &Path) -> Option
         .ok()
 }
 
-/// `target` expressed relative to `from_dir`, both under `root`.
-/// `None` when either escapes `root` or the paths are not plain components.
-fn relative_between(from_dir: &Path, target: &Path, root: &Path) -> Option<String> {
-    let from = from_dir.strip_prefix(root).ok()?;
-    let to = target.strip_prefix(root).ok()?;
-    let ups = from
-        .components()
-        .filter(|c| matches!(c, Component::Normal(_)))
-        .count();
-    let mut rel = PathBuf::new();
-    for _ in 0..ups {
-        rel.push("..");
-    }
-    rel.push(to);
-    rel.to_str().map(str::to_string)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A version 3 header with 64 KiB clusters and no extensions, the backing
+    /// name followed by the cluster's zero padding.
     fn qcow2_with_backing(path: &Path, backing: &str) {
         let backing = backing.as_bytes();
         let mut image = vec![0u8; 512];
         image[..4].copy_from_slice(b"QFI\xfb");
+        image[4..8].copy_from_slice(&3u32.to_be_bytes());
         image[8..16].copy_from_slice(&256u64.to_be_bytes());
         image[16..20].copy_from_slice(&(backing.len() as u32).to_be_bytes());
+        image[20..24].copy_from_slice(&16u32.to_be_bytes());
+        image[100..104].copy_from_slice(&104u32.to_be_bytes());
         image[256..256 + backing.len()].copy_from_slice(backing);
         fs::write(path, &image).unwrap();
     }
@@ -452,11 +442,12 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupted_relative_rewrite_is_recovered_before_fixup_skips_it() {
+    fn an_interrupted_rewrite_is_recovered_before_fixup_skips_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let legacy = tmp.path().join("cache/vms");
-        let root = tmp.path().join("data/vms");
-        let seeds = tmp.path().join("cache/image-seeds");
+        // The Linux layout, so the name grows into the header's padding.
+        let legacy = tmp.path().join(".cache/smolvm/vms");
+        let root = tmp.path().join(".local/share/smolvm/vms");
+        let seeds = tmp.path().join(".cache/smolvm/image-seeds");
         let base = root.join("base");
         let clone = root.join("clone");
         fs::create_dir_all(&base).unwrap();
@@ -464,20 +455,58 @@ mod tests {
         fs::write(base.join("storage.qcow2"), b"base").unwrap();
         let disk = clone.join("storage.qcow2");
         qcow2_with_backing(&disk, legacy.join("base/storage.qcow2").to_str().unwrap());
-        let desired = "../base/storage.qcow2";
-        crate::disk_utils::interrupt_backing_rewrite_for_test(&disk, desired);
-        // The new prefix plus the old name's tail looks relative. The old
-        // fixup skipped it forever instead of repairing the broken chain.
+        let desired = base.join("storage.qcow2");
+        crate::disk_utils::interrupt_backing_rewrite_for_test(&disk, desired.to_str().unwrap());
+        // The new name plus the old name's tail is outside the legacy root.
+        // A fixup that read it first skipped it forever, the chain broken.
         let partial = backing_of(&disk);
-        assert!(partial.is_relative());
-        assert_ne!(partial, Path::new(desired));
+        assert!(!partial.starts_with(&legacy));
+        assert_ne!(partial, desired);
 
         migrate_legacy_vm_root(&legacy, &root, &seeds);
 
-        assert_eq!(backing_of(&disk), Path::new(desired));
-        assert!(clone.join(backing_of(&disk)).is_file());
+        assert_eq!(backing_of(&disk), desired);
+        assert!(backing_of(&disk).is_file());
         migrate_legacy_vm_root(&legacy, &root, &seeds);
-        assert_eq!(backing_of(&disk), Path::new(desired));
+        assert_eq!(backing_of(&disk), desired);
+    }
+
+    /// Branching a running machine moves its disk a directory down, which no
+    /// name that climbs out of the disk's own directory survives.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn migrated_chains_relocate_for_a_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The Linux layout, where every rewritten name grows.
+        let legacy = tmp.path().join(".cache/smolvm/vms");
+        let root = tmp.path().join(".local/share/smolvm/vms");
+        let seeds = tmp.path().join(".cache/smolvm/image-seeds");
+        // A branch source over its own disk, its clone, and a packed machine.
+        let chains = [
+            ("src", "src/storage.raw"),
+            ("c1", "src/storage.raw"),
+            ("v1", "_cow-bases/abc/storage-4096/base.raw"),
+        ];
+        for (machine, base) in chains {
+            fs::create_dir_all(legacy.join(base).parent().unwrap()).unwrap();
+            fs::write(legacy.join(base), b"base").unwrap();
+            fs::create_dir_all(legacy.join(machine)).unwrap();
+            let top = legacy.join(machine).join("storage.qcow2");
+            qcow2_with_backing(&top, legacy.join(base).to_str().unwrap());
+        }
+
+        migrate_legacy_vm_root(&legacy, &root, &seeds);
+
+        for (machine, _) in chains {
+            let top = root.join(machine).join("storage.qcow2");
+            let generation = root.join(machine).join("d/1");
+            fs::create_dir_all(&generation).unwrap();
+            let relocated = generation.join("storage.base.qcow2");
+            super::super::fork::stage_relocated_qcow2_backings(&top, &relocated, None).unwrap();
+            fs::rename(&top, &relocated).unwrap();
+            let backing = generation.join(backing_of(&relocated));
+            assert_eq!(fs::read(backing).unwrap(), b"base", "{machine}");
+        }
     }
 
     #[test]
@@ -502,7 +531,7 @@ mod tests {
         assert!(root.join("aaaa/d/3/storage.base.qcow2").exists());
         assert_eq!(
             backing_of(&root.join("bbbb/storage.qcow2")),
-            PathBuf::from("../aaaa/d/3/storage.base.qcow2")
+            root.join("aaaa/d/3/storage.base.qcow2")
         );
         assert!(!legacy.exists());
     }
@@ -528,7 +557,7 @@ mod tests {
 
         assert_eq!(
             backing_of(&root.join("bbbb/storage.qcow2")),
-            PathBuf::from("../aaaa/storage.raw")
+            root.join("aaaa/storage.raw")
         );
     }
 
@@ -581,7 +610,7 @@ mod tests {
 
         assert_eq!(
             backing_of(&root.join("bbbb/storage.qcow2")),
-            PathBuf::from("../aaaa/storage.raw")
+            root.join("aaaa/storage.raw")
         );
     }
 
@@ -722,13 +751,9 @@ mod tests {
 
         migrate_legacy_vm_root(&legacy, &root, &seeds);
 
-        let overlay = root.join("cccc/overlay.qcow2");
-        let backing = backing_of(&overlay);
-        assert!(backing.is_relative());
-        assert_eq!(
-            fs::read(overlay.parent().unwrap().join(&backing)).unwrap(),
-            b"base"
-        );
+        let backing = backing_of(&root.join("cccc/overlay.qcow2"));
+        assert_eq!(backing, root.join("_cow-bases/abc/overlay-4096"));
+        assert_eq!(fs::read(backing).unwrap(), b"base");
     }
 
     #[test]

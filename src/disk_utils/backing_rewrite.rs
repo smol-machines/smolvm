@@ -1,6 +1,6 @@
 //! Redo journal for the two writes that change a qcow2 backing name.
 //!
-//! A shorter name and its length cannot be published together in place. Keep
+//! A new name and its length cannot be published together in place. Keep
 //! the intended update durable until both writes are synced, so recovery never
 //! has to guess the old path from a partially overwritten name. The caller
 //! holds the migration lock; these operations are not concurrent writers.
@@ -43,7 +43,16 @@ fn rewrite_with(
 ) -> io::Result<()> {
     recover(path)?;
     let mut image = open_disk(path, true)?;
-    let (offset, capacity) = backing_header(&mut image)?;
+    let (offset, stored) = backing_header(&mut image)?;
+    // A longer name grows into the zero padding after it in the header
+    // cluster, where the checkpoint rebase's checks of the layout allow it.
+    let capacity = if backing.len() > stored as usize {
+        crate::portable_checkpoint::qcow2_backing_patches(&mut image, path, backing)
+            .map_err(|e| invalid(&e.to_string()))?;
+        backing.len() as u32
+    } else {
+        stored
+    };
     let intent = Intent {
         version: 1,
         file_id: file_id(&image)?,

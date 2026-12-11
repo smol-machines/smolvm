@@ -5548,7 +5548,7 @@ pub(crate) fn rewrite_qcow2_backing(path: &Path, backing: &str) -> Result<()> {
 /// The `(offset, bytes)` writes that make the qcow2 image in `file` name
 /// `backing` as its backing file. Only the header's backing name, its
 /// zero padding and its length field change.
-fn qcow2_backing_patches(
+pub(crate) fn qcow2_backing_patches(
     file: &mut std::fs::File,
     path: &Path,
     backing: &str,
