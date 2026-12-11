@@ -49,6 +49,12 @@ pub enum Change {
         path: PathBuf,
         directory: bool,
     },
+    /// A name the host reported changing is gone, and was gone before it was
+    /// ever recorded: removed while the first walk ran. Only the guest knows
+    /// whether it holds that name.
+    Vanished {
+        path: PathBuf,
+    },
 }
 
 pub trait Sink {
@@ -94,7 +100,18 @@ impl Snapshot {
         stop: &AtomicBool,
         emit: impl Sink,
     ) -> Result<(), Error> {
-        self.walk(roots, stop, emit, None)
+        self.walk(roots, stop, emit, None, false)
+    }
+
+    /// Reconcile paths the host reported changing. One that is gone without
+    /// ever having been recorded is reported as [`Change::Vanished`].
+    pub fn reconcile_changed(
+        &mut self,
+        paths: &[PathBuf],
+        stop: &AtomicBool,
+        emit: impl Sink,
+    ) -> Result<(), Error> {
+        self.walk(paths, stop, emit, None, true)
     }
 
     /// Record the tree without telling anyone, while the guest may already be
@@ -108,7 +125,13 @@ impl Snapshot {
         stop: &AtomicBool,
         unsettled_since: SystemTime,
     ) -> Result<(), Error> {
-        self.walk(roots, stop, Callback(|_| true), Some(unsettled_since))
+        self.walk(
+            roots,
+            stop,
+            Callback(|_| true),
+            Some(unsettled_since),
+            false,
+        )
     }
 
     fn walk(
@@ -117,6 +140,7 @@ impl Snapshot {
         stop: &AtomicBool,
         mut emit: impl Sink,
         unsettled_since: Option<SystemTime>,
+        report_vanished: bool,
     ) -> Result<(), Error> {
         let generation = self
             .generation
@@ -183,17 +207,28 @@ impl Snapshot {
                 *upper.last_mut().unwrap() += 1;
                 let mut deleted=tx.prepare("SELECT path,directory FROM entries WHERE seen<>?1 AND (path=?2 OR (path>=?3 AND path<?4)) ORDER BY length(path) DESC,path")?;
                 let mut rows = deleted.query(params![generation, key, prefix, upper])?;
+                let mut removed = false;
                 while let Some(row) = rows.next()? {
                     if stop.load(Ordering::SeqCst) {
                         return Err(Error::Cancelled);
                     }
                     let key: Vec<u8> = row.get(0)?;
+                    removed = true;
                     if !emit.emit(Change::Removed {
                         path: decode_path(key),
                         directory: row.get(1)?,
                     }) {
                         return Err(Error::Cancelled);
                     }
+                }
+                // Gone now, and nothing at or under it was ever recorded.
+                if report_vanished
+                    && !removed
+                    && std::fs::symlink_metadata(root)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    && !emit.emit(Change::Vanished { path: root.clone() })
+                {
+                    return Err(Error::Cancelled);
                 }
                 drop(rows);
                 drop(deleted);
@@ -331,6 +366,48 @@ fn decode_path(p: Vec<u8>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A changed name that was gone before any walk recorded it is reported
+    /// as vanished, so a guest that looked it up drops it; a recorded one that
+    /// is gone is an ordinary removal, and a full pass reports neither.
+    #[test]
+    fn a_name_removed_before_it_was_recorded_is_reported_as_vanished() {
+        let root = tempfile::tempdir().unwrap();
+        let known = root.path().join("known");
+        std::fs::write(&known, b"x").unwrap();
+        let stop = AtomicBool::new(false);
+        let mut snapshot = Snapshot::new().unwrap();
+        snapshot
+            .baseline(&[root.path().into()], &stop, SystemTime::now())
+            .unwrap();
+        std::fs::remove_file(&known).unwrap();
+        let never = root.path().join("never-recorded");
+        let mut reported = Vec::new();
+        snapshot
+            .reconcile_changed(
+                &[known.clone(), never.clone()],
+                &stop,
+                Callback(|c| {
+                    reported.push(c);
+                    true
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            reported,
+            vec![
+                Change::Removed {
+                    path: known,
+                    directory: false,
+                },
+                Change::Vanished { path: never },
+            ]
+        );
+        let gone = root.path().join("gone-mount");
+        snapshot
+            .reconcile(&[gone], &stop, |c| panic!("a full pass reported {c:?}"))
+            .unwrap();
+    }
 
     /// A baseline taken while the guest runs reports, on the next pass, what
     /// changed since the watcher started (it may have absorbed an edit), and

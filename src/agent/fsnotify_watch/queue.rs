@@ -20,6 +20,9 @@ pub(super) struct EventQueue {
     pending: Mutex<Pending>,
     changed: Condvar,
     stop: Arc<AtomicBool>,
+    /// Full passes handed out, for tests that a watch needs none.
+    #[cfg(test)]
+    pub full_passes: std::sync::atomic::AtomicUsize,
 }
 #[derive(Debug)]
 pub(super) enum Work {
@@ -32,6 +35,8 @@ impl EventQueue {
             pending: Mutex::new(Pending::default()),
             changed: Condvar::new(),
             stop,
+            #[cfg(test)]
+            full_passes: Default::default(),
         }
     }
     pub fn push(&self, event: notify::Result<Event>) {
@@ -99,6 +104,8 @@ impl EventQueue {
             }
             if pending.all {
                 pending.all = false;
+                #[cfg(test)]
+                self.full_passes.fetch_add(1, Ordering::SeqCst);
                 return Some(Work::All);
             }
             if !pending.paths.is_empty() {
