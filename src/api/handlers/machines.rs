@@ -7566,18 +7566,23 @@ pub async fn publish_cache_disk(
     let base = req.base.clone();
     let flattening = progress.clone();
     let flatten_started = std::time::Instant::now();
-    let staged = tokio::task::spawn_blocking(move || -> Result<StagedBase, ApiError> {
-        let _guard = guard;
-        // A machine that never started has no layer yet: its cache is the base.
-        let top = if layer.exists() {
-            layer
-        } else {
-            cache.base.clone()
-        };
-        flatten_staged(&top, &flatten_dir, &base, &flattening)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("task error: {e}")))??;
+    let (staged, written) =
+        tokio::task::spawn_blocking(move || -> Result<(StagedBase, Written), ApiError> {
+            let _guard = guard;
+            // A machine that never started has no layer yet: its cache is the base.
+            let top = if layer.exists() {
+                layer
+            } else {
+                cache.base.clone()
+            };
+            let written = Written::over(&top, &cache.base);
+            Ok((
+                flatten_staged(&top, &flatten_dir, &base, &flattening)?,
+                written,
+            ))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("task error: {e}")))??;
     let flatten_elapsed = flatten_started.elapsed();
 
     // The hash reads the staged copy alongside the upload instead of before it,
@@ -7629,6 +7634,9 @@ pub async fn publish_cache_disk(
         flatten_ms = flatten_elapsed.as_millis() as u64,
         hash_and_upload_ms = transfer_elapsed.as_millis() as u64,
         install_ms = install_started.elapsed().as_millis() as u64,
+        parent = %written.parent,
+        written_bytes = written.bytes,
+        written_ranges = written.ranges,
         "published cache disk"
     );
     crate::api::cache_base_budget::make_room(&state).await;
@@ -8004,6 +8012,55 @@ impl StagedBase {
 impl Drop for StagedBase {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// What a machine wrote over the cache base it started from, for the publish's
+/// log line: the base's file name, and the bytes and ranges its layers define
+/// over it. Each version is published and fetched as a whole image, 100 to
+/// 150 GB for one customer every few minutes, while consecutive versions grew
+/// by about 5 GB (2026-12-11); this says what a node that holds the parent
+/// would need sent instead: an upper bound, in whole 64 KiB clusters, a
+/// cluster rewritten with the same contents included. `None` where it could
+/// not be read, which is logged and never fails a publish.
+struct Written {
+    parent: String,
+    bytes: Option<u64>,
+    ranges: Option<usize>,
+}
+
+impl Written {
+    fn over(top: &std::path::Path, base: &std::path::Path) -> Self {
+        let parent = base
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let ranges = match crate::agent::fork::defined_above(top, base) {
+            Ok(ranges) => Some(ranges),
+            Err(error) => {
+                // Said, so a publish whose line carries no figure explains itself.
+                tracing::warn!(
+                    top = %top.display(),
+                    base = %base.display(),
+                    %error,
+                    "could not read what the machine wrote over its cache base"
+                );
+                None
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let ranges: Option<Vec<(u64, u64)>> = {
+            let _ = top;
+            None
+        };
+        Self {
+            parent,
+            bytes: ranges
+                .as_ref()
+                .map(|ranges| ranges.iter().map(|(start, end)| end - start).sum()),
+            ranges: ranges.map(|ranges| ranges.len()),
+        }
     }
 }
 
