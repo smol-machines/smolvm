@@ -90,6 +90,39 @@ fn busctl_bounded(mut cmd: Command, timeout: Duration) -> Result<Output> {
 /// the slice on demand the first time a scope names it.
 pub const VM_SLICE: &str = "smolvm.slice";
 
+/// Whether the VM slice has the limits a serve gives it at start, as serve's
+/// `/health` says it: without its memory cap the VMs can take all the host's
+/// memory (the host OOMs of 2026-11-09 are what the cap is for), and until
+/// this was reported the only sign was a line in the node's journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct VmSliceLimits {
+    /// VMs are kept off the CPUs reserved for the host.
+    pub cpus: bool,
+    /// VMs cannot take the memory reserved for the host.
+    pub memory: bool,
+    /// One that is not set is still being asked for (systemd did not answer
+    /// at start, which happens while a host boots). `false` with one not set:
+    /// given up, and it stays unset until serve is restarted.
+    pub retrying: bool,
+}
+
+static VM_SLICE_LIMITS: std::sync::Mutex<Option<VmSliceLimits>> = std::sync::Mutex::new(None);
+
+/// Record what the VM slice has, for [`vm_slice_limits`].
+pub fn note_vm_slice_limits(limits: VmSliceLimits) {
+    *VM_SLICE_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(limits);
+}
+
+/// What the VM slice has; `None` where serve keeps no VM slice (no systemd,
+/// or not started as a server).
+pub fn vm_slice_limits() -> Option<VmSliceLimits> {
+    *VM_SLICE_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Share of the [`VM_SLICE`] memory limit that page cache is kept below by
 /// proactive reclaim. Cache above this line counts as free headroom for
 /// branch admission; cache below it does not, because the kernel enforces the

@@ -1049,6 +1049,11 @@ pub struct HealthResponse {
     /// the engine under it is upgraded to this one.
     #[schema(example = "1.35.0")]
     pub branch_source_floor: &'static str,
+    /// Whether the slice the VMs run in has its CPU and memory limits; absent
+    /// where this server keeps no such slice. A node whose slice has no
+    /// memory cap can lose the whole host to its VMs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vm_slice_limits: Option<crate::systemd_scope::VmSliceLimits>,
 }
 
 /// Machine counts for health response.

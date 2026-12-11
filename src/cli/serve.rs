@@ -397,6 +397,18 @@ impl ServeStartCmd {
             // Host services keep a memory reserve no VM can take: an OOM then
             // kills a VM inside the slice instead of wedging the host.
             let memory_capped = cap_vm_slice_memory();
+            let note = |cpus, memory, retrying| {
+                smolvm::systemd_scope::note_vm_slice_limits(smolvm::systemd_scope::VmSliceLimits {
+                    cpus,
+                    memory,
+                    retrying,
+                })
+            };
+            note(
+                cpus_limited,
+                memory_capped,
+                !(cpus_limited && memory_capped),
+            );
             if !(cpus_limited && memory_capped) {
                 // Asked while the host is still booting, systemd can take
                 // longer to answer than the call waits, and the slice then
@@ -408,11 +420,17 @@ impl ServeStartCmd {
                         std::thread::sleep(SLICE_RETRY_EVERY);
                         cpus_limited = cpus_limited || limit_vm_slice_cpus();
                         memory_capped = memory_capped || cap_vm_slice_memory();
+                        note(
+                            cpus_limited,
+                            memory_capped,
+                            !(cpus_limited && memory_capped),
+                        );
                         if cpus_limited && memory_capped {
                             tracing::info!(attempt, "VM slice limits set after a retry");
                             return;
                         }
                     }
+                    note(cpus_limited, memory_capped, false);
                     tracing::error!(
                         attempts = SLICE_RETRIES,
                         cpus_limited,

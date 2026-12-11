@@ -6888,6 +6888,17 @@
             "type": "string",
             "description": "Server version.",
             "example": "0.5.2"
+          },
+          "vm_slice_limits": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VmSliceLimits",
+                "description": "Whether the slice the VMs run in has its CPU and memory limits; absent\nwhere this server keeps no such slice. A node whose slice has no\nmemory cap can lose the whole host to its VMs."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -9593,6 +9604,29 @@
           }
         },
         "additionalProperties": false
+      },
+      "VmSliceLimits": {
+        "type": "object",
+        "description": "Whether the VM slice has the limits a serve gives it at start, as serve's\n`/health` says it: without its memory cap the VMs can take all the host's\nmemory (the host OOMs of 2026-11-09 are what the cap is for), and until\nthis was reported the only sign was a line in the node's journal.",
+        "required": [
+          "cpus",
+          "memory",
+          "retrying"
+        ],
+        "properties": {
+          "cpus": {
+            "type": "boolean",
+            "description": "VMs are kept off the CPUs reserved for the host."
+          },
+          "memory": {
+            "type": "boolean",
+            "description": "VMs cannot take the memory reserved for the host."
+          },
+          "retrying": {
+            "type": "boolean",
+            "description": "One that is not set is still being asked for (systemd did not answer\nat start, which happens while a host boots). `false` with one not set:\ngiven up, and it stays unset until serve is restarted."
+          }
+        }
       }
     }
   },
