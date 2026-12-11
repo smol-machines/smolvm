@@ -298,5 +298,7 @@ mod tests {
         assert!(parse_size_bytes("0").is_err());
         assert!(parse_size_bytes("abc").is_err());
         assert!(parse_size_bytes("10X").is_err());
+        assert!(parse_size_bytes("99999999999999T").is_err());
+        assert!(parse_size_bytes("18446744073709551616").is_err());
     }
 }
