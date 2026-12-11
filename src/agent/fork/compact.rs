@@ -538,6 +538,42 @@ fn flatten_standalone_file(top: &Path, out: &Path, copied: &dyn Fn()) -> Result<
     result.map(|()| file)
 }
 
+/// The guest ranges the layers of `top` above `base` define, merged and in
+/// order: what a machine wrote over the base it started from, an explicit zero
+/// or a discard included, since those hide the base's data as much as new data
+/// does. Empty when `top` is `base` itself (a machine that never started).
+///
+/// A cache disk's next version is its base plus these ranges, so their total
+/// is what a node that already holds the base would have to be sent, where
+/// today it is sent the whole flattened image.
+pub(crate) fn defined_above(top: &Path, base: &Path) -> Result<Vec<(u64, u64)>> {
+    let base = base
+        .canonicalize()
+        .map_err(|e| compact_err(&format!("resolve {}", base.display()), e))?;
+    let layers = chain_formats(top, None)?;
+    let size = open_readonly(top, true)?.size();
+    let mut ranges = Vec::new();
+    for (layer, format) in &layers {
+        if *layer == base {
+            return Ok(coalesce(ranges));
+        }
+        match format {
+            DiskFormat::Qcow2 => defined_ranges(layer, size, &mut ranges)?,
+            // A raw layer ends a chain, so one above the base means the base
+            // is not in this chain at all.
+            DiskFormat::Raw => break,
+        }
+    }
+    Err(compact_err(
+        "layers above the base",
+        format!(
+            "{} is not in the chain of {}",
+            base.display(),
+            top.display()
+        ),
+    ))
+}
+
 /// Read `ranges` of `top`'s chain in [`COPY_CHUNK`] chunks with
 /// [`FLATTEN_READERS`] threads, each over its own contiguous share, and hand
 /// every chunk to `sink` on the calling thread, in no particular order:
@@ -1979,6 +2015,56 @@ mod tests {
         let failed = dir.path().join("missing.qcow2");
         assert!(flatten_standalone(&dir.path().join("absent.qcow2"), &failed, &|| {}).is_err());
         assert!(!failed.exists(), "a failed flatten leaves nothing behind");
+    }
+
+    /// What a machine wrote over the base it started from is every range its
+    /// layers define, a zeroed or discarded cluster as much as a written one:
+    /// left out, the base's old data would show through in a version built
+    /// from the base and these ranges.
+    #[test]
+    fn the_ranges_above_a_base_include_zeroed_clusters_and_every_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        // A self-contained base, as a published cache disk version is.
+        let base = dir.path().join("base.qcow2");
+        drop(create_image(&base, SIZE, None).unwrap());
+        let access = writable(&base);
+        access.write(&vec![0x11; SIZE as usize][..], 0).unwrap();
+        access.flush().unwrap();
+        drop(access);
+        let base = base.canonicalize().unwrap();
+        assert_eq!(defined_above(&base, &base).unwrap(), vec![]);
+
+        // The machine's layer: new data in one cluster, a zeroed one elsewhere.
+        let first = dir.path().join("first.qcow2");
+        create_overlay(&first, SIZE, &base).unwrap();
+        let access = writable(&first);
+        access.write(&[0xAA; 4096][..], 2 * CLUSTER + 512).unwrap();
+        access.write_zeroes(5 * CLUSTER, CLUSTER).unwrap();
+        access.flush().unwrap();
+        drop(access);
+        let first = first.canonicalize().unwrap();
+        assert_eq!(
+            defined_above(&first, &base).unwrap(),
+            vec![(2 * CLUSTER, 3 * CLUSTER), (5 * CLUSTER, 6 * CLUSTER)]
+        );
+
+        // A second layer over the first, as a branched machine has: its
+        // ranges count too, and one next to an earlier range joins it.
+        let second = dir.path().join("second.qcow2");
+        create_overlay(&second, SIZE, &first).unwrap();
+        let access = writable(&second);
+        access.write(&[0xBB; 4096][..], 3 * CLUSTER).unwrap();
+        access.flush().unwrap();
+        drop(access);
+        assert_eq!(
+            defined_above(&second, &base).unwrap(),
+            vec![(2 * CLUSTER, 4 * CLUSTER), (5 * CLUSTER, 6 * CLUSTER)]
+        );
+
+        // A base that is not under the layer is an error, not an empty answer.
+        let other = dir.path().join("other.qcow2");
+        drop(create_image(&other, SIZE, None).unwrap());
+        assert!(defined_above(&second, &other).is_err());
     }
 
     #[test]
