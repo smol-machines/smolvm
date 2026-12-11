@@ -1983,8 +1983,8 @@ pub fn network_registry_dir(network: &str) -> PathBuf {
 }
 
 /// Per-node registry for the collision-free per-VM uid allocator
-/// (`<cache_dir>/smolvm/uids/`), a sibling of the VM data dirs. Root-managed; the
-/// dropped VMMs never touch it. See `process::allocate_vm_uid`.
+/// (`<cache_dir>/smolvm/uids/`), where every version allocates from it.
+/// Root-managed; the dropped VMMs never touch it. See `process::allocate_vm_uid`.
 pub fn vm_uid_registry_dir() -> PathBuf {
     cache_root().join("uids")
 }

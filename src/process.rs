@@ -2106,18 +2106,13 @@ fn allocate_vm_uid_unless(
     // whose data dir is gone is STALE — a delete path that didn't free it, or a
     // crash — so reclaim it. This makes the registry self-healing across every
     // delete path (no leak even if some path forgets to call `free_vm_uid`). The
-    // VM data dirs are the registry's sibling (`<…>/smolvm/uids` ⇄ `…/vms`); a
-    // marker only exists after its VM's data dir was created, so "marker present
-    // but data dir absent" reliably means deleted, never mid-boot.
-    let vms_dir = registry_dir.parent().map(|p| p.join("vms"));
+    // data dirs are found by [`uid_marker_machine`]; a marker only exists after
+    // its VM's data dir was created, so "marker present but data dir absent"
+    // reliably means deleted, never mid-boot.
     for uid in VM_UID_BASE..VM_UID_BASE.saturating_add(VM_UID_SPAN) {
         let marker = registry_dir.join(uid.to_string());
         if let Some(key) = uid_marker_key(registry_dir, uid) {
-            let live = vms_dir
-                .as_ref()
-                .map(|v| v.join(&key).exists())
-                .unwrap_or(true);
-            if live {
+            if uid_marker_machine(registry_dir, key_dir, &key).is_some() {
                 continue; // held by a live VM
             }
             let _ = std::fs::remove_file(&marker); // stale → reclaim below
@@ -2230,23 +2225,26 @@ fn shared_uid_owner_dir(
             "shared VM UID registry contains an invalid owner key",
         ));
     }
-    let owner = registry_dir
-        .parent()
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "UID registry has no parent",
-            )
-        })?
-        .join("vms")
-        .join(key);
-    if !owner.is_dir() {
-        return Err(std::io::Error::new(
+    uid_marker_machine(registry_dir, directory, &key).ok_or_else(|| {
+        std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("registered owner of shared VM UID {uid} no longer exists"),
-        ));
-    }
-    Ok(owner)
+        )
+    })
+}
+
+/// The machine directory a uid marker's key names: beside `machine`, or in the
+/// legacy root beside the registry, which stays in the cache while the machines
+/// move to the data directory and keeps a machine the move skipped while it ran.
+#[cfg(target_os = "linux")]
+fn uid_marker_machine(
+    registry_dir: &std::path::Path,
+    machine: &std::path::Path,
+    key: &str,
+) -> Option<std::path::PathBuf> {
+    let beside = machine.parent().map(|dir| dir.join(key));
+    let legacy = registry_dir.parent().map(|dir| dir.join("vms").join(key));
+    beside.into_iter().chain(legacy).find(|dir| dir.is_dir())
 }
 
 /// The directory whose name keys a VM's uid allocation. A live-fork snapshot
@@ -6990,16 +6988,15 @@ mod tests {
         );
     }
 
-    /// `(base, registry, vms)` laid out as production: `<base>/smolvm/{uids,vms}`,
-    /// so the allocator's `registry.parent()/vms` resolves to `vms`. A VM's data
-    /// dir is `vms/<vm_key>`.
+    /// `(base, registry, vms)` laid out as production: the registry in the cache
+    /// and the machines in the data directory. A VM's data dir is `vms/<vm_key>`.
     #[cfg(target_os = "linux")]
     fn tmp_uid_dirs(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
         let base =
             std::env::temp_dir().join(format!("smolvm-uidtest-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let reg = base.join("smolvm").join("uids");
-        let vms = base.join("smolvm").join("vms");
+        let reg = base.join("cache/smolvm/uids");
+        let vms = base.join("data/smolvm/vms");
         std::fs::create_dir_all(&reg).unwrap();
         std::fs::create_dir_all(&vms).unwrap();
         (base, reg, vms)
@@ -7056,12 +7053,20 @@ mod tests {
         let b = vms.join("bbbb");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
+        // A machine the move skipped while it ran, still in the legacy root
+        // beside the registry, holding the uid an older version gave it.
+        std::fs::create_dir_all(reg.parent().unwrap().join("vms").join("old")).unwrap();
+        std::fs::write(reg.join(VM_UID_BASE.to_string()), "old").unwrap();
 
         let ua = allocate_vm_uid(&reg, &a, "aaaa").unwrap();
         let ub = allocate_vm_uid(&reg, &b, "bbbb").unwrap();
         // In range, distinct (collision-free), and stable on re-allocation.
         assert!((VM_UID_BASE..VM_UID_BASE + VM_UID_SPAN).contains(&ua));
         assert_ne!(ua, ub, "distinct VMs must get distinct uids");
+        assert!(
+            ![ua, ub].contains(&VM_UID_BASE),
+            "the legacy machine keeps its uid"
+        );
         assert_eq!(
             ua,
             allocate_vm_uid(&reg, &a, "aaaa").unwrap(),
