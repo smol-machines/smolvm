@@ -1,5 +1,6 @@
 //! Disk-backed metadata for replaying host changes after notification loss.
 //! Only acknowledged changes advance the snapshot; memory does not grow with a burst.
+use super::scan::Found;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     ffi::OsString,
@@ -127,81 +128,45 @@ impl Snapshot {
             let mut previous =
                 tx.prepare_cached("SELECT stamp,directory FROM entries WHERE path=?1")?;
             let mut update=tx.prepare_cached("INSERT INTO entries(path,stamp,directory,seen) VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,directory=excluded.directory,seen=excluded.seen")?;
-            for root in roots {
-                let mut pending = Some(root.clone());
-                let mut directories: Vec<(PathBuf, std::fs::ReadDir)> = Vec::new();
-                loop {
-                    if stop.load(Ordering::SeqCst) {
-                        return Err(Error::Cancelled);
-                    }
-                    let path = if let Some(path) = pending.take() {
-                        path
-                    } else {
-                        let Some(dir) = directories.last_mut() else {
-                            break;
-                        };
-                        match dir.1.next() {
-                            Some(Ok(entry)) => entry.path(),
-                            Some(Err(error)) => {
-                                preserve_scope(&tx, &dir.0, generation)?;
-                                incomplete.get_or_insert(error);
-                                directories.pop();
-                                continue;
-                            }
-                            None => {
-                                directories.pop();
-                                continue;
-                            }
-                        }
-                    };
-                    let metadata = match std::fs::symlink_metadata(&path) {
-                        Ok(m) => m,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        Err(e) => {
-                            preserve_scope(&tx, &path, generation)?;
-                            incomplete.get_or_insert(e);
-                            continue;
-                        }
-                    };
-                    let key = encode_path(&path);
-                    // An empty stamp matches no real one (those are never empty).
-                    let stamp = match unsettled_since {
-                        Some(since) if changed_at(&metadata).is_none_or(|at| at >= since) => {
-                            Vec::new()
-                        }
-                        _ => stamp(&metadata),
-                    };
-                    let directory = metadata.is_dir();
-                    let old: Option<(Vec<u8>, bool)> = previous
-                        .query_row([&key], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?;
-                    let changed = old.as_ref().is_none_or(|(old_stamp, old_dir)| {
-                        old_stamp != &stamp || *old_dir != directory
-                    });
-                    if changed
-                        && !emit.emit(Change::Present {
-                            path: path.clone(),
-                            created: old.is_none(),
-                            directory,
-                        })
-                    {
-                        return Err(Error::Cancelled);
-                    }
-                    update.execute(params![key, stamp, directory, generation])?;
-                    if directory {
-                        // No ignored names or depth/mtime cap: a recovery pass
-                        // must include files old enough to have left a window.
-                        match std::fs::read_dir(&path) {
-                            Ok(dir) => directories.push((path.clone(), dir)),
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            Err(e) => {
-                                preserve_scope(&tx, &path, generation)?;
-                                incomplete.get_or_insert(e);
-                            }
-                        }
-                    }
+            // No ignored names or depth/mtime cap: a recovery pass must include
+            // files old enough to have left a window.
+            super::scan::walk(roots, stop, |found| {
+                if stop.load(Ordering::SeqCst) {
+                    return Err(Error::Cancelled);
                 }
-            }
+                let (path, metadata) = match found {
+                    Found::Entry { path, metadata } => (path, metadata),
+                    Found::Unreadable { path, error } => {
+                        preserve_scope(&tx, &path, generation)?;
+                        incomplete.get_or_insert(error);
+                        return Ok(());
+                    }
+                };
+                let key = encode_path(&path);
+                // An empty stamp matches no real one (those are never empty).
+                let stamp = match unsettled_since {
+                    Some(since) if changed_at(&metadata).is_none_or(|at| at >= since) => Vec::new(),
+                    _ => stamp(&metadata),
+                };
+                let directory = metadata.is_dir();
+                let old: Option<(Vec<u8>, bool)> = previous
+                    .query_row([&key], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                let changed = old.as_ref().is_none_or(|(old_stamp, old_dir)| {
+                    old_stamp != &stamp || *old_dir != directory
+                });
+                if changed
+                    && !emit.emit(Change::Present {
+                        path,
+                        created: old.is_none(),
+                        directory,
+                    })
+                {
+                    return Err(Error::Cancelled);
+                }
+                update.execute(params![key, stamp, directory, generation])?;
+                Ok(())
+            })?;
             // Previous names are necessary to report deletion; scanning only
             // the present tree cannot reconstruct them. Stream rather than
             // collecting the result set in memory. Descendants precede parents.
