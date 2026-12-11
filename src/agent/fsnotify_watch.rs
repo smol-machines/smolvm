@@ -404,6 +404,7 @@ fn run_delivery(
                 targets,
                 stop,
                 batch: Vec::new(),
+                recheck: !changed,
             };
             if changed {
                 snapshot.reconcile_changed(&roots, stop, sink)
@@ -469,6 +470,7 @@ fn deliver_removed(
             targets,
             stop,
             batch: Vec::new(),
+            recheck: false,
         };
         if let Err(error) = snapshot.reconcile_changed(&gone, stop, sink) {
             rx.put_back(&gone);
@@ -483,6 +485,9 @@ struct Delivery<'a> {
     targets: &'a [WatchTarget],
     stop: &'a AtomicBool,
     batch: Vec<FsNotifyEvent>,
+    /// A pass over whole trees: a directory found changed may have lost
+    /// names that no event reported, so the guest checks what it holds there.
+    recheck: bool,
 }
 impl Delivery<'_> {
     fn flush(&mut self) -> bool {
@@ -497,7 +502,19 @@ impl Delivery<'_> {
 }
 impl Sink for Delivery<'_> {
     fn emit(&mut self, change: Change) -> bool {
-        for event in translate_change(change, self.targets) {
+        let recheck = self.recheck
+            && matches!(
+                change,
+                Change::Present {
+                    created: false,
+                    directory: true,
+                    ..
+                }
+            );
+        for mut event in translate_change(change, self.targets) {
+            if recheck {
+                event.mask |= fsnotify_mask::SMOLVM_RECHECK;
+            }
             self.batch.push(event);
             if self.batch.len() == MAX_BATCH_EVENTS && !self.flush() {
                 return false;
@@ -877,25 +894,45 @@ mod tests {
             !seen.iter().any(|e| e.path.contains("/old-")),
             "unchanged files were reported: {seen:?}"
         );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| e.mask & fsnotify_mask::SMOLVM_RECHECK != 0),
+            "named events need no recheck: {seen:?}"
+        );
         assert_eq!(full_passes, 0, "the tree was walked a second time");
     }
 
     /// More changes during the walk than the queue holds turn into a full
     /// pass, which cannot know a name the walk never recorded; the deleted
-    /// name still reaches the guest from its own event.
+    /// name still reaches the guest from its own event, and the changed
+    /// directory asks the guest to check the names it holds, which covers a
+    /// name whose own event the host's OS lost.
     #[cfg(unix)]
     #[test]
     fn a_name_deleted_during_the_walk_reaches_the_guest_through_overflow() {
-        let (_, full_passes) = changes_during_the_walk(
+        let rechecked = |events: &[FsNotifyEvent]| {
+            events.iter().any(|e| {
+                e.path == "/run/smolvm/virtiofs/smolvm0"
+                    && e.mask & fsnotify_mask::SMOLVM_RECHECK != 0
+            })
+        };
+        let (seen, full_passes) = changes_during_the_walk(
             |source| {
                 std::fs::remove_file(source.join("deleted")).unwrap();
                 for index in 0..600 {
                     std::fs::write(source.join(format!("new-{index}")), b"new").unwrap();
                 }
             },
-            deleted,
+            |events| deleted(events) && rechecked(events),
         );
         assert!(full_passes > 0, "the queue never overflowed");
+        assert!(
+            !seen
+                .iter()
+                .any(|e| e.path.contains("/new-") && e.mask & fsnotify_mask::SMOLVM_RECHECK != 0),
+            "only directories are rechecked: {seen:?}"
+        );
     }
 
     #[cfg(unix)]
