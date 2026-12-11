@@ -3357,8 +3357,42 @@ mod tests {
             super::machine_copy_path("vm:/workspace/a:b"),
             Some(("vm", "/workspace/a:b"))
         );
-        for path in ["./a:b", "/tmp/a:b", "folder/file:name", "plain-file"] {
+        for path in [
+            "./a:b",
+            "/tmp/a:b",
+            "folder/file:name",
+            "plain-file",
+            ":/workspace/file",
+            "vm:",
+            ":",
+        ] {
             assert_eq!(super::machine_copy_path(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn resolve_copy_endpoints_rejects_two_remote_paths_and_empty_parts() {
+        assert_eq!(
+            super::resolve_copy_endpoints("vm1:/a", "./out").unwrap(),
+            ("vm1".into(), "/a".into(), "./out".into(), false)
+        );
+        assert_eq!(
+            super::resolve_copy_endpoints("./in", "vm2:/b").unwrap(),
+            ("vm2".into(), "/b".into(), "./in".into(), true)
+        );
+
+        let both_err = super::resolve_copy_endpoints("vm1:/a", "vm2:/b").unwrap_err();
+        assert!(
+            both_err.to_string().contains("two machines"),
+            "unexpected error: {both_err}"
+        );
+
+        for (src, dst) in [(":/a", "./out"), ("./in", "vm1:"), ("./a", "./b")] {
+            let err = super::resolve_copy_endpoints(src, dst).unwrap_err();
+            assert!(
+                err.to_string().contains("machine:path"),
+                "unexpected error for ({src}, {dst}): {err}"
+            );
         }
     }
 
@@ -9577,28 +9611,36 @@ fn machine_copy_path(value: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (name, path) = value.split_once(':')?;
-    if name.contains(['/', '\\']) {
+    if name.is_empty() || path.is_empty() || name.contains(['/', '\\']) {
         return None;
     }
     Some((name, path))
+}
+
+fn resolve_copy_endpoints(src: &str, dst: &str) -> smolvm::Result<(String, String, String, bool)> {
+    match (machine_copy_path(src), machine_copy_path(dst)) {
+        (Some(_), Some(_)) => Err(smolvm::Error::config(
+            "cp",
+            "cannot copy directly between two machines; one of SRC or DST must be a local path",
+        )),
+        (Some((name, path)), None) => {
+            Ok((name.to_string(), path.to_string(), dst.to_string(), false))
+        }
+        (None, Some((name, path))) => {
+            Ok((name.to_string(), path.to_string(), src.to_string(), true))
+        }
+        (None, None) => Err(smolvm::Error::config(
+            "cp",
+            "one of SRC or DST must use machine:path syntax (e.g., myvm:/workspace/file)",
+        )),
+    }
 }
 
 impl CpCmd {
     pub fn run(self) -> smolvm::Result<()> {
         // Parse src/dst to determine direction
         let (machine_name, guest_path, local_path, is_upload) =
-            if let Some((name, path)) = machine_copy_path(&self.src) {
-                // Download: machine:path -> local
-                (name.to_string(), path.to_string(), self.dst.clone(), false)
-            } else if let Some((name, path)) = machine_copy_path(&self.dst) {
-                // Upload: local -> machine:path
-                (name.to_string(), path.to_string(), self.src.clone(), true)
-            } else {
-                return Err(smolvm::Error::config(
-                    "cp",
-                    "one of SRC or DST must use machine:path syntax (e.g., myvm:/workspace/file)",
-                ));
-            };
+            resolve_copy_endpoints(&self.src, &self.dst)?;
 
         if !is_upload && (self.mode.is_some() || self.uid.is_some() || self.gid.is_some()) {
             return Err(smolvm::Error::config(
