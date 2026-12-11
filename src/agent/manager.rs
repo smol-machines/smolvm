@@ -1914,14 +1914,32 @@ fn read_sample_file(path: &Path) -> Option<String> {
 
 /// Root of smolvm's re-creatable cache state: `<cache_dir>/smolvm/`.
 ///
-/// Image seeds, inter-VM network sockets and host trust bundles live here.
-/// Nothing irreplaceable may: the OS and cleanup tools treat the cache as
-/// expendable, and everything under it must be rebuildable on demand.
+/// Image seeds and inter-VM network sockets live here. Nothing irreplaceable
+/// may: the OS and cleanup tools treat the cache as expendable, and
+/// everything under it must be rebuildable on demand.
 pub fn cache_root() -> PathBuf {
     smolvm_paths::cache_dir()
         .or_else(smolvm_paths::data_local_dir)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("smolvm")
+}
+
+/// Where `--trust-host-certs` stages the host's certificate bundles:
+/// `<data_local_dir>/smolvm/host-trust/`. A machine records the mount, so its
+/// bundle must outlive a cache purge.
+pub fn host_trust_root() -> PathBuf {
+    data_root().join("host-trust")
+}
+
+/// The path a recorded mount source names now. A host trust bundle an older
+/// version staged in the cache is found by its name in [`host_trust_root`],
+/// where the migration moves it.
+pub(crate) fn current_mount_source(recorded: &str) -> PathBuf {
+    let recorded = PathBuf::from(recorded);
+    match recorded.strip_prefix(cache_root().join("host-trust")) {
+        Ok(name) if !recorded.exists() => host_trust_root().join(name),
+        _ => recorded,
+    }
 }
 
 /// Root of smolvm's irreplaceable state: `<data_local_dir>/smolvm/`.

@@ -74,6 +74,7 @@ pub(crate) fn migrate_legacy_vm_root(legacy: &Path, root: &Path, seed_root: &Pat
     // uid a machine directory owns, so neither can give one machine's uid away.
     if let (Some(from), Some(to)) = (legacy.parent(), root.parent()) {
         let _ = fs::rename(from.join("uids"), to.join("uids"));
+        carry_host_trust(&from.join("host-trust"), &to.join("host-trust"));
     }
 
     if legacy.is_dir() {
@@ -193,6 +194,26 @@ fn carry_disk_grants(legacy: &Path, root: &Path) {
         }
     }
     let _ = fs::remove_dir(&from);
+}
+
+/// Move the host trust bundles machines mount out of the cache, where a
+/// purge would leave the mount's source missing. A machine's record still
+/// names the old path, which `current_mount_source` resolves. Bundles are
+/// named by their content, so one already in `to` is the same bytes.
+fn carry_host_trust(from: &Path, to: &Path) {
+    let Ok(entries) = fs::read_dir(from) else {
+        return;
+    };
+    let _ = fs::create_dir_all(to);
+    for entry in entries.flatten() {
+        let target = to.join(entry.file_name());
+        if !target.exists() {
+            if let Err(error) = fs::rename(entry.path(), &target) {
+                tracing::warn!(bundle = %entry.path().display(), %error, "could not carry host trust bundle");
+            }
+        }
+    }
+    let _ = fs::remove_dir(from);
 }
 
 /// Move one legacy entry into `root`. Returns true when a directory moved.
