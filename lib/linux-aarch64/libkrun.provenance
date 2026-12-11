@@ -3,4 +3,4 @@
 # built from. Verified against the pinned submodules by
 # scripts/check-libkrun-provenance.sh (run in CI).
 libkrun=dab2fe91519a3f671bca821f9327b08da1d06e20
-libkrunfw=4a5660b30fb44bc8ec74af9a49c816fcece07b18
+libkrunfw=0183e7ed19c0da6c6814ff293ec257611fdb45d9
