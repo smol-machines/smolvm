@@ -4303,7 +4303,7 @@ fn require_mediated_interceptor(record: &VmRecord, mediated_egress: bool) -> Res
         .egress_rules
         .iter()
         .any(|rule| rule.action == smolvm_protocol::RuleAction::Redirect);
-    if redirects && !mediated_egress {
+    if (redirects || record.mediated_egress_required) && !mediated_egress {
         return Err(ApiError::BadRequest(
             "this machine has redirect egress rules, so every start needs egressInterceptor with mediated: true".into(),
         ));
@@ -6294,20 +6294,50 @@ pub async fn pause_machine(
     Path(name): Path<String>,
     Query(query): Query<PauseOperationQuery>,
 ) -> Result<Json<MachineInfo>, ApiError> {
-    saved_execution_operation(state, name, false, query.operation_id).await
+    saved_execution_operation(state, name, false, query.operation_id, Default::default()).await
 }
 
 /// Resume saved execution under the same machine name.
 #[utoipa::path(post, path = "/api/v1/machines/{name}/resume", tag = "Machines",
     params(("name" = String, Path, description = "Machine name")),
-    responses((status = 200, description = "Machine resumed", body = MachineInfo)))]
+    request_body = Option<crate::api::types::ResumeMachineRequest>,
+    responses(
+        (status = 200, description = "Machine resumed", body = MachineInfo),
+        (status = 400, description = "Invalid or missing interceptor binding", body = ApiErrorResponse)
+    ))]
 pub async fn resume_machine(
     State(state): State<Arc<ApiState>>,
     Path(name): Path<String>,
     Query(query): Query<PauseOperationQuery>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    let request: crate::api::types::ResumeMachineRequest = optional_json_body(&headers, &body)?;
+    let mediated_egress = request
+        .egress_interceptor
+        .as_ref()
+        .is_some_and(|spec| spec.mediated);
+    let external_interceptor = request
+        .egress_interceptor
+        .map(|spec| {
+            spec.endpoint()
+                .map_err(|error| ApiError::BadRequest(error.into()))
+        })
+        .transpose()?;
     crate::api::cache_base_budget::defend_reserve(&state).await;
-    saved_execution_operation(state, name, true, query.operation_id).await
+    saved_execution_operation(
+        state,
+        name,
+        true,
+        query.operation_id,
+        crate::embedded::ResumeOptions {
+            detached: true,
+            external_interceptor,
+            mediated_egress,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 async fn saved_execution_operation(
@@ -6315,6 +6345,7 @@ async fn saved_execution_operation(
     name: String,
     resume: bool,
     operation: Option<String>,
+    mut options: crate::embedded::ResumeOptions,
 ) -> Result<Json<MachineInfo>, ApiError> {
     let guard = state.lifecycle_lock(&name).lock_owned().await;
     // The operation owns its lock even if the HTTP caller disconnects.
@@ -6331,6 +6362,15 @@ async fn saved_execution_operation(
             // A resume boots a VMM from the record like a start does, so it
             // answers to the same gate.
             state.ensure_nested_virt_allowed(record.nested_virt.unwrap_or(false))?;
+            // Validate before stopping a retained VMM or installing any of
+            // the saved execution. A completed resume remains an idempotent
+            // no-op and does not need (or replace) an interceptor binding.
+            if record.paused_checkpoint.is_some() {
+                options.validate_for_record(&record).map_err(|error| match error {
+                    SmolvmError::Config { reason, .. } => ApiError::BadRequest(reason),
+                    error => ApiError::from(error),
+                })?;
+            }
             // Nothing a retry or the server can mend: the caller has to
             // choose, so it is a conflict and not a failure of the server.
             if crate::portable_checkpoint::paused_memory_lost(&record) {
@@ -6344,12 +6384,19 @@ async fn saved_execution_operation(
                     entry.lock().manager.mark_stopped();
                 }
             }
-            match operation {
-                Some(operation) => {
-                    runtime.resume_machine_detached_with_operation(&name, &operation)
-                }
-                None => runtime.resume_machine_detached(&name),
+            options.operation_id = operation;
+            let options_endpoint = options.external_interceptor;
+            let launched = runtime.resume_machine_with(&name, options)?;
+            // Branches of a resumed source must inherit this launch's
+            // binding, including after the server forgot its old registry.
+            if let Some(endpoint) = options_endpoint.filter(|_| launched) {
+                let record = state.db().get_vm(&name)?.ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
+                let manager = AgentManager::for_existing_vm_record(&record)?;
+                let mut entry = machine_entry_from_record(&record, manager);
+                entry.external_interceptor = Some(endpoint);
+                state.insert_machine(&name, entry);
             }
+            Ok(())
         } else if let Some(operation) = operation {
             runtime.pause_machine_with_operation(&name, &operation)
         } else {
@@ -10738,3 +10785,6 @@ mod transfer_admission_tests;
 
 #[cfg(test)]
 mod reviewed_lifecycle_tests;
+
+#[cfg(test)]
+mod resume_interceptor_tests;
