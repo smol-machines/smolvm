@@ -149,23 +149,35 @@ pub const AUTO_PORTS: &str = "SMOLVM_AUTO_PORTS";
 /// byte count with an optional `k`, `m` or `g` suffix (`512m`, `2g`), or a
 /// share of guest RAM from 1% to 100% (`25%`). The host and the agent both
 /// check it, so a hand-edited record cannot reach the mount.
+///
+/// The kernel reads the number as C does (`memparse`): a leading `0` makes it
+/// octal and a sign is not part of it. So the number must be plain digits, and
+/// it is written back without leading zeros: `0512m` is 512 MiB, not 330.
 pub fn shm_size_option(value: &str) -> Result<String, String> {
     let value = value.trim().to_ascii_lowercase();
     let refuse = || {
         format!("invalid --shm-size `{value}`: use bytes with an optional k/m/g suffix (e.g. 512m, 2g) or a share of RAM (e.g. 25%)")
     };
+    let number = |digits: &str| {
+        digits
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| digits.parse::<u64>().ok())
+            .flatten()
+    };
     if let Some(percent) = value.strip_suffix('%') {
-        return match percent.parse::<u8>() {
-            Ok(1..=100) => Ok(value),
+        return match number(percent) {
+            Some(share @ 1..=100) => Ok(format!("{share}%")),
             _ => Err(refuse()),
         };
     }
     let digits = value.trim_end_matches(['k', 'm', 'g']);
-    if value.len() - digits.len() > 1 {
+    let suffix = &value[digits.len()..];
+    if suffix.len() > 1 {
         return Err(refuse());
     }
-    match digits.parse::<u64>() {
-        Ok(1..) => Ok(value),
+    match number(digits) {
+        Some(bytes @ 1..) => Ok(format!("{bytes}{suffix}")),
         _ => Err(refuse()),
     }
 }
@@ -220,11 +232,18 @@ mod shm_size_tests {
             ("1048576", "1048576"),
             ("25%", "25%"),
             ("100%", "100%"),
+            // The kernel would read a leading zero as octal (0512m as 330m,
+            // and 08m as no number at all).
+            ("0512m", "512m"),
+            ("010g", "10g"),
+            ("08m", "8m"),
+            ("050%", "50%"),
         ] {
             assert_eq!(shm_size_option(given).as_deref(), Ok(size), "{given}");
         }
         for bad in [
             "", "0", "0m", "0%", "101%", "1.5g", "2gb", "-1m", "m", "10t", "50%%", "size=1g",
+            "+512m", "+50%", "%",
         ] {
             assert!(shm_size_option(bad).is_err(), "{bad:?} must be refused");
         }
