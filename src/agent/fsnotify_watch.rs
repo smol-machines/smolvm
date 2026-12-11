@@ -935,7 +935,9 @@ mod tests {
                     guest_base: "/run/smolvm/virtiofs/smolvm0".into(),
                 }],
                 stopped,
-                SystemTime::now(),
+                // As the watcher takes it: Linux stamps files from a coarse
+                // clock that can trail this one by a tick.
+                SystemTime::now() - UNSETTLED_MARGIN,
                 false,
                 move |queue, targets, _| {
                     // Models a backend's callback filling the queue before
@@ -966,7 +968,10 @@ mod tests {
         peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut seen = std::collections::HashSet::new();
-        while seen.len() < 512 {
+        let file = |index| format!("/run/smolvm/virtiofs/smolvm0/file-{index}");
+        // Other entries changed too (the source directory itself), so wait
+        // for every file rather than for a count.
+        while !(0..512).all(|index| seen.contains(&file(index))) {
             let mut header = [0; 4];
             peer.read_exact(&mut header).unwrap();
             let size = u32::from_be_bytes(header) as usize;
@@ -984,9 +989,6 @@ mod tests {
         }
         complete.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(!released.load(Ordering::SeqCst));
-        for index in 0..512 {
-            assert!(seen.contains(&format!("/run/smolvm/virtiofs/smolvm0/file-{index}")));
-        }
         drop(watcher);
         assert!(released.load(Ordering::SeqCst));
     }
