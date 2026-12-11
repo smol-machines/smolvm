@@ -356,15 +356,9 @@ fn fix_backing_paths(machine_dir: &Path, legacy: &Path, root: &Path, seed_root: 
                 if let Err(error) = rewrite_qcow2_backing(&path, target) {
                     tracing::warn!(disk = %path.display(), %error, "could not rewrite backing path");
                 }
-            } else if !crate::process::vm_uid_drop_active()
-                && strip_either(&backing, seed_root, &seed_root_resolved).is_some()
-            {
-                // A cache seed. Hard link it beside the overlay (copy across
-                // filesystems) and use the link, so evicting the seed cache
-                // can no longer break this machine. Not under the per-machine
-                // uid drop: the machine's directory is handed to its own uid
-                // there, and a link would hand over the seed every machine
-                // shares with it.
+            } else if strip_either(&backing, seed_root, &seed_root_resolved).is_some() {
+                // A cache seed. Link it beside the overlay and use the link,
+                // so evicting the seed cache can no longer break this machine.
                 let link_name = match (path.file_stem(), backing.extension()) {
                     (Some(stem), Some(ext)) => {
                         format!("{}.base.{}", stem.to_string_lossy(), ext.to_string_lossy())
@@ -372,16 +366,16 @@ fn fix_backing_paths(machine_dir: &Path, legacy: &Path, root: &Path, seed_root: 
                     _ => continue,
                 };
                 let link = overlay_dir.join(&link_name);
-                if !link.exists() {
-                    if !backing.exists() {
-                        tracing::warn!(disk = %path.display(), backing = %backing.display(), "backing seed is already gone");
+                if !link.exists() && !backing.exists() {
+                    tracing::warn!(disk = %path.display(), backing = %backing.display(), "backing seed is already gone");
+                    continue;
+                }
+                match crate::image_seed::link_seed(&backing, &link) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::warn!(disk = %path.display(), %error, "could not pin backing seed");
                         continue;
-                    }
-                    if fs::hard_link(&backing, &link).is_err() {
-                        if let Err(error) = crate::disk_utils::clone_or_copy_file(&backing, &link) {
-                            tracing::warn!(disk = %path.display(), %error, "could not pin backing seed");
-                            continue;
-                        }
                     }
                 }
                 if let Err(error) = rewrite_qcow2_backing(&path, &link_name) {

@@ -76,6 +76,34 @@ pub fn serves_platform(platform: Option<&str>) -> bool {
         .is_none_or(|platform| platform.eq_ignore_ascii_case(crate::vm::rosetta::native_platform()))
 }
 
+/// Give a machine `link`, its own name for the seed `seed`, so evicting the
+/// seed cache cannot take its disk's base; false where it keeps naming the
+/// cache seed. Under the per-machine uid drop the seed is shared as an
+/// immutable backing no machine is handed ([`crate::process::share_immutable_backing`]).
+/// Otherwise a copy stands in when the cache sits on another filesystem.
+pub(crate) fn link_seed(seed: &std::path::Path, link: &std::path::Path) -> crate::Result<bool> {
+    #[cfg(target_os = "linux")]
+    if crate::process::vm_uid_drop_active() {
+        use std::os::unix::fs::MetadataExt;
+        let fail = |e: std::io::Error| crate::Error::config("image seed", e.to_string());
+        let input = crate::nofollow::open_file(seed, false).map_err(fail)?;
+        return match crate::process::share_immutable_backing(&input, seed, link) {
+            // A start racing this one linked it first. Anything else at the
+            // name, in a directory the machine's VMM may own, is not the seed.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let seed = input.metadata().map_err(fail)?;
+                let found = std::fs::symlink_metadata(link).map_err(fail)?;
+                Ok((seed.dev(), seed.ino()) == (found.dev(), found.ino()))
+            }
+            shared => shared.map_err(fail),
+        };
+    }
+    if !link.exists() && std::fs::hard_link(seed, link).is_err() {
+        crate::disk_utils::clone_or_copy_file(seed, link)?;
+    }
+    Ok(true)
+}
+
 /// The smolvm binary that builds seeds. The SDKs run inside `node` or `python`,
 /// so their own executable is not smolvm; they point `SMOLVM_BOOT_BINARY` at the
 /// smolvm they bundle. The CLI and the server build with themselves.
@@ -1612,30 +1640,23 @@ mod imp {
         key: &str,
         create_overlays: impl FnOnce(&[crate::agent::DiskOverlaySpec]) -> Result<()>,
     ) -> Result<()> {
-        if matches!(format, DiskFormat::Qcow2) && crate::process::vm_uid_drop_active() {
-            // Under the per-machine uid drop the machine's directory is handed
-            // to its own uid, and a hard link would hand over the seed every
-            // machine shares with it. Back onto the cache seed by its path,
-            // which the VMM reads through the idmapped seed mount.
-            return create_overlays(&[(
-                staging.to_path_buf(),
-                seed.to_path_buf(),
-                DiskFormat::Qcow2,
-            )]);
-        }
         if matches!(format, DiskFormat::Qcow2) {
             // Hard link the seed beside the overlay and back onto the link by
             // a relative name. The chain then survives a cache purge, seed
             // eviction, and the machine directory moving. The key suffix keeps
-            // concurrent starts racing a moved tag on their own links. A copy
-            // stands in when the cache sits on another filesystem.
+            // concurrent starts racing a moved tag on their own links.
             let dir = staging
                 .parent()
                 .ok_or_else(|| Error::config("image seed", "staging path has no parent"))?;
             let base_name = seed_base_name(key);
             let link = dir.join(&base_name);
-            if !link.exists() && std::fs::hard_link(seed, &link).is_err() {
-                crate::disk_utils::clone_or_copy_file(seed, &link)?;
+            if !super::link_seed(seed, &link)? {
+                // The VMM reads the cache seed through the idmapped seed mount.
+                return create_overlays(&[(
+                    staging.to_path_buf(),
+                    seed.to_path_buf(),
+                    DiskFormat::Qcow2,
+                )]);
             }
             // Created against the link's full path, which the overlay library
             // opens relative to this process's directory otherwise, then
@@ -2273,22 +2294,7 @@ mod tests {
         let staging = machine.join("storage.qcow2");
         let key = "0123456789abcdef";
 
-        // The overlay library opens the base it is handed from the process's
-        // working directory, which is not the machine's: a bare link name is
-        // not found there (the seed fell back to a guest pull).
-        attach_for_test(&staging, &seed, DiskFormat::Qcow2, key, |specs| {
-            let (overlay, base, _) = &specs[0];
-            assert!(base.is_absolute() && base.is_file(), "{}", base.display());
-            let base = base.to_str().unwrap().as_bytes();
-            let mut image = vec![0u8; 512 + base.len()];
-            image[..4].copy_from_slice(b"QFI\xfb");
-            image[8..16].copy_from_slice(&512u64.to_be_bytes());
-            image[16..20].copy_from_slice(&(base.len() as u32).to_be_bytes());
-            image[512..].copy_from_slice(base);
-            std::fs::write(overlay, image).unwrap();
-            Ok(())
-        })
-        .unwrap();
+        attach_for_test(&staging, &seed, DiskFormat::Qcow2, key, overlay_header).unwrap();
 
         let (backing, _, _) = crate::disk_utils::qcow2_backing_entry(&staging).unwrap();
         assert_eq!(backing, PathBuf::from(seed_base_name_for_test(key)));
@@ -2296,6 +2302,81 @@ mod tests {
             std::fs::read(machine.join(seed_base_name_for_test(key))).unwrap(),
             b"seed"
         );
+    }
+
+    /// Stands in for the overlay library: a qcow2 header naming the base.
+    fn overlay_header(specs: &[crate::agent::DiskOverlaySpec]) -> crate::Result<()> {
+        let (overlay, base, _) = &specs[0];
+        // The library opens the base it is handed from the process's working
+        // directory, which is not the machine's: a bare link name is not found
+        // there (the seed fell back to a guest pull).
+        assert!(base.is_absolute() && base.is_file(), "{}", base.display());
+        let base = base.to_str().unwrap().as_bytes();
+        let mut image = vec![0u8; 512 + base.len()];
+        image[..4].copy_from_slice(b"QFI\xfb");
+        image[8..16].copy_from_slice(&512u64.to_be_bytes());
+        image[16..20].copy_from_slice(&(base.len() as u32).to_be_bytes());
+        image[512..].copy_from_slice(base);
+        std::fs::write(overlay, image).unwrap();
+        Ok(())
+    }
+
+    /// Under the per-machine uid drop each machine links the seed as root's
+    /// read-only file: its VMM reads its own link, cannot write or chmod it,
+    /// cannot reach another machine's, and keeps its base when the cache's goes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root to exercise isolated VMM ownership"]
+    fn a_root_seed_is_linked_read_only_into_each_isolated_machine() {
+        use crate::storage::DiskFormat;
+        use std::os::unix::{
+            fs::{MetadataExt, PermissionsExt},
+            process::CommandExt,
+        };
+        assert!(crate::process::vm_uid_drop_active());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+        let key = "0123456789abcdef";
+        let seed = dir.path().join("cache").join(key).join("storage.qcow2");
+        std::fs::create_dir_all(seed.parent().unwrap()).unwrap();
+        std::fs::write(&seed, b"seed").unwrap();
+        std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let link = |uid: u32| {
+            dir.path()
+                .join(uid.to_string())
+                .join(seed_base_name_for_test(key))
+        };
+        for uid in [2_000_000, 2_000_001] {
+            let machine = dir.path().join(uid.to_string());
+            std::fs::create_dir(&machine).unwrap();
+            let staging = machine.join("storage.qcow2");
+            attach_for_test(&staging, &seed, DiskFormat::Qcow2, key, overlay_header).unwrap();
+            crate::process::chown_tree(&machine, uid, uid).unwrap();
+            std::fs::set_permissions(&machine, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let as_vmm = |script: &str, uid: u32| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", script, "--"])
+                .arg(link(uid))
+                .uid(2_000_000)
+                .gid(2_000_000)
+                .status()
+                .unwrap()
+                .success()
+        };
+
+        let linked = std::fs::metadata(link(2_000_000)).unwrap();
+        let shared = std::fs::metadata(&seed).unwrap().ino();
+        assert_eq!(
+            (linked.ino(), linked.uid(), linked.mode() & 0o7777),
+            (shared, 0, 0o444)
+        );
+        assert!(as_vmm("cat \"$1\" >/dev/null", 2_000_000));
+        assert!(!as_vmm("printf x >> \"$1\"", 2_000_000));
+        assert!(!as_vmm("chmod 600 \"$1\"", 2_000_000));
+        assert!(!as_vmm("cat \"$1\" >/dev/null", 2_000_001));
+        std::fs::remove_dir_all(seed.parent().unwrap()).unwrap();
+        assert_eq!(std::fs::read(link(2_000_001)).unwrap(), b"seed");
     }
 
     #[test]

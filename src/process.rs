@@ -2383,6 +2383,53 @@ pub(crate) fn mark_checkpoint_backing(file: &std::fs::File) -> std::io::Result<b
     Err(error)
 }
 
+/// Hard link `input`, open at `source`, to `destination` as a backing several
+/// machines share: root's, tagged and mode 0444, which [`chown_tree`] hands to
+/// no machine, so each isolated VMM reads its own link and none can write or
+/// chmod it. `Ok(false)` leaves it unshared: not root's in a root directory,
+/// no tag here, or no link (another filesystem, or the link limit).
+#[cfg(target_os = "linux")]
+pub(crate) fn share_immutable_backing(
+    input: &std::fs::File,
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> std::io::Result<bool> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metadata = input.metadata()?;
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Ok(false);
+    }
+    let parent = source
+        .parent()
+        .ok_or_else(|| std::io::Error::other("a shared backing needs its directory"))?;
+    let parent_metadata = std::fs::symlink_metadata(parent)?;
+    if !parent_metadata.is_dir() || parent_metadata.uid() != 0 {
+        return Ok(false);
+    }
+    // Protect the original name before making this inode readable.
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::File::open(parent)?.sync_all()?;
+    if !mark_checkpoint_backing(input)? {
+        return Ok(false);
+    }
+    input.set_permissions(std::fs::Permissions::from_mode(0o444))?;
+    match std::fs::hard_link(source, destination) {
+        Ok(()) => {}
+        // ext4 allows 65,000 links to one inode
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EXDEV | libc::EMLINK)) => {
+            return Ok(false)
+        }
+        Err(error) => return Err(error),
+    }
+    let linked = std::fs::symlink_metadata(destination)?;
+    if linked.dev() != metadata.dev() || linked.ino() != metadata.ino() {
+        let _ = std::fs::remove_file(destination);
+        return Err(std::io::Error::other("source changed during publication"));
+    }
+    input.sync_all()?;
+    Ok(true)
+}
+
 /// Hand `path` and everything under it to `(uid, gid)`, except what is in
 /// `excluded` (and everything below it).
 ///
