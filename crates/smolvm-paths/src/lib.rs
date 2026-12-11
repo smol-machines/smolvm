@@ -40,12 +40,32 @@ impl Dir {
             _ => "",
         }
     }
+
+    /// Where earlier releases kept this directory inside an explicit root.
+    fn legacy_under_root(self) -> Option<&'static str> {
+        match self {
+            Dir::Cache | Dir::DataLocal => Some("AppData/Local"),
+            Dir::Data | Dir::Config => Some("AppData/Roaming"),
+            Dir::Home | Dir::Runtime => None,
+        }
+    }
 }
 
 fn resolve(dir: Dir, explicit_root: Option<OsString>) -> Option<PathBuf> {
     match explicit_root {
         // An invalid explicit root must not fall back to the user's live state.
-        Some(root) => Some(std::path::absolute(root).ok()?.join(dir.under_root())),
+        Some(root) => {
+            let root = std::path::absolute(root).ok()?;
+            // Earlier releases nested state under `AppData`. Keep using it until
+            // the new location exists, so an upgrade still finds its machines.
+            if let Some(legacy) = dir.legacy_under_root() {
+                let old = root.join(legacy);
+                if old.join("smolvm").exists() && !root.join("smolvm").exists() {
+                    return Some(old);
+                }
+            }
+            Some(root.join(dir.under_root()))
+        }
         None => dir.platform_default(),
     }
 }
@@ -132,6 +152,26 @@ mod tests {
             resolve(Dir::Runtime, Some(root.clone().into())),
             Some(root.join("run"))
         );
+    }
+
+    /// An existing `<root>/AppData/Local/smolvm` keeps being used until
+    /// `<root>/smolvm` exists, so upgrading does not hide existing machines.
+    #[test]
+    fn explicit_root_falls_back_to_legacy_appdata_state() {
+        let root = tempfile::tempdir().unwrap();
+        let r = || Some(root.path().as_os_str().to_owned());
+        let local = root.path().join("AppData/Local");
+        let roaming = root.path().join("AppData/Roaming");
+        std::fs::create_dir_all(local.join("smolvm")).unwrap();
+        assert_eq!(resolve(Dir::DataLocal, r()), Some(local.clone()));
+        assert_eq!(resolve(Dir::Cache, r()), Some(local));
+        // Only the directories that actually held state are redirected.
+        assert_eq!(resolve(Dir::Config, r()), Some(root.path().to_owned()));
+        assert_eq!(resolve(Dir::Runtime, r()), Some(root.path().join("run")));
+        std::fs::create_dir_all(roaming.join("smolvm")).unwrap();
+        assert_eq!(resolve(Dir::Data, r()), Some(roaming));
+        std::fs::create_dir_all(root.path().join("smolvm")).unwrap();
+        assert_eq!(resolve(Dir::DataLocal, r()), Some(root.path().to_owned()));
     }
 
     #[test]
