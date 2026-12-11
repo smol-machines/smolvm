@@ -1,11 +1,13 @@
 //! Disk-backed metadata for replaying host changes after notification loss.
 //! Only acknowledged changes advance the snapshot; memory does not grow with a burst.
+use super::scan::Found;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
 };
 
 #[derive(Debug)]
@@ -47,6 +49,12 @@ pub enum Change {
         path: PathBuf,
         directory: bool,
     },
+    /// A name the host reported changing is gone, and was gone before it was
+    /// ever recorded: removed while the first walk ran. Only the guest knows
+    /// whether it holds that name.
+    Vanished {
+        path: PathBuf,
+    },
 }
 
 pub trait Sink {
@@ -76,6 +84,7 @@ impl Snapshot {
         Ok(Self { db, generation: 0 })
     }
 
+    #[cfg(test)]
     pub fn reconcile(
         &mut self,
         roots: &[PathBuf],
@@ -89,7 +98,49 @@ impl Snapshot {
         &mut self,
         roots: &[PathBuf],
         stop: &AtomicBool,
+        emit: impl Sink,
+    ) -> Result<(), Error> {
+        self.walk(roots, stop, emit, None, false)
+    }
+
+    /// Reconcile paths the host reported changing. One that is gone without
+    /// ever having been recorded is reported as [`Change::Vanished`].
+    pub fn reconcile_changed(
+        &mut self,
+        paths: &[PathBuf],
+        stop: &AtomicBool,
+        emit: impl Sink,
+    ) -> Result<(), Error> {
+        self.walk(paths, stop, emit, None, true)
+    }
+
+    /// Record the tree without telling anyone, while the guest may already be
+    /// reading it. An entry that changed at or after `unsettled_since` is
+    /// recorded as unknown, so the next pass reports it: this walk may have
+    /// reached it after an edit the guest never heard of, and its stamp alone
+    /// cannot tell the two apart.
+    pub fn baseline(
+        &mut self,
+        roots: &[PathBuf],
+        stop: &AtomicBool,
+        unsettled_since: SystemTime,
+    ) -> Result<(), Error> {
+        self.walk(
+            roots,
+            stop,
+            Callback(|_| true),
+            Some(unsettled_since),
+            false,
+        )
+    }
+
+    fn walk(
+        &mut self,
+        roots: &[PathBuf],
+        stop: &AtomicBool,
         mut emit: impl Sink,
+        unsettled_since: Option<SystemTime>,
+        report_vanished: bool,
     ) -> Result<(), Error> {
         let generation = self
             .generation
@@ -101,75 +152,45 @@ impl Snapshot {
             let mut previous =
                 tx.prepare_cached("SELECT stamp,directory FROM entries WHERE path=?1")?;
             let mut update=tx.prepare_cached("INSERT INTO entries(path,stamp,directory,seen) VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,directory=excluded.directory,seen=excluded.seen")?;
-            for root in roots {
-                let mut pending = Some(root.clone());
-                let mut directories: Vec<(PathBuf, std::fs::ReadDir)> = Vec::new();
-                loop {
-                    if stop.load(Ordering::SeqCst) {
-                        return Err(Error::Cancelled);
-                    }
-                    let path = if let Some(path) = pending.take() {
-                        path
-                    } else {
-                        let Some(dir) = directories.last_mut() else {
-                            break;
-                        };
-                        match dir.1.next() {
-                            Some(Ok(entry)) => entry.path(),
-                            Some(Err(error)) => {
-                                preserve_scope(&tx, &dir.0, generation)?;
-                                incomplete.get_or_insert(error);
-                                directories.pop();
-                                continue;
-                            }
-                            None => {
-                                directories.pop();
-                                continue;
-                            }
-                        }
-                    };
-                    let metadata = match std::fs::symlink_metadata(&path) {
-                        Ok(m) => m,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        Err(e) => {
-                            preserve_scope(&tx, &path, generation)?;
-                            incomplete.get_or_insert(e);
-                            continue;
-                        }
-                    };
-                    let key = encode_path(&path);
-                    let stamp = stamp(&metadata);
-                    let directory = metadata.is_dir();
-                    let old: Option<(Vec<u8>, bool)> = previous
-                        .query_row([&key], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?;
-                    let changed = old.as_ref().is_none_or(|(old_stamp, old_dir)| {
-                        old_stamp != &stamp || *old_dir != directory
-                    });
-                    if changed
-                        && !emit.emit(Change::Present {
-                            path: path.clone(),
-                            created: old.is_none(),
-                            directory,
-                        })
-                    {
-                        return Err(Error::Cancelled);
-                    }
-                    update.execute(params![key, stamp, directory, generation])?;
-                    if directory {
-                        // No ignored names or depth/mtime cap: a recovery pass
-                        // must include files old enough to have left a window.
-                        match std::fs::read_dir(&path) {
-                            Ok(dir) => directories.push((path.clone(), dir)),
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            Err(e) => {
-                                preserve_scope(&tx, &path, generation)?;
-                                incomplete.get_or_insert(e);
-                            }
-                        }
-                    }
+            // No ignored names or depth/mtime cap: a recovery pass must include
+            // files old enough to have left a window.
+            super::scan::walk(roots, stop, |found| {
+                if stop.load(Ordering::SeqCst) {
+                    return Err(Error::Cancelled);
                 }
-            }
+                let (path, metadata) = match found {
+                    Found::Entry { path, metadata } => (path, metadata),
+                    Found::Unreadable { path, error } => {
+                        preserve_scope(&tx, &path, generation)?;
+                        incomplete.get_or_insert(error);
+                        return Ok(());
+                    }
+                };
+                let key = encode_path(&path);
+                // An empty stamp matches no real one (those are never empty).
+                let stamp = match unsettled_since {
+                    Some(since) if changed_at(&metadata).is_none_or(|at| at >= since) => Vec::new(),
+                    _ => stamp(&metadata),
+                };
+                let directory = metadata.is_dir();
+                let old: Option<(Vec<u8>, bool)> = previous
+                    .query_row([&key], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                let changed = old.as_ref().is_none_or(|(old_stamp, old_dir)| {
+                    old_stamp != &stamp || *old_dir != directory
+                });
+                if changed
+                    && !emit.emit(Change::Present {
+                        path,
+                        created: old.is_none(),
+                        directory,
+                    })
+                {
+                    return Err(Error::Cancelled);
+                }
+                update.execute(params![key, stamp, directory, generation])?;
+                Ok(())
+            })?;
             // Previous names are necessary to report deletion; scanning only
             // the present tree cannot reconstruct them. Stream rather than
             // collecting the result set in memory. Descendants precede parents.
@@ -186,17 +207,28 @@ impl Snapshot {
                 *upper.last_mut().unwrap() += 1;
                 let mut deleted=tx.prepare("SELECT path,directory FROM entries WHERE seen<>?1 AND (path=?2 OR (path>=?3 AND path<?4)) ORDER BY length(path) DESC,path")?;
                 let mut rows = deleted.query(params![generation, key, prefix, upper])?;
+                let mut removed = false;
                 while let Some(row) = rows.next()? {
                     if stop.load(Ordering::SeqCst) {
                         return Err(Error::Cancelled);
                     }
                     let key: Vec<u8> = row.get(0)?;
+                    removed = true;
                     if !emit.emit(Change::Removed {
                         path: decode_path(key),
                         directory: row.get(1)?,
                     }) {
                         return Err(Error::Cancelled);
                     }
+                }
+                // Gone now, and nothing at or under it was ever recorded.
+                if report_vanished
+                    && !removed
+                    && std::fs::symlink_metadata(root)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    && !emit.emit(Change::Vanished { path: root.clone() })
+                {
+                    return Err(Error::Cancelled);
                 }
                 drop(rows);
                 drop(deleted);
@@ -242,6 +274,25 @@ fn preserve_scope(
     Ok(())
 }
 
+/// When an entry last changed in any way: its status-change time on Unix,
+/// which no caller can set back. Elsewhere the later of its write and creation
+/// times. `None` when the platform does not say.
+fn changed_at(m: &std::fs::Metadata) -> Option<SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let since_epoch = std::time::Duration::new(
+            u64::try_from(m.ctime()).unwrap_or(0),
+            u32::try_from(m.ctime_nsec()).unwrap_or(0),
+        );
+        SystemTime::UNIX_EPOCH.checked_add(since_epoch)
+    }
+    #[cfg(not(unix))]
+    {
+        m.modified().ok().max(m.created().ok())
+    }
+}
+
 fn stamp(m: &std::fs::Metadata) -> Vec<u8> {
     let mut s = Vec::with_capacity(72);
     s.push(u8::from(m.is_dir()));
@@ -277,7 +328,7 @@ fn stamp(m: &std::fs::Metadata) -> Vec<u8> {
     }
     s
 }
-fn encode_path(p: &Path) -> Vec<u8> {
+pub(super) fn encode_path(p: &Path) -> Vec<u8> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -292,7 +343,7 @@ fn encode_path(p: &Path) -> Vec<u8> {
             .collect()
     }
 }
-fn decode_path(p: Vec<u8>) -> PathBuf {
+pub(super) fn decode_path(p: Vec<u8>) -> PathBuf {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
@@ -315,6 +366,91 @@ fn decode_path(p: Vec<u8>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A changed name that was gone before any walk recorded it is reported
+    /// as vanished, so a guest that looked it up drops it; a recorded one that
+    /// is gone is an ordinary removal, and a full pass reports neither.
+    #[test]
+    fn a_name_removed_before_it_was_recorded_is_reported_as_vanished() {
+        let root = tempfile::tempdir().unwrap();
+        let known = root.path().join("known");
+        std::fs::write(&known, b"x").unwrap();
+        let stop = AtomicBool::new(false);
+        let mut snapshot = Snapshot::new().unwrap();
+        snapshot
+            .baseline(&[root.path().into()], &stop, SystemTime::now())
+            .unwrap();
+        std::fs::remove_file(&known).unwrap();
+        let never = root.path().join("never-recorded");
+        let mut reported = Vec::new();
+        snapshot
+            .reconcile_changed(
+                &[known.clone(), never.clone()],
+                &stop,
+                Callback(|c| {
+                    reported.push(c);
+                    true
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            reported,
+            vec![
+                Change::Removed {
+                    path: known,
+                    directory: false,
+                },
+                Change::Vanished { path: never },
+            ]
+        );
+        let gone = root.path().join("gone-mount");
+        snapshot
+            .reconcile(&[gone], &stop, |c| panic!("a full pass reported {c:?}"))
+            .unwrap();
+    }
+
+    /// A baseline taken while the guest runs reports, on the next pass, what
+    /// changed since the watcher started (it may have absorbed an edit), and
+    /// nothing older.
+    #[test]
+    fn a_baseline_leaves_what_changed_since_the_start_for_the_next_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old");
+        let edited = root.path().join("edited");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&edited, b"before").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let since = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::fs::write(&edited, b"after").unwrap();
+
+        let stop = AtomicBool::new(false);
+        let mut snapshot = Snapshot::new().unwrap();
+        snapshot
+            .baseline(&[root.path().into()], &stop, since)
+            .unwrap();
+        let mut reported = Vec::new();
+        snapshot
+            .reconcile(&[root.path().into()], &stop, |c| {
+                reported.push(c);
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            reported,
+            vec![Change::Present {
+                path: edited,
+                created: false,
+                directory: false,
+            }]
+        );
+        // Reported once: the next pass has the real stamp.
+        snapshot
+            .reconcile(&[root.path().into()], &stop, |c| {
+                panic!("reported again: {c:?}")
+            })
+            .unwrap();
+    }
 
     /// Child half of `reconcile_runs_under_the_vmm_seccomp_filter`: confines this
     /// fresh process with the VMM's enforcing filter, then reconciles the tree

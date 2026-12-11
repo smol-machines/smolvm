@@ -9,9 +9,13 @@
 ## Host mounts
 
 Host directory mounts propagate host-side changes into guest inotify, so tools
-such as Vite, nodemon, and file-watch test runners reload without polling. Set
-`SMOL_NO_HOT_RELOAD=1` in the host process to disable recursive watching for a
-machine with an unusually large directory tree.
+such as Vite, nodemon, and file-watch test runners reload without polling. A
+machine starts without waiting for the host to record the mounted tree; until
+it has, host changes reach the guest's watchers late rather than at once. For
+four million files that is about 8 seconds on macOS; packed machines on macOS
+take longer, since the host looks over the tree a second time. Set `SMOL_NO_HOT_RELOAD=1` in the
+host process to disable recursive watching, and that walk, for a machine with an
+unusually large directory tree.
 
 On x86_64 hosts, `SMOLVM_MOUNT_DAX=1` enables a 2 GiB virtiofs DAX window for
 each user mount when the machine starts, which helps sequential or mmap-heavy
