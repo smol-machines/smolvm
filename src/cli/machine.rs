@@ -3349,6 +3349,8 @@ mod tests {
         assert_eq!(super::parse_octal_mode("0o600").unwrap(), 0o600);
         assert!(super::parse_octal_mode("8x").is_err());
         assert!(super::parse_octal_mode("77777").is_err());
+        assert!(super::parse_octal_mode("0o0o644").is_err());
+        assert!(super::parse_octal_mode("0o").is_err());
     }
 
     #[test]
@@ -9593,7 +9595,7 @@ pub struct CpCmd {
 
 /// Parse a chmod-style octal mode ("644", "0755", "0o600").
 fn parse_octal_mode(s: &str) -> smolvm::Result<u32> {
-    let digits = s.trim_start_matches("0o");
+    let digits = s.strip_prefix("0o").unwrap_or(s);
     u32::from_str_radix(digits, 8)
         .ok()
         .filter(|m| *m <= 0o7777)
