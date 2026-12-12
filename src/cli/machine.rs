@@ -3377,6 +3377,10 @@ mod tests {
             ("vm1".into(), "/a".into(), "./out".into(), false)
         );
         assert_eq!(
+            super::resolve_copy_endpoints("vm:/path", "out-12:30.txt").unwrap(),
+            ("vm".into(), "/path".into(), "out-12:30.txt".into(), false)
+        );
+        assert_eq!(
             super::resolve_copy_endpoints("./in", "vm2:/b").unwrap(),
             ("vm2".into(), "/b".into(), "./in".into(), true)
         );
@@ -9619,13 +9623,11 @@ fn machine_copy_path(value: &str) -> Option<(&str, &str)> {
 
 fn resolve_copy_endpoints(src: &str, dst: &str) -> smolvm::Result<(String, String, String, bool)> {
     match (machine_copy_path(src), machine_copy_path(dst)) {
-        (Some(_), Some(_)) => Err(smolvm::Error::config(
+        (Some(_), Some((_, dst_path))) if dst_path.starts_with('/') => Err(smolvm::Error::config(
             "cp",
             "cannot copy directly between two machines; one of SRC or DST must be a local path",
         )),
-        (Some((name, path)), None) => {
-            Ok((name.to_string(), path.to_string(), dst.to_string(), false))
-        }
+        (Some((name, path)), _) => Ok((name.to_string(), path.to_string(), dst.to_string(), false)),
         (None, Some((name, path))) => {
             Ok((name.to_string(), path.to_string(), src.to_string(), true))
         }
