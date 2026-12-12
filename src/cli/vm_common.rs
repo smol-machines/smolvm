@@ -4334,14 +4334,20 @@ mod unstarted_run_data_dir_tests {
 pub fn register_ephemeral_vm(
     name: &str,
     pid: Option<i32>,
-    cpus: u8,
-    mem: u32,
-    network: bool,
+    params: &CreateVmParams,
     image: Option<String>,
     mounts: &[HostMount],
 ) {
     let (live_mounts, staged_mounts) = HostMount::split_storage_tuples(mounts);
-    let mut record = VmRecord::new(name.to_string(), cpus, mem, live_mounts, vec![], network);
+    let mut record = VmRecord::new(
+        name.to_string(),
+        params.cpus,
+        params.mem,
+        live_mounts,
+        vec![],
+        params.net,
+    );
+    record.set_port_mappings(&params.port);
     record.staged_mounts = staged_mounts;
     record.mount_owners = HostMount::stored_owners(mounts);
     record.ephemeral = true;

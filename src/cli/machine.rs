@@ -2582,9 +2582,7 @@ impl RunCmd {
             vm_common::register_ephemeral_vm(
                 &vm_name,
                 manager.child_pid(),
-                params.cpus,
-                params.mem,
-                params.net,
+                &params,
                 image.clone(),
                 &mounts,
             );
