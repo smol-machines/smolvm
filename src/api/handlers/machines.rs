@@ -5280,6 +5280,13 @@ async fn branch_queued(
 /// Upper bound on the children of one branch batch that boot at once.
 const MAX_CONCURRENT_BRANCH_BOOTS: usize = 8;
 
+/// How many children of a batch boot at once on a host with `host_cpus`: no
+/// more than it has CPUs, since every booting child keeps one busy, and more
+/// at once on fewer CPUs only boots them all slower than in turn.
+fn concurrent_branch_boots(host_cpus: usize) -> usize {
+    host_cpus.clamp(1, MAX_CONCURRENT_BRANCH_BOOTS)
+}
+
 /// Whether a branch request can share its source's transaction with other
 /// requests queued for it. Every queued request was sent before the batch takes
 /// its checkpoint, so one checkpoint taken then is a state of the source each
@@ -5519,7 +5526,13 @@ async fn prepare_and_boot_branches(
                 succeeded
             }
         });
-    run_bounded_futures(boots, MAX_CONCURRENT_BRANCH_BOOTS, |succeeded| succeeded).await;
+    let host_cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    run_bounded_futures(boots, concurrent_branch_boots(host_cpus), |succeeded| {
+        succeeded
+    })
+    .await;
     Ok(())
 }
 
@@ -8958,6 +8971,14 @@ mod tests {
             },
         );
         assert!(registry_is_configured(&machines, "10.0.0.9:5000"));
+    }
+
+    #[test]
+    fn a_batch_boots_no_more_children_at_once_than_the_host_has_cpus() {
+        assert_eq!(concurrent_branch_boots(6), 6);
+        assert_eq!(concurrent_branch_boots(1), 1);
+        assert_eq!(concurrent_branch_boots(0), 1);
+        assert_eq!(concurrent_branch_boots(64), MAX_CONCURRENT_BRANCH_BOOTS);
     }
 
     /// A checkpoint names where its pack is pulled from; the caller's token
