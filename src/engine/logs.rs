@@ -158,7 +158,7 @@ pub(crate) fn read(path: &Path, query: &LogQuery) -> (Vec<Entry>, u64) {
 }
 
 // Scan a snapshot backwards, retaining only one record and the requested
-// matching entries. An unfinished last record stays available to read_from.
+// matching entries. An unfinished last record stays available to stream_from.
 fn read_tail<R: std::io::Read + std::io::Seek>(
     file: &mut R,
     query: &LogQuery,
@@ -211,33 +211,6 @@ fn take_reversed_entry(bytes: &mut Vec<u8>, query: &LogQuery, entries: &mut Vec<
     bytes.clear();
 }
 
-/// Entries appended to the log after `offset`, and the new offset.
-pub(crate) fn read_from(path: &Path, offset: u64, query: &LogQuery) -> (Vec<Entry>, u64) {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return (Vec::new(), offset);
-    };
-    if file.seek(SeekFrom::Start(offset)).is_err() {
-        return (Vec::new(), offset);
-    }
-    let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
-        return (Vec::new(), offset);
-    }
-    let complete = bytes
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map(|p| p + 1)
-        .unwrap_or(0);
-    let entries = bytes[..complete]
-        .split(|b| *b == b'\n')
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| serde_json::from_slice::<Entry>(l).ok())
-        .filter(|e| query.wants(e))
-        .collect();
-    (entries, offset + complete as u64)
-}
-
 /// The bytes a client receives for `entry`: a multiplexed frame (unless the
 /// container has a TTY), with a timestamp prefix when asked.
 pub(crate) fn encode(entry: &Entry, query: &LogQuery, tty: bool) -> Vec<u8> {
@@ -254,6 +227,46 @@ pub(crate) fn encode(entry: &Entry, query: &LogQuery, tty: bool) -> Vec<u8> {
     }
 }
 
+/// The entries in the log at `path` from byte `offset` that `query` asks for,
+/// written to `out` encoded for a `docker logs` reply as they are read rather
+/// than read whole first. Reading stops at the log's length when the call
+/// starts, as Docker's does: what the container writes meanwhile, and an
+/// unfinished last entry, are left for a later call. Returns the offset just
+/// past the last complete entry read.
+pub(crate) fn stream_from(
+    path: &Path,
+    offset: u64,
+    query: &LogQuery,
+    tty: bool,
+    out: &mut impl Write,
+) -> std::io::Result<u64> {
+    use std::io::{BufRead, Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Ok(offset);
+    };
+    let len = file.metadata()?.len();
+    if len <= offset {
+        return Ok(offset);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file.take(len - offset));
+    let mut line = Vec::new();
+    let mut end = offset;
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line)? {
+            n if n > 0 && line.last() == Some(&b'\n') => end += n as u64,
+            _ => break,
+        }
+        if let Ok(entry) = serde_json::from_slice::<Entry>(&line) {
+            if query.wants(&entry) {
+                out.write_all(&encode(&entry, query, tty))?;
+            }
+        }
+    }
+    Ok(end)
+}
+
 /// The log path of a container, given the engine's store.
 pub(crate) fn path(store: &super::store::Store, id: &str) -> PathBuf {
     store.container_log(id)
@@ -262,6 +275,69 @@ pub(crate) fn path(store: &super::store::Store, id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_streams_as_read_whole_and_stops_where_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c-json.log");
+        let mut w = LogWriter::open(&path, false).unwrap();
+        for i in 0..20_000 {
+            w.write(
+                if i % 3 == 0 { 2 } else { 1 },
+                format!("line {i}\n").as_bytes(),
+            );
+        }
+        w.flush();
+        let whole = std::fs::metadata(&path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"log\":\"unfinis")
+            .unwrap();
+        let all = LogQuery {
+            stdout: true,
+            stderr: true,
+            ..Default::default()
+        };
+        let (entries, read_end) = read(&path, &all);
+        let expected: Vec<u8> = entries
+            .iter()
+            .flat_map(|e| encode(e, &all, false))
+            .collect();
+
+        // A container still writing while the log streams: its new lines
+        // belong to a later read, not to this one.
+        struct Appending<'a> {
+            log: &'a Path,
+            appended: bool,
+            out: Vec<u8>,
+        }
+        impl Write for Appending<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if !std::mem::replace(&mut self.appended, true) {
+                    let mut log = std::fs::OpenOptions::new().append(true).open(self.log)?;
+                    log.write_all(
+                        b"te\"}\n{\"log\":\"later\\n\",\"stream\":\"stdout\",\"time\":\"t\"}\n",
+                    )?;
+                }
+                self.out.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Appending {
+            log: &path,
+            appended: false,
+            out: Vec::new(),
+        };
+        let end = stream_from(&path, 0, &all, false, &mut out).unwrap();
+        assert_eq!(out.out, expected);
+        assert_eq!(end, read_end);
+        assert_eq!(end, whole, "the unfinished entry waits");
+    }
 
     #[test]
     fn lines_are_split_and_partials_wait() {

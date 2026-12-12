@@ -5,10 +5,10 @@ use tokio::sync::mpsc;
 
 const CHUNK: usize = 64 * 1024;
 const QUEUE: usize = 4;
-pub(super) type Sender = mpsc::Sender<io::Result<Bytes>>;
-pub(super) type Receiver = mpsc::Receiver<io::Result<Bytes>>;
+pub(in crate::engine) type Sender = mpsc::Sender<io::Result<Bytes>>;
+pub(in crate::engine) type Receiver = mpsc::Receiver<io::Result<Bytes>>;
 
-pub(super) fn channel() -> (Sender, Receiver) {
+pub(in crate::engine) fn channel() -> (Sender, Receiver) {
     mpsc::channel(QUEUE)
 }
 
@@ -43,12 +43,12 @@ impl Read for Reader {
     }
 }
 
-pub(super) struct Writer {
+pub(in crate::engine) struct Writer {
     sender: Sender,
     pending: Vec<u8>,
 }
 impl Writer {
-    pub(super) fn new(sender: Sender) -> Self {
+    pub(in crate::engine) fn new(sender: Sender) -> Self {
         Self {
             sender,
             pending: Vec::with_capacity(CHUNK),
