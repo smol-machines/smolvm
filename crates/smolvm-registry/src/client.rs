@@ -1439,22 +1439,26 @@ impl RegistryClient {
     /// to resolve against the registry base.
     fn parse_next_link(header: &str) -> Option<String> {
         // A Link header may hold several comma-separated entries; pick the one
-        // whose params mark it rel="next". Each entry starts with a bracketed
-        // URL, which may itself contain commas or semicolons, so the URL is
-        // read up to its closing `>` before the params are split.
-        let mut rest = header;
-        loop {
-            let open = rest.find('<')?;
-            let close = open + rest[open..].find('>')?;
-            let url = rest[open + 1..close].trim();
-            let after = &rest[close + 1..];
-            let params_end = after.find('<').unwrap_or(after.len());
-            let params = &after[..params_end];
-            if !url.is_empty() && params.split(';').any(Self::is_rel_next) {
+        // whose params mark it rel="next". A comma or semicolon only separates
+        // entries or params outside the bracketed URL and outside a quoted
+        // param value, so the header is split with both in mind.
+        for entry in split_link_header(header, ',') {
+            let Some(rest) = entry.trim().strip_prefix('<') else {
+                continue;
+            };
+            let Some(close) = rest.find('>') else {
+                continue;
+            };
+            let url = rest[..close].trim();
+            if !url.is_empty()
+                && split_link_header(&rest[close + 1..], ';')
+                    .into_iter()
+                    .any(Self::is_rel_next)
+            {
                 return Some(url.to_string());
             }
-            rest = after;
         }
+        None
     }
 
     /// Whether one Link param is a `rel` naming `next`. The param name is
@@ -1467,7 +1471,7 @@ impl RegistryClient {
         if !name.trim().eq_ignore_ascii_case("rel") {
             return false;
         }
-        let value = value.trim().trim_end_matches(',').trim();
+        let value = value.trim();
         let value = value
             .strip_prefix('"')
             .and_then(|v| v.strip_suffix('"'))
@@ -2084,6 +2088,36 @@ impl BearerChallenge {
     }
 }
 
+/// Split a Link header (or one entry's params) on `sep`, skipping any `sep`
+/// inside a `<...>` URL or a quoted string (where `\\` escapes a character).
+fn split_link_header(value: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quote = false;
+    let mut in_url = false;
+    let mut escaped = false;
+
+    for (idx, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quote => escaped = true,
+            '"' if !in_url => in_quote = !in_quote,
+            '<' if !in_quote => in_url = true,
+            '>' if !in_quote => in_url = false,
+            _ if ch == sep && !in_quote && !in_url => {
+                parts.push(&value[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
 fn split_auth_params(params: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
@@ -2252,6 +2286,11 @@ mod tests {
             RegistryClient::parse_next_link(h).as_deref(),
             Some("/b?last=p,q;r")
         );
+        // A `<` or `,` inside a quoted param is not a new entry.
+        let h = r#"</a>; title="<fake>, x"; rel="next""#;
+        assert_eq!(RegistryClient::parse_next_link(h).as_deref(), Some("/a"));
+        let h = r#"</a>; title="say \"hi\"; <b>"; rel="prev", </c>; rel="next""#;
+        assert_eq!(RegistryClient::parse_next_link(h).as_deref(), Some("/c"));
         // "nextpage" is not "next".
         assert_eq!(
             RegistryClient::parse_next_link(r#"</a>; rel="nextpage""#),
