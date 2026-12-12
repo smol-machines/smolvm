@@ -1439,28 +1439,42 @@ impl RegistryClient {
     /// to resolve against the registry base.
     fn parse_next_link(header: &str) -> Option<String> {
         // A Link header may hold several comma-separated entries; pick the one
-        // whose params mark it rel="next".
-        for entry in header.split(',') {
-            let mut parts = entry.split(';');
-            let Some(url_part) = parts.next() else {
-                continue;
-            };
-            let is_next = parts.any(|p| {
-                let p = p.trim().to_ascii_lowercase();
-                p == "rel=\"next\"" || p == "rel=next"
-            });
-            if !is_next {
-                continue;
-            }
-            let url = url_part
-                .trim()
-                .trim_start_matches('<')
-                .trim_end_matches('>');
-            if !url.is_empty() {
+        // whose params mark it rel="next". Each entry starts with a bracketed
+        // URL, which may itself contain commas or semicolons, so the URL is
+        // read up to its closing `>` before the params are split.
+        let mut rest = header;
+        loop {
+            let open = rest.find('<')?;
+            let close = open + rest[open..].find('>')?;
+            let url = rest[open + 1..close].trim();
+            let after = &rest[close + 1..];
+            let params_end = after.find('<').unwrap_or(after.len());
+            let params = &after[..params_end];
+            if !url.is_empty() && params.split(';').any(Self::is_rel_next) {
                 return Some(url.to_string());
             }
+            rest = after;
         }
-        None
+    }
+
+    /// Whether one Link param is a `rel` naming `next`. The param name is
+    /// case-insensitive, may have whitespace around `=`, and its value is a
+    /// space-separated list of relation types (RFC 8288 section 3.3).
+    fn is_rel_next(param: &str) -> bool {
+        let Some((name, value)) = param.split_once('=') else {
+            return false;
+        };
+        if !name.trim().eq_ignore_ascii_case("rel") {
+            return false;
+        }
+        let value = value.trim().trim_end_matches(',').trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value);
+        value
+            .split_ascii_whitespace()
+            .any(|rel| rel.eq_ignore_ascii_case("next"))
     }
 
     /// Resolve a Location header value against the registry base URL.
@@ -2215,6 +2229,33 @@ mod tests {
         assert_eq!(
             RegistryClient::parse_next_link(h).as_deref(),
             Some("/b?n=2")
+        );
+    }
+
+    #[test]
+    fn parse_next_link_reads_rel_lists_spacing_and_commas_in_the_url() {
+        // A rel value may list several relation types.
+        let h = r#"</v2/_catalog?n=2&last=b>; rel="next last""#;
+        assert_eq!(
+            RegistryClient::parse_next_link(h).as_deref(),
+            Some("/v2/_catalog?n=2&last=b")
+        );
+        // Whitespace around `=` and an uppercase name or value are allowed.
+        let h = r#"</v2/_catalog?n=2>; REL = "Next""#;
+        assert_eq!(
+            RegistryClient::parse_next_link(h).as_deref(),
+            Some("/v2/_catalog?n=2")
+        );
+        // A comma inside the bracketed URL does not split the entry.
+        let h = r#"</a?last=x,y>; rel="prev", </b?last=p,q;r>; rel="next""#;
+        assert_eq!(
+            RegistryClient::parse_next_link(h).as_deref(),
+            Some("/b?last=p,q;r")
+        );
+        // "nextpage" is not "next".
+        assert_eq!(
+            RegistryClient::parse_next_link(r#"</a>; rel="nextpage""#),
+            None
         );
     }
 
