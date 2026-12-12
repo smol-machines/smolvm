@@ -2041,9 +2041,12 @@ struct BearerChallenge {
 impl BearerChallenge {
     fn parse(header: &str) -> Result<Self> {
         let header = header.trim();
+        // The auth scheme is case-insensitive (RFC 7235 section 2.1), and any
+        // whitespace may separate it from its parameters.
         let params = header
-            .strip_prefix("Bearer ")
-            .or_else(|| header.strip_prefix("bearer "))
+            .split_once(|c: char| c.is_ascii_whitespace())
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, params)| params)
             .ok_or_else(|| RegistryError::Authentication {
                 message: format!("unsupported authenticate challenge: {header}"),
             })?;
@@ -2350,6 +2353,21 @@ mod tests {
             challenge.scope.as_deref(),
             Some("repository:binsquare/app:pull,push")
         );
+    }
+
+    #[test]
+    fn bearer_challenge_scheme_is_case_insensitive() {
+        for header in [
+            r#"BEARER realm="https://t.example/auth",service="r.example""#,
+            r#"bEaReR realm="https://t.example/auth",service="r.example""#,
+            "Bearer\trealm=\"https://t.example/auth\",service=\"r.example\"",
+        ] {
+            let challenge = BearerChallenge::parse(header).unwrap();
+            assert_eq!(challenge.realm, "https://t.example/auth", "{header}");
+            assert_eq!(challenge.service.as_deref(), Some("r.example"), "{header}");
+        }
+        assert!(BearerChallenge::parse(r#"Basic realm="r.example""#).is_err());
+        assert!(BearerChallenge::parse(r#"Bearerrealm="r.example""#).is_err());
     }
 
     #[test]
