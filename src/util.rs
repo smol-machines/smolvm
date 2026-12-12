@@ -172,9 +172,11 @@ pub fn parse_size_bytes(s: &str) -> Result<u64, String> {
             ))
         }
     };
-    let bytes = if mult == 1 && !num.contains('.') {
+    let bytes = if !num.contains('.') {
         num.parse::<u64>()
-            .map_err(|_| format!("size '{s}' is too large (exceeds maximum u64 bytes)"))?
+            .ok()
+            .and_then(|n| n.checked_mul(mult))
+            .ok_or_else(|| format!("size '{s}' is too large (exceeds maximum u64 bytes)"))?
     } else {
         let scaled = value * mult as f64;
         // 2^64 is exact in f64; any value >= 2^64 overflows u64 and would
@@ -732,6 +734,10 @@ mod parse_size_bytes_tests {
             parse_size_bytes("16777215T"),
             Ok(16_777_215u64 * (1u64 << 40))
         );
+        assert_eq!(
+            parse_size_bytes("18014398509481983K"),
+            Ok(18_014_398_509_481_983u64 * 1024)
+        );
     }
 
     #[test]
@@ -739,6 +745,7 @@ mod parse_size_bytes_tests {
         for input in [
             "18446744073709551616",
             "18446744073709551616B",
+            "18014398509481984K",
             "16777216T",
             "99999999999999T",
             "999999999999999999999999999999999999999T",
