@@ -1044,6 +1044,13 @@ enum ListenTarget {
 
 impl ListenTarget {
     fn parse(value: &str) -> Result<Self> {
+        if value.trim().is_empty() {
+            return Err(smolvm::error::Error::config(
+                "parse listen address",
+                "listen address must not be empty",
+            ));
+        }
+
         if let Ok(addr) = value.parse::<SocketAddr>() {
             return Ok(Self::Tcp(addr));
         }
@@ -1063,6 +1070,12 @@ impl ListenTarget {
                 ));
             }
             let path = value.strip_prefix("unix://").unwrap_or(value);
+            if path.trim().is_empty() {
+                return Err(smolvm::error::Error::config(
+                    "parse listen address",
+                    "unix socket path must not be empty",
+                ));
+            }
             Ok(Self::Unix(PathBuf::from(path)))
         }
 
@@ -1803,6 +1816,27 @@ mod tests {
                 assert_eq!(path, std::path::PathBuf::from("/tmp/smol.sock"))
             }
             ListenTarget::Tcp(addr) => panic!("expected unix, got tcp address {addr}"),
+        }
+    }
+
+    #[test]
+    fn parse_rejects_empty_listen_target() {
+        for empty in ["", "   "] {
+            assert!(
+                ListenTarget::parse(empty).is_err(),
+                "expected empty listen target {empty:?} to fail"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_rejects_empty_unix_listen_target_after_prefix() {
+        for empty in ["unix://", "unix://   "] {
+            assert!(
+                ListenTarget::parse(empty).is_err(),
+                "expected empty unix listen target {empty:?} to fail"
+            );
         }
     }
 
