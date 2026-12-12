@@ -1760,7 +1760,13 @@ impl CredentialResolver for SecretRefResolver {
 /// easy to misread as `GUEST_VAR=HOST_VAR`, so create and `credentials add` print
 /// this for every binding.
 pub fn describe_binding(binding: &CredentialBinding) -> String {
-    let hosts = binding.allowed_hosts.join(", ");
+    let mut hosts = binding.allowed_hosts.join(", ");
+    if let Some(mcp) = &binding.mcp {
+        hosts.push_str(&format!(
+            " at the MCP endpoint {}, for the tools, resources and prompts its scope lists",
+            mcp.path
+        ));
+    }
     match (binding.environment_variable.is_empty(), &binding.set_header) {
         (true, Some(header)) => format!(
             "credential '{}': no guest variable; header {header} is set on HTTPS requests to {hosts}",
@@ -1837,6 +1843,7 @@ pub fn parse_credential_flag(spec: &str) -> std::result::Result<CredentialBindin
             .map(|m| m.to_string())
             .collect(),
         set_header,
+        mcp: None,
     })
 }
 
@@ -1865,6 +1872,22 @@ mod describe_binding_tests {
             "credential 'gh': no guest variable; header authorization is set on HTTPS requests to api.github.com"
         );
     }
+
+    #[test]
+    fn an_mcp_binding_names_its_endpoint() {
+        let mut binding =
+            parse_credential_flag("docs=DOCS@mcp.example.com:set-header=authorization").unwrap();
+        binding.environment_variable.clear();
+        binding.mcp = Some(smolvm_protocol::credentials::McpScope {
+            path: "/mcp".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            describe_binding(&binding),
+            "credential 'docs': no guest variable; header authorization is set on HTTPS requests to \
+             mcp.example.com at the MCP endpoint /mcp, for the tools, resources and prompts its scope lists"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1882,6 +1905,7 @@ mod tests {
                 .map(|m| m.to_string())
                 .collect(),
             set_header: None,
+            mcp: None,
         }
     }
 

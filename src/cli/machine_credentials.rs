@@ -95,10 +95,22 @@ impl AddCmd {
             smolvm::credentials::BindingsChanger::Operator { defines: &names },
             |record| {
                 let mut policy = record.credential_policy.clone().unwrap_or_default();
+                // A flag cannot name an MCP scope, so a binding it replaces keeps
+                // the one it has rather than reaching the whole host.
+                let replacing: Vec<_> = added
+                    .iter()
+                    .map(|a| {
+                        let mut a = a.clone();
+                        if let Some(old) = policy.credentials.iter().find(|b| b.name == a.name) {
+                            a.mcp = old.mcp.clone();
+                        }
+                        a
+                    })
+                    .collect();
                 policy
                     .credentials
                     .retain(|b| !added.iter().any(|a| a.name == b.name));
-                policy.credentials.extend(added.iter().cloned());
+                policy.credentials.extend(replacing);
                 Ok(policy)
             },
         )?;

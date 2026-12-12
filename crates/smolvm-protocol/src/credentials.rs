@@ -23,6 +23,10 @@
 //! machine's network allow-list — widening the network never widens a
 //! credential, and a credential with no hosts is a configuration error rather
 //! than an implicit "anywhere".
+//!
+//! A binding can be for one MCP endpoint (`mcp`): the credential is then used
+//! only there, and every request to the endpoint is held to the tools,
+//! resources and prompts the binding lists.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,12 +127,19 @@ pub struct CredentialBinding {
     #[serde(default = "default_methods")]
     pub methods: Vec<String>,
     /// Set this request header to the credential's value on every request to
-    /// an allowed host with an allowed method, replacing whatever the guest
+    /// an allowed host with an allowed method (with [`Self::mcp`], only at
+    /// that endpoint), replacing whatever the guest
     /// sent. The value is the whole header value (`Bearer …`, `Basic …`). The
     /// guest needs no placeholder and never learns the value — the shape of a
     /// firewall that brokers credentials by domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_header: Option<String>,
+    /// The MCP endpoint this credential is for, and what may be asked of it.
+    /// The credential is then used only at that endpoint, and every request
+    /// to the endpoint on the binding's hosts is held to the scope, whether it
+    /// carries the credential or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpScope>,
 }
 
 fn default_methods() -> Vec<String> {
@@ -147,6 +158,181 @@ impl CredentialBinding {
     pub fn allows_method(&self, method: &str) -> bool {
         self.methods.iter().any(|m| m.eq_ignore_ascii_case(method))
     }
+
+    /// Whether this binding may be used for a request to `target` (path and
+    /// query): anywhere, unless it is for an MCP endpoint.
+    pub fn allows_target(&self, target: &str) -> bool {
+        self.mcp.as_ref().is_none_or(|mcp| mcp.covers(target))
+    }
+}
+
+/// An MCP endpoint a credential is for, and the tools, resources and prompts
+/// a request to it may use. Each list holds patterns in which `*` matches any
+/// run of characters, none included; nothing is allowed unless listed, and
+/// `["*"]` allows everything of that kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpScope {
+    /// Path of the endpoint on the binding's hosts, such as `/mcp`, without a
+    /// query. A request's path is compared with it as a server may route it
+    /// (see [`McpScope::covers`]); the request's query is ignored.
+    pub path: String,
+    /// Tools that may be called.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Resource URIs that may be read or subscribed to, and completed when a
+    /// resource template matches.
+    #[serde(default)]
+    pub resources: Vec<String>,
+    /// Prompts that may be fetched or completed.
+    #[serde(default)]
+    pub prompts: Vec<String>,
+}
+
+/// Most patterns one MCP scope list may hold.
+pub const MAX_MCP_PATTERNS: usize = 256;
+
+/// Longest MCP endpoint path or pattern, in bytes.
+pub const MAX_MCP_PATTERN_LEN: usize = 1024;
+
+impl McpScope {
+    /// Whether a request to `target` (path and query) may reach this
+    /// endpoint. Paths are compared as a server may route them, so that no
+    /// other spelling of the endpoint's path escapes its scope: with
+    /// percent-escapes decoded, `.`, `..` and empty segments resolved (a
+    /// trailing slash included), `;` parameters dropped, `\` read as `/`, and
+    /// case ignored.
+    pub fn covers(&self, target: &str) -> bool {
+        let path = target.split_once('?').map_or(target, |(path, _)| path);
+        route(path) == route(&self.path)
+    }
+
+    /// Whether the tool `name` may be called.
+    pub fn allows_tool(&self, name: &str) -> bool {
+        allows(&self.tools, name)
+    }
+
+    /// Whether the resource `uri` may be used. A resource template is matched
+    /// as written, so `file:///docs/*` covers `file:///docs/{name}`. A URI
+    /// with a `.` or `..` segment, escaped or not, is never allowed: a server
+    /// resolving it could reach past what a pattern names.
+    pub fn allows_resource(&self, uri: &str) -> bool {
+        let dotted = String::from_utf8_lossy(&percent_decode(uri))
+            .split(['/', '\\'])
+            .any(|segment| matches!(segment, "." | ".."));
+        !dotted && allows(&self.resources, uri)
+    }
+
+    /// Whether the prompt `name` may be used.
+    pub fn allows_prompt(&self, name: &str) -> bool {
+        allows(&self.prompts, name)
+    }
+
+    fn validate(&self, binding: &str) -> Result<(), PolicyError> {
+        let path = &self.path;
+        if !path.starts_with('/')
+            || path.len() > MAX_MCP_PATTERN_LEN
+            || !path
+                .bytes()
+                .all(|c| c.is_ascii_graphic() && c != b'?' && c != b'#')
+        {
+            return refuse(format!(
+                "credential {binding:?} mcp path {path:?} must be an absolute URL path, without a query"
+            ));
+        }
+        for (kind, patterns) in [
+            ("tools", &self.tools),
+            ("resources", &self.resources),
+            ("prompts", &self.prompts),
+        ] {
+            if patterns.len() > MAX_MCP_PATTERNS {
+                return refuse(format!(
+                    "credential {binding:?} mcp {kind} may list at most {MAX_MCP_PATTERNS} patterns, not {}",
+                    patterns.len()
+                ));
+            }
+            if let Some(pattern) = patterns.iter().find(|pattern| {
+                pattern.is_empty()
+                    || pattern.len() > MAX_MCP_PATTERN_LEN
+                    || pattern.chars().any(char::is_control)
+            }) {
+                return refuse(format!(
+                    "credential {binding:?} mcp {kind} pattern {pattern:?} must be non-empty, \
+                     at most {MAX_MCP_PATTERN_LEN} bytes, and hold no control characters"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The segments of `path` a server may route it by (see [`McpScope::covers`]).
+fn route(path: &str) -> Vec<String> {
+    let decoded = percent_decode(path);
+    let decoded = String::from_utf8_lossy(&decoded);
+    let mut segments = Vec::new();
+    for segment in decoded.split(['/', '\\']) {
+        match segment.split(';').next().unwrap_or_default() {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment.to_lowercase()),
+        }
+    }
+    segments
+}
+
+/// `text` with its `%XX` escapes decoded; a `%` not followed by two hex
+/// digits is kept as written.
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes.get(at..at + 3) {
+            Some([b'%', high, low]) if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+                let hex = |c: u8| (c as char).to_digit(16).unwrap_or_default() as u8;
+                decoded.push(hex(*high) << 4 | hex(*low));
+                at += 3;
+            }
+            _ => {
+                decoded.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    decoded
+}
+
+fn allows(patterns: &[String], value: &str) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| pattern_matches(pattern, value))
+}
+
+/// Whether `value` matches `pattern`, in which `*` matches any run of
+/// characters. Each run of literal characters is found leftmost after the
+/// last, which is enough with no other wildcard, and keeps a match linear in
+/// the length of a guest's value.
+pub fn pattern_matches(pattern: &str, value: &str) -> bool {
+    let mut literals = pattern.split('*');
+    let first = literals.next().unwrap_or_default();
+    let Some(mut rest) = value.strip_prefix(first) else {
+        return false;
+    };
+    let mut literals: Vec<&str> = literals.collect();
+    let Some(last) = literals.pop() else {
+        // No `*`: the pattern is the value.
+        return rest.is_empty();
+    };
+    for literal in literals {
+        match rest.find(literal) {
+            Some(at) => rest = &rest[at + literal.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
 }
 
 /// Most bindings one policy may declare. A policy can come from a checkpoint
@@ -280,6 +466,16 @@ impl CredentialPolicy {
             if !binding.injection_location.header && !binding.injection_location.body {
                 return refuse(format!("credential {name:?} enables no injection location"));
             }
+            if let Some(mcp) = &binding.mcp {
+                // Every body sent to the endpoint must be JSON-RPC, so a form
+                // body could never be substituted.
+                if binding.injection_location.body {
+                    return refuse(format!(
+                        "credential {name:?} is for an MCP endpoint, whose requests carry no form body"
+                    ));
+                }
+                mcp.validate(name)?;
+            }
         }
         // Two bindings setting the same header for the same host would leave
         // which value is sent up to declaration order; refuse the ambiguity.
@@ -288,6 +484,12 @@ impl CredentialPolicy {
                 let (Some(ha), Some(hb)) = (&a.set_header, &b.set_header) else {
                     continue;
                 };
+                // Bindings for different MCP endpoints never meet on one request.
+                if let (Some(ma), Some(mb)) = (&a.mcp, &b.mcp) {
+                    if route(&ma.path) != route(&mb.path) {
+                        continue;
+                    }
+                }
                 let overlap = ha == hb
                     && a.allowed_hosts
                         .iter()
@@ -303,16 +505,35 @@ impl CredentialPolicy {
         Ok(())
     }
 
-    /// Bindings that set a header toward `host` for `method`, in declaration
-    /// order.
+    /// Bindings that set a header on a `method` request to `target` (path and
+    /// query) on `host`, in declaration order.
     pub fn header_bindings<'a>(
         &'a self,
         host: &'a str,
         method: &'a str,
+        target: &'a str,
     ) -> impl Iterator<Item = &'a CredentialBinding> + 'a {
         self.credentials.iter().filter(move |b| {
-            b.set_header.is_some() && b.allows_host(host) && b.allows_method(method)
+            b.set_header.is_some()
+                && b.allows_host(host)
+                && b.allows_method(method)
+                && b.allows_target(target)
         })
+    }
+
+    /// The MCP scopes a request to `target` (path and query) on `host` is held
+    /// to: one for each binding whose endpoint it is, whatever the request's
+    /// method and whether or not it carries the credential.
+    pub fn mcp_scopes<'a>(
+        &'a self,
+        host: &'a str,
+        target: &'a str,
+    ) -> impl Iterator<Item = &'a McpScope> + 'a {
+        self.credentials
+            .iter()
+            .filter(move |b| b.allows_host(host))
+            .filter_map(|b| b.mcp.as_ref())
+            .filter(move |mcp| mcp.covers(target))
     }
 
     /// Bindings permitted to substitute toward `host`, in declaration order.
@@ -498,6 +719,7 @@ mod tests {
             injection_location: InjectionLocation::default(),
             methods: default_methods(),
             set_header: None,
+            mcp: None,
         }
     }
 
@@ -691,6 +913,7 @@ mod tests {
             injection_location: InjectionLocation::default(),
             methods: default_methods(),
             set_header: Some(header.into()),
+            mcp: None,
         }
     }
 
@@ -775,11 +998,14 @@ mod tests {
         assert_eq!(env.len(), 1, "{env:?}");
         assert_eq!(env[0].0, "NOTION_API_KEY");
         let setters: Vec<_> = policy
-            .header_bindings("codeload.github.com", "GET")
+            .header_bindings("codeload.github.com", "GET", "/")
             .map(|b| b.name.as_str())
             .collect();
         assert_eq!(setters, ["git"]);
-        assert_eq!(policy.header_bindings("api.notion.com", "GET").count(), 0);
+        assert_eq!(
+            policy.header_bindings("api.notion.com", "GET", "/").count(),
+            0
+        );
     }
 
     #[test]
@@ -826,5 +1052,189 @@ mod tests {
             credentials: vec![b],
         };
         assert!(policy.validate(None).is_err());
+    }
+
+    /// A header-setting binding for `/mcp` on Notion's host that may call the
+    /// `search_*` tools.
+    fn mcp_binding() -> CredentialBinding {
+        CredentialBinding {
+            name: "mcp".into(),
+            environment_variable: String::new(),
+            set_header: Some("authorization".into()),
+            mcp: Some(McpScope {
+                path: "/mcp".into(),
+                tools: vec!["search_*".into()],
+                ..McpScope::default()
+            }),
+            ..notion()
+        }
+    }
+
+    #[test]
+    fn parses_an_mcp_scope_and_refuses_a_key_it_does_not_know() {
+        let binding: CredentialBinding = serde_json::from_str(
+            r#"{"name":"lang","allowed_hosts":["mcp.example.com"],"set_header":"authorization",
+               "mcp":{"path":"/mcp","tools":["lookup_*"],"prompts":["*"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            binding.mcp,
+            Some(McpScope {
+                path: "/mcp".into(),
+                tools: vec!["lookup_*".into()],
+                resources: Vec::new(),
+                prompts: vec!["*".into()],
+            })
+        );
+        CredentialPolicy {
+            credentials: vec![binding],
+        }
+        .validate(None)
+        .unwrap();
+        assert!(serde_json::from_str::<CredentialBinding>(
+            r#"{"name":"lang","allowed_hosts":["mcp.example.com"],"mcp":{"path":"/mcp","tool":["x"]}}"#
+        )
+        .is_err());
+        // A binding without one is written as before.
+        assert!(!serde_json::to_string(&notion()).unwrap().contains("mcp"));
+    }
+
+    #[test]
+    fn an_mcp_scope_needs_a_plain_path_and_patterns() {
+        let refused = |change: &dyn Fn(&mut CredentialBinding)| {
+            let mut binding = mcp_binding();
+            change(&mut binding);
+            CredentialPolicy {
+                credentials: vec![binding],
+            }
+            .validate(None)
+            .unwrap_err()
+            .0
+        };
+        for path in ["", "mcp", "/mcp?session=1", "/mcp#a", "/m cp", "/mcp\n"] {
+            let err = refused(&|b| b.mcp.as_mut().unwrap().path = path.into());
+            assert!(err.contains("absolute URL path"), "{path:?}: {err}");
+        }
+        for pattern in ["", "a\tb"] {
+            let err = refused(&|b| b.mcp.as_mut().unwrap().prompts = vec![pattern.into()]);
+            assert!(err.contains("non-empty"), "{pattern:?}: {err}");
+        }
+        let err = refused(&|b| {
+            b.mcp.as_mut().unwrap().resources = vec!["x".into(); MAX_MCP_PATTERNS + 1];
+        });
+        assert!(err.contains("at most"), "{err}");
+        let err = refused(&|b| b.injection_location.body = true);
+        assert!(err.contains("no form body"), "{err}");
+    }
+
+    #[test]
+    fn a_star_matches_any_run_of_characters_and_nothing_else_is_special() {
+        for (pattern, value, matches) in [
+            ("fetch", "fetch", true),
+            ("fetch", "fetcher", false),
+            ("fetch", "Fetch", false),
+            ("search_*", "search_web", true),
+            ("search_*", "search_", true),
+            ("search_*", "research_web", false),
+            ("*", "", true),
+            ("*_admin_*", "db_admin_drop", true),
+            ("a*b*c", "abc", true),
+            ("a*b*c", "acb", false),
+            ("a*a", "a", false),
+            ("a*a", "aa", true),
+            ("file:///docs/*", "file:///docs/{name}", true),
+            ("file:///docs/*", "file:///etc/passwd", false),
+            ("?", "a", false),
+        ] {
+            assert_eq!(
+                pattern_matches(pattern, value),
+                matches,
+                "{pattern:?} against {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resource_uri_with_a_dot_segment_is_never_allowed() {
+        let scope = McpScope {
+            resources: vec!["file:///docs/*".into()],
+            ..McpScope::default()
+        };
+        assert!(scope.allows_resource("file:///docs/a.md"));
+        assert!(scope.allows_resource("file:///docs/{name}"));
+        for uri in [
+            "file:///docs/../../etc/passwd",
+            "file:///docs/%2e%2e/etc/passwd",
+            "file:///docs/./a.md",
+            "file:///docs/..",
+        ] {
+            assert!(!scope.allows_resource(uri), "{uri}");
+        }
+    }
+
+    #[test]
+    fn bindings_for_different_mcp_endpoints_may_set_the_same_header() {
+        let mut other = mcp_binding();
+        other.name = "other".into();
+        other.mcp.as_mut().unwrap().path = "/readonly/mcp".into();
+        CredentialPolicy {
+            credentials: vec![mcp_binding(), other.clone()],
+        }
+        .validate(None)
+        .unwrap();
+        other.mcp.as_mut().unwrap().path = "/MCP/".into();
+        assert!(CredentialPolicy {
+            credentials: vec![mcp_binding(), other],
+        }
+        .validate(None)
+        .is_err());
+    }
+
+    #[test]
+    fn every_spelling_of_an_mcp_endpoint_a_server_may_route_is_the_endpoint() {
+        let scope = mcp_binding().mcp.unwrap();
+        for target in [
+            "/mcp",
+            "/mcp/",
+            "//mcp",
+            "/MCP",
+            "/m%63p",
+            "/M%43P?x=1",
+            "/./mcp",
+            "/v1/../mcp",
+            "/mcp;jsessionid=1",
+            "\\mcp",
+            "/%2fmcp",
+        ] {
+            assert!(scope.covers(target), "{target:?}");
+        }
+        for target in [
+            "/", "/mcp2", "/v1/mcp", "/mcp/x", "/m%6", "/m%zzp", "/m%+3p",
+        ] {
+            assert!(!scope.covers(target), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn an_mcp_binding_is_used_and_scopes_requests_at_its_endpoint_alone() {
+        let policy = CredentialPolicy {
+            credentials: vec![mcp_binding(), notion()],
+        };
+        policy.validate(None).unwrap();
+        let setters = |target: &str| {
+            policy
+                .header_bindings("api.notion.com", "POST", target)
+                .map(|b| b.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(setters("/mcp"), ["mcp"]);
+        assert_eq!(setters("/mcp?session=1"), ["mcp"]);
+        assert!(setters("/v1/users").is_empty());
+        assert!(setters("/v1/mcp").is_empty());
+        assert_eq!(policy.mcp_scopes("api.notion.com", "/mcp").count(), 1);
+        assert_eq!(policy.mcp_scopes("api.notion.com", "/v1/users").count(), 0);
+        assert_eq!(policy.mcp_scopes("api.github.com", "/mcp").count(), 0);
+        // A binding with no scope is used anywhere on its hosts.
+        assert!(notion().allows_target("/anything"));
     }
 }

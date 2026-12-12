@@ -25,6 +25,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 rustls-pki-types = "1"
+serde = { workspace = true }
 serde_json = "1"
 smolvm-protocol = { path = "../smolvm-protocol", version = "1.26.1" }
 tokio = { version = "1", features = ["full"] }

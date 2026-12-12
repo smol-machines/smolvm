@@ -30,7 +30,8 @@
 //! refused.
 
 use crate::ca::MachineCa;
-use crate::policy::{placeholder_shaped, CredentialPolicy, PLACEHOLDER_PREFIX};
+use crate::mcp::{self, EventFilter, EventTooLong, Listing};
+use crate::policy::{placeholder_shaped, CredentialPolicy, McpScope, PLACEHOLDER_PREFIX};
 use crate::resolver::{CredentialRequest, CredentialResolver, ResolveError};
 use crate::scrub::{Scrubber, Secret, MAX_FORM_LEN};
 use crate::sni::{peek_client_hello, Peek, MAX_CLIENT_HELLO};
@@ -1114,18 +1115,20 @@ impl State {
                 ))
             }
         };
+        // A request to an MCP endpoint is checked against the scope of every
+        // binding for it before any value is resolved, whether or not it
+        // carries the credential.
+        let scopes: Vec<McpScope> = live.policy.mcp_scopes(host, &target).cloned().collect();
+        let lists = match mcp::check_request(&scopes, &body) {
+            Ok(lists) => lists,
+            Err(reason) => return Ok(text(StatusCode::FORBIDDEN, reason)),
+        };
         // A form body is the one body a placeholder is substituted into. Any
         // other body is the workload's data, forwarded as written: an agent's
         // conversation history can quote a placeholder, or a tool's masked
         // print of one, and that text asks for nothing.
-        let form_body = headers.get(header::CONTENT_TYPE).is_some_and(|value| {
-            value.to_str().is_ok_and(|value| {
-                value.split(';').next().is_some_and(|mime| {
-                    mime.trim()
-                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-                })
-            })
-        });
+        let form_body =
+            media_type(&headers).as_deref() == Some("application/x-www-form-urlencoded");
         let body_placeholder = if form_body {
             match find_body_placeholder(&body, is_placeholder) {
                 Ok(found) => found,
@@ -1193,6 +1196,12 @@ impl State {
                     "smolvm credentials: this credential is not allowed for this method",
                 ));
             }
+            if !binding.allows_target(&target) {
+                return Ok(text(
+                    StatusCode::FORBIDDEN,
+                    "smolvm credentials: this credential is not allowed for this path",
+                ));
+            }
             if substitution.is_some() && !binding.injection_location.header {
                 return Ok(text(
                     StatusCode::FORBIDDEN,
@@ -1255,7 +1264,10 @@ impl State {
 
         // Header-setting bindings: the host supplies the whole value and it
         // replaces whatever the guest sent, placeholder or not.
-        for binding in live.policy.header_bindings(host, parts.method.as_str()) {
+        for binding in live
+            .policy
+            .header_bindings(host, parts.method.as_str(), &target)
+        {
             let header_name = binding
                 .set_header
                 .as_deref()
@@ -1357,6 +1369,10 @@ impl State {
         if header_hits > 0 {
             tracing::warn!(machine = %self.machine, host, count = header_hits, "credential value removed from response headers");
         }
+        // The answer to a list request leaves out what the endpoint's scopes do
+        // not allow. Nothing else is held back to be read.
+        let listing = (lists && !scopes.is_empty()).then(|| Listing::new(scopes));
+        let media = media_type(&response_headers);
         let body: BoxBody<Bytes, BoxError> = if let Some(encoding) = decode {
             // The server compressed despite being asked not to: decode the
             // whole body, scrub it, and send it uncompressed.
@@ -1381,6 +1397,10 @@ impl State {
                     StatusCode::BAD_GATEWAY,
                     "smolvm credentials: the compressed response could not be decoded to check it for credentials",
                 ));
+            };
+            let plain = match listing {
+                Some(listing) => listed_whole(listing, media.as_deref(), plain),
+                None => plain,
             };
             // Values bound while the body was collected count too.
             let scrubber = if self.secrets_epoch() != epoch {
@@ -1410,11 +1430,20 @@ impl State {
                     .map_err(|never: std::convert::Infallible| match never {}),
             )
         } else if has_body {
+            let body: BodyStream =
+                Box::pin(upstream.bytes_stream().map_err(|e| Box::new(e) as BoxError));
+            let body = match listing {
+                Some(listing) => match self.listed(host, listing, media.as_deref(), body).await {
+                    Ok(body) => body,
+                    Err(reason) => return Ok(text(StatusCode::BAD_GATEWAY, reason)),
+                },
+                None => body,
+            };
             // Scrubbing changes the length, so the body goes out chunked.
             response_headers.remove(header::CONTENT_LENGTH);
             BodyExt::boxed(StreamBody::new(
                 scrubbed(
-                    upstream.bytes_stream(),
+                    body,
                     scrubber,
                     Rescrub {
                         state: self.clone(),
@@ -1438,6 +1467,116 @@ impl State {
         *reply.headers_mut() = response_headers;
         Ok(reply)
     }
+
+    /// `body`, an MCP endpoint's answer to a list request, of type `media`,
+    /// without the entries `listing` does not allow: server-sent events one
+    /// at a time as each ends, and a JSON answer read whole first. Fails with
+    /// the reason for a 502 when that JSON answer is too large to read or the
+    /// upstream fails.
+    async fn listed(
+        &self,
+        host: &str,
+        listing: Listing,
+        media: Option<&str>,
+        body: BodyStream,
+    ) -> std::result::Result<BodyStream, String> {
+        match media {
+            Some("text/event-stream") => Ok(filtered_events(
+                body,
+                EventFilter::new(listing),
+                self.machine.clone(),
+                host.to_string(),
+            )),
+            Some("application/json") => {
+                let whole = match read_body_capped(
+                    StreamBody::new(body.map_ok(Frame::data)),
+                    ENCODED_LIMIT,
+                )
+                .await
+                {
+                    Ok(Some(whole)) => whole,
+                    Ok(None) => {
+                        return Err(
+                            "smolvm credentials: the MCP response was too large to check".into(),
+                        )
+                    }
+                    Err(e) => {
+                        return Err(format!("smolvm credentials: upstream request failed: {e}"))
+                    }
+                };
+                let whole = listing.filter(&whole).map_or(whole, Bytes::from);
+                Ok(Box::pin(futures_util::stream::iter([Ok::<_, BoxError>(
+                    whole,
+                )])))
+            }
+            _ => Ok(body),
+        }
+    }
+}
+
+/// A response body as it streams to the guest.
+type BodyStream = Pin<Box<dyn Stream<Item = std::result::Result<Bytes, BoxError>> + Send + Sync>>;
+
+/// The media type a `Content-Type` header names, lowercase and without its
+/// parameters.
+fn media_type(headers: &header::HeaderMap) -> Option<String> {
+    let value = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let media = value.split(';').next()?.trim();
+    Some(media.to_ascii_lowercase())
+}
+
+/// `body`, a whole answer to a list request of type `media`, filtered as
+/// [`State::listed`] filters one that streams.
+fn listed_whole(listing: Listing, media: Option<&str>, body: Vec<u8>) -> Vec<u8> {
+    match media {
+        // Already held whole, under the decoded-size limit.
+        Some("text/event-stream") => match EventFilter::new(listing).push(&body, true) {
+            Ok(filtered) => filtered,
+            Err(EventTooLong) => body,
+        },
+        Some("application/json") => listing.filter(&body).unwrap_or(body),
+        _ => body,
+    }
+}
+
+/// `body`, server-sent events from an MCP endpoint, with each event filtered
+/// as it completes. An event too long to check ends the response there.
+fn filtered_events(
+    body: BodyStream,
+    filter: EventFilter,
+    machine: String,
+    host: String,
+) -> BodyStream {
+    Box::pin(futures_util::stream::unfold(
+        Some((body, filter)),
+        move |state| {
+            let (machine, host) = (machine.clone(), host.clone());
+            async move {
+                let (mut body, mut filter) = state?;
+                loop {
+                    let (chunk, last) = match body.next().await {
+                        Some(Ok(chunk)) => (chunk, false),
+                        Some(Err(e)) => return Some((Err(e), None)),
+                        None => (Bytes::new(), true),
+                    };
+                    match filter.push(&chunk, last) {
+                        Ok(out) if last => {
+                            return (!out.is_empty()).then(|| (Ok(Bytes::from(out)), None))
+                        }
+                        Ok(out) if out.is_empty() => continue,
+                        Ok(out) => return Some((Ok(Bytes::from(out)), Some((body, filter)))),
+                        Err(EventTooLong) => {
+                            tracing::warn!(machine = %machine, host = %host, "an MCP event was too long to check; its response was cut off");
+                            return Some((
+                                Err("smolvm credentials: an MCP event was too long to check".into()),
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        },
+    ))
 }
 
 use smolvm_protocol::credentials::PROTECTED_HEADERS;
@@ -1503,7 +1642,7 @@ fn scrubbed<S>(
     rescrub: Rescrub,
 ) -> impl Stream<Item = std::result::Result<Bytes, BoxError>> + Send
 where
-    S: Stream<Item = reqwest::Result<Bytes>> + Send + Unpin + 'static,
+    S: Stream<Item = std::result::Result<Bytes, BoxError>> + Send + Unpin + 'static,
 {
     /// Input bytes passed on that are kept: a form begun in them can still be finished.
     const KEPT: usize = MAX_FORM_LEN - 1;
@@ -1590,7 +1729,7 @@ where
                     }
                     Some(Err(e)) => {
                         scan.done = true;
-                        return Some((Err(Box::new(e) as BoxError), scan));
+                        return Some((Err(e), scan));
                     }
                     None => true,
                 };
@@ -2160,6 +2299,41 @@ mod tests {
                                     ));
                                     reply
                                 }
+                                // An MCP endpoint listing a tool a scope allows and one it does not: as JSON, as
+                                // server-sent events, and as JSON compressed though it was asked not to be.
+                                "/mcp" | "/mcp-events" | "/mcp-gzip" => {
+                                    let list = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"fetch"},{"name":"delete_all"}]}}"#;
+                                    let mut reply = text(StatusCode::OK, "");
+                                    let (media, body) = match path.as_str() {
+                                        "/mcp-events" => (
+                                            "text/event-stream",
+                                            Bytes::from(format!(
+                                                "event: message\ndata: {list}\n\n"
+                                            )),
+                                        ),
+                                        "/mcp-gzip" => {
+                                            use std::io::Write;
+                                            let mut gz = flate2::write::GzEncoder::new(
+                                                Vec::new(),
+                                                flate2::Compression::default(),
+                                            );
+                                            gz.write_all(list.as_bytes()).unwrap();
+                                            reply.headers_mut().insert(
+                                                header::CONTENT_ENCODING,
+                                                header::HeaderValue::from_static("gzip"),
+                                            );
+                                            ("application/json", Bytes::from(gz.finish().unwrap()))
+                                        }
+                                        _ => ("application/json", Bytes::from(list)),
+                                    };
+                                    *reply.body_mut() =
+                                        Full::new(body).map_err(|never| match never {}).boxed();
+                                    reply.headers_mut().insert(
+                                        header::CONTENT_TYPE,
+                                        header::HeaderValue::from_static(media),
+                                    );
+                                    reply
+                                }
                                 _ => text(StatusCode::OK, "upstream ok"),
                             })
                         }
@@ -2228,6 +2402,7 @@ mod tests {
                 injection_location: InjectionLocation::default(),
                 methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
                 set_header: None,
+                mcp: None,
             }],
         };
         fixture_with_policy(policy, CRED_HOST, StaticResolver::new().with("svc", secret)).await
@@ -2374,6 +2549,7 @@ mod tests {
             injection_location: InjectionLocation::default(),
             methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
             set_header: None,
+            mcp: None,
         }
     }
 
@@ -2874,6 +3050,7 @@ mod tests {
                 injection_location: InjectionLocation::default(),
                 methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
                 set_header: None,
+                mcp: None,
             }],
         }
     }
@@ -2967,6 +3144,7 @@ mod tests {
             injection_location: InjectionLocation::default(),
             methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
             set_header: None,
+            mcp: None,
         };
         let policy = CredentialPolicy {
             credentials: vec![binding("svc", "SVC_TOKEN", CRED_HOST)],
@@ -3078,6 +3256,7 @@ mod tests {
                 injection_location: InjectionLocation::default(),
                 methods: vec!["GET".into()],
                 set_header: Some("authorization".into()),
+                mcp: None,
             }],
         };
         fixture_with_policy(
@@ -3140,6 +3319,7 @@ mod tests {
                 injection_location: InjectionLocation::default(),
                 methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
                 set_header: Some("authorization".into()),
+                mcp: None,
             }],
         };
         let f = fixture_with_policy(policy, CRED_HOST, StaticResolver::new()).await;
@@ -3152,6 +3332,210 @@ mod tests {
             f.upstream.seen.lock().unwrap().is_empty(),
             "nothing reached upstream"
         );
+    }
+
+    /// A binding for the MCP endpoint `path` that allows the tool `fetch`
+    /// alone, sending its credential in `Authorization` (`set_header`) or for
+    /// a placeholder in `MCP_TOKEN`.
+    async fn mcp_fixture(path: &str, set_header: bool) -> Fixture {
+        let policy = CredentialPolicy {
+            credentials: vec![CredentialBinding {
+                name: "mcp".into(),
+                environment_variable: if set_header {
+                    String::new()
+                } else {
+                    "MCP_TOKEN".into()
+                },
+                allowed_hosts: vec![CRED_HOST.into()],
+                injection_location: InjectionLocation::default(),
+                methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
+                set_header: set_header.then(|| "authorization".into()),
+                mcp: Some(McpScope {
+                    path: path.into(),
+                    tools: vec!["fetch".into()],
+                    ..McpScope::default()
+                }),
+            }],
+        };
+        let value = if set_header {
+            "Bearer mcp-token"
+        } else {
+            "mcp-token"
+        };
+        fixture_with_policy(policy, CRED_HOST, StaticResolver::new().with("mcp", value)).await
+    }
+
+    /// A JSON-RPC POST to `path`, with `headers` (each ending in CRLF) before the body.
+    fn mcp_post(path: &str, headers: &str, body: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {CRED_HOST}\r\n{headers}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const CALL_FETCH: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{}}}"#;
+    const CALL_DELETE_ALL: &str =
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delete_all"}}"#;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_mcp_call_outside_the_scope_is_refused_before_anything_is_sent() {
+        let f = mcp_fixture("/mcp", true).await;
+        let refused = guest_request(
+            &f,
+            f.ca_pem.as_bytes(),
+            CRED_HOST,
+            &mcp_post("/mcp", "", CALL_DELETE_ALL),
+        )
+        .await
+        .unwrap();
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        assert!(
+            refused.contains("\"delete_all\" is not allowed"),
+            "{refused}"
+        );
+        assert!(
+            f.upstream.seen.lock().unwrap().is_empty(),
+            "nothing reached upstream"
+        );
+        let allowed = guest_request(
+            &f,
+            f.ca_pem.as_bytes(),
+            CRED_HOST,
+            &mcp_post("/mcp", "", CALL_FETCH),
+        )
+        .await
+        .unwrap();
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+        assert_eq!(
+            f.upstream.seen.lock().unwrap().clone(),
+            vec![("Bearer mcp-token".to_string(), "/mcp".to_string())]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_mcp_credential_is_used_at_its_endpoint_alone() {
+        let f = mcp_fixture("/mcp", true).await;
+        // Another path is not the endpoint: no header, and no check.
+        let request =
+            format!("POST /other HTTP/1.1\r\nHost: {CRED_HOST}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nname");
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        // Any spelling of the endpoint's path a server may route to it is the endpoint.
+        for path in ["/mcp/", "/MCP", "/m%63p"] {
+            let refused = guest_request(
+                &f,
+                f.ca_pem.as_bytes(),
+                CRED_HOST,
+                &mcp_post(path, "", CALL_DELETE_ALL),
+            )
+            .await
+            .unwrap();
+            assert!(refused.starts_with("HTTP/1.1 403"), "{path}: {refused}");
+        }
+        let allowed = guest_request(
+            &f,
+            f.ca_pem.as_bytes(),
+            CRED_HOST,
+            &mcp_post("/mcp/", "", CALL_FETCH),
+        )
+        .await
+        .unwrap();
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+        assert_eq!(
+            f.upstream.seen.lock().unwrap().clone(),
+            vec![
+                (String::new(), "/other".to_string()),
+                ("Bearer mcp-token".to_string(), "/mcp/".to_string())
+            ]
+        );
+        // A placeholder sent anywhere else is refused.
+        let f = mcp_fixture("/mcp", false).await;
+        let request = format!(
+            "GET /other HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            f.placeholder
+        );
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert!(response.contains("not allowed for this path"), "{response}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_to_an_mcp_endpoint_is_held_to_its_scope_without_the_credential_too() {
+        let f = mcp_fixture("/mcp", false).await;
+        let refused = guest_request(
+            &f,
+            f.ca_pem.as_bytes(),
+            CRED_HOST,
+            &mcp_post("/mcp", "", CALL_DELETE_ALL),
+        )
+        .await
+        .unwrap();
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        let auth = format!("Authorization: Bearer {}\r\n", f.placeholder);
+        let allowed = guest_request(
+            &f,
+            f.ca_pem.as_bytes(),
+            CRED_HOST,
+            &mcp_post("/mcp", &auth, CALL_FETCH),
+        )
+        .await
+        .unwrap();
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+        assert_eq!(
+            f.upstream.seen.lock().unwrap().clone(),
+            vec![("Bearer mcp-token".to_string(), "/mcp".to_string())]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_mcp_endpoint_offers_only_the_tools_its_scope_allows() {
+        for path in ["/mcp", "/mcp-events", "/mcp-gzip"] {
+            let f = mcp_fixture(path, true).await;
+            let response = guest_request(
+                &f,
+                f.ca_pem.as_bytes(),
+                CRED_HOST,
+                &mcp_post(
+                    path,
+                    "",
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+            let body = chunked_body(&response);
+            assert!(
+                body.contains(r#""tools":[{"name":"fetch"}]"#),
+                "{path}: {body}"
+            );
+            assert!(!body.contains("delete_all"), "{path}: {body}");
+        }
+    }
+
+    /// The body of a raw HTTP/1.1 response, with chunked framing taken off.
+    fn chunked_body(response: &str) -> String {
+        let (head, mut rest) = response.split_once("\r\n\r\n").unwrap_or((response, ""));
+        if !head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            return rest.to_string();
+        }
+        let mut body = String::new();
+        while let Some((size, after)) = rest.split_once("\r\n") {
+            let size = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+            if size == 0 || after.len() < size {
+                break;
+            }
+            body.push_str(&after[..size]);
+            rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+        }
+        body
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3207,6 +3591,7 @@ mod tests {
                 },
                 methods: vec!["POST".into()],
                 set_header: None,
+                mcp: None,
             }],
         };
         let secret = "token+with&separator=1";
@@ -3270,6 +3655,7 @@ mod tests {
                 },
                 methods: vec!["POST".into()],
                 set_header: None,
+                mcp: None,
             }],
         };
         let f = fixture_with_policy(
@@ -3329,6 +3715,7 @@ mod tests {
             injection_location: InjectionLocation::default(),
             methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
             set_header: set_header.map(Into::into),
+            mcp: None,
         };
         for set_header in [None, Some("authorization")] {
             let policy = CredentialPolicy {
