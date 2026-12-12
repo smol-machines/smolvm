@@ -287,6 +287,21 @@ pub(crate) fn resolve_request_secrets(
         .map_err(classify_resolution_error)
 }
 
+/// Parse `(cols, rows)` from a WebSocket `"resize"` control frame.
+///
+/// Defaults missing or non-unsigned fields to `80x24`, and clamps to
+/// `1..=u16::MAX` so large values (e.g. `65536`) do not wrap to `0` on
+/// `as u16`.
+pub(crate) fn parse_pty_resize(v: &serde_json::Value) -> (u16, u16) {
+    let dim = |key: &str, default: u64| {
+        v[key]
+            .as_u64()
+            .unwrap_or(default)
+            .clamp(1, u64::from(u16::MAX)) as u16
+    };
+    (dim("cols", 80), dim("rows", 24))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,6 +556,27 @@ mod tests {
             !matches!(mapped, ApiError::BadRequest(_)),
             "Internal must not map to 4xx: {:?}",
             mapped
+        );
+    }
+
+    #[test]
+    fn parse_pty_resize_clamps_and_defaults() {
+        assert_eq!(parse_pty_resize(&serde_json::json!({})), (80, 24));
+        assert_eq!(
+            parse_pty_resize(&serde_json::json!({"cols": 120, "rows": 40})),
+            (120, 40)
+        );
+        assert_eq!(
+            parse_pty_resize(&serde_json::json!({"cols": 0, "rows": 0})),
+            (1, 1)
+        );
+        assert_eq!(
+            parse_pty_resize(&serde_json::json!({"cols": 65536, "rows": u64::MAX})),
+            (u16::MAX, u16::MAX)
+        );
+        assert_eq!(
+            parse_pty_resize(&serde_json::json!({"cols": -5, "rows": "bad"})),
+            (80, 24)
         );
     }
 }
