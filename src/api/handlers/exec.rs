@@ -957,8 +957,7 @@ pub(crate) async fn bridge_interactive<S, F>(
                     match serde_json::from_str::<serde_json::Value>(t.as_str()) {
                         Ok(v) if v["type"] == "resize" => {
                             if tty {
-                                let cols = v["cols"].as_u64().unwrap_or(80) as u16;
-                                let rows = v["rows"].as_u64().unwrap_or(24) as u16;
+                                let (cols, rows) = super::parse_pty_resize(&v);
                                 in_tx.send(InteractiveInput::Resize { cols, rows }).await
                             } else {
                                 Ok(())

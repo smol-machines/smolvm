@@ -814,8 +814,7 @@ async fn attach(socket: WebSocket, session: Arc<ExecSession>, after: u64) {
                                 }
                             }
                             Some("resize") => {
-                                let cols = v["cols"].as_u64().unwrap_or(80) as u16;
-                                let rows = v["rows"].as_u64().unwrap_or(24) as u16;
+                                let (cols, rows) = super::parse_pty_resize(&v);
                                 session.resize(cols, rows).await;
                             }
                             Some("eof") => {
