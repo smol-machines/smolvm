@@ -510,9 +510,9 @@ test_exec_does_not_write_disks() (
     # Compare the same set of devices in both samples. Missing, malformed,
     # duplicated or decreasing counters cannot establish that a disk was idle.
     max_disk_delta() {
-        awk -v before="$1" -v after="$2" 'BEGIN {
-            n = split(before, rows, "\n")
-            m = split(after, later, "\n")
+        BEFORE="$1" AFTER="$2" awk 'BEGIN {
+            n = split(ENVIRON["BEFORE"], rows, "\n")
+            m = split(ENVIRON["AFTER"], later, "\n")
             if (!n || n != m) exit 1
             for (i = 1; i <= n; i++) {
                 if (rows[i] !~ /^vd[a-z]+=[0-9]+$/) exit 1
