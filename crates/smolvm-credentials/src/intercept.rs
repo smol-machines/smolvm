@@ -1399,7 +1399,10 @@ impl State {
                 ));
             };
             let plain = match listing {
-                Some(listing) => listed_whole(listing, media.as_deref(), plain),
+                Some(listing) => match listed_whole(listing, media.as_deref(), plain) {
+                    Ok(plain) => plain,
+                    Err(reason) => return Ok(text(StatusCode::BAD_GATEWAY, reason)),
+                },
                 None => plain,
             };
             // Values bound while the body was collected count too.
@@ -1527,15 +1530,28 @@ fn media_type(headers: &header::HeaderMap) -> Option<String> {
 
 /// `body`, a whole answer to a list request of type `media`, filtered as
 /// [`State::listed`] filters one that streams.
-fn listed_whole(listing: Listing, media: Option<&str>, body: Vec<u8>) -> Vec<u8> {
+fn listed_whole(
+    listing: Listing,
+    media: Option<&str>,
+    body: Vec<u8>,
+) -> std::result::Result<Vec<u8>, String> {
     match media {
-        // Already held whole, under the decoded-size limit.
-        Some("text/event-stream") => match EventFilter::new(listing).push(&body, true) {
-            Ok(filtered) => filtered,
-            Err(EventTooLong) => body,
-        },
-        Some("application/json") => listing.filter(&body).unwrap_or(body),
-        _ => body,
+        // The whole stream is under the decoded-body limit; each event must
+        // also be small enough to check, just as in an uncompressed stream.
+        Some("text/event-stream") => {
+            EventFilter::new(listing)
+                .push(&body, true)
+                .map_err(|EventTooLong| {
+                    "smolvm credentials: an MCP event was too long to check".into()
+                })
+        }
+        Some("application/json") => {
+            if body.len() > ENCODED_LIMIT {
+                return Err("smolvm credentials: the MCP response was too large to check".into());
+            }
+            Ok(listing.filter(&body).unwrap_or(body))
+        }
+        _ => Ok(body),
     }
 }
 
@@ -2301,7 +2317,11 @@ mod tests {
                                 }
                                 // An MCP endpoint listing a tool a scope allows and one it does not: as JSON, as
                                 // server-sent events, and as JSON compressed though it was asked not to be.
-                                "/mcp" | "/mcp-events" | "/mcp-gzip" => {
+                                "/mcp"
+                                | "/mcp-events"
+                                | "/mcp-gzip"
+                                | "/mcp-gzip-large"
+                                | "/mcp-events-gzip-large" => {
                                     let list = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"fetch"},{"name":"delete_all"}]}}"#;
                                     let mut reply = text(StatusCode::OK, "");
                                     let (media, body) = match path.as_str() {
@@ -2311,18 +2331,43 @@ mod tests {
                                                 "event: message\ndata: {list}\n\n"
                                             )),
                                         ),
-                                        "/mcp-gzip" => {
+                                        "/mcp-gzip"
+                                        | "/mcp-gzip-large"
+                                        | "/mcp-events-gzip-large" => {
                                             use std::io::Write;
                                             let mut gz = flate2::write::GzEncoder::new(
                                                 Vec::new(),
                                                 flate2::Compression::default(),
                                             );
+                                            let events = path == "/mcp-events-gzip-large";
+                                            if events {
+                                                gz.write_all(b"data: ").unwrap();
+                                            }
                                             gz.write_all(list.as_bytes()).unwrap();
+                                            if events {
+                                                gz.write_all(b"\n:").unwrap();
+                                            }
+                                            if path.ends_with("-large") {
+                                                let padding = vec![b' '; 64 * 1024];
+                                                for _ in 0..ENCODED_LIMIT / padding.len() {
+                                                    gz.write_all(&padding).unwrap();
+                                                }
+                                            }
+                                            if events {
+                                                gz.write_all(b"\n\n").unwrap();
+                                            }
                                             reply.headers_mut().insert(
                                                 header::CONTENT_ENCODING,
                                                 header::HeaderValue::from_static("gzip"),
                                             );
-                                            ("application/json", Bytes::from(gz.finish().unwrap()))
+                                            (
+                                                if events {
+                                                    "text/event-stream"
+                                                } else {
+                                                    "application/json"
+                                                },
+                                                Bytes::from(gz.finish().unwrap()),
+                                            )
                                         }
                                         _ => ("application/json", Bytes::from(list)),
                                     };
@@ -3489,6 +3534,31 @@ mod tests {
             f.upstream.seen.lock().unwrap().clone(),
             vec![("Bearer mcp-token".to_string(), "/mcp".to_string())]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compressed_mcp_listings_obey_the_decoded_response_limit() {
+        for path in ["/mcp-gzip-large", "/mcp-events-gzip-large"] {
+            let f = mcp_fixture(path, true).await;
+            let response = guest_request(
+                &f,
+                f.ca_pem.as_bytes(),
+                CRED_HOST,
+                &mcp_post(
+                    path,
+                    "",
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 502"),
+                "{path}: {}",
+                &response[..response.len().min(400)]
+            );
+            assert!(!chunked_body(&response).contains("delete_all"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -190,8 +190,11 @@ binding it replaces.
   `resources/templates/list`) leaves out the entries the scope does not allow,
   so a client is not offered what it cannot use. To do this smolvm reads a JSON
   answer whole, and each server-sent event of a streamed one until it ends,
-  each up to 64 MiB. A larger JSON answer fails with a `502`; a larger event
-  ends the stream. No other response is held back.
+  each up to 64 MiB after decompression. A larger JSON answer fails with a
+  `502`; a larger event ends the stream, or fails with a `502` if the response
+  was compressed and read whole before forwarding. The event limit applies
+  to each event, not the entire stream. No other response is held back for
+  list filtering.
 - When more than one binding scopes the same endpoint, a request, and a list
   entry, must be allowed by each of them. Bindings for different endpoints on
   one host may set the same header.

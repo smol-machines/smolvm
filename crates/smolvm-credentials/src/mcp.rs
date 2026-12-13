@@ -445,14 +445,14 @@ impl EventFilter {
             };
             if at == self.line {
                 // A blank line ends the event.
-                self.pass_on(event, end, &mut out);
+                self.pass_on(event, end, &mut out)?;
                 event = end;
             }
             self.line = end;
             self.searched = end;
         }
         if last && event < self.pending.len() {
-            self.pass_on(event, self.pending.len(), &mut out);
+            self.pass_on(event, self.pending.len(), &mut out)?;
             event = self.pending.len();
             self.line = event;
             self.searched = event;
@@ -466,12 +466,16 @@ impl EventFilter {
         Ok(out)
     }
 
-    fn pass_on(&self, start: usize, end: usize, out: &mut Vec<u8>) {
+    fn pass_on(&self, start: usize, end: usize, out: &mut Vec<u8>) -> Result<(), EventTooLong> {
+        if end - start > MAX_EVENT {
+            return Err(EventTooLong);
+        }
         let event = &self.pending[start..end];
         match self.listing.filter_event(event) {
             Some(filtered) => out.extend_from_slice(&filtered),
             None => out.extend_from_slice(event),
         }
+        Ok(())
     }
 }
 
@@ -756,6 +760,33 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "data: {\"id\":2,\"result\":{\"prompts\":[]}}\n"
         );
+    }
+
+    #[test]
+    fn completed_events_still_obey_the_size_limit() {
+        let mut event = vec![b'x'; MAX_EVENT + 1];
+        event.extend_from_slice(b"\n\n");
+        for split in [0, MAX_EVENT] {
+            let mut filter = EventFilter::new(Listing::new(vec![scope()]));
+            assert!(filter.push(&event[..split], false).unwrap().is_empty());
+            assert!(
+                filter.push(&event[split..], false).is_err(),
+                "split at {split}"
+            );
+        }
+        // EOF also completes an event; it must not bypass the limit.
+        let mut filter = EventFilter::new(Listing::new(vec![scope()]));
+        assert!(filter.push(&event[..MAX_EVENT + 1], true).is_err());
+    }
+
+    #[test]
+    fn the_limit_is_per_event_instead_of_per_chunk() {
+        let mut event = vec![b'x'; MAX_EVENT / 2];
+        event.extend_from_slice(b"\n\n");
+        let chunk = [event.as_slice(), event.as_slice()].concat();
+        assert!(chunk.len() > MAX_EVENT);
+        let mut filter = EventFilter::new(Listing::new(vec![scope()]));
+        assert_eq!(filter.push(&chunk, false).unwrap(), chunk);
     }
 
     #[test]
