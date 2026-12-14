@@ -22,6 +22,8 @@ pub(crate) struct LogWriter {
     file: std::fs::File,
     tty: bool,
     partial: [Vec<u8>; 3],
+    /// Entries of the current chunk, written to the file in one call.
+    pending: Vec<u8>,
 }
 
 impl LogWriter {
@@ -34,6 +36,7 @@ impl LogWriter {
             file,
             tty,
             partial: Default::default(),
+            pending: Vec::new(),
         })
     }
 
@@ -44,6 +47,7 @@ impl LogWriter {
         if self.tty {
             // A terminal's output is not line-structured; log it as it comes.
             self.entry(stream, data);
+            self.write_pending();
             return;
         }
         let mut partial = std::mem::take(&mut self.partial[idx]);
@@ -69,6 +73,7 @@ impl LogWriter {
             }
         }
         self.partial[idx] = partial;
+        self.write_pending();
     }
 
     /// Log whatever partial lines are left, at the process's exit.
@@ -79,7 +84,17 @@ impl LogWriter {
                 self.entry(stream, &rest);
             }
         }
+        self.write_pending();
         let _ = self.file.flush();
+    }
+
+    // One write per chunk of output rather than one per line: a chatty
+    // container's lines arrive many to a chunk.
+    fn write_pending(&mut self) {
+        if !self.pending.is_empty() {
+            let _ = self.file.write_all(&self.pending);
+            self.pending.clear();
+        }
     }
 
     fn entry(&mut self, stream: u8, data: &[u8]) {
@@ -88,9 +103,8 @@ impl LogWriter {
             stream: if stream == 2 { "stderr" } else { "stdout" }.into(),
             time: super::util::now_rfc3339(),
         };
-        if let Ok(mut line) = serde_json::to_vec(&entry) {
-            line.push(b'\n');
-            let _ = self.file.write_all(&line);
+        if serde_json::to_writer(&mut self.pending, &entry).is_ok() {
+            self.pending.push(b'\n');
         }
     }
 }
