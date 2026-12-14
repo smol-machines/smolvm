@@ -1221,12 +1221,19 @@ const CHECKPOINT_STATE_DIR: &str = "checkpoint";
 /// (2026-12-10). The RAM image and the disks in that directory were already
 /// the host's; the directory itself, and the files beside them, were not.
 fn in_checkpoint_state_dir(entry_path: &Path) -> bool {
+    in_root_dir(entry_path, CHECKPOINT_STATE_DIR)
+}
+
+/// The agent rootfs a checkpoint carries, as a directory at the archive's root.
+const CARRIED_AGENT_ROOTFS_DIR: &str = "agent-rootfs";
+
+/// Whether `entry_path` is the directory `name` at the archive's root or
+/// something inside it.
+fn in_root_dir(entry_path: &Path, name: &str) -> bool {
     entry_path
         .components()
         .find(|part| !matches!(part, std::path::Component::CurDir))
-        .is_some_and(
-            |part| matches!(part, std::path::Component::Normal(name) if name == CHECKPOINT_STATE_DIR),
-        )
+        .is_some_and(|part| matches!(part, std::path::Component::Normal(first) if first == name))
 }
 
 /// Whether `entry_path` is [`CHECKPOINT_STATE_DIR`] at the archive's root.
@@ -1632,13 +1639,20 @@ fn safe_unpack_skipping<R: Read>(
         // a 0700 data directory arrived as 0755, which PostgreSQL refuses to
         // start on, and a 0700 `.ssh` arrived world-readable.
         //
-        // Masked to the permission bits so a hostile header cannot carry setuid,
-        // setgid or sticky through, matching the sparse path.
+        // Masked to the permission bits so a hostile header cannot carry setuid
+        // or setgid through, nor sticky outside a carried agent rootfs, matching
+        // the sparse path.
         if entry_type == tar::EntryType::Directory {
+            let archived = entry.header().mode().unwrap_or(0o755);
             let mode = if host_disk {
                 0o700
+            } else if checkpoint && in_root_dir(&entry_path, CARRIED_AGENT_ROOTFS_DIR) {
+                // A restore boots the carried rootfs only if it has the digest
+                // the checkpoint recorded, which counts the sticky bit of `/tmp`.
+                // A sticky directory grants nothing, so that bit is kept here.
+                archived & 0o1777
             } else {
-                entry.header().mode().unwrap_or(0o755) & 0o777
+                archived & 0o777
             };
             // The directory of a checkpoint's own state is the host's, not the
             // guest's: the restore opens the RAM image in it and refuses one
@@ -7844,6 +7858,64 @@ mod tests {
                 "a guest directory keeps its mode"
             );
         }
+    }
+
+    /// A restore boots a checkpoint's carried agent rootfs only when it
+    /// unpacks to the digest the checkpoint recorded, and that digest counts
+    /// the sticky bit of `/tmp` and `/var/tmp`. A setgid bit still never
+    /// reaches the host.
+    #[cfg(unix)]
+    #[test]
+    fn a_carried_agent_rootfs_unpacks_to_the_digest_it_was_captured_with() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("source");
+        for dir in ["bin", "tmp", "var/tmp"] {
+            fs::create_dir_all(source.join(dir)).unwrap();
+        }
+        fs::write(source.join("bin/sh"), b"busybox").unwrap();
+        for dir in ["tmp", "var/tmp"] {
+            fs::set_permissions(source.join(dir), fs::Permissions::from_mode(0o1777)).unwrap();
+        }
+        let mut builder = tar::Builder::new(Vec::new());
+        builder.append_dir_all("agent-rootfs", &source).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o3777);
+        header.set_size(0);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "agent-rootfs/shared/", &b""[..])
+            .unwrap();
+        let bytes = builder.into_inner().unwrap();
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        safe_unpack_skipping(
+            &mut tar::Archive::new(&bytes[..]),
+            &dest,
+            &SafeUnpackLimits::from_env(),
+            true,
+            false,
+            true,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let carried = dest.join("agent-rootfs");
+        let mode = |path: &str| {
+            fs::metadata(carried.join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("shared"), 0o1777);
+        fs::remove_dir(carried.join("shared")).unwrap();
+        assert_eq!(
+            crate::assets::agent_rootfs_digest(&carried).unwrap(),
+            crate::assets::agent_rootfs_digest(&source).unwrap()
+        );
     }
 
     // A pack's or checkpoint's own files are opened by the host, which would
