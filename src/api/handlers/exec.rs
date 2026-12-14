@@ -178,7 +178,8 @@ async fn exec_buffered(
     // overlay); plain machines run it in the VM.
     if req.background {
         let command = req.command.clone();
-        let user = req.user.clone();
+        let user =
+            crate::api::handlers::machine_command_user(req.user.clone(), machine_rec.as_ref());
         let machine_rec = machine_rec.clone();
         // An exec may be what establishes the workload container — the machine's
         // command exited, or the image's own default was short-lived — and that
@@ -230,7 +231,7 @@ async fn exec_buffered(
     // Env and workdir were resolved once above, shared with the background
     // path (see `machine_command_context` for precedence).
     let command = req.command.clone();
-    let user = req.user.clone();
+    let user = crate::api::handlers::machine_command_user(req.user.clone(), machine_rec.as_ref());
     let timeout = req.timeout_secs.map(Duration::from_secs);
     let stdin_data = req.stdin.clone();
 
@@ -341,7 +342,7 @@ pub async fn exec_stream(
     )?;
 
     let command = req.command.clone();
-    let user = req.user.clone();
+    let user = crate::api::handlers::machine_command_user(req.user.clone(), machine_rec.as_ref());
     let timeout = req.timeout_secs.map(Duration::from_secs);
     let stdin_data = req.stdin.map(String::into_bytes);
 
