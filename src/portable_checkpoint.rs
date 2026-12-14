@@ -4234,6 +4234,9 @@ fn arm_feature_components(name: &str) -> Vec<String> {
         // respectively, rather than optional host CPU instructions. The
         // timer register state and counter-rate contract are checked separately.
         "FEAT_CPUID" | "FEAT_EVTSTRM" => &[],
+        // RPRES adds no instruction: it only sharpens FRECPE and FRSQRTE when
+        // FPCR.AH is set, so a guest given it keeps running on a host without it.
+        "FEAT_RPRES" => &[],
         _ => return vec![upper],
     };
     parts.iter().map(|part| (*part).to_string()).collect()
@@ -13648,10 +13651,13 @@ mod aarch64_feature_contract_tests {
     #[test]
     fn an_m4_checkpoint_is_refused_on_an_m1() {
         let missing = missing_features(&m4(), &m1());
+        // RPRES is not required, so an M4 checkpoint also restores on
+        // Neoverse V2 cloud hosts, which lack it.
+        let mut expected = v(M4_ONLY);
+        expected.retain(|name| name != "FEAT_RPRES");
         assert_eq!(
-            missing,
-            v(M4_ONLY),
-            "every M4-only feature must be reported"
+            missing, expected,
+            "every M4-only feature that adds instructions must be reported"
         );
         assert!(missing.contains(&"FEAT_BF16".to_string()));
         assert!(missing.contains(&"FEAT_I8MM".to_string()));
