@@ -685,7 +685,7 @@ impl ServeStartCmd {
             .map_err(|error| {
                 smolvm::error::Error::config(
                     "bind guest rollout ingress",
-                    format!("{guest_rollout_addr}: {error}"),
+                    guest_rollout_bind_error(guest_rollout_addr, &error),
                 )
             })?;
         let guest_rollout_app = smolvm::api::guest_rollout::create_router(state.clone());
@@ -1073,6 +1073,21 @@ impl ListenTarget {
                 format!("invalid address '{}': expected ADDR:PORT", value),
             ))
         }
+    }
+}
+
+/// Every server binds the guest rollout port whatever `--listen` says, so a
+/// port in use most likely means another server; say to stop it, and name the
+/// flags a separate server needs instead.
+fn guest_rollout_bind_error(addr: SocketAddr, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        format!(
+            "{addr}: {error}; another `smolvm serve` (or another program) may hold this \
+             port: stop it first, or give a separate server its own --listen and \
+             --guest-rollout-port <PORT> (or SMOLVM_GUEST_ROLLOUT_HOST_PORT)"
+        )
+    } else {
+        format!("{addr}: {error}")
     }
 }
 
@@ -1467,6 +1482,25 @@ fn cap_vm_slice_memory() -> bool {
 mod tests {
     use super::ListenTarget;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_taken_guest_rollout_port_names_the_flag_that_moves_it() {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 10081));
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        let message = super::guest_rollout_bind_error(addr, &in_use);
+        assert!(message.starts_with("127.0.0.1:10081: "), "{message}");
+        assert!(message.contains("stop it first"), "{message}");
+        assert!(message.contains("--listen"), "{message}");
+        assert!(message.contains("--guest-rollout-port"), "{message}");
+        assert!(
+            message.contains("SMOLVM_GUEST_ROLLOUT_HOST_PORT"),
+            "{message}"
+        );
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let message = super::guest_rollout_bind_error(addr, &denied);
+        assert_eq!(message, format!("127.0.0.1:10081: {denied}"));
+    }
 
     #[test]
     fn a_server_keeps_larger_checkpoint_caches_than_the_cli() {
