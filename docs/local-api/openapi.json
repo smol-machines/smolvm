@@ -874,7 +874,7 @@
             }
           },
           "409": {
-            "description": "Stdin is closed, or the session takes none",
+            "description": "Stdin is closed, the command has exited (code `EXEC_EXITED`), or the session takes none",
             "content": {
               "application/json": {
                 "schema": {
