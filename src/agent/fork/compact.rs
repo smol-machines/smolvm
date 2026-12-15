@@ -1213,7 +1213,7 @@ fn flatten_in_place(
         // file about to be replaced. They admit the flattened one before it
         // takes the name, and are moved to it after, so a walk finds a backing
         // its grant names whichever file is at the path.
-        crate::disk_grants::expect_replacement(&meta, &file);
+        crate::disk_grants::expect_replacement(&meta, target, &file);
         std::fs::rename(&partial, target).map_err(|e| compact_err("publish flat layer", e))?;
         crate::disk_grants::rebind_backing(&meta, target);
         #[cfg(test)]
