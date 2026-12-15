@@ -1479,6 +1479,30 @@ fn reading_sparse() {
     assert!(entries.next().is_none());
 }
 
+/// A file larger than one copy buffer arrives whole, through a reader that
+/// returns short reads.
+#[test]
+fn extract_large_file() {
+    let data: Vec<u8> = (0..(3 << 20) + 123)
+        .map(|i: usize| (i % 251) as u8)
+        .collect();
+    let mut builder = Builder::new(Vec::new());
+    let mut header = Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "large.bin", &data[..])
+        .unwrap();
+    let bytes = builder.into_inner().unwrap();
+
+    let td = TempBuilder::new().prefix("tar-rs").tempdir().unwrap();
+    Archive::new(random_cursor_reader(&bytes))
+        .unpack(td.path())
+        .unwrap();
+    assert_eq!(fs::read(td.path().join("large.bin")).unwrap(), data);
+}
+
 #[test]
 fn extract_sparse() {
     let rdr = random_cursor_reader(tar!("sparse.tar"));
