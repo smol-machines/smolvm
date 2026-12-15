@@ -875,7 +875,7 @@ impl ServeStartCmd {
 
         let listener = tokio::net::TcpListener::bind(addr)
             .await
-            .map_err(smolvm::error::Error::Io)?;
+            .map_err(|error| listen_bind_error(addr, &error, "--listen <ADDR:PORT|PATH>"))?;
 
         tracing::info!(address = %addr, "starting HTTP API server");
         println!("smolvm API server listening on http://{}", addr);
@@ -929,8 +929,9 @@ impl ServeStartCmd {
             // accept loop (a TCP timeout the agent can't distinguish from a dead
             // node); an isolated reactor turns that into a fast `503` driven by
             // the runtime-liveness heartbeat (see `ApiState::runtime_stalled`).
-            let std_listener =
-                std::net::TcpListener::bind(local_addr).map_err(smolvm::error::Error::Io)?;
+            let std_listener = std::net::TcpListener::bind(local_addr).map_err(|error| {
+                listen_bind_error(local_addr, &error, "--tls-local-listen <ADDR:PORT>")
+            })?;
             std_listener
                 .set_nonblocking(true)
                 .map_err(smolvm::error::Error::Io)?;
@@ -1008,7 +1009,7 @@ impl ServeStartCmd {
             .serve(app.into_make_service())
             .await;
         log_requests_cut_off();
-        result.map_err(smolvm::error::Error::Io)
+        result.map_err(|error| listen_bind_error(addr, &error, "--listen <ADDR:PORT|PATH>"))
     }
 
     #[cfg(unix)]
@@ -1089,6 +1090,21 @@ fn guest_rollout_bind_error(addr: SocketAddr, error: &std::io::Error) -> String 
     } else {
         format!("{addr}: {error}")
     }
+}
+
+/// Format a bind failure for a server listener (`--listen` or
+/// `--tls-local-listen`) so the error names the address and, on `AddrInUse`,
+/// tells the operator to stop the holder or pass another address with that flag.
+fn listen_bind_error(addr: SocketAddr, error: &std::io::Error, flag: &str) -> smolvm::error::Error {
+    let detail = if error.kind() == std::io::ErrorKind::AddrInUse {
+        format!(
+            "{addr}: {error}; another `smolvm serve` (or another program) may hold this \
+             port: stop it first, or pass a different address with {flag}"
+        )
+    } else {
+        format!("{addr}: {error}")
+    };
+    smolvm::error::Error::config("bind API listener", detail)
 }
 
 /// True for an address only this host can reach: 127.0.0.0/8, `::1`, and
@@ -1500,6 +1516,23 @@ mod tests {
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let message = super::guest_rollout_bind_error(addr, &denied);
         assert_eq!(message, format!("127.0.0.1:10081: {denied}"));
+    }
+
+    #[test]
+    fn a_taken_listen_port_names_the_address_and_flag() {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        let message =
+            super::listen_bind_error(addr, &in_use, "--listen <ADDR:PORT|PATH>").to_string();
+        assert!(message.contains("127.0.0.1:8080: "), "{message}");
+        assert!(message.contains("stop it first"), "{message}");
+        assert!(message.contains("--listen <ADDR:PORT|PATH>"), "{message}");
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let message =
+            super::listen_bind_error(addr, &denied, "--tls-local-listen <ADDR:PORT>").to_string();
+        assert!(message.contains("127.0.0.1:8080: "), "{message}");
+        assert!(!message.contains("stop it first"), "{message}");
     }
 
     #[test]
