@@ -319,9 +319,22 @@ impl RegistriesCmd {
                     println!("Created example configuration at {}", path.display());
                 }
 
-                // Open in editor
-                let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
-                let status = std::process::Command::new(&editor).arg(&path).status()?;
+                // Open in editor ($VISUAL, then $EDITOR, then vi)
+                let editor = resolve_editor_command(
+                    std::env::var("VISUAL").ok().as_deref(),
+                    std::env::var("EDITOR").ok().as_deref(),
+                );
+                let (program, args) = split_editor_command(&editor)?;
+                let status = std::process::Command::new(&program)
+                    .args(&args)
+                    .arg(&path)
+                    .status()
+                    .map_err(|e| {
+                        smolvm::Error::config(
+                            "edit config",
+                            format!("failed to launch editor '{}': {}", editor, e),
+                        )
+                    })?;
 
                 if !status.success() {
                     return Err(smolvm::Error::config(
@@ -433,6 +446,80 @@ fn print_registry_entries(
     }
 }
 
+/// Pick the editor command from `$VISUAL`, then `$EDITOR`, skipping empty
+/// values and falling back to `vi`.
+fn resolve_editor_command(visual: Option<&str>, editor: Option<&str>) -> String {
+    [visual, editor]
+        .into_iter()
+        .flatten()
+        .find(|v| !v.trim().is_empty())
+        .unwrap_or("vi")
+        .to_string()
+}
+
+/// Split an editor command line (e.g. `code --wait` or `"/path/with spaces/ed" -w`)
+/// into `(program, args)`.
+fn split_editor_command(spec: &str) -> Result<(String, Vec<String>)> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = spec.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+            }
+            Some('"') if c == '\\' => {
+                if let Some(&next @ ('"' | '\\')) = chars.peek() {
+                    current.push(next);
+                    chars.next();
+                } else {
+                    current.push(c);
+                }
+            }
+            Some(_) => current.push(c),
+            None if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                in_token = true;
+            }
+            None if c == '\\' && !cfg!(windows) => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            None => {
+                in_token = true;
+                current.push(c);
+            }
+        }
+    }
+
+    if quote.is_some() {
+        return Err(smolvm::Error::config(
+            "edit config",
+            format!("unclosed quote in editor command '{spec}'"),
+        ));
+    }
+    if in_token {
+        tokens.push(current);
+    }
+
+    let mut iter = tokens.into_iter();
+    let program = iter
+        .next()
+        .ok_or_else(|| smolvm::Error::config("edit config", "editor command must not be empty"))?;
+    Ok((program, iter.collect()))
+}
+
 /// Example configuration file content
 const EXAMPLE_CONFIG: &str = r#"# smolvm Configuration
 #
@@ -472,3 +559,37 @@ const EXAMPLE_CONFIG: &str = r#"# smolvm Configuration
 # password_env = "REGISTRY_PASSWORD"
 # mirror = "mirror.example.com"  # Optional: pull from mirror instead
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_editor_command, split_editor_command};
+
+    #[test]
+    fn resolve_editor_prefers_visual_then_editor_and_skips_blank() {
+        assert_eq!(resolve_editor_command(Some("nvim"), Some("nano")), "nvim");
+        assert_eq!(resolve_editor_command(Some("   "), Some("nano")), "nano");
+        assert_eq!(resolve_editor_command(None, Some("")), "vi");
+        assert_eq!(resolve_editor_command(None, None), "vi");
+    }
+
+    #[test]
+    fn split_editor_command_handles_args_and_quotes() {
+        assert_eq!(
+            split_editor_command("code --wait").unwrap(),
+            ("code".into(), vec!["--wait".into()])
+        );
+        assert_eq!(
+            split_editor_command(r#""/Applications/My Editor/bin/ed" --wait -n"#).unwrap(),
+            (
+                "/Applications/My Editor/bin/ed".into(),
+                vec!["--wait".into(), "-n".into()]
+            )
+        );
+        assert_eq!(
+            split_editor_command("'/tmp/my ed' -f").unwrap(),
+            ("/tmp/my ed".into(), vec!["-f".into()])
+        );
+        assert!(split_editor_command(r#""unclosed"#).is_err());
+        assert!(split_editor_command("   ").is_err());
+    }
+}
