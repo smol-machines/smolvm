@@ -170,6 +170,17 @@ pub(crate) fn machine_command_context(
     Ok((env, workdir))
 }
 
+/// The user a command in the machine runs as: the one the request names, else
+/// the one the machine was made with (or resolved from its image at first
+/// start), as `smolvm machine exec` and the embedded runtime do. A `run`,
+/// which names an image of its own, takes the request's user only.
+pub(crate) fn machine_command_user(
+    request_user: Option<String>,
+    record: Option<&crate::config::VmRecord>,
+) -> Option<String> {
+    request_user.or_else(|| record.and_then(|record| record.user.clone()))
+}
+
 /// Validate an incoming `req.secrets` map against:
 ///
 /// - the per-request size cap (`MAX_REQ_SECRETS_PER_REQUEST`),
@@ -290,6 +301,23 @@ pub(crate) fn resolve_request_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An API exec runs as the machine's user, as `machine exec` and the
+    /// embedded runtime do, unless the request names one.
+    #[test]
+    fn an_exec_runs_as_the_machines_user_unless_the_request_names_one() {
+        let mut record = crate::config::VmRecord::new("m".into(), 1, 128, vec![], vec![], false);
+        record.user = Some("1000:1000".into());
+        assert_eq!(
+            machine_command_user(None, Some(&record)).as_deref(),
+            Some("1000:1000")
+        );
+        assert_eq!(
+            machine_command_user(Some("root".into()), Some(&record)).as_deref(),
+            Some("root")
+        );
+        assert_eq!(machine_command_user(None, None), None);
+    }
 
     /// A machine deleted and re-created under its name by the CLI leaves
     /// serve's cached entry behind; the successor's commands get the secrets

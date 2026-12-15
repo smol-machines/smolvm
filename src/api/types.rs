@@ -281,9 +281,10 @@ pub struct ExecRequest {
     #[serde(default, rename = "cwd", alias = "workdir")]
     #[schema(example = "/workspace")]
     pub workdir: Option<String>,
-    /// Run as this user: a name from the image or a numeric `uid[:gid]`,
-    /// overriding the image's USER. Only meaningful for image machines; a bare
-    /// VM has no container user to become.
+    /// Run as this user: a name from the image or a numeric `uid[:gid]`.
+    /// Without one, the command runs as the machine's user, else the image's
+    /// USER. Only meaningful for image machines; a bare VM has no container
+    /// user to become.
     #[serde(default)]
     #[schema(example = "1000:1000")]
     pub user: Option<String>,
