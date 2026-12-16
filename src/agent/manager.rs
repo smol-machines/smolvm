@@ -2792,6 +2792,21 @@ impl AgentManager {
                 return Err(e);
             }
         };
+        // Without the symlink privilege, Windows tar lands every regular file
+        // but none of the symlinks. Recreate them from the archive as hard
+        // links and directory copies, which need no privilege.
+        if cfg!(windows) && std::fs::symlink_metadata(tmp.join("sbin/init")).is_err() {
+            match materialize_missing_symlinks(tar, &tmp) {
+                Ok(stats) => tracing::warn!(
+                    hard_links = stats.hard_links,
+                    directory_copies = stats.directory_copies,
+                    skipped = stats.skipped,
+                    "this host could not create the rootfs's symlinks; \
+                     materialized them as hard links and directory copies"
+                ),
+                Err(e) => tracing::warn!("could not materialize rootfs symlinks: {e}"),
+            }
+        }
         // tar's exit status cannot decide this on its own: a healthy Windows
         // extraction also exits non-zero, on the extended-attribute warning.
         if let Err(e) = Self::accept_extraction(&tmp, status) {
@@ -6412,6 +6427,170 @@ pub(crate) fn vm_boot_executable() -> std::io::Result<PathBuf> {
     }
 }
 
+/// What [`materialize_missing_symlinks`] did to a staged rootfs.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MaterializedSymlinks {
+    hard_links: usize,
+    directory_copies: usize,
+    /// Dangling links (e.g. `etc/mtab -> ../proc/mounts`), left for the guest.
+    skipped: usize,
+}
+
+/// Recreate, without the symlink privilege, the symlinks a host's `tar` could
+/// not create in `staged`: a link to a file becomes a hard link and a link to a
+/// directory becomes a copy of it. Targets are resolved inside the rootfs, an
+/// absolute one against its root, so nothing outside `staged` is ever touched.
+///
+/// Busybox applets dispatch on `argv[0]`, so a hard link runs the same applet a
+/// symlink would. A directory copy does not share later writes with its source
+/// (`var/run` and `run` become two directories); the guest starts from both
+/// holding the same entries.
+fn materialize_missing_symlinks(tar: &Path, staged: &Path) -> Result<MaterializedSymlinks> {
+    let fail = |e: std::io::Error| Error::storage("materialize rootfs symlinks", e.to_string());
+    let links = read_symlink_entries(tar).map_err(fail)?;
+    let mut pending: Vec<&Vec<String>> = links
+        .keys()
+        .filter(|link| std::fs::symlink_metadata(join_components(staged, link)).is_err())
+        .collect();
+    // Shorter paths first, so a directory is copied before links inside it.
+    pending.sort_by_key(|link| (link.len(), (*link).clone()));
+
+    let mut stats = MaterializedSymlinks::default();
+    // A link may resolve through a directory another link has yet to create,
+    // so keep going while a pass makes progress.
+    loop {
+        let mut progressed = false;
+        let mut still_pending = Vec::new();
+        for link in pending {
+            let Some(target) = resolve_in_rootfs(&links, link.clone()) else {
+                stats.skipped += 1;
+                continue;
+            };
+            // A link to its own ancestor would copy a directory into itself.
+            if link.starts_with(&target) {
+                stats.skipped += 1;
+                continue;
+            }
+            let src = join_components(staged, &target);
+            let dst = join_components(staged, link);
+            let Ok(meta) = std::fs::metadata(&src) else {
+                still_pending.push(link);
+                continue;
+            };
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(fail)?;
+            }
+            if meta.is_dir() {
+                copy_tree(&src, &dst).map_err(fail)?;
+                stats.directory_copies += 1;
+            } else {
+                std::fs::hard_link(&src, &dst)
+                    .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()))
+                    .map_err(fail)?;
+                stats.hard_links += 1;
+            }
+            progressed = true;
+        }
+        pending = still_pending;
+        if pending.is_empty() || !progressed {
+            break;
+        }
+    }
+    stats.skipped += pending.len();
+    Ok(stats)
+}
+
+/// Every symlink in a (plain, gzip or zstd) rootfs tarball, keyed by its path
+/// components, with its target as written.
+fn read_symlink_entries(
+    tar: &Path,
+) -> std::io::Result<std::collections::HashMap<Vec<String>, String>> {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    let read = std::fs::File::open(tar)?.read(&mut magic)?;
+    let file = std::fs::File::open(tar)?;
+    let reader: Box<dyn Read> = match &magic[..read] {
+        [0x1f, 0x8b, ..] => Box::new(flate2::read::GzDecoder::new(file)),
+        [0x28, 0xb5, 0x2f, 0xfd] => Box::new(zstd::stream::read::Decoder::new(file)?),
+        _ => Box::new(file),
+    };
+    let mut links = std::collections::HashMap::new();
+    for entry in tar::Archive::new(reader).entries()? {
+        let entry = entry?;
+        if entry.header().entry_type() != tar::EntryType::Symlink {
+            continue;
+        }
+        let Some(target) = entry.link_name_bytes() else {
+            continue;
+        };
+        let path = normalize_components(&[], &String::from_utf8_lossy(&entry.path_bytes()));
+        if !path.is_empty() {
+            links.insert(path, String::from_utf8_lossy(&target).into_owned());
+        }
+    }
+    Ok(links)
+}
+
+/// `target` taken relative to the directory `base` (or to the root when it is
+/// absolute), with `.` and `..` folded and never climbing above the root.
+fn normalize_components(base: &[String], target: &str) -> Vec<String> {
+    let mut out = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        base.to_vec()
+    };
+    for part in target.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            part => out.push(part.to_string()),
+        }
+    }
+    out
+}
+
+/// Follow `links` through every component of `path` until no prefix of it is a
+/// link; `None` for a cycle.
+fn resolve_in_rootfs(
+    links: &std::collections::HashMap<Vec<String>, String>,
+    mut path: Vec<String>,
+) -> Option<Vec<String>> {
+    // Linux's own limit on symlinks followed in one lookup.
+    for _ in 0..40 {
+        let Some((at, target)) =
+            (1..=path.len()).find_map(|i| links.get(&path[..i]).map(|target| (i, target)))
+        else {
+            return Some(path);
+        };
+        let mut resolved = normalize_components(&path[..at - 1], target);
+        resolved.extend_from_slice(&path[at..]);
+        path = resolved;
+    }
+    None
+}
+
+fn join_components(root: &Path, components: &[String]) -> PathBuf {
+    components.iter().fold(root.to_path_buf(), |p, c| p.join(c))
+}
+
+/// Copy a directory tree, hard-linking its files where the filesystem allows.
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if std::fs::hard_link(&from, &to).is_err() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// A live replace keeps the ports this run picked itself, without
@@ -6920,6 +7099,89 @@ mod tests {
         std::fs::write(staged.join("sbin/init"), b"").unwrap();
 
         assert!(super::AgentManager::accept_extraction(&staged, exit_status(0)).is_ok());
+    }
+
+    #[test]
+    fn missing_symlinks_are_materialized_from_the_tarball() {
+        // What a privilege-less Windows tar leaves of a rootfs: every regular
+        // file and directory, no symlink. The fallback recreates each link from
+        // the archive without the symlink privilege.
+        let tmp = tempfile::tempdir().unwrap();
+        let tarball = tmp.path().join("agent-rootfs.tar.gz");
+        {
+            let gz = flate2::write::GzEncoder::new(
+                std::fs::File::create(&tarball).unwrap(),
+                flate2::Compression::fast(),
+            );
+            let mut builder = tar::Builder::new(gz);
+            let mut file = |path: &str, data: &[u8]| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder.append_data(&mut header, path, data).unwrap();
+            };
+            file("usr/local/bin/smolvm-agent", b"agent");
+            file("bin/busybox", b"busybox");
+            file("run/marker", b"run");
+            let mut link = |path: &str, target: &str| {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name_literal(target).unwrap();
+                header.set_size(0);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, std::io::empty())
+                    .unwrap();
+            };
+            link("sbin/init", "/usr/local/bin/smolvm-agent");
+            link("bin/sh", "busybox");
+            // A chain through another link, and through a linked directory.
+            link("usr/bin/ash", "/bin/sh");
+            link("var/run", "../run");
+            link("etc/marker", "../var/run/marker");
+            // Dangling on the host; the guest mounts /proc.
+            link("etc/mtab", "../proc/mounts");
+            // A link to its own ancestor must not recurse.
+            link("run/self", "..");
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let staged = tmp.path().join("staged");
+        for (path, data) in [
+            ("usr/local/bin/smolvm-agent", &b"agent"[..]),
+            ("bin/busybox", b"busybox"),
+            ("run/marker", b"run"),
+        ] {
+            let path = staged.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+
+        let stats = super::materialize_missing_symlinks(&tarball, &staged).unwrap();
+        let read = |path: &str| std::fs::read(staged.join(path)).unwrap();
+        assert_eq!(
+            (
+                stats,
+                read("sbin/init"),
+                read("usr/bin/ash"),
+                read("var/run/marker"),
+                read("etc/marker"),
+                staged.join("etc/mtab").exists(),
+            ),
+            (
+                super::MaterializedSymlinks {
+                    hard_links: 4,
+                    directory_copies: 1,
+                    skipped: 2,
+                },
+                b"agent".to_vec(),
+                b"busybox".to_vec(),
+                b"run".to_vec(),
+                b"run".to_vec(),
+                false,
+            )
+        );
+        assert!(super::AgentManager::accept_extraction(&staged, exit_status(1)).is_ok());
     }
 
     use super::*;

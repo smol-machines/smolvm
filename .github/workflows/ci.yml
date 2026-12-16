@@ -429,6 +429,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p smolvm-network --lib maximum_datagrams
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --lib missing_symlinks_are_materialized_from_the_tarball
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # ==========================================================================
   # Build agent (Linux musl for static binary)
