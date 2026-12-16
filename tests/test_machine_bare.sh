@@ -629,7 +629,7 @@ _docker_in_vm_start_dockerd() {
 test_docker_in_vm() {
     skip_if_slow && return 0
     local vm_name="docker-in-vm-$$"
-    local smolfile="$PROJECT_ROOT/examples/docker-in-vm/docker.smolfile"
+    local smolfile="$PROJECT_ROOT/docs/docker-in-machine/assets/docker-bind-mounts.smolfile"
 
     echo "phase: pre-cleanup"
     $SMOLVM machine stop --name "$vm_name" 2>/dev/null || true
@@ -637,8 +637,8 @@ test_docker_in_vm() {
 
     # ── Create ────────────────────────────────────────────────────────────────
     echo "phase: create"
-    # Count the example's init commands rather than hard-coding them, so the
-    # test follows the example when it gains a step.
+    # Count the Smolfile's init commands rather than hard-coding them, so the
+    # test follows the Smolfile when it gains a step.
     local init_count
     init_count=$(awk '/^init = \[/{f=1; next} f && /^\]/{exit} f && /^[[:space:]]*"/{n++} END{print n+0}' "$smolfile")
     [[ "$init_count" -gt 0 ]] || { echo "FAIL: no init commands found in $smolfile"; return 1; }

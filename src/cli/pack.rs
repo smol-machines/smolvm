@@ -10,8 +10,7 @@
 use clap::{Args, Subcommand};
 use smolvm::agent::{AgentClient, AgentManager, LaunchFeatures, VmResources};
 
-/// Default memory for packed VMs. Same as machine create — memory is elastic
-/// via virtio balloon, so the host only commits what the guest actually uses.
+/// Default guest RAM for packed VMs, in MiB.
 pub(crate) const PACK_DEFAULT_MEMORY_MIB: u32 = 8192;
 use sha2::{Digest, Sha256};
 use smolvm::config::{RecordState, SmolvmConfig};
@@ -483,7 +482,10 @@ pub struct PackCreateCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB machines from this pack may use [default: 8192,
-    /// or the Smolfile/source VM value]. Elastic: only touched memory is committed.
+    /// or the Smolfile/source VM value]. On macOS and Linux the host commits
+    /// only what the guest uses. On Windows a running machine that is not
+    /// branchable reserves the full amount against the commit limit (RAM plus
+    /// page file), and hands unused RAM back once idle.
     #[arg(long, value_name = "MiB")]
     pub mem: Option<u32>,
 

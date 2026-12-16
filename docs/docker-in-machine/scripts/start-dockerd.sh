@@ -8,7 +8,7 @@
 # volumes, and this only waits for it. With assets/docker-bind-mounts.smolfile
 # nothing starts it, and `init` runs once, so on any start after the first
 # /var/lib/docker is back on the rootfs overlay: this re-applies the bind mounts
-# and starts dockerd, the upstream example's "Start dockerd" recipe.
+# and starts dockerd.
 
 set -uo pipefail
 

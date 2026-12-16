@@ -166,7 +166,7 @@ Windows はポータブルなチェックポイント、一時停止と再開、
 * [名前付きネットワーク](../named-networks.md)：IP アドレスで互いに通信できるマシン。
 * [ネストされた仮想化](../nested-virtualization.md)：マシン内で KVM、smolvm または QEMU を動かします。
 * [ブラウザー表示](../browser-display.md)：マシンのデスクトップをブラウザーで表示し、キーボードとマウスで操作できます。
-* [サンプル](../../examples/)：python、node、docker-in-vm、local-llm、headless-browser、doom。
+* [サンプル](../../examples/)：python、node、local-llm、headless-browser、doom。
 * [開発](../DEVELOPMENT.md) · ユーザー向けドキュメントは [smolmachines.com/docs](https://smolmachines.com/docs/) にあり、[smol-machines/docs](https://github.com/smol-machines/docs) で書かれています（修正はそちらへ。ランタイムのバグはこのリポジトリへ）。
 
 smolvm は [smol machines](https://smolmachines.com) を支えるオープンソースのランタイムで、SmolVM という名前のほかのプロジェクトとは関係ありません。

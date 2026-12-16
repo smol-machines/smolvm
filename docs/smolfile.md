@@ -47,7 +47,7 @@ stop_timeout = 30                     # seconds it gets to exit before it is kil
 
 # Resources
 cpus = 2                              # vCPUs (default: 4)
-memory = 1024                         # MiB (default: half the host's RAM, at most 8192; elastic via balloon)
+memory = 1024                         # MiB (default: half the host's RAM, at most 8192; elastic on macOS and Linux)
 net = true                            # outbound networking (default: false)
 gpu = true                            # GPU acceleration, Vulkan via virtio-gpu (default: false)
 gpu_vram = 4096                       # GPU shared-memory region in MiB (default: 4096, ignored unless gpu = true)
@@ -109,13 +109,18 @@ ssh_agent = true                      # forward the host SSH agent into the VM
 [secrets]
 DATABASE_URL = { from_env  = "PROD_DB_URL" }      # host env var (at launch)
 GCP_CREDS    = { from_file = "/abs/creds.json" }  # absolute host file (at launch)
+API_TOKEN    = { from_keychain = "acme-api/ci" }  # macOS Keychain or Linux Secret Service item, SERVICE[/ACCOUNT] (at launch)
 ```
 
 Credential bindings are `[[network.credentials]]` tables, described in
 [credential substitution](credential-substitution.md). The other accepted keys
 are `net_backend`, `rosetta`, `cuda`, `auto_graph`, `docker_socket`,
-`auto_ports`, `auto_ports_exclude`, `block_io`, `disk_durability` and the `[branch]` (or `[fork]`) and `[service]`
-tables; `machine create --help` describes the flag each one mirrors.
+`auto_ports`, `auto_ports_exclude`, `block_io` and `disk_durability`;
+`machine create --help` describes the flag each one mirrors. The `[branch]` (or
+`[fork]`) table takes `enabled`, `pool_size` and `cuda_vram_limit_mib`, the
+Smolfile form of `machine start`'s `--branchable`, `--branch-pool-size` and
+`--cuda-vram-limit-mib`. A `[service]` table (`port`, `protocol`) is accepted as
+deployment metadata and does not change the machine.
 
 ## User names and numeric IDs
 

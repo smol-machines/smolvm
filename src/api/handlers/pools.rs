@@ -1104,6 +1104,7 @@ fn lease_batch_error(error: ApiError) -> (&'static str, String) {
         ApiError::NotFound(message) => ("NOT_FOUND", message),
         ApiError::Conflict(message) => ("CONFLICT", message),
         ApiError::PortConflict(message) => ("PORT_IN_USE", message),
+        ApiError::ExecExited(message) => ("EXEC_EXITED", message),
         ApiError::CloneIdentityRejuvenationFailed(message) => {
             ("CLONE_IDENTITY_REJUVENATION_FAILED", message)
         }

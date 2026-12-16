@@ -953,8 +953,10 @@ pub struct RunCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB the machine may use [default: half the host's
-    /// RAM, at most 8192]. Memory is elastic: the host commits only what the
-    /// guest touches, up to this cap.
+    /// RAM, at most 8192]. On macOS and Linux the host commits only what the
+    /// guest uses. On Windows a running machine that is not branchable reserves
+    /// the full amount against the commit limit (RAM plus page file), and hands
+    /// unused RAM back once idle.
     #[arg(long, value_name = "MiB", help_heading = "Resources")]
     pub mem: Option<u32>,
 
@@ -2580,9 +2582,7 @@ impl RunCmd {
             vm_common::register_ephemeral_vm(
                 &vm_name,
                 manager.child_pid(),
-                params.cpus,
-                params.mem,
-                params.net,
+                &params,
                 image.clone(),
                 &mounts,
             );
@@ -3355,8 +3355,46 @@ mod tests {
             super::machine_copy_path("vm:/workspace/a:b"),
             Some(("vm", "/workspace/a:b"))
         );
-        for path in ["./a:b", "/tmp/a:b", "folder/file:name", "plain-file"] {
+        for path in [
+            "./a:b",
+            "/tmp/a:b",
+            "folder/file:name",
+            "plain-file",
+            ":/workspace/file",
+            "vm:",
+            ":",
+        ] {
             assert_eq!(super::machine_copy_path(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn resolve_copy_endpoints_rejects_two_remote_paths_and_empty_parts() {
+        assert_eq!(
+            super::resolve_copy_endpoints("vm1:/a", "./out").unwrap(),
+            ("vm1".into(), "/a".into(), "./out".into(), false)
+        );
+        assert_eq!(
+            super::resolve_copy_endpoints("vm:/path", "out-12:30.txt").unwrap(),
+            ("vm".into(), "/path".into(), "out-12:30.txt".into(), false)
+        );
+        assert_eq!(
+            super::resolve_copy_endpoints("./in", "vm2:/b").unwrap(),
+            ("vm2".into(), "/b".into(), "./in".into(), true)
+        );
+
+        let both_err = super::resolve_copy_endpoints("vm1:/a", "vm2:/b").unwrap_err();
+        assert!(
+            both_err.to_string().contains("two machines"),
+            "unexpected error: {both_err}"
+        );
+
+        for (src, dst) in [(":/a", "./out"), ("./in", "vm1:"), ("./a", "./b")] {
+            let err = super::resolve_copy_endpoints(src, dst).unwrap_err();
+            assert!(
+                err.to_string().contains("machine:path"),
+                "unexpected error for ({src}, {dst}): {err}"
+            );
         }
     }
 
@@ -4904,6 +4942,44 @@ mod tests {
     }
 
     #[test]
+    fn resume_accepts_a_per_launch_mediated_interceptor() {
+        let token = "a5".repeat(32);
+        let cli = TestMachineCli::parse_from([
+            "machine",
+            "resume",
+            "--name",
+            "worker",
+            "--egress-interceptor",
+            "[::1]:43123",
+            "--mediated-egress",
+            "--egress-interceptor-token",
+            &token,
+        ]);
+        let MachineCmd::Resume(cmd) = cli.command else {
+            panic!("expected resume");
+        };
+        assert!(cmd.mediated_egress);
+        let endpoint = parse_external_interceptor(
+            cmd.egress_interceptor,
+            cmd.egress_interceptor_token.as_ref(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(endpoint.addr, "[::1]:43123".parse().unwrap());
+        assert_eq!(endpoint.token, [0xa5; 32]);
+        assert!(!format!("{cmd:?}").contains(&token));
+        assert!(TestMachineCli::try_parse_from([
+            "machine",
+            "resume",
+            "--name",
+            "worker",
+            "--mediated-egress"
+        ])
+        .is_err());
+        assert!(parse_external_interceptor(Some(endpoint.addr), None).is_err());
+    }
+
+    #[test]
     fn block_io_defaults_to_unset_and_accepts_async() {
         let cli = TestMachineCli::parse_from(["machine", "create", "--name", "default"]);
         let MachineCmd::Create(cmd) = cli.command else {
@@ -5684,8 +5760,10 @@ pub struct CreateCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB the machine may use [default: half the host's
-    /// RAM, at most 8192, or the Smolfile/pack value]. Elastic: only touched
-    /// memory is committed.
+    /// RAM, at most 8192, or the Smolfile/pack value]. On macOS and Linux the
+    /// host commits only what the guest uses. On Windows a running machine that
+    /// is not branchable reserves the full amount against the commit limit (RAM
+    /// plus page file), and hands unused RAM back once idle.
     #[arg(long, value_name = "MiB")]
     pub mem: Option<u32>,
 
@@ -7619,10 +7697,31 @@ impl PauseCmd {
 pub struct ResumeCmd {
     #[arg(short = 'n', long, env = smolvm::data::consts::ENV_SMOLVM_MACHINE_NAME)]
     pub name: String,
+
+    /// Host loopback interceptor for this resume. Requires SMOLVM_INTERCEPTOR_TOKEN.
+    #[arg(long, value_name = "ADDR")]
+    pub egress_interceptor: Option<std::net::SocketAddr>,
+
+    /// Require a pre-dial host decision for each outbound TCP flow.
+    #[arg(long, requires = "egress_interceptor")]
+    pub mediated_egress: bool,
+
+    #[arg(
+        long,
+        env = "SMOLVM_INTERCEPTOR_TOKEN",
+        hide = true,
+        hide_env_values = true,
+        value_parser = clap::builder::StringValueParser::new().map(smolvm::secrets::Secret::new)
+    )]
+    pub egress_interceptor_token: Option<smolvm::secrets::Secret>,
 }
 
 impl ResumeCmd {
     pub fn run(self) -> smolvm::Result<()> {
+        let external_interceptor = parse_external_interceptor(
+            self.egress_interceptor,
+            self.egress_interceptor_token.as_ref(),
+        )?;
         // Resume is idempotent: a machine that is not paused but running is
         // left as it is and the call succeeds, so a retry after a resume that
         // already happened does not fail. Say which one happened, so a resume
@@ -7630,7 +7729,15 @@ impl ResumeCmd {
         let was_paused = smolvm::db::SmolvmDb::open()?
             .get_vm(&self.name)?
             .is_some_and(|record| record.paused_checkpoint.is_some());
-        smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_detached(&self.name)?;
+        smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_with(
+            &self.name,
+            smolvm::embedded::ResumeOptions {
+                detached: true,
+                external_interceptor,
+                mediated_egress: self.mediated_egress,
+                ..Default::default()
+            },
+        )?;
         if was_paused {
             println!("Machine '{}' resumed", self.name);
         } else {
@@ -9506,28 +9613,34 @@ fn machine_copy_path(value: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (name, path) = value.split_once(':')?;
-    if name.contains(['/', '\\']) {
+    if name.is_empty() || path.is_empty() || name.contains(['/', '\\']) {
         return None;
     }
     Some((name, path))
+}
+
+fn resolve_copy_endpoints(src: &str, dst: &str) -> smolvm::Result<(String, String, String, bool)> {
+    match (machine_copy_path(src), machine_copy_path(dst)) {
+        (Some(_), Some((_, dst_path))) if dst_path.starts_with('/') => Err(smolvm::Error::config(
+            "cp",
+            "cannot copy directly between two machines; one of SRC or DST must be a local path",
+        )),
+        (Some((name, path)), _) => Ok((name.to_string(), path.to_string(), dst.to_string(), false)),
+        (None, Some((name, path))) => {
+            Ok((name.to_string(), path.to_string(), src.to_string(), true))
+        }
+        (None, None) => Err(smolvm::Error::config(
+            "cp",
+            "one of SRC or DST must use machine:path syntax (e.g., myvm:/workspace/file)",
+        )),
+    }
 }
 
 impl CpCmd {
     pub fn run(self) -> smolvm::Result<()> {
         // Parse src/dst to determine direction
         let (machine_name, guest_path, local_path, is_upload) =
-            if let Some((name, path)) = machine_copy_path(&self.src) {
-                // Download: machine:path -> local
-                (name.to_string(), path.to_string(), self.dst.clone(), false)
-            } else if let Some((name, path)) = machine_copy_path(&self.dst) {
-                // Upload: local -> machine:path
-                (name.to_string(), path.to_string(), self.src.clone(), true)
-            } else {
-                return Err(smolvm::Error::config(
-                    "cp",
-                    "one of SRC or DST must use machine:path syntax (e.g., myvm:/workspace/file)",
-                ));
-            };
+            resolve_copy_endpoints(&self.src, &self.dst)?;
 
         if !is_upload && (self.mode.is_some() || self.uid.is_some() || self.gid.is_some()) {
             return Err(smolvm::Error::config(

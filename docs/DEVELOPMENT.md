@@ -69,8 +69,6 @@ cargo make test
 
 # Run specific test suites
 cargo make test-cli        # CLI tests only
-cargo make test-sandbox    # Sandbox tests only
-cargo make test-machine    # MicroVM tests only
 cargo make test-pack       # Pack tests only
 cargo make test-lib        # Unit tests (no VM required)
 ```

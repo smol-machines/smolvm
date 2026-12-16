@@ -213,6 +213,50 @@ pub fn dns_forwarder_upstreams(
     select_forwarder_upstreams(dns_override, &host_nameservers(), &uplink)
 }
 
+/// The host's own resolvers as a DNS forwarder asks them, read now: what a
+/// machine without `--dns` follows from one network to the next
+/// ([`smolvm_network::ResolverLookup`]).
+///
+/// Only what the host names, never the public defaults: while the host's
+/// config is being rewritten it can read as empty for a moment, and a
+/// forwarder that took the defaults then would send a server's guests to
+/// public resolvers, which know none of its internal names. Naming none
+/// leaves the forwarder with the resolvers it has.
+pub fn host_forwarder_upstreams() -> Vec<std::net::SocketAddr> {
+    let uplink = resolv_conf_nameservers(
+        &std::fs::read_to_string(SYSTEMD_RESOLVED_UPLINK).unwrap_or_default(),
+    );
+    named_by_the_host(&host_nameservers(), &uplink)
+        .into_iter()
+        .map(|addr| std::net::SocketAddr::new(addr, 53))
+        .collect()
+}
+
+/// The pure half of [`host_forwarder_upstreams`]: the host's resolvers, else
+/// systemd-resolved's uplinks, else none.
+fn named_by_the_host(host: &[IpAddr], systemd_uplink: &[IpAddr]) -> Vec<IpAddr> {
+    let list = if host.is_empty() {
+        systemd_uplink
+    } else {
+        host
+    };
+    let mut out: Vec<IpAddr> = Vec::new();
+    for addr in list {
+        if out.len() < smolvm_network::MAX_UPSTREAM_RESOLVERS && !out.contains(addr) {
+            out.push(*addr);
+        }
+    }
+    out
+}
+
+/// What a machine's DNS forwarder follows: the host's resolvers as they
+/// change, unless `--dns` chose one for the machine's life.
+pub fn forwarder_lookup(dns_override: Option<Ipv4Addr>) -> Option<smolvm_network::ResolverLookup> {
+    dns_override
+        .is_none()
+        .then_some(smolvm_network::ResolverLookup(host_forwarder_upstreams))
+}
+
 /// The pure half of [`dns_forwarder_upstreams`].
 fn select_forwarder_upstreams(
     dns_override: Option<Ipv4Addr>,
@@ -681,6 +725,43 @@ impl PortMapping {
 mod tests {
     use super::*;
     use crate::network::EffectiveNetworkBackend;
+
+    /// What a forwarder follows is only what the host names: a host config
+    /// that reads as empty names none, and never the public defaults, which
+    /// a machine without any host resolver does get at start.
+    #[test]
+    fn a_followed_reading_never_falls_back_to_the_public_resolvers() {
+        let home: IpAddr = "192.168.1.1".parse().unwrap();
+        let uplink: IpAddr = "10.0.0.2".parse().unwrap();
+        assert!(named_by_the_host(&[], &[]).is_empty());
+        assert_eq!(named_by_the_host(&[home, home], &[uplink]), [home]);
+        assert_eq!(named_by_the_host(&[], &[uplink]), [uplink]);
+        // at start the same empty host config does take the defaults
+        assert!(select_forwarder_upstreams(None, &[], &[])
+            .iter()
+            .any(Option::is_some));
+        // and it stops at what a forwarder takes
+        let many: Vec<IpAddr> = (1..=5u8)
+            .map(|n| IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)))
+            .collect();
+        assert_eq!(
+            named_by_the_host(&many, &[]).len(),
+            smolvm_network::MAX_UPSTREAM_RESOLVERS
+        );
+    }
+
+    /// Not a check, a measurement: what one reading of the host's resolvers
+    /// costs. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn what_a_reading_of_the_hosts_resolvers_costs() {
+        let n = 20_000u32;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(host_forwarder_upstreams());
+        }
+        println!("one reading: {:?}", t.elapsed() / n);
+    }
 
     // The resolver a guest actually gets. Issue #1191: every pull went to
     // 1.1.1.1, so on a network that blocks the public resolvers (a VPN with
