@@ -65,6 +65,35 @@ test_machine_port_range_mapping_http() {
         [[ $second_curl_rc -eq 0 ]] && [[ "$second_output" == *"two"* ]]
 }
 
+test_ephemeral_port_mapping_in_list() (
+    local tmpdir run_pid response listing
+    tmpdir=$(mktemp -d) || return 1
+    export SMOLVM_DATA_DIR="$tmpdir/state"
+    export SMOLVM_PUBLISH_ADDR=127.0.0.1
+
+    $SMOLVM machine run -p 18233:8080 --timeout 20s -- \
+        busybox nc -lk -p 8080 -e /bin/echo smolvm-port-ok >"$tmpdir/run.log" 2>&1 &
+    run_pid=$!
+    trap 'kill "$run_pid" 2>/dev/null || true; wait "$run_pid" 2>/dev/null || true; rm -rf "$tmpdir"' EXIT
+
+    local i
+    for ((i = 0; i < 40; i++)); do
+        response=$(nc -w 1 127.0.0.1 18233 </dev/null 2>/dev/null) || true
+        [[ "$response" == "smolvm-port-ok" ]] && break
+        kill -0 "$run_pid" 2>/dev/null || break
+        sleep 0.25
+    done
+    [[ "$response" == "smolvm-port-ok" ]] || { cat "$tmpdir/run.log"; return 1; }
+
+    listing=$($SMOLVM machine ls -v) || return 1
+    # The state and memory each take two fields in an ephemeral row.
+    if ! awk '$2 == "running" && $3 == "(eph)" && $8 == 1 { found = 1 } END { exit !found }' <<< "$listing" ||
+        ! grep -Fxq '  Port: 18233 -> 8080' <<< "$listing"; then
+        printf 'Expected one port on the running ephemeral VM:\n%s\n' "$listing"
+        return 1
+    fi
+)
+
 test_port_conflict_across_vms() {
     local vm_a="port-conflict-a-$$"
     local vm_b="port-conflict-b-$$"
@@ -240,6 +269,7 @@ test_machine_auto_ports_off_by_default() {
 }
 
 run_test "Port: range mappings reach distinct guest HTTP servers" test_machine_port_range_mapping_http || true
+run_test "Port: foreground ephemeral mapping appears in machine ls -v" test_ephemeral_port_mapping_in_list || true
 run_test "Port: cross-VM conflict detected" test_port_conflict_across_vms || true
 run_test "Port: published ports change while the machine runs" test_machine_ports_change_while_running || true
 run_test "Port: --auto-ports publishes and closes guest listeners" test_machine_auto_ports_follow_guest_listeners || true

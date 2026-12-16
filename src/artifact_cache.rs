@@ -362,6 +362,54 @@ pub fn materialize_shared_pack_lease_with_options(
     Ok(lease)
 }
 
+/// Extract the container pack at `sidecar_path` into the shared store ahead of
+/// the first machine made from it, and give where it now is when this call did
+/// the work (`None`: it was there already, or it is not a pack a machine is
+/// made from).
+///
+/// The first machine made from a pack on a node pays for unpacking it: the
+/// archive is decompressed, its layers staged and unpacked, its disks written
+/// out and all of it synced, before the machine's VM exists. For a 3 GB pack of
+/// 258,000 files that is 44 to 65 s of the create on a lab node, after a
+/// download of seconds, and nothing is said in the log meanwhile. A
+/// pre-warm that only downloaded the pack left that wait where it was. Done
+/// here, the same extraction runs when the pack arrives, and a machine made
+/// during it waits on the entry's lock for the rest of it, as two machines
+/// made at once from one pack do.
+///
+/// No machine leases the entry yet, so it is kept as the most recently used of
+/// the unleased ones ([`trim_unleased_shared_packs`]) and can be trimmed if a
+/// node goes through more of those than its policy keeps before the first
+/// machine comes.
+pub fn prepare_shared_pack(sidecar_path: &Path) -> io::Result<Option<PathBuf>> {
+    if !smolvm_pack::extract::shared_extract_enabled() {
+        return Ok(None);
+    }
+    let manifest = smolvm_pack::packer::read_manifest_from_sidecar(sidecar_path)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    // A checkpoint is prepared by the restore that asks for it.
+    if manifest.checkpoint.is_some() {
+        return Ok(None);
+    }
+    let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar_path)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let vm_root = vm_cache_root();
+    let shared_root = shared_pack_cache_root();
+    let _lock = lock_artifact_cache(&vm_root, false)?;
+    let shared_dir = smolvm_pack::extract::shared_pack_dir(&shared_root, footer.checksum);
+    if smolvm_pack::extract::is_extracted(&shared_dir) {
+        return Ok(None);
+    }
+    smolvm_pack::extract::extract_sidecar_shared_with_options(
+        sidecar_path,
+        &shared_root,
+        &footer,
+        false,
+        smolvm_pack::extract::SharedExtractOptions::default(),
+    )?;
+    Ok(Some(shared_dir))
+}
+
 /// Publish capture-owned prepared state without racing explicit cache pruning.
 pub fn retain_prepared_checkpoint(sidecar: &Path, prepared: &Path) -> io::Result<()> {
     retain_prepared_checkpoint_with_identity(sidecar, prepared, None)
@@ -1286,13 +1334,47 @@ fn unshared_usage_in(
     Ok(own)
 }
 
-/// Bound unused prepared state without removing inputs leased by machines.
-pub fn prune_prepared_checkpoints(max_bytes: u64) -> io::Result<()> {
-    prune_prepared_checkpoints_in(&vm_cache_root(), max_bytes)
+/// How long a prune waits for the cache. A machine's create or restore holds
+/// it for the milliseconds its lease takes; a pack being unpacked holds it for
+/// minutes ([`prepare_shared_pack`], a first machine's create).
+const PRUNE_WAITS: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Bound unused prepared state without removing inputs leased by machines,
+/// and say whether it was done. The capture that asks for this waits out a
+/// lease being taken ([`PRUNE_WAITS`]) but not an unpack: then it is left for
+/// the next capture (`false`). Prepared state is bounded only here, so a
+/// prune is not given up because the cache was busy for a moment.
+pub fn prune_prepared_checkpoints(max_bytes: u64) -> io::Result<bool> {
+    prune_prepared_checkpoints_within(&vm_cache_root(), max_bytes, PRUNE_WAITS)
 }
 
+fn prune_prepared_checkpoints_within(
+    vm_root: &Path,
+    max_bytes: u64,
+    wait: std::time::Duration,
+) -> io::Result<bool> {
+    let deadline = std::time::Instant::now() + wait;
+    let _lock = loop {
+        if let Some(lock) = try_lock_artifact_cache(vm_root, true)? {
+            break lock;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    prune_prepared_checkpoints_locked(vm_root, max_bytes).map(|()| true)
+}
+
+#[cfg(test)]
 fn prune_prepared_checkpoints_in(vm_root: &Path, max_bytes: u64) -> io::Result<()> {
     let _lock = lock_artifact_cache(vm_root, true)?;
+    prune_prepared_checkpoints_locked(vm_root, max_bytes)
+}
+
+/// [`prune_prepared_checkpoints`] under the cache's exclusive lock, which the
+/// caller holds.
+fn prune_prepared_checkpoints_locked(vm_root: &Path, max_bytes: u64) -> io::Result<()> {
     let shared = vm_root.join("_shared");
     let (digests, leases) = collect_machine_leases(vm_root, &shared)?;
     // Interrupted publication may leave metadata without a prepared tree.
@@ -1415,6 +1497,35 @@ mod tests {
             drop(held);
             published.recv_timeout(Duration::from_secs(5)).unwrap();
             pruned.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+    }
+
+    /// A capture that prunes while a pack is being unpacked does not wait the
+    /// minutes the unpack holds the cache: it leaves the prune to the next one.
+    /// A machine taking its lease holds the cache for a moment, and that never
+    /// costs a prune: on a busy node there is nearly always one, and prepared
+    /// state is bounded by nothing else.
+    #[test]
+    fn a_prune_waits_out_a_lease_but_not_an_unpack() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        fs::create_dir_all(&root).unwrap();
+        let unpacking = lock_artifact_cache(&root, false).unwrap();
+        assert!(!prune_prepared_checkpoints_within(
+            &root,
+            0,
+            std::time::Duration::from_millis(100)
+        )
+        .unwrap());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                drop(unpacking);
+            });
+            assert!(
+                prune_prepared_checkpoints_within(&root, 0, std::time::Duration::from_secs(5))
+                    .unwrap()
+            );
         });
     }
 

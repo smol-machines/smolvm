@@ -266,7 +266,7 @@ async fn start_session(
             .await
             .map_err(classify_ensure_running_error)?;
     } else {
-        crate::api::handlers::exec::require_running(entry).await?;
+        crate::api::handlers::exec::require_running(state, id, entry).await?;
     }
     let machine_rec = state.lookup_vm(id).await?;
     let (env, workdir) = crate::api::handlers::machine_command_context(
@@ -549,7 +549,7 @@ pub async fn list_exec_sessions(
     responses(
         (status = 200, description = "The last frame applied", body = ExecStdinResponse),
         (status = 404, description = "No such exec on this machine", body = ApiErrorResponse),
-        (status = 409, description = "Stdin is closed, or the session takes none", body = ApiErrorResponse),
+        (status = 409, description = "Stdin is closed, the command has exited (code `EXEC_EXITED`), or the session takes none", body = ApiErrorResponse),
         (status = 413, description = "Frame larger than the session's maxStdinFrame (512 KiB)", body = ApiErrorResponse),
         (status = 503, description = "The command did not take its input in time; nothing applied", body = ApiErrorResponse)
     )
@@ -572,6 +572,10 @@ fn stdin_error(e: StdinError) -> ApiError {
     match e {
         StdinError::Closed { applied } => ApiError::Conflict(format!(
             "stdin is closed (last frame applied: {applied})"
+        )),
+        StdinError::Exited { applied, code } => ApiError::ExecExited(format!(
+            "the command has exited{}; input sent after it ended is discarded (last frame applied: {applied})",
+            code.map(|c| format!(" (exit code {c})")).unwrap_or_default()
         )),
         StdinError::Busy { applied } => ApiError::Unavailable(format!(
             "the command did not take its input within 30 s; nothing applied (last frame applied: {applied})"

@@ -4605,10 +4605,37 @@ where
 /// carries a large dependency tree (e.g. a ~5 GiB torch + CUDA-wheels env)
 /// without lowering the default DoS bound for everyone else.
 pub fn file_transfer_max_total() -> u64 {
-    std::env::var("SMOLVM_FILE_TRANSFER_MAX_BYTES")
-        .ok()
-        .and_then(|s| crate::util::parse_size_bytes(s.trim()).ok())
-        .unwrap_or(FILE_TRANSFER_MAX_TOTAL)
+    transfer_cap_override().unwrap_or(FILE_TRANSFER_MAX_TOTAL)
+}
+
+/// The cap `SMOLVM_FILE_TRANSFER_MAX_BYTES` names, when it names one.
+///
+/// A value that is set but is not a usable size (a typo, a size too large for
+/// 64 bits) leaves the default cap in force, and that must not pass in
+/// silence: the operator asked for a larger transfer and would otherwise meet
+/// the default's refusal with nothing saying their setting was dropped. The
+/// warning is logged once per process, since every transfer asks.
+fn transfer_cap_override() -> Option<u64> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let raw = std::env::var("SMOLVM_FILE_TRANSFER_MAX_BYTES").ok()?;
+    match parse_transfer_cap(&raw) {
+        Ok(bytes) => Some(bytes),
+        Err(reason) => {
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    value = %raw,
+                    %reason,
+                    "SMOLVM_FILE_TRANSFER_MAX_BYTES is not a usable size; the default transfer caps apply"
+                );
+            });
+            None
+        }
+    }
+}
+
+/// `SMOLVM_FILE_TRANSFER_MAX_BYTES` as a byte count, or why it is not one.
+fn parse_transfer_cap(raw: &str) -> std::result::Result<u64, String> {
+    crate::util::parse_size_bytes(raw.trim())
 }
 
 /// Default ceiling for pack-export reads (64 GiB).
@@ -4624,10 +4651,7 @@ const PACK_EXPORT_MAX_TOTAL: u64 = 64 << 30;
 /// its own payload — is the wrong ceiling here. Every pack read shares this one
 /// so the routes of a single export cannot disagree.
 pub fn pack_export_max_total() -> u64 {
-    std::env::var("SMOLVM_FILE_TRANSFER_MAX_BYTES")
-        .ok()
-        .and_then(|s| crate::util::parse_size_bytes(s.trim()).ok())
-        .unwrap_or(PACK_EXPORT_MAX_TOTAL)
+    transfer_cap_override().unwrap_or(PACK_EXPORT_MAX_TOTAL)
 }
 
 fn consume_streamed_read_with_progress<F, P>(next_response: F, on_progress: P) -> Result<Vec<u8>>
@@ -4952,6 +4976,24 @@ mod read_cap_tests {
     #[test]
     fn pack_export_cap_is_never_below_the_transfer_cap() {
         assert!(pack_export_max_total() >= file_transfer_max_total());
+    }
+
+    #[test]
+    fn a_transfer_cap_that_is_not_a_size_is_refused_with_a_reason() {
+        assert_eq!(parse_transfer_cap(" 256GiB\n"), Ok(256u64 << 30));
+        // The last two are sizes too large for 64 bits, which once became the
+        // maximum and so read as "no cap".
+        for raw in [
+            "lots",
+            "10X",
+            "0",
+            "",
+            "99999999999999T",
+            "18446744073709551616",
+        ] {
+            let reason = parse_transfer_cap(raw).expect_err(raw);
+            assert!(!reason.is_empty(), "{raw:?} must say why it is not a size");
+        }
     }
 
     #[test]

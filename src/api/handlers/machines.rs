@@ -4303,7 +4303,7 @@ fn require_mediated_interceptor(record: &VmRecord, mediated_egress: bool) -> Res
         .egress_rules
         .iter()
         .any(|rule| rule.action == smolvm_protocol::RuleAction::Redirect);
-    if redirects && !mediated_egress {
+    if (redirects || record.mediated_egress_required) && !mediated_egress {
         return Err(ApiError::BadRequest(
             "this machine has redirect egress rules, so every start needs egressInterceptor with mediated: true".into(),
         ));
@@ -6294,20 +6294,50 @@ pub async fn pause_machine(
     Path(name): Path<String>,
     Query(query): Query<PauseOperationQuery>,
 ) -> Result<Json<MachineInfo>, ApiError> {
-    saved_execution_operation(state, name, false, query.operation_id).await
+    saved_execution_operation(state, name, false, query.operation_id, Default::default()).await
 }
 
 /// Resume saved execution under the same machine name.
 #[utoipa::path(post, path = "/api/v1/machines/{name}/resume", tag = "Machines",
     params(("name" = String, Path, description = "Machine name")),
-    responses((status = 200, description = "Machine resumed", body = MachineInfo)))]
+    request_body = Option<crate::api::types::ResumeMachineRequest>,
+    responses(
+        (status = 200, description = "Machine resumed", body = MachineInfo),
+        (status = 400, description = "Invalid or missing interceptor binding", body = ApiErrorResponse)
+    ))]
 pub async fn resume_machine(
     State(state): State<Arc<ApiState>>,
     Path(name): Path<String>,
     Query(query): Query<PauseOperationQuery>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    let request: crate::api::types::ResumeMachineRequest = optional_json_body(&headers, &body)?;
+    let mediated_egress = request
+        .egress_interceptor
+        .as_ref()
+        .is_some_and(|spec| spec.mediated);
+    let external_interceptor = request
+        .egress_interceptor
+        .map(|spec| {
+            spec.endpoint()
+                .map_err(|error| ApiError::BadRequest(error.into()))
+        })
+        .transpose()?;
     crate::api::cache_base_budget::defend_reserve(&state).await;
-    saved_execution_operation(state, name, true, query.operation_id).await
+    saved_execution_operation(
+        state,
+        name,
+        true,
+        query.operation_id,
+        crate::embedded::ResumeOptions {
+            detached: true,
+            external_interceptor,
+            mediated_egress,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 async fn saved_execution_operation(
@@ -6315,6 +6345,7 @@ async fn saved_execution_operation(
     name: String,
     resume: bool,
     operation: Option<String>,
+    mut options: crate::embedded::ResumeOptions,
 ) -> Result<Json<MachineInfo>, ApiError> {
     let guard = state.lifecycle_lock(&name).lock_owned().await;
     // The operation owns its lock even if the HTTP caller disconnects.
@@ -6331,6 +6362,15 @@ async fn saved_execution_operation(
             // A resume boots a VMM from the record like a start does, so it
             // answers to the same gate.
             state.ensure_nested_virt_allowed(record.nested_virt.unwrap_or(false))?;
+            // Validate before stopping a retained VMM or installing any of
+            // the saved execution. A completed resume remains an idempotent
+            // no-op and does not need (or replace) an interceptor binding.
+            if record.paused_checkpoint.is_some() {
+                options.validate_for_record(&record).map_err(|error| match error {
+                    SmolvmError::Config { reason, .. } => ApiError::BadRequest(reason),
+                    error => ApiError::from(error),
+                })?;
+            }
             // Nothing a retry or the server can mend: the caller has to
             // choose, so it is a conflict and not a failure of the server.
             if crate::portable_checkpoint::paused_memory_lost(&record) {
@@ -6344,12 +6384,40 @@ async fn saved_execution_operation(
                     entry.lock().manager.mark_stopped();
                 }
             }
-            match operation {
-                Some(operation) => {
-                    runtime.resume_machine_detached_with_operation(&name, &operation)
+            options.operation_id = operation;
+            let options_endpoint = options.external_interceptor;
+            let launched = runtime.resume_machine_with(&name, options)?;
+            if launched {
+                // The server's entry for the machine is the one from before the
+                // pause, which the pause marked stopped. Exec asks that entry
+                // whether the machine runs, so it is rebuilt from the resumed
+                // record on every resume, not only when an interceptor is bound:
+                // left stale, an exec right after a 200 answered "not running"
+                // for about a second (issue #2692).
+                let record = state.db().get_vm(&name)?.ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
+                let manager = AgentManager::for_existing_vm_record(&record)?;
+                let mut entry = machine_entry_from_record(&record, manager);
+                // Branches of a resumed source must inherit this launch's
+                // binding, including after the server forgot its old registry;
+                // without a new one the machine keeps the binding it had.
+                entry.external_interceptor = options_endpoint.or_else(|| {
+                    state.get_machine(&name).ok().and_then(|old| old.lock().external_interceptor)
+                });
+                state.insert_machine(&name, entry);
+                // A 200 means ready for exec, as after a start: wait until the
+                // entry exec consults reaches the resumed agent.
+                let entry = state.get_machine(&name)?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while entry.lock().manager.try_connect_existing().is_none() {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(ApiError::internal(format!(
+                            "machine '{name}' resumed but its agent did not answer within 30 s"
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
-                None => runtime.resume_machine_detached(&name),
             }
+            Ok(())
         } else if let Some(operation) = operation {
             runtime.pause_machine_with_operation(&name, &operation)
         } else {
@@ -7638,6 +7706,64 @@ pub async fn delete_cache_base(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+/// Fetch a cache base this server does not have yet, ahead of the first
+/// machine that needs it.
+///
+/// A base is fetched whole before a machine on it can start, and one of tens
+/// of GiB is minutes: the first start on each server after a new version was
+/// published waited 100 to 220 s for it (2026-12-09). The control plane asks
+/// here when a version is published, so the fetch is over before that start.
+/// Answers at once: the fetch goes on in the background, is the one a create
+/// that needs the base meanwhile waits for, and is verified against `sha256`
+/// before the base appears under its name.
+#[utoipa::path(
+    put,
+    path = "/api/v1/cache-bases/{base}",
+    tag = "Machines",
+    params(
+        ("base" = String, Path, description = "Cache base file name")
+    ),
+    request_body = crate::api::types::PrefetchCacheBaseRequest,
+    responses(
+        (status = 204, description = "The base is already here"),
+        (status = 202, description = "The fetch has started"),
+        (status = 400, description = "Invalid name, source or digest, or cache disks disabled", body = ApiErrorResponse),
+    )
+)]
+pub async fn prefetch_cache_base(
+    State(state): State<Arc<ApiState>>,
+    Path(base): Path<String>,
+    Json(req): Json<crate::api::types::PrefetchCacheBaseRequest>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let dir = state.cache_disk_dir()?;
+    crate::data::disk::validate_base_name(&base).map_err(ApiError::BadRequest)?;
+    let target = dir.join(&base);
+    if target.exists() {
+        crate::api::cache_base_budget::mark_used(&target);
+        return Ok(axum::http::StatusCode::NO_CONTENT);
+    }
+    // Refused here, not in the background where nobody would see it.
+    checked_checkpoint_source(&req.source_url)?;
+    if req.sha256.len() != 64 || !req.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::BadRequest(
+            "sha256 must be 64 hex characters".into(),
+        ));
+    }
+    let spec = crate::api::types::CacheDiskSpec {
+        base: base.clone(),
+        mount_path: String::new(),
+        source_url: Some(req.source_url),
+        sha256: Some(req.sha256),
+        slot: false,
+    };
+    tokio::spawn(async move {
+        if let Err(error) = fetch_cache_base(&state, &spec).await {
+            tracing::warn!(base = %base, ?error, "cache base prefetch failed");
+        }
+    });
+    Ok(axum::http::StatusCode::ACCEPTED)
+}
+
 /// Make `path` durable, touching `progress` as its data reaches the disk.
 ///
 /// One fsync of a freshly written base is a single long call: tens of
@@ -7777,6 +7903,10 @@ async fn fetch_cache_base(
             .unwrap_or_default();
         let partial =
             PartialDownload(dir.join(format!(".{base}.{}.{stamp}.partial", std::process::id())));
+        // Said before and after: a base is tens of GiB and its fetch is
+        // minutes of a create's start with nothing else in the log.
+        let fetch_started = std::time::Instant::now();
+        tracing::info!(base = %base, "fetching cache base");
         let actual = crate::api::cache_base_fetch::download(
             &client,
             &url,
@@ -7796,6 +7926,12 @@ async fn fetch_cache_base(
             Ok(()) => {
                 crate::data::disk::record_base_digest(&target, &expected);
                 drop(partial);
+                tracing::info!(
+                    base = %base,
+                    size_bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or_default(),
+                    elapsed_ms = fetch_started.elapsed().as_millis() as u64,
+                    "cache base fetched"
+                );
                 crate::api::cache_base_budget::make_room(&fetch_state).await;
                 Ok(())
             }
@@ -8884,6 +9020,62 @@ pub(crate) fn create_spec_from_request(
 mod tests {
 
     use super::*;
+
+    /// A prefetch answers before any fetch: a base already here is 204, and a
+    /// source or digest that could never be fetched is refused to the caller
+    /// instead of failing in the background where nobody sees it.
+    #[tokio::test]
+    async fn a_cache_base_prefetch_answers_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache-disks");
+        std::fs::create_dir(&dir).unwrap();
+        let db = crate::db::SmolvmDb::open_at(&root.path().join("smolvm.db")).unwrap();
+        let state = Arc::new(ApiState::with_db(db));
+        let ask = |state: &Arc<ApiState>, base: &str, url: &str, sha: &str| {
+            prefetch_cache_base(
+                State(state.clone()),
+                Path(base.to_string()),
+                Json(crate::api::types::PrefetchCacheBaseRequest {
+                    source_url: url.to_string(),
+                    sha256: sha.to_string(),
+                }),
+            )
+        };
+        let good = "https://storage.googleapis.com/bucket/base?X-Goog-Signature=1";
+        let sha = "ab".repeat(32);
+
+        // No cache disk directory: this server keeps no bases.
+        assert!(matches!(
+            ask(&state, "cdisk-a-v1.qcow2", good, &sha).await,
+            Err(ApiError::BadRequest(_))
+        ));
+        state.set_cache_disk_dir(Some(dir.clone()));
+
+        std::fs::write(dir.join("cdisk-a-v1.qcow2"), b"here").unwrap();
+        assert_eq!(
+            ask(&state, "cdisk-a-v1.qcow2", good, &sha).await.unwrap(),
+            axum::http::StatusCode::NO_CONTENT
+        );
+        for (base, url, sha) in [
+            ("../escape.qcow2", good, sha.as_str()),
+            (
+                "cdisk-a-v2.qcow2",
+                "http://storage.googleapis.com/bucket/base",
+                sha.as_str(),
+            ),
+            ("cdisk-a-v2.qcow2", "https://example.com/base", sha.as_str()),
+            ("cdisk-a-v2.qcow2", good, "not-a-digest"),
+        ] {
+            assert!(
+                matches!(
+                    ask(&state, base, url, sha).await,
+                    Err(ApiError::BadRequest(_))
+                ),
+                "{base} {url} {sha}"
+            );
+        }
+        assert!(!dir.join("cdisk-a-v2.qcow2").exists());
+    }
     use crate::db::SmolvmDb;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
@@ -10614,3 +10806,6 @@ mod transfer_admission_tests;
 
 #[cfg(test)]
 mod reviewed_lifecycle_tests;
+
+#[cfg(test)]
+mod resume_interceptor_tests;
