@@ -1316,6 +1316,28 @@ mod tests {
     }
 
     #[test]
+    fn a_spec_command_replaces_the_image_workload_command() {
+        let db = test_db();
+        let mut spec = test_spec("overridden", true);
+        spec.image = Some("alpine:3.20".into());
+        spec.command = vec!["sh".into(), "-c".into(), "echo override".into()];
+        create_vm(&db, &spec).unwrap();
+        let record = get_record(&db, "overridden").unwrap();
+        assert_eq!(record.cmd, spec.command);
+        assert!(
+            record.entrypoint.is_empty(),
+            "a command replaces the image entrypoint"
+        );
+
+        // An empty command preserves the image's own entrypoint/CMD.
+        let mut spec = test_spec("image-defaults", true);
+        spec.image = Some("alpine:3.20".into());
+        create_vm(&db, &spec).unwrap();
+        let record = get_record(&db, "image-defaults").unwrap();
+        assert!(record.cmd.is_empty() && record.entrypoint.is_empty());
+    }
+
+    #[test]
     fn a_credentialed_spec_records_its_policy_placeholders_and_network() {
         let db = test_db();
         let mut spec = test_spec("creds", true);

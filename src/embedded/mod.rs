@@ -6,6 +6,7 @@ mod exec;
 pub(crate) mod handle;
 mod inflight;
 mod runtime;
+mod session;
 
 pub use crate::agent::fork::ForkSourcePolicy;
 pub use control::MachineSpec;
@@ -13,6 +14,7 @@ pub use exec::{ExecCancel, ExecOptions};
 pub use runtime::{
     runtime, EmbeddedRuntime, ForkOptions, ResizeSpec, RestoreOptions, ResumeOptions, StopOptions,
 };
+pub use session::{ExecSession, ExecSessionOptions};
 
 /// Parse the trusted loopback interceptor binding supplied by an SDK caller.
 /// The token is per launch and is never written to a machine record.

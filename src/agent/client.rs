@@ -154,11 +154,25 @@ impl InteractiveInputSender {
     /// Queue one input event, waiting while the channel is full.
     pub async fn send(&self, input: InteractiveInput) -> std::result::Result<(), InputClosed> {
         self.tx.send(input).await.map_err(|_| InputClosed)?;
-        // A full wake buffer already holds a pending wake-up, so a failed
-        // write loses nothing.
+        self.wake_the_loop();
+        Ok(())
+    }
+
+    /// [`Self::send`] for callers on plain threads, as the embedded runtime
+    /// is: parks the calling thread while the channel is full, which is how
+    /// the session's backpressure reaches whoever produces its input. Must
+    /// not be called from inside an async runtime worker.
+    pub fn blocking_send(&self, input: InteractiveInput) -> std::result::Result<(), InputClosed> {
+        self.tx.blocking_send(input).map_err(|_| InputClosed)?;
+        self.wake_the_loop();
+        Ok(())
+    }
+
+    // A full wake buffer already holds a pending wake-up, so a failed write
+    // loses nothing.
+    fn wake_the_loop(&self) {
         #[cfg(unix)]
         let _ = (&*self.wake).write(&[0]);
-        Ok(())
     }
 }
 
