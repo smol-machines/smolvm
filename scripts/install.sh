@@ -259,8 +259,8 @@ verify_checksum() {
     elif command -v shasum &> /dev/null; then
         actual=$(shasum -a 256 "$file" | awk '{print $1}')
     else
-        warn "sha256sum/shasum not found, skipping checksum verification"
-        return 0
+        error "Neither sha256sum nor shasum was found, so the download cannot be verified"
+        return 1
     fi
 
     if [[ "$expected" != "$actual" ]]; then
@@ -626,8 +626,11 @@ install_smolvm() {
             if ! codesign --verify --deep "$_sig_bin" 2>/dev/null; then
                 warn "The installed binary is not validly code-signed."
                 warn "It needs the com.apple.security.hypervisor entitlement to start VMs."
-            elif command -v spctl &> /dev/null && ! spctl --assess --type execute "$_sig_bin" &> /dev/null; then
-                warn "Binary is signed but not notarized by Apple."
+            # Ask codesign, not `spctl --assess --type execute`: spctl rejects every
+            # bare command-line binary as "not an app", notarized or not. A tarball
+            # cannot carry a stapled ticket, so codesign looks the ticket up online.
+            elif ! codesign --verify --strict -R=notarized --check-notarization "$_sig_bin" &> /dev/null; then
+                warn "Could not confirm that the binary is notarized by Apple."
                 warn "It will run (quarantine was cleared), but Gatekeeper may warn on first launch."
             fi
         fi
