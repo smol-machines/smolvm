@@ -106,8 +106,8 @@ message queues. Confirmed against the config itself: `config-libkrunfw-windows_x
 `# CONFIG_POSIX_MQUEUE is not set` and `# CONFIG_BRIDGE is not set`, while the Linux
 `config-libkrunfw_x86_64` has both set to `y`.
 
-The upstream example's own "Kernel requirements" comment lists `CONFIG_BRIDGE` and the netfilter
-options as required; `CONFIG_POSIX_MQUEUE` is not in that list and is also needed.
+Docker needs `CONFIG_BRIDGE` and the netfilter options (`CONFIG_NETFILTER`, `CONFIG_NF_TABLES`,
+`CONFIG_NFT_COMPAT`), and `CONFIG_POSIX_MQUEUE` as well.
 
 **A healthy daemon is not the finish line.** `--bridge=none` gets `dockerd` up, which is exactly
 the shape of a workaround that looks like it worked, and containers still cannot be created.

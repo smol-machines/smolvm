@@ -25,8 +25,7 @@ stop and start.
 
 **On v1.28.0 and earlier, `init` runs once, so the bind mounts are gone on the second boot** and
 have to be re-applied on every start. `assets/docker-bind-mounts.smolfile` is that configuration,
-and `scripts/start-dockerd.sh` re-applies the mounts and starts the daemon, as the upstream
-example's "Start dockerd" recipe does. Reproduced on both hosts on v1.14.2, v1.18.2 and v1.22.2,
+and `scripts/start-dockerd.sh` re-applies the mounts and starts the daemon. Reproduced on both hosts on v1.14.2, v1.18.2 and v1.22.2,
 on macOS on v1.16.1, and with that file on v1.29.0:
 
 ```
@@ -53,8 +52,7 @@ scripts/preflight.sh
 `docker_in_machine=verified` on macOS and Linux, `unavailable` on Windows with the reason.
 
 **2. Create.** `assets/docker.smolfile`, for v1.28.1 and later, is `docker:dind` with the two disk
-volumes. On v1.28.0 and earlier pass `assets/docker-bind-mounts.smolfile`, the upstream example's
-configuration, shipped here because **the release tarball does not contain `examples/`**.
+volumes. On v1.28.0 and earlier pass `assets/docker-bind-mounts.smolfile`.
 
 ```bash
 scripts/create-docker-machine.sh              # name defaults to smolskill-docker

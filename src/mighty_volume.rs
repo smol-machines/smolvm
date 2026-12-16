@@ -45,6 +45,9 @@ fn ensure_records_dir(vm_dir: &Path) -> Result<PathBuf> {
 /// cache). It must be on a real disk, which is why it is not under /run.
 pub const DEFAULT_DAEMON_DIR: &str = "/var/lib/mighty";
 
+/// The most bytes a volume's name may have.
+const VOLUME_NAME_MAX: usize = 128;
+
 /// How the daemon serves an attached volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Served {
@@ -80,7 +83,7 @@ impl StorageVolume {
     /// Validate a volume name from the command line.
     pub fn new(name: &str, daemon_dir: Option<&Path>, size_gib: Option<u64>) -> Result<Self> {
         let ok = !name.is_empty()
-            && name.len() <= 128
+            && name.len() <= VOLUME_NAME_MAX
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
@@ -1362,6 +1365,56 @@ pub fn usage_by_namespace() -> Result<Vec<NamespaceUsage>> {
     parse_usage(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// The name of the engine's metric for when its store was last collected.
+const COLLECTOR_AGE_METRIC: &str = "mighty_collector_last_run_age_seconds";
+
+/// How long a host's volume engine is given to answer for its metrics.
+const COLLECTOR_AGE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What this host's volume engine says of itself when asked for its metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineReport {
+    /// Whether the engine answered at all. One that does not serves no volume
+    /// here, though the store may be reachable and its usage readable.
+    pub answered: bool,
+    /// Seconds since the store's collector last finished a run. `None` when
+    /// the engine does not say: the store has never been collected, or the
+    /// engine predates the metric (or did not answer).
+    pub collector_age_seconds: Option<u64>,
+}
+
+/// Ask this host's volume engine for its metrics and read from them when the
+/// store was last collected. A store nobody collects only grows (what deleted
+/// volumes and overwritten data leave stays, and is paid for), and nothing
+/// fails when the collector is missing: production ran without one from the
+/// first volume to 2026-12-07. This is what lets whoever asks a host what the
+/// store holds also see that the store is being kept, and that the engine
+/// that serves it here is up.
+pub fn engine_report() -> EngineReport {
+    let metrics = (|| {
+        let sock = default_daemon_dir().join("ctl.sock");
+        let mut stream = std::os::unix::net::UnixStream::connect(sock).ok()?;
+        stream.set_write_timeout(Some(COLLECTOR_AGE_WAIT)).ok()?;
+        stream.set_read_timeout(Some(COLLECTOR_AGE_WAIT)).ok()?;
+        writeln!(stream, "metrics").ok()?;
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut said).ok()?;
+        Some(said)
+    })();
+    EngineReport {
+        answered: metrics.is_some(),
+        collector_age_seconds: metrics.as_deref().and_then(parse_collector_age),
+    }
+}
+
+/// The collector's age from the engine's metrics, one `name value` to a line.
+fn parse_collector_age(metrics: &str) -> Option<u64> {
+    metrics.lines().find_map(|line| {
+        let (name, value) = line.trim().split_once(' ')?;
+        (name == COLLECTOR_AGE_METRIC).then(|| value.trim().parse().ok())?
+    })
+}
+
 /// The engine's answer, a line of JSON for each namespace. A line that is not
 /// one fails the whole answer: an engine that predates the question prints
 /// its volumes one by one, and a figure made from part of an answer would be
@@ -1546,6 +1599,52 @@ fn owned_file(vm_dir: &Path) -> PathBuf {
     records_dir(vm_dir).join("owned")
 }
 
+/// Where a machine's record of what its clones were first cloned from is kept.
+fn origins_file(vm_dir: &Path) -> PathBuf {
+    records_dir(vm_dir).join("origins")
+}
+
+/// For each volume cloned for the machine in `vm_dir`, the volume the line of
+/// clones began with: `clone<TAB>origin` to a line.
+fn recorded_origins(vm_dir: &Path) -> std::collections::HashMap<String, String> {
+    std::fs::read_to_string(origins_file(vm_dir))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(clone, origin)| (clone.to_string(), origin.to_string()))
+        .collect()
+}
+
+/// The name of the clone of `volume` made for `machine`: `<origin>.<machine>`,
+/// where the origin is the volume the line of clones began with. A clone of a
+/// clone is named after that first volume and not after the clone: a branch of
+/// a branch (and every branch through a copy of its source on another node)
+/// otherwise carried each machine's name before it, and the third name passed
+/// the 128 bytes a volume's name may have, so the branch was refused
+/// (2026-12-07, the first branch of a source with a volume through a copy).
+fn clone_name(
+    volume: &str,
+    machine: &str,
+    origins: &std::collections::HashMap<String, String>,
+) -> (String, String) {
+    let origin = origins.get(volume).map_or(volume, String::as_str);
+    let name = format!("{origin}.{machine}");
+    if name.len() <= VOLUME_NAME_MAX {
+        return (name, origin.to_string());
+    }
+    // Still too long: a machine restored on another host from a checkpoint of
+    // a branch has no record to read, only the clone's name. Its namespace
+    // stays as it is (a volume is held to its namespace by that prefix) and
+    // the rest is told apart by a digest of the whole name.
+    use sha2::Digest;
+    let digest = hex::encode(&sha2::Sha256::digest(origin.as_bytes())[..8]);
+    let short = match origin.split_once('.') {
+        Some((namespace, _)) => format!("{namespace}.c{digest}.{machine}"),
+        None => format!("c{digest}.{machine}"),
+    };
+    (short, origin.to_string())
+}
+
 /// Snapshot each volume of a source just frozen for its branches. The source
 /// writes nothing from here on, so the snapshot is its volumes as the capture
 /// of its memory knows them; a snapshot waits for what the volume has not
@@ -1598,17 +1697,20 @@ pub fn clone_for_branch(source_dir: &Path, clone_dir: &Path, clone: &str) -> Res
         clone_dir,
         clone,
         "branching",
+        &recorded_origins(source_dir),
     )
 }
 
-/// Clone each `(mount, snapshot)` for the machine `machine` in `vm_dir`, as
-/// `<volume>.<machine>`, and record the clones as that machine's mounts and
-/// as its own to delete.
+/// Clone each `(mount, snapshot)` for the machine `machine` in `vm_dir`, named
+/// by [`clone_name`], and record the clones as that machine's mounts and as
+/// its own to delete. `origins` is what the machine the mounts are cloned
+/// from recorded of its own clones.
 fn clone_mounts(
     sources: Vec<(Mount, String)>,
     vm_dir: &Path,
     machine: &str,
     operation: &str,
+    origins: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
     let fail = |what: String| Error::agent(operation.to_string(), what);
     let settings = crate::settings::SmolSettings::load().unwrap_or_default();
@@ -1619,13 +1721,14 @@ fn clone_mounts(
     let engine = engine_binary(&settings)?;
     let mut cloned = Vec::new();
     let mut owned: Vec<String> = Vec::new();
+    let mut began: Vec<String> = Vec::new();
     // Whatever stops this halfway, the clones made so far are deleted here:
     // nothing else will. A branch that failed was removed with its directory
     // and no more, and its clones stayed in the store, counted against their
     // namespace, under the names the next try would ask for.
     let made = (|| -> Result<()> {
         for (mount, snapshot) in sources {
-            let name = format!("{}.{machine}", mount.volume.name);
+            let (name, origin) = clone_name(&mount.volume.name, machine, origins);
             let mut volume =
                 StorageVolume::new(&name, Some(&mount.volume.daemon_dir), mount.volume.size_gib)?
                     .with_filesystem(mount.volume.filesystem);
@@ -1656,6 +1759,7 @@ fn clone_mounts(
                     String::from_utf8_lossy(&output.stderr).trim()
                 )));
             }
+            began.push(format!("{name}\t{origin}"));
             owned.push(name);
             cloned.push(Mount {
                 volume,
@@ -1665,6 +1769,7 @@ fn clone_mounts(
             // Recorded as each is made: a machine that fails halfway is deleted
             // with the clones it got.
             std::fs::write(owned_file_made(vm_dir)?, owned.join("\n"))?;
+            std::fs::write(origins_file(vm_dir), began.join("\n"))?;
         }
         record_mounts(vm_dir, &cloned)
     })();
@@ -1796,7 +1901,13 @@ pub fn clone_for_restore(
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    clone_mounts(sources, vm_dir, machine, "restore checkpoint")
+    clone_mounts(
+        sources,
+        vm_dir,
+        machine,
+        "restore checkpoint",
+        &std::collections::HashMap::new(),
+    )
 }
 
 /// The mount an artifact's volume is on this host: served by this host's
@@ -2573,6 +2684,55 @@ mod tests {
         assert!(on_volumes(&dir));
         forget(&dir);
         assert_eq!(recorded(&dir), None);
+    }
+
+    /// A clone of a clone is named after the first volume, so the name does not
+    /// grow with each branch: three machine names of the cloud's length passed
+    /// the limit of a volume's name.
+    #[test]
+    fn a_clone_of_a_clone_is_named_after_the_first_volume() {
+        let volume = "t77c96774dcd99b8df974dd417fb4ad17.vol-7f0bd5d586204322b3ee79e93bdbfd3c";
+        let replica = "machine-d02e05d8048541408f56e6866ef77f9e";
+        let child = "machine-cbcdb15d49ee4d2b9a5671a15de797ed";
+        let none = std::collections::HashMap::new();
+        let (first, origin) = clone_name(volume, replica, &none);
+        assert_eq!(first, format!("{volume}.{replica}"));
+        assert_eq!(origin, volume);
+        // What the replica recorded of its clone, as its branch reads it.
+        let origins = std::collections::HashMap::from([(first.clone(), origin)]);
+        let (second, origin) = clone_name(&first, child, &origins);
+        assert_eq!(second, format!("{volume}.{child}"));
+        assert_eq!(origin, volume);
+        assert!(StorageVolume::new(&second, None, None).is_ok());
+        // Without the record (a restore on another host has only the clone's
+        // name) the nested name would pass the limit: it is shortened, keeps
+        // its namespace, and is the same each time it is asked for.
+        assert!(format!("{first}.{child}").len() > VOLUME_NAME_MAX);
+        let (short, origin) = clone_name(&first, child, &none);
+        assert!(StorageVolume::new(&short, None, None).is_ok(), "{short}");
+        assert!(short.starts_with("t77c96774dcd99b8df974dd417fb4ad17.c"));
+        assert!(short.ends_with(&format!(".{child}")));
+        assert_eq!(origin, first);
+        assert_eq!(clone_name(&first, child, &none).0, short);
+        assert_ne!(clone_name(volume, child, &none).0, short);
+    }
+
+    #[test]
+    fn the_collectors_age_is_read_from_the_engines_metrics() {
+        let metrics = "mighty_volumes_attached 2\nmighty_collector_last_run_age_seconds 1260\nmighty_dirty_mb{volume=\"t1.db\"} 0";
+        assert_eq!(parse_collector_age(metrics), Some(1260));
+        // A store never collected, or an engine that predates the metric: no line.
+        assert_eq!(parse_collector_age("mighty_volumes_attached 0"), None);
+        assert_eq!(parse_collector_age(""), None);
+        // Not a number, or another metric that only starts with the name.
+        assert_eq!(
+            parse_collector_age("mighty_collector_last_run_age_seconds soon"),
+            None
+        );
+        assert_eq!(
+            parse_collector_age("mighty_collector_last_run_age_seconds_total 5"),
+            None
+        );
     }
 
     #[test]

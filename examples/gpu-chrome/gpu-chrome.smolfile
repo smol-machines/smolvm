@@ -13,12 +13,10 @@
 #   smolvm machine run --gpu -s examples/gpu-chrome/gpu-chrome.smolfile \
 #     -- vulkaninfo --summary
 #
-# ── Host requirements (macOS) ────────────────────────────────────────
+# ── Host requirements ────────────────────────────────────────────────
 #
-#   brew install slp/krun/virglrenderer slp/krun/molten-vk
-#
-#   Then rebuild libkrun with GPU support:
-#     cd libkrun && make BLK=1 NET=1 GPU=1 TIMESYNC=1
+#   The release bundles the GPU libraries; see docs/gpu.md for the host
+#   driver each platform needs.
 #
 # ─────────────────────────────────────────────────────────────────────
 

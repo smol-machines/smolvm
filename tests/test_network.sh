@@ -743,10 +743,17 @@ PYEOF
 
     # Run the pull. With a real tunneling proxy, this must succeed —
     # both the manifest fetch and the blob downloads flow through CONNECT.
-    pull_output=$($SMOLVM machine run --net \
+    #
+    # A cached image is not pulled again, and then nothing reaches the proxy:
+    # run from a state directory that holds no images, so the pull is real
+    # however many suites have used alpine before this one.
+    local state
+    state=$(mktemp -d)
+    pull_output=$(SMOLVM_DATA_DIR="$state" $SMOLVM machine run --net \
         --proxy "http://127.0.0.1:$proxy_port" \
         --image alpine -- echo ok 2>&1)
     pull_exit=$?
+    rm -rf "$state"
 
     kill $proxy_pid 2>/dev/null
     wait $proxy_pid 2>/dev/null

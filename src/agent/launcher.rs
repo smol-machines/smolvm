@@ -1425,6 +1425,8 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                 .unwrap_or(guest_network.upstream_dns);
                 guest_network.upstream_resolvers =
                     crate::data::network::dns_forwarder_upstreams(resources.dns);
+                guest_network.upstream_lookup =
+                    crate::data::network::forwarder_lookup(resources.dns);
                 // A named network (--network) leases this VM a distinct /30 so
                 // members can address each other; the lease is handed to the
                 // virtio runtime below, which starts the fabric threads.
@@ -3192,6 +3194,7 @@ pub(crate) fn start_tsi_dns_forwarder(
         .collect::<Vec<_>>();
     let addr = match smolvm_network::dns_forward::serve_loopback(
         upstreams.clone(),
+        crate::data::network::forwarder_lookup(dns_override),
         std::sync::Arc::new(|| false),
     ) {
         Ok(addr) => addr,

@@ -342,8 +342,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     IDENTITY="${CODESIGN_IDENTITY:--}"
     CODESIGN_ARGS=(--force --sign "$IDENTITY" --entitlements smolvm.entitlements)
     if [[ "$IDENTITY" != "-" ]]; then
-        # Developer ID signing requires hardened runtime for notarization
-        CODESIGN_ARGS+=(--options runtime)
+        # Notarization requires the hardened runtime and a secure timestamp
+        CODESIGN_ARGS+=(--options runtime --timestamp)
     fi
     echo "Signing binary (identity: $IDENTITY)..."
     codesign "${CODESIGN_ARGS[@]}" ./target/release/smolvm
@@ -431,12 +431,25 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
         install_name_tool -change "$dep" "@loader_path/$leaf" "$DIST_DIR/lib/libkrun.dylib"
         RELOCATED=1
     done < <(otool -L "$DIST_DIR/lib/libkrun.dylib" | awk 'NR>1 {print $1}' | grep -E '^(@rpath/|/opt/homebrew|/usr/local)/?' || true)
-    if [[ "$RELOCATED" == "1" ]]; then
-        DYLIB_SIGN_ARGS=(--force --sign "$IDENTITY")
-        if [[ "$IDENTITY" != "-" ]]; then
-            DYLIB_SIGN_ARGS+=(--options runtime)
-        fi
-        codesign "${DYLIB_SIGN_ARGS[@]}" "$DIST_DIR/lib/libkrun.dylib"
+    if [[ "$IDENTITY" != "-" ]]; then
+        # Apple notarizes an archive only when every Mach-O file in it carries
+        # the Developer ID signature, so the bundled libraries are signed too,
+        # not only the two executables.
+        for dylib in "$DIST_DIR"/lib/*.dylib; do
+            [[ -L "$dylib" ]] && continue
+            codesign --force --sign "$IDENTITY" --options runtime --timestamp "$dylib"
+        done
+        for signed in "$DIST_DIR/smolvm-bin" "$DIST_DIR/smol-bin" "$DIST_DIR"/lib/*.dylib; do
+            [[ -f "$signed" && ! -L "$signed" ]] || continue
+            codesign --verify --strict "$signed"
+            if ! codesign -d --verbose=4 "$signed" 2>&1 | grep -q '^TeamIdentifier=[A-Z0-9]\{10\}$'; then
+                echo "Error: $signed is not signed by a developer team"
+                exit 1
+            fi
+        done
+        echo "Signed the executables and bundled libraries (identity: $IDENTITY)"
+    elif [[ "$RELOCATED" == "1" ]]; then
+        codesign --force --sign - "$DIST_DIR/lib/libkrun.dylib"
     fi
 else
     copy_so_with_symlinks() {

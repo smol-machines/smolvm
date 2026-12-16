@@ -987,10 +987,12 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
     for volume in &remote_volumes {
         if mounts
             .iter()
-            .any(|mount| mount.target.as_os_str() == volume.target.as_str())
+            .any(|mount| mount.target == std::path::Path::new(&volume.target))
             || remote_volumes
                 .iter()
-                .filter(|other| other.target == volume.target)
+                .filter(|other| {
+                    std::path::Path::new(&other.target) == std::path::Path::new(&volume.target)
+                })
                 .count()
                 > 1
         {

@@ -24,6 +24,10 @@ pub enum ApiError {
     /// specific, retryable failure (reallocate a different port and retry)
     /// instead of treating it as a generic 500/409.
     PortConflict(String),
+    /// Input was sent to an exec whose command has already ended (409, code
+    /// `EXEC_EXITED`). Distinct from `Conflict` so a client streaming input can
+    /// ignore the routine race with the command's exit.
+    ExecExited(String),
     /// A restored clone could not prove that its inherited machine identity was
     /// replaced. The clone has been torn down, so callers may safely retry.
     CloneIdentityRejuvenationFailed(String),
@@ -60,6 +64,7 @@ impl ApiError {
             | Self::NotFound(m)
             | Self::Conflict(m)
             | Self::PortConflict(m)
+            | Self::ExecExited(m)
             | Self::CloneIdentityRejuvenationFailed(m)
             | Self::BadRequest(m)
             | Self::Unprocessable(m)
@@ -111,6 +116,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, "NOT_FOUND", msg),
             ApiError::Conflict(msg) => (StatusCode::CONFLICT, "CONFLICT", msg),
             ApiError::PortConflict(msg) => (StatusCode::CONFLICT, "PORT_IN_USE", msg),
+            ApiError::ExecExited(msg) => (StatusCode::CONFLICT, "EXEC_EXITED", msg),
             ApiError::CloneIdentityRejuvenationFailed(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "CLONE_IDENTITY_REJUVENATION_FAILED",

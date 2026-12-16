@@ -31,13 +31,128 @@ const MAX_CUDA_CLONE_RESERVATION_REEXECS: u8 = 2;
 const CLONE_WORKER_READINESS_CAPABILITY_VERSION: u32 = 1;
 const CLONE_WORKER_CAPABILITY_FILE: &str = "daemon.capability";
 
-/// Control-socket path for the shared daemon, under the smolvm data dir (so the
-/// daemon and every boot subprocess agree on one location).
-pub fn socket_path() -> PathBuf {
-    let root = std::env::var_os("SMOLVM_DATA_DIR")
+/// Names the CUDA domain a machine's boot belongs to. One daemon serves one
+/// domain: a golden and its fork clones share theirs (a clone reuses the
+/// golden's device memory), every other machine has its own, so no two
+/// unrelated machines share a CUDA process or context.
+pub const CUDA_DOMAIN_ENV: &str = "SMOLVM_CUDA_DOMAIN";
+
+fn data_root() -> PathBuf {
+    std::env::var_os("SMOLVM_DATA_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("smolvm"));
-    root.join("cuda-daemon.sock")
+        .unwrap_or_else(|| std::env::temp_dir().join("smolvm"))
+}
+
+/// A domain is a short name usable in a socket path.
+fn valid_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 32
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Control socket of `domain`'s daemon, under the smolvm data dir (so the
+/// daemon and every boot subprocess agree on one location). Without a domain,
+/// the one host-wide daemon of an explicit `SMOLVM_CUDA_SHARED=1` setup.
+pub fn socket_path_for(domain: Option<&str>) -> PathBuf {
+    let root = data_root();
+    match domain.filter(|domain| valid_domain(domain)) {
+        Some(domain) => root.join("cuda-daemon").join(format!("{domain}.sock")),
+        None => root.join("cuda-daemon.sock"),
+    }
+}
+
+/// Control socket of this process's CUDA domain ([`CUDA_DOMAIN_ENV`]).
+pub fn socket_path() -> PathBuf {
+    socket_path_for(std::env::var(CUDA_DOMAIN_ENV).ok().as_deref())
+}
+
+/// The domain a daemon serves, read from its socket path
+/// (`cuda-daemon/<domain>.sock`); `None` for the host-wide socket of an
+/// explicit shared setup.
+fn socket_domain(sock: &Path) -> Option<String> {
+    let parent = sock.parent()?.file_name()?;
+    if parent != "cuda-daemon" || sock.extension()? != "sock" {
+        return None;
+    }
+    let domain = sock.file_stem()?.to_str()?;
+    valid_domain(domain).then(|| domain.to_string())
+}
+
+/// Whether a peer running as `uid` may use `domain`'s daemon: root or this
+/// daemon's own user (smolvm itself, and VMMs not given a uid of their own),
+/// or a VMM whose machine the host's uid registry names and whose recorded
+/// domain is `domain`. A clone sharing its golden's uid resolves to the golden.
+fn peer_in_domain(uid: u32, domain: &str, uid_registry: &Path, records: &Path) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    if uid == 0 || uid == unsafe { libc::geteuid() } {
+        return true;
+    }
+    let Ok(machine) = std::fs::read_to_string(uid_registry.join(uid.to_string())) else {
+        return false;
+    };
+    let machine = machine.trim();
+    valid_domain(machine)
+        && std::fs::read_to_string(records.join(machine))
+            .is_ok_and(|recorded| recorded.trim() == domain)
+}
+
+/// Where the host records each machine's domain: beside the sockets, not in
+/// the machine's own directory, which its VMM's uid owns and could rewrite to
+/// join another lineage's daemon.
+fn domain_record_dir() -> PathBuf {
+    data_root().join("cuda-daemon").join("domains")
+}
+
+/// The CUDA domain of the machine whose data directory is `vm_dir`, recorded
+/// for its own clones to find. A fork clone (its `snapshot_dir` placed by the
+/// host under its golden's directory, `<golden>/s/<id>`) joins the golden's
+/// domain, and so does a clone of a clone; any other machine is its own.
+/// Every start rewrites the machine's record, so one left by a deleted
+/// machine is replaced before a machine of that directory can have clones.
+pub(crate) fn assign_machine_domain(
+    vm_dir: &Path,
+    snapshot_dir: Option<&Path>,
+) -> io::Result<String> {
+    assign_machine_domain_in(&domain_record_dir(), vm_dir, snapshot_dir)
+}
+
+fn assign_machine_domain_in(
+    records: &Path,
+    vm_dir: &Path,
+    snapshot_dir: Option<&Path>,
+) -> io::Result<String> {
+    let own = vm_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| valid_domain(name))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "machine directory name is not a CUDA domain",
+            )
+        })?
+        .to_string();
+    let golden = snapshot_dir
+        .and_then(|snapshot| snapshot.parent()?.parent())
+        .filter(|golden| golden.parent() == vm_dir.parent() && *golden != vm_dir)
+        .and_then(|golden| golden.file_name()?.to_str().map(str::to_string));
+    let domain = golden
+        .and_then(|golden| {
+            std::fs::read_to_string(records.join(&golden))
+                .ok()
+                .map(|recorded| recorded.trim().to_string())
+                .filter(|recorded| valid_domain(recorded))
+                .or_else(|| valid_domain(&golden).then_some(golden))
+        })
+        .unwrap_or(own.clone());
+    std::fs::create_dir_all(records)?;
+    let record = records.join(&own);
+    let staged = records.join(format!(".{own}.{}", std::process::id()));
+    std::fs::write(&staged, &domain)?;
+    std::fs::rename(&staged, &record)?;
+    Ok(domain)
 }
 
 #[cfg(target_os = "linux")]
@@ -788,8 +903,33 @@ fn redeem_tensor_bundle_from_stream(
 /// rollout executor may cross the daemon's bearer-token boundary.
 #[cfg(target_os = "linux")]
 pub(crate) fn redeem_tensor_bundle(token: &[u8]) -> io::Result<RedeemedTensorBundle> {
-    let stream = UnixStream::connect(tensor_bundle_socket_path(&socket_path()))?;
-    redeem_tensor_bundle_from_stream(stream, token)
+    // The token says nothing of which domain's daemon published it, and only
+    // that daemon holds it (tokens are random, so no other can answer for it):
+    // ask each live daemon in turn.
+    let mut daemons = vec![socket_path_for(None)];
+    if let Ok(entries) = std::fs::read_dir(data_root().join("cuda-daemon")) {
+        daemons.extend(
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "sock")),
+        );
+    }
+    let mut last = io::Error::new(
+        io::ErrorKind::NotFound,
+        "no CUDA daemon holds that tensor bundle",
+    );
+    for daemon in daemons {
+        let stream = match UnixStream::connect(tensor_bundle_socket_path(&daemon)) {
+            Ok(stream) => stream,
+            Err(_) => continue,
+        };
+        match redeem_tensor_bundle_from_stream(stream, token) {
+            Ok(bundle) => return Ok(bundle),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
 }
 
 fn spawn_tensor_bundle_service(cuda_socket: &Path) -> io::Result<PathBuf> {
@@ -1528,11 +1668,34 @@ pub fn run(sock: &Path) -> io::Result<()> {
         }
     }
     spawn_child_reaper();
+    // A domain's daemon serves only its domain's VMMs, by the kernel's word on
+    // who connected, whatever the socket's file permissions let through.
+    let domain = socket_domain(sock);
+    let uid_registry = crate::agent::vm_uid_registry_dir();
+    let domain_records = domain_record_dir();
     for stream in listener.incoming() {
         match stream {
             // Count the connection open for the whole serve loop so a frozen golden
             // (idle but connected) keeps the daemon alive for its clones.
             Ok(stream) => {
+                #[cfg(unix)]
+                if let Some(domain) = domain.as_deref() {
+                    use std::os::unix::io::AsRawFd;
+                    let admitted = match peer_credentials(stream.as_raw_fd()) {
+                        Some((_, uid)) => {
+                            peer_in_domain(uid, domain, &uid_registry, &domain_records)
+                        }
+                        // No per-VM uids to tell machines apart off Linux.
+                        None => !cfg!(target_os = "linux"),
+                    };
+                    if !admitted {
+                        tracing::warn!(
+                            domain,
+                            "CUDA daemon: refused a connection from outside its domain"
+                        );
+                        continue;
+                    }
+                }
                 // Path 3 (M1): an isolating fork clone (its VM's proxy sends a
                 // clone preamble) is served in its own worker PROCESS (own
                 // context/UVA) so it can hold memory at the golden's exact VAs.
@@ -6154,7 +6317,7 @@ fn spawn_clone_worker(
 /// the stale-socket-removal race).
 pub fn ensure_running() -> io::Result<PathBuf> {
     let executable = std::env::current_exe()?;
-    ensure_running_with_executable(&executable, false)
+    ensure_running_with_executable(&executable, false, socket_path())
 }
 
 /// Ensure the shared daemon is running by launching `executable` when a new
@@ -6166,8 +6329,8 @@ pub fn ensure_running() -> io::Result<PathBuf> {
 pub(crate) fn ensure_running_with_executable(
     executable: &Path,
     automatic_fork_workers: bool,
+    sock: PathBuf,
 ) -> io::Result<PathBuf> {
-    let sock = socket_path();
     // A privileged node launches the daemon before dropping each VMM to its
     // dedicated uid. Those VMMs may connect to the live socket but must not
     // need write access to the shared data directory merely to create/open the
@@ -7277,5 +7440,115 @@ mod advert_binding_tests {
             RingDir::bind_as(dir(), None, 1000).and_then(|d| d.owner),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+
+    #[test]
+    fn a_golden_and_its_clones_share_a_domain_and_others_do_not() {
+        let root = tempfile::tempdir().unwrap();
+        let records = root.path().join("domains");
+        let vms = root.path().join("vms");
+        let golden = vms.join("aaaaaaaaaaaaaaaa");
+        let clone = vms.join("bbbbbbbbbbbbbbbb");
+        let grandchild = vms.join("cccccccccccccccc");
+        let other = vms.join("dddddddddddddddd");
+        for dir in [&golden, &clone, &grandchild, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        assert_eq!(
+            assign_machine_domain_in(&records, &golden, None).unwrap(),
+            "aaaaaaaaaaaaaaaa"
+        );
+        // A clone's snapshot is placed by the host under its golden: <golden>/s/<id>.
+        let snapshot = golden.join("s").join("0123abcd");
+        assert_eq!(
+            assign_machine_domain_in(&records, &clone, Some(&snapshot)).unwrap(),
+            "aaaaaaaaaaaaaaaa"
+        );
+        // A clone of that clone stays in the lineage's domain.
+        let snapshot = clone.join("s").join("4567ef01");
+        assert_eq!(
+            assign_machine_domain_in(&records, &grandchild, Some(&snapshot)).unwrap(),
+            "aaaaaaaaaaaaaaaa"
+        );
+        // An unrelated machine is alone.
+        assert_eq!(
+            assign_machine_domain_in(&records, &other, None).unwrap(),
+            "dddddddddddddddd"
+        );
+    }
+
+    #[test]
+    fn a_restore_inside_the_machine_or_outside_the_machine_tree_is_its_own_domain() {
+        let root = tempfile::tempdir().unwrap();
+        let records = root.path().join("domains");
+        let vm = root.path().join("vms").join("eeeeeeeeeeeeeeee");
+        std::fs::create_dir_all(&vm).unwrap();
+        // A checkpoint restore stages its snapshot inside the machine itself.
+        let pending = vm.join("portable-checkpoint").join("x");
+        assert_eq!(
+            assign_machine_domain_in(&records, &vm, Some(&pending)).unwrap(),
+            "eeeeeeeeeeeeeeee"
+        );
+        // A snapshot path outside the machines directory names no golden.
+        let elsewhere = root.path().join("elsewhere").join("s").join("y");
+        assert_eq!(
+            assign_machine_domain_in(&records, &vm, Some(&elsewhere)).unwrap(),
+            "eeeeeeeeeeeeeeee"
+        );
+    }
+
+    #[test]
+    fn only_a_domains_own_vmms_are_admitted() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = root.path().join("uids");
+        let records = root.path().join("domains");
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::create_dir_all(&records).unwrap();
+        // Machine aaaa (domain aaaa) runs as 2000001; its clone bbbb, as 2000002.
+        std::fs::write(registry.join("2000001"), "aaaaaaaaaaaaaaaa").unwrap();
+        std::fs::write(registry.join("2000002"), "bbbbbbbbbbbbbbbb").unwrap();
+        std::fs::write(registry.join("2000003"), "dddddddddddddddd").unwrap();
+        std::fs::write(records.join("aaaaaaaaaaaaaaaa"), "aaaaaaaaaaaaaaaa").unwrap();
+        std::fs::write(records.join("bbbbbbbbbbbbbbbb"), "aaaaaaaaaaaaaaaa").unwrap();
+        std::fs::write(records.join("dddddddddddddddd"), "dddddddddddddddd").unwrap();
+        let domain = "aaaaaaaaaaaaaaaa";
+        assert!(peer_in_domain(2000001, domain, &registry, &records));
+        assert!(
+            peer_in_domain(2000002, domain, &registry, &records),
+            "a clone joins its golden"
+        );
+        assert!(
+            !peer_in_domain(2000003, domain, &registry, &records),
+            "another lineage"
+        );
+        assert!(
+            !peer_in_domain(2000099, domain, &registry, &records),
+            "an unregistered uid"
+        );
+        assert!(peer_in_domain(0, domain, &registry, &records), "root");
+    }
+
+    #[test]
+    fn a_daemon_knows_its_domain_from_its_socket() {
+        assert_eq!(
+            socket_domain(Path::new("/d/cuda-daemon/aaaa.sock")).as_deref(),
+            Some("aaaa")
+        );
+        assert_eq!(socket_domain(Path::new("/d/cuda-daemon.sock")), None);
+        assert_eq!(socket_domain(Path::new("/d/other/aaaa.sock")), None);
+    }
+
+    #[test]
+    fn domains_map_to_their_own_sockets() {
+        assert_ne!(socket_path_for(Some("aaaa")), socket_path_for(Some("bbbb")));
+        assert!(socket_path_for(Some("aaaa")).ends_with("cuda-daemon/aaaa.sock"));
+        // Not a domain name: the host-wide socket of an explicit shared setup.
+        assert!(socket_path_for(Some("../x")).ends_with("cuda-daemon.sock"));
+        assert!(socket_path_for(None).ends_with("cuda-daemon.sock"));
     }
 }

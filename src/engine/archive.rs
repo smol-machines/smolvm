@@ -8,7 +8,7 @@
 use std::io::{Read as _, Write as _};
 use std::sync::Arc;
 
-mod transfer;
+pub(super) mod transfer;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};

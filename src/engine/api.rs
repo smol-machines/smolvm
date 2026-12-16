@@ -966,43 +966,52 @@ async fn container_logs(
     }
     let follow = q_bool(&q, "follow");
     let path = super::logs::path(&engine.store, &record.id);
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    let (tx, rx) = super::archive::transfer::channel();
     tokio::spawn(async move {
-        let (entries, mut offset) = super::logs::read(&path, &query);
-        for e in entries {
-            if tx
-                .send(Ok(Bytes::from(super::logs::encode(&e, &query, tty))))
-                .await
-                .is_err()
-            {
+        // The log is read on a blocking thread and sent in large chunks as it
+        // is read, not loaded whole first and sent one entry at a time.
+        let send_from = |offset: u64, query: super::logs::LogQuery| {
+            let (path, tx) = (path.clone(), tx.clone());
+            tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                let mut out = super::archive::transfer::Writer::new(tx);
+                let end = super::logs::stream_from(&path, offset, &query, tty, &mut out)?;
+                out.flush()?;
+                Ok::<_, std::io::Error>(end)
+            })
+        };
+        let mut offset = if query.tail.is_some() {
+            let (entries, offset) = super::logs::read(&path, &query);
+            let mut batch = Vec::new();
+            for e in &entries {
+                batch.extend_from_slice(&super::logs::encode(e, &query, tty));
+            }
+            if !batch.is_empty() && tx.send(Ok(Bytes::from(batch))).await.is_err() {
                 return;
             }
-        }
-        if !follow {
+            offset
+        } else {
+            match send_from(0, query.clone()).await {
+                Ok(Ok(offset)) => offset,
+                _ => return,
+            }
+        };
+        if !follow || tx.is_closed() {
             return;
         }
         query.tail = None;
         loop {
             let notified = c.log_written.notified();
-            let (entries, next) = super::logs::read_from(&path, offset, &query);
-            offset = next;
-            for e in entries {
-                if tx
-                    .send(Ok(Bytes::from(super::logs::encode(&e, &query, tty))))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+            offset = match send_from(offset, query.clone()).await {
+                Ok(Ok(offset)) => offset,
+                _ => return,
+            };
+            if tx.is_closed() {
+                return;
             }
             if !c.is_running() && c.record().state.status != "restarting" {
                 // One last read for what the exit flushed.
-                let (entries, _) = super::logs::read_from(&path, offset, &query);
-                for e in entries {
-                    let _ = tx
-                        .send(Ok(Bytes::from(super::logs::encode(&e, &query, tty))))
-                        .await;
-                }
+                let _ = send_from(offset, query.clone()).await;
                 return;
             }
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), notified).await;

@@ -171,7 +171,9 @@ Full detail in `references/traps.md`.
   `grep` on standard input, in the guest and on the host, for that reason.
 - **A 403 from smolvm is a refusal, not the API.** The body says which rule: a placeholder in the
   path or query, or in a form body without `:body`; in a routing or framing header such as `Cookie`;
-  more than one in a request; or one the machine did not mint. A `403` with `this credential is not allowed for this host`
+  more than one in a request; or one the machine did not mint. Placeholder text in any other body,
+  such as JSON, is forwarded as written from v1.40.1, and from v1.40.5 so is text that only begins
+  like one, such as the masked `SMOL_PLACEHOLDER_GITHUB_****`, anywhere in a request. A `403` with `this credential is not allowed for this host`
   means the placeholder belongs to a binding for another host; a `405` means the binding does not
   allow the method.
 - **On v1.18.2 a machine created from a pack ignores `--credential`**, silently; on v1.22.2 it

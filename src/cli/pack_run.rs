@@ -563,27 +563,35 @@ impl PackRunCmd {
         let footer = read_footer_from_sidecar(&sidecar_path)
             .map_err(|e| Error::agent("read footer", e.to_string()))?;
 
-        match verify_sidecar_checksum(&sidecar_path, &footer) {
-            Ok(true) => {
-                if self.debug {
-                    eprintln!("debug: sidecar checksum verified ({:08x})", footer.checksum);
+        // A cache extracted from this very file, unchanged since, was checked
+        // then; checking it again reads the whole pack on every launch.
+        let unchanged = !self.force_extract
+            && extract::get_cache_dir(footer.checksum)
+                .and_then(|dir| extract::extracted_unchanged(&dir, &sidecar_path))
+                .is_ok_and(|recorded| recorded.is_some());
+        if !unchanged {
+            match verify_sidecar_checksum(&sidecar_path, &footer) {
+                Ok(true) => {
+                    if self.debug {
+                        eprintln!("debug: sidecar checksum verified ({:08x})", footer.checksum);
+                    }
                 }
-            }
-            Ok(false) => {
-                return Err(Error::agent(
-                    "verify sidecar",
-                    format!(
-                        "checksum mismatch for {}: sidecar may be corrupt or tampered with.\n\
-                         Try re-packing the image with `smolvm pack`.",
-                        sidecar_path.display()
-                    ),
-                ));
-            }
-            Err(e) => {
-                return Err(Error::agent(
-                    "verify sidecar",
-                    format!("failed to verify checksum: {}", e),
-                ));
+                Ok(false) => {
+                    return Err(Error::agent(
+                        "verify sidecar",
+                        format!(
+                            "checksum mismatch for {}: sidecar may be corrupt or tampered with.\n\
+                             Try re-packing the image with `smolvm pack`.",
+                            sidecar_path.display()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Err(Error::agent(
+                        "verify sidecar",
+                        format!("failed to verify checksum: {}", e),
+                    ));
+                }
             }
         }
 
@@ -684,16 +692,22 @@ impl PackRunCmd {
             .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
 
         // The cache is named by the CRC-32 anyone can forge: only an extraction
-        // of this very sidecar is reused.
-        let (reusable, sidecar_sha256) = extract::extracted_from(&cache_dir, &sidecar_path, || {
-            extract::file_sha256(&sidecar_path)
-        })
-        .map_err(|e| Error::agent("identify sidecar", e.to_string()))?;
+        // of this very sidecar is reused. With no extraction to compare against,
+        // the digest comes from extracting instead of a read of its own.
+        let (reusable, known_sha256) = if extract::is_extracted(&cache_dir) {
+            let (reusable, digest) = extract::extracted_from(&cache_dir, &sidecar_path, || {
+                extract::file_sha256(&sidecar_path)
+            })
+            .map_err(|e| Error::agent("identify sidecar", e.to_string()))?;
+            (reusable, Some(digest))
+        } else {
+            (false, None)
+        };
         let fresh = self.force_extract || !reusable;
         if fresh {
             refuse_reextract_under_daemon(footer.checksum)?;
         }
-        extract::extract_sidecar_for_agent(
+        let observed_sha256 = extract::extract_sidecar_for_agent_hashed(
             &sidecar_path,
             &cache_dir,
             &footer,
@@ -702,6 +716,11 @@ impl PackRunCmd {
             self.local_bake.then_some(smolvm::VERSION),
         )
         .map_err(|e| Error::agent("extract assets", e.to_string()))?;
+        let sidecar_sha256 = match known_sha256.or(observed_sha256) {
+            Some(digest) => digest,
+            None => extract::file_sha256(&sidecar_path)
+                .map_err(|e| Error::agent("identify sidecar", e.to_string()))?,
+        };
         extract::record_extracted_from(&cache_dir, &sidecar_sha256, &sidecar_path)
             .map_err(|e| Error::agent("record extracted sidecar", e.to_string()))?;
 

@@ -197,20 +197,33 @@ impl BlobCache {
         if let Some(path) = self.get(digest) {
             return Ok(path);
         }
-        let mut source = fs::File::open(source)?;
         // A `.partial` file is excluded from eviction until it is published.
-        let mut staged = tempfile::Builder::new()
+        // `fs::copy` clones where the filesystem can (APFS, and reflinks on
+        // Linux), so a pack of gigabytes is not written out again; the copy
+        // is then hashed, so what gets published is what was checked.
+        let staged = tempfile::Builder::new()
             .suffix(".partial")
-            .tempfile_in(&self.root)?;
+            .make_in(&self.root, |path| {
+                if path.exists() {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                let staged = fs::copy(source, path)
+                    .and_then(|_| private_to_owner(path))
+                    .and_then(|()| fs::OpenOptions::new().read(true).write(true).open(path));
+                if staged.is_err() {
+                    let _ = fs::remove_file(path);
+                }
+                staged
+            })?;
         let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 1024 * 1024];
+        let mut buffer = vec![0u8; 1024 * 1024];
         let mut size = 0u64;
+        let mut copy = staged.as_file();
         loop {
-            let count = source.read(&mut buffer)?;
+            let count = copy.read(&mut buffer)?;
             if count == 0 {
                 break;
             }
-            staged.write_all(&buffer[..count])?;
             hasher.update(&buffer[..count]);
             size += count as u64;
         }
@@ -566,6 +579,25 @@ impl BlobCache {
     }
 }
 
+/// Give a copied file the mode a new file of the cache has. `fs::copy` brings
+/// the source's mode with it: a read-only pack would leave a copy that cannot
+/// be opened to be synced, and a pack anyone may write would leave a blob
+/// anyone may change after its digest was checked.
+fn private_to_owner(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = fs::metadata(path)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,6 +622,27 @@ mod tests {
         assert!(cache.get(digest).is_some());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_pack_does_not_take_its_source_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().join("cache"), 8).unwrap();
+        // A pack nobody may write is still imported, and one anybody may
+        // write does not leave a blob anybody may change.
+        for (mode, contents) in [(0o444, &b"read-only pack"[..]), (0o666, &b"open pack"[..])] {
+            let source = tmp.path().join(format!("pack-{mode:o}.smolmachine"));
+            fs::write(&source, contents).unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(mode)).unwrap();
+            let digest = format!("sha256:{:x}", Sha256::digest(contents));
+
+            let cached = cache.put_file_verified(&digest, &source).unwrap();
+            assert_eq!(fs::read(&cached).unwrap(), contents);
+            let cached_mode = fs::metadata(&cached).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cached_mode, 0o600, "source mode {mode:o}");
+        }
+    }
+
     #[test]
     fn local_file_import_is_content_addressed_and_independent_of_source() {
         let tmp = tempfile::tempdir().unwrap();
@@ -606,6 +659,11 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         assert!(cache.get(&wrong).is_none());
+        assert_eq!(
+            fs::read_dir(tmp.path().join("cache")).unwrap().count(),
+            0,
+            "a refused import leaves no staged copy behind"
+        );
 
         let cached = cache.put_file_verified(&digest, &source).unwrap();
         fs::remove_file(&source).unwrap();

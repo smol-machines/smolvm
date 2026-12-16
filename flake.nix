@@ -3,24 +3,12 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-
-    libkrun-src = {
-      url = "github:smol-machines/libkrun/3285db7404144ed61faf0848bb424c0f82743f41";
-      flake = false;
-    };
-
-    libkrunfw-src = {
-      url = "github:smol-machines/libkrunfw/bfb229911374698399dcedcc92019287870759ab";
-      flake = false;
-    };
   };
 
   outputs =
     {
       self,
       nixpkgs,
-      libkrun-src,
-      libkrunfw-src,
       ...
     }:
     let
@@ -31,18 +19,6 @@
         );
 
       overlay = final: prev: {
-        smolvm-libkrunfw = final.callPackage ./nix/libkrunfw.nix {
-          src = libkrunfw-src;
-        };
-
-        smolvm-libkrun = final.callPackage ./nix/libkrun.nix {
-          src = libkrun-src;
-          libkrunfw = final.smolvm-libkrunfw;
-          withBlk = true;
-          withNet = true;
-          withGpu = final.stdenv.hostPlatform.isLinux;
-        };
-
         smolvm = final.callPackage ./nix/smolvm.nix { };
       };
     in
@@ -52,8 +28,6 @@
       formatter = forAllSystems (pkgs: pkgs.alejandra);
 
       packages = forAllSystems (pkgs: {
-        libkrunfw = pkgs.smolvm-libkrunfw;
-        libkrun = pkgs.smolvm-libkrun;
         smolvm = pkgs.smolvm;
         default = pkgs.smolvm;
       });
@@ -65,27 +39,49 @@
         };
       });
 
-      devShells = forAllSystems (pkgs: {
+      # Everything `docs/DEVELOPMENT.md` asks for. smolvm links the libkrun and
+      # libkrunfw that the checkout ships in `lib/` (Git LFS), which always
+      # match the source tree, so the shell builds neither.
+      devShells = forAllSystems (pkgs: let
+        inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
+      in {
         default = pkgs.mkShell {
-          inputsFrom = [
-            self.packages.${pkgs.stdenv.hostPlatform.system}.libkrun
-          ];
+          packages = with pkgs;
+            [
+              # rustup, not nixpkgs' rustc: it follows rust-toolchain.toml, so the
+              # compiler stays the one CI uses however old flake.lock gets.
+              rustup
+              rust-analyzer
+              cargo-make
+              pkg-config
+              git
+              git-lfs
+              e2fsprogs
+              jq
+              curl
+              gnutar
+              gzip
+            ]
+            ++ lib.optionals isLinux [
+              crun
+              util-linux
+            ];
 
-          packages = with pkgs; [
-            cargo
-            rustc
-            rustfmt
-            clippy
-            rust-analyzer
-            cargo-make
-            pkg-config
-          ];
-
-          LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-          LIBKRUN_DIR = "${pkgs.lib.getLib self.packages.${pkgs.stdenv.hostPlatform.system}.libkrun}/${
-            if pkgs.stdenv.hostPlatform.isDarwin then "lib" else "lib64"
-          }";
-          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          shellHook =
+            ''
+              root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+            ''
+            + pkgs.lib.optionalString isLinux ''
+              if head -c 40 "$root/lib/linux-$(uname -m)/libkrun.so" 2>/dev/null | grep -q git-lfs; then
+                echo "smolvm: lib/ holds Git LFS pointers; run 'git lfs pull' before building" >&2
+              fi
+            ''
+            + pkgs.lib.optionalString isDarwin ''
+              # macOS has no bundled-library fallback in build.rs, so point the
+              # build and the loader at lib/ the way `cargo make` does.
+              export LIBKRUN_BUNDLE="''${LIBKRUN_BUNDLE:-$root/lib}"
+              export DYLD_LIBRARY_PATH="$root/lib''${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+            '';
         };
       });
     };

@@ -1,39 +1,5 @@
 {
   "nodes": {
-    "libkrun-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1790725010,
-        "narHash": "sha256-1kL0sdQP6ijlB2oncKzZcl74qzmE6obiX5Hr6ezuqbc=",
-        "owner": "smol-machines",
-        "repo": "libkrun",
-        "rev": "3285db7404144ed61faf0848bb424c0f82743f41",
-        "type": "github"
-      },
-      "original": {
-        "owner": "smol-machines",
-        "repo": "libkrun",
-        "rev": "3285db7404144ed61faf0848bb424c0f82743f41",
-        "type": "github"
-      }
-    },
-    "libkrunfw-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1790794569,
-        "narHash": "sha256-S2hB4SVRGLmur4oIcr21gZ8k7n/iXKvQ7unOH9fbZoU=",
-        "owner": "smol-machines",
-        "repo": "libkrunfw",
-        "rev": "bfb229911374698399dcedcc92019287870759ab",
-        "type": "github"
-      },
-      "original": {
-        "owner": "smol-machines",
-        "repo": "libkrunfw",
-        "rev": "bfb229911374698399dcedcc92019287870759ab",
-        "type": "github"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1790822859,
@@ -52,8 +18,6 @@
     },
     "root": {
       "inputs": {
-        "libkrun-src": "libkrun-src",
-        "libkrunfw-src": "libkrunfw-src",
         "nixpkgs": "nixpkgs"
       }
     }
