@@ -2159,9 +2159,12 @@ fn extracted_from_at(
     let actual = digest()?;
     let mut lines = recorded.lines();
     let reusable = is_extracted(cache_dir) && lines.next() == Some(actual.as_str());
-    // The file was too new to be known by its identity when this cache was
-    // recorded, and has been left alone since: it is known by it from now on.
-    if reusable && lines.next().is_none_or(str::is_empty) {
+    // The same bytes under an identity this cache does not know: the file was
+    // too new to be known by its identity when the cache was recorded, or only
+    // its metadata changed since (a chmod, a touch, a copy of the same pack).
+    // Settled now, it is known by this identity from now on, rather than read
+    // in full on every later launch.
+    if reusable && lines.next() != identity.as_deref() {
         if let Some(identity) = identity {
             let _ = crate::beneath::write(
                 cache_dir,
@@ -9571,6 +9574,48 @@ mod tests {
         ahead.set_modified(later + 5 * SETTLED_AFTER).unwrap();
         record_extracted_from_at(&cache, &digest, &pack, later).unwrap();
         assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
+    }
+
+    /// A pack whose metadata alone changed (a chmod, a touch, the same release
+    /// downloaded again) is hashed once, then known by its new identity: not
+    /// read in full on every launch after.
+    #[cfg(unix)]
+    #[test]
+    fn a_pack_whose_metadata_changed_is_hashed_once_then_known_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("deadbeef");
+        fs::create_dir_all(&cache).unwrap();
+        mark_extracted(&cache).unwrap();
+        let pack = temp.path().join("app.smolmachine");
+        fs::write(&pack, b"the pack").unwrap();
+        let digest = file_sha256(&pack).unwrap();
+        let hashed = std::cell::Cell::new(0);
+        let reuse = |now: std::time::SystemTime| {
+            extracted_from_at(
+                &cache,
+                &pack,
+                || {
+                    hashed.set(hashed.get() + 1);
+                    file_sha256(&pack)
+                },
+                now,
+            )
+            .unwrap()
+            .0
+        };
+        let later = || std::time::SystemTime::now() + 5 * SETTLED_AFTER;
+        record_extracted_from(&cache, &digest, &pack).unwrap();
+        assert!(reuse(later()));
+        assert_eq!(hashed.get(), 1);
+
+        fs::set_permissions(&pack, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
+        assert!(reuse(later()), "the same bytes are still reused");
+        assert_eq!(hashed.get(), 2);
+        assert!(reuse(later()));
+        assert!(reuse(later()));
+        assert_eq!(hashed.get(), 2, "known by its new identity, not read again");
     }
 
     #[test]
