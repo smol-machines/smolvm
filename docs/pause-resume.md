@@ -25,3 +25,10 @@ their source. Ordinary start and stop refuse a paused machine rather than discar
 its saved execution; use resume or explicitly delete it.
 
 The node API exposes `POST /api/v1/machines/{name}/pause` and `/resume`.
+
+A machine that requires an external egress interceptor needs its host binding
+again when resumed. Pass `egressInterceptor` in the optional resume JSON body,
+just as on start, or use `machine resume --name worker --egress-interceptor ADDR`
+with `SMOLVM_INTERCEPTOR_TOKEN`. Add `--mediated-egress` (API: `mediated: true`)
+for mediated egress. The binding is never saved in the checkpoint; a failed
+binding check leaves the pause intact. See [mediated egress](mediated-egress.md).

@@ -166,6 +166,29 @@ impl PortMapping {
 /// (`MAXNS`).
 pub const MAX_UPSTREAM_RESOLVERS: usize = 3;
 
+/// Reads the host's resolvers afresh, in the order to try them. A DNS
+/// forwarder that is given one follows the host: a laptop that moves from one
+/// network to another gets another resolver, and a forwarder that read the list
+/// once at start kept asking the old one, which the new network cannot reach,
+/// so every name failed until the machine was paused and resumed. A plain
+/// function so the configurations that carry it stay `Copy`.
+#[derive(Clone, Copy)]
+pub struct ResolverLookup(pub fn() -> Vec<std::net::SocketAddr>);
+
+impl std::fmt::Debug for ResolverLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResolverLookup")
+    }
+}
+
+impl PartialEq for ResolverLookup {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 as usize == other.0 as usize
+    }
+}
+
+impl Eq for ResolverLookup {}
+
 /// The upstream resolvers as socket addresses, in order: `resolvers` when any
 /// is set, otherwise `primary` alone.
 pub fn upstream_list(
@@ -227,6 +250,10 @@ pub struct GuestNetworkConfig {
     /// order to try them, failing over when one is silent (as glibc does across
     /// `resolv.conf`). All `None` means [`Self::upstream_dns`] alone.
     pub upstream_resolvers: [Option<IpAddr>; MAX_UPSTREAM_RESOLVERS],
+    /// Reads the host's resolvers afresh, so the forwarder follows the host
+    /// from one network to the next. `None` keeps
+    /// [`Self::upstream_resolvers`] for the machine's life (`--dns`).
+    pub upstream_lookup: Option<ResolverLookup>,
     /// Optional dedicated host service reachable only through the gateway IP.
     pub host_service: Option<GatewayHostService>,
     /// Host interceptor and the outbound streams routed through it. Each stream
@@ -261,6 +288,7 @@ impl GuestNetworkConfig {
                 IpAddr::V6(_) => Ipv4Addr::new(1, 1, 1, 1),
             },
             upstream_resolvers: [None; MAX_UPSTREAM_RESOLVERS],
+            upstream_lookup: None,
             host_service: None,
             intercept: None,
         }
@@ -754,6 +782,7 @@ pub fn start_virtio_network_on(
             prefix_len6: guest_network.prefix_len6,
             upstream_dns: guest_network.upstream_dns,
             upstream_resolvers: guest_network.upstream_resolvers,
+            upstream_lookup: guest_network.upstream_lookup,
             host_service: guest_network.host_service,
             intercept: guest_network.intercept,
             mtu: usize::from(smolvm_protocol::guest_env::GATEWAY_LINK_MTU),

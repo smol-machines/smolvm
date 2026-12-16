@@ -86,7 +86,7 @@ Most important, in this order:
 
 Less important: `crates/smolvm-agent` defects that only let the workload affect its own
 guest; `crates/smolvm-smolfile` (user-authored input); the CLI argument handling in
-`src/cli/`; `bench/`, `demo/`, `examples/`, `deploy/`, `packaging/`, `nix/`, `scripts/` and
+`src/cli/`; `examples/`, `deploy/`, `packaging/`, `nix/`, `scripts/` and
 `docs/`. `patches/` holds our patches to libkrun and libkrunfw; a flaw in one of those patches
 is in scope, a flaw in upstream libkrun or the kernel is not (report it upstream).
 

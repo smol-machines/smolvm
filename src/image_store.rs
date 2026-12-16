@@ -313,6 +313,15 @@ pub async fn fetch_image_archive_for_platform(
     auth: &PullAuth,
     oci_platform: Option<&str>,
 ) -> Result<FetchedImage> {
+    fetch_image_archive_with_download_notice(reference, auth, oci_platform, || {}).await
+}
+
+async fn fetch_image_archive_with_download_notice(
+    reference: &str,
+    auth: &PullAuth,
+    oci_platform: Option<&str>,
+    on_download: fn(),
+) -> Result<FetchedImage> {
     let (client, repo, manifest_bytes) = resolve_manifest(reference, auth, oci_platform)
         .await
         .map_err(|error| match &error {
@@ -352,6 +361,7 @@ pub async fn fetch_image_archive_for_platform(
     }
 
     let staging = crate::data::image_source::archive_staging_dir()?;
+    on_download();
     // A manifest may name one layer twice (the 32-byte empty layer, often).
     // Each digest is one file in staging, so fetch it once: two downloads
     // of the same digest would truncate and write the same path at once.
@@ -488,6 +498,14 @@ pub fn host_fetch_for(
     record: &crate::config::VmRecord,
     auth: &PullAuth,
 ) -> Result<Option<FetchedImage>> {
+    host_fetch_with_download_notice(record, auth, || {})
+}
+
+fn host_fetch_with_download_notice(
+    record: &crate::config::VmRecord,
+    auth: &PullAuth,
+    on_download: fn(),
+) -> Result<Option<FetchedImage>> {
     if !record.image_needs_host_fetch() {
         return Ok(None);
     }
@@ -498,7 +516,13 @@ pub fn host_fetch_for(
         .enable_all()
         .build()
         .map_err(|e| Error::agent("fetch image", e.to_string()))?;
-    rt.block_on(fetch_image_archive(image, auth)).map(Some)
+    rt.block_on(fetch_image_archive_with_download_notice(
+        image,
+        auth,
+        None,
+        on_download,
+    ))
+    .map(Some)
 }
 
 /// [`host_fetch_for`], then persist the pin on `name`'s record so this and every
@@ -509,9 +533,20 @@ pub fn pin_for_start(
     record: crate::config::VmRecord,
     auth: &PullAuth,
 ) -> Result<crate::config::VmRecord> {
+    pin_for_start_with_download_notice(db, name, record, auth, || {})
+}
+
+/// Like [`pin_for_start`], but notify the caller before downloading image blobs.
+pub fn pin_for_start_with_download_notice(
+    db: &crate::db::SmolvmDb,
+    name: &str,
+    record: crate::config::VmRecord,
+    auth: &PullAuth,
+    on_download: fn(),
+) -> Result<crate::config::VmRecord> {
     let review = crate::db::launch_admission::LaunchReview::from_record(&record)?;
     review.validate(db)?;
-    let Some(fetched) = host_fetch_for(&record, auth)? else {
+    let Some(fetched) = host_fetch_with_download_notice(&record, auth, on_download)? else {
         return Ok(record);
     };
     db.update_reviewed_vm_durable(&review, name, |r| {

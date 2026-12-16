@@ -172,7 +172,20 @@ pub fn parse_size_bytes(s: &str) -> Result<u64, String> {
             ))
         }
     };
-    let bytes = (value * mult as f64) as u64;
+    let bytes = if mult == 1 && !num.contains('.') {
+        num.parse::<u64>()
+            .map_err(|_| format!("size '{s}' is too large (exceeds maximum u64 bytes)"))?
+    } else {
+        let scaled = value * mult as f64;
+        // 2^64 is exact in f64; any value >= 2^64 overflows u64 and would
+        // otherwise saturate to u64::MAX on `as u64`.
+        if !scaled.is_finite() || scaled >= 18_446_744_073_709_551_616.0 {
+            return Err(format!(
+                "size '{s}' is too large (exceeds maximum u64 bytes)"
+            ));
+        }
+        scaled as u64
+    };
     if bytes == 0 {
         return Err(format!("size '{s}' must be greater than zero"));
     }
@@ -704,5 +717,37 @@ mod layer_env_tests {
                 ("C".to_string(), "4".to_string()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod parse_size_bytes_tests {
+    use super::parse_size_bytes;
+
+    #[test]
+    fn accepts_u64_max_and_largest_whole_tib() {
+        assert_eq!(parse_size_bytes("18446744073709551615"), Ok(u64::MAX));
+        assert_eq!(parse_size_bytes("18446744073709551615B"), Ok(u64::MAX));
+        assert_eq!(
+            parse_size_bytes("16777215T"),
+            Ok(16_777_215u64 * (1u64 << 40))
+        );
+    }
+
+    #[test]
+    fn rejects_u64_overflow_and_non_finite_values() {
+        for input in [
+            "18446744073709551616",
+            "18446744073709551616B",
+            "16777216T",
+            "99999999999999T",
+            "999999999999999999999999999999999999999T",
+        ] {
+            let err = parse_size_bytes(input).unwrap_err();
+            assert!(
+                err.contains("too large"),
+                "expected overflow error for {input:?}, got: {err}"
+            );
+        }
     }
 }

@@ -953,8 +953,10 @@ pub struct RunCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB the machine may use [default: half the host's
-    /// RAM, at most 8192]. Memory is elastic: the host commits only what the
-    /// guest touches, up to this cap.
+    /// RAM, at most 8192]. On macOS and Linux the host commits only what the
+    /// guest uses. On Windows a running machine that is not branchable reserves
+    /// the full amount against the commit limit (RAM plus page file), and hands
+    /// unused RAM back once idle.
     #[arg(long, value_name = "MiB", help_heading = "Resources")]
     pub mem: Option<u32>,
 
@@ -2580,9 +2582,7 @@ impl RunCmd {
             vm_common::register_ephemeral_vm(
                 &vm_name,
                 manager.child_pid(),
-                params.cpus,
-                params.mem,
-                params.net,
+                &params,
                 image.clone(),
                 &mounts,
             );
@@ -3355,8 +3355,46 @@ mod tests {
             super::machine_copy_path("vm:/workspace/a:b"),
             Some(("vm", "/workspace/a:b"))
         );
-        for path in ["./a:b", "/tmp/a:b", "folder/file:name", "plain-file"] {
+        for path in [
+            "./a:b",
+            "/tmp/a:b",
+            "folder/file:name",
+            "plain-file",
+            ":/workspace/file",
+            "vm:",
+            ":",
+        ] {
             assert_eq!(super::machine_copy_path(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn resolve_copy_endpoints_rejects_two_remote_paths_and_empty_parts() {
+        assert_eq!(
+            super::resolve_copy_endpoints("vm1:/a", "./out").unwrap(),
+            ("vm1".into(), "/a".into(), "./out".into(), false)
+        );
+        assert_eq!(
+            super::resolve_copy_endpoints("vm:/path", "out-12:30.txt").unwrap(),
+            ("vm".into(), "/path".into(), "out-12:30.txt".into(), false)
+        );
+        assert_eq!(
+            super::resolve_copy_endpoints("./in", "vm2:/b").unwrap(),
+            ("vm2".into(), "/b".into(), "./in".into(), true)
+        );
+
+        let both_err = super::resolve_copy_endpoints("vm1:/a", "vm2:/b").unwrap_err();
+        assert!(
+            both_err.to_string().contains("two machines"),
+            "unexpected error: {both_err}"
+        );
+
+        for (src, dst) in [(":/a", "./out"), ("./in", "vm1:"), ("./a", "./b")] {
+            let err = super::resolve_copy_endpoints(src, dst).unwrap_err();
+            assert!(
+                err.to_string().contains("machine:path"),
+                "unexpected error for ({src}, {dst}): {err}"
+            );
         }
     }
 
@@ -3466,12 +3504,18 @@ mod tests {
         let mut record =
             smolvm::config::VmRecord::new("web".into(), 1, 512, Vec::new(), Vec::new(), false);
         let defaults = monitor(&["machine", "monitor", "--name", "web"]);
-        assert_eq!(defaults.health_settings(&record), (secs(5), 3, secs(5)));
+        assert_eq!(
+            defaults.health_settings(&record).unwrap(),
+            (secs(5), 3, secs(5))
+        );
 
         record.health_timeout_secs = Some(2);
         record.health_retries = Some(4);
         record.health_interval_secs = Some(10);
-        assert_eq!(defaults.health_settings(&record), (secs(2), 4, secs(10)));
+        assert_eq!(
+            defaults.health_settings(&record).unwrap(),
+            (secs(2), 4, secs(10))
+        );
 
         let flags = monitor(&[
             "machine",
@@ -3485,7 +3529,54 @@ mod tests {
             "--interval",
             "30",
         ]);
-        assert_eq!(flags.health_settings(&record), (secs(7), 1, secs(30)));
+        assert_eq!(
+            flags.health_settings(&record).unwrap(),
+            (secs(7), 1, secs(30))
+        );
+
+        // A zero interval, timeout or retry count is refused, named by the
+        // flag or the Smolfile key it came from. Timeout and retries only
+        // matter with a health command.
+        record.health_cmd = Some(vec!["true".into()]);
+        let refused = |monitor: &super::MonitorCmd, record: &smolvm::config::VmRecord| {
+            monitor
+                .health_settings(record)
+                .expect_err("a zero health setting must be refused")
+                .to_string()
+        };
+        let zero_interval = monitor(&["machine", "monitor", "--name", "web", "--interval", "0"]);
+        assert!(refused(&zero_interval, &record).contains("--interval"));
+        let zero_retries = monitor(&[
+            "machine",
+            "monitor",
+            "--name",
+            "web",
+            "--health-retries",
+            "0",
+        ]);
+        assert!(refused(&zero_retries, &record).contains("--health-retries"));
+        let zero_timeout = monitor(&[
+            "machine",
+            "monitor",
+            "--name",
+            "web",
+            "--health-timeout",
+            "0",
+        ]);
+        assert!(refused(&zero_timeout, &record).contains("--health-timeout"));
+
+        record.health_interval_secs = Some(0);
+        assert!(refused(&defaults, &record).contains("[health] interval"));
+        // A flag replaces the Smolfile's zero.
+        assert_eq!(flags.health_settings(&record).unwrap().2, secs(30));
+        record.health_interval_secs = Some(10);
+        record.health_timeout_secs = Some(0);
+        assert!(refused(&defaults, &record).contains("[health] timeout"));
+        record.health_timeout_secs = Some(2);
+        record.health_retries = Some(0);
+        assert!(refused(&defaults, &record).contains("[health] retries"));
+        record.health_cmd = None;
+        assert_eq!(defaults.health_settings(&record).unwrap().1, 0);
     }
 
     #[test]
@@ -4904,6 +4995,44 @@ mod tests {
     }
 
     #[test]
+    fn resume_accepts_a_per_launch_mediated_interceptor() {
+        let token = "a5".repeat(32);
+        let cli = TestMachineCli::parse_from([
+            "machine",
+            "resume",
+            "--name",
+            "worker",
+            "--egress-interceptor",
+            "[::1]:43123",
+            "--mediated-egress",
+            "--egress-interceptor-token",
+            &token,
+        ]);
+        let MachineCmd::Resume(cmd) = cli.command else {
+            panic!("expected resume");
+        };
+        assert!(cmd.mediated_egress);
+        let endpoint = parse_external_interceptor(
+            cmd.egress_interceptor,
+            cmd.egress_interceptor_token.as_ref(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(endpoint.addr, "[::1]:43123".parse().unwrap());
+        assert_eq!(endpoint.token, [0xa5; 32]);
+        assert!(!format!("{cmd:?}").contains(&token));
+        assert!(TestMachineCli::try_parse_from([
+            "machine",
+            "resume",
+            "--name",
+            "worker",
+            "--mediated-egress"
+        ])
+        .is_err());
+        assert!(parse_external_interceptor(Some(endpoint.addr), None).is_err());
+    }
+
+    #[test]
     fn block_io_defaults_to_unset_and_accepts_async() {
         let cli = TestMachineCli::parse_from(["machine", "create", "--name", "default"]);
         let MachineCmd::Create(cmd) = cli.command else {
@@ -5684,8 +5813,10 @@ pub struct CreateCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB the machine may use [default: half the host's
-    /// RAM, at most 8192, or the Smolfile/pack value]. Elastic: only touched
-    /// memory is committed.
+    /// RAM, at most 8192, or the Smolfile/pack value]. On macOS and Linux the
+    /// host commits only what the guest uses. On Windows a running machine that
+    /// is not branchable reserves the full amount against the commit limit (RAM
+    /// plus page file), and hands unused RAM back once idle.
     #[arg(long, value_name = "MiB")]
     pub mem: Option<u32>,
 
@@ -7619,10 +7750,31 @@ impl PauseCmd {
 pub struct ResumeCmd {
     #[arg(short = 'n', long, env = smolvm::data::consts::ENV_SMOLVM_MACHINE_NAME)]
     pub name: String,
+
+    /// Host loopback interceptor for this resume. Requires SMOLVM_INTERCEPTOR_TOKEN.
+    #[arg(long, value_name = "ADDR")]
+    pub egress_interceptor: Option<std::net::SocketAddr>,
+
+    /// Require a pre-dial host decision for each outbound TCP flow.
+    #[arg(long, requires = "egress_interceptor")]
+    pub mediated_egress: bool,
+
+    #[arg(
+        long,
+        env = "SMOLVM_INTERCEPTOR_TOKEN",
+        hide = true,
+        hide_env_values = true,
+        value_parser = clap::builder::StringValueParser::new().map(smolvm::secrets::Secret::new)
+    )]
+    pub egress_interceptor_token: Option<smolvm::secrets::Secret>,
 }
 
 impl ResumeCmd {
     pub fn run(self) -> smolvm::Result<()> {
+        let external_interceptor = parse_external_interceptor(
+            self.egress_interceptor,
+            self.egress_interceptor_token.as_ref(),
+        )?;
         // Resume is idempotent: a machine that is not paused but running is
         // left as it is and the call succeeds, so a retry after a resume that
         // already happened does not fail. Say which one happened, so a resume
@@ -7630,7 +7782,15 @@ impl ResumeCmd {
         let was_paused = smolvm::db::SmolvmDb::open()?
             .get_vm(&self.name)?
             .is_some_and(|record| record.paused_checkpoint.is_some());
-        smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_detached(&self.name)?;
+        smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_with(
+            &self.name,
+            smolvm::embedded::ResumeOptions {
+                detached: true,
+                external_interceptor,
+                mediated_egress: self.mediated_egress,
+                ..Default::default()
+            },
+        )?;
         if was_paused {
             println!("Machine '{}' resumed", self.name);
         } else {
@@ -9506,28 +9666,34 @@ fn machine_copy_path(value: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (name, path) = value.split_once(':')?;
-    if name.contains(['/', '\\']) {
+    if name.is_empty() || path.is_empty() || name.contains(['/', '\\']) {
         return None;
     }
     Some((name, path))
+}
+
+fn resolve_copy_endpoints(src: &str, dst: &str) -> smolvm::Result<(String, String, String, bool)> {
+    match (machine_copy_path(src), machine_copy_path(dst)) {
+        (Some(_), Some((_, dst_path))) if dst_path.starts_with('/') => Err(smolvm::Error::config(
+            "cp",
+            "cannot copy directly between two machines; one of SRC or DST must be a local path",
+        )),
+        (Some((name, path)), _) => Ok((name.to_string(), path.to_string(), dst.to_string(), false)),
+        (None, Some((name, path))) => {
+            Ok((name.to_string(), path.to_string(), src.to_string(), true))
+        }
+        (None, None) => Err(smolvm::Error::config(
+            "cp",
+            "one of SRC or DST must use machine:path syntax (e.g., myvm:/workspace/file)",
+        )),
+    }
 }
 
 impl CpCmd {
     pub fn run(self) -> smolvm::Result<()> {
         // Parse src/dst to determine direction
         let (machine_name, guest_path, local_path, is_upload) =
-            if let Some((name, path)) = machine_copy_path(&self.src) {
-                // Download: machine:path -> local
-                (name.to_string(), path.to_string(), self.dst.clone(), false)
-            } else if let Some((name, path)) = machine_copy_path(&self.dst) {
-                // Upload: local -> machine:path
-                (name.to_string(), path.to_string(), self.src.clone(), true)
-            } else {
-                return Err(smolvm::Error::config(
-                    "cp",
-                    "one of SRC or DST must use machine:path syntax (e.g., myvm:/workspace/file)",
-                ));
-            };
+            resolve_copy_endpoints(&self.src, &self.dst)?;
 
         if !is_upload && (self.mode.is_some() || self.uid.is_some() || self.gid.is_some()) {
             return Err(smolvm::Error::config(
@@ -9800,18 +9966,57 @@ pub struct MonitorCmd {
 impl MonitorCmd {
     /// Health check timeout, retries and check interval: a flag wins over the
     /// machine's Smolfile `[health]` value, which wins over the default.
-    fn health_settings(&self, record: &smolvm::config::VmRecord) -> (Duration, u32, Duration) {
+    ///
+    /// A zero value is refused by where it came from. With an interval of 0
+    /// the loop never sleeps, and every pass looks like a host suspend (more
+    /// than three intervals elapsed), so it spins printing "detected suspend"
+    /// and never checks; with a timeout of 0 the agent kills the check at its
+    /// first poll, so it fails as timed out (124); with 0 retries no failure
+    /// is needed to reach the limit, so a healthy machine is stopped each pass.
+    /// Timeout and retries are checked only when a health command is set.
+    fn health_settings(
+        &self,
+        record: &smolvm::config::VmRecord,
+    ) -> smolvm::Result<(Duration, u32, Duration)> {
         let timeout = self
             .health_timeout
             .or(record.health_timeout_secs)
             .unwrap_or(5);
         let retries = self.health_retries.or(record.health_retries).unwrap_or(3);
         let interval = self.interval.or(record.health_interval_secs).unwrap_or(5);
-        (
+        let source = |flag: bool, flag_name: &str, key: &str| {
+            if flag {
+                flag_name.to_string()
+            } else {
+                format!("the machine's Smolfile [health] {key}")
+            }
+        };
+        if interval == 0 {
+            return Err(smolvm::Error::config(
+                source(self.interval.is_some(), "--interval", "interval"),
+                "the health check interval must be at least 1 second",
+            ));
+        }
+        // Timeout and retries only matter when there is a check to run.
+        let checks = self.health_cmd.is_some() || record.health_cmd.is_some();
+        if checks && timeout == 0 {
+            return Err(smolvm::Error::config(
+                source(self.health_timeout.is_some(), "--health-timeout", "timeout"),
+                "the health check timeout must be at least 1 second",
+            ));
+        }
+        if checks && retries == 0 {
+            return Err(smolvm::Error::config(
+                source(self.health_retries.is_some(), "--health-retries", "retries"),
+                "health check retries must be at least 1: it is how many failed checks in a \
+                 row trigger a restart",
+            ));
+        }
+        Ok((
             Duration::from_secs(timeout),
             retries,
             Duration::from_secs(interval),
-        )
+        ))
     }
 
     pub fn run(self) -> smolvm::Result<()> {
@@ -9861,7 +10066,7 @@ impl MonitorCmd {
             .clone()
             .map(|c| vec!["sh".into(), "-c".into(), c])
             .or_else(|| record.health_cmd.clone());
-        let (health_timeout, health_retries, interval) = self.health_settings(&record);
+        let (health_timeout, health_retries, interval) = self.health_settings(&record)?;
         let startup_grace = record
             .health_startup_grace_secs
             .map(Duration::from_secs)
