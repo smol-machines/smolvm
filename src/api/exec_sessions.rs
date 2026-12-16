@@ -229,10 +229,19 @@ pub enum StdinError {
         /// The last frame applied.
         applied: u64,
     },
-    /// Stdin was closed (end of input sent, or the command ended).
+    /// Stdin was closed by the client's end of input.
     Closed {
         /// The last frame applied.
         applied: u64,
+    },
+    /// The command has ended, so input sent now is discarded. Told apart from
+    /// [`StdinError::Closed`] because a client that streams input to an agent
+    /// routinely races its exit, and should be able to ignore exactly this.
+    Exited {
+        /// The last frame applied.
+        applied: u64,
+        /// The command's exit code, when it exited with one.
+        code: Option<i32>,
     },
     /// The command did not take its input in time; nothing was applied.
     Busy {
@@ -614,23 +623,24 @@ impl ExecSession {
             inner.last_access = Instant::now();
             (inner.stdin_applied, inner.stdin_closed)
         };
+        let shut = || self.stdin_shut(applied);
         if seq <= applied {
             return Ok(applied);
         }
         if closed {
-            return Err(StdinError::Closed { applied });
+            return Err(shut());
         }
         if seq != applied + 1 {
             return Err(StdinError::Gap { applied });
         }
         let Some(tx) = input.as_ref() else {
-            return Err(StdinError::Closed { applied });
+            return Err(shut());
         };
         let send = |event| tokio::time::timeout(Duration::from_secs(30), tx.send(event));
         if !data.is_empty() {
             match send(InteractiveInput::Stdin(data.to_vec())).await {
                 Ok(Ok(())) => {}
-                Ok(Err(_)) => return Err(StdinError::Closed { applied }),
+                Ok(Err(_)) => return Err(shut()),
                 Err(_) => return Err(StdinError::Busy { applied }),
             }
         }
@@ -648,6 +658,20 @@ impl ExecSession {
             inner.stdin_closed = true;
         }
         Ok(seq)
+    }
+
+    /// Why input can no longer be applied: the command has ended, or the
+    /// client closed stdin itself.
+    fn stdin_shut(&self, applied: u64) -> StdinError {
+        let inner = self.inner.lock();
+        if inner.state == SessionState::Exited {
+            StdinError::Exited {
+                applied,
+                code: inner.exit.as_ref().and_then(|e| e.code),
+            }
+        } else {
+            StdinError::Closed { applied }
+        }
     }
 
     /// Feed input that came with the start request (not sequenced), and close
@@ -1234,6 +1258,32 @@ mod tests {
         let b = s.read(0, 1 << 20, true).unwrap();
         assert_eq!(b.lost, Some((0, 10 * 32 * 1024 - 64 * 1024)));
         assert_eq!(bytes_of(&b).len(), 64 * 1024);
+    }
+
+    /// Input that races the command's end is told so, with the exit code, and
+    /// not mistaken for the client having closed stdin itself.
+    #[tokio::test]
+    async fn stdin_after_the_command_ended_says_it_exited() {
+        let s = session(Limits::default(), true);
+        let (tx, _rx) = crate::agent::interactive_input(16).unwrap();
+        s.set_input(tx).await;
+        assert_eq!(s.apply_stdin(1, b"a", false).await, Ok(1));
+        s.finish(Exit {
+            code: Some(0),
+            error: None,
+        });
+        assert_eq!(
+            s.apply_stdin(2, b"b", false).await,
+            Err(StdinError::Exited {
+                applied: 1,
+                code: Some(0)
+            })
+        );
+        assert_eq!(
+            s.apply_stdin(1, b"a", false).await,
+            Ok(1),
+            "a resend still acknowledges"
+        );
     }
 
     #[tokio::test]

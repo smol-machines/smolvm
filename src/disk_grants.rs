@@ -56,16 +56,16 @@ pub fn record_named(layer: &Path) {
 /// no walk between the rename and [`rebind_backing`] finds a backing no grant
 /// names: on 2026-12-08 seven branches of one source were refused in the
 /// tenth of a second its flattened layer took to get its grants.
-/// `previous` is the layer's metadata, taken before the rename.
-pub fn expect_replacement(previous: &std::fs::Metadata, staged: &std::fs::File) {
+/// `previous` is the metadata of the layer at `target`, taken before the rename.
+pub fn expect_replacement(previous: &std::fs::Metadata, target: &Path, staged: &std::fs::File) {
     #[cfg(target_os = "linux")]
     if let Some(root) = enforced_grants() {
-        if let Err(error) = imp::expect_replacement_in(&root, previous, staged) {
+        if let Err(error) = imp::expect_replacement_in(&root, previous, target, staged) {
             tracing::warn!(%error, "could not have disk backing grants admit a layer's replacement");
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (previous, staged);
+    let _ = (previous, target, staged);
 }
 
 /// Carry the grants naming a layer over to `replacement`, a file root wrote and
@@ -609,6 +609,7 @@ mod imp {
     pub(super) fn expect_replacement_in(
         root: &Path,
         previous: &std::fs::Metadata,
+        target: &Path,
         staged: &File,
     ) -> std::io::Result<usize> {
         let previous = Identity::of(previous);
@@ -616,6 +617,7 @@ mod imp {
         if replacement == previous {
             return Ok(0);
         }
+        let target = target.canonicalize()?;
         let entries = match std::fs::read_dir(root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -636,7 +638,7 @@ mod imp {
             let Ok(mut grant) = serde_json::from_slice::<Grant>(&body) else {
                 continue;
             };
-            if grant.backing != previous {
+            if grant.backing != previous || reads_another_name(&grant, &previous, &target) {
                 continue;
             }
             grant.replacement = Some(replacement);
@@ -646,9 +648,28 @@ mod imp {
         Ok(expecting)
     }
 
+    /// Whether a grant's layer reads the file `previous` describes by a name
+    /// other than `target`, where that file still is.
+    ///
+    /// Machines restored from one checkpoint share its immutable layers as
+    /// hard links: one file, a name in each machine's directory, and a grant
+    /// per machine for it. A flatten replaces the file at one of those names.
+    /// The grants of the other machines must stay on the file their layers
+    /// still read: moved, they name a file their headers never will, and every
+    /// walk of those machines' chains is refused from then on. On 2026-12-15 a
+    /// branch source was refused 8,000 times in an hour that way, after
+    /// another restore of the checkpoint it came from flattened its own copy.
+    /// A grant whose name no longer holds the file moves as before.
+    fn reads_another_name(grant: &Grant, previous: &Identity, target: &Path) -> bool {
+        grant.backing_path != target
+            && std::fs::metadata(&grant.backing_path)
+                .is_ok_and(|there| Identity::of(&there) == *previous)
+    }
+
     /// Point every grant whose backing is the file `previous` described at
-    /// `replacement`, the file now at its path. Matched by identity, so only
-    /// layers root granted the replaced file move, and returns how many did.
+    /// `replacement`, the file now at its path. Matched by identity and by the
+    /// name the layer reads it by ([`reads_another_name`]), so only layers root
+    /// granted the replaced file at that path move, and returns how many did.
     pub(super) fn rebind_in(
         root: &Path,
         previous: &std::fs::Metadata,
@@ -681,7 +702,7 @@ mod imp {
             let Ok(mut grant) = serde_json::from_slice::<Grant>(&body) else {
                 continue;
             };
-            if grant.backing != previous {
+            if grant.backing != previous || reads_another_name(&grant, &previous, &backing_path) {
                 continue;
             }
             grant.backing = backing;
@@ -1299,7 +1320,8 @@ mod imp {
             let (grants, layer, top, staged) = chain(dir.path());
             let previous = std::fs::metadata(&layer).unwrap();
             let announced =
-                expect_replacement_in(&grants, &previous, &File::open(&staged).unwrap()).unwrap();
+                expect_replacement_in(&grants, &previous, &layer, &File::open(&staged).unwrap())
+                    .unwrap();
             assert_eq!(announced, 1);
             admit_in(&grants, &top, Some(other), true).unwrap().unwrap();
             std::fs::rename(&staged, &layer).unwrap();
@@ -1326,12 +1348,65 @@ mod imp {
             let dir = tempfile::tempdir().unwrap();
             let (grants, layer, top, staged) = chain(dir.path());
             let previous = std::fs::metadata(&layer).unwrap();
-            expect_replacement_in(&grants, &previous, &File::open(&staged).unwrap()).unwrap();
+            expect_replacement_in(&grants, &previous, &layer, &File::open(&staged).unwrap())
+                .unwrap();
             let theirs = dir.path().join("theirs.qcow2");
             qcow2(&theirs, None, false);
             rename_backing(&top, theirs.to_str().unwrap());
             let refusal = admit_in(&grants, &top, Some(other), true).unwrap_err();
             assert_eq!(refusal.backing, theirs);
+        }
+
+        /// Two machines restored from one checkpoint read one of its layers
+        /// through a hard link each. Flattening one machine's copy leaves the
+        /// other's chain admitted, before the rename and after the move.
+        #[test]
+        fn a_flatten_leaves_the_grants_of_another_machine_on_the_same_file() {
+            if running_as_root() {
+                return;
+            }
+            let other = unsafe { libc::geteuid() } + 1;
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let machine = |name: &str| {
+                let vm = dir.path().join(name);
+                std::fs::create_dir(&vm).unwrap();
+                (vm.join("layer.qcow2"), vm.join("overlay.qcow2"))
+            };
+            let (layer_a, top_a) = machine("a");
+            let (layer_b, top_b) = machine("b");
+            qcow2(&layer_a, None, false);
+            std::fs::hard_link(&layer_a, &layer_b).unwrap();
+            for (layer, top) in [(&layer_a, &top_a), (&layer_b, &top_b)] {
+                qcow2(top, Some("layer.qcow2"), false);
+                record_in(&grants, top, layer).unwrap();
+            }
+            let admitted = |top: &Path| admit_in(&grants, top, Some(other), true).map(|_| ());
+
+            let staged = dir.path().join("a/layer.qcow2.flatten.partial");
+            qcow2(&staged, None, false);
+            let previous = std::fs::metadata(&layer_a).unwrap();
+            let announced =
+                expect_replacement_in(&grants, &previous, &layer_a, &File::open(&staged).unwrap())
+                    .unwrap();
+            assert_eq!(announced, 1, "only the machine being flattened");
+            std::fs::rename(&staged, &layer_a).unwrap();
+            admitted(&top_a).unwrap();
+            admitted(&top_b).unwrap();
+            assert_eq!(rebind_in(&grants, &previous, &layer_a).unwrap(), 1);
+            admitted(&top_a).unwrap();
+            admitted(&top_b).unwrap();
+
+            // The other machine's copy is then flattened in its turn.
+            let staged = dir.path().join("b/layer.qcow2.flatten.partial");
+            qcow2(&staged, None, false);
+            let previous = std::fs::metadata(&layer_b).unwrap();
+            expect_replacement_in(&grants, &previous, &layer_b, &File::open(&staged).unwrap())
+                .unwrap();
+            std::fs::rename(&staged, &layer_b).unwrap();
+            assert_eq!(rebind_in(&grants, &previous, &layer_b).unwrap(), 1);
+            admitted(&top_a).unwrap();
+            admitted(&top_b).unwrap();
         }
 
         #[test]

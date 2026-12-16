@@ -874,7 +874,7 @@
             }
           },
           "409": {
-            "description": "Stdin is closed, or the session takes none",
+            "description": "Stdin is closed, the command has exited (code `EXEC_EXITED`), or the session takes none",
             "content": {
               "application/json": {
                 "schema": {
@@ -5958,7 +5958,7 @@
               "string",
               "null"
             ],
-            "description": "Run as this user: a name from the image or a numeric `uid[:gid]`,\noverriding the image's USER. Only meaningful for image machines; a bare\nVM has no container user to become.",
+            "description": "Run as this user: a name from the image or a numeric `uid[:gid]`.\nWithout one, the command runs as the machine's user, else the image's\nUSER. Only meaningful for image machines; a bare VM has no container\nuser to become.",
             "example": "1000:1000"
           }
         },
