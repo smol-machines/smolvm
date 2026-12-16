@@ -35,7 +35,7 @@ API ENDPOINTS:
 
 EXAMPLES:
   smolvm serve start                                Listen on the default address (shown under --listen)
-  smolvm serve start -l 0.0.0.0:9000                Listen on all interfaces, port 9000
+  smolvm serve start -l 127.0.0.1:9000              Listen on loopback TCP, port 9000
   smolvm serve start -l unix:///tmp/smol.sock       Listen on a Unix domain socket
   smolvm serve start -v                             Enable verbose logging")]
     // Boxed: the server flags dwarf the other variant.
@@ -69,7 +69,17 @@ pub struct ServeStartCmd {
     #[arg(short, long)]
     verbose: bool,
 
-    /// CORS allowed origins (repeatable). Defaults to localhost:8080 and localhost:3000.
+    /// Serve the API on a non-loopback TCP address without authentication.
+    /// Without it, such an address is refused unless mutual TLS is configured
+    /// (SMOLVM_SERVE_TLS_CERT/_KEY/_CLIENT_CA): anyone who reaches the port can
+    /// create machines and run commands in them.
+    #[arg(long = "insecure-no-auth")]
+    insecure_no_auth: bool,
+
+    /// Origins whose web pages may call the API (repeatable). Defaults to
+    /// localhost:8080 and localhost:3000. Requests from other pages are refused.
+    /// A client that reaches a loopback --listen under a DNS name needs that
+    /// name here too, e.g. --cors-origin http://host.docker.internal:8080.
     #[arg(long = "cors-origin", value_name = "ORIGIN")]
     cors_origins: Vec<String>,
 
@@ -140,6 +150,15 @@ pub struct ServeStartCmd {
     #[arg(long = "egress-watchlist", value_name = "PATH")]
     egress_watchlist: Option<std::path::PathBuf>,
 
+    /// Seconds to trust the digest an image tag resolved to when attaching an
+    /// image seed to a new machine. Within the window, creates and starts of
+    /// the same image with the same credentials skip the registry round trip;
+    /// a moved tag or a revoked credential is noticed once it expires. A
+    /// request that brings its own registry credentials is cached under those
+    /// credentials only. 0 (the default) resolves on every create and start.
+    #[arg(long = "seed-digest-ttl", value_name = "SECONDS", default_value_t = 0)]
+    seed_digest_ttl: u64,
+
     /// Require the mTLS client certificate's subject CN to equal this value
     /// for API access. Only applies when serve TLS is configured
     /// (SMOLVM_SERVE_TLS_CERT/_KEY/_CLIENT_CA). Unset (the default), every
@@ -189,6 +208,20 @@ pub struct ServeStartCmd {
     /// whole checkpoint's RAM and disks.
     #[arg(long = "restore-cache-gib", value_name = "GiB", default_value_t = 256)]
     restore_cache_gib: u64,
+
+    /// Boot restored machines before their disks are copied: each disk is
+    /// read from the checkpoint store as the guest touches it and filled in
+    /// the background. Needs the libkrun bundled with this smolvm.
+    #[arg(long = "lazy-disks")]
+    lazy_disks: bool,
+
+    /// With --lazy-disks, on a Linux node that drops each VM to its own uid,
+    /// also rebuild restored RAM from the checkpoint store as the guest
+    /// touches it. Each such machine holds its own copy of the checkpoint's
+    /// RAM that the host cannot evict, where an ordinary restore shares one
+    /// the page cache can drop: use it only with memory to spare.
+    #[arg(long = "lazy-ram", requires = "lazy_disks")]
+    lazy_ram: bool,
 
     /// Space for captured checkpoints kept beside the machine's host, in GiB, so
     /// restoring one here skips the download. SMOLVM_PREPARED_CHECKPOINT_CACHE_MAX_BYTES,
@@ -260,11 +293,11 @@ impl ServeStartCmd {
         if smolvm::process::vm_uid_drop_active() {
             use std::os::unix::fs::PermissionsExt;
             let mut sensitive: Vec<std::path::PathBuf> = Vec::new();
-            if let Some(d) = dirs::data_local_dir().or_else(dirs::data_dir) {
+            if let Some(d) = smolvm_paths::data_local_dir().or_else(smolvm_paths::data_dir) {
                 sensitive.push(d.join("smolvm").join("server"));
                 sensitive.push(d.join("smolvm").join("node-credentials"));
             }
-            if let Some(h) = dirs::home_dir() {
+            if let Some(h) = smolvm_paths::home_dir() {
                 sensitive.push(h.join(".config").join("smolvm"));
             }
             for dir in sensitive {
@@ -275,6 +308,23 @@ impl ServeStartCmd {
 
         let listen_target = ListenTarget::parse(&self.listen)?;
 
+        // Resolve the serve API's TLS posture before anything else starts. In
+        // fleet mode this is fail-closed: a missing/partial mTLS config aborts
+        // startup rather than silently serving plain HTTP. TLS here always
+        // requires and verifies a client certificate (see serve_tls), so it is
+        // what authenticates a network client.
+        let tls = super::serve_tls::resolve_tls(super::serve_tls::ClientIdentityPolicy {
+            client_cn: self.mtls_client_cn.clone(),
+            allow_peer_blobs: self.mtls_allow_peer_blobs,
+        })
+        .map_err(|e| smolvm::error::Error::Config {
+            operation: "serve tls".to_string(),
+            reason: e.to_string(),
+        })?;
+        // An unauthenticated API on a network address hands every client that
+        // reaches it command execution in the VMs: refuse it before binding.
+        let exposure = check_listen_auth(&listen_target, tls.is_some(), self.insecure_no_auth)?;
+
         // Set up verbose logging if requested
         if self.verbose {
             // Re-initialize logging at debug level
@@ -282,6 +332,46 @@ impl ServeStartCmd {
             // but the RUST_LOG env var can be used instead
             tracing::info!("verbose logging enabled");
         }
+
+        // The server holds descriptors for every machine it runs (agent and
+        // control sockets, disk images, checkpoint files mid-capture), so a
+        // branch or restore burst can pass the 1024 a service manager gives by
+        // default: past it the server cannot open a machine's socket, finds the
+        // machine unreachable, and reports it stopped while its VM still runs.
+        // Raise the soft limit to the hard limit before anything is opened.
+        match smolvm::process::raise_nofile_limit() {
+            Some(limit) if limit < 65536 => tracing::warn!(
+                open_files = limit,
+                "open-file limit stays low; raise the service's hard limit (LimitNOFILE)"
+            ),
+            Some(limit) => tracing::info!(open_files = limit, "open-file limit"),
+            None => {}
+        }
+
+        // A node admitting branches for a control plane: on a large host, keep
+        // the host reserve and charge each child for its growth (local CLI use
+        // and small hosts keep the old, looser defaults).
+        smolvm::agent::fork::enable_serve_branch_admission();
+        #[cfg(unix)]
+        if self.lazy_disks {
+            smolvm::lazy_disk::enable();
+        }
+        #[cfg(unix)]
+        if self.lazy_ram {
+            smolvm::lazy_disk::enable_memory();
+            // One copy of each lazily restored RAM image per host, filled by
+            // this process; VMMs restored before a restart reconnect to it.
+            #[cfg(target_os = "linux")]
+            if let Err(error) =
+                smolvm::lazy_ram_broker::start(&smolvm::checkpoint_delta::node_store())
+            {
+                tracing::warn!(%error, "lazy RAM broker did not start; each restore keeps its own copy");
+            }
+        }
+        #[cfg(unix)]
+        smolvm::checkpoint_delta::resume_interrupted_imports();
+        #[cfg(not(unix))]
+        let _ = (self.lazy_disks, self.lazy_ram);
 
         // Per-VM resource isolation + lossless-restart placement. Two paths:
         //
@@ -301,6 +391,54 @@ impl ServeStartCmd {
         if smolvm::systemd_scope::is_available() {
             std::env::set_var("SMOLVM_VM_USE_SCOPE", "1");
             tracing::info!("per-VM systemd transient scopes enabled (lossless serve restart)");
+            // VMs run in their own slice so they can never starve this API; on
+            // big hosts a few CPUs are kept free of VMs altogether.
+            let cpus_limited = limit_vm_slice_cpus();
+            // Host services keep a memory reserve no VM can take: an OOM then
+            // kills a VM inside the slice instead of wedging the host.
+            let memory_capped = cap_vm_slice_memory();
+            let note = |cpus, memory, retrying| {
+                smolvm::systemd_scope::note_vm_slice_limits(smolvm::systemd_scope::VmSliceLimits {
+                    cpus,
+                    memory,
+                    retrying,
+                })
+            };
+            note(
+                cpus_limited,
+                memory_capped,
+                !(cpus_limited && memory_capped),
+            );
+            if !(cpus_limited && memory_capped) {
+                // Asked while the host is still booting, systemd can take
+                // longer to answer than the call waits, and the slice then
+                // has no limit until the next serve start: what was not set
+                // is asked for again here until it is.
+                std::thread::spawn(move || {
+                    let (mut cpus_limited, mut memory_capped) = (cpus_limited, memory_capped);
+                    for attempt in 1..=SLICE_RETRIES {
+                        std::thread::sleep(SLICE_RETRY_EVERY);
+                        cpus_limited = cpus_limited || limit_vm_slice_cpus();
+                        memory_capped = memory_capped || cap_vm_slice_memory();
+                        note(
+                            cpus_limited,
+                            memory_capped,
+                            !(cpus_limited && memory_capped),
+                        );
+                        if cpus_limited && memory_capped {
+                            tracing::info!(attempt, "VM slice limits set after a retry");
+                            return;
+                        }
+                    }
+                    note(cpus_limited, memory_capped, false);
+                    tracing::error!(
+                        attempts = SLICE_RETRIES,
+                        cpus_limited,
+                        memory_capped,
+                        "the VM slice is missing a limit; VMs may use every CPU or all host memory until serve is restarted"
+                    );
+                });
+            }
         } else if let Some(root) = smolvm::process::setup_cgroup_delegation_root() {
             tracing::info!(cgroup_root = %root.display(), "per-VM cgroup resource caps enabled");
             std::env::set_var("SMOLVM_CGROUP_ROOT", &root);
@@ -406,7 +544,8 @@ impl ServeStartCmd {
             .build()
             .map_err(smolvm::error::Error::Io)?;
 
-        let result = runtime.block_on(async move { self.run_server(listen_target).await });
+        let result =
+            runtime.block_on(async move { self.run_server(listen_target, tls, exposure).await });
         // A request dropped at the end of the grace can leave its agent call
         // running on a blocking thread: a buffered exec waits there for its
         // command to finish. Dropping the runtime waits for every such thread
@@ -417,19 +556,23 @@ impl ServeStartCmd {
         result
     }
 
-    async fn run_server(self, listen_target: ListenTarget) -> Result<()> {
-        // On Windows `ListenTarget` has only the `Tcp` variant (Unix-socket
-        // listening is unix-gated), making this match irrefutable there.
-        #[cfg_attr(not(unix), allow(irrefutable_let_patterns))]
-        if let ListenTarget::Tcp(addr) = &listen_target {
-            if addr.ip().is_unspecified() {
-                eprintln!(
-                    "WARNING: Server is listening on all interfaces ({}).",
-                    addr.ip()
-                );
-                eprintln!("         The API has no authentication - any network client can control this host.");
-                eprintln!("         Consider using the default Unix socket or --listen 127.0.0.1:8080 for local-only access.");
-            }
+    async fn run_server(
+        self,
+        listen_target: ListenTarget,
+        tls: Option<super::serve_tls::ServeTls>,
+        exposure: ListenExposure,
+    ) -> Result<()> {
+        if let ListenExposure::NetworkWithoutAuth(addr) = exposure {
+            eprintln!(
+                "WARNING: --insecure-no-auth: the API on {addr} has NO authentication and is reachable from the network."
+            );
+            eprintln!(
+                "         Any client that reaches it can create machines, run commands in them and read their files."
+            );
+            eprintln!(
+                "         Configure mutual TLS (SMOLVM_SERVE_TLS_CERT/_KEY/_CLIENT_CA), or listen on the default Unix socket or 127.0.0.1."
+            );
+            tracing::warn!(address = %addr, "serving the API on a network address without authentication (--insecure-no-auth)");
         }
 
         // VM boot subprocesses are detached and would zombie on exit; they are
@@ -481,6 +624,8 @@ impl ServeStartCmd {
             println!("Local images enabled from {}", dir.display());
             state.set_local_image_dir(Some(dir));
         }
+        smolvm::image_seed::set_api_digest_ttl(self.seed_digest_ttl);
+        smolvm::image_seed::prune_in_background();
         if let Some(path) = &self.egress_watchlist {
             smolvm::agent::egress_watchlist::enable(path.clone())
                 .map_err(|e| smolvm::error::Error::config("load egress watchlist", e))?;
@@ -505,9 +650,19 @@ impl ServeStartCmd {
         if reclaimed > 0 {
             println!("Reclaimed {reclaimed} dangling VM data dir(es)");
         }
+        let swept = smolvm::portable_checkpoint::sweep_abandoned_checkpoint_scratch();
+        if swept > 0 {
+            println!("Removed {swept} abandoned checkpoint scratch dir(s)");
+        }
         // A previous run may have stopped while restored checkpoint RAM was
         // still being written back; finish that in the background.
         smolvm::portable_checkpoint::resume_deferred_restore_syncs();
+        if let Err(error) = std::thread::Builder::new()
+            .name("disk-grants".into())
+            .spawn(smolvm::disk_grants::reconcile)
+        {
+            tracing::warn!(%error, "could not start disk backing grant reconcile");
+        }
 
         // Create shutdown channel for supervisor
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -530,7 +685,7 @@ impl ServeStartCmd {
             .map_err(|error| {
                 smolvm::error::Error::config(
                     "bind guest rollout ingress",
-                    format!("{guest_rollout_addr}: {error}"),
+                    guest_rollout_bind_error(guest_rollout_addr, &error),
                 )
             })?;
         let guest_rollout_app = smolvm::api::guest_rollout::create_router(state.clone());
@@ -546,18 +701,6 @@ impl ServeStartCmd {
             }
             result
         });
-
-        // Resolve the serve API's TLS posture before binding. In fleet mode this
-        // is fail-closed: a missing/partial mTLS config aborts startup rather
-        // than silently serving plain HTTP (control↔node mTLS, increment 3).
-        let tls = super::serve_tls::resolve_tls(super::serve_tls::ClientIdentityPolicy {
-            client_cn: self.mtls_client_cn.clone(),
-            allow_peer_blobs: self.mtls_allow_peer_blobs,
-        })
-        .map_err(|e| smolvm::error::Error::Config {
-            operation: "serve tls".to_string(),
-            reason: e.to_string(),
-        })?;
 
         // The service outlives its machines when the host is out of memory.
         #[cfg(target_os = "linux")]
@@ -736,6 +879,14 @@ impl ServeStartCmd {
 
         tracing::info!(address = %addr, "starting HTTP API server");
         println!("smolvm API server listening on http://{}", addr);
+
+        // A browser page can reach a loopback listener; refuse names it could
+        // have re-pointed at 127.0.0.1.
+        let app = if is_loopback_ip(addr.ip()) {
+            smolvm::api::guard_loopback_listener(app, &self.cors_origins)
+        } else {
+            app
+        };
 
         let (signal, started) = signal_and_notice(shutdown_signal_or_internal(internal_shutdown));
         let serve = axum::serve(listener, app).with_graceful_shutdown(signal);
@@ -925,10 +1076,78 @@ impl ListenTarget {
     }
 }
 
+/// Every server binds the guest rollout port whatever `--listen` says, so a
+/// port in use most likely means another server; say to stop it, and name the
+/// flags a separate server needs instead.
+fn guest_rollout_bind_error(addr: SocketAddr, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        format!(
+            "{addr}: {error}; another `smolvm serve` (or another program) may hold this \
+             port: stop it first, or give a separate server its own --listen and \
+             --guest-rollout-port <PORT> (or SMOLVM_GUEST_ROLLOUT_HOST_PORT)"
+        )
+    } else {
+        format!("{addr}: {error}")
+    }
+}
+
+/// True for an address only this host can reach: 127.0.0.0/8, `::1`, and
+/// their IPv4-mapped IPv6 forms (`::ffff:127.0.0.1`).
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
+/// Who can reach the API a server is about to serve, once
+/// [`check_listen_auth`] has allowed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenExposure {
+    /// A Unix socket or a loopback TCP address: reachable from this host only.
+    Local,
+    /// A network address whose clients must present a verified certificate.
+    NetworkMtls,
+    /// A network address with no authentication, allowed by `--insecure-no-auth`.
+    NetworkWithoutAuth(SocketAddr),
+}
+
+/// Refuse to serve the API unauthenticated on an address other hosts can
+/// reach. Any TCP address that is not loopback counts, the unspecified
+/// `0.0.0.0` and `::` included. Mutual TLS (`mtls`) authenticates clients;
+/// `insecure_no_auth` is the operator's explicit acceptance of the risk.
+fn check_listen_auth(
+    target: &ListenTarget,
+    mtls: bool,
+    insecure_no_auth: bool,
+) -> Result<ListenExposure> {
+    let addr = match target {
+        ListenTarget::Tcp(addr) => *addr,
+        #[cfg(unix)]
+        ListenTarget::Unix(_) => return Ok(ListenExposure::Local),
+    };
+    if is_loopback_ip(addr.ip()) {
+        Ok(ListenExposure::Local)
+    } else if mtls {
+        Ok(ListenExposure::NetworkMtls)
+    } else if insecure_no_auth {
+        Ok(ListenExposure::NetworkWithoutAuth(addr))
+    } else {
+        Err(smolvm::error::Error::config(
+            "serve listen address",
+            format!(
+                "refusing to serve the API on {addr} without authentication: it is not a \
+                 loopback address, and anyone who reaches it could create machines and run \
+                 commands in them. Configure mutual TLS by setting SMOLVM_SERVE_TLS_CERT, \
+                 SMOLVM_SERVE_TLS_KEY and SMOLVM_SERVE_TLS_CLIENT_CA, or pass \
+                 --insecure-no-auth to serve it unauthenticated anyway. For local use, \
+                 listen on the default Unix socket or 127.0.0.1"
+            ),
+        ))
+    }
+}
+
 fn default_listen_value() -> String {
     #[cfg(unix)]
     {
-        let path = dirs::runtime_dir()
+        let path = smolvm_paths::runtime_dir()
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join("smolvm.sock")
             .display()
@@ -1200,10 +1419,88 @@ async fn shutdown_signal_or_internal(shutdown: tokio::sync::watch::Receiver<bool
     }
 }
 
+/// How often, and how many times, a limit on the VM slice that could not be
+/// set at start is asked for again: half an hour in all.
+#[cfg(target_os = "linux")]
+const SLICE_RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(target_os = "linux")]
+const SLICE_RETRIES: u32 = 60;
+
+/// Keep the VM slice off the CPUs reserved for the host and say so in the
+/// log; `false` when it could not be set.
+#[cfg(target_os = "linux")]
+fn limit_vm_slice_cpus() -> bool {
+    match smolvm::systemd_scope::configure_vm_slice() {
+        Ok(reserved) => {
+            tracing::info!(
+                slice = smolvm::systemd_scope::VM_SLICE,
+                reserved_cpus = reserved,
+                "VM slice ready"
+            );
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not limit the VM slice's CPUs; VMs may use every CPU");
+            false
+        }
+    }
+}
+
+/// Cap the VM slice's memory and say in the log what it was set to; `false`
+/// when it could not be set.
+#[cfg(target_os = "linux")]
+fn cap_vm_slice_memory() -> bool {
+    match smolvm::systemd_scope::configure_vm_slice_memory() {
+        Ok(cap) if cap.limits.raised_to_current => tracing::warn!(
+            slice = smolvm::systemd_scope::VM_SLICE,
+            host_total_mib = cap.host_total_mib,
+            reserved_mib = cap.reserved_mib,
+            memory_high_bytes = cap.limits.high_bytes,
+            memory_max_bytes = cap.limits.max_bytes,
+            "VM slice memory cap raised to what running VMs already hold; the full reserve applies on a later serve start"
+        ),
+        Ok(cap) => tracing::info!(
+            slice = smolvm::systemd_scope::VM_SLICE,
+            host_total_mib = cap.host_total_mib,
+            reserved_mib = cap.reserved_mib,
+            memory_high_bytes = cap.limits.high_bytes,
+            memory_max_bytes = cap.limits.max_bytes,
+            "VM slice memory cap"
+        ),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "could not cap the VM slice's memory; VMs may use all host memory"
+            );
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::ListenTarget;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_taken_guest_rollout_port_names_the_flag_that_moves_it() {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 10081));
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        let message = super::guest_rollout_bind_error(addr, &in_use);
+        assert!(message.starts_with("127.0.0.1:10081: "), "{message}");
+        assert!(message.contains("stop it first"), "{message}");
+        assert!(message.contains("--listen"), "{message}");
+        assert!(message.contains("--guest-rollout-port"), "{message}");
+        assert!(
+            message.contains("SMOLVM_GUEST_ROLLOUT_HOST_PORT"),
+            "{message}"
+        );
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let message = super::guest_rollout_bind_error(addr, &denied);
+        assert_eq!(message, format!("127.0.0.1:10081: {denied}"));
+    }
 
     #[test]
     fn a_server_keeps_larger_checkpoint_caches_than_the_cli() {
@@ -1541,5 +1838,128 @@ mod tests {
             }
             ListenTarget::Tcp(addr) => panic!("expected unix, got tcp address {addr}"),
         }
+    }
+
+    fn exposure(listen: &str, mtls: bool, insecure_no_auth: bool) -> super::ListenExposure {
+        let target = ListenTarget::parse(listen).expect("listen target should parse");
+        super::check_listen_auth(&target, mtls, insecure_no_auth)
+            .unwrap_or_else(|e| panic!("{listen} (mtls={mtls}, insecure={insecure_no_auth}): {e}"))
+    }
+
+    fn refusal(listen: &str) -> String {
+        let target = ListenTarget::parse(listen).expect("listen target should parse");
+        super::check_listen_auth(&target, false, false)
+            .expect_err(&format!("{listen} without auth should be refused"))
+            .to_string()
+    }
+
+    /// Every address only this host can reach, unauthenticated or not.
+    const LOOPBACK: &[&str] = &[
+        "127.0.0.1:8080",
+        "127.0.0.2:8080",
+        "127.255.255.254:8080",
+        "[::1]:8080",
+        "[::ffff:127.0.0.1]:8080",
+        "[::ffff:127.1.2.3]:8080",
+    ];
+
+    /// Addresses other hosts can reach, the unspecified ones included.
+    const NETWORK: &[&str] = &[
+        "0.0.0.0:9000",
+        "[::]:9000",
+        "[::ffff:0.0.0.0]:9000",
+        "192.168.1.10:9000",
+        "10.0.0.5:9000",
+        "172.16.0.1:9000",
+        "100.64.0.1:9000",
+        "203.0.113.7:9000",
+        "[fe80::1]:9000",
+        "[fd00::1]:9000",
+        "[2001:db8::1]:9000",
+        "[::ffff:192.168.1.10]:9000",
+        "[::2]:9000",
+        "[::127.0.0.1]:9000",
+    ];
+
+    #[test]
+    fn loopback_tcp_is_served_without_auth() {
+        use super::ListenExposure::Local;
+        for listen in LOOPBACK {
+            assert_eq!(exposure(listen, false, false), Local, "{listen}");
+            assert_eq!(exposure(listen, true, false), Local, "{listen}");
+            assert_eq!(exposure(listen, false, true), Local, "{listen}");
+        }
+    }
+
+    #[test]
+    fn the_default_listen_address_is_served_without_auth() {
+        let listen = super::default_listen_value();
+        assert_eq!(
+            exposure(&listen, false, false),
+            super::ListenExposure::Local
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_is_served_without_auth() {
+        for listen in ["unix:///tmp/smol.sock", "/tmp/smol.sock"] {
+            assert_eq!(exposure(listen, false, false), super::ListenExposure::Local);
+        }
+    }
+
+    #[test]
+    fn a_network_address_without_auth_is_refused_naming_both_ways_forward() {
+        for listen in NETWORK {
+            let message = refusal(listen);
+            assert!(message.contains("without authentication"), "{message}");
+            assert!(message.contains("SMOLVM_SERVE_TLS_CERT"), "{message}");
+            assert!(message.contains("SMOLVM_SERVE_TLS_KEY"), "{message}");
+            assert!(message.contains("SMOLVM_SERVE_TLS_CLIENT_CA"), "{message}");
+            assert!(message.contains("--insecure-no-auth"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_network_address_is_served_with_mtls() {
+        for listen in NETWORK {
+            assert_eq!(
+                exposure(listen, true, false),
+                super::ListenExposure::NetworkMtls,
+                "{listen}"
+            );
+            assert_eq!(
+                exposure(listen, true, true),
+                super::ListenExposure::NetworkMtls,
+                "{listen}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_network_address_is_served_unauthenticated_only_with_the_opt_in() {
+        for listen in NETWORK {
+            let addr = listen.parse().unwrap();
+            assert_eq!(
+                exposure(listen, false, true),
+                super::ListenExposure::NetworkWithoutAuth(addr),
+                "{listen}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_opt_in_is_off_by_default() {
+        use clap::Parser;
+        let defaults = super::ServeStartCmd::try_parse_from(["serve"]).unwrap();
+        assert!(!defaults.insecure_no_auth);
+        let opted = super::ServeStartCmd::try_parse_from([
+            "serve",
+            "--listen",
+            "0.0.0.0:9000",
+            "--insecure-no-auth",
+        ])
+        .unwrap();
+        assert!(opted.insecure_no_auth);
     }
 }

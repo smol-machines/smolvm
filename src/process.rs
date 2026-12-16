@@ -29,15 +29,11 @@ pub type Pid = i32;
 /// process APIs.
 #[cfg(windows)]
 mod win {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
-
-    // `GetExitCodeProcess` writes `STILL_ACTIVE` (= STATUS_PENDING, 0x103) while
-    // the process is running.
-    const STILL_RUNNING: u32 = STILL_ACTIVE as u32;
 
     /// Open a process handle, returning `None` if it cannot be opened.
     fn open(pid: u32, access: u32) -> Option<HANDLE> {
@@ -62,31 +58,30 @@ mod win {
     }
 
     pub fn process_is_alive(pid: u32) -> bool {
-        match open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
-            Some(handle) => {
-                let alive = exit_code(handle)
-                    .map(|c| c == STILL_RUNNING)
-                    .unwrap_or(false);
-                unsafe { CloseHandle(handle) };
-                alive
-            }
-            None => false,
-        }
+        let Some(handle) = open(pid, PROCESS_SYNCHRONIZE) else {
+            return false;
+        };
+        // TerminateProcess is asynchronous. The process object becomes signaled
+        // only after its threads have exited and outstanding I/O has completed.
+        let running = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+        unsafe { CloseHandle(handle) };
+        running
     }
 
     pub fn process_try_wait(pid: u32) -> Option<i32> {
-        let handle = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-        let result = match exit_code(handle) {
-            Some(code) if code == STILL_RUNNING => None,
-            Some(code) => Some(code as i32),
-            None => None,
+        let handle = open(pid, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let result = if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+            exit_code(handle).map(|code| code as i32)
+        } else {
+            None
         };
         unsafe { CloseHandle(handle) };
         result
     }
 
     pub fn process_wait(pid: u32) -> i32 {
-        let Some(handle) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        let Some(handle) = open(pid, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)
+        else {
             return -1;
         };
         // SAFETY: handle is valid; INFINITE blocks until the process exits.
@@ -242,6 +237,35 @@ pub fn close_inherited_fds_from(min_fd: i32) {
 #[cfg(not(unix))]
 pub fn close_inherited_fds_from(_min_fd: i32) {}
 
+/// Do not pass the launching command's original pipes to a detached Windows VM.
+/// Rust duplicates any explicitly selected child stdio handles, but its spawn
+/// also inherits other handles already marked inheritable by the caller (for
+/// example .NET Process). Redirecting the child's stdio alone leaves those
+/// original pipes open and prevents Studio/SDK readers from observing EOF.
+#[cfg(windows)]
+pub fn prevent_inherited_stdio_leaks() -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: each constant selects a standard handle owned by this process.
+        let handle = unsafe { GetStdHandle(which) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // SAFETY: clear only inheritance, without closing or replacing the
+        // handle; subsequent Rust spawns duplicate their requested stdio.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn close_fds_from_dev_fd(min_fd: i32) -> bool {
     let entries = match std::fs::read_dir("/dev/fd") {
@@ -338,6 +362,74 @@ pub fn harden_self() {
         };
         libc::setrlimit(libc::RLIMIT_CORE, &lim);
     }
+}
+
+/// Raise this process's open-file soft limit as far as the host allows and
+/// return the limit now in force (`None` where there is no such limit).
+///
+/// A machine's VMM holds one host socket per guest connection (TSI and
+/// virtio-net alike), so this limit caps how many connections a guest can
+/// have open at once. The soft limit goes to the hard limit; macOS refuses
+/// an unlimited soft limit on older releases, so there it is capped at
+/// `kern.maxfilesperproc`, the per-process ceiling only root can raise.
+#[cfg(unix)]
+pub fn raise_nofile_limit() -> Option<libc::rlim_t> {
+    // SAFETY: getrlimit/setrlimit on a local struct.
+    unsafe {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        let wanted = match macos_max_files_per_process() {
+            Some(per_process) => limit.rlim_max.min(per_process),
+            None => limit.rlim_max,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let wanted = limit.rlim_max;
+        // A soft limit above `kern.maxfilesperproc` (a shell with `ulimit -n`
+        // past it) is not the one in force: macOS holds the process to the
+        // per-process cap anyway. Set it to the cap so what we report, and
+        // what children inherit, is the limit that applies.
+        if wanted != limit.rlim_cur {
+            let raised = libc::rlimit {
+                rlim_cur: wanted,
+                rlim_max: limit.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                limit.rlim_cur = wanted;
+            }
+        }
+        Some(limit.rlim_cur)
+    }
+}
+
+/// No per-process open-file limit to raise on this platform.
+#[cfg(not(unix))]
+pub fn raise_nofile_limit() -> Option<u64> {
+    None
+}
+
+/// `kern.maxfilesperproc`: the most files one macOS process may hold.
+#[cfg(target_os = "macos")]
+fn macos_max_files_per_process() -> Option<libc::rlim_t> {
+    let mut value: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated and `value`/`size` describe a
+    // writable c_int.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&mut value as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && value > 0).then_some(value as libc::rlim_t)
 }
 
 /// `PR_SET_PTRACER` / `PR_SET_PTRACER_ANY` (yama LSM; absent from the `libc`
@@ -1033,7 +1125,7 @@ pub fn install_configured_seccomp_filter(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn build_seccomp_program(
+pub(crate) fn build_seccomp_program(
     enforce: bool,
     allow_restricted_io_uring: bool,
 ) -> std::result::Result<seccompiler::BpfProgram, String> {
@@ -1090,6 +1182,11 @@ fn build_seccomp_program(
         // writes. Without writev every intercepted HTTPS flow SIGSYS-kills the
         // VMM under `enforce` (syscall 20 on x86_64).
         libc::SYS_writev,
+        // A named volume served over a socket: the VMM's block worker reads
+        // the daemon's answers into more than one buffer at once. Without it
+        // a machine with such a volume was killed at its first read of the
+        // disk, under `serve` alone (the command line starts no filter).
+        libc::SYS_readv,
         // threads & synchronization (vCPU/worker threads, render-thread priority)
         libc::SYS_clone, libc::SYS_clone3, libc::SYS_futex, libc::SYS_set_robust_list,
         libc::SYS_set_tid_address, libc::SYS_rseq, libc::SYS_sched_yield,
@@ -1192,6 +1289,20 @@ fn build_seccomp_program(
         libc::SYS_unlink,
         libc::SYS_rename,
         libc::SYS_mkdir,
+        // The VMM creates guest symlinks through the legacy entry too (syscall
+        // 88), not only `symlinkat` above; omitting it killed every machine
+        // start under `enforce` on x86_64.
+        libc::SYS_symlink,
+        // The rest of the legacy twins of `*at` calls allowed above. glibc
+        // issues the legacy call wherever x86_64 still has one, so a caller
+        // using the plain libc function would be killed the same way. A legacy
+        // call is its `*at` form relative to the working directory, so this
+        // grants nothing new; Landlock still decides which paths are reachable.
+        libc::SYS_link,
+        libc::SYS_rmdir,
+        libc::SYS_mknod,
+        libc::SYS_chown,
+        libc::SYS_lchown,
         // A fresh live-fork generation binds its private RAM-guardian socket,
         // then restricts that path to the owning VM uid before forking the
         // guardian. Rust's path-based set_permissions uses chmod(2) here.
@@ -1202,6 +1313,13 @@ fn build_seccomp_program(
         // notify-rs uses legacy inotify_init on x86_64; newer architectures
         // expose only inotify_init1.
         libc::SYS_inotify_init,
+        // The mount watcher's recovery keeps its snapshot in SQLite, whose unix
+        // VFS calls stat(3) and lstat(3). The release links against glibc 2.31,
+        // where those resolve to __xstat/__lxstat, which issue the legacy stat
+        // (4) and lstat (6) syscalls on x86_64 even under a newer runtime glibc.
+        // Without them a write into a large mounted workspace killed the VM.
+        libc::SYS_stat,
+        libc::SYS_lstat,
         libc::SYS_arch_prctl,
     ]);
     // arm64 has no legacy `rename`/`unlink`/`mkdir`, only the `*at` forms, so each
@@ -1353,6 +1471,12 @@ pub(crate) fn kvm_group_gid() -> Option<libc::gid_t> {
     }
 }
 
+/// The supplementary groups a VMM keeps after [`drop_privileges`]: only `kvm`.
+#[cfg(target_os = "linux")]
+pub(crate) fn vm_supplementary_groups() -> Vec<libc::gid_t> {
+    kvm_group_gid().into_iter().collect()
+}
+
 /// Irreversibly drop this process to (`uid`, `gid`), keeping only the `kvm`
 /// supplementary group. Returns `Err` if any step fails so the caller can fail
 /// closed — the VMM must never run with more privilege than requested.
@@ -1363,7 +1487,7 @@ pub(crate) fn kvm_group_gid() -> Option<libc::gid_t> {
 pub fn drop_privileges(uid: u32, gid: u32) -> std::result::Result<(), String> {
     unsafe {
         // Keep only kvm as a supplementary group (drop all others).
-        let groups: Vec<libc::gid_t> = kvm_group_gid().into_iter().collect();
+        let groups = vm_supplementary_groups();
         if libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
             return Err(format!("setgroups: {}", std::io::Error::last_os_error()));
         }
@@ -1416,6 +1540,201 @@ const VM_UID_BASE: u32 = 2_000_000;
 #[cfg(target_os = "linux")]
 const VM_UID_SPAN: u32 = 100_000_000;
 
+/// Whether `uid` is one the per-VM uid allocator hands out: one only VMMs (and
+/// what they fork) run as.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_vm_uid(uid: u32) -> bool {
+    (VM_UID_BASE..VM_UID_BASE.saturating_add(VM_UID_SPAN)).contains(&uid)
+}
+
+/// SIGKILL every process running as per-VM uid `uid` (as its real or saved
+/// uid): what a machine's VMM forked, which outlives the VMM and the machine's
+/// stop otherwise, keeps the machine's scope loaded so the next start cannot
+/// adopt it, and acts as the machine's user against its next boot.
+///
+/// The signal is sent by a child of this process that takes that uid and
+/// nothing else and signals everything it may (`kill(-1)`): the kernel then
+/// picks the targets itself, so a process that keeps forking cannot slip
+/// between a scan and the signal, and only processes that uid could signal
+/// anyway are reached, never another user's. Root only, and only a uid in the
+/// per-VM range; the caller makes sure no machine's live VMM runs as it.
+#[cfg(target_os = "linux")]
+pub(crate) fn kill_all_as_vm_uid(uid: u32) -> std::io::Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if !is_vm_uid(uid) || unsafe { libc::geteuid() } != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("uid {uid} is not a per-VM uid this process may sweep"),
+        ));
+    }
+    for _ in 0..8 {
+        // An exited VMM this process has not reaped yet still counts as one.
+        reap_vm_children();
+        if !uid_has_processes(uid)? {
+            return Ok(());
+        }
+        // SAFETY: the child calls only raw system calls (no allocation, no
+        // locks) before it exits, so forking a multithreaded process is safe.
+        let child = unsafe { libc::fork() };
+        if child < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if child == 0 {
+            // SAFETY: raw system calls in the forked child, then _exit.
+            unsafe {
+                let gid = uid as libc::gid_t;
+                let dropped =
+                    libc::syscall(libc::SYS_setgroups, 0, std::ptr::null::<libc::gid_t>()) == 0
+                        && libc::syscall(libc::SYS_setresgid, gid, gid, gid) == 0
+                        && libc::syscall(libc::SYS_setresuid, uid, uid, uid) == 0;
+                if !dropped {
+                    libc::_exit(1);
+                }
+                libc::syscall(libc::SYS_kill, -1, libc::SIGKILL);
+                libc::_exit(0);
+            }
+        }
+        let mut status = 0;
+        loop {
+            // SAFETY: waits for the child forked above.
+            let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+            if waited == child {
+                break;
+            }
+            if waited < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+            return Err(std::io::Error::other(format!(
+                "could not take uid {uid} to sweep its processes"
+            )));
+        }
+        // the killed processes leave the task list once reaped
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if uid_has_processes(uid)? {
+        return Err(std::io::Error::other(format!(
+            "processes running as uid {uid} remain after the sweep"
+        )));
+    }
+    Ok(())
+}
+
+/// The root-owned record of the VMMs launched as each per-VM uid, in the uid
+/// registry: `vmms/<uid>.lock`, held shared by a launch from before it spawns
+/// its VMM until that VMM is recorded, and exclusively by a sweep while it
+/// decides and kills; and `vmms/<uid>/<pid>-<start time>`, one per VMM
+/// spawned. A VMM is recorded the moment it is spawned, before it runs as the
+/// uid and long before any database record names its pid, so a sweep for one
+/// machine never takes a sibling that shares the uid (a branch of the same
+/// source) for a leftover while that sibling boots.
+#[cfg(target_os = "linux")]
+fn vm_uid_launch_dir(registry_dir: &std::path::Path) -> std::path::PathBuf {
+    registry_dir.join("vmms")
+}
+
+#[cfg(target_os = "linux")]
+fn lock_vm_uid_launches(
+    registry_dir: &std::path::Path,
+    uid: u32,
+    operation: libc::c_int,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = vm_uid_launch_dir(registry_dir);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join(format!("{uid}.lock")))?;
+    loop {
+        // SAFETY: a live descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+            return Ok(file);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Hold off sweeps of per-VM uid `uid` while a VMM is spawned as it; record
+/// the VMM with [`record_vm_uid_launch`] before dropping the guard.
+#[cfg(target_os = "linux")]
+pub(crate) fn begin_vm_uid_launch(
+    registry_dir: &std::path::Path,
+    uid: u32,
+) -> std::io::Result<std::fs::File> {
+    lock_vm_uid_launches(registry_dir, uid, libc::LOCK_SH)
+}
+
+/// Record VMM `pid`, just spawned to run as per-VM uid `uid`.
+#[cfg(target_os = "linux")]
+pub(crate) fn record_vm_uid_launch(registry_dir: &std::path::Path, uid: u32, pid: Pid) {
+    let Some(start) = process_start_time(pid) else {
+        return;
+    };
+    let dir = vm_uid_launch_dir(registry_dir).join(uid.to_string());
+    let made = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join(format!("{pid}-{start}")), b""));
+    if let Err(error) = made {
+        tracing::warn!(uid, pid, %error, "could not record a VMM launched as its machine's uid");
+    }
+}
+
+/// Whether a VMM recorded as launched as `uid` ([`record_vm_uid_launch`]) is
+/// still that process. Records of processes gone are dropped.
+#[cfg(target_os = "linux")]
+fn vm_uid_has_recorded_vmm(registry_dir: &std::path::Path, uid: u32) -> bool {
+    let dir = vm_uid_launch_dir(registry_dir).join(uid.to_string());
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    let mut live = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let identity = name.to_str().and_then(|name| {
+            let (pid, start) = name.split_once('-')?;
+            Some((pid.parse::<Pid>().ok()?, start.parse::<u64>().ok()?))
+        });
+        match identity {
+            Some((pid, start)) if is_our_process(pid, Some(start)) => live = true,
+            _ => {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    live
+}
+
+/// Kill every process running as per-VM uid `uid` ([`kill_all_as_vm_uid`])
+/// unless a VMM launched as it still runs ([`record_vm_uid_launch`]) or
+/// `shared` says another machine's does. Launches of the uid wait while this
+/// decides and kills. Returns whether it swept.
+#[cfg(target_os = "linux")]
+pub(crate) fn sweep_vm_uid(
+    registry_dir: &std::path::Path,
+    uid: u32,
+    shared: impl FnOnce() -> bool,
+) -> std::io::Result<bool> {
+    let _guard = lock_vm_uid_launches(registry_dir, uid, libc::LOCK_EX)?;
+    if vm_uid_has_recorded_vmm(registry_dir, uid) || shared() {
+        return Ok(false);
+    }
+    kill_all_as_vm_uid(uid)?;
+    Ok(true)
+}
+
 /// Whether per-VM uid isolation applies here: the launcher is privileged (so it
 /// can chown + setuid) and the operator hasn't opted out with
 /// `SMOLVM_VM_UID_DROP=off`.
@@ -1433,8 +1752,31 @@ pub fn vm_uid_drop_active() -> bool {
     false
 }
 
+#[cfg(unix)]
+static EXPLICIT_DATA_ROOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether the user named the data root (`--state-dir` or `SMOLVM_DATA_DIR`),
+/// as opposed to smolvm using or choosing its default one. Such a run sits
+/// beside the default install and must leave the user's own setup alone.
+#[cfg(unix)]
+pub fn data_root_is_explicit() -> bool {
+    EXPLICIT_DATA_ROOT.get().copied().unwrap_or(false)
+}
+
+/// Relocate all smolvm state under `root`, without consulting the environment.
+/// Embedded callers use this to select a data directory through their own API.
+/// Must be called before the embedded runtime and other worker threads start.
+#[cfg(unix)]
+pub fn apply_data_root(root: &std::path::Path) {
+    EXPLICIT_DATA_ROOT.get_or_init(|| true);
+    // Boot helpers must inherit the HOME selected here, not an unrelated root.
+    std::env::remove_var("SMOLVM_DATA_DIR");
+    apply_data_root_inner(root);
+}
+
+#[cfg(unix)]
 /// Relocate all smolvm state under a single system data root by pointing `HOME`
-/// at it before any path is computed — every `dirs::`-derived path (VM dirs,
+/// at it before any path is computed — every `smolvm_paths::`-derived path (VM dirs,
 /// agent rootfs, templates, server DB) follows. This is what lets per-VM uid
 /// isolation's dropped uids traverse to their data (an XDG-under-a-700-home
 /// layout can't). `SMOLVM_DATA_DIR` is honored for **every** command (so the CLI
@@ -1442,11 +1784,17 @@ pub fn vm_uid_drop_active() -> bool {
 /// privileged with the uid drop active and no XDG override (serve only — a
 /// one-off root CLI invocation shouldn't silently switch roots). Must be called
 /// single-threaded, before the tokio runtime, so `set_var` is safe.
-#[cfg(target_os = "linux")]
 pub fn apply_system_data_root(allow_auto: bool) {
+    // Only the first pass sees what the user asked for: a later one (serve
+    // runs its own) finds the variable this function set itself.
+    EXPLICIT_DATA_ROOT.get_or_init(|| std::env::var_os("SMOLVM_DATA_DIR").is_some());
+    #[cfg(target_os = "linux")]
+    let overlay_root = overlay_workspace_root();
+    #[cfg(not(target_os = "linux"))]
+    let overlay_root: Option<std::path::PathBuf> = None;
     let root = if let Some(explicit) = std::env::var_os("SMOLVM_DATA_DIR") {
         std::path::PathBuf::from(explicit)
-    } else if let Some(workspace_root) = overlay_workspace_root() {
+    } else if let Some(workspace_root) = overlay_root {
         // Name the choice so a second pass (`serve` runs one of its own, after
         // HOME has already moved off overlayfs) and every child keep this root
         // instead of falling through to /var/lib/smolvm.
@@ -1461,15 +1809,20 @@ pub fn apply_system_data_root(allow_auto: bool) {
     } else {
         return;
     };
+    apply_data_root_inner(&root);
+}
+
+#[cfg(unix)]
+fn apply_data_root_inner(root: &std::path::Path) {
     // Relocating HOME also relocates the fallback agent rootfs path. Preserve
     // the installed rootfs for explicit SMOLVM_DATA_DIR and serve's /var/lib
     // default, just as we do for the overlayfs workspace default.
     let carry_rootfs_from = installed_agent_rootfs();
-    match std::fs::create_dir_all(&root) {
+    match std::fs::create_dir_all(root) {
         Ok(()) => {
             use std::os::unix::fs::PermissionsExt;
             // 0755 so dropped VMM uids can traverse to their data.
-            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755));
         }
         Err(e) => {
             tracing::warn!(root = %root.display(), error = %e, "failed to create smolvm data root")
@@ -1480,19 +1833,20 @@ pub fn apply_system_data_root(allow_auto: bool) {
     // `~/.docker` (if it exists and the operator hasn't set DOCKER_CONFIG) so
     // private image pulls keep finding their credentials after the relocation.
     if std::env::var_os("DOCKER_CONFIG").is_none() {
-        if let Some(dir) = dirs::home_dir()
+        if let Some(dir) = smolvm_paths::home_dir()
             .map(|h| h.join(".docker"))
             .filter(|d| d.is_dir())
         {
             std::env::set_var("DOCKER_CONFIG", dir);
         }
     }
-    std::env::set_var("HOME", &root);
+    std::env::set_var("HOME", root);
     std::env::remove_var("XDG_CACHE_HOME");
     std::env::remove_var("XDG_DATA_HOME");
     std::env::remove_var("XDG_CONFIG_HOME");
-    if let Some(src) = carry_rootfs_from {
-        let dst = root.join(".local/share/smolvm/agent-rootfs");
+    // Resolved after HOME moved, so it is the relocated data dir on every OS.
+    let rootfs_dst = smolvm_paths::data_local_dir().map(|d| d.join("smolvm/agent-rootfs"));
+    if let (Some(src), Some(dst)) = (carry_rootfs_from, rootfs_dst) {
         if src != dst {
             if let Err(e) = sync_agent_rootfs(&src, &dst) {
                 eprintln!(
@@ -1534,7 +1888,7 @@ fn overlay_workspace_root() -> Option<std::path::PathBuf> {
     {
         return None;
     }
-    let home = dirs::home_dir()?;
+    let home = smolvm_paths::home_dir()?;
     let workspace = std::path::Path::new("/workspace");
     choose_workspace_root(
         fs_magic(&home),
@@ -1550,14 +1904,14 @@ fn choose_workspace_root(home_fs: Option<i64>, workspace_fs: Option<i64>) -> boo
 }
 
 /// The agent rootfs the installer put in the data dir, when nothing else names one.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn installed_agent_rootfs() -> Option<std::path::PathBuf> {
     if std::env::var_os("SMOLVM_AGENT_ROOTFS").is_some()
         || crate::embedded::bundle::agent_rootfs_tar().is_some()
     {
         return None;
     }
-    dirs::data_local_dir()
+    smolvm_paths::data_local_dir()
         .map(|d| d.join("smolvm/agent-rootfs"))
         .filter(|d| d.is_dir())
 }
@@ -1565,7 +1919,7 @@ fn installed_agent_rootfs() -> Option<std::path::PathBuf> {
 /// Copy the agent rootfs to `dst` unless the copy there is already current.
 /// The agent binary's size and mtime stand for its version: `cp -a` keeps both,
 /// and an upgrade replaces the binary, so a stale copy is replaced too.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn sync_agent_rootfs(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let parent = dst
@@ -1610,9 +1964,33 @@ fn sync_agent_rootfs(src: &std::path::Path, dst: &std::path::Path) -> std::io::R
     std::fs::rename(&staging, dst)
 }
 
-/// No-op where the data root isn't applicable (macOS dev).
-#[cfg(not(target_os = "linux"))]
-pub fn apply_system_data_root(_allow_auto: bool) {}
+/// Select an explicit data root for an embedded caller without reading its
+/// environment. Windows shares the choice with children through the paths library.
+#[cfg(not(unix))]
+pub fn apply_data_root(root: &std::path::Path) {
+    std::env::set_var("SMOLVM_DATA_DIR", root);
+    apply_system_data_root(false);
+}
+
+/// Windows state directories are resolved by the shared paths library; make
+/// the inherited root absolute before a child can start in another directory.
+#[cfg(not(unix))]
+pub fn apply_system_data_root(_allow_auto: bool) {
+    let Some(root) = std::env::var_os("SMOLVM_DATA_DIR") else {
+        return;
+    };
+    if let Ok(root) = std::path::absolute(root) {
+        std::env::set_var("SMOLVM_DATA_DIR", root);
+    }
+    if std::env::var_os("DOCKER_CONFIG").is_none() {
+        if let Some(dir) = smolvm_paths::user_home_dir()
+            .map(|h| h.join(".docker"))
+            .filter(|d| d.is_dir())
+        {
+            std::env::set_var("DOCKER_CONFIG", dir);
+        }
+    }
+}
 
 /// Per-VM uid isolation needs every ancestor of the data root to be traversable
 /// (others-execute) by the drop uid, or the dropped VMM can't reach its own
@@ -1674,21 +2052,54 @@ pub fn allocate_vm_uid(
     key_dir: &std::path::Path,
     vm_key: &str,
 ) -> std::io::Result<u32> {
+    allocate_vm_uid_unless(registry_dir, key_dir, vm_key, uid_has_processes)
+}
+
+/// Whether any process runs as `uid`. A uid freed with its machine is free
+/// only once nothing runs as it: a process a compromised VMM forked can
+/// outlive the machine, and would own the next machine given that uid. Asks
+/// the kernel (`getpriority(PRIO_USER)`, which answers `ESRCH` when no process
+/// has the uid) rather than scanning `/proc`, which a process that keeps
+/// re-forking can slip through.
+#[cfg(target_os = "linux")]
+fn uid_has_processes(uid: u32) -> std::io::Result<bool> {
+    // SAFETY: errno is thread-local; getpriority only reads the task list.
+    unsafe {
+        *libc::__errno_location() = 0;
+        let result = libc::getpriority(libc::PRIO_USER, uid);
+        let errno = *libc::__errno_location();
+        match (result, errno) {
+            (-1, libc::ESRCH) => Ok(false),
+            (-1, 0) | (_, 0) => Ok(true),
+            (_, errno) => Err(std::io::Error::from_raw_os_error(errno)),
+        }
+    }
+}
+
+/// [`allocate_vm_uid`] with the probe that says whether a uid is still in use
+/// by a process.
+#[cfg(target_os = "linux")]
+fn allocate_vm_uid_unless(
+    registry_dir: &std::path::Path,
+    key_dir: &std::path::Path,
+    vm_key: &str,
+    in_use: impl Fn(u32) -> std::io::Result<bool>,
+) -> std::io::Result<u32> {
     std::fs::create_dir_all(registry_dir)?;
     let _registry_lock = lock_uid_registry(registry_dir)?;
     let cache = key_dir.join(".vm-uid");
-    // Fast path: a cached uid whose marker still belongs to us.
-    if let Some(uid) = std::fs::read_to_string(&cache)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-    {
+    // Fast path: a cached uid whose marker still belongs to us. The cache is
+    // in the machine's directory, which its VMM's user owns: it is read and
+    // written never through a link ([`read_uid_cache`]), and only a uid the
+    // root-owned registry assigns to this machine is taken from it.
+    if let Some(uid) = read_uid_cache(&cache) {
         if uid_marker_key(registry_dir, uid).as_deref() == Some(vm_key) {
             return Ok(uid);
         }
     }
     // Registered under our key already (cache lost)?
     if let Some(uid) = registered_uid(registry_dir, vm_key) {
-        let _ = std::fs::write(&cache, uid.to_string());
+        let _ = crate::nofollow::replace_file(&cache, uid.to_string().as_bytes(), 0o644);
         return Ok(uid);
     }
     // Claim the lowest free uid atomically. A uid whose marker points at a VM
@@ -1711,6 +2122,10 @@ pub fn allocate_vm_uid(
             }
             let _ = std::fs::remove_file(&marker); // stale → reclaim below
         }
+        // a process left running as the uid would own the machine given it
+        if in_use(uid)? {
+            continue;
+        }
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1719,7 +2134,7 @@ pub fn allocate_vm_uid(
             Ok(mut f) => {
                 use std::io::Write;
                 f.write_all(vm_key.as_bytes())?;
-                let _ = std::fs::write(&cache, uid.to_string());
+                let _ = crate::nofollow::replace_file(&cache, uid.to_string().as_bytes(), 0o644);
                 return Ok(uid);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue, // raced
@@ -1744,16 +2159,21 @@ pub fn free_vm_uid(registry_dir: &std::path::Path, key_dir: &std::path::Path) {
         tracing::warn!("unable to lock UID registry; retaining assignment");
         return;
     };
-    if let Some(uid) = std::fs::read_to_string(key_dir.join(".vm-uid"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-    {
+    if let Some(uid) = read_uid_cache(&key_dir.join(".vm-uid")) {
         if uid_marker_key(registry_dir, uid).as_deref()
             == key_dir.file_name().and_then(|name| name.to_str())
         {
             let _ = std::fs::remove_file(registry_dir.join(uid.to_string()));
         }
     }
+}
+
+/// The uid cached in a machine's `.vm-uid`, read as [`crate::nofollow`] reads
+/// a file in a directory another user controls: no link, no FIFO, a few bytes.
+#[cfg(target_os = "linux")]
+fn read_uid_cache(cache: &std::path::Path) -> Option<u32> {
+    let bytes = crate::nofollow::read_file(cache, 32).ok()?;
+    std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -1931,7 +2351,7 @@ pub fn ensure_traversable(_dir: &std::path::Path) {}
 /// its VMM will drop to. Linux-only; the caller is root.
 #[cfg(target_os = "linux")]
 pub fn chown_tree(path: &std::path::Path, uid: u32, gid: u32) -> std::io::Result<()> {
-    chown_tree_except(path, uid, gid, None)
+    chown_tree_except(path, uid, gid, &[])
 }
 
 #[cfg(target_os = "linux")]
@@ -1965,32 +2385,91 @@ pub(crate) fn mark_checkpoint_backing(file: &std::fs::File) -> std::io::Result<b
     Err(error)
 }
 
+/// Hand `path` and everything under it to `(uid, gid)`, except what is in
+/// `excluded` (and everything below it).
+///
+/// The tree may already belong to the VM's uid (every launch after the
+/// first), whose VMM could be swapping entries for links while root walks it.
+/// So each directory is opened once without following links, and every child
+/// is inspected and chowned relative to that open directory, never by a path
+/// a link could redirect; a directory replaced by a link is not entered.
 #[cfg(target_os = "linux")]
 pub(crate) fn chown_tree_except(
     path: &std::path::Path,
     uid: u32,
     gid: u32,
-    excluded: Option<&std::path::Path>,
+    excluded: &[&std::path::Path],
 ) -> std::io::Result<()> {
-    if excluded == Some(path) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    if excluded.contains(&path) {
         return Ok(());
     }
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path)?;
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+    let parent = path.parent().unwrap_or(std::path::Path::new("/"));
+    let name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    let c = std::ffi::CString::new(parent.as_os_str().as_bytes())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: c is a valid C string; the descriptor is owned below.
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd was just opened and is owned here.
+    let parent_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if name.is_empty() {
+        return chown_children(&parent_fd, parent, uid, gid, excluded);
+    }
+    chown_entry(parent_fd.as_raw_fd(), &name, path, uid, gid, excluded)
+}
+
+/// Chown one entry of the open directory `dir` (named `name`, at `path`), and
+/// everything under it when it is a real directory.
+#[cfg(target_os = "linux")]
+fn chown_entry(
+    dir: std::os::fd::RawFd,
+    name: &std::ffi::OsStr,
+    path: &std::path::Path,
+    uid: u32,
+    gid: u32,
+    excluded: &[&std::path::Path],
+) -> std::io::Result<()> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    if excluded.contains(&path) {
+        return Ok(());
+    }
+    let c = std::ffi::CString::new(name.as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: dir is open, c a valid C string, st a valid out-pointer.
+    if unsafe { libc::fstatat(dir, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let kind = st.st_mode & libc::S_IFMT;
     // Service-owned immutable data may be shared by several restored VMs.
     // Transferring its ownership would let one VM chmod a sibling's backing.
     // Do not key this on link count: cache eviction/publication can change it.
-    if meta.is_file() && meta.uid() == 0 && meta.mode() & 0o7777 == 0o444 {
+    if kind == libc::S_IFREG && st.st_uid == 0 && st.st_mode & 0o7777 == 0o444 {
         let mut marker = [0_u8; 1];
-        // lgetxattr does not follow a substituted symlink. Only explicitly
-        // tagged, root-owned immutable files keep shared ownership; unrelated
-        // read-only files still receive the ordinary per-machine owner.
+        // Read through the open directory, without following a link at the
+        // name. Only explicitly tagged, root-owned immutable files keep
+        // shared ownership; other read-only files get the machine's owner.
+        let anchored = std::ffi::CString::new(
+            [format!("/proc/self/fd/{dir}/").as_bytes(), name.as_bytes()].concat(),
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: valid C strings and buffer.
         let length = unsafe {
             libc::lgetxattr(
-                c.as_ptr(),
+                anchored.as_ptr(),
                 CHECKPOINT_BACKING_XATTR.as_ptr().cast(),
                 marker.as_mut_ptr().cast(),
                 marker.len(),
@@ -2006,14 +2485,55 @@ pub(crate) fn chown_tree_except(
             }
         }
     }
-    if unsafe { libc::lchown(c.as_ptr(), uid, gid) } != 0 {
+    // SAFETY: dir is open and c a valid C string.
+    if unsafe { libc::fchownat(dir, c.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // Recurse into real directories only (not symlinked ones).
-    if meta.file_type().is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            chown_tree_except(&entry?.path(), uid, gid, excluded)?;
+    if kind != libc::S_IFDIR {
+        return Ok(());
+    }
+    // SAFETY: dir is open and c a valid C string.
+    let fd = unsafe {
+        libc::openat(
+            dir,
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        // replaced by a link (or a file) since it was inspected: not entered
+        if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            return Ok(());
         }
+        return Err(error);
+    }
+    // SAFETY: fd was just opened and is owned here.
+    let child = unsafe { OwnedFd::from_raw_fd(fd) };
+    chown_children(&child, path, uid, gid, excluded)
+}
+
+/// Chown every entry of the open directory `dir`, which is at `path`.
+#[cfg(target_os = "linux")]
+fn chown_children(
+    dir: &std::os::fd::OwnedFd,
+    path: &std::path::Path,
+    uid: u32,
+    gid: u32,
+    excluded: &[&std::path::Path],
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // Listed through the open directory itself, not its name.
+    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+        let name = entry?.file_name();
+        chown_entry(
+            dir.as_raw_fd(),
+            &name,
+            &path.join(&name),
+            uid,
+            gid,
+            excluded,
+        )?;
     }
     Ok(())
 }
@@ -2029,7 +2549,7 @@ pub(crate) fn chown_tree_except(
     _: &std::path::Path,
     _: u32,
     _: u32,
-    _: Option<&std::path::Path>,
+    _: &[&std::path::Path],
 ) -> std::io::Result<()> {
     Ok(())
 }
@@ -2560,6 +3080,10 @@ pub fn is_alive(pid: Pid) -> bool {
     if pid <= 0 {
         return false;
     }
+    #[cfg(test)]
+    if fake_held::is_held(pid) {
+        return true;
+    }
     if unsafe { libc::kill(pid, 0) } != 0 {
         // Permission to signal a process is independent of its liveness.
         return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
@@ -2590,8 +3114,7 @@ fn linux_stat_has_exited(stat: &str) -> bool {
 
 /// Check if a process is alive (Windows).
 ///
-/// Opens the process with minimal rights and checks its exit code; a process
-/// that is still running reports `STILL_ACTIVE`. Falls back to `false` if the
+/// Polls the process object with SYNCHRONIZE access. Falls back to `false` if the
 /// handle cannot be opened (process gone or access denied).
 #[cfg(windows)]
 pub fn is_alive(pid: Pid) -> bool {
@@ -2785,6 +3308,10 @@ pub fn process_start_time(pid: Pid) -> Option<u64> {
 /// Get the start time of a process (clock ticks since boot from /proc/pid/stat field 22).
 #[cfg(target_os = "linux")]
 pub fn process_start_time(pid: Pid) -> Option<u64> {
+    #[cfg(test)]
+    if fake_held::is_held(pid) {
+        return Some(fake_held::START_TIME);
+    }
     let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
     // Format: pid (comm) state ppid ... starttime ...
     // comm can contain spaces and parentheses, so find the last ')' first.
@@ -3338,7 +3865,87 @@ fn require_resize_memory_controller(root: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// What the VM slice holds and may hold, read from its cgroup files.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VmSliceMemory {
+    /// `memory.high` (`None` = no limit).
+    high_bytes: Option<u64>,
+    /// `memory.max` (`None` = no limit).
+    max_bytes: Option<u64>,
+    /// `memory.current`, page cache included.
+    current_bytes: u64,
+    /// Page cache the kernel can drop: `file` minus `shmem` from `memory.stat`
+    /// (guest RAM is shmem and counts under `file`).
+    reclaimable_cache_bytes: u64,
+}
+
+/// Host memory still available to VMs once the VM slice's own limit is
+/// counted, in the units `available_bytes` uses (host memory, the reserve the
+/// slice keeps out of reach included), or `None` when the slice has no limit.
+///
+/// The slice is used up to `limit = min(high, max)`; past that the kernel
+/// throttles or reclaims inside VM threads that may hold filesystem locks, and
+/// the node's own API stalls behind them. Page cache counts as free only above
+/// [`crate::systemd_scope::VM_SLICE_RECLAIM_TARGET_PERCENT`] of the limit,
+/// where proactive reclaim keeps it; below that line the kernel still charges it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn vm_slice_available_bytes(total_bytes: u64, slice: &VmSliceMemory) -> Option<u64> {
+    let limit = match (slice.high_bytes, slice.max_bytes) {
+        (Some(high), Some(max)) => high.min(max),
+        (Some(limit), None) | (None, Some(limit)) => limit,
+        (None, None) => return None,
+    };
+    let reclaim_line = (u128::from(limit)
+        * u128::from(crate::systemd_scope::VM_SLICE_RECLAIM_TARGET_PERCENT)
+        / 100) as u64;
+    let without_cache = slice
+        .current_bytes
+        .saturating_sub(slice.reclaimable_cache_bytes);
+    let used = without_cache.max(slice.current_bytes.min(reclaim_line));
+    // Memory outside the slice's hard cap is what the host keeps for itself;
+    // callers subtract their own reserve from the result, so add it back here.
+    let outside_slice = total_bytes.saturating_sub(slice.max_bytes.unwrap_or(limit));
+    Some(limit.saturating_sub(used).saturating_add(outside_slice))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_limit(contents: &str) -> Option<Option<u64>> {
+    match contents.trim() {
+        "max" => Some(None),
+        value => value.parse::<u64>().ok().map(Some),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_memory_stat_field(contents: &str, field: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let (name, value) = line.split_once(' ')?;
+        (name == field).then(|| value.trim().parse::<u64>().ok())?
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_vm_slice_memory() -> Option<VmSliceMemory> {
+    let dir = std::path::Path::new("/sys/fs/cgroup").join(crate::systemd_scope::VM_SLICE);
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let stat = read("memory.stat")?;
+    let file = parse_memory_stat_field(&stat, "file")?;
+    let shmem = parse_memory_stat_field(&stat, "shmem").unwrap_or(0);
+    Some(VmSliceMemory {
+        high_bytes: parse_cgroup_limit(&read("memory.high")?)?,
+        max_bytes: parse_cgroup_limit(&read("memory.max")?)?,
+        current_bytes: read("memory.current")?.trim().parse().ok()?,
+        reclaimable_cache_bytes: file.saturating_sub(shmem),
+    })
+}
+
 /// Report effective host memory available to SmolVM.
+///
+/// On a node that runs VMs in [`crate::systemd_scope::VM_SLICE`], this is also
+/// bounded by that slice's limit: VMs (branch children included) are charged
+/// there, not to this process's cgroup, and host `MemAvailable` counts the
+/// node's own page cache as free while the slice is already at its limit.
 pub fn host_memory_stats() -> Option<HostMemoryStats> {
     #[cfg(target_os = "linux")]
     {
@@ -3348,6 +3955,11 @@ pub fn host_memory_stats() -> Option<HostMemoryStats> {
                 stats.total_bytes = stats.total_bytes.min(limit);
                 stats.available_bytes = stats.available_bytes.min(headroom);
             }
+        }
+        if let Some(available) = read_vm_slice_memory()
+            .and_then(|slice| vm_slice_available_bytes(stats.total_bytes, &slice))
+        {
+            stats.available_bytes = stats.available_bytes.min(available);
         }
         Some(stats)
     }
@@ -3561,6 +4173,152 @@ pub fn kill_verified(pid: Pid, start_time: Option<u64>) -> bool {
     }
 }
 
+/// The user a process named by a file in machine directory `dir` must run as
+/// before this host trusts or signals it, or `None` when there is no such
+/// boundary.
+///
+/// Under per-VM uid isolation a machine's directory belongs to the uid its
+/// VMM drops to, and that VMM can write any pid into the files there (its
+/// `agent.pid`, a RAM guardian's manifest). Root must not signal a process
+/// the machine's own user could not signal itself, so a pid read from such a
+/// file counts only when the process runs entirely as the directory's owner
+/// ([`runs_only_as`]). The directory itself is trusted: its parent is the
+/// host's own `vms` directory, which the machine cannot write, and only root
+/// can change who owns it. A directory this process owns has no boundary.
+pub(crate) fn machine_dir_untrusted_owner(dir: &std::path::Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = std::fs::metadata(dir).ok()?.uid();
+        // SAFETY: geteuid has no preconditions.
+        (owner != unsafe { libc::geteuid() }).then_some(owner)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Whether `pid` runs as `uid` and nothing else: its real, effective, saved
+/// and filesystem uids all `uid`, as the kernel reports them. A process that
+/// is gone, or whose status cannot be read, does not.
+#[cfg(target_os = "linux")]
+pub(crate) fn runs_only_as(pid: Pid, uid: u32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    status_uids_are(&status, uid)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn runs_only_as(pid: Pid, uid: u32) -> bool {
+    // No per-VM uid isolation here: the only boundary left is whether the
+    // process is alive.
+    let _ = uid;
+    pid > 0 && is_alive(pid)
+}
+
+/// Whether a `/proc/<pid>/status` names `uid` as all four of its uids.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn status_uids_are(status: &str, uid: u32) -> bool {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .map(|uids| {
+            let uids: Vec<_> = uids.split_whitespace().collect();
+            uids.len() == 4 && uids.iter().all(|u| u.parse::<u32>().ok() == Some(uid))
+        })
+        .unwrap_or(false)
+}
+
+/// Whether `pid`, read from a file in machine directory `dir`, may be taken
+/// as that machine's own process: when the directory belongs to another user
+/// ([`machine_dir_untrusted_owner`]), only a process running entirely as that
+/// user.
+pub(crate) fn machine_named_pid_trusted(dir: &std::path::Path, pid: Pid) -> bool {
+    match machine_dir_untrusted_owner(dir) {
+        Some(owner) => runs_only_as(pid, owner),
+        None => true,
+    }
+}
+
+/// The pid and start time a machine's pid file (`agent.pid`: a pid line, then
+/// optionally its start time) names, when it may be taken as the machine's
+/// own process. The file is in the machine's directory, which the machine's
+/// user may rewrite under per-VM uid isolation: it is read without following
+/// a link, and a live pid in it counts only when that process runs as the
+/// machine's own user ([`machine_named_pid_trusted`]), so whatever else it
+/// names is never taken for the VM, and never signalled.
+pub fn read_machine_pid_file(path: &std::path::Path) -> Option<(Pid, Option<u64>)> {
+    let content = crate::nofollow::read_file(path, 256).ok()?;
+    let content = String::from_utf8_lossy(&content);
+    let mut lines = content.lines();
+    let pid = lines.next()?.trim().parse::<Pid>().ok()?;
+    let start_time = lines.next().and_then(|s| s.trim().parse::<u64>().ok());
+    if let Some(dir) = path.parent() {
+        if is_alive(pid) && !machine_named_pid_trusted(dir, pid) {
+            tracing::warn!(
+                pid,
+                path = %path.display(),
+                "ignoring a pid file naming a process that does not run as the machine's own user"
+            );
+            return None;
+        }
+    }
+    Some((pid, start_time))
+}
+
+/// SIGKILL `pid`, named by a file in machine directory `dir`, only if it is
+/// still the process started at `start_time` and the machine's own
+/// ([`machine_named_pid_trusted`]). On Linux the process is pinned by a pidfd
+/// across the checks and the signal, so a pid reused in between is never
+/// signalled. Returns whether the signal was sent.
+#[cfg(target_os = "linux")]
+pub(crate) fn kill_machine_named_pid(dir: &std::path::Path, pid: Pid, start_time: u64) -> bool {
+    let owner = machine_dir_untrusted_owner(dir);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        if pid <= 0 {
+            return false;
+        }
+        // SAFETY: pidfd_open takes a pid and a flags word and returns a new fd.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: a non-negative return is a fresh fd this function owns.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let send = |signal: libc::c_int| {
+            // SAFETY: a live pidfd, a signal number, no siginfo and no flags.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    signal,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0u32,
+                )
+            };
+            rc == 0
+        };
+        let identified = process_start_time(pid)
+            .is_some_and(|actual| start_time_matches(actual, start_time))
+            && owner.is_none_or(|owner| runs_only_as(pid, owner));
+        // Still alive after the checks: the pid named the pinned process
+        // throughout, since a pid is not reused while its process exists.
+        identified && send(0) && send(libc::SIGKILL)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        owner.is_none_or(|owner| runs_only_as(pid, owner)) && kill_verified(pid, Some(start_time))
+    }
+}
+
 /// Identity fallback for our own VM subprocess when start-time can't be verified.
 ///
 /// A live VM is `smolvm-bin _boot-vm <this-vm>/boot-config.json`; that config
@@ -3729,6 +4487,192 @@ pub const VM_SIGTERM_TIMEOUT: Duration = Duration::from_secs(3);
 /// down VM resources. This timeout must be long enough for that cleanup.
 pub const VM_SIGKILL_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// A process that is still present after SIGKILL was delivered to it.
+///
+/// SIGKILL cannot be blocked or handled, so the only way to outlive it is a
+/// thread that is inside a kernel call the kernel will not interrupt (for
+/// example an `open()` of a device whose driver is not responding). Such a
+/// thread keeps the process entry, its open files and its listening ports
+/// until the call returns or the host reboots; no signal changes that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldProcess {
+    /// The process (thread group) id.
+    pub pid: Pid,
+    /// The threads that have not exited, with their scheduler state letter
+    /// from `/proc` (`D` is uninterruptible sleep).
+    pub blocked_threads: Vec<(Pid, char)>,
+}
+
+impl HeldProcess {
+    /// One sentence for the user: which PID was left behind and why.
+    pub fn explain(&self) -> String {
+        let threads = match self.blocked_threads.as_slice() {
+            [] => "a thread of it is".to_string(),
+            [(tid, state)] => format!("its thread {tid} (state {state}) is"),
+            many => format!(
+                "its threads {} are",
+                many.iter()
+                    .map(|(tid, state)| format!("{tid} (state {state})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        format!(
+            "process {} is still present after SIGKILL: {threads} blocked inside the \
+             kernel and cannot be killed. The kernel is holding it; it goes away when \
+             that kernel call returns or when the host is rebooted",
+            self.pid
+        )
+    }
+}
+
+impl HeldProcess {
+    /// Why a machine whose previous process is held cannot be started. Every
+    /// start path (CLI, API server, embedded runtime) refuses with this text.
+    pub fn start_refusal(&self) -> String {
+        format!(
+            "the previous run of this machine was stopped, but {}; refusing a second \
+             launch on its disks until then (delete the machine with --force to remove it)",
+            self.explain()
+        )
+    }
+}
+
+/// How [`stop_vm_process_bounded`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmStop {
+    /// The process exited with this code.
+    Exited(i32),
+    /// SIGKILL was delivered and the kernel has not let the process go.
+    Held(HeldProcess),
+}
+
+/// The process operations a VM stop needs. A trait so a test can stand in a
+/// process that survives SIGKILL, which cannot be produced on demand.
+pub(crate) trait ProcessControl {
+    fn is_alive(&self, pid: Pid) -> bool;
+    fn try_wait(&self, pid: Pid) -> Option<i32>;
+    fn terminate(&self, pid: Pid) -> bool;
+    fn kill(&self, pid: Pid) -> bool;
+    fn poll_for_exit(&self, pid: Pid, timeout: Duration) -> Option<i32>;
+    fn held_after_kill(&self, pid: Pid) -> Option<HeldProcess>;
+}
+
+/// The host's real processes.
+pub(crate) struct HostProcesses;
+
+impl ProcessControl for HostProcesses {
+    fn is_alive(&self, pid: Pid) -> bool {
+        is_alive(pid)
+    }
+    fn try_wait(&self, pid: Pid) -> Option<i32> {
+        try_wait(pid)
+    }
+    fn terminate(&self, pid: Pid) -> bool {
+        terminate(pid)
+    }
+    fn kill(&self, pid: Pid) -> bool {
+        kill(pid)
+    }
+    fn poll_for_exit(&self, pid: Pid, timeout: Duration) -> Option<i32> {
+        poll_for_exit(pid, timeout)
+    }
+    fn held_after_kill(&self, pid: Pid) -> Option<HeldProcess> {
+        held_after_kill(pid)
+    }
+}
+
+/// Whether `pid` has been killed and is still present: SIGKILL is pending on
+/// one of its threads, or its main thread has exited while others remain.
+///
+/// Right after a kill this is briefly true for any process, so callers ask
+/// only once the wait for SIGKILL to take effect has run out, or to explain
+/// a process they already found alive.
+#[cfg(target_os = "linux")]
+pub fn held_after_kill(pid: Pid) -> Option<HeldProcess> {
+    if pid <= 0 || !is_alive(pid) {
+        return None;
+    }
+    #[cfg(test)]
+    if fake_held::is_held(pid) {
+        return Some(fake_held::held(pid));
+    }
+    let leader_stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let leader_exited = matches!(linux_stat_state(&leader_stat), Some('Z' | 'X' | 'x'));
+    let mut kill_pending = false;
+    let mut blocked_threads = Vec::new();
+    for entry in std::fs::read_dir(format!("/proc/{pid}/task"))
+        .ok()?
+        .flatten()
+    {
+        let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<Pid>().ok())
+        else {
+            continue;
+        };
+        let Some(state) = std::fs::read_to_string(entry.path().join("stat"))
+            .ok()
+            .as_deref()
+            .and_then(linux_stat_state)
+        else {
+            continue;
+        };
+        if matches!(state, 'Z' | 'X' | 'x') {
+            continue;
+        }
+        blocked_threads.push((tid, state));
+        if std::fs::read_to_string(entry.path().join("status"))
+            .is_ok_and(|status| linux_status_sigkill_pending(&status))
+        {
+            kill_pending = true;
+        }
+    }
+    blocked_threads.sort_unstable();
+    ((leader_exited && !blocked_threads.is_empty()) || kill_pending).then_some(HeldProcess {
+        pid,
+        blocked_threads,
+    })
+}
+
+/// Only Linux exposes what is needed to tell a held process from a slow exit.
+#[cfg(not(target_os = "linux"))]
+pub fn held_after_kill(_pid: Pid) -> Option<HeldProcess> {
+    None
+}
+
+/// The scheduler state letter from a `/proc/<pid>/stat` line.
+#[cfg(target_os = "linux")]
+fn linux_stat_state(stat: &str) -> Option<char> {
+    let (_, fields) = stat.rsplit_once(") ")?;
+    fields.split_ascii_whitespace().next()?.chars().next()
+}
+
+/// Whether a `/proc/<pid>/task/<tid>/status` text shows SIGKILL pending on
+/// the thread (`SigPnd`) or on its process (`ShdPnd`).
+#[cfg(target_os = "linux")]
+fn linux_status_sigkill_pending(status: &str) -> bool {
+    const SIGKILL_BIT: u64 = 1 << (libc::SIGKILL - 1);
+    status.lines().any(|line| {
+        line.strip_prefix("SigPnd:")
+            .or_else(|| line.strip_prefix("ShdPnd:"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .is_some_and(|mask| mask & SIGKILL_BIT != 0)
+    })
+}
+
+/// Whether `pid` can still run guest or VMM code: it is alive and has not
+/// been left behind by a SIGKILL the kernel has yet to finish.
+///
+/// Use after a stop instead of [`is_alive`] where the question is "may its
+/// files be removed and its record marked stopped". A held process executes
+/// nothing more: every thread that could still run has exited, and a blocked
+/// thread dies as soon as its kernel call returns.
+pub fn can_still_run(pid: Pid) -> bool {
+    is_alive(pid) && held_after_kill(pid).is_none()
+}
+
 /// Stop a VM process with Hypervisor-aware timeouts.
 ///
 /// Two-phase shutdown:
@@ -3737,25 +4681,134 @@ pub const VM_SIGKILL_TIMEOUT: Duration = Duration::from_secs(3);
 ///
 /// Callers must verify process identity BEFORE calling this function.
 ///
-/// Returns `Ok(exit_code)` if the process exited, `Err` if still alive.
+/// Returns `Ok(exit_code)` if the process exited, `Err` if still alive. A
+/// process the kernel is holding after SIGKILL is an `Err` whose text says
+/// so; callers that can finish their work without the exit use
+/// [`stop_vm_process_bounded`].
 pub fn stop_vm_process(
     pid: Pid,
     sigterm_timeout: Duration,
     sigkill_timeout: Duration,
 ) -> Result<i32> {
-    if !is_alive(pid) {
-        return Ok(try_wait(pid).unwrap_or(UNKNOWN_EXIT_CODE));
+    match stop_vm_process_bounded(pid, sigterm_timeout, sigkill_timeout)? {
+        VmStop::Exited(code) => Ok(code),
+        VmStop::Held(held) => Err(Error::agent("stop vm process", held.explain())),
+    }
+}
+
+/// [`stop_vm_process`], reporting a process the kernel is holding after
+/// SIGKILL as [`VmStop::Held`] instead of an error.
+///
+/// Either way the call returns within the two timeouts. A held process runs
+/// no more code, so a stop or delete can complete around it: the caller
+/// marks the machine stopped, tells the user which PID was left behind, and
+/// does not wait for an exit that may only come with a reboot.
+pub fn stop_vm_process_bounded(
+    pid: Pid,
+    sigterm_timeout: Duration,
+    sigkill_timeout: Duration,
+) -> Result<VmStop> {
+    #[cfg(all(test, target_os = "linux"))]
+    if fake_held::is_held(pid) {
+        return Ok(VmStop::Held(fake_held::held(pid)));
+    }
+    stop_vm_process_with(&HostProcesses, pid, sigterm_timeout, sigkill_timeout)
+}
+
+/// A stand-in for a process the kernel is holding after SIGKILL, for tests of
+/// the code that stops, deletes and restarts machines. Such a process cannot
+/// be produced on demand, so a test registers a PID here and the liveness,
+/// start-time, held-state and stop functions above answer for it as they
+/// would for the real thing. The PIDs are above the kernel's largest
+/// possible PID, so no real process is ever looked at or signalled.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod fake_held {
+    use super::{HeldProcess, Pid};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Mutex;
+
+    /// The start time every fake process reports.
+    pub(crate) const START_TIME: u64 = 424_242;
+
+    /// Linux caps PIDs at 4194304.
+    static NEXT_PID: AtomicI32 = AtomicI32::new(5_000_000);
+    static HELD: Mutex<BTreeSet<Pid>> = Mutex::new(BTreeSet::new());
+
+    /// A fake held process. Dropping it, or calling [`FakeHeld::disappear`],
+    /// is the host reboot: the process is gone.
+    pub(crate) struct FakeHeld {
+        pub(crate) pid: Pid,
+    }
+
+    impl FakeHeld {
+        /// The process goes away, as it does when the host reboots.
+        pub(crate) fn disappear(&self) {
+            HELD.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.pid);
+        }
+    }
+
+    impl Drop for FakeHeld {
+        fn drop(&mut self) {
+            self.disappear();
+        }
+    }
+
+    /// Register a new fake held process with a PID of its own.
+    pub(crate) fn hold() -> FakeHeld {
+        let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).insert(pid);
+        FakeHeld { pid }
+    }
+
+    pub(crate) fn is_held(pid: Pid) -> bool {
+        HELD.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid)
+    }
+
+    pub(crate) fn held(pid: Pid) -> HeldProcess {
+        HeldProcess {
+            pid,
+            blocked_threads: vec![(pid + 1_000_000, 'D')],
+        }
+    }
+}
+
+pub(crate) fn stop_vm_process_with(
+    processes: &dyn ProcessControl,
+    pid: Pid,
+    sigterm_timeout: Duration,
+    sigkill_timeout: Duration,
+) -> Result<VmStop> {
+    if !processes.is_alive(pid) {
+        return Ok(VmStop::Exited(
+            processes.try_wait(pid).unwrap_or(UNKNOWN_EXIT_CODE),
+        ));
+    }
+    // Already killed, by an earlier stop or by its own exit: another signal
+    // changes nothing. Give the exit the SIGKILL wait to finish, since a
+    // process that is exiting normally looks the same for a moment.
+    if processes.held_after_kill(pid).is_some() {
+        if let Some(code) = processes.poll_for_exit(pid, sigkill_timeout) {
+            return Ok(VmStop::Exited(code));
+        }
+        if let Some(held) = processes.held_after_kill(pid) {
+            return Ok(VmStop::Held(held));
+        }
     }
 
     // Phase 1: SIGTERM + poll
-    if !terminate(pid) {
+    if !processes.terminate(pid) {
         // A failed signal is not evidence of exit: EPERM leaves the VMM alive.
         // Only return success when the child has exited or the PID is gone.
-        if let Some(code) = try_wait(pid) {
-            return Ok(code);
+        if let Some(code) = processes.try_wait(pid) {
+            return Ok(VmStop::Exited(code));
         }
-        if !is_alive(pid) {
-            return Ok(UNKNOWN_EXIT_CODE);
+        if !processes.is_alive(pid) {
+            return Ok(VmStop::Exited(UNKNOWN_EXIT_CODE));
         }
         return Err(Error::agent(
             "stop vm process",
@@ -3763,16 +4816,22 @@ pub fn stop_vm_process(
         ));
     }
 
-    if let Some(code) = poll_for_exit(pid, sigterm_timeout) {
-        return Ok(code);
+    if let Some(code) = processes.poll_for_exit(pid, sigterm_timeout) {
+        return Ok(VmStop::Exited(code));
     }
 
     // Phase 2: SIGKILL + poll
     tracing::debug!(pid, "SIGTERM timeout, sending SIGKILL");
-    kill(pid);
+    processes.kill(pid);
 
-    if let Some(code) = poll_for_exit(pid, sigkill_timeout) {
-        return Ok(code);
+    if let Some(code) = processes.poll_for_exit(pid, sigkill_timeout) {
+        return Ok(VmStop::Exited(code));
+    }
+
+    // SIGKILL was delivered and the wait for it ran out. What is left is
+    // inside the kernel; more waiting or more signals do not help.
+    if let Some(held) = processes.held_after_kill(pid) {
+        return Ok(VmStop::Held(held));
     }
 
     Err(Error::agent(
@@ -3910,6 +4969,11 @@ fn wait_for_exit_event(_pid: Pid, _timeout: Duration) -> ExitEvent {
 /// seen when it happens. Elsewhere it polls, aggressively at first and then
 /// backing off.
 pub(crate) fn poll_for_exit(pid: Pid, timeout: Duration) -> Option<i32> {
+    #[cfg(all(test, target_os = "linux"))]
+    if fake_held::is_held(pid) {
+        let _ = timeout;
+        return None;
+    }
     if let Some(code) = try_wait(pid) {
         return Some(code);
     }
@@ -4098,17 +5162,44 @@ pub fn detach_stdio() {
 #[cfg(not(unix))]
 pub fn detach_stdio() {}
 
-/// Redirect stdin/stdout to `/dev/null` and stderr to a log file.
+/// Open the log at `path` to append to, creating it when missing. A machine's
+/// log sits in its directory, which its VMM owns once it has run, and this
+/// process may be root: never append through a link at the name, nor to a
+/// file with another name, nor block on a FIFO.
+#[cfg(unix)]
+pub(crate) fn open_append_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular log file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_append_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
+/// Redirect stdin/stdout to `/dev/null` and stderr to a log file
+/// ([`open_append_log`]).
 ///
 /// This keeps background children detached from the user's terminal while
 /// preserving boot-time diagnostics for later inspection.
 #[cfg(unix)]
 pub fn detach_stdio_to_stderr_file(path: &std::path::Path) -> std::io::Result<()> {
-    let stderr_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    let stderr_fd = stderr_file.into_raw_fd();
+    let stderr_fd = open_append_log(path)?.into_raw_fd();
 
     unsafe {
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
@@ -4177,7 +5268,7 @@ pub fn exit_when_parent_is_not(parent: Pid) {
 /// writes reach disk. `before_exit` must bound its own time.
 #[cfg(unix)]
 pub fn exit_when_parent_is_not_with(parent: Pid, before_exit: impl FnOnce() + Send + 'static) {
-    let _ = std::thread::Builder::new()
+    let watch = std::thread::Builder::new()
         .name("parent-death-watch".into())
         .spawn(move || {
             while unsafe { libc::getppid() } == parent {
@@ -4186,6 +5277,10 @@ pub fn exit_when_parent_is_not_with(parent: Pid, before_exit: impl FnOnce() + Se
             before_exit();
             exit_child(0);
         });
+    if let Err(e) = watch {
+        // without the watch this process outlives its parent: say so
+        eprintln!("smolvm: could not watch for the parent process to exit: {e}");
+    }
 }
 
 /// Exit the current process immediately without cleanup.
@@ -4229,9 +5324,15 @@ pub struct ChildProcess {
 impl ChildProcess {
     /// Create a new child process handle, capturing start time immediately.
     pub fn new(pid: Pid) -> Self {
+        Self::from_identity(pid, process_start_time(pid))
+    }
+
+    /// Reattach using the identity already verified by the caller; resampling
+    /// here could silently bind this handle to a recycled PID.
+    pub(crate) fn from_identity(pid: Pid, start_time: Option<u64>) -> Self {
         Self {
             pid,
-            start_time: process_start_time(pid),
+            start_time,
             exit_code: None,
         }
     }
@@ -4324,6 +5425,11 @@ impl SigintGuard {
     /// Install a SIGINT handler that will SIGTERM+SIGKILL the given PID.
     #[cfg(unix)]
     pub fn new(pid: Pid) -> Self {
+        // The SSH proxy owns the boot process from spawn through the durable
+        // Running commit. Killing it here could undo a committed resume.
+        if crate::ssh::ownership::managed() {
+            return Self(());
+        }
         SIGINT_CHILD_PID.store(pid, Ordering::SeqCst);
         unsafe {
             libc::signal(
@@ -4396,6 +5502,128 @@ const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
 
 #[cfg(test)]
 mod tests {
+    /// A process counts as a machine's only when all four of its uids are
+    /// the machine's.
+    #[test]
+    fn a_status_names_one_uid_only_when_all_four_are_it() {
+        let status = |uids: &str| format!("Name:\tsleep\nUid:\t{uids}\nGid:\t0\t0\t0\t0\n");
+        assert!(super::status_uids_are(
+            &status("2000000\t2000000\t2000000\t2000000"),
+            2_000_000
+        ));
+        assert!(!super::status_uids_are(&status("0\t0\t0\t0"), 2_000_000));
+        assert!(!super::status_uids_are(
+            &status("2000000\t0\t2000000\t2000000"),
+            2_000_000
+        ));
+        assert!(!super::status_uids_are(
+            &status("2000000\t2000000\t0\t2000000"),
+            2_000_000
+        ));
+        assert!(!super::status_uids_are("Name:\tx\n", 2_000_000));
+    }
+
+    /// A pid file is never read through a link, and a pid named in a
+    /// directory another user owns must run as that user to count; this
+    /// test's own directory has no such boundary.
+    #[cfg(unix)]
+    #[test]
+    fn pid_files_are_read_without_links_and_named_pids_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id() as super::Pid;
+        let start = super::process_start_time(me).unwrap();
+        std::fs::write(dir.path().join("agent.pid"), format!("{me}\n{start}\n")).unwrap();
+        assert_eq!(
+            super::read_machine_pid_file(&dir.path().join("agent.pid")),
+            Some((me, Some(start)))
+        );
+        std::fs::write(dir.path().join("elsewhere"), format!("{me}\n{start}\n")).unwrap();
+        std::fs::remove_file(dir.path().join("agent.pid")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("agent.pid"))
+            .unwrap();
+        assert_eq!(
+            super::read_machine_pid_file(&dir.path().join("agent.pid")),
+            None
+        );
+
+        assert_eq!(super::machine_dir_untrusted_owner(dir.path()), None);
+        assert!(super::machine_named_pid_trusted(dir.path(), me));
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            assert!(super::runs_only_as(me, uid));
+            assert!(!super::runs_only_as(me, uid + 1));
+            assert!(!super::runs_only_as(i32::MAX, uid));
+        }
+    }
+
+    /// A pid named by a machine's file is signalled only when it is still the
+    /// process started then: another start time leaves it alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_machine_named_pid_with_another_start_time_is_not_signalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as super::Pid;
+        let start = super::process_start_time(pid).unwrap();
+        assert!(!super::kill_machine_named_pid(dir.path(), pid, start + 1));
+        assert!(super::is_alive(pid));
+        assert!(super::kill_machine_named_pid(dir.path(), pid, start));
+        let status = child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    /// A VMM recorded at its launch holds its uid against sweeps while it
+    /// runs; a record of a process gone is dropped, and a sweep that finds a
+    /// live record or a shared machine sweeps nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_recorded_launch_holds_its_uid_against_sweeps() {
+        let registry = tempfile::tempdir().unwrap();
+        let uid = 2_000_123;
+        assert!(!super::vm_uid_has_recorded_vmm(registry.path(), uid));
+        let guard = super::begin_vm_uid_launch(registry.path(), uid).unwrap();
+        super::record_vm_uid_launch(registry.path(), uid, std::process::id() as super::Pid);
+        drop(guard);
+        assert!(super::vm_uid_has_recorded_vmm(registry.path(), uid));
+        assert!(!super::sweep_vm_uid(registry.path(), uid, || false).unwrap());
+        let dir = registry.path().join("vmms").join(uid.to_string());
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        std::fs::write(dir.join(format!("{}-1", i32::MAX)), b"").unwrap();
+        assert!(!super::vm_uid_has_recorded_vmm(registry.path(), uid));
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "a dead record is dropped"
+        );
+        assert!(
+            !super::sweep_vm_uid(registry.path(), uid, || true).unwrap(),
+            "shared"
+        );
+    }
+
+    /// Only uids in the per-VM range are ever swept, and only by root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_per_vm_uids_are_swept() {
+        assert!(super::is_vm_uid(2_000_000));
+        assert!(!super::is_vm_uid(0));
+        assert!(!super::is_vm_uid(1000));
+        assert!(super::kill_all_as_vm_uid(0).is_err());
+        assert!(super::kill_all_as_vm_uid(1000).is_err());
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(super::kill_all_as_vm_uid(2_000_000).is_err(), "root only");
+        }
+    }
+
     #[test]
     fn cpu_max_quota_scales_to_the_period_with_the_kernel_floor() {
         // 200 millicpus = 0.2 CPU = 20 ms per 100 ms period.
@@ -4446,6 +5674,21 @@ mod tests {
         event.flags = 0;
         event.fflags = 0;
         assert!(!super::mac_process_exit_event(&event));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_exited_process_can_return_still_active_as_its_exit_code() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 259"])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as Pid;
+        // Retain Child's handle so Windows keeps the process object available.
+        assert_eq!(child.wait().unwrap().code(), Some(259));
+        assert!(!is_alive(pid));
+        assert_eq!(try_wait(pid), Some(259));
+        assert_eq!(wait(pid), 259);
     }
 
     #[cfg(unix)]
@@ -4504,25 +5747,47 @@ mod tests {
         ));
     }
 
-    /// A forked child that watches for a parent it doesn't have exits at once
-    /// (its parent is gone, as far as it can tell); one watching its real
-    /// parent keeps running (#1193).
+    /// The process [`a_child_exits_when_its_parent_is_gone`] starts: it watches
+    /// the pid in `SMOLVM_TEST_WATCH_PARENT`, then runs to its own end. Only
+    /// meaningful as that test's child.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "a child process of a_child_exits_when_its_parent_is_gone"]
+    fn parent_watch_child() {
+        let Some(watched) = std::env::var("SMOLVM_TEST_WATCH_PARENT")
+            .ok()
+            .and_then(|pid| pid.parse::<Pid>().ok())
+        else {
+            return;
+        };
+        exit_when_parent_is_not(watched);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        exit_child(3);
+    }
+
+    /// A child that watches for a parent it doesn't have exits at once (its
+    /// parent is gone, as far as it can tell); one watching its real parent
+    /// keeps running (#1193). The child is a fresh process, as `_boot-vm` is:
+    /// forked from the test harness, which runs many threads, its watch thread
+    /// can fail to start, and production never forks such a process on macOS.
     #[cfg(unix)]
     #[test]
     fn a_child_exits_when_its_parent_is_gone() {
         let run_child = |watched: Pid| -> (i32, std::time::Duration) {
             let started = std::time::Instant::now();
-            let pid = unsafe { libc::fork() };
-            assert!(pid >= 0);
-            if pid == 0 {
-                exit_when_parent_is_not(watched);
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                exit_child(3);
-            }
-            let mut status = 0;
-            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-            assert!(libc::WIFEXITED(status));
-            (libc::WEXITSTATUS(status), started.elapsed())
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::tests::parent_watch_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("SMOLVM_TEST_WATCH_PARENT", watched.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            (status.code().expect("the child exits"), started.elapsed())
         };
         let me = std::process::id() as Pid;
         let (code, elapsed) = run_child(me.wrapping_add(1_000_000));
@@ -4536,6 +5801,57 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_uid_a_process_still_runs_as_is_not_handed_out() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = root.path().join("smolvm").join("uids");
+        let key_dir = root.path().join("smolvm").join("vms").join("aaaa");
+        std::fs::create_dir_all(&key_dir).unwrap();
+        let busy = |uid: u32| Ok(uid == VM_UID_BASE);
+        let uid = allocate_vm_uid_unless(&registry, &key_dir, "aaaa", busy).unwrap();
+        assert_eq!(uid, VM_UID_BASE + 1);
+        // a probe that cannot answer refuses the allocation
+        let other = root.path().join("smolvm").join("vms").join("bbbb");
+        std::fs::create_dir_all(&other).unwrap();
+        let unanswered = |_: u32| Err(std::io::Error::other("probe failed"));
+        assert!(allocate_vm_uid_unless(&registry, &other, "bbbb", unanswered).is_err());
+        // the kernel probe sees this process's own uid and not an unused one
+        assert!(uid_has_processes(unsafe { libc::getuid() }).unwrap());
+        assert!(!uid_has_processes(VM_UID_BASE + VM_UID_SPAN - 1).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root to change ownership"]
+    fn the_chown_walk_never_reaches_through_a_link() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("vm");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::write(tree.join("sub/disk"), b"d").unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), b"s").unwrap();
+        std::os::unix::fs::symlink(&outside, tree.join("escape")).unwrap();
+        std::fs::write(tree.join("kept"), b"k").unwrap();
+
+        chown_tree_except(&tree, 2_000_000, 2_000_000, &[&tree.join("kept")]).unwrap();
+        assert_eq!(
+            std::fs::metadata(tree.join("sub/disk")).unwrap().uid(),
+            2_000_000
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(tree.join("escape"))
+                .unwrap()
+                .uid(),
+            2_000_000
+        );
+        assert_eq!(std::fs::metadata(&outside).unwrap().uid(), 0);
+        assert_eq!(std::fs::metadata(outside.join("secret")).unwrap().uid(), 0);
+        assert_eq!(std::fs::metadata(tree.join("kept")).unwrap().uid(), 0);
+    }
 
     #[test]
     fn cuda_fork_pool_vcpus_preserve_reliable_guest_topology() {
@@ -4966,7 +6282,7 @@ mod tests {
         }
         let directory = tempfile::tempdir().unwrap();
         let ready = directory.path().join("ready");
-        let fixture = Fixture(
+        let mut fixture = Fixture(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -4999,8 +6315,10 @@ mod tests {
             "stop must wait for workers, not just the leader"
         );
         assert!(try_wait(pid).is_none());
-        drop(fixture);
-        assert!(std::net::TcpListener::bind(address).is_ok());
+        // Closing stdin lets the worker exit. Rebinding the freed port here
+        // would race other tests that bind ephemeral ports in parallel.
+        drop(fixture.0.stdin.take());
+        assert!(fixture.0.wait().unwrap().success());
     }
 
     #[cfg(target_os = "linux")]
@@ -5250,6 +6568,87 @@ mod tests {
         }
     }
 
+    /// The mount watcher's recovery runs SQLite inside the confined VMM, and a
+    /// release built against glibc 2.31 reaches the legacy x86_64 stat and lstat
+    /// syscalls through it. Direct syscalls, so the check holds whatever libc
+    /// the test itself was linked against.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn seccomp_allows_legacy_stat_and_lstat() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = std::ffi::CString::new(temp.path().as_os_str().as_bytes()).expect("cstring");
+        let program = build_seccomp_program(true, false).expect("build seccomp program");
+
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                if seccompiler::apply_filter(&program).is_err() {
+                    libc::_exit(2);
+                }
+                let mut stat: libc::stat = std::mem::zeroed();
+                if libc::syscall(libc::SYS_stat, path.as_ptr(), &mut stat) != 0 {
+                    libc::_exit(3);
+                }
+                if libc::syscall(libc::SYS_lstat, path.as_ptr(), &mut stat) != 0 {
+                    libc::_exit(4);
+                }
+                libc::_exit(0);
+            }
+            let mut status: libc::c_int = 0;
+            libc::waitpid(pid, &mut status, 0);
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "legacy stat and lstat should survive seccomp, status={status:#x}"
+            );
+        }
+    }
+
+    /// The VMM creates a symlink for a guest through the legacy x86_64
+    /// `symlink` syscall (88) on a release built against an older glibc, not
+    /// only through `symlinkat`. Missing from the filter, it killed every
+    /// machine start under `enforce`. Performs a REAL symlink through the
+    /// filter: the child must survive AND the link must exist afterwards.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn seccomp_allows_legacy_symlink() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let link = dir.path().join("link");
+        let target_c = std::ffi::CString::new("target").expect("cstring");
+        let link_c = std::ffi::CString::new(link.as_os_str().as_bytes()).expect("cstring");
+        let program = build_seccomp_program(true, false).expect("build seccomp program");
+
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                if seccompiler::apply_filter(&program).is_err() {
+                    libc::_exit(2);
+                }
+                let rc = libc::syscall(libc::SYS_symlink, target_c.as_ptr(), link_c.as_ptr());
+                libc::_exit(if rc == 0 { 0 } else { 3 });
+            }
+            let mut status: libc::c_int = 0;
+            libc::waitpid(pid, &mut status, 0);
+            assert!(
+                !(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS),
+                "legacy symlink must not be killed by the filter"
+            );
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "legacy symlink should succeed under the filter, status={status:#x}"
+            );
+        }
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "the symlink should actually have been created"
+        );
+    }
+
     /// arm64's rename path. glibc implements rename(2) as `renameat` there, and
     /// the VMM renames files whenever a guest does through virtiofs, so a missing
     /// entry killed ARM VMs under `enforce`. Performs a REAL rename through the
@@ -5296,6 +6695,62 @@ mod tests {
             to.exists() && !from.exists(),
             "the rename should actually have happened"
         );
+    }
+
+    /// Every legacy x86_64 path call whose `*at` form the filter allows must be
+    /// allowed too: glibc's plain functions issue the legacy call there, and a
+    /// missing one killed every boot of 1.38.3 under `enforce` (`symlink`,
+    /// smolvm#2550). Performs each call for REAL through the filter: the child
+    /// must survive and every call must succeed.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn seccomp_allows_legacy_twins_of_allowed_at_calls_on_x86_64() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let c = |name: &str| {
+            std::ffi::CString::new(dir.path().join(name).as_os_str().as_encoded_bytes()).unwrap()
+        };
+        std::fs::write(dir.path().join("file"), b"x").expect("seed file");
+        let (file, sym, hard, sub, node) = (c("file"), c("sym"), c("hard"), c("sub"), c("node"));
+        let program = build_seccomp_program(true, false).expect("build seccomp program");
+        unsafe {
+            let (uid, gid) = (libc::getuid(), libc::getgid());
+            let pid = libc::fork();
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                if seccompiler::apply_filter(&program).is_err() {
+                    libc::_exit(2);
+                }
+                let calls: [libc::c_long; 6] = [
+                    libc::syscall(libc::SYS_symlink, file.as_ptr(), sym.as_ptr()),
+                    libc::syscall(libc::SYS_link, file.as_ptr(), hard.as_ptr()),
+                    libc::syscall(libc::SYS_mkdir, sub.as_ptr(), 0o700),
+                    libc::syscall(libc::SYS_rmdir, sub.as_ptr()),
+                    libc::syscall(libc::SYS_mknod, node.as_ptr(), libc::S_IFREG | 0o600, 0),
+                    libc::syscall(libc::SYS_chown, file.as_ptr(), uid, gid)
+                        | libc::syscall(libc::SYS_lchown, sym.as_ptr(), uid, gid),
+                ];
+                for (i, rc) in calls.iter().enumerate() {
+                    if *rc != 0 {
+                        libc::_exit(10 + i as i32);
+                    }
+                }
+                libc::_exit(0);
+            }
+            let mut status: libc::c_int = 0;
+            libc::waitpid(pid, &mut status, 0);
+            assert!(
+                !(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS),
+                "a legacy path call was killed by the filter, status={status:#x}"
+            );
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "every legacy path call should succeed under the filter, status={status:#x}"
+            );
+        }
+        assert!(dir.path().join("sym").is_symlink());
+        assert!(dir.path().join("hard").exists());
+        assert!(!dir.path().join("sub").exists());
+        assert!(dir.path().join("node").exists());
     }
 
     /// The converse of the test above: a syscall the VMM legitimately issues must
@@ -5959,6 +7414,77 @@ mod tests {
         assert_eq!(stats.available_bytes, 4_096_000 * 1024);
     }
 
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn slice(high: Option<u64>, max: Option<u64>, current: u64, cache: u64) -> VmSliceMemory {
+        VmSliceMemory {
+            high_bytes: high.map(|g| g * GIB),
+            max_bytes: max.map(|g| g * GIB),
+            current_bytes: current * GIB,
+            reclaimable_cache_bytes: cache * GIB,
+        }
+    }
+
+    #[test]
+    fn vm_slice_without_a_limit_does_not_bound_available_memory() {
+        assert_eq!(
+            vm_slice_available_bytes(755 * GIB, &slice(None, None, 700, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn vm_slice_at_its_throttle_has_no_headroom_however_much_the_host_caches() {
+        // x86-xfs-worker-0 on 2026-11-12: high 702 GiB, max 710 GiB on a 755 GiB
+        // host, the slice at its throttle while MemAvailable still looked large.
+        let available = vm_slice_available_bytes(755 * GIB, &slice(Some(702), Some(710), 702, 0));
+        assert_eq!(
+            available,
+            Some(45 * GIB),
+            "only the host's own reserve is left"
+        );
+    }
+
+    #[test]
+    fn vm_slice_page_cache_counts_as_free_only_above_the_reclaim_line() {
+        let limit = 700;
+        let line = limit * crate::systemd_scope::VM_SLICE_RECLAIM_TARGET_PERCENT / 100;
+        // 680 GiB used, 300 GiB of it cache: the cache above the line is free,
+        // the cache below it is not.
+        let available =
+            vm_slice_available_bytes(limit * GIB, &slice(None, Some(limit), 680, 300)).unwrap();
+        assert_eq!(available, (limit - line) * GIB);
+        // Mostly guest RAM: what is not cache counts in full.
+        let available =
+            vm_slice_available_bytes(limit * GIB, &slice(None, Some(limit), 680, 10)).unwrap();
+        assert_eq!(available, (limit - 670) * GIB);
+        // Below the line nothing changes: memory.current is what counts.
+        let available =
+            vm_slice_available_bytes(limit * GIB, &slice(None, Some(limit), 200, 150)).unwrap();
+        assert_eq!(available, (limit - 200) * GIB);
+    }
+
+    #[test]
+    fn vm_slice_uses_memory_max_when_memory_high_is_unlimited() {
+        let available = vm_slice_available_bytes(755 * GIB, &slice(None, Some(710), 600, 0));
+        assert_eq!(available, Some((710 - 600 + 45) * GIB));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_memory_files_parse() {
+        assert_eq!(parse_cgroup_limit("max\n"), Some(None));
+        assert_eq!(
+            parse_cgroup_limit("753583259648\n"),
+            Some(Some(753_583_259_648))
+        );
+        assert_eq!(parse_cgroup_limit("bogus"), None);
+        let stat = "anon 10737418240\nfile 109521666048\nshmem 78383153152\nfile_mapped 1\n";
+        assert_eq!(parse_memory_stat_field(stat, "file"), Some(109_521_666_048));
+        assert_eq!(parse_memory_stat_field(stat, "shmem"), Some(78_383_153_152));
+        assert_eq!(parse_memory_stat_field(stat, "file_dirty"), None);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn process_memory_stats_samples_self() {
@@ -6051,5 +7577,204 @@ mod oom_victim_order_tests {
         );
         assert_eq!(oom_score_adj_for(true, false), -500, "a branch source");
         assert_eq!(oom_score_adj_for(false, false), 0, "a plain machine");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod nofile_limit_tests {
+    use super::*;
+
+    /// The tests below change this process's open-file limit; one must not
+    /// move it between another's raise and its check.
+    static RLIMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_open_file_limit_rises_to_the_hard_limit_or_the_macos_cap() {
+        let _guard = RLIMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let raised = raise_nofile_limit().expect("getrlimit works");
+        // SAFETY: getrlimit on a local struct.
+        let hard = unsafe {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            assert_eq!(
+                limit.rlim_cur, raised,
+                "the returned limit is the one in force"
+            );
+            limit.rlim_max
+        };
+        #[cfg(target_os = "macos")]
+        let wanted = macos_max_files_per_process().map_or(hard, |cap| hard.min(cap));
+        #[cfg(not(target_os = "macos"))]
+        let wanted = hard;
+        assert_eq!(raised, wanted);
+    }
+
+    /// A shell can hand a process a soft limit above `kern.maxfilesperproc`
+    /// (`ulimit -n` past it). macOS holds the process to the cap regardless,
+    /// so the raise must bring the soft limit down to the cap instead of
+    /// reporting a limit that is not in force.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_soft_limit_above_the_macos_cap_comes_down_to_it() {
+        let _guard = RLIMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = macos_max_files_per_process().expect("kern.maxfilesperproc");
+        // SAFETY: getrlimit/setrlimit on local structs.
+        unsafe {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            if limit.rlim_max <= cap {
+                // No soft limit above the cap is possible on this host.
+                return;
+            }
+            let above = libc::rlimit {
+                rlim_cur: limit.rlim_max.min(cap * 2),
+                rlim_max: limit.rlim_max,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &above), 0);
+        }
+        assert_eq!(raise_nofile_limit(), Some(cap));
+    }
+}
+
+#[cfg(test)]
+mod held_process_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// A process that ignores SIGTERM and, when `survives_kill` is set, is
+    /// still present after SIGKILL the way a thread blocked in the kernel
+    /// keeps it.
+    struct FakeProcess {
+        survives_kill: bool,
+        killed: Cell<bool>,
+        signals: RefCell<Vec<&'static str>>,
+        waited: RefCell<Vec<Duration>>,
+    }
+
+    impl FakeProcess {
+        fn new(survives_kill: bool) -> Self {
+            Self {
+                survives_kill,
+                killed: Cell::new(false),
+                signals: RefCell::new(Vec::new()),
+                waited: RefCell::new(Vec::new()),
+            }
+        }
+        fn gone(&self) -> bool {
+            self.killed.get() && !self.survives_kill
+        }
+    }
+
+    impl ProcessControl for FakeProcess {
+        fn is_alive(&self, _pid: Pid) -> bool {
+            !self.gone()
+        }
+        fn try_wait(&self, _pid: Pid) -> Option<i32> {
+            self.gone().then_some(137)
+        }
+        fn terminate(&self, _pid: Pid) -> bool {
+            self.signals.borrow_mut().push("TERM");
+            true
+        }
+        fn kill(&self, _pid: Pid) -> bool {
+            self.signals.borrow_mut().push("KILL");
+            self.killed.set(true);
+            true
+        }
+        fn poll_for_exit(&self, _pid: Pid, timeout: Duration) -> Option<i32> {
+            self.waited.borrow_mut().push(timeout);
+            self.gone().then_some(137)
+        }
+        fn held_after_kill(&self, pid: Pid) -> Option<HeldProcess> {
+            (self.killed.get() && self.survives_kill).then(|| HeldProcess {
+                pid,
+                blocked_threads: vec![(pid + 7, 'D')],
+            })
+        }
+    }
+
+    const TERM_WAIT: Duration = Duration::from_millis(20);
+    const KILL_WAIT: Duration = Duration::from_millis(30);
+
+    #[test]
+    fn process_that_survives_sigkill_is_reported_held_within_the_two_waits() {
+        let process = FakeProcess::new(true);
+        let outcome = stop_vm_process_with(&process, 4242, TERM_WAIT, KILL_WAIT).unwrap();
+        assert_eq!(
+            outcome,
+            VmStop::Held(HeldProcess {
+                pid: 4242,
+                blocked_threads: vec![(4249, 'D')],
+            })
+        );
+        // One SIGTERM, one SIGKILL, and no wait beyond the two given.
+        assert_eq!(*process.signals.borrow(), ["TERM", "KILL"]);
+        assert_eq!(*process.waited.borrow(), [TERM_WAIT, KILL_WAIT]);
+    }
+
+    #[test]
+    fn process_that_dies_on_sigkill_is_reported_exited() {
+        let process = FakeProcess::new(false);
+        let outcome = stop_vm_process_with(&process, 4242, TERM_WAIT, KILL_WAIT).unwrap();
+        assert_eq!(outcome, VmStop::Exited(137));
+    }
+
+    #[test]
+    fn stopping_an_already_held_process_sends_no_further_signal() {
+        let process = FakeProcess::new(true);
+        process.killed.set(true);
+        let outcome = stop_vm_process_with(&process, 4242, TERM_WAIT, KILL_WAIT).unwrap();
+        assert!(matches!(outcome, VmStop::Held(_)));
+        assert!(process.signals.borrow().is_empty());
+        assert_eq!(*process.waited.borrow(), [KILL_WAIT]);
+    }
+
+    #[test]
+    fn explanation_names_the_pid_the_thread_and_the_reboot() {
+        let text = HeldProcess {
+            pid: 2768452,
+            blocked_threads: vec![(2768460, 'D')],
+        }
+        .explain();
+        assert_eq!(
+            text,
+            "process 2768452 is still present after SIGKILL: its thread 2768460 (state D) \
+             is blocked inside the kernel and cannot be killed. The kernel is holding it; \
+             it goes away when that kernel call returns or when the host is rebooted"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sigkill_pending_is_read_from_the_thread_and_process_masks() {
+        let thread = "Name:\tgpu worker\nSigPnd:\t0000000000000100\nShdPnd:\t0000000000000000\n";
+        let process = "SigPnd:\t0000000000000000\nShdPnd:\t0000000000000100\n";
+        let term_only = "SigPnd:\t0000000000004000\nShdPnd:\t0000000000004000\n";
+        assert!(linux_status_sigkill_pending(thread));
+        assert!(linux_status_sigkill_pending(process));
+        assert!(!linux_status_sigkill_pending(term_only));
+        assert!(!linux_status_sigkill_pending(""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn state_letter_is_read_past_a_name_with_spaces_and_parentheses() {
+        assert_eq!(linux_stat_state("2768460 (gpu worker) D 1 2 3"), Some('D'));
+        assert_eq!(linux_stat_state("7 (a) b) Z 1"), Some('Z'));
+        assert_eq!(linux_stat_state("garbage"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_running_process_is_not_held() {
+        let me = std::process::id() as Pid;
+        assert_eq!(held_after_kill(me), None);
+        assert!(can_still_run(me));
     }
 }

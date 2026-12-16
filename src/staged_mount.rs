@@ -13,6 +13,112 @@ use std::collections::HashSet;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 
+/// Synchronize an existing registered guest without starting or stopping it.
+/// The reviewed record and runtime stay owned until host writeback finishes.
+/// Callers that require an explicit branch-sync error use `refuse_detached_sync`.
+pub fn sync_running_machine(record: &VmRecord) -> Result<()> {
+    if record.staged_mounts.is_empty() || !record.staged_mounts_sync_to_host() {
+        return Ok(());
+    }
+    let manager = crate::agent::AgentManager::for_existing_vm_record(record)?;
+    // This temporary manager only observes the persistent guest. In particular,
+    // errors must leave its running state and recoverable working copy intact.
+    manager.detach();
+    sync_with_manager(record, &manager)
+}
+
+pub(crate) fn sync_with_manager(
+    record: &VmRecord,
+    manager: &crate::agent::AgentManager,
+) -> Result<()> {
+    let operation = manager.reserve_control_operation()?;
+    sync_with_operation(record, manager, &operation)
+}
+
+pub(crate) fn sync_with_operation(
+    record: &VmRecord,
+    manager: &crate::agent::AgentManager,
+    operation: &crate::agent::ControlOperation,
+) -> Result<()> {
+    operation.validate_manager(manager)?;
+    operation.validate_staged_record(record)?;
+    if record.staged_mounts.is_empty() || !record.staged_mounts_sync_to_host() {
+        return Ok(());
+    }
+    let verify_process = || {
+        if !record
+            .pid
+            .is_some_and(|pid| crate::process::is_our_process_strict(pid, record.pid_start_time))
+        {
+            return Err(Error::agent_conflict(
+                "sync staged mounts",
+                "the reviewed machine must be running before synchronization",
+            ));
+        }
+        Ok(())
+    };
+    verify_process()?;
+    let mut client = manager.connect()?;
+    verify_process()?;
+    sync_staged_mounts(record, &mut client)
+}
+
+/// [`sync_with_operation`] that gives up after `limit`, for a caller that must
+/// not wait on the guest longer, such as a forced delete. A guest that stalls
+/// the archive has its connection closed at the limit, which fails the sync.
+/// The host tree is only touched once a whole archive has arrived, so giving
+/// up mid-transfer leaves it as it was.
+pub(crate) fn sync_with_operation_within(
+    record: &VmRecord,
+    manager: &crate::agent::AgentManager,
+    operation: &crate::agent::ControlOperation,
+    limit: std::time::Duration,
+) -> Result<()> {
+    operation.validate_manager(manager)?;
+    operation.validate_staged_record(record)?;
+    if record.staged_mounts.is_empty() || !record.staged_mounts_sync_to_host() {
+        return Ok(());
+    }
+    if !record
+        .pid
+        .is_some_and(|pid| crate::process::is_our_process_strict(pid, record.pid_start_time))
+    {
+        return Err(Error::agent_conflict(
+            "sync staged mounts",
+            "the reviewed machine must be running before synchronization",
+        ));
+    }
+    let mut client = manager.connect()?;
+    within(&mut client, limit, |client| {
+        sync_staged_mounts(record, client)
+    })
+}
+
+/// Run `operation` on `client`, closing the client's connection if it is
+/// still running after `limit`, which makes any read or write on it fail.
+fn within<T>(
+    client: &mut AgentClient,
+    limit: std::time::Duration,
+    operation: impl FnOnce(&mut AgentClient) -> Result<T>,
+) -> Result<T> {
+    let stream = client
+        .clone_stream()
+        .map_err(|error| Error::agent("sync staged mounts", error.to_string()))?;
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::Builder::new()
+        .name("smolvm-sync-limit".into())
+        .spawn(move || {
+            if finished.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        })
+        .map_err(|error| Error::agent("sync staged mounts", error.to_string()))?;
+    let result = operation(client);
+    drop(done);
+    let _ = watchdog.join();
+    result
+}
+
 /// Synchronize every staged mount in `record` back to its host source.
 ///
 /// Live `rw` and `ro` mounts are ignored. The caller must hold the machine's
@@ -73,6 +179,10 @@ fn sync_one(host_source: &Path, guest_target: &Path, client: &mut AgentClient) -
     apply_archive(&archive_path, host_source)
 }
 
+/// Deepest path a staged tree synced back from a guest may have. Checking and
+/// placing an entry costs in proportion to its depth.
+const MAX_STAGED_DEPTH: usize = 256;
+
 fn apply_archive(archive_path: &Path, destination: &Path) -> Result<()> {
     std::fs::create_dir_all(destination)
         .map_err(|error| Error::agent("create sync destination", error.to_string()))?;
@@ -109,11 +219,35 @@ fn apply_archive(archive_path: &Path, destination: &Path) -> Result<()> {
                 ),
             ));
         }
+        if entry_type.is_symlink() {
+            let target = entry
+                .link_name()
+                .map_err(|error| Error::agent("read staged archive link", error.to_string()))?
+                .ok_or_else(|| {
+                    Error::agent(
+                        "sync staged mount",
+                        format!("symlink without a target: {}", raw_path.display()),
+                    )
+                })?;
+            refuse_link_leaving_mount(&relative, &target)?;
+        }
+        if relative.components().count() > MAX_STAGED_DEPTH {
+            return Err(Error::agent(
+                "sync staged mount",
+                format!(
+                    "staged tree nests deeper than {MAX_STAGED_DEPTH} directories: {}",
+                    raw_path.display()
+                ),
+            ));
+        }
         desired_types.push((relative.clone(), entry_type));
+        // An ancestor already recorded had its own ancestors recorded with
+        // it, so stop there: recording all of them for every entry cost the
+        // square of a path's depth per entry.
         let mut ancestor = Some(relative.as_path());
         while let Some(path) = ancestor {
-            if !path.as_os_str().is_empty() {
-                wanted.insert(path.to_path_buf());
+            if path.as_os_str().is_empty() || !wanted.insert(path.to_path_buf()) {
+                break;
             }
             ancestor = path.parent();
         }
@@ -150,6 +284,7 @@ fn apply_archive(archive_path: &Path, destination: &Path) -> Result<()> {
                 "archive changed between validation and extraction",
             ));
         }
+        refuse_parent_outside(destination, &relative)?;
         prepare_entry_destination(destination, &relative, entry_type)?;
         if !entry
             .unpack_in(destination)
@@ -175,6 +310,84 @@ fn apply_archive(archive_path: &Path, destination: &Path) -> Result<()> {
     std::fs::remove_file(archive_path)
         .map_err(|error| Error::agent("remove staged archive", error.to_string()))?;
     prune_stale_paths(destination, Path::new(""), &wanted)
+}
+
+/// Refuse a symlink the guest made whose target is absolute or climbs out of
+/// the mount. Copying it back would leave the host folder holding a pointer to
+/// any host file (an expected output replaced by a link to the user's keys),
+/// which whatever reads the output next would follow. A relative link that
+/// stays inside the mount (a repository's own links, `node_modules/.bin`) is
+/// kept; dropping it instead would delete it from the host on every sync.
+fn refuse_link_leaving_mount(relative: &Path, target: &Path) -> Result<()> {
+    let refused = || {
+        Err(Error::agent(
+            "sync staged mount",
+            format!(
+                "symlink '{}' points outside the mount ({}); staged sync copies back only links that stay inside it",
+                relative.display(),
+                target.display()
+            ),
+        ))
+    };
+    if target.is_absolute() || target.has_root() {
+        return refused();
+    }
+    // Where the link lives, then its target, resolved lexically against the
+    // mount root: a `..` that would pop past the root leaves the mount.
+    let mut depth: usize = relative
+        .parent()
+        .map_or(0, |parent| parent.components().count());
+    for component in target.components() {
+        match component {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if depth == 0 {
+                    return refused();
+                }
+                depth -= 1;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return refused(),
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an entry whose parent, as it exists on the host now, resolves outside
+/// `root`. A guest can make an earlier entry (or leave a file) a symlink to any
+/// host directory; the checks below then look at, and may delete, the path
+/// under that link, which is outside the mount even though the entry's own path
+/// is not. A symlink that stays inside `root` is fine, as it is for the
+/// extraction that follows.
+fn refuse_parent_outside(root: &Path, relative: &Path) -> Result<()> {
+    let Some(parent) = relative.parent() else {
+        return Ok(());
+    };
+    // The deepest part of the parent that exists decides where the rest lands.
+    let mut existing = root.join(parent);
+    while std::fs::symlink_metadata(&existing).is_err() {
+        if !existing.pop() || !existing.starts_with(root) {
+            return Ok(());
+        }
+    }
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|error| Error::agent("resolve sync destination", error.to_string()))?;
+    let resolved = std::fs::canonicalize(&existing).map_err(|error| {
+        Error::agent(
+            "sync staged mount",
+            format!("cannot resolve '{}': {error}", existing.display()),
+        )
+    })?;
+    if !resolved.starts_with(&canonical_root) {
+        return Err(Error::agent(
+            "sync staged mount",
+            format!(
+                "archive path '{}' would reach outside the mount through a symlink",
+                relative.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn prepare_entry_destination(root: &Path, relative: &Path, desired: tar::EntryType) -> Result<()> {
@@ -249,6 +462,171 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_staged_tree_nested_past_the_limit_is_refused_before_anything_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(host.path().join("kept"), b"host").unwrap();
+        let archive_path = dir.path().join("staged.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+        let deep = vec!["d"; MAX_STAGED_DEPTH + 1].join("/");
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, format!("{deep}/f"), &b"x"[..])
+            .unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        let error = apply_archive(&archive_path, host.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nests deeper"), "{error}");
+        assert_eq!(std::fs::read(host.path().join("kept")).unwrap(), b"host");
+        assert!(!host.path().join("d").exists());
+    }
+
+    #[test]
+    fn every_ancestor_of_every_entry_is_wanted() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        // stale paths beside the synced ones are pruned, ancestors are not
+        std::fs::create_dir_all(host.path().join("a/b/stale")).unwrap();
+        let archive_path = dir.path().join("staged.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+        for name in ["a/b/c/one", "a/b/two", "a/x/three"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(1);
+            header.set_mode(0o644);
+            builder.append_data(&mut header, name, &b"x"[..]).unwrap();
+        }
+        builder.finish().unwrap();
+        drop(builder);
+        apply_archive(&archive_path, host.path()).unwrap();
+        for name in ["a/b/c/one", "a/b/two", "a/x/three"] {
+            assert!(host.path().join(name).is_file(), "{name}");
+        }
+        assert!(!host.path().join("a/b/stale").exists());
+    }
+
+    /// The reported case: the guest replaced `result.json` with a link to a
+    /// host file and deleted `important/`. The sync refuses before touching
+    /// the host, so the real file and the deleted directory are both still
+    /// there; a link that stays inside the mount still syncs.
+    #[test]
+    fn a_guest_link_to_a_host_file_fails_the_sync_and_changes_nothing() {
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(host.path().join("result.json"), b"{}").unwrap();
+        std::fs::create_dir(host.path().join("important")).unwrap();
+        std::fs::write(host.path().join("important/data"), b"keep").unwrap();
+        let archive_path = host.path().join(".sync.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        builder
+            .append_link(&mut link, "result.json", "/etc/passwd")
+            .unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+
+        let error = apply_archive(&archive_path, host.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("points outside the mount"), "{error}");
+        assert!(!host.path().join("result.json").is_symlink());
+        assert_eq!(
+            std::fs::read(host.path().join("result.json")).unwrap(),
+            b"{}"
+        );
+        assert!(
+            host.path().join("important/data").exists(),
+            "nothing was pruned"
+        );
+
+        // An in-tree relative link is copied back as before.
+        let inside = tempfile::tempdir().unwrap();
+        let archive_path = inside.path().join(".sync.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+        let mut file = tar::Header::new_gnu();
+        file.set_entry_type(tar::EntryType::Regular);
+        file.set_size(2);
+        file.set_mode(0o644);
+        builder.append_data(&mut file, "real", &b"ok"[..]).unwrap();
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        builder.append_link(&mut link, "alias", "real").unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        apply_archive(&archive_path, inside.path()).unwrap();
+        assert_eq!(
+            std::fs::read_link(inside.path().join("alias")).unwrap(),
+            Path::new("real")
+        );
+    }
+
+    /// A guest link out of the mount is refused before the host tree changes;
+    /// links that stay inside it are copied back as before.
+    #[test]
+    fn only_links_that_stay_inside_the_mount_are_copied_back() {
+        let ok = |rel: &str, target: &str| {
+            refuse_link_leaving_mount(Path::new(rel), Path::new(target)).is_ok()
+        };
+        assert!(!ok("result.json", "/etc/passwd"));
+        assert!(!ok("result.json", "../outside"));
+        assert!(!ok("a/b/link", "../../../x"));
+        assert!(!ok("link", "./../x"));
+        assert!(ok("a/link", "../sibling"));
+        assert!(ok("node_modules/.bin/tsc", "../typescript/bin/tsc"));
+        assert!(ok("link", "file"));
+        assert!(ok("a/b/link", "../../top"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guest_that_stalls_a_bounded_sync_is_cut_off_at_the_limit() {
+        // A guest that answers the archive request one byte at a time keeps a
+        // sync waiting as long as it likes; a bounded one must end at its limit.
+        use std::io::{Read, Write};
+        let (client_stream, mut guest) = crate::platform::uds::UdsStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut request = [0u8; 4096];
+            let _ = guest.read(&mut request);
+            let _ = guest.write_all(&4096u32.to_be_bytes());
+            // Until the host closes its end, and never past 10 s: on macOS a
+            // shutdown alone does not fail the peer's writes.
+            for _ in 0..100 {
+                if guest.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        let mut client = AgentClient::from_stream(client_stream);
+        let archive = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let result = within(
+            &mut client,
+            std::time::Duration::from_millis(300),
+            |client| {
+                client.archive_directory_to_path("/data", &archive.path().join("a.tar"), |_| {})
+            },
+        );
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "bounded sync took {:?}",
+            started.elapsed()
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn a_branch_is_refused_an_explicit_sync_and_told_who_owns_the_host_tree() {
         let mut record = VmRecord::new("b1".into(), 1, 512, vec![], vec![], false);
         record.staged_mounts = vec![(0, "/home/me/project".into(), "/workspace".into())];
@@ -257,6 +635,106 @@ mod tests {
         let message = refuse_detached_sync(&record, "b1").unwrap().to_string();
         assert!(message.contains("'b1' is a branch"), "{message}");
         assert!(message.contains("'src'"), "{message}");
+    }
+
+    /// An archive entry under a symlink to a host directory must neither write
+    /// nor delete there: an entry of another type used to make the sync remove
+    /// the host file under the link before the extraction refused it.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_under_a_symlink_out_of_the_mount_touches_nothing_outside() {
+        for kind in [
+            tar::EntryType::Symlink,
+            tar::EntryType::Directory,
+            tar::EntryType::Regular,
+        ] {
+            let outside = tempfile::tempdir().unwrap();
+            let destination = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("victim"), b"keep me").unwrap();
+            let archive_path = destination.path().join(".escape.tar");
+            let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            link.set_mode(0o777);
+            builder.append_link(&mut link, "a", outside.path()).unwrap();
+            let mut entry = tar::Header::new_gnu();
+            entry.set_entry_type(kind);
+            entry.set_mode(0o755);
+            match kind {
+                tar::EntryType::Symlink => {
+                    entry.set_size(0);
+                    builder
+                        .append_link(&mut entry, "a/victim", "anything")
+                        .unwrap();
+                }
+                tar::EntryType::Directory => {
+                    entry.set_size(0);
+                    builder
+                        .append_data(&mut entry, "a/victim", &b""[..])
+                        .unwrap();
+                }
+                _ => {
+                    entry.set_size(5);
+                    builder
+                        .append_data(&mut entry, "a/victim", &b"pwned"[..])
+                        .unwrap();
+                }
+            }
+            builder.finish().unwrap();
+            drop(builder);
+
+            let error = apply_archive(&archive_path, destination.path())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("outside"), "{kind:?}: {error}");
+            assert_eq!(
+                std::fs::read(outside.path().join("victim")).unwrap(),
+                b"keep me",
+                "{kind:?}: a host file outside the mount changed"
+            );
+        }
+    }
+
+    /// A symlink that stays inside the mount still works as a parent, as the
+    /// extraction itself allows it (`current -> releases/v2`).
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_the_mount_still_works_as_a_parent() {
+        let destination = tempfile::tempdir().unwrap();
+        let archive_path = destination.path().join(".inside.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&archive_path).unwrap());
+        let mut dir = tar::Header::new_gnu();
+        dir.set_entry_type(tar::EntryType::Directory);
+        dir.set_size(0);
+        dir.set_mode(0o755);
+        builder
+            .append_data(&mut dir, "releases/v2", &b""[..])
+            .unwrap();
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        builder
+            .append_link(&mut link, "current", "releases/v2")
+            .unwrap();
+        let mut file = tar::Header::new_gnu();
+        file.set_entry_type(tar::EntryType::Regular);
+        file.set_size(2);
+        file.set_mode(0o644);
+        builder
+            .append_data(&mut file, "current/app", &b"ok"[..])
+            .unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+
+        // Accepted: the link resolves inside the mount. (The sync then prunes
+        // what the archive does not name at its own path, as a mirror does.)
+        apply_archive(&archive_path, destination.path()).unwrap();
+        assert_eq!(
+            std::fs::read_link(destination.path().join("current")).unwrap(),
+            PathBuf::from("releases/v2")
+        );
     }
 
     #[test]

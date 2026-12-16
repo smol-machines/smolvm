@@ -114,6 +114,16 @@ pub struct CacheDiskSpec {
     pub slot: bool,
 }
 
+/// Fetch a cache base ahead of the first machine that needs it.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PrefetchCacheBaseRequest {
+    /// Where to fetch the base: a signed https URL on an allowed object store.
+    pub source_url: String,
+    /// SHA-256 (hex) the fetched base must have.
+    pub sha256: String,
+}
+
 /// Publish a stopped machine's cache disk as a new base.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -242,36 +252,44 @@ pub struct ResourceSpec {
 
 /// Request to execute a command in a machine.
 ///
+/// Field names and shapes follow the smol cloud API (`cwd`, `timeoutSeconds`,
+/// `env` as an object, `command` as a list or one shell string); the older
+/// `workdir`, `timeoutSecs` and `env` list are still accepted.
+///
 /// `deny_unknown_fields`: an unknown or mis-cased field is a hard 400, not a
-/// silent no-op. This matters for the safety fields (`timeoutSecs`, etc.) — a
-/// caller who writes `timeout_secs` must be told, not left running an untrusted
-/// command with no timeout because the field was quietly dropped.
+/// silent no-op. This matters for the safety fields (`timeoutSeconds`, etc.) —
+/// a caller who writes `timeout_seconds` must be told, not left running an
+/// untrusted command with no timeout because the field was quietly dropped.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExecRequest {
-    /// Command and arguments.
-    #[schema(example = json!(["echo", "hello"]))]
+    /// Command and arguments, or one string run with `sh -lc`.
+    #[serde(deserialize_with = "command_argv")]
+    #[schema(value_type = CommandSpec, example = json!(["echo", "hello"]))]
     pub command: Vec<String>,
-    /// Environment variables.
-    #[serde(default)]
+    /// Environment variables by name. A list of `{name, value}` is also
+    /// accepted.
+    #[serde(default, deserialize_with = "env_vars")]
+    #[schema(value_type = std::collections::HashMap<String, String>)]
     pub env: Vec<EnvVar>,
     /// Ad-hoc secret refs. Rejected unless empty: an untrusted HTTP
     /// caller cannot read this host's env/files. See `RequestSecretRefs`.
     #[serde(default)]
     #[schema(value_type = Object)]
     pub secrets: RequestSecretRefs,
-    /// Working directory.
-    #[serde(default)]
+    /// Working directory (`workdir` is accepted too).
+    #[serde(default, rename = "cwd", alias = "workdir")]
     #[schema(example = "/workspace")]
     pub workdir: Option<String>,
-    /// Run as this user: a name from the image or a numeric `uid[:gid]`,
-    /// overriding the image's USER. Only meaningful for image machines; a bare
-    /// VM has no container user to become.
+    /// Run as this user: a name from the image or a numeric `uid[:gid]`.
+    /// Without one, the command runs as the machine's user, else the image's
+    /// USER. Only meaningful for image machines; a bare VM has no container
+    /// user to become.
     #[serde(default)]
     #[schema(example = "1000:1000")]
     pub user: Option<String>,
-    /// Timeout in seconds.
-    #[serde(default)]
+    /// Timeout in seconds (`timeoutSecs` is accepted too).
+    #[serde(default, rename = "timeoutSeconds", alias = "timeoutSecs")]
     #[schema(example = 30)]
     pub timeout_secs: Option<u64>,
     /// Data to pipe to the command's stdin.
@@ -288,10 +306,189 @@ pub struct ExecRequest {
     #[serde(default = "auto_start_default")]
     #[schema(default = true)]
     pub auto_start: bool,
+    /// Stream stdout and stderr as Server-Sent Events, as
+    /// `POST .../exec/stream` does, instead of one JSON body.
+    #[serde(default)]
+    pub stream: bool,
 }
 
 fn auto_start_default() -> bool {
     true
+}
+
+/// Body of `PUT /api/v1/machines/{name}/env`: the machine's whole environment,
+/// replacing what it had.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetMachineEnvRequest {
+    /// Every variable the machine's commands start with, by name, as the
+    /// cloud API takes environment variables.
+    #[schema(value_type = std::collections::HashMap<String, String>)]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// Body of `PUT /api/v1/machines/{name}/extra-ca-roots`: the machine's extra
+/// CA roots, replacing what it had.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetExtraCaRootsRequest {
+    /// PEM certificates (the content, never a path on the server; at most
+    /// 2 MiB), or `null` to remove them. Anything but certificates, such as a
+    /// private key, is refused.
+    pub extra_ca_roots: Option<String>,
+}
+
+/// A command as the smol cloud API takes it: an argument list, or one string
+/// run with `sh -lc`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum CommandSpec {
+    /// Program and arguments.
+    Argv(Vec<String>),
+    /// A shell command line.
+    Shell(String),
+}
+
+impl CommandSpec {
+    /// The argument list the command runs as.
+    pub fn into_argv(self) -> Vec<String> {
+        match self {
+            CommandSpec::Argv(argv) => argv,
+            CommandSpec::Shell(line) => vec!["sh".into(), "-lc".into(), line],
+        }
+    }
+}
+
+fn command_argv<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
+    match CommandSpec::deserialize(de) {
+        Ok(CommandSpec::Shell(line)) if line.trim().is_empty() => {
+            Err(serde::de::Error::custom("command cannot be empty"))
+        }
+        Ok(command) => Ok(command.into_argv()),
+        Err(_) => Err(serde::de::Error::custom(
+            "command must be a list of strings or one string",
+        )),
+    }
+}
+
+/// Environment variables as the smol cloud API takes them, an object by name,
+/// or as the older list of `{name, value}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EnvSpec {
+    ByName(std::collections::BTreeMap<String, String>),
+    List(Vec<EnvVar>),
+}
+
+fn env_vars<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<EnvVar>, D::Error> {
+    match EnvSpec::deserialize(de) {
+        Ok(EnvSpec::ByName(vars)) => Ok(vars
+            .into_iter()
+            .map(|(name, value)| EnvVar { name, value })
+            .collect()),
+        Ok(EnvSpec::List(vars)) => Ok(vars),
+        Err(_) => Err(serde::de::Error::custom(
+            "env must be an object of names to values, or a list of {name, value}",
+        )),
+    }
+}
+
+/// A machine's egress policy, as the cloud API takes it: the body of
+/// `PUT /api/v1/machines/{name}/network`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
+pub enum MachineNetwork {
+    /// No outbound access for the guest.
+    Blocked,
+    /// Unrestricted outbound access.
+    Open,
+    /// Outbound access only to these CIDRs and hosts.
+    AllowCidrs {
+        /// CIDR ranges the guest may reach.
+        #[serde(default)]
+        cidrs: Vec<String>,
+        /// Hostnames the guest may reach, each with its subdomains.
+        #[serde(default)]
+        hosts: Vec<String>,
+    },
+}
+
+/// Body of `PATCH /api/v1/machines/{name}/labels`: labels to change, leaving
+/// the others as they are, as the cloud API takes them.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateMachineLabelsRequest {
+    /// Labels to change: a string value sets or replaces that key, `null`
+    /// removes it (a key the machine does not carry is ignored). Keys left out
+    /// are untouched. The resulting set: at most 32; keys 1-63 chars of
+    /// `[a-z0-9]([a-z0-9._/-]*[a-z0-9])?`, values up to 255 chars.
+    #[schema(value_type = std::collections::HashMap<String, Option<String>>)]
+    pub labels: std::collections::BTreeMap<String, Option<String>>,
+}
+
+/// One reading of a machine's resource use (`GET /api/v1/machines/{name}/metrics`),
+/// in the shape the cloud API answers it.
+///
+/// CPU is a counter: utilization over an interval is the change in
+/// `cpuMillis` divided by the elapsed milliseconds times `vcpus`. The counter
+/// starts again at 0 when the machine's VM restarts. Readings are present only
+/// while the machine runs.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineMetricsResponse {
+    /// The machine these readings are for.
+    pub machine_id: String,
+    /// When the readings were taken, RFC 3339 with milliseconds.
+    pub at: String,
+    /// The machine's state when read.
+    pub state: String,
+    /// The machine's vCPUs.
+    pub vcpus: u32,
+    /// The machine's memory size in MiB.
+    pub memory_limit_mb: u32,
+    /// CPU time the machine has used since its VM started, in milliseconds.
+    pub cpu_millis: Option<u64>,
+    /// A CPU limit in force right now, in thousandths of a CPU.
+    pub cpu_limit_millicpus: Option<u32>,
+    /// Memory in use in MiB, with pages shared with branches split among them.
+    pub memory_mb: Option<u64>,
+    /// Resident memory in MiB, counting shared pages in full.
+    pub rss_mb: Option<u64>,
+    /// Disk space in use in MiB.
+    pub disk_used_mb: Option<u64>,
+    /// Disk size in GiB.
+    pub disk_gb: Option<u64>,
+    /// Bytes the machine has sent out since its VM started.
+    pub egress_bytes: Option<u64>,
+    /// How much of recent time tasks in the guest waited for CPU, memory or IO.
+    pub pressure: Option<MachinePressure>,
+}
+
+/// Pressure stall readings from inside the guest.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MachinePressure {
+    /// Time tasks waited for a CPU.
+    pub cpu: PressureReading,
+    /// Time tasks waited for memory.
+    pub memory: PressureReading,
+    /// Time tasks waited for block IO.
+    pub io: PressureReading,
+}
+
+/// Percent of recent time at least one task (`some`) or every task (`full`)
+/// waited for a resource.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PressureReading {
+    /// Over the last 10 seconds.
+    pub some_avg10: f64,
+    /// Over the last 60 seconds.
+    pub some_avg60: f64,
+    /// Over the last 10 seconds; always 0 for CPU.
+    pub full_avg10: f64,
+    /// Over the last 60 seconds; always 0 for CPU.
+    pub full_avg60: f64,
 }
 
 /// Request to amend a machine's egress allow list: add or remove hosts,
@@ -389,6 +586,203 @@ pub struct ExecResponse {
     pub stderr_b64: Vec<u8>,
 }
 
+/// Start a command the node owns: it outlives the request that started it,
+/// keeps its output for readers to fetch by offset, and keeps its exit code
+/// until read. See `api::exec_sessions`.
+///
+/// Same command fields as [`ExecRequest`], plus the session's id and shape.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateExecSessionRequest {
+    /// The session's id, 8 to 64 of `[A-Za-z0-9_-]`. A client chooses it so a
+    /// retried start finds the session the first one made instead of running
+    /// the command twice. Generated when absent.
+    #[serde(default)]
+    pub exec_id: Option<String>,
+    /// Command and arguments, or one string run with `sh -lc`.
+    #[serde(deserialize_with = "command_argv")]
+    #[schema(value_type = CommandSpec, example = json!(["echo", "hello"]))]
+    pub command: Vec<String>,
+    /// Environment variables by name. A list of `{name, value}` is also
+    /// accepted.
+    #[serde(default, deserialize_with = "env_vars")]
+    #[schema(value_type = std::collections::HashMap<String, String>)]
+    pub env: Vec<EnvVar>,
+    /// Ad-hoc secret refs; rejected unless empty (see [`ExecRequest`]).
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub secrets: RequestSecretRefs,
+    /// Working directory (`workdir` is accepted too).
+    #[serde(default, rename = "cwd", alias = "workdir")]
+    pub workdir: Option<String>,
+    /// Run as this user (image machines).
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Kill the command after this many seconds (exit code 124;
+    /// `timeoutSecs` is accepted too).
+    #[serde(default, rename = "timeoutSeconds", alias = "timeoutSecs")]
+    pub timeout_secs: Option<u64>,
+    /// Data written to the command's stdin when it starts. Unless
+    /// `interactive`, stdin is closed after it.
+    #[serde(default)]
+    pub stdin: Option<String>,
+    /// Stdin stays open for sequenced frames (`POST .../stdin` or the attach
+    /// WebSocket). An interactive session left without a reader for the
+    /// detach grace is killed.
+    #[serde(default)]
+    pub interactive: bool,
+    /// Run the command on a PTY (implies `interactive`); stderr joins stdout.
+    #[serde(default)]
+    pub tty: bool,
+    /// Initial terminal width (`tty` only).
+    #[serde(default)]
+    pub cols: Option<u16>,
+    /// Initial terminal height (`tty` only).
+    #[serde(default)]
+    pub rows: Option<u16>,
+    /// Boot a stopped machine to run the command (the default).
+    #[serde(default = "auto_start_default")]
+    #[schema(default = true)]
+    pub auto_start: bool,
+    /// Wait up to this many seconds (at most 60) for output or the exit before
+    /// answering, and answer with the output from offset 0; a short command
+    /// then needs this one request (`waitSecs` is accepted too).
+    #[serde(default, rename = "waitSeconds", alias = "waitSecs")]
+    pub wait_secs: Option<u64>,
+    /// Most output bytes in the answer.
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+/// Query for reading an exec session's output.
+#[derive(Debug, Default, Deserialize, ToSchema, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecSessionReadQuery {
+    /// Return output from this offset. It also acknowledges every byte before
+    /// it, which the node then drops. Default 0.
+    #[serde(default)]
+    pub after: u64,
+    /// Wait up to this many seconds (at most 60) for output past `after` or
+    /// the exit. Default 0.
+    #[serde(default)]
+    pub wait: Option<u64>,
+    /// Most output bytes in the answer.
+    #[serde(default)]
+    pub max: Option<usize>,
+}
+
+/// One piece of an exec session's output.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecOutputChunk {
+    /// `stdout` or `stderr`.
+    pub stream: String,
+    /// Offset of the first byte. Stdout and stderr share one offset space.
+    pub offset: u64,
+    /// The bytes, base64-encoded.
+    #[serde(with = "smolvm_protocol::base64_bytes")]
+    #[schema(value_type = String)]
+    pub data: Vec<u8>,
+}
+
+/// Offsets a reader asked for that the node no longer holds: it fell more
+/// than the output window behind after being away longer than the detach
+/// grace.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ExecOutputGap {
+    /// First offset no longer held.
+    pub from: u64,
+    /// The oldest offset still held.
+    pub to: u64,
+}
+
+/// An exec session's state and the output a read returned.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecSessionResponse {
+    /// The exec id.
+    pub exec_id: String,
+    /// `starting`, `running` or `exited`.
+    pub state: String,
+    /// The command ended and `output` reaches the end of its output: nothing
+    /// more will come. Stop reading here.
+    pub done: bool,
+    /// The command's exit code, once it exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Why the session ended without an exit code (killed, the machine
+    /// stopped, it never started), or what went wrong around it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Output after the offset asked for, in offset order.
+    pub output: Vec<ExecOutputChunk>,
+    /// Pass as `after` on the next read.
+    pub next: u64,
+    /// The oldest offset the node still holds.
+    pub start: u64,
+    /// One past the newest byte produced.
+    pub end: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Offsets asked for that are no longer held.
+    pub lost: Option<ExecOutputGap>,
+    /// The last stdin frame applied (0 = none).
+    pub stdin_applied: u64,
+    /// It runs on a PTY.
+    pub tty: bool,
+    /// Its stdin takes sequenced frames.
+    pub interactive: bool,
+    /// The most bytes one stdin frame may carry; a client sends frames up to
+    /// this size. Absent from nodes that predate it, whose frames carry at
+    /// most 64 KiB.
+    #[serde(default)]
+    pub max_stdin_frame: u64,
+    /// Unix milliseconds.
+    pub created_at: u64,
+}
+
+/// One stdin frame for an interactive exec session.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecStdinRequest {
+    /// The frame's sequence number; the first is 1. A frame applies only after
+    /// the one before it; a frame already applied is acknowledged and ignored.
+    pub seq: u64,
+    /// The bytes, base64-encoded, at most the session's `maxStdinFrame`
+    /// (512 KiB).
+    #[serde(default, with = "smolvm_protocol::base64_bytes")]
+    #[schema(value_type = String)]
+    pub data: Vec<u8>,
+    /// Close stdin after this frame.
+    #[serde(default)]
+    pub eof: bool,
+}
+
+/// The last stdin frame applied.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecStdinResponse {
+    /// The last frame applied (0 = none).
+    pub stdin_applied: u64,
+}
+
+/// Resize an exec session's terminal.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecResizeRequest {
+    /// Width in columns.
+    pub cols: u16,
+    /// Height in rows.
+    pub rows: u16,
+}
+
+/// The exec sessions on a machine.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListExecSessionsResponse {
+    /// The sessions, oldest first.
+    pub execs: Vec<crate::api::exec_sessions::SessionSummary>,
+}
+
 /// Request to export a stopped machine to a `.smolmachine` and push it to a
 /// registry. The control plane mints a pre-scoped OCI bearer (`push_token`)
 /// that authorizes the write against `reference_host`.
@@ -406,6 +800,12 @@ pub struct ExportRequest {
     /// Registry host to push to (e.g. `registry.smolmachines.com`).
     #[schema(example = "registry.smolmachines.com")]
     pub reference_host: String,
+    /// What the export does with the named volumes the machine mounts:
+    /// `copy` (the default) gives it a copy of each, which stays in the
+    /// volume store; `none` leaves them out, and a machine made from the
+    /// export mounts the volumes its own request gives.
+    #[serde(default)]
+    pub volumes: crate::pack_export::PackVolumes,
 }
 
 /// Result of exporting a machine to a registry.
@@ -588,6 +988,15 @@ pub struct LogsQuery {
     /// kept across restarts and readable while the machine is stopped.
     #[serde(default)]
     pub source: Option<String>,
+    /// Resume from this file offset: the `id` of the last event received.
+    /// The SSE `Last-Event-ID` header does the same. Every event of a resumed
+    /// read carries the offset just past its line as its `id`.
+    #[serde(default)]
+    pub after: Option<u64>,
+    /// Give every event the offset just past its line as its `id`, so the
+    /// read can be resumed with `after`.
+    #[serde(default)]
+    pub ids: bool,
 }
 
 // ============================================================================
@@ -597,8 +1006,9 @@ pub struct LogsQuery {
 /// Query parameters for delete machine endpoint.
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct DeleteQuery {
-    /// If true, force delete even if stop fails and VM is still running.
-    /// This may orphan the VM process. Default: false.
+    /// If true, a running guest cannot hold up the delete: its staged mounts
+    /// get at most 30 s to synchronize (changes not synchronized by then are
+    /// lost) and it is ended without the shutdown handshake. Default: false.
     #[serde(default)]
     pub force: bool,
     /// If true, also delete any clones forked from this machine before removing
@@ -630,6 +1040,21 @@ pub struct HealthResponse {
     /// Whether this server runs nested-virtualization machines (started with
     /// `--allow-nested-virt`), so a fleet scheduler can place them here.
     pub nested_virt: bool,
+    /// Checkpoint device profiles this engine can read. Capacity, architecture,
+    /// CPU features, and runtime compatibility are checked separately.
+    pub checkpoint_device_profiles: Vec<&'static str>,
+    /// Portable-checkpoint metadata formats understood by the reader.
+    pub checkpoint_format_versions: Vec<u32>,
+    /// The oldest smolvm release whose running machines this engine branches:
+    /// a machine started by that release or a newer one keeps branching after
+    /// the engine under it is upgraded to this one.
+    #[schema(example = "1.35.0")]
+    pub branch_source_floor: &'static str,
+    /// Whether the slice the VMs run in has its CPU and memory limits; absent
+    /// where this server keeps no such slice. A node whose slice has no
+    /// memory cap can lose the whole host to its VMs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vm_slice_limits: Option<crate::systemd_scope::VmSliceLimits>,
 }
 
 /// Machine counts for health response.
@@ -677,14 +1102,25 @@ pub struct CapacityResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_memory_available_mb: Option<u64>,
     /// Host memory (MB) a branch must leave free on this node. A branch of N
-    /// children is refused unless `host_memory_available_mb` covers this plus
-    /// `N * branch_child_overhead_mb` plus any fresh RAM generation it copies.
+    /// children is refused unless `host_memory_available_mb`, less
+    /// `branch_growth_owed_mb`, covers this plus
+    /// `N * (branch_child_overhead_mb + branch_child_growth_fraction * the
+    /// source's guest RAM)` plus any fresh RAM generation it copies.
     /// Omitted when branch memory admission is off or host memory is unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_reserve_mb: Option<u64>,
     /// Boot overhead (MB) branch admission charges per child on this node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_child_overhead_mb: Option<u64>,
+    /// Share of a child's guest RAM (0..=1) branch admission charges per child
+    /// on top of `branch_child_overhead_mb`, for the pages it dirties later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_child_growth_fraction: Option<f64>,
+    /// Growth (MB) branch admission has promised running branch children and
+    /// they have not yet taken: each child's charge less its private memory
+    /// now. Branch admission holds it back from `host_memory_available_mb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_growth_owed_mb: Option<u64>,
     /// Real disk (GB) consumed by VM storage + overlay files.
     pub used_disk_gb: u64,
     /// Disk space (bytes) the node's incremental checkpoint store held at its
@@ -742,6 +1178,27 @@ pub struct ApiErrorResponse {
 // ============================================================================
 // Machine Types
 // ============================================================================
+/// A named volume for a machine to mount.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NamedVolumeSpec {
+    /// The volume's name (letters, digits, `-`, `_`, `.`), within the
+    /// request's namespace if it has one. Made at first start if there is none.
+    #[schema(example = "pgdata")]
+    pub name: String,
+    /// Where the machine mounts it.
+    #[schema(example = "/data")]
+    pub target: String,
+    /// Mount it read-only.
+    #[serde(default)]
+    pub read_only: bool,
+    /// The size to make the volume if it does not exist, in GiB: what the
+    /// machine sees and so the most it can fill. Only what is written is
+    /// stored. Left out, the store's large default. A volume that exists
+    /// keeps its size.
+    #[serde(default)]
+    pub size_gb: Option<u64>,
+}
 
 /// Request to create a new machine.
 ///
@@ -776,13 +1233,41 @@ pub struct CreateMachineRequest {
     #[serde(default)]
     #[schema(example = json!(["/var/lib/docker", "/var/lib/containerd"]))]
     pub disk_volumes: Vec<String>,
+    /// Named volumes the machine mounts: disks kept in the host's volume
+    /// store, which outlive the machine (the CLI's `-v NAME:/path`). Linux
+    /// hosts with a volume store set; not with `from` or `registryRef`.
+    #[serde(default)]
+    pub volumes: Vec<NamedVolumeSpec>,
+    /// The namespace the machine's volumes are in: the tenant it belongs to.
+    /// A volume named NAME is kept as NAMESPACE.NAME, so no name one
+    /// namespace gives is another's volume. A host that serves more than one
+    /// tenant requires it. Lower-case letters and digits.
+    #[serde(default)]
+    pub volume_namespace: Option<String>,
+    /// Keep the machine's storage disk on this volume, in the request's
+    /// namespace, instead of in a file on the host (the CLI's
+    /// `--storage-volume`): its image, what its workload changes and
+    /// `/workspace` are then in the volume store, and a machine created with
+    /// the same volume on another host has them. Made at the machine's
+    /// storage size if there is none of this name. With `from`, only for an
+    /// artifact that names no volumes of its own.
+    #[serde(default)]
+    pub storage_volume: Option<String>,
+    /// Have the machine's first start take its volumes from a host that still
+    /// has them (see `takeVolumes` on start). For a machine being made again
+    /// because the host it ran on is gone. Refused for a machine with no
+    /// volumes.
+    #[serde(default)]
+    pub take_volumes: bool,
     /// Port mappings (host:guest).
     #[serde(default)]
     pub ports: Vec<PortSpec>,
-    /// Enable outbound network access (TSI).
-    /// Note: Only TCP/UDP supported, not ICMP (ping).
+    /// Outbound access: the cloud API's policy (`blocked`, `open`, or
+    /// `allowCidrs` with the hosts and CIDRs it may reach), or the older
+    /// `true`/`false`. Only TCP/UDP, not ICMP (ping).
     #[serde(default)]
-    pub network: bool,
+    #[schema(value_type = Option<MachineNetwork>)]
+    pub network: NetworkSetting,
     /// Enable GPU acceleration (Vulkan via virtio-gpu).
     #[serde(default)]
     pub gpu: bool,
@@ -795,6 +1280,12 @@ pub struct CreateMachineRequest {
     /// code, so enable it only for trusted workloads.
     #[serde(default)]
     pub nested_virt: bool,
+    /// Leave `/workspace` to the image: bind no storage-disk workspace there and
+    /// make no `/workspace` link, for a tool that manages `/workspace` itself
+    /// (syncs a folder into it or mounts its own disk there). The CLI's
+    /// `--no-workspace`.
+    #[serde(default)]
+    pub no_workspace: bool,
     /// Ask compatible CUDA frameworks to graph safe compiled regions.
     /// Implies CUDA; arbitrary eager CUDA calls are not captured.
     #[serde(default)]
@@ -858,6 +1349,15 @@ pub struct CreateMachineRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub credentials: Option<smolvm_protocol::CredentialPolicy>,
+    /// Extra CA roots the machine trusts beside the public ones, as PEM
+    /// certificates (the content, never a path on the server; at most 2 MiB).
+    /// They are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,
+    /// which `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and
+    /// trusted by the machine's credential interceptor for upstream
+    /// connections. Anything but certificates, such as a private key, is
+    /// refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_ca_roots: Option<String>,
     /// Network backend: `tsi` (outbound-only) or `virtio-net`.
     ///
     /// When omitted, machines created through the API default to `virtio-net`:
@@ -916,20 +1416,217 @@ pub struct CreateMachineRequest {
     #[schema(value_type = Object)]
     pub secrets: RequestSecretRefs,
     /// Environment variables for the machine's workload (init commands and the
-    /// entrypoint). For `from`/`registry_ref` machines these layer on top of
-    /// the artifact manifest's env; a request variable wins on name collision.
-    #[serde(default)]
+    /// entrypoint), by name. For `from`/`registry_ref` machines these layer on
+    /// top of the artifact manifest's env; a request variable wins on name
+    /// collision. A list of `{name, value}` is also accepted.
+    #[serde(default, deserialize_with = "env_vars")]
+    #[schema(value_type = std::collections::HashMap<String, String>)]
     pub env: Vec<EnvVar>,
     /// Working directory for the machine's workload. Overrides the artifact
     /// manifest's workdir when set.
     #[serde(default)]
     pub workdir: Option<String>,
+    /// What the machine runs, as the cloud API names it: an OCI image or a
+    /// `.smolmachine` artifact by reference. Instead of `image` or
+    /// `registryRef`.
+    #[serde(default)]
+    pub source: Option<MachineSource>,
+    /// The machine's size, as the cloud API names it. Instead of `cpus`,
+    /// `memoryMb`, `storageGb` and `diskDurability`.
+    #[serde(default)]
+    pub resources: Option<MachineResources>,
+    /// The workload command, overriding the image's entrypoint: a list, or one
+    /// string run with `sh -lc`. Instead of `entrypoint`.
+    #[serde(default, deserialize_with = "optional_command_argv")]
+    #[schema(value_type = Option<CommandSpec>)]
+    pub command: Option<Vec<String>>,
+    /// Labels to find and group machines by: at most 32; keys 1-63 chars of
+    /// `[a-z0-9]([a-z0-9._/-]*[a-z0-9])?`, values up to 255 chars.
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// A create's outbound access: the cloud API's policy, or the older flag.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum NetworkSetting {
+    /// The older `true`/`false`.
+    Flag(bool),
+    /// The cloud API's policy.
+    Policy(MachineNetwork),
+}
+
+impl Default for NetworkSetting {
+    fn default() -> Self {
+        NetworkSetting::Flag(false)
+    }
+}
+
+impl NetworkSetting {
+    /// Whether the machine gets outbound access at all.
+    pub fn enabled(&self) -> bool {
+        match self {
+            NetworkSetting::Flag(enabled) => *enabled,
+            NetworkSetting::Policy(MachineNetwork::Blocked) => false,
+            NetworkSetting::Policy(_) => true,
+        }
+    }
+}
+
+/// What a machine runs, as the cloud API names it.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum MachineSource {
+    /// An OCI image.
+    Image {
+        /// The image reference.
+        reference: String,
+        /// CPU architecture; this node runs its own.
+        #[serde(default)]
+        arch: Option<String>,
+    },
+    /// A `.smolmachine` artifact in a registry.
+    Smolmachine {
+        /// The artifact reference.
+        reference: String,
+        /// CPU architecture; this node runs its own.
+        #[serde(default)]
+        arch: Option<String>,
+    },
+    /// A checkpoint: restored with `PUT .../checkpoint`, never created.
+    Checkpoint {
+        /// The checkpoint's id.
+        reference: String,
+        /// CPU architecture.
+        #[serde(default)]
+        arch: Option<String>,
+    },
+}
+
+/// A machine's size, as the cloud API names it.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineResources {
+    /// vCPUs.
+    #[serde(default)]
+    pub cpus: Option<u32>,
+    /// Memory in MiB.
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+    /// Storage disk size in GiB.
+    #[serde(default)]
+    pub disk_gb: Option<u64>,
+    /// When guest disk writes must reach the host's disk.
+    #[serde(default)]
+    pub disk_durability: Option<crate::data::resources::DiskDurability>,
+}
+
+fn optional_command_argv<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    command_argv(de).map(Some)
+}
+
+impl CreateMachineRequest {
+    /// Fold the cloud API's fields (`source`, `resources`, `command`, a
+    /// network policy) into the ones the create path reads, refusing a request
+    /// that says the same thing both ways differently.
+    pub fn fold_cloud_shape(&mut self) -> Result<(), String> {
+        if let Some(source) = self.source.take() {
+            if self.image.is_some() || self.from.is_some() || self.registry_ref.is_some() {
+                return Err("give `source` or `image`/`from`/`registryRef`, not both".into());
+            }
+            match source {
+                MachineSource::Image { reference, .. } => self.image = Some(reference),
+                MachineSource::Smolmachine { reference, .. } => self.registry_ref = Some(reference),
+                MachineSource::Checkpoint { .. } => {
+                    return Err(
+                        "a checkpoint is restored with PUT /api/v1/machines/{name}/checkpoint, \
+                         not created"
+                            .into(),
+                    )
+                }
+            }
+        }
+        if let Some(resources) = self.resources.take() {
+            fn fold<T: PartialEq + Copy + std::fmt::Debug>(
+                slot: &mut Option<T>,
+                value: Option<T>,
+                names: &str,
+            ) -> Result<(), String> {
+                match (*slot, value) {
+                    (Some(a), Some(b)) if a != b => {
+                        Err(format!("{names} disagree ({a:?} and {b:?})"))
+                    }
+                    (None, Some(b)) => {
+                        *slot = Some(b);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+            let cpus = resources
+                .cpus
+                .map(|cpus| {
+                    u8::try_from(cpus).map_err(|_| format!("resources.cpus {cpus} is too many"))
+                })
+                .transpose()?;
+            fold(&mut self.cpus, cpus, "cpus and resources.cpus")?;
+            fold(
+                &mut self.mem,
+                resources.memory_mb,
+                "memoryMb and resources.memoryMb",
+            )?;
+            fold(
+                &mut self.storage_gb,
+                resources.disk_gb,
+                "storageGb and resources.diskGb",
+            )?;
+            fold(
+                &mut self.disk_durability,
+                resources.disk_durability,
+                "diskDurability and resources.diskDurability",
+            )?;
+        }
+        if let Some(command) = self.command.take() {
+            if !self.entrypoint.is_empty() {
+                return Err("give `command` or `entrypoint`, not both".into());
+            }
+            self.entrypoint = command;
+        }
+        if let NetworkSetting::Policy(policy) = &self.network {
+            match policy {
+                MachineNetwork::Blocked | MachineNetwork::Open => {}
+                MachineNetwork::AllowCidrs { cidrs, hosts } => {
+                    if cidrs.is_empty() && hosts.is_empty() {
+                        return Err(
+                            "allowCidrs network mode requires at least one CIDR or host".into()
+                        );
+                    }
+                    if self.allowed_cidrs.is_some() || self.allowed_hosts.is_some() {
+                        return Err(
+                            "give an allowCidrs `network` or `allowedCidrs`/`allowedHosts`, not both".into(),
+                        );
+                    }
+                    self.allowed_cidrs = (!cidrs.is_empty()).then(|| cidrs.clone());
+                    self.allowed_hosts = (!hosts.is_empty()).then(|| hosts.clone());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Machine status information.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineInfo {
+    /// Set on a start whose VM booted but whose image workload failed to
+    /// launch: the machine is reachable by exec, but its server is not running.
+    /// The start is not refused, so a caller that needs the workload must check
+    /// this; a later start retries the launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_error: Option<String>,
     /// Maximum number of backing layers across storage, overlay and cache disks.
     /// Measured on machine detail requests; omitted when unavailable. A raw or
     /// standalone disk has depth zero. This is not the branch generation.
@@ -1007,7 +1704,10 @@ pub struct MachineInfo {
     /// The machine's shared cache disk, its base named by file name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_disk: Option<CacheDiskSpec>,
-    /// Whether ordinary starts launch this machine as a branch source.
+    /// Whether this machine can be branched as it is: how it was launched while
+    /// it runs (a plain-created machine started with `branchable` is one, a
+    /// branchable-created one started plain is not), else whether an ordinary
+    /// start launches it as a branch source.
     pub branchable: bool,
     /// Legacy alias for `branchable`.
     pub forkable: bool,
@@ -1037,8 +1737,10 @@ pub struct MachineInfo {
     pub egress_bytes: Option<u64>,
     /// Matches against the operator's egress watchlist (`smolvm serve
     /// --egress-watchlist`), and stratum handshakes under the built-in label
-    /// `stratum` (a miner logging in to its pool, whatever the pool), grouped
-    /// by label and destination, latest first. Omitted when there are none. Recorded by the host-side network stack the
+    /// `stratum` (a miner logging in to its pool, whatever the pool), and
+    /// `tls-unreadable` for a TLS opening whose server name cannot be read
+    /// while a watchlist is attached, grouped by label and destination, latest
+    /// first. Omitted when there are none. Recorded by the host-side network stack the
     /// guest cannot reach, for virtio-net machines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub egress_signals: Option<Vec<crate::agent::EgressSignal>>,
@@ -1053,6 +1755,14 @@ pub struct MachineInfo {
     /// machines, stopped machines, and a summary older than two minutes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub egress_flows: Option<crate::agent::EgressFlowSummary>,
+    /// Pressure stall information from inside the guest
+    /// (`/proc/pressure/{cpu,memory,io}`), refreshed about every 15 s: how
+    /// much of the time tasks waited for CPU, memory or IO, which the host's
+    /// view of the VMM process cannot tell. Omitted for stopped machines,
+    /// before the first sample, for a guest kernel without PSI, and for a
+    /// sample older than two minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<crate::agent::GuestPressure>,
     /// Host-minted identity of this launch, as carried by mediated egress
     /// decisions (`machineId`), so a decider can map flows to the machine up
     /// front. Present only while a mediated-egress machine is running.
@@ -1102,6 +1812,9 @@ pub struct MachineInfo {
     pub disk_used_mb: Option<u64>,
     /// Creation timestamp (seconds since Unix epoch).
     pub created_at: u64,
+    /// Labels: metadata to find and group machines by, as the cloud API
+    /// answers them.
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 /// One egress denial: the machine's egress policy refused an outbound
@@ -1214,11 +1927,11 @@ pub struct ResizeMachineRequest {
     /// Total usable RAM allocation in MiB (live growth, optional).
     #[serde(default, rename = "memoryMb")]
     pub mem: Option<u32>,
-    /// Target online CPU count; shrinking requires a compatible Linux x86_64 runtime and agent.
+    /// Target online CPU count; shrinking requires a compatible Linux runtime and agent.
     #[serde(default)]
     pub cpus: Option<u8>,
     /// Storage disk size in GiB (expand only, optional).
-    #[serde(default)]
+    #[serde(default, rename = "diskGb", alias = "storageGb")]
     #[schema(example = 50)]
     pub storage_gb: Option<u64>,
     /// Overlay disk size in GiB (expand only, optional).
@@ -1360,6 +2073,14 @@ pub struct StartMachineRequest {
     #[serde(default, alias = "forkable")]
     pub branchable: bool,
 
+    /// Take the machine's volumes for this start from a host that still has
+    /// them (the CLI's `--take-volumes`). For a host that is gone: what it
+    /// had not sent to the store is lost, except what a volume's log beyond
+    /// that host holds, which is played first. Refused for a machine that
+    /// mounts no volumes.
+    #[serde(default)]
+    pub take_volumes: bool,
+
     /// The `branchPoolSize` query parameter, accepted in the body too.
     #[serde(default, alias = "forkPoolSize")]
     pub branch_pool_size: Option<u32>,
@@ -1369,7 +2090,18 @@ pub struct StartMachineRequest {
     pub cuda_vram_limit_mib: Option<u64>,
 }
 
-/// Host interceptor binding supplied in a machine start request.
+/// Optional body for `POST /machines/{name}/resume`.
+/// No body or `{}` preserves the existing behavior for unmediated machines.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeMachineRequest {
+    /// Per-launch host interceptor, validated as on start. Credentials are
+    /// never saved in the machine record or its checkpoint.
+    #[serde(default)]
+    pub egress_interceptor: Option<ExternalInterceptorSpec>,
+}
+
+/// Host interceptor binding supplied in a machine start or resume request.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ExternalInterceptorSpec {
@@ -1407,6 +2139,30 @@ impl ExternalInterceptorSpec {
         })
     }
 }
+/// Request to replace a machine's credential bindings (`PUT /api/v1/machines/{name}/credential-bindings`).
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+pub struct CredentialBindingsRequest {
+    /// The machine's bindings after the change: kept ones keep their placeholders, added ones get new ones, and any
+    /// left out are removed.
+    #[schema(value_type = Vec<Object>)]
+    pub credentials: Vec<smolvm_protocol::credentials::CredentialBinding>,
+}
+
+/// What a bindings change did.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialBindingsResponse {
+    /// The machine's binding names now.
+    pub bindings: Vec<String>,
+    /// The running machine uses them from its next request.
+    pub live: bool,
+    /// The machine runs but booted without bindings: they apply from its next start.
+    pub at_next_start: bool,
+    /// Bindings a `live` machine did not take because its guest agent could not trust the CA they need: they apply
+    /// from its next start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred: Vec<String>,
+}
 
 /// Values for a machine's credential bindings, by binding name.
 ///
@@ -1422,6 +2178,58 @@ pub struct CredentialValuesRequest {
     /// clears it.
     #[serde(default)]
     pub values: std::collections::BTreeMap<String, String>,
+}
+
+/// Most children one batch branch makes, as the cloud API allows.
+pub const MAX_BRANCH_BATCH: u32 = 64;
+
+/// Request to branch a running source into many children in one call, as the
+/// cloud API takes it. All or nothing: if any child fails, every child made is
+/// deleted.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ForkBatchRequest {
+    /// Explicit child names. When non-empty, its length is the batch size and
+    /// `count` is ignored; otherwise children are named `{namePrefix}-{n}`,
+    /// skipping names already taken.
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// Number of children to branch (1 to 64). Ignored when `names` is given.
+    #[serde(default)]
+    pub count: u32,
+    /// Prefix for children named by `count`; the source's name by default.
+    #[serde(default)]
+    pub name_prefix: Option<String>,
+    /// Let every child become another branch source.
+    #[serde(default)]
+    pub branchable: bool,
+    /// Keep the source paused as a reusable branch base, as for one branch.
+    #[serde(default)]
+    pub freeze_source: bool,
+    /// Keep the source's machine-id in every child, as for one branch.
+    #[serde(default)]
+    pub keep_machine_id: bool,
+    /// Labels for every child; the source's labels when omitted.
+    #[serde(default)]
+    pub labels: Option<std::collections::BTreeMap<String, String>>,
+    /// Inbound port forwards for every child; fresh host ports when empty, so
+    /// siblings do not collide.
+    #[serde(default)]
+    pub ports: Vec<PortSpec>,
+    /// Taken for the cloud API's sake: a node places nothing, so it is unused.
+    #[serde(default)]
+    pub expected_busy_cpus: Option<f64>,
+    /// Taken for the cloud API's sake: a node places nothing, so it is unused.
+    #[serde(default)]
+    pub wait_for_capacity_seconds: Option<u64>,
+}
+
+/// The children of a batch branch, in request order.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkBatchResponse {
+    /// The children made.
+    pub clones: Vec<MachineInfo>,
 }
 
 /// Request to branch a running, branchable source machine into a new child.
@@ -1458,6 +2266,13 @@ pub struct ForkRequest {
     /// Keep the source paused as a reusable branch base.
     #[serde(default)]
     pub freeze_source: bool,
+    /// Keep the source's `/etc/machine-id` (and dbus id) in the clone instead
+    /// of minting a fresh one. Hostname, SSH host keys and cloud-init state are
+    /// still re-minted. For same-tenant fan-out whose tools key a per-machine
+    /// cache by machine id (Nx names its cache database after it), so a warm
+    /// source's cache stays visible in every clone.
+    #[serde(default)]
+    pub keep_machine_id: bool,
     /// Maximum seconds to wait for the golden workload's forkpoint. Defaults
     /// to 240 when `waitReady` or `hold` is enabled.
     #[serde(default)]
@@ -2062,5 +2877,170 @@ mod registry_auth_tests {
         let legacy_pool: StartMachineQuery =
             serde_json::from_value(serde_json::json!({"forkPoolSize": 4})).unwrap();
         assert_eq!(legacy_pool.fork_pool_size, Some(4));
+    }
+
+    #[test]
+    fn exec_takes_the_cloud_shape_and_the_older_one_alike() {
+        let cloud: ExecRequest = serde_json::from_value(serde_json::json!({
+            "command": "echo hi",
+            "cwd": "/srv",
+            "timeoutSeconds": 5,
+            "env": {"B": "2", "A": "1"},
+            "stream": true
+        }))
+        .unwrap();
+        assert_eq!(cloud.command, ["sh", "-lc", "echo hi"]);
+        assert_eq!(cloud.workdir.as_deref(), Some("/srv"));
+        assert_eq!(cloud.timeout_secs, Some(5));
+        assert_eq!(
+            EnvVar::to_tuples(&cloud.env),
+            [
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "2".to_string())
+            ]
+        );
+        assert!(cloud.stream);
+
+        let older: ExecRequest = serde_json::from_value(serde_json::json!({
+            "command": ["echo", "hi"],
+            "workdir": "/srv",
+            "timeoutSecs": 5,
+            "env": [{"name": "A", "value": "1"}]
+        }))
+        .unwrap();
+        assert_eq!(older.command, ["echo", "hi"]);
+        assert_eq!(older.workdir.as_deref(), Some("/srv"));
+        assert_eq!(older.timeout_secs, Some(5));
+        assert_eq!(
+            EnvVar::to_tuples(&older.env),
+            [("A".to_string(), "1".to_string())]
+        );
+        assert!(!older.stream);
+
+        // Still strict: a misspelled safety field, an empty shell line and a
+        // malformed env are refused, not dropped.
+        for body in [
+            serde_json::json!({"command": ["true"], "timeout_seconds": 5}),
+            serde_json::json!({"command": "  "}),
+            serde_json::json!({"command": ["true"], "env": "A=1"}),
+            serde_json::json!({"command": 7}),
+        ] {
+            assert!(
+                serde_json::from_value::<ExecRequest>(body.clone()).is_err(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_sessions_take_the_cloud_names_and_the_older_ones_alike() {
+        let cloud: CreateExecSessionRequest = serde_json::from_value(serde_json::json!({
+            "command": "make",
+            "cwd": "/src",
+            "timeoutSeconds": 60,
+            "waitSeconds": 10,
+            "env": {"CI": "1"}
+        }))
+        .unwrap();
+        let older: CreateExecSessionRequest = serde_json::from_value(serde_json::json!({
+            "command": ["sh", "-lc", "make"],
+            "workdir": "/src",
+            "timeoutSecs": 60,
+            "waitSecs": 10,
+            "env": [{"name": "CI", "value": "1"}]
+        }))
+        .unwrap();
+        for req in [&cloud, &older] {
+            assert_eq!(req.command, ["sh", "-lc", "make"]);
+            assert_eq!(req.workdir.as_deref(), Some("/src"));
+            assert_eq!((req.timeout_secs, req.wait_secs), (Some(60), Some(10)));
+            assert_eq!(
+                EnvVar::to_tuples(&req.env),
+                [("CI".to_string(), "1".to_string())]
+            );
+        }
+    }
+
+    #[test]
+    fn a_create_in_the_cloud_shape_folds_into_the_fields_the_create_path_reads() {
+        let mut cloud: CreateMachineRequest = serde_json::from_value(serde_json::json!({
+            "name": "web",
+            "source": {"type": "image", "reference": "alpine:3.20", "arch": "arm64"},
+            "resources": {"cpus": 2, "memoryMb": 1024, "diskGb": 30},
+            "command": "python3 -m http.server",
+            "network": {"mode": "allowCidrs", "cidrs": ["10.0.0.0/8"], "hosts": ["pypi.org"]},
+            "env": {"MODE": "prod"},
+            "labels": {"team": "web"}
+        }))
+        .unwrap();
+        cloud.fold_cloud_shape().unwrap();
+        assert_eq!(cloud.image.as_deref(), Some("alpine:3.20"));
+        assert_eq!(
+            (cloud.cpus, cloud.mem, cloud.storage_gb),
+            (Some(2), Some(1024), Some(30))
+        );
+        assert_eq!(cloud.entrypoint, ["sh", "-lc", "python3 -m http.server"]);
+        assert!(cloud.network.enabled());
+        assert_eq!(cloud.allowed_cidrs, Some(vec!["10.0.0.0/8".to_string()]));
+        assert_eq!(cloud.allowed_hosts, Some(vec!["pypi.org".to_string()]));
+        assert_eq!(
+            EnvVar::to_tuples(&cloud.env),
+            [("MODE".to_string(), "prod".to_string())]
+        );
+        assert_eq!(cloud.labels.get("team").map(String::as_str), Some("web"));
+
+        let mut older: CreateMachineRequest = serde_json::from_value(serde_json::json!({
+            "name": "web", "image": "alpine:3.20", "cpus": 2, "memoryMb": 1024, "network": true,
+            "registryRef": null, "env": [{"name": "MODE", "value": "prod"}]
+        }))
+        .unwrap();
+        older.fold_cloud_shape().unwrap();
+        assert!(older.network.enabled());
+        assert_eq!((older.cpus, older.mem), (Some(2), Some(1024)));
+
+        let smolmachine = |v: serde_json::Value| {
+            let mut req: CreateMachineRequest = serde_json::from_value(v).unwrap();
+            req.fold_cloud_shape().map(|()| req)
+        };
+        let req = smolmachine(serde_json::json!({"source": {"type": "smolmachine", "reference": "smolmachines.com/app:v1"}, "network": {"mode": "blocked"}})).unwrap();
+        assert_eq!(req.registry_ref.as_deref(), Some("smolmachines.com/app:v1"));
+        assert!(!req.network.enabled());
+
+        for (body, why) in [
+            (
+                serde_json::json!({"source": {"type": "image", "reference": "a"}, "image": "b"}),
+                "both sources",
+            ),
+            (
+                serde_json::json!({"source": {"type": "checkpoint", "reference": "ck"}}),
+                "a checkpoint",
+            ),
+            (
+                serde_json::json!({"command": ["a"], "entrypoint": ["b"]}),
+                "command and entrypoint",
+            ),
+            (
+                serde_json::json!({"cpus": 2, "resources": {"cpus": 4}}),
+                "disagreeing cpus",
+            ),
+            (
+                serde_json::json!({"resources": {"cpus": 300}}),
+                "too many cpus",
+            ),
+            (
+                serde_json::json!({"network": {"mode": "allowCidrs"}}),
+                "an empty allow list",
+            ),
+            (
+                serde_json::json!({"network": {"mode": "allowCidrs", "cidrs": ["1.1.1.1/32"]}, "allowedCidrs": ["2.2.2.2/32"]}),
+                "two allow lists",
+            ),
+        ] {
+            assert!(smolmachine(body).is_err(), "{why} must be refused");
+        }
+        assert!(serde_json::from_value::<CreateMachineRequest>(
+            serde_json::json!({"network": {"mode": "wide"}})
+        )
+        .is_err());
     }
 }

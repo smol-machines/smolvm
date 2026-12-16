@@ -1,6 +1,7 @@
 //! HTTP request handlers.
 
 pub mod exec;
+pub mod exec_sessions;
 pub mod files;
 pub mod health;
 pub mod images;
@@ -33,17 +34,36 @@ pub(crate) const MAX_REQ_SECRETS_PER_REQUEST: usize = 64;
 /// across exec/run handlers.
 pub(crate) fn record_secret_refs_env(
     entry: &std::sync::Arc<parking_lot::Mutex<MachineEntry>>,
+    record: Option<&crate::config::VmRecord>,
 ) -> Result<Vec<(String, String)>, ApiError> {
-    let (refs, credential_env) = {
-        let guard = entry.lock();
-        let credentials = guard.credentials.as_ref();
-        crate::credentials::workload_env(
-            credentials.map(|c| &c.policy),
-            credentials
-                .map(|c| &c.placeholders)
-                .unwrap_or(&Default::default()),
-            &guard.secret_refs,
-        )
+    // The record is the machine's own: the cached entry outlives a CLI delete
+    // and re-create under the same name, and its secrets would reach the
+    // successor, which was granted none of them.
+    let (refs, credential_env) = match record {
+        Some(record) => crate::credentials::workload_env(
+            record.credential_policy.as_ref(),
+            &record.credential_placeholders,
+            &record.secret_refs,
+            &record.credential_withheld_variables,
+            record.extra_ca_roots.is_some(),
+            &record.env,
+        ),
+        None => {
+            let guard = entry.lock();
+            let credentials = guard.credentials.as_ref();
+            crate::credentials::workload_env(
+                credentials.map(|c| &c.policy),
+                credentials
+                    .map(|c| &c.placeholders)
+                    .unwrap_or(&Default::default()),
+                &guard.secret_refs,
+                credentials
+                    .map(|c| &c.withheld_variables)
+                    .unwrap_or(&Default::default()),
+                credentials.is_some_and(|c| c.upstream_roots_pem.is_some()),
+                &[],
+            )
+        }
     };
     let mut env = if refs.is_empty() {
         Vec::new()
@@ -133,13 +153,32 @@ pub(crate) fn machine_command_context(
     let mut env = record.map(|record| record.env.clone()).unwrap_or_default();
     use crate::util::layer_env;
     layer_env(&mut env, crate::api::types::EnvVar::to_tuples(request_env));
-    layer_env(&mut env, record_secret_refs_env(entry)?);
+    layer_env(&mut env, record_secret_refs_env(entry, record)?);
+    // A CA variable the request sets wins over the one naming the machine's trust bundle.
+    layer_env(
+        &mut env,
+        crate::api::types::EnvVar::to_tuples(request_env)
+            .into_iter()
+            .filter(|(key, _)| smolvm_protocol::credentials::is_guest_trust_var(key))
+            .collect(),
+    );
     layer_env(
         &mut env,
         crate::secrets::expose_into_env(resolve_request_secrets(request_secrets)?),
     );
     let workdir = request_workdir.or_else(|| record.and_then(|record| record.workdir.clone()));
     Ok((env, workdir))
+}
+
+/// The user a command in the machine runs as: the one the request names, else
+/// the one the machine was made with (or resolved from its image at first
+/// start), as `smolvm machine exec` and the embedded runtime do. A `run`,
+/// which names an image of its own, takes the request's user only.
+pub(crate) fn machine_command_user(
+    request_user: Option<String>,
+    record: Option<&crate::config::VmRecord>,
+) -> Option<String> {
+    request_user.or_else(|| record.and_then(|record| record.user.clone()))
 }
 
 /// Validate an incoming `req.secrets` map against:
@@ -207,7 +246,9 @@ pub(crate) fn validate_fork_secrets(
                 rule
             ))
         })?;
-        crate::secrets::validate_ref(r, crate::secrets::ResolutionScope::TrustedLocal)
+        // An HTTP caller is untrusted, as on create, exec and run: a ref it
+        // names would be resolved on this host at every exec in the child.
+        crate::secrets::validate_ref(r, crate::secrets::ResolutionScope::Untrusted)
             .map_err(|e| ApiError::BadRequest(format!("fork secret '{}': {}", name, e)))?;
     }
     Ok(())
@@ -260,6 +301,84 @@ pub(crate) fn resolve_request_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An API exec runs as the machine's user, as `machine exec` and the
+    /// embedded runtime do, unless the request names one.
+    #[test]
+    fn an_exec_runs_as_the_machines_user_unless_the_request_names_one() {
+        let mut record = crate::config::VmRecord::new("m".into(), 1, 128, vec![], vec![], false);
+        record.user = Some("1000:1000".into());
+        assert_eq!(
+            machine_command_user(None, Some(&record)).as_deref(),
+            Some("1000:1000")
+        );
+        assert_eq!(
+            machine_command_user(Some("root".into()), Some(&record)).as_deref(),
+            Some("root")
+        );
+        assert_eq!(machine_command_user(None, None), None);
+    }
+
+    /// A machine deleted and re-created under its name by the CLI leaves
+    /// serve's cached entry behind; the successor's commands get the secrets
+    /// its own record grants, not its predecessor's.
+    #[test]
+    fn api_commands_take_secrets_from_the_record_not_a_stale_entry() {
+        let host_var = format!("SMOLVM_TEST_PREDECESSOR_SECRET_{}", std::process::id());
+        std::env::set_var(&host_var, "hunter2");
+        let name = format!("secret-successor-{:032x}", rand::random::<u128>());
+        let mut predecessor =
+            crate::config::VmRecord::new(name.clone(), 1, 128, vec![], vec![], false);
+        predecessor.secret_refs.insert(
+            "DB_PASSWORD".into(),
+            serde_json::from_value(serde_json::json!({ "from_env": host_var })).unwrap(),
+        );
+        let entry = std::sync::Arc::new(parking_lot::Mutex::new(
+            crate::api::handlers::machines::machine_entry_from_record(
+                &predecessor,
+                crate::agent::AgentManager::for_vm(&name).unwrap(),
+            ),
+        ));
+        let successor = crate::config::VmRecord::new(name, 1, 128, vec![], vec![], false);
+
+        let env = record_secret_refs_env(&entry, Some(&successor)).unwrap();
+        assert!(env.iter().all(|(key, _)| key != "DB_PASSWORD"), "{env:?}");
+        let env = record_secret_refs_env(&entry, Some(&predecessor)).unwrap();
+        assert!(env
+            .iter()
+            .any(|(key, value)| key == "DB_PASSWORD" && value == "hunter2"));
+        std::env::remove_var(&host_var);
+    }
+
+    /// An API command on a machine with extra CA roots gets the trust variables naming its bundle, except one
+    /// the request or the machine sets itself.
+    #[test]
+    fn a_request_trust_variable_wins_over_the_bundle() {
+        let name = format!("extra-roots-{:032x}", rand::random::<u128>());
+        let mut record = crate::config::VmRecord::new(name.clone(), 1, 128, vec![], vec![], false);
+        record.extra_ca_roots = Some("roots".into());
+        record.env = vec![("GIT_SSL_CAINFO".into(), "/etc/machine.pem".into())];
+        let entry = std::sync::Arc::new(parking_lot::Mutex::new(
+            crate::api::handlers::machines::machine_entry_from_record(
+                &record,
+                crate::agent::AgentManager::for_vm(&name).unwrap(),
+            ),
+        ));
+        let request = [crate::api::types::EnvVar {
+            name: "SSL_CERT_FILE".into(),
+            value: "/etc/request.pem".into(),
+        }];
+        let (env, _) =
+            machine_command_context(&entry, Some(&record), &request, &BTreeMap::new(), None)
+                .unwrap();
+        let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!(get("SSL_CERT_FILE"), Some("/etc/request.pem"));
+        assert_eq!(get("GIT_SSL_CAINFO"), Some("/etc/machine.pem"));
+        assert_eq!(
+            get("NODE_EXTRA_CA_CERTS"),
+            Some(smolvm_protocol::credentials::GUEST_CA_BUNDLE)
+        );
+    }
     use smolvm_protocol::SecretRef;
     use std::collections::BTreeMap;
 
@@ -300,24 +419,28 @@ mod tests {
     }
 
     #[test]
-    fn validate_fork_secrets_accepts_host_refs_but_rejects_bad_shape() {
-        // Fork secrets are operator-declared (TrustedLocal), so unlike the
-        // untrusted request path they MAY resolve from host env/absolute files —
-        // they become the clone's persisted secret_refs.
-        let mut refs = BTreeMap::new();
-        refs.insert("GUEST_TOKEN".to_string(), env_ref("HOST_TOKEN"));
-        refs.insert(
+    fn validate_fork_secrets_refuses_host_refs_and_bad_shape() {
+        // A branch or fork request comes from an HTTP caller, so like create,
+        // exec and run it may name no host environment variable or file.
+        let mut env = BTreeMap::new();
+        env.insert("GUEST_TOKEN".to_string(), env_ref("HOST_TOKEN"));
+        assert!(matches!(
+            validate_fork_secrets(&env),
+            Err(ApiError::BadRequest(_))
+        ));
+        let mut file = BTreeMap::new();
+        file.insert(
             "GUEST_KEY".to_string(),
             SecretRef {
                 from_env: None,
-                from_file: Some("/abs/key".into()),
+                from_file: Some("/etc/shadow".into()),
                 from_keychain: None,
             },
         );
-        assert!(
-            validate_fork_secrets(&refs).is_ok(),
-            "host refs must be allowed for fork"
-        );
+        assert!(matches!(
+            validate_fork_secrets(&file),
+            Err(ApiError::BadRequest(_))
+        ));
 
         // Empty is fine (the common case).
         assert!(validate_fork_secrets(&BTreeMap::new()).is_ok());
@@ -327,21 +450,6 @@ mod tests {
         bad.insert("HAS=EQ".to_string(), env_ref("HOST"));
         assert!(matches!(
             validate_fork_secrets(&bad),
-            Err(ApiError::BadRequest(_))
-        ));
-
-        // A relative file path is rejected (validate_ref TrustedLocal).
-        let mut rel = BTreeMap::new();
-        rel.insert(
-            "K".to_string(),
-            SecretRef {
-                from_env: None,
-                from_file: Some("relative/path".into()),
-                from_keychain: None,
-            },
-        );
-        assert!(matches!(
-            validate_fork_secrets(&rel),
             Err(ApiError::BadRequest(_))
         ));
     }

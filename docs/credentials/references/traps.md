@@ -48,6 +48,8 @@ Measured refusals, each decided on the host before anything was forwarded:
 | placeholder in the query string | `403 smolvm credentials: placeholders are substituted in request headers only` |
 | placeholder in a form body | the same; from v1.27.0 `403 smolvm credentials: body substitution is disabled for this binding`, unless the binding has `:body` |
 | the placeholder in two headers | `403 smolvm credentials: a request may carry one placeholder` |
+| a placeholder quoted in a JSON body, such as an agent's history holding `gh auth status` output | forwarded as written from v1.40.1; up to v1.40.0 `403 smolvm credentials: a request may carry one placeholder` (or `unknown placeholder`) on every request that carried the history |
+| masked or truncated placeholder text (`SMOL_PLACEHOLDER_GITHUB_****`) in the query, a header or a form body | forwarded as written after v1.40.4; up to v1.40.4 refused like a placeholder there |
 | a made-up `SMOL_PLACEHOLDER_DEMO_...` | `403 smolvm credentials: unknown placeholder` |
 | placeholder in `Cookie` | `403 smolvm credentials: placeholders are not substituted in routing or framing headers` |
 | any substituted request, machine started without the value | `502 smolvm credentials: credential unavailable` |
@@ -114,3 +116,7 @@ credentialed machine from an image, which is what `scripts/create-credentialed.s
 **On v1.22.2 it binds.** The same `create --from` of an image pack with `--credential`, then
 `machine start`, measured on macOS arm64 on 2026-10-03: one `SMOL_PLACEHOLDER` variable in the
 guest's environment and `/run/smol/credentials/ca.pem` present.
+
+**From v1.35.0 a CLI restore can re-authorize the bindings** (#2182): a restore whose `--credential`
+flags match every captured binding exactly reads their values on this host instead of erroring, and
+a CLI start or branch of a machine whose values only an API caller could supply now fails.

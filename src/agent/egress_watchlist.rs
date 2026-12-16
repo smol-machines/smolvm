@@ -140,10 +140,22 @@ fn refresh_once(source: &Source) {
     match read_valid(&source.path) {
         Ok(contents) => {
             state.contents = contents;
+            // Forget machines deleted since they were provisioned. Nothing else
+            // removes them, so on a node creating machines all day the set grew
+            // without bound and every change wrote into thousands of directories
+            // that no longer exist, one warning each.
+            state.provisioned.retain(|dir| dir.is_dir());
             let dirs = copies(&state);
             for dir in &dirs {
-                if let Err(e) = write_copy(dir, &state.contents) {
-                    tracing::warn!(dir = %dir.display(), error = %e, "egress watchlist copy not refreshed");
+                match write_copy(dir, &state.contents) {
+                    Ok(()) => {}
+                    // Deleted between the scan and the write: nothing to protect.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dir.is_dir() => {
+                        state.provisioned.remove(dir);
+                    }
+                    Err(e) => {
+                        tracing::warn!(dir = %dir.display(), error = %e, "egress watchlist copy not refreshed")
+                    }
                 }
             }
             tracing::info!(copies = dirs.len(), "egress watchlist refreshed");
@@ -217,6 +229,38 @@ mod tests {
             std::fs::read_to_string(vm.join(EGRESS_WATCHLIST_FILE)).unwrap(),
             updated,
             "a bad edit leaves the last good copy"
+        );
+    }
+
+    /// A machine deleted after it was provisioned is forgotten at the next
+    /// refresh instead of being written to (and warned about) forever.
+    #[test]
+    fn a_refresh_forgets_deleted_machines() {
+        let root = tempfile::tempdir().unwrap();
+        let list = root.path().join("list");
+        std::fs::write(&list, VALID).unwrap();
+        let live = root.path().join("live");
+        let gone = root.path().join("gone");
+        std::fs::create_dir(&live).unwrap();
+        let source = Source {
+            path: list.clone(),
+            state: Mutex::new(SourceState {
+                contents: Vec::new(),
+                modified: None,
+                provisioned: HashSet::from([live.clone(), gone.clone()]),
+            }),
+        };
+        refresh_once(&source);
+        let state = source.state.lock().unwrap();
+        assert!(state.provisioned.contains(&live));
+        assert!(
+            !state.provisioned.contains(&gone),
+            "a deleted machine is forgotten"
+        );
+        assert!(live.join(EGRESS_WATCHLIST_FILE).is_file());
+        assert!(
+            !gone.exists(),
+            "nothing recreates a deleted machine's directory"
         );
     }
 

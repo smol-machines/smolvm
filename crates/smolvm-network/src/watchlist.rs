@@ -57,7 +57,12 @@ type Digest32 = [u8; 32];
 pub struct Watchlist {
     dns: HashMap<Digest32, Entry>,
     ip: HashMap<Digest32, Entry>,
+    /// Some name entry refuses what it matches.
+    blocks_names: bool,
 }
+
+/// Label recorded for a TLS opening whose server name cannot be read.
+pub const UNREADABLE_HELLO_SIGNAL: &str = "tls-unreadable";
 
 /// What one line of the list says to do with a match.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +158,7 @@ impl Watchlist {
                 return Err(err("too many entries"));
             }
         }
+        list.blocks_names = list.dns.values().any(|entry| entry.block);
         Ok(list)
     }
 
@@ -198,6 +204,12 @@ impl Watchlist {
         if self.ip.is_empty() {
             return None;
         }
+        // An IPv4-mapped IPv6 address reaches the same host as its IPv4 form,
+        // so it must hash as that form or a listed host is reached by spelling.
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            IpAddr::V4(_) => ip,
+        };
         self.ip.get(&digest(&ip.to_string()))
     }
 }
@@ -313,6 +325,22 @@ impl WatchlistSource {
     pub fn observe_ip(&self, ip: IpAddr, dest: &str) -> Verdict {
         self.record_once(|list| list.entry_ip(ip).cloned(), dest)
     }
+
+    /// What the list says about a TLS opening to `dest` whose server name
+    /// cannot be read. It could be any name, so it is recorded, and refused
+    /// when the list refuses any name: otherwise a guest reaches a blocked
+    /// name by framing its hello so only the server reads it.
+    pub fn observe_unreadable_hello(&self, dest: &str) -> Verdict {
+        self.record_once(
+            |list| {
+                Some(Entry {
+                    label: UNREADABLE_HELLO_SIGNAL.to_string(),
+                    block: list.blocks_names,
+                })
+            },
+            dest,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +349,33 @@ mod tests {
 
     fn hex(text: &str) -> String {
         digest(text).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn an_unreadable_hello_is_recorded_and_refused_only_where_names_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch = dir.path().join("watch");
+        std::fs::write(
+            &watch,
+            format!("w1 dns-sha256:{}\n", hex("watched.example")),
+        )
+        .unwrap();
+        let source = WatchlistSource::open(watch.clone()).unwrap();
+        let verdict = source.observe_unreadable_hello("203.0.113.7:443");
+        assert_eq!(verdict.record.as_deref(), Some(UNREADABLE_HELLO_SIGNAL));
+        assert!(!verdict.block);
+
+        let block = dir.path().join("block");
+        std::fs::write(
+            &block,
+            format!("w1 dns-sha256:{} block\n", hex("watched.example")),
+        )
+        .unwrap();
+        let source = WatchlistSource::open(block).unwrap();
+        assert!(source.observe_unreadable_hello("203.0.113.7:443").block);
+        // a repeat is quiet but still refused
+        let again = source.observe_unreadable_hello("203.0.113.7:443");
+        assert!(again.record.is_none() && again.block);
     }
 
     #[test]
@@ -348,6 +403,11 @@ mod tests {
             Some("w3")
         );
         assert_eq!(list.match_ip("192.0.2.8".parse().unwrap()), None);
+        // The IPv4-mapped spelling is the same host.
+        assert_eq!(
+            list.match_ip("::ffff:192.0.2.7".parse().unwrap()),
+            Some("w2")
+        );
     }
 
     #[test]

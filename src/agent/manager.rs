@@ -71,7 +71,9 @@ impl BootProgress {
 }
 
 fn console_len(path: Option<&Path>) -> u64 {
-    path.and_then(|path| std::fs::metadata(path).ok())
+    // The log itself, never what a link the machine left at its name names.
+    path.and_then(|path| std::fs::symlink_metadata(path).ok())
+        .filter(|meta| meta.is_file())
         .map_or(0, |meta| meta.len())
 }
 
@@ -113,12 +115,25 @@ fn agent_ready_timeout(is_cuda_clone: bool) -> Duration {
 // Re-use shared polling constants from process module.
 use crate::process::FAST_POLL_INTERVAL;
 
-/// Timeout for agent to stop gracefully before force kill.
+/// How long a stop whose shutdown handshake failed waits for the VM to have
+/// exited on its own before reporting it left alive for a retry.
 /// Reduced from 5s - VMs typically exit within 100ms after shutdown signal.
 const AGENT_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a VM whose guest acknowledged shutdown gets after SIGTERM before
+/// SIGKILL. The VMM writes each disk image out on exit: the qcow2 metadata
+/// that keeps the image consistent takes about a millisecond, but the fsync
+/// that makes it durable against a host crash takes seconds on a large image
+/// (4.8 s measured for 4 GiB of scattered new clusters), and SIGKILL would
+/// cut it short. A VMM that exits sooner ends the wait sooner.
+const VM_EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Timeout when waiting for agent to stop.
 const WAIT_FOR_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest a forced delete waits for a running guest's staged mounts to
+/// synchronize before it gives up on them and deletes the machine anyway.
+const FORCED_SYNC_LIMIT: Duration = Duration::from_secs(30);
 
 /// How a manager opens a machine's disks.
 ///
@@ -292,7 +307,7 @@ pub fn docker_config_dir() -> Option<PathBuf> {
     }
 
     // Fall back to ~/.docker/
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = smolvm_paths::home_dir() {
         let docker_dir = home.join(".docker");
         if docker_dir.exists() {
             return Some(docker_dir);
@@ -321,6 +336,8 @@ pub fn docker_config_mount() -> Option<HostMount> {
         target: PathBuf::from("/root/.docker"),
         read_only: true,
         staged: false,
+        recorded_ownership: false,
+        owner: None,
     })
 }
 
@@ -382,6 +399,71 @@ pub fn vm_data_dir(name: &str) -> PathBuf {
     vm_cache_root().join(vm_dir_hash(name))
 }
 
+/// Whether the VM named `name` is running as a branch source: what its running
+/// configuration (`agent.config.json` in its data directory, written at launch
+/// and removed at stop) says. `None` when there is none to read: the machine is
+/// not running, or an engine that predates the record started it.
+pub fn running_forkable(name: &str) -> Option<bool> {
+    forkable_in_running_config(&vm_data_dir(name).join("agent.config.json"))
+}
+
+fn forkable_in_running_config(path: &Path) -> Option<bool> {
+    serde_json::from_slice::<RunningVmConfig>(&read_running_config(path).ok()?)
+        .ok()
+        .map(|config| config.forkable)
+}
+
+/// Most of a guest console log read into an error message: its tail.
+const MAX_CONSOLE_LOG_READ: u64 = 256 * 1024;
+
+/// Largest running configuration read back: mounts, ports and resources.
+const MAX_RUNNING_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read a running configuration from the machine's data directory, which the
+/// machine's own user owns under per-VM uid isolation while the reader may be
+/// root: never through a link, never blocking on a FIFO, never past
+/// [`MAX_RUNNING_CONFIG_BYTES`].
+fn read_running_config(path: &Path) -> std::io::Result<Vec<u8>> {
+    let (dir, name) = split_file_path(path)?;
+    crate::nofollow::read(dir, &[name], MAX_RUNNING_CONFIG_BYTES)
+}
+
+/// Replace a running configuration in the machine's data directory whole,
+/// never writing through a link left there.
+fn write_running_config(path: &Path, json: &[u8]) -> std::io::Result<()> {
+    let (dir, name) = split_file_path(path)?;
+    crate::nofollow::write_replacing(dir, &[name], json, 0o644)
+}
+
+fn split_file_path(path: &Path) -> std::io::Result<(&Path, &str)> {
+    match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        (Some(dir), Some(name)) => Ok((dir, name)),
+        _ => Err(std::io::ErrorKind::InvalidInput.into()),
+    }
+}
+
+/// Whether `record`'s machine can be branched as it is now. A running machine is
+/// what it was launched as: `machine start --branchable` on a machine created
+/// without it makes a branch source that the record alone would deny, and the
+/// record alone would promise a source of a machine that was started plain.
+/// A machine that is not running is what its next ordinary start launches,
+/// [`VmRecord::forkable_on_start`].
+pub fn branchable_now(
+    record: &crate::config::VmRecord,
+    state: &crate::config::RecordState,
+) -> bool {
+    let running = (*state == crate::config::RecordState::Running)
+        .then(|| running_forkable(&record.name))
+        .flatten();
+    branchable_from(record, running)
+}
+
+/// [`branchable_now`] with the running configuration's answer already read:
+/// it decides for a running machine, the record for every other.
+fn branchable_from(record: &crate::config::VmRecord, running_forkable: Option<bool>) -> bool {
+    running_forkable.unwrap_or_else(|| record.forkable_on_start())
+}
+
 /// Reclaim CUDA transport state after a named VM process is confirmed dead.
 ///
 /// Some teardown paths terminate a VMM directly because its guest agent is
@@ -395,16 +477,133 @@ pub fn cleanup_dead_vm_runtime(name: &str) -> Result<()> {
 }
 
 pub(crate) fn cleanup_dead_vm_runtime_in_db(name: &str, db: &crate::db::SmolvmDb) -> Result<()> {
+    cleanup_dead_vm_runtime_at(name, db, &vm_data_dir(name))
+}
+
+pub(crate) fn cleanup_dead_vm_runtime_at(
+    name: &str,
+    db: &crate::db::SmolvmDb,
+    runtime: &Path,
+) -> Result<()> {
+    // What the VMM left running goes before anything of it is reclaimed.
+    sweep_machine_leftovers(name, db, runtime);
     #[cfg(target_os = "linux")]
-    launcher::cleanup_cuda_ring_dir(&vm_data_dir(name))
+    launcher::cleanup_cuda_ring_dir(runtime)
         .map_err(|error| Error::agent("clean CUDA ring directory", error.to_string()))?;
-    #[cfg(not(target_os = "linux"))]
-    let _ = name;
 
     if db.dependent_clones(name)?.is_empty() {
-        crate::agent::fork::discard_retained_snapshots(db, name)?;
+        crate::agent::fork::discard_retained_snapshots_at(db, name, &runtime.join("s"))?;
     }
     Ok(())
+}
+
+/// Kill what machine `name`'s VMM left behind, once that VMM is gone (its
+/// stop, a forced stop, a pause, its own exit, its deletion) and before a new
+/// one is launched for it: every process left in the machine's systemd scope,
+/// and, under per-VM uid isolation, every process running as the machine's
+/// uid when no other machine's VMM runs as it (a branch shares its source's
+/// uid). A process a compromised VMM forked would otherwise outlive the
+/// machine, keep its scope loaded so no later start or resume can adopt it,
+/// and act as the machine's user against its next boot. The machine's uid is
+/// its directory's owner, which only root sets
+/// ([`process::machine_dir_untrusted_owner`]); whether another machine's VMM
+/// runs as it is decided from the database's records, never a file the
+/// machine writes. Best effort: a failure is logged.
+pub(crate) fn sweep_machine_leftovers(name: &str, db: &crate::db::SmolvmDb, dir: &Path) {
+    if let Some(left) = crate::systemd_scope::scope_process_count(name).filter(|&n| n > 0) {
+        tracing::warn!(%name, processes = left, "killing processes left in the machine's scope after its VM exited");
+        if let Err(error) = crate::systemd_scope::kill_scope(name) {
+            tracing::warn!(%name, %error, "could not sweep the machine's scope");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(uid) =
+            process::machine_dir_untrusted_owner(dir).filter(|&uid| process::is_vm_uid(uid))
+        else {
+            return;
+        };
+        let shared = match db.list_vms() {
+            Ok(records) => records.iter().any(|(other, record)| {
+                other != name
+                    && record.pid.is_some_and(|pid| {
+                        process::is_our_process(pid, record.pid_start_time)
+                            && process::runs_only_as(pid, uid)
+                    })
+            }),
+            // unknown: leave the uid's processes alone rather than risk a live sibling
+            Err(error) => {
+                tracing::warn!(%name, %error, "could not list machines to sweep the machine's uid");
+                true
+            }
+        };
+        // a VMM launched as the uid and still running, or still booting before
+        // the database names it, holds the uid too
+        if let Err(error) = process::sweep_vm_uid(&vm_uid_registry_dir(), uid, || shared) {
+            tracing::warn!(%name, uid, %error, "could not sweep processes left running as the machine's uid")
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (db, dir);
+}
+
+/// When `source` is a node volume (a directory directly under the node's
+/// volumes base), make it and everything in it `uid`'s, mode 0700 at its
+/// root, so only the machine it is attached to can reach it. A volume already
+/// handed to `uid` is left as it is.
+#[cfg(target_os = "linux")]
+fn give_node_volume(source: &Path, uid: u32, gid: u32) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(base) = crate::api::handlers::volumes::volumes_base().canonicalize() else {
+        return Ok(());
+    };
+    let Ok(volume) = source.canonicalize() else {
+        return Ok(());
+    };
+    if volume.parent() != Some(base.as_path()) {
+        return Ok(());
+    }
+    let metadata = std::fs::symlink_metadata(&volume)
+        .map_err(|e| Error::agent("hand node volume to the machine", e.to_string()))?;
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    if metadata.uid() != uid {
+        crate::process::chown_tree_except(&volume, uid, gid, &[])
+            .map_err(|e| Error::agent("hand node volume to the machine", e.to_string()))?;
+    }
+    if metadata.mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| Error::agent("hand node volume to the machine", e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Hand a machine's `ssh/` (the host's own ssh identity for it) back to this
+/// process's user when an earlier engine gave it to the machine's uid, walked
+/// without following a link and through the held machine directory.
+#[cfg(target_os = "linux")]
+fn reclaim_ssh_dir(dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(machine) = crate::nofollow::pin_dir(dir, &[], false) else {
+        return;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(machine.join("ssh")) else {
+        return;
+    };
+    // SAFETY: geteuid and getegid have no preconditions.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if !meta.is_dir() || meta.uid() == uid {
+        return;
+    }
+    match process::chown_tree(&machine.join("ssh"), uid, gid) {
+        Ok(()) => {
+            tracing::info!(dir = %dir.display(), "took the machine's ssh identity back from its uid")
+        }
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "could not take the machine's ssh identity back from its uid")
+        }
+    }
 }
 
 /// Node-shared, content-addressed pack store: `<vm_cache_root>/_shared`. Each
@@ -414,7 +613,19 @@ pub(crate) fn cleanup_dead_vm_runtime_in_db(name: &str, db: &crate::db::SmolvmDb
 /// prefix cannot collide with a 16-hex [`vm_dir_hash`], so it sits safely beside
 /// the per-machine data dirs on the same filesystem.
 pub fn shared_pack_cache_root() -> PathBuf {
+    #[cfg(test)]
+    if let Some(root) = TEST_SHARED_PACK_ROOT.with(|root| root.borrow().clone()) {
+        return root;
+    }
     vm_cache_root().join("_shared")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own shared pack root, so pointer fixtures need not live in the
+    /// real cache.
+    pub(crate) static TEST_SHARED_PACK_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Actual host disk consumed by a machine's data dir, in MiB. Sums *real blocks*
@@ -422,30 +633,17 @@ pub fn shared_pack_cache_root() -> PathBuf {
 /// a 20 GiB image that the guest has barely written to consumes only a few MiB.
 /// This is the gauge the control integrates over time for active-disk billing.
 /// `None` if the dir can't be read (machine gone / not yet created).
+///
+/// The directory belongs to the machine's own user under per-VM uid
+/// isolation, so it is walked as [`crate::nofollow::tree_blocks`] does: a
+/// directory swapped for a link is counted as the link, never entered.
 #[cfg(target_os = "linux")]
 pub fn disk_used_mb(name: &str) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    fn walk_blocks(dir: &Path) -> u64 {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return 0;
-        };
-        let mut total = 0u64;
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
-                total = total.saturating_add(walk_blocks(&entry.path()));
-            } else {
-                // st_blocks is in 512-byte units regardless of the fs block size.
-                total = total.saturating_add(meta.blocks().saturating_mul(512));
-            }
-        }
-        total
-    }
     let dir = vm_data_dir(name);
     if !dir.exists() {
         return None;
     }
-    Some(walk_blocks(&dir) / (1024 * 1024))
+    Some(crate::nofollow::tree_blocks(&dir) / (1024 * 1024))
 }
 
 /// macOS host has no VMs (dev stub) — no disk to measure.
@@ -460,7 +658,9 @@ pub fn disk_used_mb(_name: &str) -> Option<u64> {
 /// single source of truth for the format (no format is stored in the record).
 pub fn resolve_disk_image(dir: &Path, raw_filename: &str) -> (PathBuf, DiskFormat) {
     let qcow2 = dir.join(Path::new(raw_filename).with_extension("qcow2"));
-    if qcow2.exists() {
+    // The name itself, not what a link there names: the disk is opened
+    // without following one ([`crate::disk_grants`]).
+    if std::fs::symlink_metadata(&qcow2).is_ok() {
         (qcow2, DiskFormat::Qcow2)
     } else {
         (dir.join(raw_filename), DiskFormat::Raw)
@@ -509,10 +709,50 @@ pub fn shared_pack_pointer_path(layers_cache_dir: &std::path::Path) -> PathBuf {
 /// iff the pointer exists and names an existing directory. A stale pointer (the
 /// shared copy was evicted) reads as `None`, so callers fall back to the
 /// per-machine extraction path.
+///
+/// The pointer sits in the machine's directory, which its VMM's uid owns, and
+/// root mounts what it names into the machine. So only a regular file naming a
+/// real shared extraction (an 8-hex checksum directory directly under the
+/// shared pack root) is followed; anything else reads as no pointer.
 pub fn read_shared_pack_pointer(layers_cache_dir: &std::path::Path) -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(shared_pack_pointer_path(layers_cache_dir)).ok()?;
-    let shared = PathBuf::from(raw.trim());
-    shared.is_dir().then_some(shared)
+    read_shared_pack_pointer_in(layers_cache_dir, &shared_pack_cache_root())
+}
+
+fn read_shared_pack_pointer_in(
+    layers_cache_dir: &std::path::Path,
+    shared_root: &std::path::Path,
+) -> Option<PathBuf> {
+    let pointer = shared_pack_pointer_path(layers_cache_dir);
+    let raw = match crate::nofollow::read_file(&pointer, 4096) {
+        Ok(raw) => String::from_utf8(raw).ok()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(pointer = %pointer.display(), %error, "shared pack pointer is not a small regular file; ignoring it");
+            return None;
+        }
+    };
+    let named = PathBuf::from(raw.trim());
+    let target = std::fs::symlink_metadata(&named).ok()?;
+    let shared = named.canonicalize().ok()?;
+    let root = shared_root.canonicalize().ok()?;
+    let valid_name = shared
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.len() == 8
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+    if !named.is_absolute()
+        || !target.file_type().is_dir()
+        || shared.parent() != Some(root.as_path())
+        || !valid_name
+    {
+        tracing::warn!(pointer = %pointer.display(), named = %named.display(), "shared pack pointer names no shared extraction; ignoring it");
+        return None;
+    }
+    Some(shared)
 }
 
 /// Per-VM egress telemetry file: `<vm_data_dir>/egress`. The launcher (running
@@ -549,6 +789,24 @@ pub fn egress_denials_log_file(name: &str) -> PathBuf {
     vm_data_dir(name).join(smolvm_network::EGRESS_DENIALS_LOG)
 }
 
+/// The CIDRs a running machine allows under `record`: its stored ones and each
+/// host written as an address. A record keeps only the host names (#2487), and
+/// the guest never looks such a host up through the gateway, so no learned
+/// answer would ever admit it. A name is not resolved here: that would block
+/// on DNS, and an answer taken as a CIDR could re-open the host's loopback,
+/// which a learned answer cannot; the guest's own lookups admit it.
+fn live_allowed_cidrs(record: &crate::config::VmRecord) -> Vec<String> {
+    let mut cidrs = record.allowed_cidrs.clone().unwrap_or_default();
+    for entry in record.dns_filter_hosts.iter().flatten() {
+        let address = smolvm_protocol::host_pattern::static_resolution_host(entry)
+            .and_then(|host| host.parse::<std::net::IpAddr>().ok());
+        if let Some(address) = address {
+            cidrs.push(ipnet::IpNet::from(address).to_string());
+        }
+    }
+    cidrs
+}
+
 /// Replace a running machine's allow list with `record`'s, through the egress
 /// control socket its network runtime serves. With `with_rules`, the message
 /// also carries a `rules <json>` line that replaces the runtime's whole ordered
@@ -561,7 +819,7 @@ pub fn apply_live_egress_policy(
     with_rules: bool,
 ) -> Result<()> {
     let mut rendered = smolvm_network::egress::render_live_policy(
-        record.allowed_cidrs.as_deref().unwrap_or(&[]),
+        &live_allowed_cidrs(record),
         record.dns_filter_hosts.as_deref().unwrap_or(&[]),
     );
     if with_rules {
@@ -584,11 +842,9 @@ pub fn lock_live_egress(name: &str) -> Result<std::fs::File> {
 }
 
 fn lock_live_egress_at(path: &Path) -> Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
+    // In the machine's directory, which its VMM may own: never created or
+    // opened through a link left at the name.
+    let file = crate::nofollow::lock_file(path)
         .map_err(|error| Error::agent("egress update lock", error.to_string()))?;
     super::fork::lock_file_exclusive(&file)
         .map_err(|error| Error::agent("egress update lock", error.to_string()))?;
@@ -607,10 +863,13 @@ fn live_egress_refusal(reason: String, with_rules: bool) -> String {
 /// Publish exactly `ports` on a running machine through the ports control
 /// socket its network runtime serves. Returns once the listeners match.
 pub fn apply_live_published_ports(name: &str, ports: &[(u16, u16)]) -> Result<()> {
-    let mappings: Vec<smolvm_network::PortMapping> = ports
-        .iter()
-        .map(|&(host, guest)| smolvm_network::PortMapping::new(host, guest))
-        .collect();
+    // A replace names the whole set, so it keeps the ports this run picked
+    // itself: they are not in `ports`, which holds the configured ones.
+    let allocated = crate::db::SmolvmDb::open()?
+        .get_vm(name)?
+        .map(|record| record.live_allocated_ports())
+        .unwrap_or_default();
+    let mappings = published_set(ports, &allocated);
     let rendered = smolvm_network::render_port_mappings(&mappings);
     send_live_change(name, smolvm_network::PORTS_SOCKET, &rendered).map_err(|reason| {
         Error::config(
@@ -620,15 +879,152 @@ pub fn apply_live_published_ports(name: &str, ports: &[(u16, u16)]) -> Result<()
     })
 }
 
+/// The whole TCP set a running machine publishes: its configured `ports`, then
+/// the `allocated` ones its run picked that the configured set does not already
+/// name by host port.
+fn published_set(
+    ports: &[(u16, u16)],
+    allocated: &[(u16, u16)],
+) -> Vec<smolvm_network::PortMapping> {
+    let mut mappings: Vec<smolvm_network::PortMapping> = ports
+        .iter()
+        .map(|&(host, guest)| smolvm_network::PortMapping::new(host, guest))
+        .collect();
+    for &(host, guest) in allocated {
+        if !mappings.iter().any(|mapping| mapping.host == host) {
+            mappings.push(smolvm_network::PortMapping::new(host, guest));
+        }
+    }
+    mappings
+}
+
+/// The CAs a guest booting with credential bindings is to trust ([`AgentManager::settle_credential_trust`]).
+struct CredentialTrust {
+    ca_dir: PathBuf,
+    ca_owner: String,
+    policy: crate::credentials::CredentialPolicy,
+}
+
+/// Connect to machine `name`'s own guest agent through its checked socket ([`connect_machine_socket`]): a CA bundle
+/// is for this machine's guest only.
+fn connect_machine_agent(name: &str) -> Result<crate::agent::AgentClient> {
+    let socket = AgentManager::for_vm(name).and_then(|manager| {
+        manager
+            .vsock_socket()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .ok_or_else(|| Error::agent("credential trust", "agent socket has no name"))
+    })?;
+    connect_machine_socket(name, &socket, Duration::from_secs(30))
+        .map_err(|e| Error::agent("connect to agent", e))
+        .and_then(crate::agent::AgentClient::over_connected)
+}
+
+/// Hand a running machine its new credential bindings ([`crate::credentials::hand_over_binding_change`]), with the
+/// host source of each binding this host's operator defined in `sources`: from its next request an added binding is
+/// substituted and a removed one is not. The guest trusts every CA the interceptor may sign a new host with before the
+/// interceptor takes the bindings; a guest whose agent cannot take that still has removed bindings revoked at once,
+/// and the bindings it cannot trust yet apply from its next start.
+pub fn apply_live_credential_bindings(
+    name: &str,
+    change: &crate::credentials::BindingChange,
+    sources: &std::collections::BTreeMap<String, smolvm_protocol::SecretRef>,
+) -> Result<crate::credentials::HandedOver> {
+    crate::credentials::hand_over_binding_change(
+        name,
+        change,
+        crate::credentials::recorded_guest_trust(name).as_deref(),
+        |bundle| connect_machine_agent(name)?.push_credential_trust(bundle),
+        |policy, placeholders| {
+            let request =
+                crate::credentials::live_bindings_request_for(policy, placeholders, sources);
+            send_live_change(name, crate::credentials::CREDENTIALS_SOCKET, &request).map_err(
+                |reason| {
+                    // a boot process from before bindings carried their sources refuses the request and keeps its
+                    // bindings
+                    let reason = if reason == "malformed request" {
+                        "it was started by an older smolvm, which keeps the bindings it booted with until it restarts"
+                            .to_string()
+                    } else {
+                        reason
+                    };
+                    Error::config(
+                        "credentials",
+                        format!(
+                            "could not hand machine '{name}' its new credential bindings while it runs: {reason}; \
+                             they are saved and apply from its next start"
+                        ),
+                    )
+                },
+            )
+        },
+    )
+}
+
+/// Hand running machine `name` new values for its credential bindings, by
+/// binding name: its next request to a bound host uses them.
+pub fn apply_live_credential_values(
+    name: &str,
+    values: &std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
+) -> Result<()> {
+    let values: std::collections::BTreeMap<&str, &str> = values
+        .iter()
+        .map(|(binding, value)| (binding.as_str(), value.as_str()))
+        .collect();
+    let request = zeroize::Zeroizing::new(serde_json::json!({ "values": values }).to_string());
+    send_live_change(name, crate::credentials::CREDENTIALS_SOCKET, &request).map_err(|reason| {
+        Error::config(
+            "credentials",
+            format!(
+                "could not hand machine '{name}' its new credential values while it runs: {reason}"
+            ),
+        )
+    })
+}
+
 fn send_live_change(name: &str, socket: &str, rendered: &str) -> std::result::Result<(), String> {
+    let reply = send_live_request(name, socket, rendered)?;
+    match reply.trim() {
+        "ok" => Ok(()),
+        other => Err(other.strip_prefix("error: ").unwrap_or(other).to_string()),
+    }
+}
+
+pub(crate) fn allocate_live_port(name: &str, guest: u16) -> Result<u16> {
+    let reply = send_live_request(
+        name,
+        smolvm_network::PORTS_SOCKET,
+        &format!("allocate {guest}\n"),
+    )
+    .map_err(|reason| Error::config("atomic port publication", reason))?;
+    let mapping = reply
+        .trim()
+        .strip_prefix("ok ")
+        .and_then(|ports| ports.split_once(':'))
+        .and_then(|(host, returned_guest)| {
+            Some((
+                host.parse::<u16>().ok()?,
+                returned_guest.parse::<u16>().ok()?,
+            ))
+        })
+        .filter(|(host, returned_guest)| *host != 0 && *returned_guest == guest)
+        .ok_or_else(|| {
+            Error::config(
+                "atomic port publication",
+                "machine does not support atomic port allocation",
+            )
+        })?;
+    Ok(mapping.0)
+}
+
+fn send_live_request(
+    name: &str,
+    socket: &str,
+    rendered: &str,
+) -> std::result::Result<String, String> {
     use std::io::{Read, Write};
-    let path = vm_data_dir(name).join(socket);
-    let mut stream =
-        crate::platform::uds::UdsStream::connect_timeout(&path, Duration::from_secs(2)).map_err(
-            |e| {
-                format!("{e}; a machine started before live changes were supported needs a restart")
-            },
-        )?;
+    let mut stream = connect_machine_socket(name, socket, Duration::from_secs(2))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .and_then(|()| stream.write_all(rendered.as_bytes()))
@@ -638,10 +1034,155 @@ fn send_live_change(name: &str, socket: &str, rendered: &str) -> std::result::Re
     stream
         .read_to_string(&mut reply)
         .map_err(|e| e.to_string())?;
-    match reply.trim() {
-        "ok" => Ok(()),
-        other => Err(other.strip_prefix("error: ").unwrap_or(other).to_string()),
+    Ok(reply)
+}
+
+/// Connect to socket `socket` in machine `name`'s directory, refusing what is
+/// not the machine's own ([`connect_socket_in`]). What is sent over these
+/// sockets (credential values, trust bundles) is for that machine only.
+pub(crate) fn connect_machine_socket(
+    name: &str,
+    socket: &str,
+    timeout: Duration,
+) -> std::result::Result<crate::platform::uds::UdsStream, String> {
+    connect_socket_in(&vm_data_dir(name), socket, timeout).map_err(|refusal| match refusal {
+        SocketRefusal::Unreachable(e) => {
+            format!("{e}; a machine started before live changes were supported needs a restart")
+        }
+        #[cfg(unix)]
+        SocketRefusal::Refused(reason) => reason,
+    })
+}
+
+/// Why [`connect_socket_in`] did not connect.
+#[derive(Debug)]
+pub(crate) enum SocketRefusal {
+    /// Nothing serves the socket: it is missing, or nothing listens on it.
+    Unreachable(std::io::Error),
+    /// Something is there, but it is not the directory's own socket: a link,
+    /// a second name for a socket elsewhere, or a socket another user serves.
+    #[cfg(unix)]
+    Refused(String),
+}
+
+impl std::fmt::Display for SocketRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SocketRefusal::Unreachable(e) => write!(f, "{e}"),
+            #[cfg(unix)]
+            SocketRefusal::Refused(reason) => write!(f, "{reason}"),
+        }
     }
+}
+
+/// Connect to socket `socket` in directory `dir` (a machine's directory, its
+/// trusted path), refusing what is not the directory's own. The directory
+/// belongs to the machine's user under per-VM uid isolation, and a process
+/// running as that user could leave a link to another machine's socket at the
+/// name, so the socket must be one under its own single name there, owned and
+/// served by the directory's owner, this user or root
+/// ([`crate::nofollow::socket`], [`peer_may_serve`]). On Linux the connect goes
+/// to the very inode checked, through `/proc/self/fd` (which also keeps a long
+/// path within `sun_path`). On macOS the listener's bound path must be the
+/// machine's own; a long path bound through a temporary alias since removed is
+/// instead checked to name the same socket file after connecting as before.
+/// Every connection to a machine's guest agent goes through here
+/// ([`crate::agent::AgentClient`]), as do its live-change sockets.
+pub(crate) fn connect_socket_in(
+    dir: &Path,
+    socket: &str,
+    timeout: Duration,
+) -> std::result::Result<crate::platform::uds::UdsStream, SocketRefusal> {
+    let path = dir.join(socket);
+    #[cfg(unix)]
+    {
+        let refused =
+            |e: std::io::Error| SocketRefusal::Refused(format!("{}: {e}", path.display()));
+        let found = match crate::nofollow::socket(dir, socket) {
+            Ok(found) => found,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SocketRefusal::Unreachable(e))
+            }
+            Err(e) => return Err(refused(e)),
+        };
+        let pinned = found.pinned_path();
+        let stream = crate::platform::uds::UdsStream::connect_timeout(
+            pinned.as_deref().unwrap_or(&path),
+            timeout,
+        )
+        .map_err(SocketRefusal::Unreachable)?;
+        let peer = stream.peer_uid().map_err(refused)?;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if !peer_may_serve(peer, found.dir_owner, me) {
+            return Err(SocketRefusal::Refused(format!(
+                "{} is served by uid {peer}, not by the machine's own process (uid {})",
+                path.display(),
+                found.dir_owner
+            )));
+        }
+        if pinned.is_none() {
+            match stream.peer_path().map_err(refused)? {
+                Some(bound) if same_socket_place(&bound, &path) => {}
+                Some(bound)
+                    if bound.file_name() == path.file_name()
+                        && bound.parent().is_some_and(|alias| !alias.exists()) =>
+                {
+                    let again = crate::nofollow::socket(dir, socket).map_err(refused)?;
+                    if again.id != found.id {
+                        return Err(SocketRefusal::Refused(format!(
+                            "{} changed while connecting",
+                            path.display()
+                        )));
+                    }
+                }
+                bound => {
+                    return Err(SocketRefusal::Refused(format!(
+                        "{} reached a socket bound at {}, not the machine's own",
+                        path.display(),
+                        bound.map_or("no path".into(), |b| b.display().to_string())
+                    )))
+                }
+            }
+        }
+        Ok(stream)
+    }
+    #[cfg(not(unix))]
+    crate::platform::uds::UdsStream::connect_timeout(&path, timeout)
+        .map_err(SocketRefusal::Unreachable)
+}
+
+/// Whether a socket bound at `bound` is the one at `ours`: the same name in
+/// the same directory, the directories compared by device and inode so a
+/// differently spelled path (a linked home or cache directory) still matches.
+/// Never by the socket file itself: a link to another machine's socket shares
+/// its inode.
+#[cfg(unix)]
+fn same_socket_place(bound: &Path, ours: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if bound == ours {
+        return true;
+    }
+    let dir_id = |path: &Path| {
+        let meta = std::fs::metadata(path.parent()?).ok()?;
+        Some((meta.dev(), meta.ino()))
+    };
+    bound.file_name().is_some()
+        && bound.file_name() == ours.file_name()
+        && dir_id(bound).is_some()
+        && dir_id(bound) == dir_id(ours)
+}
+
+/// Whether a process running as `peer` may answer for a machine whose data
+/// directory `owner` owns, asked by a process running as `me`, once the
+/// socket it serves is known to be bound at the machine's own path: the
+/// machine's own user, or one at least as trusted as the asker (itself, or
+/// root). A boot process run without the per-VM uid drop keeps the host's
+/// user while its directory may still belong to the uid an earlier boot
+/// dropped to. Any other user is another machine's.
+#[cfg(unix)]
+fn peer_may_serve(peer: u32, owner: u32, me: u32) -> bool {
+    peer == owner || peer == me || peer == 0
 }
 
 /// One egress denial observed by the VMM: the policy refused a guest's
@@ -667,24 +1208,41 @@ const EGRESS_DENIAL_SCAN_BYTES: u64 = 256 * 1024;
 /// booted, or built before the log existed) — absence of the file is
 /// "no denials observed", not an error.
 pub fn read_egress_denials(name: &str, limit: usize) -> Vec<EgressDenial> {
-    let path = egress_denials_log_file(name);
-    let Ok(mut file) = std::fs::File::open(&path) else {
+    let Some(tail) = read_log_tail(&egress_denials_log_file(name), EGRESS_DENIAL_SCAN_BYTES) else {
         return Vec::new();
     };
-    use std::io::{Read, Seek, SeekFrom};
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > EGRESS_DENIAL_SCAN_BYTES {
-        let _ = file.seek(SeekFrom::End(-(EGRESS_DENIAL_SCAN_BYTES as i64)));
-    }
-    let mut tail = String::new();
-    if file.read_to_string(&mut tail).is_err() {
-        return Vec::new();
-    }
     let mut events: Vec<EgressDenial> = tail.lines().filter_map(parse_egress_denial_line).collect();
     if events.len() > limit {
         events.drain(..events.len() - limit);
     }
     events
+}
+
+/// The last `max_bytes` of a line-oriented log, or `None` when it cannot be
+/// opened. The guest chooses what these logs hold (a DNS name it asked for),
+/// so the bytes are decoded lossily: a window that starts inside a multi-byte
+/// character, or an invalid byte anywhere, costs that one line rather than the
+/// whole read. A window that starts mid-file drops its first, partial line.
+pub fn read_log_tail(path: &std::path::Path, max_bytes: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    // In the machine's directory, written by its VMM: never through a link
+    // or blocking on a FIFO ([`crate::nofollow::open_read_file`]).
+    let mut file = crate::nofollow::open_read_file(path).ok()?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut bytes = Vec::with_capacity(len.min(max_bytes) as usize);
+    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    let mut text = &bytes[..];
+    if start > 0 {
+        text = match text.iter().position(|b| *b == b'\n') {
+            Some(newline) => &text[newline + 1..],
+            None => &[],
+        };
+    }
+    Some(String::from_utf8_lossy(text).into_owned())
 }
 
 /// Parse one boot-log line into a denial event, or `None` for any other line.
@@ -760,9 +1318,11 @@ const EGRESS_SIGNALS_REPORTED: usize = 50;
 /// the same value mediated egress decisions carry as `machineId`, or `None`
 /// when the machine was not launched with mediated egress.
 pub fn read_mediation_machine_id(name: &str) -> Option<String> {
-    let bytes =
-        std::fs::read(vm_data_dir(name).join(crate::agent::launcher::MEDIATED_IDENTITY_FILE))
-            .ok()?;
+    let bytes = crate::nofollow::read_file(
+        &vm_data_dir(name).join(crate::agent::launcher::MEDIATED_IDENTITY_FILE),
+        16,
+    )
+    .ok()?;
     let id: [u8; 16] = bytes.try_into().ok()?;
     Some(id.iter().map(|byte| format!("{byte:02x}")).collect())
 }
@@ -775,14 +1335,7 @@ pub fn read_egress_signals(name: &str) -> Option<Vec<EgressSignal>> {
 }
 
 fn read_egress_signals_at(path: &std::path::Path) -> Option<Vec<EgressSignal>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > EGRESS_DENIAL_SCAN_BYTES {
-        let _ = file.seek(SeekFrom::End(-(EGRESS_DENIAL_SCAN_BYTES as i64)));
-    }
-    let mut tail = String::new();
-    file.read_to_string(&mut tail).ok()?;
+    let tail = read_log_tail(path, EGRESS_DENIAL_SCAN_BYTES)?;
     const MARKER: &str = "egress watch ";
     let mut signals: Vec<EgressSignal> = Vec::new();
     for line in tail.lines() {
@@ -847,13 +1400,85 @@ pub fn spawn_egress_flush(
     path: std::path::PathBuf,
     counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) {
-    std::thread::spawn(move || loop {
-        let bytes = counter.load(std::sync::atomic::Ordering::Relaxed);
-        if let Err(e) = write_egress_telemetry_at(&path, bytes) {
-            tracing::debug!(path = ?path, error = %e, "egress telemetry flush failed");
+    std::thread::spawn(move || {
+        let mut file = SampleFile::new(path.clone());
+        loop {
+            let bytes = counter.load(std::sync::atomic::Ordering::Relaxed);
+            if let Err(e) = write_egress_telemetry(&mut file, bytes) {
+                tracing::debug!(path = ?path, error = %e, "egress telemetry flush failed");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(EGRESS_FLUSH_SECS));
         }
-        std::thread::sleep(std::time::Duration::from_secs(EGRESS_FLUSH_SECS));
     });
+}
+
+/// Bytes every per-VM sample file is padded to with trailing spaces, which
+/// JSON and integer parsing both ignore. A shorter sample then overwrites a
+/// longer one whole, with no truncate between.
+const SAMPLE_FILE_PAD: usize = 1024;
+
+/// A small per-VM sample file a thread in the VM subprocess rewrites every
+/// few seconds, kept open and overwritten in place.
+///
+/// These files used to be written to a temp file renamed over the old one.
+/// On XFS each such rename frees the replaced inode through the allocation
+/// group's AGI buffer and holds the directory's lock meanwhile; on 2026-11-12
+/// a VMM throttled for memory inside an XFS create held that AGI lock, every
+/// VMM's sampler queued on it holding its VM directory's lock, and serve
+/// blocked opening files in those directories. An in-place overwrite of
+/// already allocated bytes creates, frees and renames nothing. One `write` of
+/// the whole padded buffer is atomic against a reader on XFS (buffered reads
+/// and writes take the inode's I/O lock); elsewhere a torn read fails to parse
+/// and reads as no sample, as a missing file does.
+struct SampleFile {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    buf: Vec<u8>,
+}
+
+impl SampleFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            file: None,
+            buf: Vec::with_capacity(SAMPLE_FILE_PAD),
+        }
+    }
+
+    /// Replace the file's content with `content`.
+    fn write(&mut self, content: &[u8]) -> std::io::Result<()> {
+        self.buf.clear();
+        self.buf.extend_from_slice(content);
+        let len = self.buf.len().max(SAMPLE_FILE_PAD);
+        self.buf.resize(len, b' ');
+        if self.file.is_none() {
+            self.file = Some(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&self.path)?,
+            );
+        }
+        let file = self.file.as_mut().expect("opened above");
+        let written = overwrite_whole(file, &self.buf);
+        if written.is_err() {
+            // Reopen next time (the file may have been removed).
+            self.file = None;
+        }
+        written
+    }
+}
+
+fn overwrite_whole(file: &mut std::fs::File, buf: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(buf)?;
+    // Only a file left longer by an older writer needs trimming.
+    if file.metadata()?.len() > buf.len() as u64 {
+        file.set_len(buf.len() as u64)?;
+    }
+    Ok(())
 }
 
 /// Open TCP flows of a running machine, as last flushed by its network stack.
@@ -896,9 +1521,8 @@ impl EgressFlowSummary {
 const EGRESS_FLOWS_STALE_SECS: u64 = 120;
 
 /// Spawn a detached thread (in the VM subprocess) that rewrites the per-VM
-/// open-flow summary file from `slot` every [`EGRESS_FLUSH_SECS`]. Each write
-/// goes to a temp file renamed over the old one, so serve never reads a torn
-/// summary. Best-effort, like [`spawn_egress_flush`].
+/// open-flow summary file from `slot` every [`EGRESS_FLUSH_SECS`], in place
+/// (see [`SampleFile`]). Best-effort, like [`spawn_egress_flush`].
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn spawn_egress_flows_flush(
     path: std::path::PathBuf,
@@ -906,29 +1530,30 @@ pub fn spawn_egress_flows_flush(
 ) {
     let spawned = std::thread::Builder::new()
         .name("smolvm-egress-flows".into())
-        .spawn(move || loop {
+        .spawn(move || {
+            let mut file = SampleFile::new(path.clone());
+            loop {
             let latest = slot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             if let Some((at, summary)) = latest {
                 if let Err(e) =
-                    write_egress_flows(&path, &EgressFlowSummary::from_network(at, &summary))
+                    write_egress_flows(&mut file, &EgressFlowSummary::from_network(at, &summary))
                 {
                     tracing::debug!(path = ?path, error = %e, "egress flow summary flush failed");
                 }
             }
             std::thread::sleep(std::time::Duration::from_secs(EGRESS_FLUSH_SECS));
+            }
         });
     if let Err(e) = spawned {
         tracing::debug!(error = %e, "egress flow summary flusher did not start");
     }
 }
 
-fn write_egress_flows(path: &std::path::Path, summary: &EgressFlowSummary) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(summary)?)?;
-    std::fs::rename(&tmp, path)
+fn write_egress_flows(file: &mut SampleFile, summary: &EgressFlowSummary) -> std::io::Result<()> {
+    file.write(&serde_json::to_vec(summary)?)
 }
 
 /// Read a running machine's open-flow summary written by
@@ -939,7 +1564,7 @@ pub fn read_egress_flows(name: &str, running: bool) -> Option<EgressFlowSummary>
     if !running {
         return None;
     }
-    let text = std::fs::read_to_string(egress_flows_file(name)).ok()?;
+    let text = read_sample_file(&egress_flows_file(name))?;
     parse_egress_flows(&text, std::time::SystemTime::now())
 }
 
@@ -951,19 +1576,294 @@ fn parse_egress_flows(text: &str, now: std::time::SystemTime) -> Option<EgressFl
     (age.as_secs() <= EGRESS_FLOWS_STALE_SECS).then_some(summary)
 }
 
-/// Staging path the flusher writes before renaming over the telemetry file.
+/// Per-VM guest pressure file: `<vm_data_dir>/pressure`. The VM subprocess
+/// rewrites it from the guest agent's `PressureStatus` answer; serve reads it
+/// when building `MachineInfo`, like [`egress_flows_file`].
+pub fn pressure_file(name: &str) -> PathBuf {
+    vm_data_dir(name).join(PRESSURE_FILE)
+}
+
+/// File name of the per-VM guest pressure sample inside the VM data dir.
+pub const PRESSURE_FILE: &str = "pressure";
+
+/// How often the VM subprocess asks the guest for its pressure stalls.
+const PRESSURE_SAMPLE_SECS: u64 = 15;
+
+/// How long the sampler waits for the guest before giving up on one sample.
+const PRESSURE_SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A guest pressure sample older than this is stale: the sampler that wrote it
+/// has stopped, so it no longer describes the machine.
+const PRESSURE_STALE_SECS: u64 = 120;
+
+/// The guest's pressure stall information, as last sampled from its kernel.
+///
+/// Each resource carries the kernel's `some` and `full` shares (percent over
+/// the last 10, 60 and 300 seconds) and the stalled time since boot in
+/// microseconds, so a reader keeping samples can compute the share over its
+/// own window from the totals.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PressureStall {
+    /// Share of the last 10 s with at least one task stalled, in percent.
+    pub some_avg10: f64,
+    /// Share of the last 60 s with at least one task stalled, in percent.
+    pub some_avg60: f64,
+    /// Share of the last 300 s with at least one task stalled, in percent.
+    pub some_avg300: f64,
+    /// Microseconds since boot with at least one task stalled.
+    pub some_total_us: u64,
+    /// Share of the last 10 s with every task stalled, in percent. Always 0
+    /// for CPU.
+    pub full_avg10: f64,
+    /// Share of the last 60 s with every task stalled, in percent.
+    pub full_avg60: f64,
+    /// Share of the last 300 s with every task stalled, in percent.
+    pub full_avg300: f64,
+    /// Microseconds since boot with every task stalled.
+    pub full_total_us: u64,
+}
+
+impl From<smolvm_protocol::PressureStall> for PressureStall {
+    fn from(s: smolvm_protocol::PressureStall) -> Self {
+        Self {
+            some_avg10: s.some_avg10,
+            some_avg60: s.some_avg60,
+            some_avg300: s.some_avg300,
+            some_total_us: s.some_total_us,
+            full_avg10: s.full_avg10,
+            full_avg60: s.full_avg60,
+            full_avg300: s.full_avg300,
+            full_total_us: s.full_total_us,
+        }
+    }
+}
+
+/// Pressure stall information of a running machine's guest, from
+/// `/proc/pressure/{cpu,memory,io}` inside it, refreshed about every 15 s.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GuestPressure {
+    /// Time tasks waited for a CPU.
+    pub cpu: PressureStall,
+    /// Time tasks waited for memory: reclaim, swap and refaults.
+    pub memory: PressureStall,
+    /// Time tasks waited for block IO.
+    pub io: PressureStall,
+    /// When the sample was taken (RFC 3339).
+    pub updated_at: String,
+}
+
+impl GuestPressure {
+    fn from_status(at: std::time::SystemTime, status: smolvm_protocol::PressureStatus) -> Self {
+        Self {
+            cpu: status.cpu.into(),
+            memory: status.memory.into(),
+            io: status.io.into(),
+            updated_at: humantime::format_rfc3339_seconds(at).to_string(),
+        }
+    }
+}
+
+/// Spawn a detached thread (in the VM subprocess) that asks the guest agent
+/// for its pressure stalls every [`PRESSURE_SAMPLE_SECS`] and rewrites `path`
+/// with the answer, in place (see [`SampleFile`]).
+///
+/// Best-effort, like [`spawn_egress_flows_flush`]: a guest that is not up yet
+/// or is paused costs one short timeout and the sample is retried next tick.
+/// An agent that rejects the request (older than it, or a kernel without
+/// PSI) ends the thread, since every later answer would be the same.
+pub fn spawn_pressure_sampler(vsock_socket: PathBuf, path: PathBuf) {
+    let _ = std::fs::remove_file(&path);
+    let spawned = std::thread::Builder::new()
+        .name("smolvm-pressure".into())
+        .spawn(move || {
+            let mut client: Option<super::AgentClient> = None;
+            let mut file = SampleFile::new(path.clone());
+            loop {
+                std::thread::sleep(Duration::from_secs(PRESSURE_SAMPLE_SECS));
+                let connected = match client.as_mut() {
+                    Some(c) => c,
+                    None => match super::AgentClient::connect_for_sampling(
+                        &vsock_socket,
+                        PRESSURE_SAMPLE_TIMEOUT,
+                    ) {
+                        Ok(c) => client.insert(c),
+                        Err(e) => {
+                            tracing::debug!(error = %e, "pressure sampler could not reach the agent");
+                            continue;
+                        }
+                    },
+                };
+                match sample_pressure(connected) {
+                    Ok(status) => {
+                        let sample =
+                            GuestPressure::from_status(std::time::SystemTime::now(), status);
+                        if let Err(e) = write_pressure(&mut file, &sample) {
+                            tracing::debug!(path = ?path, error = %e, "pressure sample write failed");
+                        }
+                    }
+                    Err(PressureFailure::Transient) => client = None,
+                    Err(PressureFailure::Unsupported(reason)) => {
+                        tracing::debug!(reason = %reason, "guest reports no pressure; sampler stopped");
+                        let _ = std::fs::remove_file(&path);
+                        return;
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "pressure sampler did not start");
+    }
+}
+
+enum PressureFailure {
+    /// The socket failed; reconnect next tick.
+    Transient,
+    /// The agent refused the request; it will refuse every later one too.
+    Unsupported(String),
+}
+
+fn sample_pressure(
+    client: &mut super::AgentClient,
+) -> std::result::Result<smolvm_protocol::PressureStatus, PressureFailure> {
+    match client.pressure_status_or_refusal() {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(refusal)) => Err(PressureFailure::Unsupported(refusal)),
+        Err(_) => Err(PressureFailure::Transient),
+    }
+}
+
+fn write_pressure(file: &mut SampleFile, sample: &GuestPressure) -> std::io::Result<()> {
+    file.write(&serde_json::to_vec(sample)?)
+}
+
+/// Read a running machine's guest pressure sample written by
+/// [`spawn_pressure_sampler`]. `None` when the machine is not running, the
+/// file is absent (guest not sampled yet, or without PSI) or unparseable, or
+/// the sample is stale.
+pub fn read_guest_pressure(name: &str, running: bool) -> Option<GuestPressure> {
+    if !running {
+        return None;
+    }
+    let text = read_sample_file(&pressure_file(name))?;
+    parse_guest_pressure(&text, std::time::SystemTime::now())
+}
+
+fn parse_guest_pressure(text: &str, now: std::time::SystemTime) -> Option<GuestPressure> {
+    let sample: GuestPressure = serde_json::from_str(text).ok()?;
+    let at = humantime::parse_rfc3339(&sample.updated_at).ok()?;
+    let age = now.duration_since(at).unwrap_or_default();
+    (age.as_secs() <= PRESSURE_STALE_SECS).then_some(sample)
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    fn status() -> smolvm_protocol::PressureStatus {
+        smolvm_protocol::PressureStatus {
+            cpu: smolvm_protocol::PressureStall {
+                some_avg10: 12.5,
+                some_total_us: 1_000_000,
+                ..Default::default()
+            },
+            memory: smolvm_protocol::PressureStall {
+                full_avg10: 3.0,
+                full_total_us: 20_000,
+                ..Default::default()
+            },
+            io: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_fresh_sample_round_trips_and_a_stale_one_is_dropped() {
+        let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let sample = GuestPressure::from_status(at, status());
+        let text = serde_json::to_string(&sample).unwrap();
+        assert!(text.contains("\"someAvg10\":12.5"));
+        assert!(text.contains("\"fullTotalUs\":20000"));
+
+        let read = parse_guest_pressure(&text, at + Duration::from_secs(30)).expect("fresh");
+        assert_eq!(read, sample);
+        assert_eq!(
+            parse_guest_pressure(&text, at + Duration::from_secs(121)),
+            None
+        );
+        assert_eq!(parse_guest_pressure("{}", at), None);
+    }
+
+    #[test]
+    fn the_file_is_written_whole_and_only_read_while_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PRESSURE_FILE);
+        let sample = GuestPressure::from_status(std::time::SystemTime::now(), status());
+        write_pressure(&mut SampleFile::new(path.clone()), &sample).unwrap();
+        // Rewritten in place: no staging file, no rename.
+        assert!(!path.with_extension("tmp").exists());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            parse_guest_pressure(&text, std::time::SystemTime::now()),
+            Some(sample)
+        );
+        assert_eq!(
+            read_guest_pressure("no-such-machine-for-pressure", false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_sample_file_is_overwritten_in_place_and_a_shorter_value_reads_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("egress");
+        let mut file = SampleFile::new(path.clone());
+        file.write(b"123456789").unwrap();
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path).unwrap().ino()
+        };
+        file.write(b"42").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.len(), SAMPLE_FILE_PAD);
+        assert_eq!(text.trim().parse::<u64>().unwrap(), 42);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().ino(),
+                inode,
+                "same inode, no rename"
+            );
+        }
+        // JSON samples parse with the padding.
+        let sample = GuestPressure::from_status(std::time::SystemTime::now(), status());
+        write_pressure(&mut file, &sample).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            parse_guest_pressure(&text, std::time::SystemTime::now()),
+            Some(sample)
+        );
+        // A file left longer by an older writer is trimmed to the padded size.
+        std::fs::write(&path, vec![b'9'; SAMPLE_FILE_PAD * 2]).unwrap();
+        let mut fresh = SampleFile::new(path.clone());
+        fresh.write(b"7").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "7");
+    }
+}
+
+/// Staging path older flushers wrote before renaming over the telemetry file;
+/// still removed with it.
 fn egress_telemetry_staging(path: &Path) -> PathBuf {
     path.with_extension("tmp")
 }
 
-/// Replace the telemetry file with `bytes` atomically (write a staging file,
-/// then rename it over the target), so a concurrent reader sees either the
-/// previous value or the new one, never a truncated or partial file.
+/// Replace the telemetry file's value with `bytes`, in place (see
+/// [`SampleFile`]).
 #[cfg_attr(not(unix), allow(dead_code))]
-fn write_egress_telemetry_at(path: &Path, bytes: u64) -> std::io::Result<()> {
-    let staging = egress_telemetry_staging(path);
-    std::fs::write(&staging, bytes.to_string())?;
-    std::fs::rename(&staging, path)
+fn write_egress_telemetry(file: &mut SampleFile, bytes: u64) -> std::io::Result<()> {
+    file.write(bytes.to_string().as_bytes())
 }
 
 /// Drop the previous VMM process's egress total before a new one launches.
@@ -984,13 +1884,25 @@ pub fn read_egress_telemetry(name: &str) -> Option<u64> {
 }
 
 fn read_egress_telemetry_at(path: &Path) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    read_sample_file(path)?.trim().parse().ok()
+}
+
+/// Largest sample file the VM subprocess writes into its machine's directory
+/// that serve reads back (`egress`, `egress-flows`, `pressure`).
+const MAX_SAMPLE_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Read a sample file the VM subprocess wrote into its machine's directory.
+/// That directory is the VMM's user's, so the file is read as
+/// [`crate::nofollow::read_file`] does: never through a link, never blocking on
+/// a FIFO, never past [`MAX_SAMPLE_FILE_BYTES`].
+fn read_sample_file(path: &Path) -> Option<String> {
+    String::from_utf8(crate::nofollow::read_file(path, MAX_SAMPLE_FILE_BYTES).ok()?).ok()
 }
 
 /// Cache root: `<cache_dir>/smolvm/vms/`.
 pub fn vm_cache_root() -> PathBuf {
-    dirs::cache_dir()
-        .or_else(dirs::data_local_dir)
+    smolvm_paths::cache_dir()
+        .or_else(smolvm_paths::data_local_dir)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("smolvm")
         .join("vms")
@@ -1160,13 +2072,29 @@ pub fn observe_vm_dir(name: &str) -> std::io::Result<PathBuf> {
 /// Lower-level form of [`ensure_vm_dir`] that operates on an explicit
 /// directory path. Factored out for testability — callers in production
 /// should use [`ensure_vm_dir`].
+///
+/// The directory belongs to the machine's own user under per-VM uid
+/// isolation, so its `name` is read and written as [`crate::nofollow`] does:
+/// a link, FIFO or second name planted there is refused, never read through
+/// (into an error message) or created through, and a read is capped.
 pub fn ensure_vm_dir_at(dir: &std::path::Path, name: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
 
     let name_file = dir.join("name");
-    match std::fs::read_to_string(&name_file) {
+    match crate::nofollow::read_file(&name_file, MAX_NAME_FILE_BYTES)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    {
         Ok(existing) if existing == name => {
             // Already committed — no-op.
+        }
+        Ok(existing) if existing.is_empty() => {
+            // The binding was being written when the host lost power: the
+            // file was made and its bytes never reached the disk. It is this
+            // machine's own (the directory is the one `name` hashes to, and
+            // another machine's binding is never empty), so it is written
+            // again. Read as a collision with a machine named '', it left a
+            // machine that was listed and could never be started.
+            crate::nofollow::replace_file(&name_file, name.as_bytes(), 0o644)?;
         }
         Ok(existing) => {
             // Collision: the hash directory already belongs to a different
@@ -1186,12 +2114,23 @@ pub fn ensure_vm_dir_at(dir: &std::path::Path, name: &str) -> std::io::Result<Pa
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // First time — write the binding. Done once, never overwritten.
-            std::fs::write(&name_file, name.as_bytes())?;
+            crate::nofollow::replace_file(&name_file, name.as_bytes(), 0o644)?;
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "machine directory {} has an unreadable name file: {e}",
+                    dir.display()
+                ),
+            ))
+        }
     }
     Ok(dir.to_path_buf())
 }
+
+/// Largest `name` file read back: a machine name, with room to spare.
+const MAX_NAME_FILE_BYTES: u64 = 64 * 1024;
 
 /// Agent VM manager.
 ///
@@ -1203,8 +2142,13 @@ pub fn ensure_vm_dir_at(dir: &std::path::Path, name: &str) -> std::io::Result<Pa
 pub struct AgentManager {
     /// VM name (None only for low-level `new()` callers; CLI always sets a name).
     name: Option<String>,
+    /// Identity reviewed before preparing disks, retained across launch attempts.
+    launch_review: std::sync::Mutex<crate::db::launch_admission::LaunchReview>,
     /// Path to the agent rootfs.
     rootfs_path: PathBuf,
+    /// A rootfs chosen at launch over `rootfs_path`: a branch boots its
+    /// golden's rootfs, which may not be the installed one after a roll.
+    rootfs_override: std::sync::Mutex<Option<PathBuf>>,
     /// Storage disk for OCI layers.
     storage_disk: StorageDisk,
     /// Overlay disk for persistent rootfs changes.
@@ -1230,6 +2174,56 @@ pub struct AgentManager {
     inner: Arc<Mutex<AgentInner>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShutdownMode {
+    Graceful,
+    WithoutGuest,
+    PowerOff,
+}
+
+/// Own a registered execution through external control side effects. Helpers
+/// without a database record retain ordinary transfer admission.
+pub(crate) struct ControlOperation {
+    manager: Arc<Mutex<AgentInner>>,
+    _ownership: Option<crate::db::VmRecoveryGuard>,
+    _admission: crate::db::transfer_admission::MutationGuard,
+}
+
+impl ControlOperation {
+    pub(crate) fn validate_manager(&self, manager: &AgentManager) -> Result<()> {
+        if !Arc::ptr_eq(&self.manager, &manager.inner) {
+            return Err(Error::agent_conflict(
+                "control machine",
+                "operation belongs to another manager",
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish_stop(self) -> Result<crate::config::VmRecord> {
+        self._ownership
+            .ok_or_else(|| {
+                Error::agent_conflict(
+                    "stop machine",
+                    "stop publication requires a reviewed machine",
+                )
+            })?
+            .finish_stop(true)
+    }
+
+    pub(crate) fn validate_staged_record(&self, record: &crate::config::VmRecord) -> Result<()> {
+        self._ownership
+            .as_ref()
+            .ok_or_else(|| {
+                Error::agent_conflict(
+                    "sync staged mounts",
+                    "staged synchronization requires a reviewed machine",
+                )
+            })?
+            .validate_staged_record(record)
+    }
+}
+
 /// Apply the persistent fail-closed policy before spawning a named VM. Every
 /// launch path funnels through `start_via_subprocess`, including API restarts.
 fn reject_missing_external_interceptor(
@@ -1247,6 +2241,7 @@ fn reject_missing_external_interceptor(
 
 fn enforce_external_interceptor_requirement(
     db: &crate::db::SmolvmDb,
+    review: &crate::db::launch_admission::LaunchReview,
     name: &str,
     endpoint: Option<&smolvm_protocol::InterceptEndpoint>,
 ) -> Result<()> {
@@ -1255,7 +2250,9 @@ fn enforce_external_interceptor_requirement(
         if endpoint.is_some() && !record.external_interceptor_required {
             // Persist before spawning the VMM. If the caller or boot fails,
             // every later start still requires interception.
-            db.update_vm(name, |record| record.external_interceptor_required = true)?;
+            db.update_reviewed_vm(review, name, |record| {
+                record.external_interceptor_required = true
+            })?;
         }
     }
     Ok(())
@@ -1312,7 +2309,7 @@ impl AgentManager {
         storage_disk: StorageDisk,
         overlay_disk: OverlayDisk,
     ) -> Result<Self> {
-        Self::new_internal(None, rootfs_path.into(), storage_disk, overlay_disk)
+        Self::new_internal(None, rootfs_path.into(), storage_disk, overlay_disk, None)
     }
 
     /// Create a new agent manager for a named VM.
@@ -1329,6 +2326,7 @@ impl AgentManager {
             rootfs_path.into(),
             storage_disk,
             overlay_disk,
+            None,
         )
     }
 
@@ -1338,7 +2336,15 @@ impl AgentManager {
         rootfs_path: PathBuf,
         storage_disk: StorageDisk,
         overlay_disk: OverlayDisk,
+        review: Option<crate::db::launch_admission::LaunchReview>,
     ) -> Result<Self> {
+        let review = match review {
+            Some(review) => review,
+            None => crate::db::launch_admission::LaunchReview::capture(
+                &crate::db::SmolvmDb::open()?,
+                name.as_deref(),
+            )?,
+        };
         if let Some(ref vm_name) = name {
             validate_vm_name(vm_name, "machine name")
                 .map_err(|e| Error::config("validate machine name", e))?;
@@ -1357,12 +2363,18 @@ impl AgentManager {
         let smolvm_runtime = if let Some(ref vm_name) = name {
             vm_data_dir(vm_name)
         } else {
-            dirs::runtime_dir()
-                .or_else(dirs::cache_dir)
+            smolvm_paths::runtime_dir()
+                .or_else(smolvm_paths::cache_dir)
                 .unwrap_or_else(|| PathBuf::from("/tmp"))
                 .join("smolvm")
         };
-        std::fs::create_dir_all(&smolvm_runtime)?;
+        // A named machine's directory is made by `ensure_vm_dir` when it is
+        // launched. Observing one (status, exec, stop) must create nothing,
+        // or a name that was never created leaves an empty `vms/<hash>/`
+        // behind. Only the shared runtime dir of ephemeral runs is made here.
+        if name.is_none() {
+            std::fs::create_dir_all(&smolvm_runtime)?;
+        }
 
         let vsock_socket = smolvm_runtime.join("agent.sock");
         let pid_file = smolvm_runtime.join("agent.pid");
@@ -1374,7 +2386,9 @@ impl AgentManager {
 
         Ok(Self {
             name,
+            launch_review: std::sync::Mutex::new(review),
             rootfs_path,
+            rootfs_override: std::sync::Mutex::new(None),
             storage_disk,
             overlay_disk,
             vsock_socket,
@@ -1440,14 +2454,124 @@ impl AgentManager {
         )
     }
 
+    /// Prepare the exact machine whose persisted settings the caller read.
+    /// Deserialized exports and new records are not startup authority: load the
+    /// published record from the database before using this entry point.
+    pub fn for_vm_record(record: &crate::config::VmRecord) -> Result<Self> {
+        Self::open_with_creation(
+            &record.name,
+            DiskAccess::Launch {
+                storage_gib: record.storage_gb,
+                overlay_gib: record.overlay_gb,
+            },
+            None,
+            Some(crate::db::launch_admission::LaunchReview::from_record(
+                record,
+            )?),
+        )
+    }
+
+    /// Observe or reconnect to the exact persisted machine the caller read,
+    /// without preparing or growing its disks.
+    pub fn for_existing_vm_record(record: &crate::config::VmRecord) -> Result<Self> {
+        Self::open_with_creation(
+            &record.name,
+            DiskAccess::Observe,
+            None,
+            Some(crate::db::launch_admission::LaunchReview::from_record(
+                record,
+            )?),
+        )
+    }
+
+    /// Prepare a machine owned by an unpublished creation. The capability
+    /// stays with its creator and workers until publication or failure cleanup.
+    pub fn for_vm_creation(
+        creation: &crate::db::VmCreationLease,
+        storage_gb: Option<u64>,
+        overlay_gb: Option<u64>,
+    ) -> Result<Self> {
+        creation.prepare_directory()?;
+        Self::open_with_creation(
+            creation.name(),
+            DiskAccess::Launch {
+                storage_gib: storage_gb,
+                overlay_gib: overlay_gb,
+            },
+            Some(creation),
+            None,
+        )
+    }
+
     fn open(name: impl Into<String>, access: DiskAccess) -> Result<Self> {
+        Self::open_with_creation(name, access, None, None)
+    }
+
+    fn open_with_creation(
+        name: impl Into<String>,
+        access: DiskAccess,
+        creation: Option<&crate::db::VmCreationLease>,
+        review: Option<crate::db::launch_admission::LaunchReview>,
+    ) -> Result<Self> {
         let name = name.into();
-        let rootfs_path = Self::default_rootfs_path()?;
+        let db = crate::db::SmolvmDb::open()?;
+        let review = match review {
+            Some(review) => review,
+            None => crate::db::launch_admission::LaunchReview::capture(&db, Some(&name))?,
+        };
+        review.check_name(Some(&name))?;
+        review.validate(&db)?;
+        // Launch access may create or grow disks before start_via_subprocess.
+        // Observation remains available while a transfer owns the machine.
+        let _admission = match access {
+            DiskAccess::Launch { .. } if creation.is_some() => None,
+            DiskAccess::Launch { .. } => {
+                Some(crate::db::SmolvmDb::open()?.admit_workload_mutation(Some(&name), &[])?)
+            }
+            DiskAccess::Observe => None,
+        };
+        let storage_dir = vm_data_dir(&name);
+        // A machine whose storage disk is a mighty volume: attach it and point
+        // the storage path at its device before anything resolves that path.
+        // While the machine is stopped the volume is detached and the path
+        // leads nowhere.
+        #[cfg(unix)]
+        if matches!(access, DiskAccess::Launch { .. }) {
+            crate::mighty_volume::prepare_for_launch(&storage_dir)?;
+        }
+        let (storage_path, storage_format) =
+            resolve_disk_image(&storage_dir, crate::storage::STORAGE_DISK_FILENAME);
+        let (overlay_path, overlay_format) =
+            resolve_disk_image(&storage_dir, crate::storage::OVERLAY_DISK_FILENAME);
+        let _creation_preparation = creation
+            .map(|owner| {
+                owner.admit_preparation(&[
+                    storage_path.clone(),
+                    overlay_path.clone(),
+                    storage_dir.join("agent.sock"),
+                ])
+            })
+            .transpose()?;
+        let _preparation = match access {
+            DiskAccess::Launch { .. } if creation.is_none() => {
+                Some(db.reserve_reviewed_vm_preparation(
+                    &review,
+                    Some(&name),
+                    &storage_path,
+                    &[overlay_path.clone(), storage_dir.join("agent.sock")],
+                )?)
+            }
+            _ => None,
+        };
+        let rootfs_path = match access {
+            DiskAccess::Launch { .. } => Self::launch_rootfs_path(&name)?,
+            DiskAccess::Observe => Self::default_rootfs_path()?,
+        };
         // Named VMs get their own storage disk. A launch commits the name→hash
         // binding on first call and detects collisions on subsequent calls
         // (refusing to open a hash dir that belongs to a different name); an
         // observation only verifies an existing binding.
-        let storage_dir = match access {
+        match access {
             DiskAccess::Observe => observe_vm_dir(&name)?,
             DiskAccess::Launch { .. } => ensure_vm_dir(&name)?,
         };
@@ -1455,15 +2579,16 @@ impl AgentManager {
         // A fork clone has a `.qcow2` copy-on-write overlay in place of the
         // `.raw` disk; detect it by file presence (the on-disk file is the
         // source of truth) and open it as-is rather than creating/formatting.
-        let (storage_path, storage_format) =
-            resolve_disk_image(&storage_dir, crate::storage::STORAGE_DISK_FILENAME);
         let storage_disk = open_storage_disk_for_manager(&storage_path, storage_format, access)?;
-
-        let (overlay_path, overlay_format) =
-            resolve_disk_image(&storage_dir, crate::storage::OVERLAY_DISK_FILENAME);
         let overlay_disk = open_overlay_disk_for_manager(&overlay_path, overlay_format, access)?;
 
-        Self::new_named(name, rootfs_path, storage_disk, overlay_disk)
+        Self::new_internal(
+            Some(name),
+            rootfs_path,
+            storage_disk,
+            overlay_disk,
+            Some(review),
+        )
     }
 
     /// Open a named VM to observe or reconnect to it: status, list, stop,
@@ -1472,6 +2597,15 @@ impl AgentManager {
     /// refused. Launch paths use [`Self::for_vm_with_sizes`].
     pub fn for_vm(name: impl Into<String>) -> Result<Self> {
         Self::open(name, DiskAccess::Observe)
+    }
+
+    /// The agent rootfs this launch boots.
+    fn rootfs_path(&self) -> PathBuf {
+        self.rootfs_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| self.rootfs_path.clone())
     }
 
     /// Get the VM name if this is a named agent.
@@ -1488,6 +2622,20 @@ impl AgentManager {
         };
         let db = crate::db::SmolvmDb::open()?;
         crate::agent::fork::restart_blocking_dependent_clones(&db, name)
+    }
+
+    /// The agent rootfs a launch of `name` boots. A pending live restore
+    /// boots the rootfs its checkpoint pinned (the host's installed one while
+    /// its digest matches, else the store's copy; see `rootfs_store`), since
+    /// the captured processes keep that userland mapped. Any other launch is a
+    /// cold boot on the installed rootfs.
+    fn launch_rootfs_path(name: &str) -> Result<PathBuf> {
+        if let Some(digest) = crate::portable_checkpoint::pinned_rootfs_digest(&vm_data_dir(name)) {
+            let path = crate::agent::rootfs_store::resolve(&digest)?;
+            tracing::info!(machine = name, digest, rootfs = %path.display(), "booting the agent rootfs the restore pinned");
+            return Ok(path);
+        }
+        Self::default_rootfs_path()
     }
 
     /// Get the default path for the agent rootfs.
@@ -1535,8 +2683,8 @@ impl AgentManager {
             }
         }
 
-        let data_dir = dirs::data_local_dir()
-            .or_else(dirs::data_dir)
+        let data_dir = smolvm_paths::data_local_dir()
+            .or_else(smolvm_paths::data_dir)
             .ok_or_else(|| Error::storage("resolve path", "could not determine data directory"))?;
 
         Ok(data_dir.join("smolvm").join("agent-rootfs"))
@@ -1607,7 +2755,7 @@ impl AgentManager {
             .unwrap_or(0);
         let key = format!("{:x}-{:x}", meta.len(), mtime);
 
-        let base = dirs::cache_dir()
+        let base = smolvm_paths::cache_dir()
             .ok_or_else(|| Error::storage("resolve cache dir", "no cache directory"))?
             .join("smolvm")
             .join("rootfs");
@@ -1788,10 +2936,23 @@ impl AgentManager {
     /// The guest console's contents, when the file exists and has anything in
     /// it. Read at failure time: the file lives only as long as the VM
     /// directory, which an ephemeral run removes on the way out.
+    ///
+    /// The file is in the machine's directory, which the machine's own user
+    /// may control: it is read without following a link, and only its last
+    /// [`MAX_CONSOLE_LOG_READ`] bytes, as much as an error message carries.
     fn read_console_log(&self) -> Option<String> {
-        std::fs::read_to_string(self.console_log.as_deref()?)
+        crate::nofollow::read_file_tail(self.console_log.as_deref()?, MAX_CONSOLE_LOG_READ)
             .ok()
-            .map(|content| content.trim().to_string())
+            .map(|content| String::from_utf8_lossy(&content).trim().to_string())
+            .filter(|content| !content.is_empty())
+    }
+
+    /// The boot process's startup log, as [`Self::read_console_log`] reads
+    /// the console: no link followed, its tail only.
+    fn read_startup_log(&self) -> Option<String> {
+        crate::nofollow::read_file_tail(&self.startup_error_log, MAX_CONSOLE_LOG_READ)
+            .ok()
+            .map(|content| String::from_utf8_lossy(&content).trim().to_string())
             .filter(|content| !content.is_empty())
     }
 
@@ -1831,6 +2992,7 @@ impl AgentManager {
         pid: Option<i32>,
         expected_start_time: Option<u64>,
     ) -> Option<()> {
+        self.validate_control_identity().ok()?;
         if !self.vsock_socket.exists() {
             return None;
         }
@@ -1864,6 +3026,16 @@ impl AgentManager {
         // before binding its port.
         if let Ok(mut client) = super::AgentClient::connect_for_state_probe(&self.vsock_socket) {
             if client.ping().is_ok() {
+                // The socket may have been replaced while connect/ping waited.
+                self.validate_control_identity().ok()?;
+                self.launch_review
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .validate_execution(
+                        &crate::db::SmolvmDb::open().ok()?,
+                        effective_pid.map(|pid| (pid, pid_start_time)),
+                    )
+                    .ok()?;
                 // Update internal state to reflect running
                 let mut inner = self.inner.lock();
                 inner.state = AgentState::Running;
@@ -1871,7 +3043,7 @@ impl AgentManager {
                 // Without verification, stop() could signal the wrong process.
                 if let Some(p) = effective_pid {
                     if process::is_our_process_strict(p, pid_start_time) {
-                        inner.child = Some(ChildProcess::new(p));
+                        inner.child = Some(ChildProcess::from_identity(p, pid_start_time));
                     } else {
                         tracing::debug!(
                             pid = p,
@@ -1909,18 +3081,17 @@ impl AgentManager {
     }
 
     /// Read PID and start time from the PID file.
+    ///
+    /// The machine's own user may rewrite it: [`process::read_machine_pid_file`].
     fn read_pid_file_with_start_time(&self) -> Option<(i32, Option<u64>)> {
-        let content = std::fs::read_to_string(&self.pid_file).ok()?;
-        let mut lines = content.lines();
-        let pid = lines.next()?.trim().parse::<i32>().ok()?;
-        let start_time = lines.next().and_then(|s| s.trim().parse::<u64>().ok());
-        Some((pid, start_time))
+        process::read_machine_pid_file(&self.pid_file)
     }
 
     /// Save the running VM config to disk so future CLI invocations can
     /// restore the actual config of a detached VM on reconnect.
     ///
-    /// Uses atomic write (tmp + rename) to avoid partial/corrupt reads.
+    /// Written whole (a new file renamed over it) to avoid partial/corrupt
+    /// reads, and never through a link left in the machine's directory.
     fn save_running_config(
         &self,
         mounts: &[HostMount],
@@ -1938,13 +3109,8 @@ impl AgentManager {
         };
         match serde_json::to_string(&config) {
             Ok(json) => {
-                let tmp = self.config_file.with_extension("json.tmp");
-                if let Err(e) = std::fs::write(&tmp, &json) {
-                    tracing::warn!(error = %e, "failed to write VM config tmp file");
-                    return;
-                }
-                if let Err(e) = std::fs::rename(&tmp, &self.config_file) {
-                    tracing::warn!(error = %e, "failed to rename VM config file");
+                if let Err(e) = write_running_config(&self.config_file, json.as_bytes()) {
+                    tracing::warn!(error = %e, "failed to write VM config file");
                 }
             }
             Err(e) => {
@@ -1958,9 +3124,9 @@ impl AgentManager {
     /// Returns an error string describing why the load failed, so callers
     /// can log it and treat the config as unknown (fail-closed).
     fn load_running_config(&self) -> std::result::Result<RunningVmConfig, String> {
-        let content = std::fs::read_to_string(&self.config_file)
+        let content = read_running_config(&self.config_file)
             .map_err(|e| format!("config file {}: {}", self.config_file.display(), e))?;
-        serde_json::from_str(&content)
+        serde_json::from_slice(&content)
             .map_err(|e| format!("invalid JSON in {}: {}", self.config_file.display(), e))
     }
 
@@ -1985,10 +3151,13 @@ impl AgentManager {
         if exit_code.is_none() && process::is_alive(pid) {
             return None;
         }
-        let log = std::fs::read_to_string(&self.startup_error_log).ok();
-        let log = log.as_deref().map(str::trim).filter(|l| !l.is_empty());
+        let log = self.read_startup_log();
         let console = self.read_console_log();
-        Some(boot_failure_reason(exit_code, log, console.as_deref()))
+        Some(boot_failure_reason(
+            exit_code,
+            log.as_deref(),
+            console.as_deref(),
+        ))
     }
 
     /// The PID of the VM process this manager spawned, once it has.
@@ -1999,7 +3168,8 @@ impl AgentManager {
     /// Get the VM process ID and its captured start time for verified external cleanup.
     ///
     /// Prefers the in-memory child handle (start time captured at spawn).
-    /// Falls back to the PID file if no in-memory handle is present.
+    /// Otherwise retains the PID from the original database review. Only an
+    /// unregistered helper falls back to its runtime PID file.
     /// Returns `None` if neither source has a PID.
     pub fn pid_and_start_time(&self) -> Option<(i32, Option<u64>)> {
         {
@@ -2008,7 +3178,78 @@ impl AgentManager {
                 return Some((child.pid(), child.start_time()));
             }
         }
+        if let Some((pid, start)) = self
+            .launch_review
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observed_execution()
+        {
+            return pid.map(|pid| (pid, start));
+        }
         self.read_pid_file_with_start_time()
+    }
+
+    fn validate_control_identity(&self) -> Result<()> {
+        let child = self
+            .inner
+            .lock()
+            .child
+            .as_ref()
+            .map(|child| (child.pid(), child.start_time()));
+        self.launch_review
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .validate_execution(&crate::db::SmolvmDb::open()?, child)
+    }
+
+    pub(crate) fn admit_control_mutation(
+        &self,
+    ) -> Result<crate::db::transfer_admission::MutationGuard> {
+        let db = crate::db::SmolvmDb::open()?;
+        let admission = match self.name() {
+            Some(name) => db.admit_machine_mutation(name)?,
+            None => db.admit_workload_mutation(None, &[self.storage_disk.path().to_path_buf()])?,
+        };
+        self.validate_control_identity()?;
+        Ok(admission)
+    }
+
+    pub(crate) fn reserve_control_operation(&self) -> Result<ControlOperation> {
+        let db = crate::db::SmolvmDb::open()?;
+        let admission = self.admit_control_mutation()?;
+        let child = self
+            .inner
+            .lock()
+            .child
+            .as_ref()
+            .map(|c| (c.pid(), c.start_time()));
+        let record = self
+            .launch_review
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .review_execution_record(&db, child)?;
+        let ownership = match record {
+            Some(record) => {
+                let runtime = self.vsock_socket.parent().ok_or_else(|| {
+                    Error::agent_conflict("control machine", "machine runtime directory is missing")
+                })?;
+                let guard = db.reserve_vm_control(
+                    &record,
+                    runtime,
+                    &[
+                        self.storage_disk.path().to_path_buf(),
+                        self.overlay_disk.path().to_path_buf(),
+                    ],
+                )?;
+                Some(guard)
+            }
+            None => None,
+        };
+        Ok(ControlOperation {
+            manager: self.inner.clone(),
+            _ownership: ownership,
+            _admission: admission,
+        })
     }
 
     /// Check if the VM process is actually alive using start-time-aware
@@ -2046,7 +3287,106 @@ impl AgentManager {
     ///
     /// Uses retry logic to handle transient connection failures.
     pub fn connect(&self) -> crate::error::Result<super::AgentClient> {
-        super::AgentClient::connect_with_retry(&self.vsock_socket)
+        let validate = || {
+            self.launch_review
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .validate(&crate::db::SmolvmDb::open()?)
+        };
+        // A queued caller may still hold an entry retired by discovery. A
+        // name-derived socket is not authority to connect to its replacement.
+        validate()?;
+        let mut client = super::AgentClient::connect_with_retry(&self.vsock_socket)?;
+        validate()?;
+        // Every pull through this connection follows the machine's provenance:
+        // an image a pack or checkpoint chose never gets this host's logins.
+        if let Some(name) = &self.name {
+            if let Some(record) = crate::db::SmolvmDb::open()?.get_vm(name)? {
+                if record.image_from_artifact || record.source_smolmachine.is_some() {
+                    client.withhold_registry_logins();
+                }
+            }
+        }
+        Ok(client)
+    }
+
+    pub(crate) fn matches_record_incarnation(&self, record: &crate::config::VmRecord) -> bool {
+        self.launch_review
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .matches_record(record)
+    }
+
+    /// Finish an owned creation using the record returned by its publication
+    /// transaction. An existing machine/controller cannot be rebound this way.
+    pub(crate) fn bind_created_record(
+        &self,
+        db: &crate::db::SmolvmDb,
+        record: &crate::config::VmRecord,
+    ) -> Result<()> {
+        if self.name() != Some(record.name.as_str()) || self.inner.lock().child.is_some() {
+            return Err(Error::agent_conflict(
+                "register creation",
+                "manager is not this unpublished creation",
+            ));
+        }
+        let mut review = self
+            .launch_review
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if review.identity().is_some() {
+            return Err(Error::agent_conflict(
+                "register creation",
+                "manager already belongs to a published machine",
+            ));
+        }
+        let published = crate::db::launch_admission::LaunchReview::from_record(record)?;
+        published.validate(db)?;
+        *review = published;
+        Ok(())
+    }
+
+    pub(crate) fn same_record_as(&self, other: &Self) -> bool {
+        let identity = self
+            .launch_review
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .identity();
+        identity.is_some()
+            && identity
+                == other
+                    .launch_review
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .identity()
+    }
+
+    pub(crate) fn matches_record_execution(&self, record: &crate::config::VmRecord) -> bool {
+        let child = self
+            .inner
+            .lock()
+            .child
+            .as_ref()
+            .map(|child| (Some(child.pid()), child.start_time()));
+        let review = self
+            .launch_review
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        review.matches_record(record)
+            && child.or(review.observed_execution()) == Some((record.pid, record.pid_start_time))
+    }
+
+    pub(crate) fn require_record_incarnation(
+        &self,
+        record: &crate::config::VmRecord,
+    ) -> Result<()> {
+        if !self.matches_record_incarnation(record) {
+            return Err(Error::agent_conflict(
+                "use machine entry",
+                "machine changed since this request acquired its entry; look it up again",
+            ));
+        }
+        Ok(())
     }
 
     /// Get the currently configured mounts.
@@ -2157,6 +3497,13 @@ impl AgentManager {
         resources: VmResources,
         mut features: launcher::LaunchFeatures,
     ) -> Result<bool> {
+        let _admission = crate::db::SmolvmDb::open()?.admit_workload_mutation(
+            self.name(),
+            &mounts
+                .iter()
+                .map(|mount| mount.source.clone())
+                .collect::<Vec<_>>(),
+        )?;
         if let Some(name) = self.name() {
             if let Some(record) = crate::db::SmolvmDb::open()?.get_vm(name)? {
                 if record.paused_checkpoint.is_some() && !features.resume_paused {
@@ -2346,7 +3693,7 @@ impl AgentManager {
 
     /// Host path of this VM's per-VM readiness marker.
     fn ready_marker_path(&self) -> PathBuf {
-        self.rootfs_path.join(self.ready_marker_name())
+        self.rootfs_path().join(self.ready_marker_name())
     }
 
     /// Common pre-launch setup: validate state, pre-format disks, clean markers.
@@ -2391,11 +3738,9 @@ impl AgentManager {
         #[cfg(unix)]
         let lock_handle = {
             use std::os::unix::io::AsRawFd;
-            let lock_file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&self.vm_lock)
+            // In the machine's directory: never created or opened through a
+            // link the machine's own user left there ([`crate::nofollow`]).
+            let lock_file = crate::nofollow::lock_file(&self.vm_lock)
                 .map_err(|e| Error::agent("acquire VM lock", e.to_string()))?;
             let ret = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if ret != 0 {
@@ -2415,6 +3760,13 @@ impl AgentManager {
         // that lock while its VMM survives. Failed agent reconnect must not
         // authorize opening the surviving process's disks a second time.
         self.verify_no_persisted_process()?;
+        // No VMM of this machine runs: what an earlier one left behind goes
+        // before a new one is launched and its scope adopted.
+        if let (Some(name), Some(dir)) = (self.name(), self.vsock_socket.parent()) {
+            if let Ok(db) = crate::db::SmolvmDb::open() {
+                sweep_machine_leftovers(name, &db, dir);
+            }
+        }
 
         // Check and update state
         {
@@ -2437,7 +3789,7 @@ impl AgentManager {
         }
 
         tracing::info!(
-            rootfs = %self.rootfs_path.display(),
+            rootfs = %self.rootfs_path().display(),
             storage = %self.storage_disk.path().display(),
             socket = %self.vsock_socket.display(),
             mount_count = mounts.len(),
@@ -2470,12 +3822,12 @@ impl AgentManager {
         }
 
         // Validate rootfs exists
-        if !self.rootfs_path.exists() {
+        if !self.rootfs_path().exists() {
             let mut inner = self.inner.lock();
             inner.state = AgentState::Stopped;
             return Err(Error::agent(
                 "verify rootfs",
-                format!("agent rootfs not found: {}", self.rootfs_path.display()),
+                format!("agent rootfs not found: {}", self.rootfs_path().display()),
             ));
         }
 
@@ -2513,7 +3865,8 @@ impl AgentManager {
         // Clean up old socket and this VM's stale (per-VM) readiness marker.
         let _ = std::fs::remove_file(&self.vsock_socket);
         let _ = std::fs::remove_file(self.ready_marker_path());
-        let _ = std::fs::remove_file(&self.startup_error_log);
+        // With the files a long previous run rotated aside.
+        let _ = crate::log_rotation::cleanup_logs(&self.startup_error_log);
         // The egress counter restarts with the VMM; never report the last
         // run's total under the process about to be spawned.
         if let Some(dir) = self.vsock_socket.parent() {
@@ -2532,7 +3885,11 @@ impl AgentManager {
         }
         // The database can retain identity when a PID file is missing.
         if let Some(name) = self.name() {
-            if let Some(record) = crate::db::SmolvmDb::open()?.get_vm(name)? {
+            let db = crate::db::SmolvmDb::open()?;
+            // A stopped machine keeps the PID of a process the kernel is
+            // holding: refused while it is present, forgotten once it is gone.
+            super::state_probe::refuse_start_while_held(&db, name)?;
+            if let Some(record) = db.get_vm(name)? {
                 if let Some(pid) = record.pid {
                     refuse_live_launch_pid(pid)?;
                 }
@@ -2548,7 +3905,9 @@ impl AgentManager {
             Some(start) => format!("{pid}\n{start}"),
             None => pid.to_string(),
         };
-        if let Err(error) = std::fs::write(&self.pid_file, identity) {
+        if let Err(error) =
+            crate::nofollow::replace_file(&self.pid_file, identity.as_bytes(), 0o644)
+        {
             tracing::warn!(pid, %error, "could not persist failed launch identity; retaining child handle");
         }
         process::stop_vm_process(pid, Duration::ZERO, process::VM_SIGKILL_TIMEOUT)?;
@@ -2587,7 +3946,8 @@ impl AgentManager {
             Some(t) => format!("{}\n{}", child_pid, t),
             None => child_pid.to_string(),
         };
-        if let Err(e) = std::fs::write(&self.pid_file, pid_content) {
+        if let Err(e) = crate::nofollow::replace_file(&self.pid_file, pid_content.as_bytes(), 0o644)
+        {
             tracing::warn!(error = %e, "failed to write PID file");
         }
 
@@ -2657,13 +4017,32 @@ impl AgentManager {
     /// The subprocess is single-threaded and runs `krun_start_enter` safely.
     pub fn start_via_subprocess(
         &self,
-        mounts: Vec<HostMount>,
+        mut mounts: Vec<HostMount>,
         ports: Vec<PortMapping>,
         mut resources: VmResources,
         mut features: launcher::LaunchFeatures,
     ) -> Result<()> {
         use super::boot_config::BootConfig;
 
+        for mount in &mounts {
+            mount.ensure_source_still_allowed()?;
+        }
+
+        // Retain the gate through boot and PID-file registration. Callers that
+        // publish the PID to the database must hold an outer guard until then.
+        let _admission = crate::db::SmolvmDb::open()?.admit_workload_mutation(
+            self.name(),
+            &mounts
+                .iter()
+                .map(|mount| mount.source.clone())
+                .collect::<Vec<_>>(),
+        )?;
+        let review = self
+            .launch_review
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        review.validate(&crate::db::SmolvmDb::open()?)?;
         let t_launch = Instant::now();
 
         // A machine created from a checkpoint carries a private,
@@ -2679,6 +4058,17 @@ impl AgentManager {
             }
         }
 
+        // Before anything is locked or spawned: a machine that asked for the
+        // host GPU only gets it when the host's device nodes answer. A VM
+        // process that opens a device whose driver is not responding blocks
+        // in the kernel and can never be stopped.
+        super::host_gpu::resolve_for_boot(
+            self.name().unwrap_or("default"),
+            &mut resources,
+            super::requested_display().is_some(),
+            features.snapshot_dir.is_some(),
+        )?;
+
         if let Some(endpoint) = &features.external_interceptor {
             launcher::validate_external_interceptor(
                 endpoint,
@@ -2690,6 +4080,78 @@ impl AgentManager {
         if let Some(name) = self.name() {
             let db = crate::db::SmolvmDb::open()?;
             if let Some(record) = db.get_vm(name)? {
+                // The userland this boot runs on, for the checkpoints and pauses
+                // taken from it. A branch boots its golden's live snapshot, so
+                // it runs on the golden's rootfs: after a roll that installed a
+                // new rootfs beside the old one, that is the directory the golden
+                // booted, or the store's copy; a host with neither refuses.
+                let mut rootfs_digest =
+                    smolvm_pack::assets::cached_agent_rootfs_digest(&self.rootfs_path())
+                        .map_err(|e| Error::agent("read agent rootfs", e.to_string()))?;
+                if let (Some(snapshot), Some(golden)) = (&features.snapshot_dir, &record.golden) {
+                    if crate::portable_checkpoint::pending_dir(&vm_data_dir(name)).as_deref()
+                        != Some(snapshot.as_path())
+                    {
+                        let golden_record = db.get_vm(golden)?;
+                        let golden_digest = golden_record
+                            .as_ref()
+                            .and_then(|g| g.agent_rootfs_digest.clone());
+                        if let Some(golden_digest) = golden_digest.filter(|d| *d != rootfs_digest) {
+                            let Some(path) = crate::agent::rootfs_store::golden_rootfs(
+                                golden_record
+                                    .as_ref()
+                                    .and_then(|g| g.agent_rootfs_path.as_deref()),
+                                &golden_digest,
+                                &crate::agent::rootfs_store::host(),
+                            ) else {
+                                return Err(Error::agent(
+                                    "branch machine",
+                                    format!(
+                                        "golden '{golden}' runs on agent rootfs {golden_digest}, which this host no longer has (its installed rootfs is {rootfs_digest}); a branch of its live state must boot the same rootfs, so restart the golden before branching it"
+                                    ),
+                                ));
+                            };
+                            tracing::info!(machine = name, golden, digest = %golden_digest, rootfs = %path.display(), "branch boots its golden's agent rootfs");
+                            *self
+                                .rootfs_override
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(path);
+                            rootfs_digest = golden_digest;
+                        }
+                    }
+                }
+                let rootfs_path = self.rootfs_path();
+                // The virtio-gpu window this boot maps, for a later pause or
+                // checkpoint to size the RAM image by (see `gpu_window_mib`).
+                let gpu_window_mib = (resources.gpu || super::requested_display().is_some())
+                    .then(|| resources.effective_gpu_vram_mib());
+                // The backend this boot launches with, planned in this process
+                // as the launcher plans it: under `serve` the default is
+                // virtio-net, from the CLI it is TSI. A later checkpoint or
+                // branch of the live VM must use this, not replan it.
+                let launched_backend = Some(
+                    crate::network::plan_launch_network_with(
+                        &resources,
+                        record.dns_filter_hosts.as_deref(),
+                        record.ports.len() + record.udp_ports.len(),
+                        record.credential_policy.is_some(),
+                    )
+                    .backend
+                    .label()
+                    .to_string(),
+                );
+                if record.agent_rootfs_digest.as_deref() != Some(rootfs_digest.as_str())
+                    || record.agent_rootfs_path.as_deref() != Some(rootfs_path.as_path())
+                    || record.gpu_window_mib != gpu_window_mib
+                    || record.launched_network_backend != launched_backend
+                {
+                    db.update_reviewed_vm(&review, name, |r| {
+                        r.agent_rootfs_digest = Some(rootfs_digest.clone());
+                        r.agent_rootfs_path = Some(rootfs_path.clone());
+                        r.gpu_window_mib = gpu_window_mib;
+                        r.launched_network_backend = launched_backend.clone();
+                    })?;
+                }
                 if record.mediated_egress_required {
                     // A persisted mediated boundary cannot be downgraded by
                     // a restart path that only supplies the broker binding.
@@ -2702,7 +4164,7 @@ impl AgentManager {
                     ));
                 }
                 if features.mediated_egress && !record.mediated_egress_required {
-                    db.update_vm(name, |record| {
+                    db.update_reviewed_vm(&review, name, |record| {
                         record.mediated_egress_required = true;
                         record.external_interceptor_required = true;
                     })?;
@@ -2711,7 +4173,7 @@ impl AgentManager {
                     if let Some(parent) = record.golden.as_deref() {
                         let path = vm_data_dir(parent)
                             .join(crate::agent::launcher::MEDIATED_IDENTITY_FILE);
-                        let bytes = std::fs::read(&path).map_err(|error| {
+                        let bytes = crate::nofollow::read_file(&path, 16).map_err(|error| {
                             Error::config(
                                 "mediated egress",
                                 format!("branch source identity unavailable: {error}"),
@@ -2725,6 +4187,7 @@ impl AgentManager {
             }
             enforce_external_interceptor_requirement(
                 &db,
+                &review,
                 name,
                 features.external_interceptor.as_ref(),
             )?;
@@ -2740,26 +4203,46 @@ impl AgentManager {
                 "redirect rules require a mediated egress interceptor on every start",
             ));
         }
-        if let Some(snapshot) = features.snapshot_dir.as_deref() {
-            crate::portable_checkpoint::prepare_memory_backend(snapshot, features.forkable)?;
-        }
 
         // A privileged node drops each VMM to a distinct uid. Start the shared
         // CUDA daemon while this manager still has access to the node data dir;
         // the isolated VMM then only needs permission to connect to its socket.
         // Forkable CUDA cannot safely fall back in-process because restored
         // clones must reconnect to the golden's daemon-owned device state.
+        // A CUDA machine's domain: its golden's for a fork clone, its own
+        // otherwise. The boot dials that domain's daemon and no other.
+        #[cfg(unix)]
+        let cuda_domain = if (features.cuda || resources.cuda)
+            && std::env::var_os("SMOLVM_CUDA_DAEMON").is_none()
+        {
+            match self.name() {
+                Some(name) => Some(
+                    crate::cuda_daemon::assign_machine_domain(
+                        &vm_data_dir(name),
+                        features.snapshot_dir.as_deref(),
+                    )
+                    .map_err(|error| Error::agent("assign CUDA domain", error.to_string()))?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
         #[cfg(unix)]
         {
             let shared_setting = std::env::var("SMOLVM_CUDA_SHARED").ok();
             let external_daemon = std::env::var_os("SMOLVM_CUDA_DAEMON").is_some();
             let fork_context = features.forkable || features.snapshot_dir.is_some();
+            // A sandboxed (`enforce`) boot cannot exec, so its CUDA daemon is
+            // started here, while this process may still create it.
+            let sandboxed = std::env::var("SMOLVM_SECCOMP").as_deref() == Ok("enforce");
             if needs_managed_cuda_daemon(
                 features.cuda || resources.cuda,
                 fork_context,
                 shared_setting.as_deref(),
                 external_daemon,
-            ) {
+            ) || ((features.cuda || resources.cuda) && sandboxed && !external_daemon)
+            {
                 let daemon_executable = match crate::embedded::bundle::boot_binary() {
                     Some(path) => path,
                     None => crate::process::self_exe_for_spawn()
@@ -2768,6 +4251,7 @@ impl AgentManager {
                 crate::cuda_daemon::ensure_running_with_executable(
                     &daemon_executable,
                     fork_context,
+                    crate::cuda_daemon::socket_path_for(cuda_domain.as_deref()),
                 )
                 .map_err(|error| Error::agent("start shared CUDA daemon", error.to_string()))?;
             }
@@ -2796,12 +4280,147 @@ impl AgentManager {
                 }
             }
         }
-        let resources_for_config = resources.clone();
-        // Per-boot disk-prep (template copy). Formerly bounded by a process-wide
-        // boot gate to avoid host-disk thrash on slow/shared storage; removed
-        // after metal measurements showed disk-prep at ~1ms (NVMe + qcow2 thin
-        // clone) with flat boot latency from 8 → 32 concurrent boots — the gate
-        // was non-binding and only serialized needlessly.
+        // A `--disk` record written before smolvm recorded disk formats carries
+        // no format. Decide it once, safely (the disk's current bytes are read
+        // only to migrate, never to follow a backing), and persist it so later
+        // starts attach from the record and never re-derive the format from the
+        // guest-writable disk. New records already carry a format pinned at
+        // attach, so this is a no-op for them.
+        if let Some(name) = self.name() {
+            if resources.disks.iter().any(|disk| disk.format.is_none()) {
+                let mut pinned = Vec::with_capacity(resources.disks.len());
+                for disk in &resources.disks {
+                    pinned.push(
+                        disk.boot_format()
+                            .map_err(|e| crate::Error::agent("attach disk", e))?,
+                    );
+                }
+                for (disk, format) in resources.disks.iter_mut().zip(&pinned) {
+                    disk.format = Some(*format);
+                }
+                let db = crate::db::SmolvmDb::open()?;
+                db.update_reviewed_vm(&review, name, |record| {
+                    for (disk, format) in record.disks.iter_mut().zip(&pinned) {
+                        if disk.format.is_none() {
+                            disk.format = Some(*format);
+                        }
+                    }
+                })?;
+            }
+        }
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut resources_for_config = resources.clone();
+        // The machine's named volumes, attached when the launch began: their
+        // devices go last among the disks, and the guest is told where each
+        // is mounted.
+        #[cfg(unix)]
+        let volume_devices = match self.storage_disk.path().parent() {
+            Some(dir) => crate::mighty_volume::mount_devices(dir)?,
+            None => Vec::new(),
+        };
+        #[cfg(unix)]
+        {
+            resources_for_config.volume_mounts = volume_devices
+                .iter()
+                .map(|disk| {
+                    (
+                        disk.target.clone(),
+                        disk.read_only,
+                        disk.format.map(str::to_string),
+                    )
+                })
+                .collect();
+        }
+        let extra_disks = {
+            let mut __d = features.extra_disks;
+            // `--disk` values recorded on the machine, re-attached on every start
+            // in the order given, each in the format pinned when it was attached
+            // ([`AttachedDisk::boot_format`]). The format is never re-derived from
+            // the disk's now guest-written bytes: a raw disk the guest filled with
+            // a qcow2 header is still attached raw, and a qcow2 disk is re-checked
+            // for self-containment so a guest-added backing is refused.
+            for disk in &resources_for_config.disks {
+                __d.push((
+                    disk.path.clone(),
+                    disk.read_only,
+                    disk.boot_format()
+                        .map_err(|e| crate::Error::agent("attach disk", e))?,
+                ));
+            }
+            if let Ok(spec) = std::env::var("SMOLVM_EXTRA_DISK") {
+                for entry in spec.split(',').filter(|s| !s.is_empty()) {
+                    let (path, ro) = match entry.strip_suffix(":ro") {
+                        Some(p) => (p, true),
+                        None => (entry, false),
+                    };
+                    __d.push((
+                        std::path::PathBuf::from(path),
+                        ro,
+                        crate::data::disk::DiskFormat::Raw,
+                    ));
+                }
+            }
+            #[cfg(unix)]
+            // Writable even for a volume mounted read-only: a filesystem that
+            // was not unmounted has a log to replay before it can be read,
+            // and it cannot replay it on a device it may not write. The
+            // guest mounts it read-only.
+            for disk in volume_devices {
+                __d.push((disk.path, false, crate::data::disk::DiskFormat::Raw));
+            }
+            __d
+        };
+        let mut exclusive_paths = vec![
+            self.overlay_disk.path().to_path_buf(),
+            self.vsock_socket.clone(),
+            self.pid_file.clone(),
+            self.config_file.clone(),
+        ];
+        exclusive_paths.push(
+            features
+                .control_socket
+                .clone()
+                .unwrap_or_else(|| self.vsock_socket.with_file_name("control.sock")),
+        );
+        exclusive_paths.extend(
+            extra_disks
+                .iter()
+                .filter(|(_, read_only, _)| !read_only)
+                .map(|(path, _, _)| path.clone()),
+        );
+        // Own disks and runtime paths before formatting or clearing old files.
+        // The same ticket becomes child ownership before the helper boots.
+        let provisional = self.name().map(|name| {
+            let (live, staged) = HostMount::split_storage_tuples(&mounts);
+            let mut record = crate::config::VmRecord::new(
+                name.to_owned(),
+                resources_for_config.cpus,
+                resources_for_config.memory_mib,
+                live,
+                vec![],
+                resources_for_config.network,
+            );
+            record.staged_mounts = staged;
+            record.mount_owners = HostMount::stored_owners(&mounts);
+            record.ephemeral = true;
+            record
+        });
+        let launch = crate::db::SmolvmDb::open()?.reserve_reviewed_vm_launch(
+            &review,
+            provisional,
+            self.storage_disk.path(),
+            &mounts
+                .iter()
+                .map(|mount| mount.source.clone())
+                .collect::<Vec<_>>(),
+            &exclusive_paths,
+        )?;
+        *self.launch_review.lock().unwrap_or_else(|e| e.into_inner()) = launch.review()?;
+        if let Some(snapshot) = features.snapshot_dir.as_deref() {
+            crate::portable_checkpoint::prepare_memory_backend(snapshot, features.forkable)?;
+        }
+        // Formatting runs outside the database transaction. Independent VMs
+        // can prepare concurrently while the durable reservation fences aliases.
         self.prepare_for_launch(&mounts, &ports, resources)?;
         tracing::info!(
             elapsed_ms = t_launch.elapsed().as_millis(),
@@ -2835,12 +4454,14 @@ impl AgentManager {
             if let Some(ref ctl) = features.control_socket {
                 v.push(("SMOLVM_CONTROL_SOCKET", ctl.to_string_lossy().into_owned()));
             }
-            // Idle reclaim is on by default (SMOLVM_IDLE_RECLAIM=0/off
-            // disables); a pulse without host-side release is pure waste, so
-            // the libkrun reclaim gate follows the same switch. libkrun
-            // additionally hard-disables reclaim for forkable (CoW-shared)
-            // guest RAM regardless of this env.
-            if crate::agent::launcher::idle_reclaim_minutes().is_some() {
+            // Hand the pages the guest frees back to the host. On macOS a
+            // free page report or balloon page is only released with this
+            // gate on (Linux and Windows always release), and without it the
+            // guest's idle page-cache reclaim and the idle balloon pulse free
+            // memory the host never gets back. An explicit setting in the
+            // host env wins. libkrun only punches RAM files it owns, so
+            // forkable (CoW-shared) guest RAM stays intact either way.
+            if std::env::var_os("SMOLVM_BALLOON_RECLAIM").is_none() {
                 v.push(("SMOLVM_BALLOON_RECLAIM", "1".to_string()));
             }
             if let Some(ref snap) = features.snapshot_dir {
@@ -2885,6 +4506,10 @@ impl AgentManager {
             // exposure the forkable golden already accepts (single-tenant).
             if cuda_clone {
                 v.push(("SMOLVM_CUDA_CLONE_PTRACEABLE", "1".to_string()));
+            }
+            #[cfg(unix)]
+            if let Some(domain) = &cuda_domain {
+                v.push((crate::cuda_daemon::CUDA_DOMAIN_ENV, domain.clone()));
             }
             // Shared CUDA daemon: forward an explicit operator setting as-is.
             // SHARED=1 => smolvm spawns/manages the daemon; DAEMON=X => external.
@@ -2961,11 +4586,44 @@ impl AgentManager {
         ) {
             cache.prepare_layer(dir)?;
         }
+        // The machine's extra CA roots: a `machine run` launch carries its own, a named machine's come from its
+        // record. Written into the data dir before the uid-drop chown below and mounted read-only for the guest's
+        // CA bundle; the interceptor gets the bytes in the boot config, so the VM process never reads a file of the
+        // caller's choosing for them.
+        // A machine restored from a checkpoint whose guest had the mount keeps
+        // it, empty when no roots were named again, so the guest resumes with
+        // the devices it was captured with.
+        let (extra_ca_roots, keep_roots_mount) = match features.extra_ca_roots.take() {
+            Some(pem) => (Some(pem), false),
+            None => match self.name() {
+                Some(name) => crate::db::SmolvmDb::open()?
+                    .get_vm(name)?
+                    .map(|record| (record.extra_ca_roots, record.extra_ca_roots_mount))
+                    .unwrap_or_default(),
+                None => (None, false),
+            },
+        };
+        if let Some(dir) = data_dir.as_deref() {
+            if let Some(mount) = crate::credentials::stage_extra_roots(
+                dir,
+                extra_ca_roots.as_deref(),
+                keep_roots_mount,
+            )? {
+                mounts.push(mount);
+            }
+        }
+        if let Some(launch) = features.credentials.as_mut() {
+            launch.upstream_roots_pem = extra_ca_roots;
+        }
         // Whether the per-VM uid drop is active for this boot. The idmapped pack
         // bind mount needs CAP_SYS_ADMIN (root) — the same precondition as the
         // drop — so we only keep `pack_idmap_source` when the drop is active;
         // otherwise the VMM stays root and reads the shared copy directly.
         let mut uid_drop_active = false;
+        // The per-VM uid the VMM drops to, when the drop is active: its launch
+        // is recorded for sweeps of that uid ([`process::begin_vm_uid_launch`]).
+        #[cfg(target_os = "linux")]
+        let mut launch_uid: Option<u32> = None;
         if let Some(d) = data_dir.as_deref() {
             if let Some(result) = crate::process::vm_drop_ids(
                 &registry,
@@ -2981,13 +4639,34 @@ impl AgentManager {
                         e.to_string(),
                     )
                 })?;
+                // Kept from the machine's user: the read-only restore input,
+                // and the host's own ssh identity for the machine (host and
+                // client keys only this host uses; it refuses them once they
+                // belong to anyone else).
                 crate::process::chown_tree_except(
                     d,
                     uid,
                     gid,
-                    Some(&d.join(crate::portable_checkpoint::READONLY_INPUT_DIR)),
+                    &[
+                        &d.join(crate::portable_checkpoint::READONLY_INPUT_DIR),
+                        &d.join("ssh"),
+                    ],
                 )
                 .map_err(|e| Error::agent("chown vm data dir for uid drop", e.to_string()))?;
+                // A node volume the machine mounts is the machine's: hand it to
+                // the uid that writes it, private to that uid.
+                #[cfg(target_os = "linux")]
+                for mount in &mounts {
+                    give_node_volume(&mount.source, uid, gid)?;
+                }
+                // An earlier engine handed `ssh/` to the machine's uid too, after
+                // which the host refuses its own keys there: take it back.
+                #[cfg(target_os = "linux")]
+                reclaim_ssh_dir(d);
+                // The ownership change above reaches the storage link, not a
+                // volume's device behind it.
+                #[cfg(unix)]
+                crate::mighty_volume::hand_device_to(d, uid, gid)?;
                 #[cfg(target_os = "linux")]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -3003,8 +4682,8 @@ impl AgentManager {
                 if let Some(parent) = d.parent() {
                     crate::process::ensure_traversable(parent);
                 }
-                crate::process::ensure_traversable(&self.rootfs_path);
-                if let Some(home) = dirs::home_dir() {
+                crate::process::ensure_traversable(&self.rootfs_path());
+                if let Some(home) = smolvm_paths::home_dir() {
                     crate::process::ensure_traversable(&home.join(".smolvm"));
                 }
                 #[cfg(target_os = "linux")]
@@ -3016,38 +4695,16 @@ impl AgentManager {
                     // non-listable and Landlock grants only this VM's exact chain).
                     crate::process::ensure_traversable(&crate::storage::cow_base_cache_root());
                 }
-                // Pre-create this VM's per-VM readiness marker owned by its uid
-                // (0600): the dropped guest can overwrite it but couldn't create a
-                // file in the shared, host-user-owned rootfs. Per-VM name + 0600 =
-                // no shared-marker race and no world-writable file.
-                #[cfg(target_os = "linux")]
-                {
-                    use std::os::unix::ffi::OsStrExt;
-                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                    let marker = self.ready_marker_path();
-                    if std::fs::OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .mode(0o600)
-                        .open(&marker)
-                        .is_ok()
-                    {
-                        let _ = std::fs::set_permissions(
-                            &marker,
-                            std::fs::Permissions::from_mode(0o600),
-                        );
-                        if let Ok(c) = std::ffi::CString::new(marker.as_os_str().as_bytes()) {
-                            unsafe { libc::lchown(c.as_ptr(), uid, uid) };
-                        }
-                    }
-                }
                 tracing::info!(uid, vm_dir = %d.display(), "per-VM uid isolation enabled");
                 uid_env = vec![
                     ("SMOLVM_VM_UID", uid.to_string()),
                     ("SMOLVM_VM_GID", gid.to_string()),
                 ];
                 uid_drop_active = true;
+                #[cfg(target_os = "linux")]
+                {
+                    launch_uid = Some(uid);
+                }
             }
         }
 
@@ -3074,6 +4731,28 @@ impl AgentManager {
             .as_mut()
             .map(|launch| launch.child_env())
             .unwrap_or_default();
+        // On a pod network no interceptor signs for the guest, so its trust needs nothing.
+        let credential_trust = features
+            .credentials
+            .as_ref()
+            .filter(|_| features.pod_netns.is_none())
+            .map(|launch| CredentialTrust {
+                ca_dir: launch.ca_dir.clone(),
+                ca_owner: launch.ca_owner.clone(),
+                policy: launch.policy.clone(),
+            });
+        if let Some(name) = self.name() {
+            // a binding change asks later whether the machine runs on a pod network, after the boot config is gone
+            crate::credentials::record_launch_network(
+                &vm_data_dir(name),
+                features.pod_netns.is_some(),
+            )?;
+            if let Some(launch) = features.credentials.as_ref() {
+                // what this boot's guest is known to trust, from before it can be handed anything
+                let known = self.known_credential_trust(launch, features.snapshot_dir.is_some())?;
+                crate::credentials::record_guest_trust(name, known.as_deref().unwrap_or(""));
+            }
+        }
 
         // A fresh boot gets the small packed-layer window; a restore keeps the
         // window its guest booted with (recorded with the snapshot).
@@ -3082,11 +4761,23 @@ impl AgentManager {
         let records_window = features.packed_layers_dir.is_some();
         let leased_layers = features.packed_layers_dir.clone();
 
+        // A machine whose storage disk is a volume: the device attached when
+        // the launch began goes where the storage disk's file would.
+        #[cfg(unix)]
+        let storage_device = match self.storage_disk.path().parent() {
+            Some(dir) => crate::mighty_volume::storage_disk_device(dir)?,
+            None => None,
+        };
+        #[cfg(not(unix))]
+        let storage_device = None;
+
         // Write boot config to a file the subprocess will read
         let config = BootConfig {
-            rootfs_path: self.rootfs_path.clone(),
+            startup_ticket: Some(launch.ticket.clone()),
+            rootfs_path: self.rootfs_path(),
             storage_disk_path: self.storage_disk.path().to_path_buf(),
             overlay_disk_path: self.overlay_disk.path().to_path_buf(),
+            storage_device,
             vsock_socket: self.vsock_socket.clone(),
             console_log: self.console_log.clone(),
             startup_error_log: self.startup_error_log.clone(),
@@ -3100,6 +4791,7 @@ impl AgentManager {
             // the machine's resources (the embedded SDK/CLI path sets the latter).
             cuda: features.cuda || resources_for_config.cuda,
             expose_docker: features.expose_docker,
+            auto_ports: features.auto_ports,
             published_sockets: features.published_sockets,
             dns_filter_hosts: features.dns_filter_hosts,
             credentials: features.credentials,
@@ -3109,36 +4801,7 @@ impl AgentManager {
             packed_layers_dir: features.packed_layers_dir,
             packed_layers_dax_window,
             pack_idmap_source,
-            extra_disks: {
-                let mut __d = features.extra_disks;
-                // `--disk` values recorded on the machine, re-attached on every
-                // start in the order given. Format is read from the file's magic
-                // rather than assumed: a block device and a raw image are both
-                // `Raw`, but an attached qcow2 must be declared qcow2 or libkrun
-                // exposes its header as the whole device.
-                for disk in &resources_for_config.disks {
-                    __d.push((
-                        disk.path.clone(),
-                        disk.read_only,
-                        disk.boot_format()
-                            .map_err(|e| crate::Error::agent("attach disk", e))?,
-                    ));
-                }
-                if let Ok(spec) = std::env::var("SMOLVM_EXTRA_DISK") {
-                    for entry in spec.split(',').filter(|s| !s.is_empty()) {
-                        let (path, ro) = match entry.strip_suffix(":ro") {
-                            Some(p) => (p, true),
-                            None => (entry, false),
-                        };
-                        __d.push((
-                            std::path::PathBuf::from(path),
-                            ro,
-                            crate::data::disk::DiskFormat::Raw,
-                        ));
-                    }
-                }
-                __d
-            },
+            extra_disks,
             pod_netns: features.pod_netns,
             // Ephemeral machines share one runtime directory, so only a named
             // machine keeps a workload log of its own.
@@ -3161,6 +4824,7 @@ impl AgentManager {
             .join("boot-config.json");
         let config_json = serde_json::to_vec(&config)
             .map_err(|e| Error::agent("serialize boot config", e.to_string()))?;
+        let config_digest = super::boot_config::boot_config_digest(&config_json);
         let mut config_file = tempfile::NamedTempFile::new_in(config_path.parent().unwrap())
             .map_err(|e| Error::agent("create boot config", e.to_string()))?;
         std::io::Write::write_all(&mut config_file, &config_json)
@@ -3251,7 +4915,9 @@ impl AgentManager {
                 None => cmd.env_remove(var),
             };
         }
-        cmd.args(["_boot-vm", &config_path.to_string_lossy()])
+        cmd.arg("_boot-vm-owned")
+            .arg(&config_path)
+            .arg(&launch.ticket.token)
             .env_remove("SMOLVM_INTERCEPTOR_TOKEN")
             .env(
                 "SMOLVM_BOOT_WATCH_PARENT",
@@ -3269,7 +4935,21 @@ impl AgentManager {
                 smolvm_protocol::guest_env::READY_MARKER,
                 self.ready_marker_name(),
             )
+            .env(super::boot_config::BOOT_CONFIG_SHA256_ENV, &config_digest)
             .stdin(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            cmd.env_remove(super::startup_transaction::PARENT_ENV);
+            if let Some(commit) = &features.startup_commit {
+                cmd.stdin(std::process::Stdio::from(commit.try_clone().map_err(
+                    |error| Error::agent("pass startup commit", error.to_string()),
+                )?));
+                cmd.env(
+                    super::startup_transaction::PARENT_ENV,
+                    std::process::id().to_string(),
+                );
+            }
+        }
         // SMOLVM_BOOT_DEBUG=1 surfaces the boot subprocess's stdout/stderr so
         // embedded-host launch failures can be diagnosed (normally silenced).
         //
@@ -3286,17 +4966,25 @@ impl AgentManager {
             };
             let sink = |path: &Option<std::path::PathBuf>| -> std::process::Stdio {
                 match path {
-                    Some(path) => std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
+                    // in the machine's directory: never through a link there
+                    Some(path) => crate::process::open_append_log(path)
                         .map(std::process::Stdio::from)
                         .unwrap_or_else(|_| std::process::Stdio::null()),
                     None if boot_debug => std::process::Stdio::inherit(),
                     None => std::process::Stdio::null(),
                 }
             };
-            cmd.stdout(sink(&debug_log)).stderr(sink(&debug_log));
+            // The boot process moves its own stderr into the startup-error log
+            // once it runs, but the dynamic loader writes before that: a host
+            // glibc older than the build's, or a missing library, would
+            // otherwise leave only "boot process exited (code 127)". Hand the
+            // child that log from the start (Unix; Windows detaches stdio).
+            let stderr_log = if cfg!(unix) && !boot_debug {
+                Some(self.startup_error_log.clone())
+            } else {
+                debug_log.clone()
+            };
+            cmd.stdout(sink(&debug_log)).stderr(sink(&stderr_log));
         }
         // Own process group (pgid = child pid) so the VM is immune to SIGHUP from
         // the parent's terminal closing, without making it a session leader.
@@ -3305,7 +4993,16 @@ impl AgentManager {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
+            if crate::ssh::ownership::managed() {
+                // Stay in the startup request's group until _boot-vm registers
+                // its exact process identity with the on-demand SSH proxy.
+                cmd.env(
+                    crate::ssh::ownership::MACHINE_ENV,
+                    self.name().unwrap_or("default"),
+                );
+            } else {
+                cmd.process_group(0);
+            }
         }
         // Windows analogue: detach the VM from the launching process's console so
         // it survives that shell closing (a closing console delivers
@@ -3322,13 +5019,29 @@ impl AgentManager {
             use std::os::windows::process::CommandExt;
             const DETACHED_PROCESS: u32 = 0x0000_0008;
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            crate::process::prevent_inherited_stdio_leaks()
+                .map_err(|error| Error::agent("detach boot process pipes", error.to_string()))?;
             cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
         }
+        // No sweep of the uid may run between spawning the VMM and recording it.
+        #[cfg(target_os = "linux")]
+        let launch_guard = match launch_uid {
+            Some(uid) => Some(
+                process::begin_vm_uid_launch(&registry, uid)
+                    .map_err(|e| Error::agent("record VMM launch", e.to_string()))?,
+            ),
+            None => None,
+        };
         let child = cmd
             .spawn()
             .map_err(|e| Error::agent("spawn boot subprocess", e.to_string()))?;
 
         let child_pid = child.id() as i32;
+        #[cfg(target_os = "linux")]
+        if let Some(uid) = launch_uid {
+            process::record_vm_uid_launch(&registry, uid, child_pid);
+            drop(launch_guard);
+        }
         // Register the detached VM PID for the serve supervisor's selective
         // reaper. The boot subprocess owns its process group and is never
         // `wait()`ed, so it would zombie on exit; the supervisor tick reaps it.
@@ -3401,7 +5114,76 @@ impl AgentManager {
         if let (Err(_), Some(name)) = (&launched, adopted_scope) {
             release_failed_launch_scope(name, child_pid);
         }
+        if let (Ok(()), Some(trust)) = (&launched, &credential_trust) {
+            self.settle_credential_trust(trust);
+        }
         launched
+    }
+
+    /// What a guest about to boot with `launch` is known to trust: a guest booting afresh reads the CA file, which
+    /// only grows, so it trusts at least the file as the launch leaves it (the CAs its bindings need are added first,
+    /// so the boot process adds none after); a paused machine's guest resumes trusting what it was last recorded to;
+    /// any other restored guest (a checkpoint, a branch) is known to trust only the machine CA (`None`).
+    fn known_credential_trust(
+        &self,
+        launch: &crate::credentials::CredentialLaunch,
+        restored: bool,
+    ) -> Result<Option<String>> {
+        if !restored {
+            launch.ensure_ca()?;
+            return Ok(crate::credentials::read_guest_bundle(&launch.ca_dir));
+        }
+        let Some(name) = self.name() else {
+            return Ok(None);
+        };
+        let paused = crate::db::SmolvmDb::open()
+            .ok()
+            .and_then(|db| db.get_vm(name).ok().flatten())
+            .is_some_and(|record| record.paused_checkpoint.is_some());
+        Ok(paused
+            .then(|| crate::credentials::recorded_guest_trust(name))
+            .flatten())
+    }
+
+    /// Hand a guest that just booted with credential bindings the CAs they may be signed with when it lacks one
+    /// ([`crate::credentials::guest_trust_at_boot`]): bindings changed while it was paused, or since its checkpoint or
+    /// branch point, may need a CA added since. A guest whose CA file already holds them is handed nothing. Under the
+    /// machine's bindings lock, against what it is recorded to trust as the push is made, so a binding change made
+    /// meanwhile is never pushed over with less. A guest agent that cannot take a pushed bundle keeps what it trusts,
+    /// so a host whose CA it lacks fails TLS rather than being reached without its credential.
+    fn settle_credential_trust(&self, trust: &CredentialTrust) {
+        let Some(name) = self.name() else {
+            return;
+        };
+        let _bindings = match crate::credentials::lock_bindings(name) {
+            Ok(lock) => lock,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not hand the guest the credential CAs its bindings need");
+                return;
+            }
+        };
+        let trusted = crate::credentials::recorded_guest_trust(name);
+        let bundle = match crate::credentials::guest_trust_at_boot(
+            &trust.ca_dir,
+            &trust.ca_owner,
+            &trust.policy,
+            trusted.as_deref(),
+        ) {
+            Ok(Some(bundle)) => bundle,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the credential CAs the guest must trust");
+                return;
+            }
+        };
+        match connect_machine_agent(name)
+            .and_then(|mut client| client.push_credential_trust(&bundle))
+        {
+            Ok(()) => crate::credentials::record_guest_trust(name, &bundle),
+            Err(e) => {
+                tracing::warn!(error = %e, "the guest could not take the credential CAs its bindings need")
+            }
+        }
     }
 
     /// Like `ensure_running_with_full_config` but uses subprocess launch.
@@ -3415,6 +5197,13 @@ impl AgentManager {
         resources: VmResources,
         mut features: launcher::LaunchFeatures,
     ) -> Result<bool> {
+        let _admission = crate::db::SmolvmDb::open()?.admit_workload_mutation(
+            self.name(),
+            &mounts
+                .iter()
+                .map(|mount| mount.source.clone())
+                .collect::<Vec<_>>(),
+        )?;
         // Check if agent is already running (same logic as ensure_running_with_full_config)
         let reachable = self.try_connect_existing().is_some();
         if reachable {
@@ -3516,24 +5305,29 @@ impl AgentManager {
         &self,
         pid: crate::process::Pid,
         start_time: Option<u64>,
-        guest_is_paused: bool,
+        mode: ShutdownMode,
         stop_timeout: Option<Duration>,
     ) -> Result<()> {
-        // Whatever ends the VMM from here, smolvm asked for it.
-        if let Some(name) = self.name() {
-            crate::vm_exit::mark_stop_requested(&vm_data_dir(name), pid);
+        self.validate_control_identity()?;
+        // An acknowledgment from a path is not authority over an arbitrary PID.
+        // Verify before opening the agent socket or writing a stop marker.
+        if !process::is_alive(pid) {
+            return Ok(());
         }
-        // A paused guest has no vCPU to service the request and nothing left to
-        // flush, so skip the handshake rather than wait out its deadline and
-        // then refuse the stop. Identity is still verified below, from the PID
-        // start time or this VM's own boot-config path.
-        let shutdown_acked = if guest_is_paused {
-            tracing::debug!(
-                pid,
-                "guest is paused; terminating without a shutdown handshake"
-            );
-            false
-        } else {
+        let verified = process::is_our_process_strict(pid, start_time)
+            || (start_time.is_none()
+                && process::cmdline_contains(pid, &self.boot_config_path().to_string_lossy()));
+        if !verified {
+            return Err(Error::agent_conflict(
+                "stop agent",
+                "machine process identity changed",
+            ));
+        }
+        // Whatever ends the VMM from here, smolvm asked for it.
+        if let Some(runtime) = self.vsock_socket.parent() {
+            crate::vm_exit::mark_stop_requested(runtime, pid);
+        }
+        if mode == ShutdownMode::Graceful {
             // Use short timeout — the agent may already be gone (ephemeral run exited).
             // A 100ms connect timeout avoids blocking the exit path.
             let connect_started = Instant::now();
@@ -3544,11 +5338,13 @@ impl AgentManager {
                 connected = connection.is_ok(),
                 "shutdown agent connect finished"
             );
-            let shutdown = connection.and_then(|mut client| match stop_timeout {
-                Some(stop_timeout) => client.shutdown_with_stop_timeout(stop_timeout),
-                None => client.shutdown(),
+            let shutdown = connection.and_then(|mut client| {
+                self.validate_control_identity()?;
+                match stop_timeout {
+                    Some(stop_timeout) => client.shutdown_with_stop_timeout(stop_timeout),
+                    None => client.shutdown(),
+                }
             });
-            let acked = shutdown.is_ok();
 
             // Process identity is not proof that guest writes reached disk. A slow
             // flush must not turn a graceful stop into an unannounced power cut.
@@ -3561,6 +5357,20 @@ impl AgentManager {
                         && process::poll_for_exit(pid, AGENT_STOP_TIMEOUT).is_some()
                         && !process::is_alive(pid));
                 if !exited {
+                    // A process already killed and held by the kernel has no
+                    // guest left to confirm anything and cannot be retried.
+                    if process::held_after_kill(pid).is_some()
+                        && process::poll_for_exit(pid, process::VM_SIGKILL_TIMEOUT).is_none()
+                    {
+                        if let Some(held) = process::held_after_kill(pid) {
+                            tracing::warn!(
+                                "machine '{}' is stopped, but {}",
+                                self.name().unwrap_or("default"),
+                                held.explain()
+                            );
+                            return Ok(());
+                        }
+                    }
                     return Err(Error::agent(
                         "stop agent",
                         format!("guest did not confirm filesystem synchronization; left the VM alive for retry: {error}"),
@@ -3572,34 +5382,48 @@ impl AgentManager {
                 );
                 return Ok(());
             }
-            acked
-        };
+        }
 
-        // Identity check: vsock acknowledgement OR strict PID start-time match OR
-        // an argv match on this VM's unique boot-config path. We intentionally do
-        // NOT use the lenient is_our_process() here because it treats any alive
-        // PID as "ours" when start_time is None — which risks killing an unrelated
-        // process if the OS reused the PID. The cmdline fallback is safe for the
-        // same reason it's specific: only our `_boot-vm <this-vm>/boot-config.json`
-        // process carries that exact path, so it recovers the case where the agent
-        // vsock is wedged (no ack) AND the start-time record is missing — the exact
-        // combination that otherwise leaks a live orphan the control can never see.
-        let identity_ok = shutdown_acked
-            || process::is_our_process_strict(pid, start_time)
-            || process::cmdline_contains(pid, &self.boot_config_path().to_string_lossy());
+        // Recheck after the guest flush: an acknowledgment does not identify a
+        // host PID. Legacy records without a start time may use the exact boot
+        // path, but a mismatched known start time never falls back to argv.
+        let identity_ok = process::is_our_process_strict(pid, start_time)
+            || (start_time.is_none()
+                && process::cmdline_contains(pid, &self.boot_config_path().to_string_lossy()));
 
         let exit_confirmed = if identity_ok {
             if !process::is_our_process_strict(pid, start_time) {
                 tracing::debug!(
                     pid,
-                    "PID start-time not verified, identity confirmed via vsock"
+                    "legacy process identity confirmed by its boot-config path"
                 );
             }
             // The stop helper observes the kernel's exit event or reaps our
             // child. On macOS kill(pid, 0) can still see an exited child until
             // it is reaped, so a second liveness probe must not override that
             // confirmed exit (or mistake a recycled PID for this VM).
-            process::stop_vm_process(pid, AGENT_STOP_TIMEOUT, process::VM_SIGKILL_TIMEOUT).is_ok()
+            match process::stop_vm_process_bounded(
+                pid,
+                VM_EXIT_FLUSH_TIMEOUT,
+                process::VM_SIGKILL_TIMEOUT,
+            ) {
+                Ok(process::VmStop::Exited(_)) => true,
+                Ok(process::VmStop::Held(held)) if mode == ShutdownMode::PowerOff => {
+                    return Err(Error::agent("power off", held.explain()));
+                }
+                Ok(process::VmStop::Held(held)) => {
+                    // The kernel will not let the process exit, and waiting
+                    // longer does not change that. It runs no more code, so
+                    // the stop completes around it and says what was left.
+                    tracing::warn!(
+                        "machine '{}' is stopped, but {}",
+                        self.name().unwrap_or("default"),
+                        held.explain()
+                    );
+                    return Ok(());
+                }
+                Err(_) => false,
+            }
         } else {
             false
         };
@@ -3675,7 +5499,14 @@ impl AgentManager {
 
     fn cleanup_dead_vm_runtime(&self) {
         if let Some(name) = self.name.as_deref() {
-            if let Err(error) = cleanup_dead_vm_runtime(name) {
+            let result = (|| {
+                let db = crate::db::SmolvmDb::open()?;
+                let runtime = self.vsock_socket.parent().ok_or_else(|| {
+                    Error::agent("clean runtime", "machine runtime directory is missing")
+                })?;
+                cleanup_dead_vm_runtime_at(name, &db, runtime)
+            })();
+            if let Err(error) = result {
                 tracing::warn!(%name, %error, "failed to clean dead VM runtime state");
             }
         } else {
@@ -3695,41 +5526,49 @@ impl AgentManager {
     /// Kill the VM and wait up to `timeout` before reclaiming its resources.
     /// Large disposable helpers can take longer to release their mappings.
     pub fn kill_and_wait(&self, timeout: std::time::Duration) {
-        // Two PID sources with very different PID-reuse risk:
-        //   - the in-memory child: a direct child we still own, so the kernel
-        //     cannot recycle its PID until we reap it → safe to SIGKILL by PID.
-        //   - the pid-file: a process we did NOT spawn as our child (recovered
-        //     after a re-attach), so between the pid-file write and now the OS
-        //     may have reused the PID. Verify the recorded start-time before
-        //     SIGKILL (`kill_verified`) so we never signal an unrelated process.
+        let _operation = match self.reserve_control_operation() {
+            Ok(admission) => admission,
+            Err(error) => {
+                tracing::warn!(%error, "refusing stale or transfer-owned VM cleanup");
+                return;
+            }
+        };
+        // A cached child may have been reattached rather than spawned here.
+        // Retain and verify its original start time before signaling it.
         let owned_child = {
             let inner = self.inner.lock();
-            inner.child.as_ref().map(|c| c.pid())
+            inner.child.as_ref().map(|c| (c.pid(), c.start_time()))
         };
 
         // Whatever ends the VMM from here, smolvm asked for it.
         let mark = |pid| {
-            if let Some(name) = self.name() {
-                crate::vm_exit::mark_stop_requested(&vm_data_dir(name), pid);
+            if let Some(runtime) = self.vsock_socket.parent() {
+                crate::vm_exit::mark_stop_requested(runtime, pid);
             }
         };
         let killed_pid = match owned_child {
-            Some(pid) => {
+            Some((pid, start_time)) => {
                 if process::is_alive(pid) {
+                    if !process::is_our_process_strict(pid, start_time) {
+                        tracing::warn!(pid, "refusing kill of a changed process identity");
+                        return;
+                    }
                     mark(pid);
-                    process::kill(pid);
+                    process::kill_verified(pid, start_time);
                 }
                 Some(pid)
             }
-            None => match self.read_pid_file_with_start_time() {
+            None => match self.pid_and_start_time() {
                 Some((pid, start_time)) => {
                     mark(pid);
                     if process::kill_verified(pid, start_time) {
                         Some(pid)
-                    } else if process::cmdline_contains(
-                        pid,
-                        &self.boot_config_path().to_string_lossy(),
-                    ) {
+                    } else if start_time.is_none()
+                        && process::cmdline_contains(
+                            pid,
+                            &self.boot_config_path().to_string_lossy(),
+                        )
+                    {
                         // Start-time unverifiable, but the live PID's argv carries
                         // this VM's unique boot-config path — unambiguously ours,
                         // so kill it rather than leak a live orphan.
@@ -3803,13 +5642,162 @@ impl AgentManager {
 
     /// Stop the agent VM.
     pub fn stop(&self) -> Result<()> {
-        self.stop_inner(false, None)
+        self.stop_inner(ShutdownMode::Graceful, None)
     }
 
     /// [`stop`](Self::stop), giving the workload `stop_timeout` to exit after
     /// its stop signal instead of the timeout it was launched with.
     pub fn stop_with_timeout(&self, stop_timeout: Duration) -> Result<()> {
-        self.stop_inner(false, Some(stop_timeout))
+        self.stop_inner(ShutdownMode::Graceful, Some(stop_timeout))
+    }
+
+    /// Synchronize and stop the reviewed registered machine, then publish its
+    /// stopped state while retaining the same execution and disk ownership.
+    /// The caller must hold its fork-source/lifecycle lock. On sync failure the
+    /// guest and its authoritative working copy remain available for retry.
+    pub fn stop_persisted(
+        &self,
+        record: &crate::config::VmRecord,
+        stop_timeout: Option<Duration>,
+    ) -> Result<crate::config::VmRecord> {
+        self.stop_persisted_inner(record, stop_timeout, None)
+    }
+
+    /// Power off a reviewed execution without guest synchronization. Dirty guest
+    /// pages and outstanding staged-folder writes may be lost.
+    pub fn power_off_persisted(
+        &self,
+        record: &crate::config::VmRecord,
+        expected_pid: i32,
+    ) -> Result<crate::config::VmRecord> {
+        self.stop_persisted_inner(record, None, Some(expected_pid))
+    }
+
+    fn stop_persisted_inner(
+        &self,
+        record: &crate::config::VmRecord,
+        stop_timeout: Option<Duration>,
+        power_off_pid: Option<i32>,
+    ) -> Result<crate::config::VmRecord> {
+        let operation = self.reserve_control_operation()?;
+        operation.validate_staged_record(record)?;
+        let mode = if let Some(pid) = power_off_pid {
+            if pid <= 1
+                || record.pid != Some(pid)
+                || self.pid_and_start_time().map(|p| p.0) != Some(pid)
+            {
+                return Err(Error::agent_conflict(
+                    "power off",
+                    "machine execution changed; refresh before trying again",
+                ));
+            }
+            ShutdownMode::PowerOff
+        } else if crate::agent::state_probe::resolve_state(&record.name, record)
+            == crate::config::RecordState::Frozen
+        {
+            ShutdownMode::WithoutGuest
+        } else {
+            ShutdownMode::Graceful
+        };
+        if mode != ShutdownMode::Graceful {
+            let dependents = super::fork::stop_blocking_dependent_clones(
+                &crate::db::SmolvmDb::open()?,
+                &record.name,
+            )?;
+            if !dependents.is_empty() {
+                return Err(Error::agent_conflict(
+                    "stop machine",
+                    "machine still has running dependent clones",
+                ));
+            }
+        }
+        if mode == ShutdownMode::Graceful && record.is_process_alive() {
+            crate::staged_mount::sync_with_operation(record, self, &operation)?;
+        }
+        self.stop_owned(&operation, mode, stop_timeout)?;
+        // Use the manager's captured path, never a fresh home/name resolution.
+        let runtime = operation
+            ._ownership
+            .as_ref()
+            .expect("reviewed by validate_staged_record")
+            .runtime_dir();
+        smolvm_pack::extract::force_detach_layers_volume(&runtime.join("pack"));
+        operation.finish_stop()
+    }
+
+    /// Retain control ownership after shutdown for destructive deletion.
+    ///
+    /// `force` is a delete that must not depend on the guest: a staged-folder
+    /// sync it stalls or refuses is given up after [`FORCED_SYNC_LIMIT`] (its
+    /// unsynchronized changes are lost), and the machine is ended without the
+    /// shutdown handshake, which a guest could otherwise drag out.
+    pub(crate) fn stop_for_deletion(
+        &self,
+        record: &crate::config::VmRecord,
+        force: bool,
+    ) -> Result<crate::db::VmRecoveryGuard> {
+        let mut operation = self.reserve_control_operation()?;
+        let resolved = crate::agent::state_probe::resolve_state(&record.name, record);
+        if resolved == crate::config::RecordState::Running {
+            if !force {
+                crate::staged_mount::sync_with_operation(record, self, &operation)?;
+            } else if let Err(error) = crate::staged_mount::sync_with_operation_within(
+                record,
+                self,
+                &operation,
+                FORCED_SYNC_LIMIT,
+            ) {
+                tracing::warn!(
+                    machine = %record.name,
+                    %error,
+                    "forced delete: staged mounts were not synchronized; their guest changes are lost"
+                );
+            }
+        } else if resolved == crate::config::RecordState::Unreachable
+            && !record.staged_mounts.is_empty()
+        {
+            if !force {
+                return Err(Error::agent_conflict(
+                    "delete machine",
+                    "machine has unsynchronized staged mounts but its agent is unreachable",
+                ));
+            }
+            tracing::warn!(
+                machine = %record.name,
+                "forced delete: agent unreachable; staged mount changes are lost"
+            );
+        }
+        let without_handshake = force
+            || matches!(
+                resolved,
+                crate::config::RecordState::Frozen | crate::config::RecordState::Unreachable
+            );
+        if let Err(error) = self.stop_owned(
+            &operation,
+            if without_handshake {
+                ShutdownMode::WithoutGuest
+            } else {
+                ShutdownMode::Graceful
+            },
+            Some(Duration::ZERO),
+        ) {
+            if without_handshake {
+                return Err(error);
+            }
+            // A guest that cannot confirm its flush (a disk that turned
+            // read-only after an error, for one) would otherwise be impossible
+            // to delete. Its disks are removed next, so end it without the
+            // handshake; its identity is still checked first.
+            tracing::warn!(
+                machine = %record.name,
+                %error,
+                "guest did not confirm shutdown; ending it without the handshake because it is being deleted"
+            );
+            self.stop_owned(&operation, ShutdownMode::WithoutGuest, Some(Duration::ZERO))?;
+        }
+        operation._ownership.take().ok_or_else(|| {
+            Error::agent_conflict("delete machine", "deletion requires a reviewed machine")
+        })
     }
 
     /// Stop a machine whose guest is paused and already quiesced.
@@ -3822,10 +5810,21 @@ impl AgentManager {
     /// burns the deadline and then refuses to stop a machine that is safe to
     /// terminate — leaving it running, and billing, with no way out but delete.
     pub fn stop_paused(&self) -> Result<()> {
-        self.stop_inner(true, None)
+        self.stop_inner(ShutdownMode::WithoutGuest, None)
     }
 
-    fn stop_inner(&self, guest_is_paused: bool, stop_timeout: Option<Duration>) -> Result<()> {
+    fn stop_inner(&self, mode: ShutdownMode, stop_timeout: Option<Duration>) -> Result<()> {
+        let operation = self.reserve_control_operation()?;
+        self.stop_owned(&operation, mode, stop_timeout)
+    }
+
+    fn stop_owned(
+        &self,
+        operation: &ControlOperation,
+        mode: ShutdownMode,
+        stop_timeout: Option<Duration>,
+    ) -> Result<()> {
+        operation.validate_manager(self)?;
         let state = {
             let inner = self.inner.lock();
             inner.state
@@ -3834,9 +5833,8 @@ impl AgentManager {
         if state == AgentState::Stopped {
             // Even if internal state is Stopped, check PID file for orphan processes
             // from previous CLI invocations that weren't properly cleaned up.
-            if let Some((pid, start_time)) = self.read_pid_file_with_start_time() {
-                if let Err(e) = self.stop_vm_process(pid, start_time, guest_is_paused, stop_timeout)
-                {
+            if let Some((pid, start_time)) = self.pid_and_start_time() {
+                if let Err(e) = self.stop_vm_process(pid, start_time, mode, stop_timeout) {
                     tracing::warn!(
                         pid,
                         "orphan process still alive, preserving PID/socket files"
@@ -3846,6 +5844,7 @@ impl AgentManager {
                 self.cleanup_marker_files();
             }
             self.cleanup_dead_vm_runtime();
+            self.release_storage_volume();
             return Ok(());
         }
 
@@ -3859,24 +5858,13 @@ impl AgentManager {
         // Get the child PID and start time — try in-memory first, then PID file.
         // The PID file fallback is critical for default VMs where a fresh
         // AgentManager doesn't know the PID from a previous CLI invocation.
-        let (child_pid, pid_start_time) = {
-            let inner = self.inner.lock();
-            if let Some(child) = inner.child.as_ref() {
-                // Use the start time captured when the child handle was created,
-                // not recomputed from the PID (which would be self-fulfilling
-                // if the PID was recycled by the OS).
-                (Some(child.pid()), child.start_time())
-            } else {
-                match self.read_pid_file_with_start_time() {
-                    Some((pid, start_time)) => (Some(pid), start_time),
-                    None => (None, None),
-                }
-            }
-        };
+        let (child_pid, pid_start_time) = self
+            .pid_and_start_time()
+            .map(|(pid, start)| (Some(pid), start))
+            .unwrap_or((None, None));
 
         if let Some(pid) = child_pid {
-            if let Err(e) = self.stop_vm_process(pid, pid_start_time, guest_is_paused, stop_timeout)
-            {
+            if let Err(e) = self.stop_vm_process(pid, pid_start_time, mode, stop_timeout) {
                 // Revert to Running — don't lie about state or delete markers
                 {
                     let mut inner = self.inner.lock();
@@ -3893,7 +5881,15 @@ impl AgentManager {
             ("storage", self.storage_disk.path()),
             ("overlay", self.overlay_disk.path()),
         ] {
-            if let Ok(file) = std::fs::File::open(path) {
+            // the disk itself, never what a link left at its name names
+            if let Ok(file) = crate::nofollow::open_file(path, false)
+                .and_then(|file| file.metadata().map(|meta| (file, meta.is_file())))
+                .and_then(|(file, regular)| {
+                    regular
+                        .then_some(file)
+                        .ok_or_else(|| std::io::Error::other("not a regular file"))
+                })
+            {
                 if file.sync_all().is_ok() {
                     tracing::debug!("{} disk synced to host", label);
                 }
@@ -3914,9 +5910,19 @@ impl AgentManager {
 
         self.cleanup_marker_files();
         self.cleanup_dead_vm_runtime();
+        self.release_storage_volume();
         metrics::gauge!("smolvm_machines_running").decrement(1.0);
 
         Ok(())
+    }
+
+    /// The machine has stopped: have its storage volume, if it has one,
+    /// committed and its device released.
+    fn release_storage_volume(&self) {
+        #[cfg(unix)]
+        if let Some(dir) = self.storage_disk.path().parent() {
+            crate::mighty_volume::release_after_stop(dir);
+        }
     }
 
     /// Wait for the agent to be ready.
@@ -3963,10 +5969,7 @@ impl AgentManager {
                     if let Some(ref mut child) = inner.child {
                         if !child.is_running() {
                             let exit_code = child.exit_code();
-                            let log = std::fs::read_to_string(&self.startup_error_log)
-                                .ok()
-                                .map(|content| content.trim().to_string())
-                                .filter(|content| !content.is_empty());
+                            let log = self.read_startup_log();
                             let console = self.read_console_log();
                             return Err(Error::agent(
                                 "monitor agent",
@@ -3977,21 +5980,34 @@ impl AgentManager {
                 }
                 if self.vsock_socket.exists() {
                     socket_observations += 1;
-                    match super::AgentClient::connect_with_clone_ready_timeout(&self.vsock_socket) {
+                    let probe = Instant::now();
+                    let outcome = match super::AgentClient::connect_with_clone_ready_timeout(
+                        &self.vsock_socket,
+                    ) {
                         Ok(mut client) => {
                             connect_successes += 1;
-                            match client.ping() {
-                                Ok(_) => {
-                                    tracing::info!(
-                                        elapsed_ms = start.elapsed().as_millis(),
-                                        "clone agent ready (ping)"
-                                    );
-                                    return Ok(());
-                                }
-                                Err(error) => last_probe_error = Some(error.to_string()),
-                            }
+                            client.ping().map(|_| ())
                         }
-                        Err(error) => last_probe_error = Some(error.to_string()),
+                        Err(error) => Err(error),
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            tracing::info!(
+                                elapsed_ms = start.elapsed().as_millis(),
+                                probes = socket_observations,
+                                "clone agent ready (ping)"
+                            );
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                attempt = socket_observations,
+                                probe_ms = probe.elapsed().as_millis(),
+                                %error,
+                                "clone agent not ready yet"
+                            );
+                            last_probe_error = Some(error.to_string());
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -4045,10 +6061,7 @@ impl AgentManager {
                 if let Some(ref mut child) = inner.child {
                     if !child.is_running() {
                         let exit_code = child.exit_code();
-                        let log = std::fs::read_to_string(&self.startup_error_log)
-                            .ok()
-                            .map(|content| content.trim().to_string())
-                            .filter(|content| !content.is_empty());
+                        let log = self.read_startup_log();
                         let console = self.read_console_log();
                         return Err(Error::agent(
                             "monitor agent",
@@ -4207,6 +6220,11 @@ impl AgentManager {
 }
 
 fn refuse_live_launch_pid(pid: crate::process::Pid) -> Result<()> {
+    if let Some(held) = process::held_after_kill(pid) {
+        // Its files and published ports stay open until the kernel lets it
+        // go, and a write it had in flight can still land on the disks.
+        return Err(Error::agent("start agent", held.start_refusal()));
+    }
     if process::is_alive(pid) {
         return Err(Error::agent(
             "start agent",
@@ -4333,6 +6351,8 @@ fn boot_failure_reason(
                 format!(
                     "{error} — this can be the affected-host KVM first-run bug rather than memory pressure; update the host kernel to include upstream fix 916b7f42b3b3"
                 )
+            } else if error.contains("version `GLIBC_") && error.contains("not found") {
+                format!("{error} — a smolvm binary or library here needs a newer glibc than this host has; smolvm releases need glibc 2.28 or newer")
             } else {
                 error
             }
@@ -4394,9 +6414,128 @@ pub(crate) fn vm_boot_executable() -> std::io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// A live replace keeps the ports this run picked itself, without
+    /// publishing one twice when the configured set already names its host port.
+    #[test]
+    fn a_live_replace_keeps_the_runs_own_ports() {
+        let set = |ports: &[(u16, u16)], allocated: &[(u16, u16)]| -> Vec<(u16, u16)> {
+            super::published_set(ports, allocated)
+                .iter()
+                .map(|m| (m.host, m.guest))
+                .collect()
+        };
+        assert_eq!(
+            set(&[(8080, 80)], &[(49152, 3000)]),
+            [(8080, 80), (49152, 3000)]
+        );
+        assert_eq!(set(&[], &[(49152, 3000)]), [(49152, 3000)]);
+        assert_eq!(set(&[(49152, 3000)], &[(49152, 3000)]), [(49152, 3000)]);
+        assert_eq!(set(&[(8080, 80)], &[]), [(8080, 80)]);
+    }
+
+    #[test]
+    fn a_running_configuration_says_whether_the_vm_was_launched_forkable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.config.json");
+        assert_eq!(
+            super::forkable_in_running_config(&path),
+            None,
+            "no file: nothing is running"
+        );
+        std::fs::write(
+            &path,
+            r#"{"version":1,"mounts":[],"ports":[],"resources":{"cpus":1,"memory_mib":256,"network":false},"forkable":true}"#,
+        )
+        .unwrap();
+        assert_eq!(super::forkable_in_running_config(&path), Some(true));
+        // an engine that predates the field launched it plain
+        std::fs::write(
+            &path,
+            r#"{"version":1,"mounts":[],"ports":[],"resources":{"cpus":1,"memory_mib":256,"network":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(super::forkable_in_running_config(&path), Some(false));
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(super::forkable_in_running_config(&path), None);
+    }
+
+    /// A socket bound at the machine's own path matches however its directory
+    /// is spelled; one bound at the same name in another directory does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_is_the_machines_only_when_bound_in_its_own_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let ours = dir.path().join("credentials.sock");
+        assert!(super::same_socket_place(&ours, &ours));
+        let spelled = other.path().join("linked");
+        std::os::unix::fs::symlink(dir.path(), &spelled).unwrap();
+        assert!(super::same_socket_place(
+            &spelled.join("credentials.sock"),
+            &ours
+        ));
+        assert!(!super::same_socket_place(
+            &other.path().join("credentials.sock"),
+            &ours
+        ));
+        assert!(!super::same_socket_place(
+            &dir.path().join("ports.sock"),
+            &ours
+        ));
+    }
+
+    /// Only the machine's own user, the asker's or root may serve its socket;
+    /// another machine's user may not.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_machines_user_the_asker_or_root_may_serve_its_socket() {
+        assert!(super::peer_may_serve(5001, 5001, 0));
+        assert!(super::peer_may_serve(0, 5001, 0));
+        assert!(super::peer_may_serve(1000, 1000, 1000));
+        assert!(super::peer_may_serve(1000, 5001, 1000));
+        assert!(!super::peer_may_serve(5002, 5001, 0));
+        assert!(!super::peer_may_serve(5002, 1000, 1000));
+    }
+
+    /// A FIFO at the running configuration's name is refused, never waited on.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_configuration_fifo_is_refused_not_waited_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.config.json");
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(super::forkable_in_running_config(&path));
+        });
+        assert_eq!(
+            finished.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_running_machine_reports_how_it_was_launched_and_a_stopped_one_its_record() {
+        use crate::config::VmRecord;
+        let mut record = VmRecord::new("m".to_string(), 1, 256, vec![], vec![], false);
+        assert!(!record.forkable_on_start());
+        // created plain, started --branchable: branchable now
+        assert!(super::branchable_from(&record, Some(true)));
+        // created branchable, started plain by an older path: not branchable now
+        record.forkable = true;
+        assert!(!super::branchable_from(&record, Some(false)));
+        // nothing running: the record decides
+        assert!(super::branchable_from(&record, None));
+        record.forkable = false;
+        assert!(!super::branchable_from(&record, None));
+    }
+
     #[test]
     fn egress_flow_summary_round_trips_through_its_file_and_goes_stale() {
         use super::*;
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(EGRESS_FLOWS_FILE);
         let taken = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
@@ -4410,7 +6549,7 @@ mod tests {
                 oldest_outbound_dest: Some("198.51.100.7:3333".parse().unwrap()),
             },
         );
-        write_egress_flows(&path, &summary).unwrap();
+        write_egress_flows(&mut SampleFile::new(path.clone()), &summary).unwrap();
         assert!(!path.with_extension("tmp").exists());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"oldestOutboundDest\":\"198.51.100.7:3333\""));
@@ -4441,6 +6580,22 @@ mod tests {
             serde_json::from_str::<EgressFlowSummary>(&text).unwrap(),
             summary
         );
+    }
+
+    #[test]
+    fn a_live_allow_list_carries_the_hosts_written_as_addresses() {
+        let mut record =
+            crate::config::VmRecord::new("worker".into(), 1, 512, vec![], vec![], true);
+        record.allowed_cidrs = Some(vec!["10.0.0.0/8".into()]);
+        // An address written as a host resolves without DNS; a subdomain
+        // pattern names no single host to resolve.
+        record.dns_filter_hosts = Some(vec!["192.0.2.7".into(), "*.example.test".into()]);
+        assert_eq!(
+            super::live_allowed_cidrs(&record),
+            ["10.0.0.0/8", "192.0.2.7/32"]
+        );
+        record.dns_filter_hosts = None;
+        assert_eq!(super::live_allowed_cidrs(&record), ["10.0.0.0/8"]);
     }
 
     #[test]
@@ -4513,12 +6668,24 @@ mod tests {
         db.insert_vm("worker", &record).unwrap();
 
         // Existing records and ordinary machines remain bootable.
-        enforce_external_interceptor_requirement(&db, "worker", None).unwrap();
+        enforce_external_interceptor_requirement(
+            &db,
+            &crate::db::launch_admission::LaunchReview::capture(&db, Some("worker")).unwrap(),
+            "worker",
+            None,
+        )
+        .unwrap();
         let endpoint = smolvm_protocol::InterceptEndpoint {
             addr: "127.0.0.1:43123".parse().unwrap(),
             token: [7; smolvm_protocol::intercept::TOKEN_LEN],
         };
-        enforce_external_interceptor_requirement(&db, "worker", Some(&endpoint)).unwrap();
+        enforce_external_interceptor_requirement(
+            &db,
+            &crate::db::launch_admission::LaunchReview::capture(&db, Some("worker")).unwrap(),
+            "worker",
+            Some(&endpoint),
+        )
+        .unwrap();
         assert!(
             db.get_vm("worker")
                 .unwrap()
@@ -4526,11 +6693,23 @@ mod tests {
                 .external_interceptor_required
         );
 
-        let error = enforce_external_interceptor_requirement(&db, "worker", None).unwrap_err();
+        let error = enforce_external_interceptor_requirement(
+            &db,
+            &crate::db::launch_admission::LaunchReview::capture(&db, Some("worker")).unwrap(),
+            "worker",
+            None,
+        )
+        .unwrap_err();
         assert!(error
             .to_string()
             .contains("requires an external interceptor"));
-        enforce_external_interceptor_requirement(&db, "worker", Some(&endpoint)).unwrap();
+        enforce_external_interceptor_requirement(
+            &db,
+            &crate::db::launch_admission::LaunchReview::capture(&db, Some("worker")).unwrap(),
+            "worker",
+            Some(&endpoint),
+        )
+        .unwrap();
     }
 
     /// A frozen fork base is snapshot-paused, so no shutdown acknowledgement is
@@ -4573,7 +6752,8 @@ mod tests {
             let before_start = process::process_start_time(pid);
             let identity_verified = process::is_our_process_strict(pid, Some(start_time));
             let started = std::time::Instant::now();
-            let result = manager.stop_vm_process(pid, Some(start_time), true, None);
+            let result =
+                manager.stop_vm_process(pid, Some(start_time), ShutdownMode::WithoutGuest, None);
             let elapsed = started.elapsed();
             let after_start = process::process_start_time(pid);
             // NOTE_EXIT can arrive just before a child becomes waitable on
@@ -4620,7 +6800,12 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id() as crate::process::Pid;
-        let result = manager.stop_vm_process(pid, process::process_start_time(pid), false, None);
+        let result = manager.stop_vm_process(
+            pid,
+            process::process_start_time(pid),
+            ShutdownMode::Graceful,
+            None,
+        );
         let survived = matches!(child.try_wait(), Ok(None));
         let _ = child.kill();
         let _ = child.wait();
@@ -4749,7 +6934,7 @@ mod tests {
         let egress = temp.path().join(EGRESS_TELEMETRY_FILE);
 
         // The previous VMM's final flush is still on disk after it stopped.
-        write_egress_telemetry_at(&egress, 1_000_000).unwrap();
+        write_egress_telemetry(&mut SampleFile::new(egress.clone()), 1_000_000).unwrap();
         assert_eq!(read_egress_telemetry_at(&egress), Some(1_000_000));
 
         // A new launch clears it, so before the new VMM's first flush there is
@@ -4758,7 +6943,7 @@ mod tests {
         assert_eq!(read_egress_telemetry_at(&egress), None);
 
         // After the first flush, only the new run's bytes are reported.
-        write_egress_telemetry_at(&egress, 42).unwrap();
+        write_egress_telemetry(&mut SampleFile::new(egress.clone()), 42).unwrap();
         assert_eq!(read_egress_telemetry_at(&egress), Some(42));
         assert!(!egress_telemetry_staging(&egress).exists());
 
@@ -4778,6 +6963,9 @@ mod tests {
 
     #[test]
     fn launch_refuses_live_persisted_pid_without_agent_reachability() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let storage = StorageDisk::open_or_create_at(&temp.path().join("storage.raw"), 1).unwrap();
         let overlay = OverlayDisk::open_or_create_at(&temp.path().join("overlay.raw"), 1).unwrap();
@@ -4881,6 +7069,40 @@ mod tests {
         ensure_vm_dir_at(&dir, "real").unwrap();
         let err = ensure_vm_dir_at(&dir, "impostor").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    }
+
+    /// `machine status`, `exec` and `stop` open a machine to observe it. On a
+    /// name that was never created that must leave no `vms/<hash>/` behind;
+    /// only a launch makes the machine's directory.
+    #[test]
+    fn observing_a_machine_that_was_never_created_leaves_no_data_dir() {
+        let name = format!(
+            "never-created-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = vm_data_dir(&name);
+        assert!(!dir.exists(), "fresh name already has {}", dir.display());
+        // Whatever a failing run leaves behind is removed, so the host is not
+        // littered by the very bug under test.
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = RemoveOnDrop(dir.clone());
+
+        let manager = AgentManager::for_vm(&name).unwrap();
+        assert_eq!(manager.name(), Some(name.as_str()));
+        assert!(
+            !dir.exists(),
+            "observing a machine that was never created made {}",
+            dir.display()
+        );
     }
 
     #[test]
@@ -5101,6 +7323,65 @@ mod tests {
         assert_eq!(events[2].dest, "10.0.0.9:443", "newest kept last");
     }
 
+    #[test]
+    fn a_log_tail_starting_mid_character_keeps_every_whole_line() {
+        // A guest names the hosts it is denied, so it can fill the denial log
+        // with 4-byte characters and pick where the scan window starts.
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("egress-denials.log");
+        let emoji = "\u{1F600}".repeat(15);
+        let mut contents = String::new();
+        let mut i = 0;
+        while contents.len() < EGRESS_DENIAL_SCAN_BYTES as usize * 2 {
+            contents.push_str(&format!(
+                "[2026-08-13T02:31:05Z]: egress policy denied resolve {emoji}.{i}.evil\n"
+            ));
+            i += 1;
+        }
+        // Shift the end until the window starts on a continuation byte.
+        let mut padded = contents.clone();
+        let mut pad = 0;
+        loop {
+            let start = padded.len() - EGRESS_DENIAL_SCAN_BYTES as usize;
+            if !padded.is_char_boundary(start) {
+                break;
+            }
+            pad += 1;
+            padded = format!(
+                "{contents}[2026-08-13T02:31:06Z]: egress policy denied resolve {}.evil\n",
+                "p".repeat(pad)
+            );
+        }
+        std::fs::write(&log, &padded).unwrap();
+
+        let tail = read_log_tail(&log, EGRESS_DENIAL_SCAN_BYTES).unwrap();
+        let events: Vec<_> = tail.lines().filter_map(parse_egress_denial_line).collect();
+        assert!(events.len() > 100, "got {} events", events.len());
+        assert!(
+            events.iter().all(|e| !e.dest.contains('\u{FFFD}')),
+            "the partial first line is dropped, not half-decoded"
+        );
+        assert_eq!(
+            events.last().unwrap().dest,
+            format!("{}.evil", "p".repeat(pad))
+        );
+
+        // An invalid byte in one line costs that line, not the read.
+        std::fs::write(
+            &log,
+            b"[t]: egress policy denied connect to 1.1.1.1:1\n\xff\xfe\n[t]: egress policy denied connect to 2.2.2.2:2\n",
+        )
+        .unwrap();
+        let tail = read_log_tail(&log, EGRESS_DENIAL_SCAN_BYTES).unwrap();
+        let dests: Vec<_> = tail
+            .lines()
+            .filter_map(parse_egress_denial_line)
+            .map(|e| e.dest)
+            .collect();
+        assert_eq!(dests, ["1.1.1.1:1", "2.2.2.2:2"]);
+        assert!(read_log_tail(&dir.path().join("absent"), 10).is_none());
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn first_kvm_run_delay_covers_only_one_vcpu_guests_and_cuda_clones() {
@@ -5211,6 +7492,16 @@ mod tests {
         let r = boot_failure_reason(Some(1), Some(log), None);
         assert!(r.contains("krun_add_disk2"), "{r}");
         assert!(r.contains("code 1"), "{r}");
+    }
+
+    #[test]
+    fn boot_failure_names_a_host_glibc_older_than_the_build() {
+        // The dynamic loader's own words, captured before the boot process runs.
+        let log = "/v/smol/smol-vmm: /lib64/libm.so.6: version `GLIBC_2.29' not found (required by /v/smol/smol-vmm)\n";
+        let r = boot_failure_reason(Some(127), Some(log), None);
+        assert!(r.contains("GLIBC_2.29' not found"), "{r}");
+        assert!(r.contains("releases need glibc 2.28 or newer"), "{r}");
+        assert!(r.contains("code 127"), "{r}");
     }
 
     #[test]
@@ -5407,6 +7698,106 @@ mod tests {
         );
     }
 
+    /// A host that lost power as a machine's directory was first made leaves
+    /// its `name` there and empty. The machine starts again all the same, and
+    /// a directory that is another machine's is still refused.
+    #[test]
+    fn ensure_vm_dir_writes_again_a_name_a_power_cut_left_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("abc123");
+        ensure_vm_dir_at(&dir, "my-vm").unwrap();
+        std::fs::write(dir.join("name"), b"").unwrap();
+        ensure_vm_dir_at(&dir, "my-vm").unwrap();
+        assert_eq!(std::fs::read(dir.join("name")).unwrap(), b"my-vm");
+        let refused = ensure_vm_dir_at(&dir, "other-vm").unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.join("name")).unwrap(), b"my-vm");
+    }
+
+    /// A `name` swapped for a link is never read into an error nor written
+    /// through, and a FIFO there never blocks.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_vm_dir_never_follows_a_link_at_the_name_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("abc123");
+        ensure_vm_dir_at(&dir, "my-vm").unwrap();
+        let secret = tmp.path().join("secret");
+        std::fs::write(&secret, b"ROOT-ONLY").unwrap();
+        std::fs::remove_file(dir.join("name")).unwrap();
+        std::os::unix::fs::symlink(&secret, dir.join("name")).unwrap();
+        let err = ensure_vm_dir_at(&dir, "my-vm").unwrap_err().to_string();
+        assert!(!err.contains("ROOT-ONLY"), "{err}");
+
+        let made = tmp.path().join("made-by-root");
+        std::fs::remove_file(dir.join("name")).unwrap();
+        std::os::unix::fs::symlink(&made, dir.join("name")).unwrap();
+        assert!(ensure_vm_dir_at(&dir, "my-vm").is_err());
+        assert!(!made.exists(), "a dangling link's target is never created");
+
+        std::fs::remove_file(dir.join("name")).unwrap();
+        let fifo = std::ffi::CString::new(dir.join("name").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(
+            ensure_vm_dir_at(&dir, "my-vm").is_err(),
+            "refused, not blocked"
+        );
+    }
+
+    /// A machine's socket is connected only as the directory's own: a link
+    /// there to another machine's socket is refused, the real one served.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_machines_socket_is_never_connected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let _listener = crate::platform::uds::UdsListener::bind(b.join("agent.sock")).unwrap();
+        assert!(connect_socket_in(&b, "agent.sock", Duration::from_secs(1)).is_ok());
+        std::os::unix::fs::symlink(b.join("agent.sock"), a.join("agent.sock")).unwrap();
+        match connect_socket_in(&a, "agent.sock", Duration::from_secs(1)) {
+            Err(SocketRefusal::Refused(reason)) => {
+                assert!(reason.contains("not a socket"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // every agent client connects the same way
+        assert!(crate::agent::AgentClient::connect(a.join("agent.sock")).is_err());
+        match connect_socket_in(&a, "missing.sock", Duration::from_secs(1)) {
+            Err(SocketRefusal::Unreachable(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound)
+            }
+            other => panic!("expected unreachable, got {other:?}"),
+        }
+    }
+
+    /// The machine's sample files are never read through a link or a FIFO.
+    #[cfg(unix)]
+    #[test]
+    fn sample_files_are_read_without_links_or_fifos() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("egress"), b"42\n").unwrap();
+        assert_eq!(
+            read_egress_telemetry_at(&tmp.path().join("egress")),
+            Some(42)
+        );
+        std::fs::write(tmp.path().join("secret"), b"7\n").unwrap();
+        std::fs::remove_file(tmp.path().join("egress")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("secret"), tmp.path().join("egress")).unwrap();
+        assert_eq!(read_egress_telemetry_at(&tmp.path().join("egress")), None);
+        let fifo = std::ffi::CString::new(tmp.path().join("pressure").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_sample_file(&tmp.path().join("pressure")),
+            None,
+            "refused, not blocked"
+        );
+    }
+
     #[test]
     fn ensure_vm_dir_rejects_hash_collision() {
         // Simulate two distinct VM names hashing to the same directory.
@@ -5521,5 +7912,55 @@ mod egress_signal_tests {
         )
         .unwrap();
         assert!(read_egress_signals_at(&log).is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "manager_reviewed_control_tests.rs"]
+mod reviewed_control_tests;
+
+#[cfg(test)]
+mod shared_pack_pointer_tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_pack_pointer_names_only_a_shared_extraction() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("smolvm-pack");
+        let shared = root.join("0badf00d");
+        std::fs::create_dir_all(&shared).unwrap();
+        let elsewhere = temp.path().join("secrets");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let machine = temp.path().join("machine");
+        let layers = machine.join("pack");
+        std::fs::create_dir_all(&layers).unwrap();
+        let point = |target: &std::path::Path| {
+            std::fs::write(
+                shared_pack_pointer_path(&layers),
+                target.to_string_lossy().as_bytes(),
+            )
+            .unwrap()
+        };
+
+        point(&shared);
+        assert_eq!(
+            read_shared_pack_pointer_in(&layers, &root),
+            Some(shared.canonicalize().unwrap())
+        );
+        point(&elsewhere);
+        assert_eq!(read_shared_pack_pointer_in(&layers, &root), None);
+        point(&root);
+        assert_eq!(read_shared_pack_pointer_in(&layers, &root), None);
+        let badname = root.join("not-hex!");
+        std::fs::create_dir_all(&badname).unwrap();
+        point(&badname);
+        assert_eq!(read_shared_pack_pointer_in(&layers, &root), None);
+        #[cfg(unix)]
+        {
+            let link = root.join("deadbeef");
+            std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+            point(&link);
+            assert_eq!(read_shared_pack_pointer_in(&layers, &root), None);
+        }
     }
 }

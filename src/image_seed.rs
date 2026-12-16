@@ -35,11 +35,46 @@
 //! on Linux. Clones are independent of the seed, so eviction never has to keep
 //! one alive.
 
+/// How long `smolvm serve` trusts a digest it resolved for an image seed, in
+/// seconds; 0 (the default) resolves at the registry on every create and start.
+static API_DIGEST_TTL_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Set the digest TTL the API's seed paths use (`serve start --seed-digest-ttl`).
+pub fn set_api_digest_ttl(secs: u64) {
+    API_DIGEST_TTL_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The digest TTL the API's seed paths use, or `None` when it is off.
+pub fn api_digest_ttl() -> Option<u64> {
+    Some(API_DIGEST_TTL_SECS.load(std::sync::atomic::Ordering::Relaxed)).filter(|secs| *secs > 0)
+}
+
+/// Whether eviction after a seed build runs on its own thread instead of in the
+/// request that built the seed. Only `smolvm serve` turns it on: its process is
+/// long-lived, while a CLI run or an embedding process may exit or fork at any
+/// point and keeps pruning inline.
+static BACKGROUND_PRUNE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Run seed eviction off the request path (`smolvm serve`).
+pub fn prune_in_background() {
+    BACKGROUND_PRUNE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(unix)]
 pub use imp::{
-    discard_unbooted_storage, prewarm_recent_seeds, revalidate_seed, seed_root, seed_storage,
-    seed_storage_with_trust, seedable_image, wants_seed, SEED_MACHINE_PREFIX,
+    discard_unbooted_storage, ensure_image_seed, exit_by_signal, interruptible,
+    prewarm_recent_seeds, revalidate_seed, seed_root, seed_storage, seed_storage_with_trust,
+    seedable_image, wants_seed, SEED_MACHINE_PREFIX,
 };
+
+/// Whether a seed can serve a pull for `platform`. A seed holds the image for
+/// the guest's own architecture, which is also what `None` asks for. A machine
+/// that pulls another platform (a Rosetta machine pulls `linux/amd64`) starts
+/// without one: the guest would find the wrong architecture and pull again.
+pub fn serves_platform(platform: Option<&str>) -> bool {
+    platform
+        .is_none_or(|platform| platform.eq_ignore_ascii_case(crate::vm::rosetta::native_platform()))
+}
 
 /// The smolvm binary that builds seeds. The SDKs run inside `node` or `python`,
 /// so their own executable is not smolvm; they point `SMOLVM_BOOT_BINARY` at the
@@ -49,6 +84,20 @@ pub fn builder_exe() -> std::io::Result<std::path::PathBuf> {
         Some(path) => Ok(path),
         None => std::env::current_exe(),
     }
+}
+
+/// Image seeding is not built for this platform: nothing is seeded and the
+/// notice is never given, as [`seed_first_start`] does nothing here.
+#[cfg(not(unix))]
+pub fn seed_first_start_with_download_notice(
+    _: &str,
+    _: &crate::config::VmRecord,
+    _: bool,
+    _: Option<u64>,
+    _: Option<&str>,
+    _: Option<&str>,
+    _: fn(),
+) {
 }
 
 /// Give a fresh registry-image machine a seeded storage disk before its first
@@ -61,6 +110,29 @@ pub fn seed_first_start(
     proxy: Option<&str>,
     no_proxy: Option<&str>,
 ) {
+    seed_first_start_with_download_notice(
+        name,
+        record,
+        from_snapshot,
+        digest_ttl,
+        proxy,
+        no_proxy,
+        || {},
+    );
+}
+
+/// Like [`seed_first_start`], but notify the caller before a registry image
+/// needs a new seed. Reusing a seed or preparing a local archive is silent.
+#[cfg(unix)]
+pub fn seed_first_start_with_download_notice(
+    name: &str,
+    record: &crate::config::VmRecord,
+    from_snapshot: bool,
+    digest_ttl: Option<u64>,
+    proxy: Option<&str>,
+    no_proxy: Option<&str>,
+    on_download: fn(),
+) {
     let Some(image) = wants_seed(name, record, from_snapshot) else {
         return;
     };
@@ -72,7 +144,7 @@ pub fn seed_first_start(
     let seeded = builder_exe()
         .map_err(|e| crate::Error::config("image seed", e.to_string()))
         .and_then(|exe| {
-            seed_storage_with_trust(
+            imp::seed_storage_with_download_notice(
                 &exe,
                 name,
                 &image,
@@ -82,9 +154,20 @@ pub fn seed_first_start(
                 proxy,
                 no_proxy,
                 trust_host_certs,
+                on_download,
             )
         });
     if let Err(error) = seeded {
+        report_no_seed(name, &error);
+    }
+}
+
+/// Log why a start goes on without a seed. An interrupted build is no fallback:
+/// the CLI ends the command (see [`interruptible`]), so nothing pulls.
+fn report_no_seed(name: &str, error: &crate::Error) {
+    if seed_interrupted() {
+        tracing::debug!(machine = name, %error, "image seed build interrupted");
+    } else {
         tracing::warn!(machine = name, %error, "no image seed; pulling in the guest");
     }
 }
@@ -103,11 +186,12 @@ pub fn seed_ephemeral_run(
     digest_ttl: Option<u64>,
     proxy: Option<&str>,
     no_proxy: Option<&str>,
-) {
-    seed_ephemeral_run_with_trust(name, image, storage_gb, digest_ttl, proxy, no_proxy, false);
+) -> bool {
+    seed_ephemeral_run_with_trust(name, image, storage_gb, digest_ttl, proxy, no_proxy, false)
 }
 
 /// Seed an ephemeral run whose workload also trusts the host's certificates.
+/// Returns `true` when a seeded storage disk was placed for `name`.
 #[allow(clippy::too_many_arguments)]
 pub fn seed_ephemeral_run_with_trust(
     name: &str,
@@ -117,9 +201,9 @@ pub fn seed_ephemeral_run_with_trust(
     proxy: Option<&str>,
     no_proxy: Option<&str>,
     trust_host_certs: bool,
-) {
+) -> bool {
     let Some(image) = seedable_image(name, image, storage_gb) else {
-        return;
+        return false;
     };
     let seeded = builder_exe()
         .map_err(|e| crate::Error::config("image seed", e.to_string()))
@@ -136,9 +220,38 @@ pub fn seed_ephemeral_run_with_trust(
                 trust_host_certs,
             )
         });
-    if let Err(error) = seeded {
-        tracing::warn!(machine = name, %error, "no image seed; pulling in the guest");
+    match seeded {
+        Ok(placed) => placed,
+        Err(error) => {
+            report_no_seed(name, &error);
+            false
+        }
     }
+}
+
+/// Whether a signal cut off the seed build of this process (see [`interruptible`]).
+#[cfg(unix)]
+fn seed_interrupted() -> bool {
+    imp::interrupt_signal().is_some()
+}
+
+/// Seeds need a Unix host; elsewhere no seed build can be interrupted.
+#[cfg(not(unix))]
+fn seed_interrupted() -> bool {
+    false
+}
+
+/// Seeds need a Unix host; elsewhere `seed` runs with no signal handling.
+#[cfg(not(unix))]
+pub fn interruptible(seed: impl FnOnce()) -> Option<i32> {
+    seed();
+    None
+}
+
+/// Seeds need a Unix host, so no seed build is interrupted elsewhere.
+#[cfg(not(unix))]
+pub fn exit_by_signal(signal: i32) -> ! {
+    std::process::exit(128 + signal)
 }
 
 /// Seeds need a Unix host; elsewhere nothing seeds.
@@ -194,7 +307,12 @@ pub fn discard_unbooted_storage(_: &str, _: &str, _: bool) -> bool {
 
 #[cfg(not(unix))]
 /// Seeds need a Unix host, so other platforms have nothing to revalidate.
-pub fn revalidate_seed(_: &str, _: &str, _: &crate::registry::PullAuth) -> crate::Result<bool> {
+pub fn revalidate_seed(
+    _: &str,
+    _: &str,
+    _: &crate::registry::PullAuth,
+    _: Option<u64>,
+) -> crate::Result<bool> {
     Ok(false)
 }
 
@@ -203,6 +321,7 @@ mod imp {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
     use sha2::{Digest, Sha256};
 
@@ -213,17 +332,174 @@ mod imp {
 
     /// Bumped when the guest's storage layout changes in a way an old seed would not
     /// satisfy.
-    const SEED_FORMAT: &str = "image-seed-v2";
+    const SEED_FORMAT: &str = "image-seed-v3";
 
     /// Name prefix of the throwaway machines that build seeds.
     pub const SEED_MACHINE_PREFIX: &str = "image-seed-";
 
-    /// A builder machine older than this is left over from a crashed build.
-    const STALE_BUILDER_SECS: u64 = 30 * 60;
+    /// A builder machine older than this is left over from a crashed build, even
+    /// when its owner's PID now names another process.
+    pub(super) const STALE_BUILDER_SECS: u64 = 30 * 60;
 
     /// Default cap on the seed cache before unreferenced seeds are evicted;
     /// `SMOLVM_IMAGE_SEED_MAX_BYTES` overrides it.
     const DEFAULT_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+    /// The signals [`interruptible`] catches while this process has a builder.
+    const INTERRUPT_SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
+
+    /// The signal that cut off this process's seed build, 0 when none did.
+    static INTERRUPT: AtomicI32 = AtomicI32::new(0);
+
+    /// Builds of this process that have a builder machine to delete.
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+    /// The builder step (a `smolvm` child process) running now, 0 when none.
+    static STEP_PID: AtomicI32 = AtomicI32::new(0);
+
+    /// Run `seed`, a CLI seed call, so that SIGINT or SIGTERM during a seed
+    /// build stops the build and deletes its builder machine instead of
+    /// leaving it behind. Returns the signal when one cut the build off; the
+    /// caller then ends the command with [`exit_by_signal`]. A signal outside
+    /// a build has its usual effect at once.
+    ///
+    /// Only the CLI calls this. The API, the SDKs and the server keep their
+    /// own signal handling.
+    pub fn interruptible(seed: impl FnOnce()) -> Option<i32> {
+        INTERRUPT.store(0, Ordering::SeqCst);
+        let handlers = InterruptHandlers::install();
+        seed();
+        drop(handlers);
+        interrupt_signal()
+    }
+
+    /// The signal that cut off this process's seed build, if one did.
+    pub(crate) fn interrupt_signal() -> Option<i32> {
+        match INTERRUPT.load(Ordering::SeqCst) {
+            0 => None,
+            signal => Some(signal),
+        }
+    }
+
+    /// End this process as `signal` would have, after an interrupted build
+    /// has cleaned up, so a shell sees the same exit status as before.
+    pub fn exit_by_signal(signal: i32) -> ! {
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+        std::process::exit(128 + signal)
+    }
+
+    /// The handlers of [`INTERRUPT_SIGNALS`] that were in place before
+    /// [`interruptible`]; dropping this puts them back.
+    struct InterruptHandlers(Vec<(libc::c_int, libc::sigaction)>);
+
+    impl InterruptHandlers {
+        fn install() -> Self {
+            let mut previous = Vec::with_capacity(INTERRUPT_SIGNALS.len());
+            for signal in INTERRUPT_SIGNALS {
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
+                        || old.sa_sigaction == libc::SIG_IGN
+                    {
+                        // An ignored signal (a background job of a
+                        // non-interactive shell ignores SIGINT) stays ignored.
+                        continue;
+                    }
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = on_interrupt as *const () as libc::sighandler_t;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    // The build's own calls see no EINTR; it stops at its
+                    // next step instead.
+                    action.sa_flags = libc::SA_RESTART;
+                    if libc::sigaction(signal, &action, std::ptr::null_mut()) == 0 {
+                        previous.push((signal, old));
+                    }
+                }
+            }
+            Self(previous)
+        }
+    }
+
+    impl Drop for InterruptHandlers {
+        fn drop(&mut self) {
+            for (signal, old) in &self.0 {
+                unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+            }
+        }
+    }
+
+    /// With no builder in this process, the signal has its usual effect.
+    /// Otherwise record it and stop the running step: a SIGINT makes a
+    /// `machine start` step stop its VM, as a Ctrl-C at a terminal does.
+    /// The build then fails at its next step and deletes the builder.
+    ///
+    /// SAFETY: only atomics, `signal`, `raise` and `kill`, all
+    /// async-signal-safe.
+    extern "C" fn on_interrupt(signal: libc::c_int) {
+        if BUILDS.load(Ordering::SeqCst) == 0 {
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+            return;
+        }
+        INTERRUPT.store(signal, Ordering::SeqCst);
+        let step = STEP_PID.load(Ordering::SeqCst);
+        if step > 0 {
+            unsafe { libc::kill(step, libc::SIGINT) };
+        }
+    }
+
+    /// Fail a build step that would start after a signal.
+    fn check_interrupt() -> Result<()> {
+        match interrupt_signal() {
+            Some(signal) => Err(Error::config(
+                "image seed",
+                format!("build interrupted by signal {signal}"),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Counts a build in [`BUILDS`] while it lives.
+    struct Building;
+
+    impl Building {
+        fn start() -> Self {
+            BUILDS.fetch_add(1, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for Building {
+        fn drop(&mut self) {
+            BUILDS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The name of the machine that builds seed `key` for process `pid`.
+    pub(super) fn builder_name(key: &str, pid: u32) -> String {
+        format!("{SEED_MACHINE_PREFIX}{}-{pid}", &key[..16])
+    }
+
+    /// The process that started builder `name`: the PID its name ends with.
+    pub(super) fn builder_owner(name: &str) -> Option<libc::pid_t> {
+        let (_, pid) = name.strip_prefix(SEED_MACHINE_PREFIX)?.rsplit_once('-')?;
+        pid.parse().ok().filter(|pid| *pid > 0)
+    }
+
+    /// Whether the process that started builder `name` no longer runs. A
+    /// process of another user still runs (EPERM); a name with no PID is
+    /// never taken as gone.
+    pub(super) fn builder_owner_gone(name: &str) -> bool {
+        builder_owner(name).is_some_and(|pid| {
+            let probe = unsafe { libc::kill(pid, 0) };
+            probe != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        })
+    }
 
     /// The image a machine's first start can seed from, or `None` when it cannot
     /// (not a fresh registry-image machine, a clone, a checkpoint restore) or
@@ -234,6 +510,7 @@ mod imp {
             || record.source_smolmachine.is_some()
             || record.vm_uid_owner().is_some()
             || record.golden.is_some()
+            || !super::serves_platform(record.image_platform())
         {
             return None;
         }
@@ -467,6 +744,33 @@ mod imp {
         no_proxy: Option<&str>,
         trust_host_certs: bool,
     ) -> Result<bool> {
+        seed_storage_with_download_notice(
+            exe,
+            name,
+            image,
+            auth,
+            storage_gb,
+            digest_ttl,
+            proxy,
+            no_proxy,
+            trust_host_certs,
+            || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seed_storage_with_download_notice(
+        exe: &Path,
+        name: &str,
+        image: &str,
+        auth: &PullAuth,
+        storage_gb: Option<u64>,
+        digest_ttl: Option<u64>,
+        proxy: Option<&str>,
+        no_proxy: Option<&str>,
+        trust_host_certs: bool,
+        on_download: fn(),
+    ) -> Result<bool> {
         let EnsuredSeed {
             root,
             key_dir,
@@ -481,6 +785,7 @@ mod imp {
             no_proxy,
             trust_host_certs,
             small_seed_gb(storage_gb),
+            on_download,
         )?;
         let Some((seed, format)) = seed_disk(&key_dir) else {
             return Err(Error::config(
@@ -495,9 +800,35 @@ mod imp {
         drop(cache);
         note_recent_image(&root, image);
         if built {
-            prune(&root, max_bytes(), &seed);
+            prune_after_build(&root, &seed);
         }
         Ok(true)
+    }
+
+    /// Make sure the seed of `image` exists, building it with `exe` when it
+    /// does not, without giving it to any machine yet. A container engine
+    /// calls this on `docker pull`, so the image's containers start on it.
+    pub fn ensure_image_seed(
+        exe: &Path,
+        image: &str,
+        auth: &PullAuth,
+        digest_ttl: Option<u64>,
+    ) -> Result<()> {
+        let EnsuredSeed {
+            root,
+            key_dir,
+            cache,
+            built,
+        } = ensure_seed(exe, image, auth, digest_ttl, None, None, false, None, || {})?;
+        // Prune takes the cache's exclusive lock: let go of the shared one.
+        drop(cache);
+        note_recent_image(&root, image);
+        if built {
+            if let Some((seed, _)) = seed_disk(&key_dir) {
+                prune_after_build(&root, &seed);
+            }
+        }
+        Ok(())
     }
 
     /// The size of the seed a disk of `storage_gb` needs when it is below the
@@ -530,6 +861,7 @@ mod imp {
         no_proxy: Option<&str>,
         trust_host_certs: bool,
         small_gb: Option<u64>,
+        on_download: fn(),
     ) -> Result<EnsuredSeed> {
         let template = storage_template();
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -561,6 +893,9 @@ mod imp {
             // file would let new callers lock a different inode for this key.
             let _build = Lock::exclusive(&root.join(format!("{key}.lock")))?;
             if seed_disk(&key_dir).is_none() {
+                if archive_hash.is_none() {
+                    on_download();
+                }
                 build_seed(
                     exe,
                     image,
@@ -629,8 +964,12 @@ mod imp {
             grow(&staging, format, size_bytes)?;
             // A clone keeps no link to its seed; record it for revalidation.
             if matches!(format, DiskFormat::Raw) {
-                std::fs::write(source_marker(&storage), seed.as_os_str().as_encoded_bytes())
-                    .map_err(|e| Error::config("image seed", e.to_string()))?;
+                crate::nofollow::replace_file(
+                    &source_marker(&storage),
+                    seed.as_os_str().as_encoded_bytes(),
+                    0o644,
+                )
+                .map_err(|e| Error::config("image seed", e.to_string()))?;
             }
             Ok(())
         });
@@ -645,7 +984,7 @@ mod imp {
         if matches!(format, DiskFormat::Raw) {
             // A raw disk without its format marker counts as blank, and the
             // launcher would copy the empty template over the clone.
-            std::fs::write(storage.with_extension("formatted"), "1")
+            crate::nofollow::replace_file(&storage.with_extension("formatted"), b"1", 0o644)
                 .map_err(|e| Error::config("image seed", e.to_string()))?;
         }
         Ok(())
@@ -710,7 +1049,13 @@ mod imp {
     /// seed stale) does not wait for a build. Runs the builds one at a time;
     /// an image this host cannot pull without the machine's own credentials is
     /// skipped and seeds on its next machine as before.
+    ///
+    /// First it deletes the builders an earlier serve left running: a serve
+    /// stopped or killed in the middle of a build leaves its builder VM up (a VM
+    /// outlives the serve by design), and until now only the next build reaped
+    /// it, which never comes when every recent image already has its seed.
     pub fn prewarm_recent_seeds(exe: &Path) {
+        reap_stale_builders(exe);
         let root = seed_root();
         for image in prewarm_candidates(&root, now_secs()) {
             let started = std::time::Instant::now();
@@ -723,6 +1068,7 @@ mod imp {
                 None,
                 false,
                 None,
+                || {},
             ) {
                 Ok(EnsuredSeed { built, .. }) => tracing::info!(
                     %image,
@@ -740,13 +1086,18 @@ mod imp {
     /// Reauthorize a seed attached at API create with the credentials supplied
     /// at start. A moved tag or denied request discards the untouched overlay;
     /// the start path can then seed again or let the guest pull normally.
-    pub fn revalidate_seed(name: &str, image: &str, auth: &PullAuth) -> Result<bool> {
+    pub fn revalidate_seed(
+        name: &str,
+        image: &str,
+        auth: &PullAuth,
+        digest_ttl: Option<u64>,
+    ) -> Result<bool> {
         let dir = crate::agent::vm_data_dir(name);
         let base = dir.join(crate::storage::STORAGE_DISK_FILENAME);
         let qcow2 = base.with_extension(DiskFormat::Qcow2.extension());
         let (storage, backing) = match qcow2_backing(&qcow2) {
             Some(backing) => (qcow2, backing),
-            None => match std::fs::read(source_marker(&base)) {
+            None => match crate::nofollow::read_file(&source_marker(&base), 4096) {
                 // SAFETY: written by `seed_storage` from an `OsStr` on this host.
                 Ok(bytes) => (
                     base.clone(),
@@ -776,9 +1127,9 @@ mod imp {
             // registry to ask.
             let digest = match crate::data::image_source::local_archive_hash(image) {
                 Some(hash) => hash.to_string(),
-                None => {
-                    rt.block_on(crate::image_store::authorized_reference_digest(image, auth))?
-                }
+                None => resolved_digest(image, auth, digest_ttl, || {
+                    rt.block_on(crate::image_store::authorized_reference_digest(image, auth))
+                })?,
             };
             let small_gb = small_seed_gb(
                 crate::db::SmolvmDb::open()?
@@ -824,7 +1175,9 @@ mod imp {
         small_gb: Option<u64>,
     ) -> Result<()> {
         reap_stale_builders(exe);
-        let tmp = format!("{SEED_MACHINE_PREFIX}{}-{}", &key[..16], std::process::id());
+        // From here a signal in the CLI deletes the builder (see `interruptible`).
+        let _building = Building::start();
+        let tmp = builder_name(key, std::process::id());
         let _ = run(exe, &["machine", "delete", "--name", &tmp, "-f"]);
         // Set once the builder's disk format is known.
         let mut staged: Option<(PathBuf, PathBuf)> = None;
@@ -845,6 +1198,9 @@ mod imp {
             if trust_host_certs {
                 create.push("--trust-host-certs");
             }
+            // Frontends can keep setup work out of the user's environments
+            // list without guessing from a machine's name.
+            create.extend(["--label", "smolvm.internal/image-seed=1"]);
             // A small disk's seed is built on a disk of that size, so the
             // filesystem the guest grows into it fits the machines it seeds.
             let small_size = small_gb.map(|gb| gb.to_string());
@@ -910,7 +1266,7 @@ mod imp {
             run(exe, &["machine", "stop", "--name", &tmp])?;
             stage_builder_disk(&tmp, key_dir, &mut staged)
         })();
-        let _ = run(exe, &["machine", "delete", "--name", &tmp, "-f"]);
+        let _ = run_cleanup(exe, &["machine", "delete", "--name", &tmp, "-f"]);
         let published = built.and_then(|()| {
             let (staging, seed) = staged.as_ref().expect("a built seed is staged");
             publish(staging, seed)
@@ -946,21 +1302,67 @@ mod imp {
             .map_err(|e| Error::config("image seed", e.to_string()))?;
         let seed = key_dir.join(seed_file(format));
         let staging = seed.with_extension(format!("{}.{}", format.extension(), std::process::id()));
+        // The builder ran an image as its own uid, which owns its directory:
+        // the disk is taken only as that machine's own regular file, its chain
+        // naming only what smolvm attached, and exactly that file is moved.
+        let checked = checked_builder_disk(&builder, &disk, format)?;
         std::fs::rename(&disk, &staging).map_err(|e| Error::config("image seed", e.to_string()))?;
-        *staged = Some((staging, seed));
+        *staged = Some((staging.clone(), seed));
+        let moved = crate::nofollow::open_file(&staging, false)
+            .and_then(|file| file.metadata())
+            .map_err(|e| Error::config("image seed", e.to_string()))?;
+        if (moved.dev(), moved.ino()) != checked {
+            return Err(Error::config(
+                "image seed",
+                "the builder's storage disk changed while it was staged",
+            ));
+        }
         Ok(())
+    }
+
+    /// The device and inode of the builder's storage disk `disk` in its
+    /// machine directory `builder`, once it is known to be a regular file with
+    /// one name, owned by the builder's user or this one, and (as a chain)
+    /// naming only backings smolvm attached ([`crate::disk_grants`]).
+    pub(super) fn checked_builder_disk(
+        builder: &Path,
+        disk: &Path,
+        format: DiskFormat,
+    ) -> Result<(u64, u64)> {
+        let owner = crate::disk_grants::machine_owner(builder);
+        match format {
+            DiskFormat::Qcow2 => crate::disk_grants::admit_chain(disk, owner, "image seed")?,
+            DiskFormat::Raw => crate::disk_grants::admit_raw(disk, owner, "image seed")?,
+        };
+        let meta = crate::nofollow::open_file(disk, false)
+            .and_then(|file| file.metadata())
+            .map_err(|e| Error::config("image seed", format!("{}: {e}", disk.display())))?;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.nlink() != 1 || !(meta.uid() == me || Some(meta.uid()) == owner)
+        {
+            return Err(Error::config(
+                "image seed",
+                format!("{} is not the builder's own storage disk", disk.display()),
+            ));
+        }
+        Ok((meta.dev(), meta.ino()))
     }
 
     /// Publish the seed privately. A dropped VMM uid sees its selected seed
     /// through a read-only idmapped mount in its private mount namespace.
     fn publish(staging: &Path, seed: &Path) -> Result<()> {
         let seed_error = |e: std::io::Error| Error::config("image seed", e.to_string());
-        let file = std::fs::File::open(staging).map_err(seed_error)?;
+        // never through a link, and its owner and mode set on the file opened
+        let file = crate::nofollow::open_file(staging, false).map_err(seed_error)?;
+        if !file.metadata().map_err(seed_error)?.is_file() {
+            return Err(seed_error(std::io::Error::other("not a regular file")));
+        }
         if unsafe { libc::fchown(file.as_raw_fd(), libc::geteuid(), libc::getegid()) } != 0 {
             return Err(seed_error(std::io::Error::last_os_error()));
         }
         file.sync_all().map_err(seed_error)?;
-        std::fs::set_permissions(staging, std::fs::Permissions::from_mode(0o400))
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))
             .map_err(seed_error)?;
         std::fs::set_permissions(
             seed.parent().expect("seed path has a parent"),
@@ -1081,10 +1483,7 @@ mod imp {
         let fail = |e: std::io::Error| Error::config("grow seeded disk", e.to_string());
         match format {
             DiskFormat::Raw => {
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(disk)
-                    .map_err(fail)?;
+                let file = crate::disk_utils::open_disk(disk, true).map_err(fail)?;
                 if file.metadata().map_err(fail)?.len() < size_bytes {
                     file.set_len(size_bytes).map_err(fail)?;
                 }
@@ -1092,9 +1491,11 @@ mod imp {
             }
             DiskFormat::Qcow2 => {
                 use imago::FormatDriverBuilder;
+                // the machine's own regular file, never a link or FIFO left there
+                crate::disk_utils::open_disk(disk, false).map_err(fail)?;
                 let qcow = imago::qcow2::Qcow2::<imago::file::File>::builder_path(disk)
                     .write(true)
-                    .open_sync(imago::PermissiveImplicitOpenGate::default())
+                    .open_sync(crate::disk_grants::RegularFileGate)
                     .map_err(fail)?;
                 let access = imago::SyncFormatAccess::new(qcow).map_err(fail)?;
                 if access.size() < size_bytes {
@@ -1148,57 +1549,132 @@ mod imp {
             .unwrap_or(DEFAULT_MAX_BYTES)
     }
 
+    /// Evict least recently used seeds after a build, on a thread of its own
+    /// when the process asked for that (`smolvm serve`), else in the caller.
+    fn prune_after_build(root: &Path, keep: &Path) {
+        if super::BACKGROUND_PRUNE.load(std::sync::atomic::Ordering::Relaxed) {
+            let (root, keep) = (root.to_path_buf(), keep.to_path_buf());
+            let spawned = std::thread::Builder::new()
+                .name("seed-prune".into())
+                .spawn(move || prune(&root, max_bytes(), &keep));
+            if spawned.is_ok() {
+                return;
+            }
+        }
+        prune(root, max_bytes(), keep);
+    }
+
     /// Evict least recently used seeds while the cache is over `max_bytes`. A seed
     /// is only evicted when no disk image under smolvm's cache backs onto it: every
     /// machine, fork generation and paused disk that uses one keeps it.
     fn prune(root: &Path, max_bytes: u64, keep: &Path) {
+        let scan_root = crate::agent::vm_cache_root()
+            .parent()
+            .map_or_else(crate::agent::vm_cache_root, Path::to_path_buf);
+        prune_with(root, max_bytes, keep, || backing_references(&scan_root));
+    }
+
+    /// Slack under the scan's start time for filesystems with coarse timestamps.
+    const SCAN_START_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+    /// Prefix of a seed directory being deleted. Eviction renames the directory
+    /// first, so a pruner that dies mid-delete never leaves a half-deleted seed
+    /// under its key; the next prune removes what is left.
+    const EVICTING_PREFIX: &str = ".evicting-";
+
+    /// `prune` with the backing-reference scan supplied, so tests can act during it.
+    ///
+    /// The scan walks every disk image under smolvm's cache, which takes minutes
+    /// on a host with thousands of branches, so it runs WITHOUT the cache lock:
+    /// creates keep attaching seeds while it runs. A seed attached during the scan
+    /// may be missed by it, but attaching stamps the seed's mtime while the
+    /// shared cache lock is held, and the eviction below runs under the exclusive
+    /// lock, so every such attach has finished and stamped by then. Any seed used
+    /// since the scan started is kept.
+    pub(super) fn prune_with(
+        root: &Path,
+        max_bytes: u64,
+        keep: &Path,
+        scan: impl FnOnce() -> std::io::Result<std::collections::HashSet<PathBuf>>,
+    ) {
+        // One pruner at a time: a second scan would find nothing the first misses.
+        let Some(_pruning) = Lock::try_exclusive(&root.join(".prune.lock")) else {
+            return;
+        };
+        remove_evicting(root);
+        let total: u64 = cached_seeds(root).iter().map(|(_, bytes, _)| bytes).sum();
+        if total <= max_bytes {
+            return;
+        }
+        let scan_started = std::time::SystemTime::now()
+            .checked_sub(SCAN_START_SLACK)
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let Ok(referenced) = scan() else {
+            // An incomplete scan cannot prove an old seed is unreferenced.
+            return;
+        };
         let Ok(_cache) = CacheLock::exclusive(root) else {
             return;
         };
+        let mut seeds = cached_seeds(root);
+        let mut total: u64 = seeds.iter().map(|(_, bytes, _)| bytes).sum();
+        seeds.sort_by_key(|(_, _, used)| *used);
+        let mut nonce = 0u32;
+        for (seed, bytes, used) in seeds {
+            if total <= max_bytes {
+                break;
+            }
+            let canonical = seed.canonicalize().unwrap_or_else(|_| seed.clone());
+            if seed == keep || used >= scan_started || referenced.contains(&canonical) {
+                continue;
+            }
+            let dir = seed.parent().expect("seed path has a parent");
+            let key = dir.file_name().unwrap_or_default().to_string_lossy();
+            let lock = root.join(format!("{key}.lock"));
+            // Skip a seed another process is building or about to use.
+            let Some(_lock) = Lock::try_exclusive(&lock) else {
+                continue;
+            };
+            nonce += 1;
+            let evicting = root.join(format!(
+                "{EVICTING_PREFIX}{key}-{}-{nonce}",
+                std::process::id()
+            ));
+            if std::fs::rename(dir, &evicting).is_ok() {
+                total = total.saturating_sub(bytes);
+                let _ = std::fs::remove_dir_all(&evicting);
+                tracing::info!(seed = %seed.display(), "evicted image seed");
+            }
+        }
+    }
+
+    /// Every seed in the cache with its allocated size and last use.
+    fn cached_seeds(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
         let Ok(entries) = std::fs::read_dir(root) else {
-            return;
+            return Vec::new();
         };
-        let mut seeds: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
+        entries
             .flatten()
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
             .filter_map(|entry| seed_disk(&entry.path()).map(|(seed, _)| seed))
             .filter_map(|seed| {
                 let meta = std::fs::metadata(&seed).ok()?;
                 Some((seed, meta.blocks() * 512, meta.modified().ok()?))
             })
-            .collect();
-        let mut total: u64 = seeds.iter().map(|(_, bytes, _)| bytes).sum();
-        if total <= max_bytes {
-            return;
-        }
-        let Ok(referenced) = backing_references(
-            &crate::agent::vm_cache_root()
-                .parent()
-                .map_or_else(crate::agent::vm_cache_root, Path::to_path_buf),
-        ) else {
-            // An incomplete scan cannot prove an old seed is unreferenced.
+            .collect()
+    }
+
+    /// Finish deleting seeds an earlier pruner renamed but did not remove.
+    fn remove_evicting(root: &Path) {
+        let Ok(entries) = std::fs::read_dir(root) else {
             return;
         };
-        seeds.sort_by_key(|(_, _, used)| *used);
-        for (seed, bytes, _) in seeds {
-            if total <= max_bytes {
-                break;
-            }
-            let canonical = seed.canonicalize().unwrap_or_else(|_| seed.clone());
-            if seed == keep || referenced.contains(&canonical) {
-                continue;
-            }
-            let dir = seed.parent().expect("seed path has a parent");
-            let lock = root.join(format!(
-                "{}.lock",
-                dir.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            // Skip a seed another process is building or about to use.
-            let Some(_lock) = Lock::try_exclusive(&lock) else {
-                continue;
-            };
-            if std::fs::remove_dir_all(dir).is_ok() {
-                total = total.saturating_sub(bytes);
-                tracing::info!(seed = %seed.display(), "evicted image seed");
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(EVICTING_PREFIX)
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
             }
         }
     }
@@ -1222,7 +1698,8 @@ mod imp {
                 } else if kind.is_file() {
                     if path.extension().is_some_and(|ext| ext == "qcow2") {
                         // Treat unreadable disk headers as an incomplete scan.
-                        let _ = std::fs::File::open(&path)?;
+                        // A machine's disk: never through a link or blocking on a FIFO.
+                        let _ = crate::disk_utils::open_disk(&path, false)?;
                     }
                     if let Some(backing) = qcow2_backing(&path) {
                         let backing = if backing.is_absolute() {
@@ -1242,7 +1719,9 @@ mod imp {
     pub(super) fn qcow2_backing(path: &Path) -> Option<PathBuf> {
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::ffi::OsStrExt;
-        let mut file = std::fs::File::open(path).ok()?;
+        // Machine disks are scanned too, in directories their VMMs own: no
+        // link followed at the name, no FIFO blocked on, a regular file only.
+        let mut file = crate::disk_utils::open_disk(path, false).ok()?;
         let mut header = [0u8; 20];
         file.read_exact(&mut header).ok()?;
         if header[..4] != *b"QFI\xfb" {
@@ -1259,34 +1738,68 @@ mod imp {
         Some(PathBuf::from(std::ffi::OsStr::from_bytes(&name)))
     }
 
-    /// Delete builder machines left behind by a build that crashed.
+    /// Of the machines `(name, created_at)`, the seed builders left behind by a
+    /// build that crashed or was killed: those whose owner process no longer
+    /// runs, and any old enough to be stale whatever their owner.
+    pub(super) fn stale_builders<'a>(
+        machines: impl Iterator<Item = (&'a str, u64)>,
+        now: u64,
+        owner_gone: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        machines
+            .filter(|(name, _)| name.starts_with(SEED_MACHINE_PREFIX))
+            .filter(|(name, created_at)| {
+                owner_gone(name) || now.saturating_sub(*created_at) >= STALE_BUILDER_SECS
+            })
+            .map(|(name, _)| name.to_string())
+            .collect()
+    }
+
+    /// Delete the seed builders [`stale_builders`] names, VM and all.
     fn reap_stale_builders(exe: &Path) {
         let Ok(config) = crate::config::SmolvmConfig::load() else {
             return;
         };
         let now = crate::util::current_timestamp();
-        let stale: Vec<String> = config
-            .list_vms()
-            .filter(|(name, _)| name.starts_with(SEED_MACHINE_PREFIX))
-            .filter(|(_, record)| now.saturating_sub(record.created_at) >= STALE_BUILDER_SECS)
-            .map(|(name, _)| name.clone())
-            .collect();
+        let stale = stale_builders(
+            config
+                .list_vms()
+                .map(|(name, record)| (name.as_str(), record.created_at)),
+            now,
+            builder_owner_gone,
+        );
         for name in stale {
+            tracing::info!(builder = %name, "deleting an image seed builder its owner left behind");
             let _ = run(exe, &["machine", "delete", "--name", &name, "-f"]);
         }
     }
 
     /// Run one step of a seed build with this smolvm binary, capturing its output so
-    /// the builder's chatter stays off the caller's terminal.
+    /// the builder's chatter stays off the caller's terminal. After a signal
+    /// (see [`interruptible`]) no new step starts.
     fn run(exe: &Path, args: &[&str]) -> Result<()> {
         run_with_input(exe, args, None)
     }
 
     /// [`run`], writing `input` to the step's stdin (and closing it) first.
     fn run_with_input(exe: &Path, args: &[&str], input: Option<&[u8]>) -> Result<()> {
+        check_interrupt()?;
+        run_step(exe, args, input, false)
+    }
+
+    /// Run the step that deletes a builder. It also runs after a signal, in
+    /// its own process group, so a second Ctrl-C at the terminal does not
+    /// cut it off.
+    fn run_cleanup(exe: &Path, args: &[&str]) -> Result<()> {
+        run_step(exe, args, None, true)
+    }
+
+    fn run_step(exe: &Path, args: &[&str], input: Option<&[u8]>, cleanup: bool) -> Result<()> {
         use std::io::Write;
+        use std::os::unix::process::CommandExt;
         let seed_error = |e: std::io::Error| Error::config("image seed", e.to_string());
-        let mut child = std::process::Command::new(exe)
+        let mut command = crate::engine_cli::command(exe);
+        command
             .args(args)
             .env("SMOLVM_IMAGE_SEEDS", "0")
             // An embedder's helper variable would tie the builder VM's life to
@@ -1298,14 +1811,28 @@ mod imp {
                 std::process::Stdio::null()
             })
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(seed_error)?;
+            .stderr(std::process::Stdio::piped());
+        if cleanup {
+            command.process_group(0);
+        }
+        let mut child = command.spawn().map_err(seed_error)?;
+        if !cleanup {
+            // The signal handler stops this step. A signal that came before
+            // the handler could see the step stops it here.
+            STEP_PID.store(child.id() as i32, Ordering::SeqCst);
+            if interrupt_signal().is_some() {
+                unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+            }
+        }
         if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
             // A step that exits before reading reports its own error below.
             let _ = stdin.write_all(input);
         }
-        let out = child.wait_with_output().map_err(seed_error)?;
+        let out = child.wait_with_output();
+        if !cleanup {
+            STEP_PID.store(0, Ordering::SeqCst);
+        }
+        let out = out.map_err(seed_error)?;
         if out.status.success() {
             return Ok(());
         }
@@ -1388,6 +1915,91 @@ mod imp {
 mod tests {
     use super::imp::*;
     use std::path::PathBuf;
+
+    /// A seed directory `key` under `root` holding a 64 KiB disk last used
+    /// `age_secs` ago; returns the disk's path.
+    fn fake_seed(root: &std::path::Path, key: &str, age_secs: u64) -> PathBuf {
+        let dir = root.join(key);
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk = dir.join("storage.qcow2");
+        std::fs::write(&disk, vec![7u8; 64 * 1024]).unwrap();
+        let used = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        std::fs::File::options()
+            .write(true)
+            .open(&disk)
+            .unwrap()
+            .set_modified(used)
+            .unwrap();
+        disk
+    }
+
+    #[test]
+    fn prune_evicts_old_unreferenced_seeds_and_keeps_referenced_and_kept_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let old = fake_seed(root.path(), "a".repeat(64).as_str(), 3600);
+        let referenced = fake_seed(root.path(), "b".repeat(64).as_str(), 3600);
+        let keep = fake_seed(root.path(), "c".repeat(64).as_str(), 3600);
+        let canonical = referenced.canonicalize().unwrap();
+        prune_with(root.path(), 1, &keep, || {
+            Ok([canonical].into_iter().collect())
+        });
+        assert!(!old.exists(), "an old unreferenced seed is evicted");
+        assert!(referenced.exists(), "a seed a disk backs onto is kept");
+        assert!(keep.exists(), "the seed just built is kept");
+    }
+
+    #[test]
+    fn prune_scans_without_the_cache_lock_and_keeps_a_seed_attached_during_the_scan() {
+        use std::os::fd::AsRawFd;
+        let root = tempfile::tempdir().unwrap();
+        let attached = fake_seed(root.path(), "d".repeat(64).as_str(), 3600);
+        let idle = fake_seed(root.path(), "e".repeat(64).as_str(), 3600);
+        let keep = fake_seed(root.path(), "f".repeat(64).as_str(), 3600);
+        let lock_path = root.path().join(".cache.lock");
+        prune_with(root.path(), 1, &keep, || {
+            // A create takes the shared cache lock while the scan runs...
+            let lock = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            let got = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+            assert_eq!(got, 0, "a create must not wait for the scan");
+            // ...and attaches a disk to a seed in a directory the scan already
+            // passed, stamping the seed as used.
+            std::fs::File::options()
+                .write(true)
+                .open(&attached)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now())
+                .unwrap();
+            Ok(Default::default())
+        });
+        assert!(attached.exists(), "a seed used during the scan is kept");
+        assert!(!idle.exists(), "an idle seed is still evicted");
+    }
+
+    #[test]
+    fn prune_finishes_an_interrupted_eviction_and_does_not_count_it_as_a_seed() {
+        let root = tempfile::tempdir().unwrap();
+        // A pruner that died mid-delete left this behind.
+        let leftover = root
+            .path()
+            .join(format!(".evicting-{}-1-1", "a".repeat(64)));
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("storage.qcow2"), vec![0u8; 64 * 1024]).unwrap();
+        let only = fake_seed(root.path(), "b".repeat(64).as_str(), 3600);
+        let scanned = std::cell::Cell::new(false);
+        // The one real seed fits the budget: nothing to scan or evict.
+        prune_with(root.path(), 1 << 30, &only, || {
+            scanned.set(true);
+            Ok(Default::default())
+        });
+        assert!(!leftover.exists(), "the half-deleted seed is removed");
+        assert!(only.exists());
+        assert!(!scanned.get(), "a cache under budget is not scanned");
+    }
 
     #[test]
     fn recently_used_images_are_prewarmed_newest_first_within_the_window() {
@@ -1537,6 +2149,31 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_that_pulls_another_platform_does_not_seed() {
+        let native = crate::vm::rosetta::native_platform();
+        assert!(super::serves_platform(None));
+        assert!(super::serves_platform(Some(native)));
+        let other = if native == "linux/arm64" {
+            "linux/amd64"
+        } else {
+            "linux/arm64"
+        };
+        assert!(!super::serves_platform(Some(other)));
+
+        let mut record = crate::config::VmRecord::new(
+            "seed-test-other-platform".to_string(),
+            1,
+            512,
+            vec![],
+            vec![],
+            false,
+        );
+        record.image = Some("alpine:3.20".to_string());
+        record.oci_platform = Some(other.to_string());
+        assert_eq!(wants_seed(&record.name, &record, false), None);
+    }
+
+    #[test]
     fn a_small_disk_seed_has_its_own_key_per_size() {
         let default = seed_key("alpine", "sha256:aa", None, None).unwrap();
         let eight = seed_key("alpine", "sha256:aa", None, Some(8)).unwrap();
@@ -1548,6 +2185,54 @@ mod tests {
         assert_eq!(
             eight,
             seed_key("alpine", "sha256:aa", None, Some(8)).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_builder_name_carries_its_owner_pid() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let name = builder_name(key, 4242);
+        assert_eq!(name, "image-seed-0123456789abcdef-4242");
+        assert_eq!(builder_owner(&name), Some(4242));
+        // Never a PID that `kill` takes as a process group.
+        assert_eq!(builder_owner("image-seed-0123456789abcdef-0"), None);
+        assert_eq!(builder_owner("image-seed-0123456789abcdef-x1"), None);
+        assert_eq!(builder_owner("image-seed-0123456789abcdef"), None);
+        assert_eq!(builder_owner("init-bake-0123456789abcdef-4242"), None);
+    }
+
+    #[test]
+    fn a_builder_whose_owner_exited_is_reaped_and_a_live_one_is_not() {
+        let me = builder_name("0123456789abcdef", std::process::id());
+        assert!(!builder_owner_gone(&me));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(builder_owner_gone(&builder_name("0123456789abcdef", pid)));
+        // A name with no owner is left to the age rule.
+        assert!(!builder_owner_gone("image-seed-0123456789abcdef"));
+    }
+
+    /// The builders reaped are exactly the seed builders whose owner is gone or
+    /// that are stale; a running owner's young builder and every other machine
+    /// stay.
+    #[test]
+    fn only_orphaned_or_stale_builders_are_reaped() {
+        let now = 1_000_000;
+        let machines = [
+            ("image-seed-0123456789abcdef-111", now - 60),
+            ("image-seed-0123456789abcdef-222", now - 60),
+            ("image-seed-fedcba9876543210-222", now - STALE_BUILDER_SECS),
+            ("web", now - 10 * STALE_BUILDER_SECS),
+            ("image-seedling", now - 10 * STALE_BUILDER_SECS),
+        ];
+        let gone = |name: &str| name.ends_with("-111");
+        assert_eq!(
+            stale_builders(machines.iter().copied(), now, gone),
+            vec![
+                "image-seed-0123456789abcdef-111".to_string(),
+                "image-seed-fedcba9876543210-222".to_string(),
+            ]
         );
     }
 
@@ -1598,6 +2283,36 @@ mod tests {
             Some(PathBuf::from("/seeds/k/storage.qcow2"))
         );
         assert_eq!(qcow2_backing(&dir.path().join("b.raw")), None);
+    }
+
+    /// The builder's storage disk becomes a seed only as its own regular
+    /// file: a link its user left there (to a host file, another machine's
+    /// disk), a FIFO or a second name for another file is refused.
+    #[test]
+    fn a_builder_disk_swapped_for_a_link_fifo_or_hard_link_is_refused() {
+        use crate::storage::DiskFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let builder = dir.path().join("builder");
+        std::fs::create_dir(&builder).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let disk = builder.join("storage.raw");
+        std::os::unix::fs::symlink(&victim, &disk).unwrap();
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_err());
+
+        std::fs::remove_file(&disk).unwrap();
+        let fifo = std::ffi::CString::new(disk.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_err());
+
+        std::fs::remove_file(&disk).unwrap();
+        std::fs::hard_link(&victim, &disk).unwrap();
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_err());
+
+        std::fs::remove_file(&disk).unwrap();
+        std::fs::write(&disk, vec![0u8; 4096]).unwrap();
+        assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_ok());
     }
 
     #[test]

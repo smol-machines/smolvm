@@ -20,7 +20,8 @@ Please include:
 - the affected component (CLI, VMM, guest agent, containerd shim, pack/image
   handling) and the version or commit,
 - a description and, where possible, a minimal reproduction,
-- the host OS and backend (macOS Hypervisor.framework, or Linux KVM),
+- the host OS and backend (macOS Hypervisor.framework, Linux KVM, or Windows
+  Hypervisor Platform),
 - the impact you believe it has.
 
 ## In scope
@@ -38,8 +39,8 @@ Please include:
 
 ## Out of scope
 
-These follow from the security model in the [README](README.md); they are
-design, not defects.
+These follow from the [security model](docs/security-model.md); they are design,
+not defects.
 
 - Anything reached only through a capability the user explicitly forwarded, and
   behaving as documented: `--volume` mounts, `--ssh-agent`, `--net`, and
@@ -49,8 +50,8 @@ design, not defects.
   hypervisor backend, and libkrun are inside the trusted computing base.
 - Guest-internal behaviour with no host effect. Root in the guest is untrusted
   by design.
-- Limitations already documented in the README security model, including
-  unsigned release archives. Improvements there are welcome as normal issues.
+- Limitations already documented in the security model, including unsigned
+  release archives. Improvements there are welcome as normal issues.
 - The hosted cloud service, which is operated separately from this repo.
 
 ## Supported versions

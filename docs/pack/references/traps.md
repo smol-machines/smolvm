@@ -12,7 +12,8 @@
 - A checkpoint restore packs, and the restore path is not `machine restore`
 - An isolated data root on Linux does not carry the agent rootfs
 - `smolvm machine prune` needs a machine, and it starts one
-- On Windows the stub is written without `.exe`
+- On Windows the stub's name ends in `.exe`, and the sidecar's too
+- Corrections
 
 ## `--output` names the stub, not the sidecar
 
@@ -21,10 +22,12 @@ is created automatically as `<output>.smolmachine` and to pass `--output ./foo`.
 than guessing. `scripts/pack-image.sh` and `scripts/pack-machine.sh` refuse the `.smolmachine`
 form before the CLI sees it.
 
-## On Windows the stub is written without `.exe`
+## On Windows the stub's name ends in `.exe`, and the sidecar's too
 
-`pack create -o pimg` on Windows writes `pimg` and `pimg.smolmachine`, and PowerShell refuses to
-execute the extensionless stub:
+From v1.38.0, `pack create -o pimg` on Windows writes `pimg.exe` and `pimg.exe.smolmachine`, so a
+script that looks for `pimg.smolmachine` finds nothing there; v1.38.2 ran both as written.
+Through v1.37.7 it wrote `pimg` and `pimg.smolmachine`, and PowerShell refused to execute the
+extensionless stub:
 
 ```
 ERROR: Cannot run a document in the middle of a pipeline: C:\...\pimg.
@@ -32,7 +35,7 @@ ERROR: Cannot run a document in the middle of a pipeline: C:\...\pimg.
 
 Rename it to `p.exe` with `p.exe.smolmachine` beside it and it runs, printing `PACK_IMG_OK` from
 the packaged entrypoint. The sidecar has to be renamed too, because the stub looks for its own
-name plus `.smolmachine`. Observed on v1.14.6; `references/windows.md` has the run.
+name plus `.smolmachine`. Observed on v1.14.6 and v1.34.0; `references/windows.md` has the runs.
 
 ## The stub takes a subcommand, and a bare `--` is rejected
 
@@ -164,14 +167,17 @@ source pause)`.
 machine started without the flag on each release: v1.19.0 and v1.19.3 failed with the message above,
 and v1.20.0, v1.20.2, v1.21.1, v1.22.0 and v1.22.2 each wrote one, for example
 `Checkpointed 'nb' to ./c.smolcheckpoint (54 MiB written, 0.911s total, 0.300s source pause)` on
-v1.20.0. **A stored checkpoint still needs the flag**: `--store` against the same kind of machine
-on v1.22.2 fails with
+v1.20.0. **Before v1.24.0 a stored checkpoint still needs the flag**: `--store` against the same
+kind of machine on v1.22.2 fails with
 
 ```
 Error: agent operation failed: checkpoint machine: libkrun save failed: ERR ENOTSUP VM
 snapshot/restore failed: retain COW guest-memory generation: deferred durable save requires
 file-backed guest RAM
 ```
+
+From v1.24.0 (#1584) a stored capture falls back to a synchronous save and needs no flag; only a
+branch does.
 
 A machine **created from a pack** checkpoints from v1.18.0 (#1361), and its restore reattaches the
 pack's layers: on macOS on v1.18.2 a machine created from `from-vm.smolmachine`, checkpointed,
@@ -186,7 +192,7 @@ takes a `.smolmachine`, documented as "Create from a `.smolmachine` pack or rest
 `.smolcheckpoint`". From v1.19.1 `machine checkpoint --help` names the file `.checkpoint` instead,
 and its error for any other name is `output must end in .checkpoint`; v1.22.2 accepts both.
 
-## An isolated data root on Linux does not carry the agent rootfs
+## Before v1.29.0 an isolated data root on Linux does not carry the agent rootfs
 
 `SMOLVM_DATA_DIR` relocates the whole data root **including where the agent rootfs is looked up**,
 and the installer does not write it there. The first boot under an isolated root fails with:
@@ -195,16 +201,16 @@ and the installer does not write it there. The first boot under an isolated root
 agent rootfs not found: <data root>/.local/share/smolvm/agent-rootfs
 ```
 
-which points at a missing file rather than at the variable that moved it. Copy the installer's
-`agent-rootfs` in first:
+which points at a missing file rather than at the variable that moved it. From v1.29.0 smolvm
+copies it in itself. Before it, copy the installer's `agent-rootfs` in first:
 
 ```bash
 mkdir -p "$SMOLVM_DATA_DIR/.local/share/smolvm"
 cp -r "$HOME/.local/share/smolvm/agent-rootfs" "$SMOLVM_DATA_DIR/.local/share/smolvm/"
 ```
 
-`scripts/preflight.sh` reports `data_root_rootfs=missing` when the variable is set and the rootfs
-is not there.
+`scripts/preflight.sh` reports `data_root_rootfs=missing` when the variable is set, the rootfs is
+not there and the binary is older than v1.29.0, and `copied_at_start` on v1.29.0 and later.
 
 ## `smolvm machine prune` needs a machine, and it starts one
 
@@ -230,3 +236,11 @@ No unreferenced layers to remove.
 
 So it is worth running while the machine still exists and before deleting it, which is the order
 `scripts/cleanup.sh` uses. Run after the delete it is a silent no-op.
+
+## Corrections
+
+- **2026-12-04, v1.39.0 Windows run.** `SKILL.md` listed CUDA among the pack settings that are
+  defaults a flag replaces. From v1.38.3 (#2538) a pack made from a `--cuda` machine only asks for
+  CUDA: `machine create --from`, `pack run` and the stub open the host's CUDA bridge only on
+  `--cuda` (or `SMOLVM_CUDA=1` for `pack run` and the stub), and the stub run without it prints
+  `note: this pack asks for CUDA; pass --cuda to give it the host's GPU`. The line now says so.

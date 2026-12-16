@@ -25,7 +25,7 @@
 //! │  ├─ reader thread
 //! │  └─ writer thread
 //! ├─ TcpPortListeners
-//! │  └─ one non-blocking accept loop per `-p HOST:GUEST`
+//! │  └─ one accept thread for every `-p HOST:GUEST`
 //! ├─ Arc<NetworkFrameQueues>
 //! │  ├─ guest_to_host
 //! │  ├─ host_to_guest
@@ -57,23 +57,33 @@
 //! - accepting published host TCP ports and forwarding them into guest TCP
 //!   connections
 
+pub mod acceptor;
 pub mod device;
 pub mod dns;
+pub mod dns_cache;
+pub mod dns_forward;
 pub mod dns_relay;
 pub mod egress;
 pub mod fabric;
+mod host_addresses;
 // The libkrun frame bridge speaks over an AF_UNIX stream socket, available on
 // both Unix and Windows (10 1809+), so the whole stack is cross-platform.
 pub mod frame_stream;
+mod host_udp;
 pub mod icmp_relay;
+pub mod log_budget;
 pub mod opening;
+pub mod publish_bind;
 // CNI netns ↔ virtio-net L2 bridge for the Kubernetes runtime (Linux only:
 // needs /dev/net/tun + setns).
 #[cfg(target_os = "linux")]
 pub mod netns_tap;
 pub mod queues;
 pub mod stack;
+#[cfg(unix)]
+pub mod switch;
 pub mod tcp_listeners;
+pub mod tcp_reactor;
 pub mod tcp_relay;
 pub mod udp_publish;
 pub mod udp_relay;
@@ -118,12 +128,15 @@ pub enum PortProtocol {
 /// into the main `smolvm` crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortMapping {
-    /// Port bound on the host loopback interface.
+    /// Port bound on the host.
     pub host: u16,
     /// Port exposed inside the guest.
     pub guest: u16,
     /// Transport forwarded between them.
     pub protocol: PortProtocol,
+    /// The host address the port listens on; `None` is the default publish
+    /// address (see [`publish_bind`]).
+    pub listen: Option<IpAddr>,
 }
 
 impl PortMapping {
@@ -138,8 +151,61 @@ impl PortMapping {
             host,
             guest,
             protocol,
+            listen: None,
         }
     }
+
+    /// This mapping, listening on `listen` instead of the default address.
+    pub const fn listening_on(mut self, listen: Option<IpAddr>) -> Self {
+        self.listen = listen;
+        self
+    }
+}
+
+/// Upstream resolvers a DNS forwarder takes, at most: glibc's own limit
+/// (`MAXNS`).
+pub const MAX_UPSTREAM_RESOLVERS: usize = 3;
+
+/// Reads the host's resolvers afresh, in the order to try them. A DNS
+/// forwarder that is given one follows the host: a laptop that moves from one
+/// network to another gets another resolver, and a forwarder that read the list
+/// once at start kept asking the old one, which the new network cannot reach,
+/// so every name failed until the machine was paused and resumed. A plain
+/// function so the configurations that carry it stay `Copy`.
+#[derive(Clone, Copy)]
+pub struct ResolverLookup(pub fn() -> Vec<std::net::SocketAddr>);
+
+impl std::fmt::Debug for ResolverLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResolverLookup")
+    }
+}
+
+impl PartialEq for ResolverLookup {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 as usize == other.0 as usize
+    }
+}
+
+impl Eq for ResolverLookup {}
+
+/// The upstream resolvers as socket addresses, in order: `resolvers` when any
+/// is set, otherwise `primary` alone.
+pub fn upstream_list(
+    primary: Ipv4Addr,
+    resolvers: &[Option<IpAddr>; MAX_UPSTREAM_RESOLVERS],
+) -> Vec<std::net::SocketAddr> {
+    let mut list: Vec<std::net::SocketAddr> = Vec::new();
+    for addr in resolvers.iter().flatten() {
+        let addr = std::net::SocketAddr::new(*addr, 53);
+        if !list.contains(&addr) {
+            list.push(addr);
+        }
+    }
+    if list.is_empty() {
+        list.push(std::net::SocketAddr::new(IpAddr::V4(primary), 53));
+    }
+    list
 }
 
 /// Static guest network configuration for the virtio-net MVP.
@@ -180,6 +246,14 @@ pub struct GuestNetworkConfig {
     /// caller passes `--dns <ip>` so a VM on a network that blocks the default
     /// resolver can still resolve names.
     pub upstream_dns: Ipv4Addr,
+    /// Every upstream resolver the gateway's DNS forwarder may use, in the
+    /// order to try them, failing over when one is silent (as glibc does across
+    /// `resolv.conf`). All `None` means [`Self::upstream_dns`] alone.
+    pub upstream_resolvers: [Option<IpAddr>; MAX_UPSTREAM_RESOLVERS],
+    /// Reads the host's resolvers afresh, so the forwarder follows the host
+    /// from one network to the next. `None` keeps
+    /// [`Self::upstream_resolvers`] for the machine's life (`--dns`).
+    pub upstream_lookup: Option<ResolverLookup>,
     /// Optional dedicated host service reachable only through the gateway IP.
     pub host_service: Option<GatewayHostService>,
     /// Host interceptor and the outbound streams routed through it. Each stream
@@ -213,6 +287,8 @@ impl GuestNetworkConfig {
                 IpAddr::V4(ip) => ip,
                 IpAddr::V6(_) => Ipv4Addr::new(1, 1, 1, 1),
             },
+            upstream_resolvers: [None; MAX_UPSTREAM_RESOLVERS],
+            upstream_lookup: None,
             host_service: None,
             intercept: None,
         }
@@ -456,15 +532,40 @@ pub(crate) fn format_network_log_line(timestamp: SystemTime, message: &str) -> S
     format!(
         "[{}]: {}",
         humantime::format_rfc3339_seconds(timestamp),
-        message
+        log_budget::escape_control(message)
     )
 }
 
+/// Lines the runtime writes to stderr at once before it starts counting
+/// instead, and how many it writes per second after that. Stderr is the boot
+/// process's startup log, a host file, and most of these lines are a guest
+/// packet's doing (an egress denial per datagram), so a guest must not set
+/// their rate.
+const LOG_BURST: u32 = 200;
+const LOG_PER_SECOND: u32 = 20;
+
+static LOG_BUDGET: std::sync::Mutex<log_budget::LogBudget> =
+    std::sync::Mutex::new(log_budget::LogBudget::new(LOG_BURST, LOG_PER_SECOND));
+
 pub(crate) fn emit_network_log_line(message: fmt::Arguments<'_>) {
-    eprintln!(
-        "{}",
-        format_network_log_line(SystemTime::now(), &message.to_string())
-    );
+    let admit = LOG_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .admit(std::time::Instant::now());
+    let log_budget::Admit::Write { suppressed } = admit else {
+        return;
+    };
+    let now = SystemTime::now();
+    if suppressed > 0 {
+        eprintln!(
+            "{}",
+            format_network_log_line(
+                now,
+                &format!("virtio-net: {suppressed} log lines suppressed (over {LOG_PER_SECOND}/s)")
+            )
+        );
+    }
+    eprintln!("{}", format_network_log_line(now, &message.to_string()));
 }
 
 macro_rules! virtio_net_log {
@@ -512,6 +613,11 @@ impl PublishedPorts {
     /// UDP mappings are bound once at start and are not listed here.
     pub fn mappings(&self) -> Vec<PortMapping> {
         self.lock().mappings()
+    }
+
+    /// Publish a new loopback TCP listener without releasing its allocated port.
+    pub fn publish_atomic(&self, guest: u16) -> io::Result<PortMapping> {
+        self.lock().publish_atomic(guest)
     }
 
     /// The UDP mappings bound at start, which stay until the machine stops.
@@ -586,9 +692,31 @@ impl PublishedPorts {
 pub fn start_virtio_network(
     host_stream: Socket,
     guest_network: GuestNetworkConfig,
+    published_ports: BoundPublishedPorts,
+    egress: EgressPolicy,
+    fabric_lease: Option<fabric::FabricLease>,
+) -> io::Result<VirtioNetworkRuntime> {
+    start_virtio_network_on(
+        host_stream,
+        guest_network,
+        published_ports,
+        egress,
+        fabric_lease,
+        #[cfg(unix)]
+        None,
+    )
+}
+
+/// [`start_virtio_network`] for a machine on the container switch
+/// ([`switch`]): its packets for other machines on its networks go through
+/// the switch, and their names resolve.
+pub fn start_virtio_network_on(
+    host_stream: Socket,
+    guest_network: GuestNetworkConfig,
     mut published_ports: BoundPublishedPorts,
     egress: EgressPolicy,
     fabric_lease: Option<fabric::FabricLease>,
+    #[cfg(unix)] switch_endpoint: Option<switch::SwitchEndpoint>,
 ) -> io::Result<VirtioNetworkRuntime> {
     if guest_network.intercept.is_some_and(|mode| mode.all_tcp()) && fabric_lease.is_some() {
         return Err(io::Error::new(
@@ -612,6 +740,16 @@ pub fn start_virtio_network(
         )?),
         None => None,
     };
+    #[cfg(unix)]
+    let switch = match switch_endpoint {
+        Some(endpoint) => Some(switch::start_switch(
+            endpoint,
+            queues.clone(),
+            guest_network.gateway_mac,
+            guest_network.guest_mac,
+        )?),
+        None => None,
+    };
     let frame_bridge = start_frame_stream_bridge(host_stream, queues.clone())?;
     // tcp_sender sends the accepted TCP connections to the channel
     // tcp_receiver receives the accepted TCP connections via the channel, and let it be consumed in poll thread.
@@ -620,7 +758,7 @@ pub fn start_virtio_network(
     let udp_mappings: Vec<PortMapping> = published_ports
         .udp
         .iter()
-        .map(|(mapping, _, _)| *mapping)
+        .map(|(mapping, _)| *mapping)
         .collect();
     let (udp_publisher, udp_publish) =
         match udp_publish::start_udp_publisher(&mut published_ports, queues.relay_wake.clone())? {
@@ -638,18 +776,23 @@ pub fn start_virtio_network(
             guest_mac: guest_network.guest_mac,
             gateway_ipv4: guest_network.gateway_ip,
             guest_ipv4: guest_network.guest_ip,
+            prefix_len4: guest_network.prefix_len,
             gateway_ipv6: guest_network.gateway_ip6,
             guest_ipv6: guest_network.guest_ip6,
             prefix_len6: guest_network.prefix_len6,
             upstream_dns: guest_network.upstream_dns,
+            upstream_resolvers: guest_network.upstream_resolvers,
+            upstream_lookup: guest_network.upstream_lookup,
             host_service: guest_network.host_service,
             intercept: guest_network.intercept,
-            mtu: 1500,
+            mtu: usize::from(smolvm_protocol::guest_env::GATEWAY_LINK_MTU),
         },
         Some(tcp_receiver),
         udp_publish,
         egress,
         fabric,
+        #[cfg(unix)]
+        switch,
     )?;
 
     Ok(VirtioNetworkRuntime {

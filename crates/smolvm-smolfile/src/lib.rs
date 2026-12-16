@@ -21,7 +21,7 @@
 //! | `workdir` | string | No | Working directory inside the VM. |
 //! | `user` | string | No | User the workload runs as, like `docker run --user`: a name or `uid[:gid]`. Overrides the image `USER`. |
 //! | `cpus` | int | No | Number of vCPUs (default: 4). |
-//! | `memory` | int | No | Memory in MiB (default: 8192). |
+//! | `memory` | int | No | Memory in MiB (default: half the host's RAM, at most 8192). |
 //! | `net` | bool | No | Enable outbound networking via NAT. |
 //! | `cuda` | bool | No | Enable CUDA-over-vsock (host NVIDIA GPU). |
 //! | `auto_graph` | bool | No | Best-effort framework CUDA graphs; implies `cuda`. |
@@ -29,6 +29,8 @@
 //! | `disk_durability` | `"full"` or `"deferred"` | No | Whether a guest `fsync` waits for the host disk (`full`, default) or guest writes reach it on the host's schedule (`deferred`; a host crash can lose recent writes). |
 //! | `storage` | int | No | Storage disk size in GiB. |
 //! | `overlay` | int | No | Overlay disk size in GiB. |
+//! | `auto_ports` | bool | No | Publish every TCP port the guest listens on at the same port on host loopback while it listens (default: false). |
+//! | `auto_ports_exclude` | int[] | No | Guest ports `auto_ports` never publishes; implies `auto_ports`. |
 //! | `ports` | string[] | No | Port mappings (`"host:guest"` or equal-length `"host-start-host-end:guest-start-guest-end"` ranges). Prefer `[dev] ports`. |
 //! | `volumes` | string[] | No | Volume mounts (`"host:guest[:ro|rw|staged]"`). Prefer `[dev] volumes`. |
 //! | `init` | string[] | No | Commands run once, on the machine's first start. Prefer `[dev] init`. |
@@ -153,6 +155,7 @@
 //! |--------|------|-------------|
 //! | `from_env` | string | Host environment variable to read at exec time |
 //! | `from_file` | string | Absolute host file path to read at exec time |
+//! | `from_keychain` | string | Host keychain item (`SERVICE` or `SERVICE/ACCOUNT`) to read at exec time |
 //!
 //! # Command Model
 //!
@@ -313,6 +316,13 @@ pub struct Smolfile {
     /// Expose the guest's Docker daemon socket to the host as a Unix socket
     /// (`DOCKER_HOST=unix://…`). Requires dockerd running inside the VM.
     pub docker_socket: Option<bool>,
+    /// Publish every TCP port the guest listens on at the same port on the
+    /// host's loopback while it listens, like `--auto-ports`.
+    pub auto_ports: Option<bool>,
+    /// Guest ports `auto_ports` never publishes; setting any implies
+    /// `auto_ports = true`.
+    #[serde(default)]
+    pub auto_ports_exclude: Vec<u16>,
     /// Storage disk size in GiB.
     pub storage: Option<u64>,
     /// Overlay disk size in GiB.
@@ -399,6 +409,12 @@ pub struct NetworkConfig {
     /// real value on HTTPS requests to the binding's `allowed_hosts` only.
     #[serde(default)]
     pub credentials: Vec<smolvm_protocol::CredentialBinding>,
+    /// PEM files of extra CA roots the machine trusts beside the public ones,
+    /// absolute or relative to the Smolfile's directory: read on the host at
+    /// create, stored in the machine, added to the guest's CA bundle and
+    /// trusted by the credential interceptor. Never packed.
+    #[serde(default)]
+    pub extra_ca_roots: Vec<String>,
 }
 
 /// Branchable launch and CUDA branch-capacity policy.
@@ -788,6 +804,19 @@ enabled = true
 "#,
         )
         .is_err());
+    }
+
+    #[test]
+    fn parse_auto_ports_fields() {
+        let sf = parse("auto_ports = true\nauto_ports_exclude = [5432, 6379]").unwrap();
+        assert_eq!(sf.auto_ports, Some(true));
+        assert_eq!(sf.auto_ports_exclude, [5432, 6379]);
+
+        let sf = parse("").unwrap();
+        assert_eq!(sf.auto_ports, None);
+        assert!(sf.auto_ports_exclude.is_empty());
+
+        assert!(parse("auto_ports_exclude = [70000]").is_err());
     }
 
     #[test]

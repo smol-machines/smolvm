@@ -28,7 +28,8 @@
 //!   -> poll loop: classify (allow-host) -> allowed?
 //!        no  -> answer NXDOMAIN/SERVFAIL immediately (no relay)
 //!        yes -> assign id, remember reply context, channel (id, query) to relay
-//!   -> relay thread: UDP -> non-blocking connected host socket + poller
+//!   -> relay thread: UDP -> `dns_forward::Forwarder` (cache, one upstream
+//!                           query per burst of a name, resends)
 //!                    TCP -> bounded detached worker (rare path)
 //!   -> answer bytes -> channel back -> reply_wake
 //!   -> poll loop: learn A/AAAA records, write answer into the guest socket
@@ -37,11 +38,14 @@
 //! DNS is low-volume and its answers are quick, so the tables here are small and
 //! loss under saturation just makes a guest see a normal DNS timeout.
 
+#[cfg(test)]
+use crate::dns_forward::start_udp_query;
+use crate::dns_forward::{Forwarder, DNS_MAX_MSG};
 use crate::queues::WakePipe;
 use crate::virtio_net_log;
 use polling::{Event, Events};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket as HostUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
@@ -50,14 +54,10 @@ use std::time::{Duration, Instant};
 
 /// DNS service port.
 const DNS_PORT: u16 = 53;
-/// Upstream exchange timeout, matching the previous inline behaviour.
+/// DNS-over-TCP exchange timeout.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
-/// Largest DNS message we accept back (EDNS0 / DNS-over-TCP bound).
-const DNS_MAX_MSG: usize = 4096;
 /// Max in-flight queries buffered in each channel direction.
 const CHANNEL_CAPACITY: usize = 256;
-/// Max concurrent in-flight UDP queries with a live host socket.
-const MAX_INFLIGHT_UDP: usize = 256;
 /// Max concurrent in-flight DNS-over-TCP worker threads.
 const MAX_INFLIGHT_TCP: usize = 64;
 /// Relay thread poll ceiling so shutdown and deadlines are noticed promptly.
@@ -107,9 +107,15 @@ pub struct DnsRelayChannels {
 /// whenever an answer is queued so the loop wakes to deliver it. The thread
 /// exits when `shutdown` reports true (checked at least once per
 /// [`RELAY_POLL_MAX_MS`]).
+///
+/// `upstreams` are the resolvers UDP queries go to, in order, failing over
+/// between them; empty means each query's own [`DnsQuery::upstream`]. With a
+/// `lookup` they are the host's own resolvers as they change.
 pub fn start_dns_relay(
     reply_wake: Arc<WakePipe>,
     shutdown: Arc<dyn Fn() -> bool + Send + Sync>,
+    upstreams: Vec<SocketAddr>,
+    lookup: Option<crate::ResolverLookup>,
 ) -> DnsRelayChannels {
     let (to_relay_tx, to_relay_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let (from_relay_tx, from_relay_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
@@ -125,6 +131,7 @@ pub fn start_dns_relay(
                 thread_wake,
                 reply_wake,
                 shutdown,
+                crate::dns_forward::Upstreams::new(upstreams, lookup),
             );
         });
 
@@ -133,13 +140,6 @@ pub fn start_dns_relay(
         from_relay: from_relay_rx,
         relay_thread_wake,
     }
-}
-
-/// One in-flight UDP query: a non-blocking connected host socket awaiting its
-/// single response, and the deadline after which we give up.
-struct InflightUdp {
-    socket: HostUdpSocket,
-    deadline: Instant,
 }
 
 /// Send one answer back to the poll loop. Returns `true` if the caller should
@@ -164,10 +164,10 @@ fn run_dns_relay(
     wake: WakePipe,
     reply_wake: Arc<WakePipe>,
     shutdown: Arc<dyn Fn() -> bool + Send + Sync>,
+    mut upstreams: crate::dns_forward::Upstreams,
 ) {
-    let mut inflight: std::collections::HashMap<u64, InflightUdp> =
-        std::collections::HashMap::new();
-    let mut recv_buf = vec![0u8; DNS_MAX_MSG];
+    // Cache, coalescing and resends for every UDP query (see `dns_forward`).
+    let mut forwarder: Forwarder<u64> = Forwarder::new();
     let tcp_inflight = Arc::new(AtomicUsize::new(0));
 
     loop {
@@ -182,37 +182,28 @@ fn run_dns_relay(
             match outbound.try_recv() {
                 Ok(query) => match query.transport {
                     DnsTransport::Udp => {
-                        if inflight.len() >= MAX_INFLIGHT_UDP {
-                            virtio_net_log!(
-                                "virtio-net: dropping DNS query id={} (in-flight UDP table full)",
-                                query.id
-                            );
-                            woke_reply |= deliver_answer(&inbound, query.id, None);
-                            continue;
-                        }
-                        let upstream = SocketAddr::new(IpAddr::V4(query.upstream), DNS_PORT);
-                        match start_udp_query(upstream, &query.query) {
-                            Ok(socket) => {
-                                inflight.insert(
-                                    query.id,
-                                    InflightUdp {
-                                        socket,
-                                        deadline: Instant::now() + UPSTREAM_TIMEOUT,
-                                    },
-                                );
-                            }
-                            Err(err) => {
-                                virtio_net_log!(
-                                    "virtio-net: DNS/UDP upstream send failed id={} error={}",
-                                    query.id,
-                                    err
-                                );
-                                woke_reply |= deliver_answer(&inbound, query.id, None);
-                            }
+                        let own = [SocketAddr::new(IpAddr::V4(query.upstream), DNS_PORT)];
+                        let now = Instant::now();
+                        let current = upstreams.current(now);
+                        let targets = if current.is_empty() {
+                            &own[..]
+                        } else {
+                            current
+                        };
+                        if let Some((id, answer)) =
+                            forwarder.submit(query.id, query.query, targets, now)
+                        {
+                            woke_reply |= deliver_answer(&inbound, id, answer);
                         }
                     }
                     DnsTransport::Tcp => {
-                        spawn_tcp_query(&inbound, &reply_wake, &tcp_inflight, query);
+                        // The query's own resolver was read at start too: one
+                        // that follows the host asks the host's first.
+                        let followed = upstreams
+                            .follows_host()
+                            .then(|| upstreams.current(Instant::now()).first().copied())
+                            .flatten();
+                        spawn_tcp_query(&inbound, &reply_wake, &tcp_inflight, query, followed);
                     }
                 },
                 Err(TryRecvError::Empty) => break,
@@ -220,89 +211,44 @@ fn run_dns_relay(
             }
         }
 
-        // Inbound: block on "wake OR any in-flight UDP socket readable", exactly
-        // like the UDP relay. Each socket is registered at key `slot + 1`.
+        // Inbound: block on "wake OR any upstream socket readable", exactly
+        // like the UDP relay. Each socket is registered at key `index + 1`.
         let poller = wake.poller();
-        let ids: Vec<u64> = inflight.keys().copied().collect();
-        for (slot, id) in ids.iter().enumerate() {
-            // SAFETY: the socket is owned by `inflight` and is deleted from the
-            // poller below before it can be dropped.
-            let _ = unsafe { poller.add(&inflight[id].socket, Event::readable(slot + 1)) };
+        let slots: Vec<u64> = forwarder.sockets().map(|(slot, _)| slot).collect();
+        for (index, (_, socket)) in forwarder.sockets().enumerate() {
+            // SAFETY: the socket is owned by the forwarder and is deleted from
+            // the poller below before the forwarder can drop it.
+            let _ = unsafe { poller.add(socket, Event::readable(index + 1)) };
         }
 
-        // Wake no later than the nearest deadline so timeouts fire on time.
-        let now = Instant::now();
-        let mut wait = Duration::from_millis(RELAY_POLL_MAX_MS);
-        for f in inflight.values() {
-            let remaining = f.deadline.saturating_duration_since(now);
-            if remaining < wait {
-                wait = remaining;
-            }
-        }
+        // Wake no later than the nearest resend or deadline.
+        let wait = forwarder
+            .next_due()
+            .map(|due| due.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_millis(RELAY_POLL_MAX_MS))
+            .min(Duration::from_millis(RELAY_POLL_MAX_MS));
 
         let mut events = Events::new();
         let _ = poller.wait(&mut events, Some(wait));
+        let ready: Vec<u64> = events
+            .iter()
+            .filter(|e| e.key >= 1)
+            .filter_map(|e| slots.get(e.key - 1).copied())
+            .collect();
 
-        let mut ready: Vec<bool> = vec![false; ids.len()];
-        for event in events.iter() {
-            if event.key >= 1 && event.key - 1 < ready.len() {
-                ready[event.key - 1] = true;
-            }
+        // Deregister every socket before the forwarder may drop any.
+        for (_, socket) in forwarder.sockets() {
+            let _ = poller.delete(socket);
         }
 
-        // Deregister every socket before mutating `inflight`.
-        for id in &ids {
-            let _ = poller.delete(&inflight[id].socket);
-        }
-
-        // Deliver ready answers; expire the rest past their deadline.
-        let now = Instant::now();
-        for (slot, id) in ids.iter().enumerate() {
-            if ready[slot] {
-                let answer = inflight
-                    .get(id)
-                    .and_then(|f| match f.socket.recv(&mut recv_buf) {
-                        Ok(len) => Some(recv_buf[..len].to_vec()),
-                        Err(_) => None,
-                    });
-                match answer {
-                    Some(bytes) => {
-                        inflight.remove(id);
-                        woke_reply |= deliver_answer(&inbound, *id, Some(bytes));
-                    }
-                    // Spurious readiness with nothing to read: leave it in flight
-                    // to be retried or expired.
-                    None if inflight.get(id).is_some_and(|f| f.deadline <= now) => {
-                        inflight.remove(id);
-                        woke_reply |= deliver_answer(&inbound, *id, None);
-                    }
-                    None => {}
-                }
-            } else if inflight.get(id).is_some_and(|f| f.deadline <= now) {
-                inflight.remove(id);
-                woke_reply |= deliver_answer(&inbound, *id, None);
-            }
+        for (id, answer) in forwarder.service(&ready, Instant::now()) {
+            woke_reply |= deliver_answer(&inbound, id, answer);
         }
 
         if woke_reply {
             reply_wake.wake();
         }
     }
-}
-
-/// Open a non-blocking host UDP socket connected to the upstream resolver and
-/// send the query. The single response is collected later by the poll section.
-fn start_udp_query(upstream: SocketAddr, query: &[u8]) -> std::io::Result<HostUdpSocket> {
-    let bind: SocketAddr = if upstream.is_ipv4() {
-        (Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let socket = HostUdpSocket::bind(bind)?;
-    socket.connect(upstream)?;
-    socket.set_nonblocking(true)?;
-    socket.send(query)?;
-    Ok(socket)
 }
 
 /// Resolve a DNS-over-TCP query on a bounded, detached worker thread.
@@ -317,6 +263,7 @@ fn spawn_tcp_query(
     reply_wake: &Arc<WakePipe>,
     tcp_inflight: &Arc<AtomicUsize>,
     query: DnsQuery,
+    followed: Option<SocketAddr>,
 ) {
     if tcp_inflight.load(Ordering::Relaxed) >= MAX_INFLIGHT_TCP {
         virtio_net_log!(
@@ -336,7 +283,8 @@ fn spawn_tcp_query(
     let spawned = thread::Builder::new()
         .name("smolvm-dns-tcp".into())
         .spawn(move || {
-            let upstream = SocketAddr::new(IpAddr::V4(query.upstream), DNS_PORT);
+            let upstream =
+                followed.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(query.upstream), DNS_PORT));
             let answer = forward_dns_query_tcp(upstream, &query.query).ok();
             if deliver_answer(&worker_inbound, id, answer) {
                 worker_wake.wake();
@@ -384,6 +332,7 @@ fn forward_dns_query_tcp(upstream: SocketAddr, query: &[u8]) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::UdpSocket as HostUdpSocket;
     use std::sync::atomic::AtomicBool;
 
     /// `start_udp_query` sends off a non-blocking connected socket; its single
@@ -421,6 +370,90 @@ mod tests {
         resolver.join().unwrap();
     }
 
+    /// A virtio-net machine's gateway follows the host to another network: the
+    /// host names another resolver, and the next name goes to it, with the
+    /// relay untouched. Before, the relay kept the resolvers it read at start,
+    /// and every name failed until the machine was paused and resumed.
+    #[test]
+    fn the_relay_follows_the_host_to_another_network() {
+        use crate::dns_cache::tests::{answer, query};
+        static HOST: std::sync::Mutex<Vec<SocketAddr>> = std::sync::Mutex::new(Vec::new());
+        fn host() -> Vec<SocketAddr> {
+            HOST.lock().unwrap().clone()
+        }
+        // a resolver that answers every query and counts them
+        let resolver = || {
+            let socket = HostUdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = socket.local_addr().unwrap();
+            let seen = Arc::new(AtomicUsize::new(0));
+            let count = seen.clone();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                for _ in 0..80 {
+                    if let Ok((n, peer)) = socket.recv_from(&mut buf) {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        let _ = socket.send_to(&answer(&buf[..n], &[(60, [1, 2, 3, 4])]), peer);
+                    }
+                }
+            });
+            (addr, seen)
+        };
+        let (home, home_seen) = resolver();
+        let (cafe, cafe_seen) = resolver();
+        *HOST.lock().unwrap() = vec![home];
+        let reply_wake = Arc::new(WakePipe::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let channels = start_dns_relay(
+            reply_wake,
+            Arc::new(move || stop_flag.load(Ordering::Relaxed)),
+            vec![home],
+            Some(crate::ResolverLookup(host)),
+        );
+        let ask = |id: u64, name: &str| {
+            channels
+                .to_relay
+                .send(DnsQuery {
+                    id,
+                    transport: DnsTransport::Udp,
+                    upstream: Ipv4Addr::new(192, 0, 2, 1),
+                    query: query(id as u16, name, 1, false),
+                })
+                .unwrap();
+            channels.relay_thread_wake.wake();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match channels.from_relay.try_recv() {
+                    Ok(response) => return response.answer.is_some(),
+                    Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => return false,
+                }
+            }
+        };
+        assert!(ask(1, "at-home.example"));
+        assert_eq!(
+            (
+                home_seen.load(Ordering::Relaxed),
+                cafe_seen.load(Ordering::Relaxed)
+            ),
+            (1, 0)
+        );
+        *HOST.lock().unwrap() = vec![cafe];
+        thread::sleep(crate::dns_forward::UPSTREAM_REFRESH + Duration::from_millis(100));
+        assert!(ask(2, "at-the-cafe.example"), "answered without a restart");
+        assert_eq!(
+            (
+                home_seen.load(Ordering::Relaxed),
+                cafe_seen.load(Ordering::Relaxed)
+            ),
+            (1, 1)
+        );
+        stop.store(true, Ordering::Relaxed);
+    }
+
     /// End-to-end through the relay thread: a live upstream on port 53 needs
     /// privileges, so this proves the *offload contract* — the poll thread only
     /// sends/receives channel messages and never blocks — using an unreachable
@@ -433,6 +466,8 @@ mod tests {
         let channels = start_dns_relay(
             reply_wake.clone(),
             Arc::new(move || stop_flag.load(Ordering::Relaxed)),
+            Vec::new(),
+            None,
         );
 
         // 192.0.2.1 is TEST-NET-1 (RFC 5737): guaranteed unroutable, so the
@@ -453,10 +488,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(50));
 
         // The answer (a timeout -> None) arrives via the channel, driven by the
-        // relay thread, within a bit over the 2s upstream timeout.
+        // relay thread, within a bit over the upstream timeout.
         let resp = channels
             .from_relay
-            .recv_timeout(Duration::from_secs(4))
+            .recv_timeout(Duration::from_secs(6))
             .expect("relay must always answer, even on timeout");
         assert_eq!(resp.id, 7);
         assert!(resp.answer.is_none());

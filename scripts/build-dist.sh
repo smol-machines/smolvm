@@ -256,7 +256,7 @@ if [[ ! -f "$WORK_LIB_DIR/libkrunfw.5.dylib" ]] && [[ ! -f "$WORK_LIB_DIR/libkru
     exit 1
 fi
 
-# Build a release binary. On Linux, LINUX_GLIBC=2.31 links it against that
+# Build a release binary. On Linux, LINUX_GLIBC=2.28 links it against that
 # glibc with zig and cargo-zigbuild instead of the build host's, so it runs on
 # hosts that old; the binary still lands in target/release for the steps below.
 cargo_release() { # $1 = binary name, rest = cargo args
@@ -342,8 +342,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     IDENTITY="${CODESIGN_IDENTITY:--}"
     CODESIGN_ARGS=(--force --sign "$IDENTITY" --entitlements smolvm.entitlements)
     if [[ "$IDENTITY" != "-" ]]; then
-        # Developer ID signing requires hardened runtime for notarization
-        CODESIGN_ARGS+=(--options runtime)
+        # Notarization requires the hardened runtime and a secure timestamp
+        CODESIGN_ARGS+=(--options runtime --timestamp)
     fi
     echo "Signing binary (identity: $IDENTITY)..."
     codesign "${CODESIGN_ARGS[@]}" ./target/release/smolvm
@@ -404,6 +404,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
             echo "Bundled GPU library: $gpu_lib ($(du -h "$DIST_DIR/lib/$gpu_lib" | cut -f1))"
         fi
     done
+    python3 "$SCRIPT_DIR/check-macos-deployment-target.py" "$DIST_DIR"/lib/*.dylib
 
     # libkrun.dylib links GPU libraries at either their Homebrew build paths or
     # @rpath when it was built against the already-relocated bundled library.
@@ -417,7 +418,10 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     # @loader_path so libkrun always loads the dylibs bundled beside it, then
     # re-sign (install_name_tool invalidates the signature).
     RELOCATED=0
+    KRUN_INSTALL_ID="$(otool -D "$DIST_DIR/lib/libkrun.dylib" | sed -n '2p')"
     while read -r dep; do
+        # otool -L includes LC_ID_DYLIB; it is not a dependency to bundle.
+        [[ "$dep" == "$KRUN_INSTALL_ID" ]] && continue
         leaf="$(basename "$dep")"
         if [[ ! -f "$DIST_DIR/lib/$leaf" ]]; then
             echo "Error: libkrun.dylib depends on $dep but $leaf is not bundled in lib/"
@@ -427,12 +431,25 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
         install_name_tool -change "$dep" "@loader_path/$leaf" "$DIST_DIR/lib/libkrun.dylib"
         RELOCATED=1
     done < <(otool -L "$DIST_DIR/lib/libkrun.dylib" | awk 'NR>1 {print $1}' | grep -E '^(@rpath/|/opt/homebrew|/usr/local)/?' || true)
-    if [[ "$RELOCATED" == "1" ]]; then
-        DYLIB_SIGN_ARGS=(--force --sign "$IDENTITY")
-        if [[ "$IDENTITY" != "-" ]]; then
-            DYLIB_SIGN_ARGS+=(--options runtime)
-        fi
-        codesign "${DYLIB_SIGN_ARGS[@]}" "$DIST_DIR/lib/libkrun.dylib"
+    if [[ "$IDENTITY" != "-" ]]; then
+        # Apple notarizes an archive only when every Mach-O file in it carries
+        # the Developer ID signature, so the bundled libraries are signed too,
+        # not only the two executables.
+        for dylib in "$DIST_DIR"/lib/*.dylib; do
+            [[ -L "$dylib" ]] && continue
+            codesign --force --sign "$IDENTITY" --options runtime --timestamp "$dylib"
+        done
+        for signed in "$DIST_DIR/smolvm-bin" "$DIST_DIR/smol-bin" "$DIST_DIR"/lib/*.dylib; do
+            [[ -f "$signed" && ! -L "$signed" ]] || continue
+            codesign --verify --strict "$signed"
+            if ! codesign -d --verbose=4 "$signed" 2>&1 | grep -q '^TeamIdentifier=[A-Z0-9]\{10\}$'; then
+                echo "Error: $signed is not signed by a developer team"
+                exit 1
+            fi
+        done
+        echo "Signed the executables and bundled libraries (identity: $IDENTITY)"
+    elif [[ "$RELOCATED" == "1" ]]; then
+        codesign --force --sign - "$DIST_DIR/lib/libkrun.dylib"
     fi
 else
     copy_so_with_symlinks() {
@@ -624,6 +641,15 @@ else
     OVERLAY_TEMPLATE_PATH="$DIST_DIR/overlay-template.ext4"
     dd if=/dev/zero of="$OVERLAY_TEMPLATE_PATH" bs=1 count=0 seek=$TEMPLATE_SIZE 2>/dev/null
     "$MKFS_BIN" -F -q -m 0 -L smolvm-overlay "$OVERLAY_TEMPLATE_PATH"
+    # Keep the compact filesystem for custom disk sizes. APFS clones the
+    # pre-grown default cheaply, avoiding an online resize in each new guest.
+    if [[ "$(uname -s)" == "Darwin" ]] && command -v zstd >/dev/null 2>&1; then
+        DEFAULT_OVERLAY="$DIST_DIR/overlay-default.ext4"
+        cp "$OVERLAY_TEMPLATE_PATH" "$DEFAULT_OVERLAY"
+        extend_sparse "$DEFAULT_OVERLAY" $((10 * 1024 * 1024 * 1024))
+        "$(dirname "$(command -v "$MKFS_BIN")")/resize2fs" "$DEFAULT_OVERLAY"
+        zstd -3 -T0 -q --rm -f "$DEFAULT_OVERLAY" -o "${DEFAULT_OVERLAY}.zst"
+    fi
     # Size to the default overlay virtual size (DEFAULT_OVERLAY_SIZE_GIB=10).
     extend_sparse "$OVERLAY_TEMPLATE_PATH" $((10 * 1024 * 1024 * 1024))
     echo "Overlay template created: $(du -h "$OVERLAY_TEMPLATE_PATH" | cut -f1) physical (10 GiB virtual)"
@@ -733,7 +759,8 @@ rm -f "smolvm-*.tar.gz"
 # Everything shipped must load on the glibc floor the build asked for.
 if [[ "$(uname -s)" == "Linux" && -n "${LINUX_GLIBC:-}" ]]; then
     floor_files=("$DIST_DIR/smolvm-bin")
-    for f in "$DIST_DIR/containerd-shim-smolvm-v2" "$DIST_DIR/smol-bin" "$DIST_DIR"/lib/libkrun.so*; do
+    for f in "$DIST_DIR/containerd-shim-smolvm-v2" "$DIST_DIR/smol-bin" "$DIST_DIR"/lib/libkrun.so* \
+        "$DIST_DIR"/lib/libvirglrenderer.so* "$DIST_DIR"/lib/libepoxy.so* "$DIST_DIR/lib/virgl_render_server"; do
         [[ -f "$f" && ! -L "$f" ]] && floor_files+=("$f")
     done
     ./scripts/check-glibc-floor.sh "$LINUX_GLIBC" "${floor_files[@]}"
@@ -741,13 +768,15 @@ fi
 
 # Create tarball. Preserve sparseness so the 20/10 GiB-virtual disk templates
 # (a few hundred KiB physical) don't balloon to full size on extraction. GNU tar
-# needs --sparse; bsdtar (macOS) detects holes automatically.
+# needs --sparse; bsdtar (macOS) detects holes automatically. Store every entry
+# as root: the builder's uid/gid means nothing on the host that extracts it,
+# and a root extraction would otherwise give the files to that uid.
 echo "Creating tarball..."
 cd dist
 if tar --version 2>/dev/null | grep -qi gnu; then
-    tar --sparse -czf "${DIST_NAME}.tar.gz" "${DIST_NAME}"
+    tar --sparse --owner=0 --group=0 --numeric-owner -czf "${DIST_NAME}.tar.gz" "${DIST_NAME}"
 else
-    tar -czf "${DIST_NAME}.tar.gz" "${DIST_NAME}"
+    tar --uid 0 --gid 0 --uname root --gname root -czf "${DIST_NAME}.tar.gz" "${DIST_NAME}"
 fi
 cd ..
 

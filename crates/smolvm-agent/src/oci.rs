@@ -4,6 +4,7 @@
 //! config.json files used by crun to execute containers.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -20,7 +21,15 @@ pub struct OciSpec {
     pub mounts: Vec<OciMount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub annotations: BTreeMap<String, String>,
 }
+
+/// Annotation naming the workload's `uid:gid` in a bundle's `config.json`.
+/// The container's own process is the keep-alive init, which runs as root, so
+/// `process.user` no longer says who the workload is; uploads with no explicit
+/// owner read this instead.
+pub const WORKLOAD_USER_ANNOTATION: &str = "run.smolmachines.workload-user";
 
 /// Root filesystem configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,7 +110,7 @@ impl ProcessIdentity {
             user: OciUser {
                 uid: 0,
                 gid: 0,
-                additional_gids: vec![],
+                additional_gids: vec![0],
             },
             home: Some("/root".to_string()),
             c_utf8: false,
@@ -265,20 +274,39 @@ pub fn apply_process_env(rootfs: &Path, user_spec: Option<&str>, env: &mut Vec<(
     }
 }
 
-/// Returns `Ok(None)` for an empty/absent spec so the exec keeps the container
-/// default. Names are resolved against the rootfs `/etc/passwd` via
-/// [`resolve_process_identity`], so this stays consistent with the `crun run`
-/// path's resolution (same uid/gid, home, groups).
-pub fn resolve_exec_user_spec(
-    rootfs: &Path,
-    user_spec: Option<&str>,
-) -> Result<Option<String>, String> {
-    let normalized = user_spec.map(str::trim).filter(|s| !s.is_empty());
-    if normalized.is_none() {
-        return Ok(None);
-    }
+/// Always returns a user, so an exec never falls back to the container's own:
+/// that is the keep-alive init, which runs as root whatever the workload's
+/// user is. An empty/absent spec is root, as on the `crun run` path. Names are
+/// resolved against the rootfs `/etc/passwd` via [`resolve_process_identity`],
+/// so this stays consistent with that path's resolution (same uid/gid, home,
+/// groups).
+pub fn resolve_exec_user_spec(rootfs: &Path, user_spec: Option<&str>) -> Result<String, String> {
     let identity = resolve_process_identity(rootfs, user_spec)?;
-    Ok(Some(format!("{}:{}", identity.user.uid, identity.user.gid)))
+    Ok(user_spec_of(&identity))
+}
+
+/// The numeric `uid:gid` of `identity`, the form `crun exec --user` takes.
+pub fn user_spec_of(identity: &ProcessIdentity) -> String {
+    format!("{}:{}", identity.user.uid, identity.user.gid)
+}
+
+/// The ids of a numeric `uid:gid`, as [`user_spec_of`] writes it.
+fn parse_numeric_user(user: &str) -> Option<(u32, u32)> {
+    let (uid, gid) = user.split_once(':')?;
+    Some((uid.parse().ok()?, gid.parse().ok()?))
+}
+
+/// [`OciSpec::workload_user`] of a bundle's `config.json` read back as JSON,
+/// or `None` when it names no user.
+pub fn workload_user_of_config(config: &serde_json::Value) -> Option<(u32, u32)> {
+    let annotated = config["annotations"][WORKLOAD_USER_ANNOTATION]
+        .as_str()
+        .and_then(parse_numeric_user);
+    annotated.or_else(|| {
+        let user = &config["process"]["user"];
+        let id = |field: &str| u32::try_from(user[field].as_u64()?).ok();
+        Some((id("uid")?, id("gid")?))
+    })
 }
 
 fn parse_user_spec(spec: &str) -> Result<(&str, Option<&str>), String> {
@@ -363,25 +391,35 @@ fn resolve_group_token(group: &str, group_entries: &[GroupEntry]) -> Result<u32,
         .ok_or_else(|| format!("group '{}' not found in container rootfs", group))
 }
 
+/// The groups a process for `username` holds, as `initgroups(3)` (a login, or
+/// `docker exec`) sets them: its primary group first, then every `/etc/group`
+/// entry that lists it as a member, each gid once. The primary group is part of
+/// the list as containerd puts it there (CVE-2023-25173), so dropping to it
+/// with `setgroups` keeps it. A numeric user with no passwd entry has no name
+/// to look up and holds only its primary group.
 fn supplemental_group_ids(
     group_entries: &[GroupEntry],
     username: Option<&str>,
     primary_gid: u32,
 ) -> Vec<u32> {
+    let mut gids = vec![primary_gid];
     let Some(username) = username else {
-        return Vec::new();
+        return gids;
     };
-
-    let mut gids = Vec::new();
     for entry in group_entries {
-        if entry.gid != primary_gid
-            && entry.members.iter().any(|member| member == username)
-            && !gids.contains(&entry.gid)
-        {
+        if entry.members.iter().any(|member| member == username) && !gids.contains(&entry.gid) {
             gids.push(entry.gid);
         }
     }
     gids
+}
+
+impl OciUser {
+    /// Whether this user holds a group besides its primary one, which
+    /// `crun exec --user uid:gid` cannot express (it sets uid and gid only).
+    pub fn has_supplementary_groups(&self) -> bool {
+        self.additional_gids.iter().any(|gid| *gid != self.gid)
+    }
 }
 
 fn load_passwd_entries(rootfs: &Path) -> Result<Vec<PasswdEntry>, String> {
@@ -491,6 +529,13 @@ pub struct OciRlimit {
 /// Linux-specific configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OciLinux {
+    /// Managed cgroup for workloads that need per-container accounting.
+    #[serde(
+        rename = "cgroupsPath",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cgroups_path: Option<String>,
     /// Namespaces to create.
     pub namespaces: Vec<OciNamespace>,
     /// Device nodes to create in the container.
@@ -620,6 +665,7 @@ impl OciSpec {
                 no_new_privileges: false,
             },
             linux: OciLinux {
+                cgroups_path: None,
                 namespaces: vec![
                     OciNamespace {
                         ns_type: "pid".to_string(),
@@ -682,6 +728,7 @@ impl OciSpec {
                 mounts
             },
             hostname: Some(container_hostname()),
+            annotations: BTreeMap::new(),
         }
     }
 
@@ -821,18 +868,55 @@ impl OciSpec {
         });
     }
 
+    /// Docker's temporary/runtime directories belong to its root filesystem,
+    /// including with a read-only root. Apply before adding requested mounts.
+    pub fn use_container_filesystem(&mut self) {
+        self.annotations
+            .insert(CONTAINER_FILESYSTEM_ANNOTATION.into(), "true".into());
+        self.mounts.retain(|mount| {
+            !(matches!(mount.destination.as_str(), "/tmp" | "/run" | "/run/lock")
+                && mount.mount_type.as_deref() == Some("tmpfs")
+                && mount.source == "tmpfs")
+        });
+    }
+
+    /// Record who the workload runs as ([`WORKLOAD_USER_ANNOTATION`]), for a
+    /// bundle whose own process may be the keep-alive init instead.
+    pub fn set_workload_user(&mut self, identity: &ProcessIdentity) {
+        self.annotations
+            .insert(WORKLOAD_USER_ANNOTATION.to_string(), user_spec_of(identity));
+    }
+
+    /// The `uid:gid` the workload runs as: the one [`Self::set_workload_user`]
+    /// recorded, else the spec's own process user (a spec that runs the
+    /// workload itself, or one written before the record existed).
+    pub fn workload_user(&self) -> (u32, u32) {
+        self.annotations
+            .get(WORKLOAD_USER_ANNOTATION)
+            .and_then(|user| parse_numeric_user(user))
+            .unwrap_or((self.process.user.uid, self.process.user.gid))
+    }
+
     /// Write the OCI spec to a config.json file in the bundle directory.
     ///
-    /// When the bundle sits in an overlay (an [`OVERLAY_UPPER_DIR`] beside it),
-    /// the written spec leaves /tmp to the root filesystem (see
-    /// [`Self::tmp_on_root`]).
+    /// When the bundle sits in an overlay (an [`OVERLAY_UPPER_DIR`] beside it)
+    /// whose boot prepared the upper layer's /tmp (no [`TMP_KEEP_TMPFS_MARKER`]
+    /// beside it), the written spec leaves /tmp to the root filesystem (see
+    /// [`Self::tmp_on_root`]); otherwise the tmpfs stays.
     pub fn write_to(&self, bundle_dir: &Path) -> std::io::Result<()> {
         let config_path = bundle_dir.join("config.json");
-        let in_overlay = bundle_dir
-            .parent()
-            .is_some_and(|overlay| overlay.join(OVERLAY_UPPER_DIR).is_dir());
+        let tmp_on_root = bundle_dir.parent().is_some_and(|overlay| {
+            overlay.join(OVERLAY_UPPER_DIR).is_dir()
+                && !overlay.join(TMP_KEEP_TMPFS_MARKER).exists()
+        });
         let mut spec = std::borrow::Cow::Borrowed(self);
-        if in_overlay {
+        if tmp_on_root
+            && self
+                .annotations
+                .get(CONTAINER_FILESYSTEM_ANNOTATION)
+                .map(String::as_str)
+                != Some("true")
+        {
             spec.to_mut().tmp_on_root();
         }
         let json = serde_json::to_string_pretty(&*spec)
@@ -1273,8 +1357,17 @@ fn tun_device_mount(guest_node: &Path) -> Option<OciMount> {
     })
 }
 
+/// Preserve the Docker caller's mount choices when writing or rewriting a bundle.
+const CONTAINER_FILESYSTEM_ANNOTATION: &str = "io.smolvm.container-filesystem";
+
 /// The upper layer beside an overlay's `bundle`: a bundle with one is an overlay workload's.
 pub const OVERLAY_UPPER_DIR: &str = "upper";
+
+/// A file beside the upper layer that a boot leaves when the upper layer's
+/// /tmp could not be prepared (cleared, created, made opaque): the bundle then
+/// keeps its tmpfs /tmp rather than show the image's /tmp or an earlier boot's
+/// files. See `storage::reset_workload_tmp`.
+pub const TMP_KEEP_TMPFS_MARKER: &str = "tmp-keep-tmpfs";
 
 /// The workload's /dev/shm size: the machine's `--shm-size`, else half the
 /// guest's RAM, as on a Linux VM or a hosted CI runner rather than Docker's
@@ -1381,6 +1474,10 @@ fn default_mounts(unprivileged: bool) -> Vec<OciMount> {
         // them means the workload doesn't have to mount them itself, and read-only
         // rootfs images still get writable runtime dirs. Omitted when unprivileged
         // (the workload can't mount, but also isn't expected to be an init system).
+        // The image's own files under /run are copied in (`tmpcopyup`): an
+        // image that ships a directory there, such as a database's socket
+        // directory owned by its service user, finds it as it would on a
+        // container engine that mounts nothing over /run.
         mounts.push(OciMount {
             destination: "/run".to_string(),
             mount_type: Some("tmpfs".to_string()),
@@ -1390,6 +1487,7 @@ fn default_mounts(unprivileged: bool) -> Vec<OciMount> {
                 "nodev".to_string(),
                 "mode=0755".to_string(),
                 "size=65536k".to_string(),
+                "tmpcopyup".to_string(),
             ],
         });
         mounts.push(OciMount {
@@ -1481,6 +1579,16 @@ fn is_dns_label(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_run_tmpfs_starts_with_the_image_files_under_it() {
+        let run = super::default_mounts(false)
+            .into_iter()
+            .find(|mount| mount.destination == "/run")
+            .expect("/run is mounted");
+        assert_eq!(run.mount_type.as_deref(), Some("tmpfs"));
+        assert!(run.options.iter().any(|option| option == "tmpcopyup"));
+    }
+
     #[test]
     fn dev_shm_takes_half_the_guest_ram_unless_the_machine_sets_a_size() {
         let shm_size = |unprivileged| {
@@ -1780,8 +1888,86 @@ mod tests {
 
         assert_eq!(identity.user.uid, 1000);
         assert_eq!(identity.user.gid, 1000);
-        assert_eq!(identity.user.additional_gids, vec![29, 44]);
+        assert_eq!(identity.user.additional_gids, vec![1000, 29, 44]);
         assert_eq!(identity.home.as_deref(), Some("/home/steam"));
+    }
+
+    #[test]
+    fn test_supplementary_groups_come_from_etc_group_like_initgroups() {
+        let rootfs = tempdir().unwrap();
+        let etc = rootfs.path().join("etc");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(
+            etc.join("passwd"),
+            "root:x:0:0:root:/root:/bin/bash\n\
+             runner:x:1001:1001::/home/runner:/bin/bash\n\
+             loner:x:1002:1002::/home/loner:/bin/sh\n",
+        )
+        .unwrap();
+        // runner is in several groups, is listed in its own primary group, and
+        // is in two groups that share gid 123; loner is in none.
+        std::fs::write(
+            etc.join("group"),
+            "root:x:0:\n\
+             adm:x:4:syslog,runner\n\
+             users:x:100:someone,runner\n\
+             runner:x:1001:runner\n\
+             docker:x:123:runner\n\
+             dockerroot:x:123:runner\n\
+             loner:x:1002:\n",
+        )
+        .unwrap();
+        let gids = |user: &str| {
+            resolve_process_identity(rootfs.path(), Some(user))
+                .unwrap()
+                .user
+                .additional_gids
+        };
+
+        // Primary group first, then each membership once, in file order.
+        assert_eq!(gids("runner"), vec![1001, 4, 100, 123]);
+        // A numeric uid with a passwd entry is that user.
+        assert_eq!(gids("1001"), vec![1001, 4, 100, 123]);
+        assert_eq!(gids("1001:1001"), vec![1001, 4, 100, 123]);
+        // An explicit group becomes the primary; memberships still apply.
+        assert_eq!(gids("runner:docker"), vec![123, 4, 100, 1001]);
+        // A user listed in no group holds only its primary group.
+        assert_eq!(gids("loner"), vec![1002]);
+        // A numeric user with no passwd entry gets no extra groups.
+        assert_eq!(gids("5000:5000"), vec![5000]);
+        assert_eq!(gids("5000"), vec![0]);
+
+        let runner = resolve_process_identity(rootfs.path(), Some("runner")).unwrap();
+        assert!(runner.user.has_supplementary_groups());
+        let loner = resolve_process_identity(rootfs.path(), Some("loner")).unwrap();
+        assert!(!loner.user.has_supplementary_groups());
+    }
+
+    #[test]
+    fn the_workload_user_is_the_annotated_one_not_the_keepalive_init() {
+        let rootfs = tempdir().unwrap();
+        std::fs::create_dir_all(rootfs.path().join("etc")).unwrap();
+        let workload = resolve_process_identity(rootfs.path(), Some("405:100")).unwrap();
+        let spec_for = |process: &ProcessIdentity| {
+            OciSpec::new(&["true".to_string()], &[], "/", false, process, false)
+        };
+
+        // The keep-alive init runs as root; the workload is who it records.
+        let mut keepalive = spec_for(&ProcessIdentity::root());
+        keepalive.set_workload_user(&workload);
+        assert_eq!(keepalive.workload_user(), (405, 100));
+
+        // A spec with no record is its own process's user, as bundles written
+        // before the annotation existed ran the workload as the process.
+        assert_eq!(spec_for(&workload).workload_user(), (405, 100));
+        assert_eq!(spec_for(&ProcessIdentity::root()).workload_user(), (0, 0));
+
+        // The same answer from the bundle's config.json, as other code reads it.
+        let config = serde_json::to_value(&keepalive).unwrap();
+        assert_eq!(workload_user_of_config(&config), Some((405, 100)));
+        let config = serde_json::to_value(spec_for(&workload)).unwrap();
+        assert_eq!(workload_user_of_config(&config), Some((405, 100)));
+        assert_eq!(workload_user_of_config(&serde_json::json!({})), None);
     }
 
     #[test]
@@ -1793,7 +1979,8 @@ mod tests {
 
         assert_eq!(identity.user.uid, 1234);
         assert_eq!(identity.user.gid, 2345);
-        assert!(identity.user.additional_gids.is_empty());
+        // No passwd entry, so no name to look up: only the primary group.
+        assert_eq!(identity.user.additional_gids, vec![2345]);
         assert!(identity.home.is_none());
     }
 
@@ -1814,23 +2001,24 @@ mod tests {
         // A username resolves to its uid:gid.
         assert_eq!(
             resolve_exec_user_spec(rootfs.path(), Some("nobody")).unwrap(),
-            Some("65534:65534".to_string())
+            "65534:65534"
         );
         // `root` is also a name — it must resolve to 0:0, not be rejected.
         assert_eq!(
             resolve_exec_user_spec(rootfs.path(), Some("root")).unwrap(),
-            Some("0:0".to_string())
+            "0:0"
         );
         // Numeric specs pass through unchanged.
         assert_eq!(
             resolve_exec_user_spec(rootfs.path(), Some("65534")).unwrap(),
-            Some("65534:65534".to_string())
+            "65534:65534"
         );
-        // No user / blank → None (exec keeps the container default).
-        assert_eq!(resolve_exec_user_spec(rootfs.path(), None).unwrap(), None);
+        // No user / blank → root, named explicitly: the container's own user
+        // is the keep-alive init's, so an exec never relies on it.
+        assert_eq!(resolve_exec_user_spec(rootfs.path(), None).unwrap(), "0:0");
         assert_eq!(
             resolve_exec_user_spec(rootfs.path(), Some("  ")).unwrap(),
-            None
+            "0:0"
         );
     }
 
@@ -2027,6 +2215,61 @@ mod tests {
         assert_eq!(spec.process.env, expected);
     }
 
+    #[test]
+    fn container_root_preserves_readonly_and_explicit_temporary_mounts() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("bundle");
+        std::fs::create_dir_all(root.path().join(OVERLAY_UPPER_DIR)).unwrap();
+        std::fs::create_dir(&bundle).unwrap();
+        for readonly in [false, true] {
+            let mut spec = OciSpec::new(
+                &["sh".into()],
+                &[],
+                "/",
+                false,
+                &ProcessIdentity::root(),
+                false,
+            );
+            spec.root.readonly = readonly;
+            spec.use_container_filesystem();
+            spec.write_to(&bundle).unwrap();
+            let written: OciSpec =
+                serde_json::from_slice(&std::fs::read(bundle.join("config.json")).unwrap())
+                    .unwrap();
+            assert_eq!(written.root.readonly, readonly);
+            assert!(!written
+                .mounts
+                .iter()
+                .any(|m| matches!(m.destination.as_str(), "/tmp" | "/run" | "/run/lock")));
+            assert!(written.mounts.iter().any(|m| m.destination == "/dev/shm"));
+            spec.mounts.push(OciMount {
+                destination: "/tmp".into(),
+                source: "tmpfs".into(),
+                mount_type: Some("tmpfs".into()),
+                options: vec!["size=1048576".into()],
+            });
+            spec.add_bind_mount("/storage/cache", "/run/cache", true);
+            spec.write_to(&bundle).unwrap();
+            let written: OciSpec =
+                serde_json::from_slice(&std::fs::read(bundle.join("config.json")).unwrap())
+                    .unwrap();
+            assert!(written
+                .mounts
+                .iter()
+                .any(|m| m.destination == "/tmp" && m.options == ["size=1048576"]));
+            assert!(written.mounts.iter().any(|m| m.destination == "/run/cache"));
+            written.write_to(&bundle).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(bundle.join("config.json")).unwrap())
+                    .unwrap();
+            assert!(json["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["destination"] == "/tmp"));
+        }
+    }
+
     /// An overlay workload's /tmp is its root filesystem's (no /tmp mount, so a
     /// rename from /tmp into the workspace stays on one filesystem) while later
     /// mounts under /tmp still apply; a bundle outside an overlay and a
@@ -2069,6 +2312,12 @@ mod tests {
         assert!(mounts.iter().any(|m| m["destination"] == "/tmp/cache"));
         assert_eq!(
             tmp_mount(&written(overlay.path(), true)).unwrap()["type"],
+            "tmpfs"
+        );
+        // a boot that could not prepare the upper layer's /tmp keeps the tmpfs
+        std::fs::write(overlay.path().join(TMP_KEEP_TMPFS_MARKER), b"").unwrap();
+        assert_eq!(
+            tmp_mount(&written(overlay.path(), false)).unwrap()["type"],
             "tmpfs"
         );
     }

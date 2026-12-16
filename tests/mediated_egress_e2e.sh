@@ -30,6 +30,9 @@ cleanup() {
       curl -sS --max-time 3 -X DELETE "$base/$name" >/dev/null 2>&1 || true
     done
   fi
+  # The broker is a subshell whose listener is its child: killed alone it
+  # leaves that `nc` holding the caller's output open after a failure.
+  if [[ -n $broker_pid ]]; then pkill -P "$broker_pid" 2>/dev/null || true; fi
   for pid in "$direct_pid" "$broker_pid" "$server_pid"; do
     if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   done
@@ -92,19 +95,22 @@ fi
 export XDG_CACHE_HOME="$tmp/cache" XDG_DATA_HOME="$tmp/data" XDG_CONFIG_HOME="$tmp/config"
 export SMOLVM_AGENT_ROOTFS="$rootfs" SMOLVM_EGRESS_FLOOR=metadata
 export SMOLVM_GUEST_ROLLOUT_HOST_PORT="$rollout_port"
-"$binary" serve start -l "127.0.0.1:$api_port" >"$tmp/server.log" 2>&1 &
-server_pid=$!
-ready=false
-for ((i=0; i<100; i++)); do
-  if curl -sS --max-time 1 -f "http://127.0.0.1:$api_port/health" >/dev/null 2>&1; then ready=true; break; fi
-  kill -0 "$server_pid" 2>/dev/null || fail 'API server exited before readiness'
-  sleep 0.1
-done
-[[ $ready == true ]] || fail 'API server did not become ready'
+start_api() {
+  "$binary" serve start -l "127.0.0.1:$api_port" >>"$tmp/server.log" 2>&1 &
+  server_pid=$!
+  local ready=false
+  for ((i=0; i<100; i++)); do
+    if curl -sS --max-time 1 -f "http://127.0.0.1:$api_port/health" >/dev/null 2>&1; then ready=true; break; fi
+    kill -0 "$server_pid" 2>/dev/null || fail 'API server exited before readiness'
+    sleep 0.1
+  done
+  [[ $ready == true ]] || fail 'API server did not become ready'
+}
+start_api
 
 token=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
 (
-  for index in 1 2; do
+  for index in 1 2 3 4 5; do
     printf '\002broker-ok\n' | nc -l 127.0.0.1 "$broker_port" >"$tmp/prelude.$index"
   done
 ) &
@@ -112,11 +118,14 @@ broker_pid=$!
 
 expect 400 POST '' '{"name":"invalid-rule","egressRules":[{"transport":"tcp","cidr":"bad-cidr","action":"allow"}]}'
 expect 400 POST '' '{"name":"tsi-rule","networkBackend":"tsi","egressRules":[{"transport":"tcp","action":"deny"}]}'
+# A flow to the gateway is dialed as host loopback and is held to the policy
+# on that address too, so the direct relay needs a rule naming 127.0.0.1.
 expect 200 POST '' "{\"name\":\"source\",\"network\":true,\"allowedCidrs\":[\"1.1.1.1/32\"],\"egressRules\":[
   {\"transport\":\"tcp\",\"cidr\":\"1.1.1.1/32\",\"ports\":{\"start\":80,\"end\":80},\"action\":\"deny\"},
   {\"transport\":\"tcp\",\"cidr\":\"1.1.1.1/32\",\"ports\":{\"start\":443,\"end\":443},\"action\":\"redirect\"},
   {\"transport\":\"tcp\",\"cidr\":\"1.1.1.1/32\",\"ports\":{\"start\":8443,\"end\":8443},\"action\":\"allow\"},
   {\"transport\":\"tcp\",\"cidr\":\"100.96.0.1/32\",\"ports\":{\"start\":$direct_port,\"end\":$direct_port},\"action\":\"allow\"},
+  {\"transport\":\"tcp\",\"cidr\":\"127.0.0.1/32\",\"ports\":{\"start\":$direct_port,\"end\":$direct_port},\"action\":\"allow\"},
   {\"transport\":\"udp\",\"cidr\":\"1.1.1.1/32\",\"ports\":{\"start\":124,\"end\":124},\"action\":\"allow\"}] }"
 expect 400 POST '/source/start'
 expect 200 POST '/source/start?branchable=true' "{\"egressInterceptor\":{\"address\":\"127.0.0.1:$broker_port\",\"token\":\"$token\",\"mediated\":true}}"
@@ -126,8 +135,6 @@ guest source 'printf hello | nc -w 2 1.1.1.1 443'
 expect 200 POST '/source/branches' '{"name":"child"}'
 guest child 'printf hello | nc -w 2 1.1.1.1 443'
 [[ $body == *'"exitCode":0'* && $body == *'"stdout":"broker-ok\n"'* ]] || fail "child redirect failed: $body"
-wait "$broker_pid" || fail 'broker failed'
-broker_pid=
 
 for index in 1 2; do
   file="$tmp/prelude.$index"
@@ -164,6 +171,42 @@ event udp allow local_policy || fail "missing UDP allow audit: $body"
 
 expect 200 POST '/child/stop'
 expect 200 DELETE '/child'
+guest source 'sleep 300 >/dev/null 2>&1 </dev/null & echo $! > /workspace/resume-pid'
+expect 200 POST '/source/pause'
+expect 400 POST '/source/resume'
+expect 400 POST '/source/resume' "{\"egressInterceptor\":{\"address\":\"127.0.0.1:$broker_port\",\"token\":\"$token\"}}"
+expect 200 GET '/source'
+[[ $body == *'"state":"paused"'* ]] || fail "bad binding consumed the pause: $body"
+# A restarted server has forgotten every previous binding.
+kill "$server_pid"
+wait "$server_pid" || true
+server_pid=
+start_api
+resume_token=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+expect 400 POST '/source/resume'
+expect 200 POST '/source/resume' "{\"egressInterceptor\":{\"address\":\"127.0.0.1:$broker_port\",\"token\":\"$resume_token\",\"mediated\":true}}"
+resumed_id=$(grep -oE '"mediationMachineId":"[a-f0-9]+"' <<<"$body" | cut -d '"' -f 4)
+[[ -n $resumed_id && $resumed_id != "$source_id" ]] || fail 'resume reused its previous launch identity'
+guest source 'kill -0 $(cat /workspace/resume-pid)'
+[[ $body == *'"exitCode":0'* ]] || fail "resume lost the saved process: $body"
+guest source 'printf hello | nc -w 2 1.1.1.1 443'
+[[ $body == *'"stdout":"broker-ok\n"'* ]] || fail "resumed redirect failed: $body"
+[[ $(hex_at "$tmp/prelude.3" 40 16) == "$resumed_id" && $(hex_at "$tmp/prelude.3" 56 16) == 00000000000000000000000000000000 ]] || fail 'resumed identity or lineage is wrong'
+[[ $(hex_at "$tmp/prelude.3" 8 32) == "$resume_token" ]] || fail 'API resume used the old token'
+expect 200 POST '/source/branches' '{"name":"child"}'
+guest child 'printf hello | nc -w 2 1.1.1.1 443'
+[[ $body == *'"stdout":"broker-ok\n"'* ]] || fail "resumed source lost its branch binding: $body"
+[[ $(hex_at "$tmp/prelude.4" 8 32) == "$resume_token" && $(hex_at "$tmp/prelude.4" 56 16) == "$resumed_id" ]] || fail 'resumed branch used the wrong token or parent identity'
+expect 200 POST '/child/stop'
+expect 200 DELETE '/child'
+expect 200 POST '/source/pause'
+SMOLVM_INTERCEPTOR_TOKEN="$resume_token" "$binary" machine resume --name source --egress-interceptor "127.0.0.1:$broker_port" --mediated-egress >"$tmp/cli-resume.log" 2>&1 || fail 'CLI mediated resume failed'
+guest source 'kill -0 $(cat /workspace/resume-pid)'
+[[ $body == *'"exitCode":0'* ]] || fail "CLI resume lost the saved process: $body"
+guest source 'printf hello | nc -w 2 1.1.1.1 443'
+[[ $body == *'"stdout":"broker-ok\n"'* ]] || fail "CLI resumed redirect failed: $body"
+wait "$broker_pid" || fail 'broker failed'
+broker_pid=
 guest source 'printf hello | nc -w 2 1.1.1.1 443'
 expect 200 GET '/source/mediation-events'
 event tcp deny broker_unavailable || fail "broker outage did not fail closed: $body"

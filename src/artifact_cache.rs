@@ -278,21 +278,22 @@ fn read_lease_from_machine_dir(
 /// The shared extraction a machine directory's pointer names, if it has one.
 fn read_leased_shared_dir(machine_dir: &Path, shared_root: &Path) -> io::Result<Option<PathBuf>> {
     let pointer = machine_dir.join(SHARED_PACK_POINTER);
-    let metadata = match fs::symlink_metadata(&pointer) {
-        Ok(metadata) => metadata,
+    // In a directory the machine's user owns: read in one open that follows
+    // no link, never blocks on a FIFO and stops at a pointer's size.
+    let raw = match crate::nofollow::read_file(&pointer, 4096) {
+        Ok(raw) => raw,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "shared pack pointer is not a small regular file: {}: {error}",
+                    pointer.display()
+                ),
+            ))
+        }
     };
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "shared pack pointer is not a regular file: {}",
-                pointer.display()
-            ),
-        ));
-    }
-    let raw = fs::read_to_string(&pointer)?;
+    let raw = String::from_utf8_lossy(&raw);
     let target = raw.trim();
     if target.is_empty() {
         return Err(io::Error::new(
@@ -359,6 +360,54 @@ pub fn materialize_shared_pack_lease_with_options(
     };
     touch_lease(&lease);
     Ok(lease)
+}
+
+/// Extract the container pack at `sidecar_path` into the shared store ahead of
+/// the first machine made from it, and give where it now is when this call did
+/// the work (`None`: it was there already, or it is not a pack a machine is
+/// made from).
+///
+/// The first machine made from a pack on a node pays for unpacking it: the
+/// archive is decompressed, its layers staged and unpacked, its disks written
+/// out and all of it synced, before the machine's VM exists. For a 3 GB pack of
+/// 258,000 files that is 44 to 65 s of the create on a lab node, after a
+/// download of seconds, and nothing is said in the log meanwhile. A
+/// pre-warm that only downloaded the pack left that wait where it was. Done
+/// here, the same extraction runs when the pack arrives, and a machine made
+/// during it waits on the entry's lock for the rest of it, as two machines
+/// made at once from one pack do.
+///
+/// No machine leases the entry yet, so it is kept as the most recently used of
+/// the unleased ones ([`trim_unleased_shared_packs`]) and can be trimmed if a
+/// node goes through more of those than its policy keeps before the first
+/// machine comes.
+pub fn prepare_shared_pack(sidecar_path: &Path) -> io::Result<Option<PathBuf>> {
+    if !smolvm_pack::extract::shared_extract_enabled() {
+        return Ok(None);
+    }
+    let manifest = smolvm_pack::packer::read_manifest_from_sidecar(sidecar_path)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    // A checkpoint is prepared by the restore that asks for it.
+    if manifest.checkpoint.is_some() {
+        return Ok(None);
+    }
+    let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar_path)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let vm_root = vm_cache_root();
+    let shared_root = shared_pack_cache_root();
+    let _lock = lock_artifact_cache(&vm_root, false)?;
+    let shared_dir = smolvm_pack::extract::shared_pack_dir(&shared_root, footer.checksum);
+    if smolvm_pack::extract::is_extracted(&shared_dir) {
+        return Ok(None);
+    }
+    smolvm_pack::extract::extract_sidecar_shared_with_options(
+        sidecar_path,
+        &shared_root,
+        &footer,
+        false,
+        smolvm_pack::extract::SharedExtractOptions::default(),
+    )?;
+    Ok(Some(shared_dir))
 }
 
 /// Publish capture-owned prepared state without racing explicit cache pruning.
@@ -601,6 +650,13 @@ impl CacheCandidate {
             .cloned()
             .collect()
     }
+
+    /// Whether this artifact is extracted at `_shared/<checksum>`.
+    fn extracted_as(&self, checksum: &str) -> bool {
+        self.shared_dirs
+            .iter()
+            .any(|dir| dir.file_name().is_some_and(|name| name == checksum))
+    }
 }
 
 fn is_vm_dir_name(name: &str) -> bool {
@@ -687,11 +743,32 @@ fn allocated_usage(path: &Path) -> io::Result<u64> {
     };
     let mut bytes = metadata.blocks().saturating_mul(512);
     if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
-        for entry in fs::read_dir(path)? {
+        for entry in read_own_dir(path, &metadata)? {
             bytes = bytes.saturating_add(allocated_usage(&entry?.path())?);
         }
     }
     Ok(bytes)
+}
+
+/// List a directory of the cache, giving one this user owns back the owner's
+/// read and search bits when an artifact's mode took them away: a single
+/// mode-000 directory otherwise fails every size check, and with it every
+/// trim of the whole store. A VMM running as this user could not serve such a
+/// directory anyway.
+fn read_own_dir(path: &Path, metadata: &fs::Metadata) -> io::Result<fs::ReadDir> {
+    match fs::read_dir(path) {
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && metadata.uid() == unsafe { libc::geteuid() } =>
+        {
+            fs::set_permissions(
+                path,
+                fs::Permissions::from_mode((metadata.mode() & 0o7777) | 0o700),
+            )?;
+            fs::read_dir(path)
+        }
+        other => other,
+    }
 }
 
 fn path_modified(path: &Path) -> io::Result<SystemTime> {
@@ -713,6 +790,17 @@ fn add_candidate_path(
             .saturating_add(allocated_usage(path)?);
     }
     candidate.modified = candidate.modified.max(path_modified(path)?);
+    Ok(())
+}
+
+/// Fill in `allocated_bytes` for an entry listed without `measure`.
+fn measure_candidate(candidate: &mut CacheCandidate) -> io::Result<()> {
+    let paths = candidate.visible_paths();
+    for path in paths.iter().chain(&candidate.metadata_files) {
+        candidate.allocated_bytes = candidate
+            .allocated_bytes
+            .saturating_add(allocated_usage(path)?);
+    }
     Ok(())
 }
 
@@ -870,16 +958,31 @@ fn prune_artifact_caches_in(
     keep: usize,
     dry_run: bool,
 ) -> io::Result<ArtifactCachePruneReport> {
+    prune_selected_in(vm_root, None, keep, dry_run)
+}
+
+/// Remove unused artifacts past the `keep` most recent, looking only at the
+/// one extracted at `_shared/<only>` when `only` is set.
+fn prune_selected_in(
+    vm_root: &Path,
+    only: Option<&str>,
+    keep: usize,
+    dry_run: bool,
+) -> io::Result<ArtifactCachePruneReport> {
     let _lock = lock_artifact_cache(vm_root, true)?;
     let shared_root = vm_root.join("_shared");
     let cow_root = vm_root.join("_cow-bases");
     let (referenced_digests, referenced_shared) = collect_machine_leases(vm_root, &shared_root)?;
     // Finish the complete reference scan and candidate inventory before the
-    // first mutation. Any malformed live pointer therefore fails closed.
-    let candidates = inventory_candidates(&shared_root, &cow_root, &referenced_shared, true)?;
+    // first mutation. Any malformed live pointer therefore fails closed. The
+    // listing does not walk the extractions: only what goes is sized, below.
+    let candidates = inventory_candidates(&shared_root, &cow_root, &referenced_shared, false)?;
     let mut referenced_entries = 0usize;
     let mut unused = Vec::new();
     for candidate in candidates.into_values() {
+        if only.is_some_and(|checksum| !candidate.extracted_as(checksum)) {
+            continue;
+        }
         let referenced = candidate
             .digest
             .as_ref()
@@ -901,8 +1004,14 @@ fn prune_artifact_caches_in(
             .then_with(|| left.artifact.cmp(&right.artifact))
     });
 
+    // Size everything before the first removal, so a failure removes nothing.
+    let mut selected: Vec<_> = unused.into_iter().skip(keep).collect();
+    for candidate in &mut selected {
+        measure_candidate(candidate)?;
+    }
+
     let mut entries = Vec::new();
-    for candidate in unused.into_iter().skip(keep) {
+    for candidate in selected {
         if !dry_run {
             remove_candidate(&candidate)?;
         }
@@ -925,6 +1034,14 @@ fn prune_artifact_caches_in(
 /// returned report describes the selection without changing the filesystem.
 pub fn prune_artifact_caches(keep: usize, dry_run: bool) -> io::Result<ArtifactCachePruneReport> {
     prune_artifact_caches_in(&vm_cache_root(), keep, dry_run)
+}
+
+/// Prune the one artifact extracted at `_shared/<checksum>`, with its COW bases.
+///
+/// An artifact a machine references is retained and counted in
+/// `referenced_entries`, as in [`prune_artifact_caches`].
+pub fn prune_artifact_cache(checksum: &str, dry_run: bool) -> io::Result<ArtifactCachePruneReport> {
+    prune_selected_in(&vm_cache_root(), Some(checksum), 0, dry_run)
 }
 
 /// Bound the shared extractions no machine leases any more.
@@ -1175,8 +1292,24 @@ fn trim_unleased_shared_packs_with(
 }
 
 /// Allocated bytes under `path` held only by this tree: a file also linked
-/// elsewhere frees nothing when the tree is removed.
+/// elsewhere frees nothing when the tree is removed, but one whose every
+/// name is inside the tree does, and counts once.
 fn unshared_usage(path: &Path) -> io::Result<u64> {
+    // (device, inode) -> (names found in the tree, links, allocated bytes)
+    let mut linked: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
+    let mut bytes = unshared_usage_in(path, &mut linked)?;
+    for (seen, links, allocated) in linked.into_values() {
+        if seen >= links {
+            bytes = bytes.saturating_add(allocated);
+        }
+    }
+    Ok(bytes)
+}
+
+fn unshared_usage_in(
+    path: &Path,
+    linked: &mut HashMap<(u64, u64), (u64, u64, u64)>,
+) -> io::Result<u64> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -1185,21 +1318,63 @@ fn unshared_usage(path: &Path) -> io::Result<u64> {
     let own = metadata.blocks().saturating_mul(512);
     if metadata.file_type().is_dir() {
         let mut bytes = own;
-        for entry in fs::read_dir(path)? {
-            bytes = bytes.saturating_add(unshared_usage(&entry?.path())?);
+        for entry in read_own_dir(path, &metadata)? {
+            bytes = bytes.saturating_add(unshared_usage_in(&entry?.path(), linked)?);
         }
         return Ok(bytes);
     }
-    Ok(if metadata.nlink() > 1 { 0 } else { own })
+    if metadata.nlink() > 1 {
+        let entry =
+            linked
+                .entry((metadata.dev(), metadata.ino()))
+                .or_insert((0, metadata.nlink(), own));
+        entry.0 += 1;
+        return Ok(0);
+    }
+    Ok(own)
 }
 
-/// Bound unused prepared state without removing inputs leased by machines.
-pub fn prune_prepared_checkpoints(max_bytes: u64) -> io::Result<()> {
-    prune_prepared_checkpoints_in(&vm_cache_root(), max_bytes)
+/// How long a prune waits for the cache. A machine's create or restore holds
+/// it for the milliseconds its lease takes; a pack being unpacked holds it for
+/// minutes ([`prepare_shared_pack`], a first machine's create).
+const PRUNE_WAITS: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Bound unused prepared state without removing inputs leased by machines,
+/// and say whether it was done. The capture that asks for this waits out a
+/// lease being taken ([`PRUNE_WAITS`]) but not an unpack: then it is left for
+/// the next capture (`false`). Prepared state is bounded only here, so a
+/// prune is not given up because the cache was busy for a moment.
+pub fn prune_prepared_checkpoints(max_bytes: u64) -> io::Result<bool> {
+    prune_prepared_checkpoints_within(&vm_cache_root(), max_bytes, PRUNE_WAITS)
 }
 
+fn prune_prepared_checkpoints_within(
+    vm_root: &Path,
+    max_bytes: u64,
+    wait: std::time::Duration,
+) -> io::Result<bool> {
+    let deadline = std::time::Instant::now() + wait;
+    let _lock = loop {
+        if let Some(lock) = try_lock_artifact_cache(vm_root, true)? {
+            break lock;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    prune_prepared_checkpoints_locked(vm_root, max_bytes).map(|()| true)
+}
+
+#[cfg(test)]
 fn prune_prepared_checkpoints_in(vm_root: &Path, max_bytes: u64) -> io::Result<()> {
     let _lock = lock_artifact_cache(vm_root, true)?;
+    prune_prepared_checkpoints_locked(vm_root, max_bytes)
+}
+
+/// [`prune_prepared_checkpoints`] under the cache's exclusive lock, which the
+/// caller holds.
+fn prune_prepared_checkpoints_locked(vm_root: &Path, max_bytes: u64) -> io::Result<()> {
     let shared = vm_root.join("_shared");
     let (digests, leases) = collect_machine_leases(vm_root, &shared)?;
     // Interrupted publication may leave metadata without a prepared tree.
@@ -1325,6 +1500,35 @@ mod tests {
         });
     }
 
+    /// A capture that prunes while a pack is being unpacked does not wait the
+    /// minutes the unpack holds the cache: it leaves the prune to the next one.
+    /// A machine taking its lease holds the cache for a moment, and that never
+    /// costs a prune: on a busy node there is nearly always one, and prepared
+    /// state is bounded by nothing else.
+    #[test]
+    fn a_prune_waits_out_a_lease_but_not_an_unpack() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        fs::create_dir_all(&root).unwrap();
+        let unpacking = lock_artifact_cache(&root, false).unwrap();
+        assert!(!prune_prepared_checkpoints_within(
+            &root,
+            0,
+            std::time::Duration::from_millis(100)
+        )
+        .unwrap());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                drop(unpacking);
+            });
+            assert!(
+                prune_prepared_checkpoints_within(&root, 0, std::time::Duration::from_secs(5))
+                    .unwrap()
+            );
+        });
+    }
+
     #[test]
     #[ignore = "requires root to exercise service-owned promotion cache"]
     fn promotion_lock_refuses_incomplete_entries_and_symlinked_locks() {
@@ -1426,6 +1630,9 @@ mod tests {
 
     #[test]
     fn trim_keeps_the_newest_unleased_extractions_and_every_leased_one() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         const DIGEST_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         const DIGEST_D: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
         let temp = tempfile::tempdir().unwrap();
@@ -1455,6 +1662,9 @@ mod tests {
 
     #[test]
     fn trim_survives_leases_on_pre_digest_and_vanished_extractions() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         const DIGEST_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vms");
@@ -1487,6 +1697,9 @@ mod tests {
 
     #[test]
     fn trim_budget_counts_only_what_removal_frees() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vms");
         let (restored, _) = install_artifact(&root, "aaaaaaaa", DIGEST_A);
@@ -1520,6 +1733,9 @@ mod tests {
 
     #[test]
     fn trim_leaves_prepared_captures_and_waits_for_no_one() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vms");
         let (prepared, _) = install_artifact(&root, "aaaaaaaa", DIGEST_A);
@@ -1540,6 +1756,9 @@ mod tests {
 
     #[test]
     fn a_branch_links_its_source_extraction_while_a_trim_sizes_the_cache() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vms");
         let (leased, _) = install_artifact(&root, "aaaaaaaa", DIGEST_A);
@@ -1567,6 +1786,9 @@ mod tests {
 
     #[test]
     fn trim_keeps_an_extraction_leased_while_it_was_scanning() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vms");
         let (shared, cow) = install_artifact(&root, "aaaaaaaa", DIGEST_A);
@@ -1583,6 +1805,9 @@ mod tests {
 
     #[test]
     fn trim_keeps_an_extraction_used_again_while_it_was_scanning() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vms");
         let (shared, cow) = install_artifact(&root, "aaaaaaaa", DIGEST_A);
@@ -1606,6 +1831,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn trim_waits_for_a_ram_write_back_and_then_removes_its_marker() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vms");
         let (writing, _) = install_artifact(&root, "aaaaaaaa", DIGEST_A);
@@ -1734,6 +1962,117 @@ mod tests {
         assert_eq!(real.entries.len(), 1);
         assert!(!shared_a.exists() && !cow_a.exists());
         assert!(shared_b.exists() && cow_b.exists());
+    }
+
+    #[test]
+    fn targeted_prune_removes_only_the_named_artifact() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        let (shared_a, cow_a) = install_artifact(&root, "deadbeef", DIGEST_A);
+        let (shared_b, cow_b) = install_artifact(&root, "cafebabe", DIGEST_B);
+
+        let dry = prune_selected_in(&root, Some("deadbeef"), 0, true).unwrap();
+        assert_eq!(dry.entries.len(), 1);
+        assert_eq!(dry.entries[0].artifact, DIGEST_A);
+        assert!(dry.entries[0].allocated_bytes > 0);
+        assert!(shared_a.exists() && cow_a.exists());
+
+        let real = prune_selected_in(&root, Some("deadbeef"), 0, false).unwrap();
+        assert_eq!(real, dry);
+        assert!(!shared_a.exists() && !cow_a.exists());
+        assert!(shared_b.exists() && cow_b.exists());
+
+        let gone = prune_selected_in(&root, Some("deadbeef"), 0, false).unwrap();
+        assert!(gone.entries.is_empty());
+        assert_eq!(gone.referenced_entries, 0);
+    }
+
+    #[test]
+    fn targeted_prune_retains_an_artifact_a_machine_references() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        let (shared_a, cow_a) = install_artifact(&root, "deadbeef", DIGEST_A);
+        let (shared_b, _) = install_artifact(&root, "cafebabe", DIGEST_B);
+        publish_test_lease(&machine_dir(&root, "01"), &shared_a);
+        publish_test_lease(&machine_dir(&root, "02"), &shared_b);
+
+        let report = prune_selected_in(&root, Some("deadbeef"), 0, false).unwrap();
+        assert!(report.entries.is_empty());
+        assert_eq!(report.referenced_entries, 1);
+        assert!(shared_a.exists() && cow_a.exists());
+    }
+
+    #[test]
+    fn prune_sizes_only_the_artifacts_it_removes() {
+        // Root reads through the mode that would catch a walk of the kept entry.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        let (shared_a, _) = install_artifact(&root, "deadbeef", DIGEST_A);
+        let (shared_b, _) = install_artifact(&root, "cafebabe", DIGEST_B);
+        fs::OpenOptions::new()
+            .read(true)
+            .open(smolvm_pack::extract::shared_artifact_sha256_path(&shared_b))
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
+        let unreadable = shared_b.join("layers");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let report = prune_artifact_caches_in(&root, 1, false);
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let report = report.unwrap();
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].artifact, DIGEST_A);
+        assert!(report.entries[0].allocated_bytes > 0);
+        assert!(!shared_a.exists());
+        assert!(shared_b.exists());
+    }
+
+    #[test]
+    fn an_artifacts_unreadable_directory_does_not_stop_the_trim() {
+        // Root reads through the mode this is about.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        let (shared_a, _) = install_artifact(&root, "deadbeef", DIGEST_A);
+        let (shared_b, _) = install_artifact(&root, "cafebabe", DIGEST_B);
+        // The newer entry comes first, so the one that cannot be sized is second.
+        fs::OpenOptions::new()
+            .read(true)
+            .open(smolvm_pack::extract::shared_artifact_sha256_path(&shared_b))
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
+        // A pack can carry a mode-000 directory; it used to fail every size
+        // check and with it every trim of the store.
+        let unreadable = shared_a.join("layers");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let report = prune_artifact_caches_in(&root, 0, false).unwrap();
+        assert_eq!(report.entries.len(), 2);
+        assert!(!shared_a.exists());
+        assert!(!shared_b.exists());
+    }
+
+    #[test]
+    fn hard_links_inside_a_tree_count_once_and_outside_ones_not_at_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("big"), vec![1u8; 1 << 20]).unwrap();
+        let alone = unshared_usage(&tree).unwrap();
+        // a second name inside the tree: still freed by removing it, once
+        fs::hard_link(tree.join("big"), tree.join("again")).unwrap();
+        assert_eq!(unshared_usage(&tree).unwrap(), alone);
+        // a name outside the tree keeps the file alive
+        fs::hard_link(tree.join("big"), temp.path().join("outside")).unwrap();
+        assert!(unshared_usage(&tree).unwrap() < alone);
     }
 
     #[test]

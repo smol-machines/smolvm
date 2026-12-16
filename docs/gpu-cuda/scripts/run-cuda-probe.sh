@@ -57,9 +57,9 @@ else
     printf 'result=FAILED\n'
     printf 'Run scripts/preflight.sh. The three causes, and none of them says so in the error:\n'
     printf '  - A guest too large for this host. The probe asks for 8192 MiB, and a host that cannot\n'
-    printf '    boot that inside the fixed 30 s fails with "agent did not become ready within 30\n'
-    printf '    seconds". Run smolvm machine run --mem 8192 --net --image alpine -- true: if that\n'
-    printf '    fails the same way, it is the host, not CUDA.\n'
+    printf '    boot that fails with "agent did not become ready within N seconds" (from v1.29.0\n'
+    printf '    after 30 s without boot progress, or 180 s in all). Run smolvm machine run --mem 8192\n'
+    printf '    --net --image alpine -- true: if that fails the same way, it is the host, not CUDA.\n'
     printf '  - A musl image. The injected shim is glibc, so an Alpine guest cannot load it.\n'
     printf '  - A machine started without --cuda, in which case /opt/smolvm-cuda does not exist.\n'
 fi

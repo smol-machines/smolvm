@@ -15,6 +15,10 @@ pub enum ConfigCmd {
     /// Manage registry configuration
     #[command(subcommand)]
     Registries(RegistriesCmd),
+
+    /// Where named volumes (`-v NAME:/path`) are kept. With no flags, shows
+    /// the current setting.
+    Volumes(VolumesCmd),
 }
 
 impl ConfigCmd {
@@ -22,7 +26,183 @@ impl ConfigCmd {
         match self {
             ConfigCmd::Show(cmd) => cmd.run(),
             ConfigCmd::Registries(cmd) => cmd.run(),
+            ConfigCmd::Volumes(cmd) => cmd.run(),
         }
+    }
+}
+
+// ============================================================================
+// Volumes Command
+// ============================================================================
+
+/// Where named volumes are kept
+#[derive(Args, Debug)]
+pub struct VolumesCmd {
+    /// The object store volumes live in: `gs://BUCKET`,
+    /// `s3://BUCKET?region=REGION`, or a directory's absolute path (for one
+    /// host). The host's own identity is used for a bucket.
+    #[arg(long, value_name = "STORE")]
+    pub store: Option<String>,
+
+    /// The volume engine's directory on this host (unsent writes and cache),
+    /// on a real disk.
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<std::path::PathBuf>,
+
+    /// The engine's binary, when `mighty` is not beside smolvm or on the PATH.
+    #[arg(long, value_name = "PATH")]
+    pub engine: Option<std::path::PathBuf>,
+
+    /// Keep every volume in a namespace (`machine create --volume-namespace`),
+    /// refusing one given without: for a host that serves more than one
+    /// tenant.
+    #[arg(long, value_name = "BOOL")]
+    pub require_namespace: Option<bool>,
+
+    /// Where each namespace's data key is kept. Set, every namespace's
+    /// volumes are encrypted with a key of its own, made at its first volume.
+    #[arg(long, value_name = "DIR")]
+    pub key_dir: Option<std::path::PathBuf>,
+
+    /// A program that gives a namespace's data key from a store of secrets
+    /// every host reads: run with the namespace as its one argument, it
+    /// prints the key as 64 hexadecimal characters. Set, this host makes no
+    /// key of its own and `--key-dir` only keeps what the program gave, so a
+    /// volume can be opened on any host and outlives each of them.
+    #[arg(long, value_name = "PATH")]
+    pub key_command: Option<std::path::PathBuf>,
+
+    /// A log beyond this host for machines whose storage disk is a volume
+    /// (`machine create --storage-volume`): `zonal:BUCKET` for a GCS zonal
+    /// bucket in this host's zone, `express:BUCKET` for S3 Express One Zone,
+    /// or `HOST:PORT` for a second node. Every write such a machine is told
+    /// is safe is then kept beyond this host, at the cost of slower synced
+    /// writes. Applies to machines created after it is set; `none` unsets it.
+    #[arg(long, value_name = "LOG")]
+    pub storage_log: Option<String>,
+}
+
+impl VolumesCmd {
+    pub fn run(self) -> Result<()> {
+        // Volumes are served by an engine that exists only on Linux: a store
+        // is refused here, not kept for a machine that could never use it.
+        #[cfg(not(unix))]
+        if self.store.is_some() {
+            return Err(smolvm::Error::config(
+                "volume store",
+                "volumes need a Linux host; nothing was changed",
+            ));
+        }
+        let mut settings = SmolSettings::load_for_edit()?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut checked = None;
+        if self.store.is_some()
+            || self.dir.is_some()
+            || self.engine.is_some()
+            || self.require_namespace.is_some()
+            || self.key_dir.is_some()
+            || self.key_command.is_some()
+            || self.storage_log.is_some()
+        {
+            if let Some(log) = self.storage_log {
+                settings.volumes.storage_log = if log == "none" {
+                    None
+                } else {
+                    #[cfg(unix)]
+                    smolvm::mighty_volume::check_log(&log)?;
+                    Some(log)
+                };
+            }
+            if let Some(require) = self.require_namespace {
+                settings.volumes.require_namespace = require;
+            }
+            // The engine first: the store is asked of the one just named.
+            if let Some(engine) = &self.engine {
+                if engine.is_absolute() {
+                    settings.volumes.engine = Some(engine.clone());
+                }
+            }
+            if let Some(store) = self.store {
+                // Refused here, not at the first machine that needs it: a
+                // store that is no store, and one this host may not use.
+                // Without an engine to ask, the store is kept unasked.
+                #[cfg(unix)]
+                {
+                    smolvm::mighty_volume::store_environment(&store)?;
+                    checked = smolvm::mighty_volume::check_store_if_engine(&settings, &store)?;
+                }
+                settings.volumes.store = Some(store);
+            }
+            for (given, kept) in [
+                (self.dir, &mut settings.volumes.dir),
+                (self.engine, &mut settings.volumes.engine),
+                (self.key_dir, &mut settings.volumes.key_dir),
+                (self.key_command, &mut settings.volumes.key_command),
+            ] {
+                if let Some(path) = given {
+                    if !path.is_absolute() {
+                        return Err(smolvm::Error::config(
+                            "volumes",
+                            format!("'{}' is not an absolute path", path.display()),
+                        ));
+                    }
+                    *kept = Some(path);
+                }
+            }
+            if settings.volumes.key_command.is_some() && settings.volumes.key_dir.is_none() {
+                return Err(smolvm::Error::config(
+                    "volumes",
+                    "a key command needs a key directory to keep what it gives (--key-dir); nothing was changed",
+                ));
+            }
+            settings.save()?;
+        }
+        let shown = |value: Option<String>| value.unwrap_or_else(|| "(not set)".to_string());
+        println!("Volumes:");
+        println!(
+            "  store:  {}{}",
+            shown(settings.volumes.store.clone()),
+            match checked {
+                Some(Some(true)) => " (this host may use it)",
+                Some(None) => " (not asked whether this host may use it: `mighty` was not found)",
+                Some(Some(false)) | None => "",
+            }
+        );
+        #[cfg(unix)]
+        println!(
+            "  dir:    {}",
+            smolvm::mighty_volume::default_daemon_dir().display()
+        );
+        #[cfg(not(unix))]
+        println!(
+            "  dir:    {}",
+            shown(
+                settings
+                    .volumes
+                    .dir
+                    .as_ref()
+                    .map(|dir| dir.display().to_string())
+            )
+        );
+        println!(
+            "  engine: {}",
+            shown(
+                settings
+                    .volumes
+                    .engine
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+            )
+            .replace("(not set)", "mighty, beside smolvm or on the PATH")
+        );
+        println!(
+            "  storage log: {}",
+            shown(settings.volumes.storage_log.clone()).replace(
+                "(not set)",
+                "(not set: a machine's storage volume keeps a flush on this host, and the store has it about a second later)"
+            )
+        );
+        Ok(())
     }
 }
 

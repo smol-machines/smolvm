@@ -50,6 +50,17 @@ pub struct S3Volume {
     pub session_token: Option<String>,
 }
 
+/// Guest support for owned container TCP listener discovery and raw app connections.
+pub const CONTAINER_APP_PORTS_CAPABILITY: &str = "container-app-ports-v1";
+
+/// Key the containerd shim adds to a pod mount in the OCI spec it sends the
+/// guest: the mounts the host had below the mount's source, outermost first,
+/// each `{"path": <relative to the mount>, "readOnly": <bool>}`.
+pub const POD_MOUNT_SUBMOUNTS_KEY: &str = "smolvmSubmounts";
+
+pub mod auto_ports;
+pub mod binary_stream;
+pub mod container_session;
 pub mod credentials;
 pub mod disk_volume;
 pub mod egress_rule;
@@ -57,6 +68,7 @@ pub mod forkpoint;
 pub mod guest_env;
 pub mod host_pattern;
 pub mod image_ref;
+pub mod interactive_control;
 pub mod intercept;
 pub mod mediated_egress;
 pub mod publish_socket;
@@ -64,6 +76,7 @@ pub mod resolv;
 pub mod retry;
 pub mod secrets;
 pub mod sni;
+pub mod tcp_forward;
 pub mod workload_target;
 
 pub use credentials::{CredentialBinding, CredentialPolicy};
@@ -302,6 +315,10 @@ pub mod ports {
     /// on this port, reads the target guest port as one decimal line, then
     /// relays the connection to `127.0.0.1:<port>` inside the guest.
     pub const PORT_FORWARD: u32 = 6005;
+    /// Automatic port publishing: the guest connects OUT to this port and
+    /// sends the set of TCP ports it listens on whenever that set changes
+    /// (see [`crate::auto_ports`]). Outbound, like the readiness doorbell.
+    pub const AUTO_PORTS: u32 = 6006;
     /// CUDA-over-vsock (experimental): guest CUDA client forwards Driver-API
     /// calls to a host CUDA server that runs them on the host NVIDIA GPU.
     pub const CUDA: u32 = 7000;
@@ -349,6 +366,11 @@ pub mod fsnotify_mask {
     pub const FS_DELETE: u32 = 0x0000_0200;
     /// Event occurred against a directory.
     pub const FS_ISDIR: u32 = 0x4000_0000;
+    /// Not a kernel bit: the directory's listing changed and the host may not
+    /// be able to name what left it. The guest checks each name it holds under
+    /// the directory and reports a delete for those that are gone. Kernels
+    /// without support drop the bit.
+    pub const SMOLVM_RECHECK: u32 = 0x8000_0000;
 }
 
 /// A single host-originated filesystem change to replay into the guest.
@@ -414,6 +436,7 @@ mod shutdown_compat_tests {
             env: vec![],
             workdir: None,
             user: None,
+            workload_user: None,
             mounts: vec![],
             timeout_ms: None,
             interactive: false,
@@ -575,6 +598,12 @@ pub const OFFLINE_CPU_SHRINK_CAPABILITY: &str = "offline-cpu-shrink-v1";
 
 /// Agent can online and verify a RAM range already added by the VMM.
 pub const ONLINE_MEMORY_GROWTH_CAPABILITY: &str = "online-memory-growth-v1";
+/// Agent rebuilds the workload's credential trust bundle on request ([`AgentRequest::RefreshCredentialTrust`]), so a
+/// CA the host adds for a credential binding's new host is trusted without a restart.
+pub const LIVE_CREDENTIAL_TRUST_CAPABILITY: &str = "live-credential-trust-v1";
+/// Agent takes the machine's credential CA bundle in the request ([`AgentRequest::SetCredentialTrust`]) instead of
+/// re-reading the file the host rewrote, which the guest's file cache can still serve stale.
+pub const PUSHED_CREDENTIAL_TRUST_CAPABILITY: &str = "pushed-credential-trust-v1";
 /// The guest kernel keeps time when its machine resumes on a host whose arm64
 /// system counter runs at another rate, so a checkpoint may move between
 /// such hosts.
@@ -594,6 +623,37 @@ pub enum ManagedDisk {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum AgentRequest {
+    /// Execute a connection-owned command with independently addressable controls.
+    VmExecControlled {
+        /// Command and its caller-generated lifetime identifier.
+        session: interactive_control::Session,
+    },
+    /// Signal or resize an active command over a separate connection.
+    InteractiveControl {
+        /// Lifetime identifier and operation; never a raw PID.
+        request: interactive_control::Request,
+    },
+    /// Control a container execution whose lifetime is independent of this connection.
+    ContainerSession {
+        /// Start, attach, or exchange sequenced container I/O.
+        control: container_session::Control,
+    },
+    /// Watch guest TCP listener changes; after protocol confirmation, receive
+    /// coalesced little-endian u64 generations until this connection closes.
+    WatchListeners,
+    /// Discover TCP listeners owned by one running Docker workload's cgroup.
+    ContainerPorts {
+        /// Persistent workload overlay identity.
+        overlay_id: String,
+    },
+    /// Connect to an owned TCP listener; after a successful `Ok` with
+    /// `protocol: smol-app-tcp-v1`, this connection carries raw TCP bytes.
+    ContainerPortConnect {
+        /// Persistent workload overlay identity.
+        overlay_id: String,
+        /// A currently listening TCP port belonging to that workload.
+        port: u16,
+    },
     /// Offline trailing CPUs after the host verifies runtime shrink support.
     OfflineCpus {
         /// Retained online CPU count, starting at CPU0; must be nonzero.
@@ -642,6 +702,16 @@ pub enum AgentRequest {
     /// List the attached mounts, as `Ok` data holding a JSON array of
     /// [`AttachedMount`].
     ListAttachedMounts,
+    /// Rebuild the credential trust bundles from the machine's credential CA file, which the host has rewritten (it
+    /// added a CA for a binding's new host). Running workloads see the new bundle from their next connection.
+    RefreshCredentialTrust,
+    /// [`Self::RefreshCredentialTrust`] from `ca_pem`, the machine's credential CA bundle as the host just wrote it.
+    /// The agent uses it for every trust bundle it builds from then on, so a workload started before the guest sees
+    /// the rewritten file still trusts the new CA.
+    SetCredentialTrust {
+        /// PEM certificates: the machine CA, then each CA added for a new host.
+        ca_pem: String,
+    },
     /// Ping to check if agent is alive.
     Ping,
 
@@ -739,6 +809,12 @@ pub enum AgentRequest {
     /// compressed reports a footprint several times the bytes it actually
     /// occupies. Only the guest's allocator knows what the machine is using.
     MemoryStatus,
+
+    /// Report the guest's pressure stall information: the share of time
+    /// tasks spent waiting for CPU, memory and IO, from
+    /// `/proc/pressure/{cpu,memory,io}`. Only the guest knows this; the host
+    /// sees a VMM process, not the scheduler inside it.
+    PressureStatus,
 
     /// Test network connectivity directly from the agent (not via chroot).
     /// Used to debug TSI networking.
@@ -891,6 +967,14 @@ pub enum AgentRequest {
         /// User inside the rootfs. If omitted, the OCI image default applies.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
+        /// The user the machine's workload runs as (the machine's configured
+        /// user), when it may differ from `user`: an init command runs as root,
+        /// an exec may name another user. A keep-alive container this request
+        /// establishes is shared with the workload, so its host-directory mounts
+        /// are mapped to this user. If omitted, the image's `USER`. Older agents
+        /// ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workload_user: Option<String>,
         /// Volume mounts to bind into the container.
         /// Each tuple is (virtiofs_tag, container_path, read_only).
         #[serde(default)]
@@ -1029,16 +1113,29 @@ pub enum AgentRequest {
         target: Option<WorkloadTarget>,
     },
 
-    /// Append a chunk to the currently open streaming upload.
-    /// If `done` is true, the agent fsyncs and atomically renames the
-    /// staging file onto the target path.
+    /// Begin a streamed directory upload using tar data in [`Self::FileWriteChunk`].
+    /// The archive is bounded by [`FILE_TRANSFER_MAX_TOTAL`] and staged until
+    /// the final chunk, then merged into exactly `path`. Aborting before the
+    /// final chunk leaves the destination untouched; interrupted extraction
+    /// can leave a partial merge. Symbolic links are preserved, not followed.
+    DirectoryWriteBegin {
+        /// Absolute destination directory; its parent must already exist.
+        path: String,
+        /// Filesystem to modify; absent means the agent infers the workload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<WorkloadTarget>,
+    },
+
+    /// Append a chunk to the currently open file or directory upload.
+    /// If `done` is true, a file upload fsyncs and atomically renames its
+    /// staging file; a directory upload validates and merges its archive.
     FileWriteChunk {
         /// Chunk bytes. Typically [`FILE_WRITE_CHUNK_SIZE`] except
         /// for the last chunk.
         #[serde(with = "base64_bytes")]
         data: Vec<u8>,
-        /// True on the final chunk; closes and renames the staging
-        /// file. False on intermediate chunks.
+        /// True on the final chunk, committing the file or extracting the
+        /// directory. False on intermediate chunks.
         done: bool,
     },
 
@@ -1060,6 +1157,16 @@ pub enum AgentRequest {
         /// Absolute directory path in the VM filesystem.
         path: String,
         /// Filesystem the path is in. Absent: the agent infers it (older hosts).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<WorkloadTarget>,
+    },
+
+    /// Read metadata without following the final symlink, in the selected
+    /// filesystem. Returns a [`PathMetadata`] object as the response data.
+    StatPath {
+        /// Absolute guest path; trailing slash/dot retains directory semantics.
+        path: String,
+        /// Filesystem to inspect; absent means infer the active workload.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<WorkloadTarget>,
     },
@@ -1153,6 +1260,15 @@ pub enum AgentRequest {
         id: String,
     },
 
+    /// Connect to a TCP port on the pod's loopback (`kubectl port-forward`).
+    /// The agent replies `Ok` once connected, or an error; after `Ok` the
+    /// connection carries only [`tcp_forward`] `DATA` and `EOF` frames, both
+    /// ways, until each side has sent `EOF`.
+    PodPortForward {
+        /// Port in the guest.
+        port: u16,
+    },
+
     /// Remove a pod container's (or exec process's) guest resources after
     /// exit: bundle, cgroup, PTY. Exit status was already streamed by
     /// `PodStart`'s `Exited`.
@@ -1162,6 +1278,303 @@ pub enum AgentRequest {
         /// Exec process to remove instead of the whole container.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exec_id: Option<String>,
+    },
+
+    /// Start a container the way a Docker engine does: the command runs as the
+    /// container's own init (PID 1) on the image overlay `overlay_id`, and its
+    /// I/O streams on THIS connection: `Started`, then `Stdout`/`Stderr`, then
+    /// `Exited` with the command's exit status. Stdin (when `open_stdin`) and
+    /// PTY resizes arrive as `Stdin`/`Resize` requests. Commands run with
+    /// `Run` on the same overlay join this container while it runs. The host
+    /// closing the connection kills the container.
+    ContainerStart(Box<ContainerStartSpec>),
+
+    /// Prepare a Docker container's persistent filesystem for inspection
+    /// before its first start, without running its command or clearing /tmp.
+    ContainerPrepareFiles {
+        /// Image the container filesystem is built from.
+        image: String,
+        /// Persistent overlay ID.
+        overlay_id: String,
+        /// Explicit layer source, as for ContainerStart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_source: Option<ContainerImageSource>,
+    },
+
+    /// Create the configured mount namespace for file access without starting
+    /// the container command. Replies with an inspection ID. The connection
+    /// owns the namespace until its matching ContainerEndFiles or disconnect.
+    /// Temporary mounts are read-only until the workload is started.
+    ContainerBeginFiles(Box<ContainerStartSpec>),
+    /// Release exactly the inspection namespace returned by ContainerBeginFiles.
+    ContainerEndFiles {
+        /// Persistent overlay ID.
+        overlay_id: String,
+        /// Inspection container ID returned by the guest.
+        id: String,
+    },
+
+    /// Send a signal to the init process of the container `ContainerStart`
+    /// started on `overlay_id`.
+    ContainerSignal {
+        /// Overlay the container runs on.
+        overlay_id: String,
+        /// Signal name (`SIGTERM`, `HUP`) or number.
+        signal: String,
+        /// Signal every process of the container, not only its init (how
+        /// `SIGSTOP`/`SIGCONT` pause and resume it).
+        #[serde(default)]
+        all: bool,
+    },
+
+    /// Unpack the tar archive at guest path `archive` into `destination` of
+    /// the container root filesystem on overlay `overlay_id` (built from
+    /// `image`), then remove the archive. Works whether or not the container
+    /// runs.
+    ContainerArchive {
+        /// Image the overlay is built from.
+        image: String,
+        /// Overlay the container's root filesystem lives on.
+        overlay_id: String,
+        /// Guest path of the archive.
+        archive: String,
+        /// Directory in the container to unpack into.
+        destination: String,
+        /// Where the image's layers come from, when not the machine's own
+        /// image (see [`ContainerImageSource`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_source: Option<ContainerImageSource>,
+    },
+
+    /// List the processes of the container `ContainerStart` started on
+    /// `overlay_id`. Replies `Ok` with `{"titles": [...], "processes": [[...]]}`.
+    ContainerTop {
+        /// Overlay the container runs on.
+        overlay_id: String,
+    },
+
+    /// Sample the running container's cgroup and network namespace.
+    /// Replies `Ok` with a [`ContainerResourceUsage`].
+    ContainerStats {
+        /// Overlay the container runs on.
+        overlay_id: String,
+    },
+
+    /// Stream what the container on `overlay_id` changed against its image,
+    /// as one image layer: a tar of the overlay's upper directory with
+    /// overlayfs whiteouts turned into OCI `.wh.` markers, and the files the
+    /// engine generates for every container left out (`docker commit`).
+    /// Replies with `DataChunk`s, the last one `done`.
+    ContainerDiff {
+        /// Overlay the container runs on.
+        overlay_id: String,
+    },
+
+    /// Replace the extra addresses on the guest's network interface (IPv4
+    /// and IPv6): every listed `address/prefix` is present afterwards, and any address
+    /// added by an earlier call and not listed is removed. The primary address
+    /// the guest booted with is never touched. Lets a running machine join and
+    /// leave networks.
+    SetInterfaceAddresses {
+        /// `a.b.c.d/len` or `ipv6/len` entries.
+        addresses: Vec<String>,
+    },
+
+    /// Move the guest's primary IPv4 address, default route and resolver to
+    /// another network. A machine branched from a base that booted on one
+    /// network takes its own address this way before anything in it runs.
+    SetPrimaryAddress {
+        /// The new primary address, `a.b.c.d/len`.
+        address: String,
+        /// The default gateway on that network.
+        gateway: String,
+        /// The resolver the guest uses.
+        dns: String,
+        /// Resolver options (`ndots:2`, ...).
+        #[serde(default)]
+        dns_options: Vec<String>,
+    },
+}
+
+/// What [`AgentRequest::ContainerStart`] runs, and how.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ContainerStartSpec {
+    /// Caller's container id, used for logs and guest paths.
+    pub id: String,
+    /// Image reference (must be pulled first).
+    pub image: String,
+    /// Persistent overlay the container's root filesystem lives on.
+    pub overlay_id: String,
+    /// The command, resolved by the caller (entrypoint + cmd).
+    pub command: Vec<String>,
+    /// The complete environment, resolved by the caller.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// Working directory; the image's when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    /// `user[:group]`, by name or number; the image's when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Allocate a PTY for the command.
+    #[serde(default)]
+    pub tty: bool,
+    /// Keep the command's stdin open for `Stdin` requests. Without it the
+    /// command reads end of file at once.
+    #[serde(default)]
+    pub open_stdin: bool,
+    /// Container hostname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Extra `/etc/hosts` lines as `(address, names)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<(String, String)>,
+    /// Mounts, in the order given (parents before children is the caller's job).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<ContainerMount>,
+    /// Mount the root filesystem read-only.
+    #[serde(default)]
+    pub read_only_rootfs: bool,
+    /// Size of `/dev/shm` in bytes; the runtime default when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_size: Option<u64>,
+    /// Where the image's layers come from, when not the machine's own image:
+    /// a container started in a machine booted for another container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_source: Option<ContainerImageSource>,
+}
+
+/// Kernel accounting for one running container, including exited children.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerResourceUsage {
+    /// Cumulative CPU time, including exited descendants, in nanoseconds.
+    pub cpu_usage_ns: u64,
+    /// Cumulative user CPU time in nanoseconds.
+    pub cpu_user_ns: u64,
+    /// Cumulative kernel CPU time in nanoseconds.
+    pub cpu_system_ns: u64,
+    /// CPU bandwidth enforcement periods.
+    pub cpu_periods: u64,
+    /// Periods during which the container was throttled.
+    pub cpu_throttled_periods: u64,
+    /// Cumulative CPU throttling duration in nanoseconds.
+    pub cpu_throttled_ns: u64,
+    /// Current cgroup memory charge, including file cache, in bytes.
+    pub memory_bytes: u64,
+    /// Effective memory ceiling, capped by guest RAM, in bytes.
+    pub memory_limit_bytes: u64,
+    /// Inactive file cache subtracted by Docker when displaying memory.
+    pub inactive_file_bytes: u64,
+    /// Anonymous memory charged to the cgroup, in bytes.
+    pub anonymous_bytes: u64,
+    /// File-backed memory charged to the cgroup, in bytes.
+    pub file_bytes: u64,
+    /// Kernel tasks (threads), as Docker's PIDs column reports them.
+    pub pids: u64,
+    /// Cumulative device I/O, including exited descendants.
+    pub block_io: Vec<ContainerBlockIo>,
+    /// Network-namespace counters; containers sharing a namespace share these.
+    pub networks: std::collections::BTreeMap<String, ContainerNetworkUsage>,
+}
+
+/// Block-device accounting for one container cgroup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerBlockIo {
+    /// Kernel block device major number.
+    pub major: u32,
+    /// Kernel block device minor number.
+    pub minor: u32,
+    /// Bytes read from this block device.
+    pub read_bytes: u64,
+    /// Bytes written to this block device.
+    pub write_bytes: u64,
+}
+
+/// Counters for one interface in the container's network namespace.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerNetworkUsage {
+    /// Received bytes.
+    pub rx_bytes: u64,
+    /// Received packets.
+    pub rx_packets: u64,
+    /// Receive errors.
+    pub rx_errors: u64,
+    /// Dropped received packets.
+    pub rx_dropped: u64,
+    /// Transmitted bytes.
+    pub tx_bytes: u64,
+    /// Transmitted packets.
+    pub tx_packets: u64,
+    /// Transmit errors.
+    pub tx_errors: u64,
+    /// Dropped transmitted packets.
+    pub tx_dropped: u64,
+}
+
+/// Where a container's image layers come from when the machine it runs in
+/// was booted for another image.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContainerImageSource {
+    /// The machine's image store, by the image reference (pulled there).
+    Store,
+    /// A local image archive's directory (the one holding `archive.tar`),
+    /// added to the machine's read-only live device as `share`.
+    Attached {
+        /// Share name on the read-only live device.
+        share: String,
+    },
+}
+
+/// One mount of a [`ContainerStartSpec`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContainerMount {
+    /// The host directory shared at boot under virtiofs `tag`, or one file or
+    /// directory below it (`subpath`), bound at `target`.
+    Share {
+        /// Virtiofs tag of the shared directory.
+        tag: String,
+        /// Path below the shared directory to bind instead of all of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subpath: Option<String>,
+        /// Container path.
+        target: String,
+        /// Bind read-only.
+        #[serde(default)]
+        read_only: bool,
+        /// When the shared directory is empty, first fill it with what the
+        /// image has at `target`, as a container engine does for a new volume.
+        #[serde(default)]
+        copy_up: bool,
+    },
+    /// A directory the host added to the machine's live virtio-fs device
+    /// (`share`, on the read-only device when `read_only`) while it runs, or
+    /// one file or directory below it (`subpath`), bound at `target`. For a
+    /// container started in a machine booted for another one.
+    Attached {
+        /// Share name on the live device.
+        share: String,
+        /// Path below the share to bind instead of all of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subpath: Option<String>,
+        /// Container path.
+        target: String,
+        /// Bind read-only (from the read-only device).
+        #[serde(default)]
+        read_only: bool,
+        /// When the share is empty, first fill it with what the image has at
+        /// `target`.
+        #[serde(default)]
+        copy_up: bool,
+    },
+    /// A memory-backed filesystem at `target`.
+    Tmpfs {
+        /// Container path.
+        target: String,
+        /// Mount options (`size=64m`, `mode=1777`, `noexec`, ...).
+        #[serde(default)]
+        options: Vec<String>,
     },
 }
 
@@ -1179,6 +1592,7 @@ impl AgentRequest {
     /// decision rather than an accidental leak in some future request type.
     pub fn log_summary(&self) -> String {
         match self {
+            AgentRequest::ContainerSession { .. } => "ContainerSession".into(),
             AgentRequest::OnlineMemory {
                 start_address,
                 length_bytes,
@@ -1207,6 +1621,8 @@ impl AgentRequest {
             ),
             AgentRequest::DetachMount { target } => format!("DetachMount {{ target: {target} }}"),
             AgentRequest::ListAttachedMounts => "ListAttachedMounts".into(),
+            AgentRequest::RefreshCredentialTrust => "RefreshCredentialTrust".into(),
+            AgentRequest::SetCredentialTrust { .. } => "SetCredentialTrust".into(),
             AgentRequest::Ping => "Ping".into(),
             AgentRequest::FsNotify { events } => format!("FsNotify {{ count: {} }}", events.len()),
             AgentRequest::Pull { image, .. } => format!("Pull {{ image: {image} }}"),
@@ -1219,13 +1635,21 @@ impl AgentRequest {
             AgentRequest::FormatStorage => "FormatStorage".into(),
             AgentRequest::StorageStatus => "StorageStatus".into(),
             AgentRequest::MemoryStatus => "MemoryStatus".into(),
+            AgentRequest::PressureStatus => "PressureStatus".into(),
             AgentRequest::NetworkTest { .. } => "NetworkTest".into(),
+            AgentRequest::WatchListeners => "WatchListeners".into(),
+            AgentRequest::ContainerPorts { .. } => "ContainerPorts".into(),
+            AgentRequest::ContainerPortConnect { port, .. } => {
+                format!("ContainerPortConnect {{ port: {port} }}")
+            }
             AgentRequest::Shutdown { .. } => "Shutdown".into(),
             AgentRequest::ExportLayer { .. } => "ExportLayer".into(),
             AgentRequest::FlattenLayers { lowerdirs, .. } => {
                 format!("FlattenLayers {{ count: {} }}", lowerdirs.len())
             }
             AgentRequest::VmExec { .. } => "VmExec".into(),
+            AgentRequest::VmExecControlled { .. } => "VmExecControlled".into(),
+            AgentRequest::InteractiveControl { .. } => "InteractiveControl".into(),
             AgentRequest::BranchpointWait { .. } => "BranchpointWait".into(),
             AgentRequest::BranchpointArm => "BranchpointArm".into(),
             AgentRequest::BranchpointPark => "BranchpointPark".into(),
@@ -1237,8 +1661,10 @@ impl AgentRequest {
             AgentRequest::Resize { .. } => "Resize".into(),
             AgentRequest::FileWrite { .. } => "FileWrite".into(),
             AgentRequest::FileWriteBegin { .. } => "FileWriteBegin".into(),
+            AgentRequest::DirectoryWriteBegin { .. } => "DirectoryWriteBegin".into(),
             AgentRequest::FileWriteChunk { .. } => "FileWriteChunk".into(),
             AgentRequest::FileRead { .. } => "FileRead".into(),
+            AgentRequest::StatPath { .. } => "StatPath".into(),
             AgentRequest::ListDirectory { .. } => "ListDirectory".into(),
             AgentRequest::ArchiveDirectory { .. } => "ArchiveDirectory".into(),
             // Pod requests: spec/process JSON may carry env secrets — emit ids only.
@@ -1255,10 +1681,56 @@ impl AgentRequest {
             } => format!("PodSignal {{ id: {id}, signal: {signal}, all: {all} }}"),
             AgentRequest::PodPids { id } => format!("PodPids {{ id: {id} }}"),
             AgentRequest::PodStats { id } => format!("PodStats {{ id: {id} }}"),
+            AgentRequest::PodPortForward { port } => format!("PodPortForward {{ port: {port} }}"),
             AgentRequest::PodDelete { id, exec_id } => match exec_id {
                 Some(e) => format!("PodDelete {{ id: {id}, exec: {e} }}"),
                 None => format!("PodDelete {{ id: {id} }}"),
             },
+            AgentRequest::ContainerStart(spec) => format!(
+                "ContainerStart {{ id: {}, image: {}, tty: {}, mounts: {} }}",
+                spec.id,
+                spec.image,
+                spec.tty,
+                spec.mounts.len()
+            ),
+            AgentRequest::ContainerPrepareFiles { overlay_id, .. } => {
+                format!("ContainerPrepareFiles {{ overlay: {overlay_id} }}")
+            }
+            AgentRequest::ContainerBeginFiles(spec) => {
+                format!("ContainerBeginFiles {{ overlay: {} }}", spec.overlay_id)
+            }
+            AgentRequest::ContainerEndFiles { overlay_id, .. } => {
+                format!("ContainerEndFiles {{ overlay: {overlay_id} }}")
+            }
+            AgentRequest::ContainerSignal {
+                overlay_id,
+                signal,
+                all,
+            } => {
+                format!("ContainerSignal {{ overlay: {overlay_id}, signal: {signal}, all: {all} }}")
+            }
+            AgentRequest::ContainerArchive {
+                overlay_id,
+                destination,
+                ..
+            } => {
+                format!("ContainerArchive {{ overlay: {overlay_id}, destination: {destination} }}")
+            }
+            AgentRequest::ContainerTop { overlay_id } => {
+                format!("ContainerTop {{ overlay: {overlay_id} }}")
+            }
+            AgentRequest::ContainerStats { overlay_id } => {
+                format!("ContainerStats {{ overlay: {overlay_id} }}")
+            }
+            AgentRequest::ContainerDiff { overlay_id } => {
+                format!("ContainerDiff {{ overlay: {overlay_id} }}")
+            }
+            AgentRequest::SetInterfaceAddresses { addresses } => {
+                format!("SetInterfaceAddresses {{ addresses: {addresses:?} }}")
+            }
+            AgentRequest::SetPrimaryAddress {
+                address, gateway, ..
+            } => format!("SetPrimaryAddress {{ address: {address}, gateway: {gateway} }}"),
         }
     }
 }
@@ -1280,10 +1752,38 @@ pub struct DirectoryEntry {
     pub size: u64,
 }
 
+/// Guest filesystem metadata; modes use POSIX permission bits, not host modes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathMetadata {
+    /// `file`, `dir`, `symlink`, or `other` (devices, sockets and FIFOs).
+    pub kind: String,
+    /// Guest lstat size in bytes; a symlink's size describes its target text.
+    pub size: u64,
+    /// POSIX permission and special bits, masked to 07777.
+    pub mode: u32,
+    /// Owner's guest user ID.
+    pub uid: u32,
+    /// Owner's guest group ID.
+    pub gid: u32,
+    /// Modification time in whole seconds since the Unix epoch, rounded down.
+    pub modified_secs: i64,
+    /// Fractional nanoseconds within the modification second, below one billion.
+    pub modified_nanos: u32,
+    /// Literal symlink target; empty for other entry types.
+    pub link_target: String,
+    /// Absolute ultimate target for Docker-style follow-link requests.
+    pub resolved_link_target: String,
+}
+
 /// Agent response types.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum AgentResponse {
+    /// Acknowledgement or sequenced I/O from a durable container execution.
+    ContainerSession {
+        /// Session event, scoped to the execution confirmed by attachment.
+        event: container_session::Event,
+    },
     /// Operation completed successfully.
     Ok {
         /// Response data (varies by request type).
@@ -1371,13 +1871,27 @@ pub enum AgentResponse {
         pids: Vec<u32>,
     },
 
-    /// Resource usage sample for a pod container (`PodStats` reply). Summed over
-    /// the container's process tree read from /proc (no per-container cgroup).
+    /// Resource usage sample for a pod container (`PodStats` reply). CPU time
+    /// and resident memory are summed over the container's process tree read
+    /// from /proc; the rest comes from the container's cgroup when it has one.
     Stats {
         /// Cumulative CPU time of the process tree, in nanoseconds.
         cpu_usage_ns: u64,
         /// Resident memory of the process tree, in bytes.
         memory_bytes: u64,
+        /// Processes in the container.
+        #[serde(default)]
+        processes: u64,
+        /// Most tasks the container may hold (its cgroup's `pids.max`); 0 when
+        /// it has no limit.
+        #[serde(default)]
+        pids_limit: u64,
+        /// Kernel memory charged to the container, in bytes.
+        #[serde(default)]
+        kernel_memory_bytes: u64,
+        /// Times the kernel killed a process of the container for memory.
+        #[serde(default)]
+        oom_kills: u64,
     },
 
     /// Streaming binary-data chunk.
@@ -1539,7 +2053,7 @@ impl AgentResponse {
 }
 
 /// Image information returned by Query/ListImages.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImageInfo {
     /// Image reference.
     pub reference: String,
@@ -1615,6 +2129,49 @@ impl MemoryStatus {
     pub fn used_bytes(&self) -> u64 {
         self.total_bytes.saturating_sub(self.available_bytes)
     }
+}
+
+/// One resource's pressure stall information, as the guest kernel reports it
+/// in `/proc/pressure/<resource>`.
+///
+/// `some` is the share of wall time during which at least one task was stalled
+/// on the resource; `full` the share during which every runnable task was
+/// (zero for CPU at the system level). The averages are percentages over the
+/// last 10, 60 and 300 seconds; the totals are the stalled time since boot in
+/// microseconds, so a reader sampling them can compute the share over any
+/// window it likes.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PressureStall {
+    /// `some avg10`, in percent.
+    pub some_avg10: f64,
+    /// `some avg60`, in percent.
+    pub some_avg60: f64,
+    /// `some avg300`, in percent.
+    pub some_avg300: f64,
+    /// `some total`: microseconds with at least one task stalled, since boot.
+    pub some_total_us: u64,
+    /// `full avg10`, in percent.
+    pub full_avg10: f64,
+    /// `full avg60`, in percent.
+    pub full_avg60: f64,
+    /// `full avg300`, in percent.
+    pub full_avg300: f64,
+    /// `full total`: microseconds with every task stalled, since boot.
+    pub full_total_us: u64,
+}
+
+/// The guest's pressure stall information for CPU, memory and IO
+/// (`PressureStatus` reply).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PressureStatus {
+    /// Time tasks waited for a CPU.
+    pub cpu: PressureStall,
+    /// Time tasks waited for memory (reclaim, swap, refault).
+    pub memory: PressureStall,
+    /// Time tasks waited for block IO.
+    pub io: PressureStall,
 }
 
 /// Storage status information.
@@ -1781,6 +2338,9 @@ pub struct Envelope<T> {
     /// Trace ID for correlating host API requests to agent operations.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub trace_id: Option<String>,
+    /// Binary streaming version understood by the sender. Old peers ignore it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub binary_stream: Option<u8>,
     /// The wrapped message.
     #[serde(flatten)]
     pub body: T,
@@ -1791,13 +2351,18 @@ impl<T> Envelope<T> {
     pub fn new(body: T) -> Self {
         Self {
             trace_id: None,
+            binary_stream: None,
             body,
         }
     }
 
     /// Create an envelope with an optional trace ID.
     pub fn with_trace_id(body: T, trace_id: Option<String>) -> Self {
-        Self { trace_id, body }
+        Self {
+            trace_id,
+            binary_stream: None,
+            body,
+        }
     }
 }
 
@@ -2113,6 +2678,35 @@ mod tests {
             serde_json::from_str::<AgentRequest>(&wire).unwrap(),
             AgentRequest::PrepareFileAccess { image, workload_id }
                 if image == "alpine:3.20" && workload_id == "fork-overlay-owner"
+        ));
+    }
+
+    /// `workload_user` is additive: omitted from the wire when unset, so an
+    /// older agent sees the request it always did, and absent from an older
+    /// host's request, which reads as unset.
+    #[test]
+    fn run_workload_user_is_omitted_when_unset_and_read_when_absent() {
+        let old_wire = r#"{"method":"run","image":"alpine","command":["true"],"workdir":null}"#;
+        let request: AgentRequest = serde_json::from_str(old_wire).unwrap();
+        assert!(matches!(
+            request,
+            AgentRequest::Run {
+                workload_user: None,
+                ..
+            }
+        ));
+        let wire = serde_json::to_string(&request).unwrap();
+        assert!(!wire.contains("workload_user"), "{wire}");
+
+        let mut request: AgentRequest = serde_json::from_str(old_wire).unwrap();
+        if let AgentRequest::Run { workload_user, .. } = &mut request {
+            *workload_user = Some("2000".into());
+        }
+        let wire = serde_json::to_string(&request).unwrap();
+        assert!(wire.contains(r#""workload_user":"2000""#), "{wire}");
+        assert!(matches!(
+            serde_json::from_str::<AgentRequest>(&wire).unwrap(),
+            AgentRequest::Run { workload_user: Some(u), .. } if u == "2000"
         ));
     }
 

@@ -9,6 +9,28 @@
 - LLVM (macOS only, for building libkrun: `brew install llvm`)
 - [cargo-make](https://github.com/sagiegurari/cargo-make): `cargo install cargo-make`
 
+### With Nix
+
+`nix develop` opens a shell with the build tools above: rustup
+(which follows `rust-toolchain.toml`), cargo-make, git-lfs, e2fsprogs and, on
+Linux, crun and util-linux. It builds neither libkrun nor libkrunfw: smolvm
+links the prebuilt ones in `lib/`, so run `git lfs pull` first. Every command
+on this page then works unchanged inside the shell.
+
+A fresh checkout has no agent rootfs, and the agent is built inside a smol
+machine, so the first boot needs one from a release:
+
+```bash
+nix build .#smolvm -o released
+mkdir -p ~/.local/share/smolvm
+cp -R "$(readlink released)/libexec/smolvm/agent-rootfs" ~/.local/share/smolvm/
+chmod -R u+w ~/.local/share/smolvm/agent-rootfs
+cargo make dev
+./scripts/rebuild-agent.sh   # replaces the released agent with this checkout's
+```
+
+On macOS the directory is `~/Library/Application Support/smolvm`.
+
 ## Quick Start
 
 We use [`cargo-make`](https://github.com/sagiegurari/cargo-make) to orchestrate build tasks:

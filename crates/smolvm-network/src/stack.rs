@@ -57,7 +57,7 @@ use crate::egress::EgressPolicy;
 use crate::icmp_relay;
 use crate::queues::NetworkFrameQueues;
 use crate::tcp_listeners::AcceptedTcpConnection;
-use crate::tcp_relay::{spawn_tcp_relay, TcpRelayTable};
+use crate::tcp_relay::TcpRelayTable;
 use crate::udp_relay;
 use crate::virtio_net_log;
 use smoltcp::iface::{
@@ -71,9 +71,9 @@ use smoltcp::socket::udp::{PacketBuffer, PacketMetadata, Socket as UdpSocket, Ud
 use smoltcp::time::Instant;
 use smoltcp::wire::{
     EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr,
-    IpListenEndpoint, IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket,
+    IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
@@ -83,16 +83,27 @@ use std::time::{Duration, Instant as StdInstant};
 
 const DNS_SOCKET_PORT: u16 = 53;
 const TCP_RELAY_STATS_INTERVAL: Duration = Duration::from_secs(5);
-const DNS_PACKET_SLOTS: usize = 8;
-const DNS_BUFFER_BYTES: usize = 2048;
+// Room for a burst: 128 concurrent lookups are 256 queries (A and AAAA). The
+// queue held 8 queries and 2 KiB of answers, so a burst lost the rest silently
+// and each loser waited out the guest resolver's 5 s retry.
+const DNS_PACKET_SLOTS: usize = 512;
+const DNS_RX_BYTES: usize = 64 * 1024;
+const DNS_TX_BYTES: usize = 256 * 1024;
+/// Answers held back while the guest-facing DNS socket is full, at most.
+const DNS_BACKLOG_MAX: usize = 1024;
+/// Poll again this soon while answers are held back.
+const DNS_BACKLOG_RETRY: Duration = Duration::from_millis(2);
 // DNS-over-TCP to the gateway. Real resolvers (and resolv.conf clients) fall
 // back to TCP for truncated answers and EDNS, so the gateway filter must serve
 // TCP/53 in addition to UDP/53. A small pool of listening sockets handles
-// concurrent queries; DNS/TCP is rare and short-lived (one query per
-// connection), so a few suffice.
+// concurrent connections.
 const DNS_TCP_LISTENERS: usize = 4;
 const DNS_TCP_RX_BYTES: usize = 4096;
 const DNS_TCP_TX_BYTES: usize = 8192;
+// Bound how long an idle or stalled connection can hold a listener. Partial
+// messages do not extend the deadline (RFC 7766 §6.2.3).
+const DNS_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const DNS_TCP_RST_GRACE: Duration = Duration::from_secs(1);
 // A length-prefixed DNS message is bounded by a 16-bit length, but the gateway
 // only needs to handle ordinary queries/responses; cap to keep buffers small
 // and reject a guest that sends a bogus oversized prefix.
@@ -121,6 +132,8 @@ pub struct VirtioPollConfig {
     pub gateway_ipv4: Ipv4Addr,
     /// Guest IPv4 address.
     pub guest_ipv4: Ipv4Addr,
+    /// IPv4 prefix length of the link the gateway and guest share.
+    pub prefix_len4: u8,
     /// Gateway IPv6 (ULA) address.
     pub gateway_ipv6: Ipv6Addr,
     /// Guest IPv6 (ULA) address.
@@ -129,6 +142,12 @@ pub struct VirtioPollConfig {
     pub prefix_len6: u8,
     /// Upstream resolver the gateway forwards guest DNS queries to.
     pub upstream_dns: Ipv4Addr,
+    /// Every upstream resolver, in the order to try them (see
+    /// [`crate::GuestNetworkConfig::upstream_resolvers`]).
+    pub upstream_resolvers: [Option<IpAddr>; crate::MAX_UPSTREAM_RESOLVERS],
+    /// Reads the host's resolvers afresh (see
+    /// [`crate::GuestNetworkConfig::upstream_lookup`]).
+    pub upstream_lookup: Option<crate::ResolverLookup>,
     /// Dedicated loopback service reachable only at the guest-visible gateway.
     pub host_service: Option<crate::GatewayHostService>,
     /// Host interceptor and the outbound streams routed through it.
@@ -141,11 +160,15 @@ fn parse_tcp_relay_capacity(value: &str) -> Option<usize> {
     value
         .parse::<usize>()
         .ok()
-        .filter(|capacity| (1..=4096).contains(capacity))
+        .filter(|capacity| (1..=MAX_TCP_RELAY_CAPACITY).contains(capacity))
 }
 
-/// Bound the per-machine host socket, thread, and guest buffer budget even when
-/// an operator opts into more than the default 512 concurrent TCP relays.
+/// Upper bound on `SMOLVM_TCP_RELAY_CAPACITY`: each flow holds a host socket
+/// and guest-facing buffers, so even an operator override stays bounded.
+const MAX_TCP_RELAY_CAPACITY: usize = 1 << 20;
+
+/// Concurrent guest TCP flows one machine may hold when the operator sets
+/// `SMOLVM_TCP_RELAY_CAPACITY`; the default is the relay table's own.
 fn tcp_relay_capacity_from_env() -> Option<usize> {
     let value = match std::env::var("SMOLVM_TCP_RELAY_CAPACITY") {
         Ok(value) => value,
@@ -158,7 +181,7 @@ fn tcp_relay_capacity_from_env() -> Option<usize> {
     match parse_tcp_relay_capacity(&value) {
         Some(capacity) => Some(capacity),
         _ => {
-            tracing::warn!(%value, "SMOLVM_TCP_RELAY_CAPACITY must be between 1 and 4096; using default");
+            tracing::warn!(%value, max = MAX_TCP_RELAY_CAPACITY, "SMOLVM_TCP_RELAY_CAPACITY must be between 1 and the max; using default");
             None
         }
     }
@@ -170,7 +193,17 @@ enum FrameAction {
         source: SocketAddr,
         destination: SocketAddr,
     },
+    /// Any other guest TCP segment: delivered to its flow's own socket set
+    /// when it has one, otherwise to the shared set (DNS over TCP, or a
+    /// segment for no flow, which smoltcp answers with a reset).
+    Tcp {
+        source: SocketAddr,
+        destination: SocketAddr,
+    },
     DnsQuery,
+    /// ARP or IPv6 neighbor discovery: TCP flows waiting on the guest's link
+    /// address are polled again once it is known.
+    Neighbor,
     /// Non-DNS guest UDP, relayed to a host socket (see `udp_relay`).
     UdpFlow {
         destination: SocketAddr,
@@ -181,6 +214,8 @@ enum FrameAction {
         index: u8,
     },
     Passthrough,
+    /// Invalid fragment bounds or headers; do not allocate reassembly state.
+    Drop,
 }
 
 /// Start the dedicated smoltcp poll thread for the virtio-net backend.
@@ -199,6 +234,7 @@ pub fn start_network_stack(
     udp_publish: Option<crate::udp_publish::UdpPublishChannels>,
     egress: EgressPolicy,
     fabric: Option<crate::fabric::FabricHandle>,
+    #[cfg(unix)] switch: Option<crate::switch::SwitchHandle>,
 ) -> std::io::Result<JoinHandle<()>> {
     // A restored guest retains TCP state, but this host-side stack is new.
     // Replaying both the port and ISN sequence collides with saved connections
@@ -225,6 +261,8 @@ pub fn start_network_stack(
                 udp_publish,
                 egress,
                 fabric,
+                #[cfg(unix)]
+                switch,
                 sequence_seed,
                 port_seed,
             )
@@ -239,6 +277,7 @@ fn run_network_stack(
     udp_publish: Option<crate::udp_publish::UdpPublishChannels>,
     egress: EgressPolicy,
     fabric: Option<crate::fabric::FabricHandle>,
+    #[cfg(unix)] switch: Option<crate::switch::SwitchHandle>,
     sequence_seed: u64,
     port_seed: u16,
 ) {
@@ -267,6 +306,8 @@ fn run_network_stack(
     let dns_routing = DnsRouting {
         upstream: config.upstream_dns,
         gateway: config.gateway_ipv4,
+        #[cfg(unix)]
+        switch: switch.clone(),
     };
     let dns_socket_handle = add_dns_socket(&mut sockets);
     let dns_tcp_handles = add_dns_tcp_sockets(&mut sockets);
@@ -282,6 +323,14 @@ fn run_network_stack(
         IpAddr::V6(link_local_from_mac(config.gateway_mac)),
     ];
     let relay_wake = Arc::new(queues.relay_wake.clone());
+    // One host thread pumps every TCP flow; a flow costs only its host socket.
+    let reactor = {
+        let shutdown_queues = queues.clone();
+        crate::tcp_reactor::RelayReactor::start(
+            relay_wake.clone(),
+            Arc::new(move || shutdown_queues.is_shutting_down()),
+        )
+    };
     let mut relays = TcpRelayTable::new(
         tcp_relay_capacity_from_env(),
         egress.clone(),
@@ -290,6 +339,13 @@ fn run_network_stack(
     )
     .with_published_port_seed(port_seed)
     .with_intercept(config.intercept);
+    match reactor {
+        Ok(reactor) => relays = relays.with_reactor(reactor),
+        Err(error) => virtio_net_log!(
+            "virtio-net: could not start the shared TCP relay ({}); each connection gets its own thread",
+            error
+        ),
+    }
     let datagram_egress = if config.intercept.is_some_and(|mode| mode.all_tcp()) {
         egress.deny_all_datagrams()
     } else {
@@ -330,6 +386,8 @@ fn run_network_stack(
         dns_relay::start_dns_relay(
             relay_wake.clone(),
             Arc::new(move || shutdown_queues.is_shutting_down()),
+            crate::upstream_list(config.upstream_dns, &config.upstream_resolvers),
+            config.upstream_lookup,
         )
     };
     let mut dns_gateway = DnsGateway::new();
@@ -352,6 +410,29 @@ fn run_network_stack(
         let now = smoltcp_now(clock);
 
         while let Some(frame) = device.stage_next_frame() {
+            // The container switch takes packets for other machines on this
+            // machine's networks, and answers the guest's ARP for them.
+            #[cfg(unix)]
+            if let Some(handle) = switch.as_ref() {
+                match switch_action(frame, handle, config.gateway_mac) {
+                    Some(SwitchAction::Forward { src, dst, packet }) => {
+                        // Membership is a grant, and a deny wins over it.
+                        if !egress.denies_peer_packet(&packet) {
+                            handle.forward(src, dst, packet);
+                        }
+                        device.drop_staged_frame();
+                        continue;
+                    }
+                    Some(SwitchAction::Reply(reply)) => {
+                        if queues.host_to_guest.push(reply).is_ok() {
+                            queues.host_wake.wake();
+                        }
+                        device.drop_staged_frame();
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             // We inspect the frame before giving it to smoltcp because certain
             // flows need side effects first:
             // - TCP SYN: pre-create a matching smoltcp socket + relay entry
@@ -367,11 +448,15 @@ fn run_network_stack(
                 _ => None,
             };
             match action {
+                FrameAction::Drop => device.drop_staged_frame(),
                 FrameAction::Fabric { index } => {
                     if let (Some(handle), Some(packet)) = (fabric.as_ref(), fabric_payload) {
                         // The peer stack re-frames the packet for its own
-                        // guest; smoltcp never sees this frame.
-                        handle.forward(index, packet);
+                        // guest; smoltcp never sees this frame. Membership is
+                        // a grant, and a deny wins over it.
+                        if !egress.denies_peer_packet(&packet) {
+                            handle.forward(index, packet);
+                        }
                     }
                     device.drop_staged_frame();
                 }
@@ -379,20 +464,44 @@ fn run_network_stack(
                     source,
                     destination,
                 } => {
-                    virtio_net_log!(
+                    tracing::debug!(
                         "virtio-net: guest TCP SYN source={} destination={}",
                         source,
                         destination
                     );
                     if !relays.has_socket_for(&source, &destination) {
-                        relays.create_tcp_socket(source, destination, &mut sockets);
+                        relays.create_tcp_socket(source, destination);
                     }
+                    // No flow (refused or denied): the shared set has no socket
+                    // for it either, so smoltcp answers the SYN with a reset.
+                    let result = match relays.flow_for(source, destination) {
+                        Some(flow) => relays.ingress(flow, &mut interface, &mut device, now),
+                        None => interface.poll_ingress_single(now, &mut device, &mut sockets),
+                    };
+                    if matches!(result, PollIngressSingleResult::None) {
+                        device.drop_staged_frame();
+                    }
+                }
+                FrameAction::Tcp {
+                    source,
+                    destination,
+                } => {
+                    let result = match relays.flow_for(source, destination) {
+                        Some(flow) => relays.ingress(flow, &mut interface, &mut device, now),
+                        None => interface.poll_ingress_single(now, &mut device, &mut sockets),
+                    };
+                    if matches!(result, PollIngressSingleResult::None) {
+                        device.drop_staged_frame();
+                    }
+                }
+                FrameAction::Neighbor => {
                     if matches!(
                         interface.poll_ingress_single(now, &mut device, &mut sockets),
                         PollIngressSingleResult::None
                     ) {
                         device.drop_staged_frame();
                     }
+                    relays.touch_all();
                 }
                 FrameAction::DnsQuery | FrameAction::Passthrough => {
                     if matches!(
@@ -462,7 +571,6 @@ fn run_network_stack(
             &mut tcp_receiver,
             &mut relays,
             &mut interface,
-            &mut sockets,
             config.gateway_ipv4,
             config.guest_ipv4,
         );
@@ -473,33 +581,23 @@ fn run_network_stack(
         interface.poll_maintenance(now);
         wake_guest_if_needed(&queues, &device);
 
-        // Move payloads between established smoltcp TCP sockets and host relay
-        // threads, and service the DNS gateway socket.
-        relays.relay_data(&mut sockets);
-        // Enqueue guest DNS queries to the offload thread (or answer blocked
-        // ones locally), then deliver any answers it has produced back to the
-        // guest. Neither step blocks on the upstream resolver.
+        // Service the TCP flows with work: payloads to and from their host
+        // relays, their output to the guest, and their timers.
+        let new_connections = relays.service(&mut interface, &mut device, now);
+        wake_guest_if_needed(&queues, &device);
+        // Exchange guest DNS queries and answers with the offload thread (or
+        // answer blocked queries locally), without blocking on the resolver.
         let mut woke_dns = false;
         woke_dns |= dispatch_dns_udp(
             dns_socket_handle,
             &mut sockets,
             &egress,
-            dns_routing,
+            &dns_routing,
             &mut dns_gateway,
             &dns_channels.to_relay,
         );
-        woke_dns |= process_dns_tcp(
-            &dns_tcp_handles,
-            &mut dns_tcp_conns,
-            &mut sockets,
-            &egress,
-            dns_routing,
-            &mut dns_gateway,
-            &dns_channels.to_relay,
-        );
-        if woke_dns {
-            dns_channels.relay_thread_wake.wake();
-        }
+        // Deliver first so a TCP connection can drain the answer and service
+        // its next buffered query in the same poll-loop turn.
         deliver_dns_responses(
             dns_socket_handle,
             &dns_tcp_handles,
@@ -509,6 +607,18 @@ fn run_network_stack(
             &mut dns_gateway,
             &dns_channels.from_relay,
         );
+        woke_dns |= process_dns_tcp(
+            &dns_tcp_handles,
+            &mut dns_tcp_conns,
+            &mut sockets,
+            &egress,
+            &dns_routing,
+            &mut dns_gateway,
+            &dns_channels.to_relay,
+        );
+        if woke_dns {
+            dns_channels.relay_thread_wake.wake();
+        }
 
         // General UDP: forward staged guest datagrams to the relay thread,
         // deliver any replies it produced, and expire idle destination sockets.
@@ -556,16 +666,14 @@ fn run_network_stack(
 
         // Once the guest-side TCP handshake is established inside smoltcp, we
         // can spawn the corresponding host relay thread.
-        for connection in relays.take_new_connections(&mut sockets) {
+        for connection in new_connections {
             relay_spawn_attempts = relay_spawn_attempts.saturating_add(1);
-            if spawn_tcp_relay(connection, relay_wake.clone()).is_ok() {
+            if relays.start_relay(connection, relay_wake.clone()).is_ok() {
                 relay_spawn_successes = relay_spawn_successes.saturating_add(1);
             } else {
                 relay_spawn_failures = relay_spawn_failures.saturating_add(1);
             }
         }
-
-        relays.cleanup_closed(&mut sockets);
 
         // Open-flow telemetry for the machine list, taken from the relay
         // table on a slow cadence so the per-packet path stays untouched.
@@ -596,15 +704,36 @@ fn run_network_stack(
         // Second egress pass: DNS responses or relay data may have queued more
         // packets for the guest.
         flush_interface_egress(&mut interface, &mut device, &mut sockets, now);
+        rearm_dns_tcp_sockets(&dns_tcp_handles, &mut dns_tcp_conns, &mut sockets);
         wake_guest_if_needed(&queues, &device);
 
-        let timeout = interface
+        let shared_delay = interface
             .poll_delay(now, &sockets)
-            .map(|duration| Duration::from_millis(duration.total_millis().min(u32::MAX as u64)));
+            .map(|d| d.total_millis());
+        let flow_delay = relays
+            .next_timer()
+            .map(|at| at.saturating_sub(now.total_millis()).max(0) as u64);
+        let timeout = match (shared_delay, flow_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+        .map(|millis| Duration::from_millis(millis.min(u32::MAX as u64)));
         let timeout = match timeout {
             Some(timeout) => Some(timeout),
             None => Some(Duration::from_millis(DEFAULT_IDLE_TIMEOUT_MS as u64)),
         };
+        // Held-back DNS answers go out as soon as the socket drains.
+        let timeout = if dns_gateway.backlog.is_empty() {
+            timeout
+        } else {
+            timeout.map(|t| t.min(DNS_BACKLOG_RETRY))
+        };
+        let dns_tcp_delay = dns_tcp_conns
+            .iter()
+            .filter_map(|conn| conn.deadline)
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(StdInstant::now()));
+        let timeout = timeout.into_iter().chain(dns_tcp_delay).min();
 
         // Block until either wake notifies the shared poller or the timeout
         // elapses. The wakes are notify-only, so no events are reported; the
@@ -623,7 +752,7 @@ fn create_interface(
     //
     // Equivalent conceptual state:
     //   MAC: config.gateway_mac
-    //   IP : config.gateway_ipv4/30
+    //   IP : config.gateway_ipv4/prefix_len4 (a /30 unless the link is wider)
     //        config.gateway_ipv6/64 (ULA) + fe80 link-local
     //
     // The guest IP exists as a peer on the same virtual link; it is not an
@@ -635,7 +764,10 @@ fn create_interface(
     let mut interface = Interface::new(interface_config, device, Instant::ZERO);
     interface.update_ip_addrs(|addresses| {
         addresses
-            .push(IpCidr::new(IpAddress::Ipv4(config.gateway_ipv4), 30))
+            .push(IpCidr::new(
+                IpAddress::Ipv4(config.gateway_ipv4),
+                config.prefix_len4.clamp(1, 30),
+            ))
             .expect("failed to add gateway IPv4 address");
         addresses
             .push(IpCidr::new(
@@ -696,8 +828,8 @@ fn link_local_from_mac(mac: [u8; 6]) -> Ipv6Addr {
 fn add_dns_socket(sockets: &mut SocketSet<'_>) -> SocketHandle {
     let rx_meta = vec![PacketMetadata::EMPTY; DNS_PACKET_SLOTS];
     let tx_meta = vec![PacketMetadata::EMPTY; DNS_PACKET_SLOTS];
-    let rx_buffer = PacketBuffer::new(rx_meta, vec![0u8; DNS_BUFFER_BYTES]);
-    let tx_buffer = PacketBuffer::new(tx_meta, vec![0u8; DNS_BUFFER_BYTES]);
+    let rx_buffer = PacketBuffer::new(rx_meta, vec![0u8; DNS_RX_BYTES]);
+    let tx_buffer = PacketBuffer::new(tx_meta, vec![0u8; DNS_TX_BYTES]);
     let mut socket = UdpSocket::new(rx_buffer, tx_buffer);
     socket
         .bind(smoltcp::wire::IpListenEndpoint {
@@ -843,7 +975,6 @@ fn relay_accepted_tcp_connection(
     tcp_receiver: &mut Option<Receiver<AcceptedTcpConnection>>,
     relays: &mut TcpRelayTable,
     interface: &mut Interface,
-    sockets: &mut SocketSet<'_>,
     gateway_ipv4: Ipv4Addr,
     guest_ipv4: Ipv4Addr,
 ) {
@@ -864,7 +995,7 @@ fn relay_accepted_tcp_connection(
                 Ok(connection) => {
                     let guest_destination =
                         SocketAddr::new(std::net::IpAddr::V4(guest_ipv4), connection.guest_port);
-                    virtio_net_log!(
+                    tracing::debug!(
                         "virtio-net: accepted published TCP connection peer={} host_port={} guest_destination={}",
                         connection.peer_addr,
                         connection.host_port,
@@ -875,7 +1006,6 @@ fn relay_accepted_tcp_connection(
                         gateway_ipv4,
                         guest_destination,
                         connection.stream,
-                        sockets,
                     ) {
                         tracing::warn!(
                             host_port = connection.host_port,
@@ -911,6 +1041,9 @@ const MAX_PENDING_DNS: usize = 512;
 struct DnsGateway {
     next_id: u64,
     pending_udp: HashMap<u64, PendingDnsUdp>,
+    /// UDP answers the guest-facing socket had no room for yet, oldest first.
+    /// Dropping one would cost the guest a full resolver timeout.
+    backlog: VecDeque<(Vec<u8>, UdpMetadata)>,
 }
 
 /// The guest-reply context we must remember while a UDP query is off-thread.
@@ -926,6 +1059,31 @@ impl DnsGateway {
         Self {
             next_id: 0,
             pending_udp: HashMap::new(),
+            backlog: VecDeque::new(),
+        }
+    }
+
+    /// Queue `answer` for the guest: straight into the socket when nothing is
+    /// held back and it fits, otherwise behind the held-back answers.
+    fn send_udp(&mut self, socket: &mut UdpSocket<'_>, answer: Vec<u8>, meta: UdpMetadata) {
+        self.flush_backlog(socket);
+        if self.backlog.is_empty() && socket.send_slice(&answer, meta).is_ok() {
+            return;
+        }
+        if self.backlog.len() >= DNS_BACKLOG_MAX {
+            virtio_net_log!("virtio-net: dropping DNS answer (guest socket backlog full)");
+            return;
+        }
+        self.backlog.push_back((answer, meta));
+    }
+
+    /// Move held-back answers into the socket while it has room.
+    fn flush_backlog(&mut self, socket: &mut UdpSocket<'_>) {
+        while let Some((answer, meta)) = self.backlog.front() {
+            if socket.send_slice(answer, *meta).is_err() {
+                return;
+            }
+            self.backlog.pop_front();
         }
     }
 
@@ -938,10 +1096,13 @@ impl DnsGateway {
 
 /// Where guest DNS answers come from: the upstream resolver queries are
 /// forwarded to, and the gateway address answered for the gateway's own name.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct DnsRouting {
     upstream: Ipv4Addr,
     gateway: Ipv4Addr,
+    /// The container switch, whose networks' names this machine resolves.
+    #[cfg(unix)]
+    switch: Option<crate::switch::SwitchHandle>,
 }
 
 /// The decision for a single guest DNS query, made on the poll thread using the
@@ -963,7 +1124,8 @@ enum DnsDecision {
 /// The gateway's own name is answered before the filter runs: it names
 /// gateway-internal plumbing, not egress, so it must resolve even under a
 /// strict allow-host policy.
-fn classify_dns_query(query: &[u8], egress: &EgressPolicy, gateway_ipv4: Ipv4Addr) -> DnsDecision {
+fn classify_dns_query(query: &[u8], egress: &EgressPolicy, routing: &DnsRouting) -> DnsDecision {
+    let gateway_ipv4 = routing.gateway;
     // A watchlist match is recorded; a `block` entry also answers the name as
     // nonexistent, so the guest sees an ordinary failed lookup. Otherwise the
     // policy below decides exactly as it would without a watchlist.
@@ -974,17 +1136,32 @@ fn classify_dns_query(query: &[u8], egress: &EgressPolicy, gateway_ipv4: Ipv4Add
             }
         }
     }
-    if dns::question_name(query)
+    if let Some(name) = dns::question_name(query)
         .and_then(|n| dns::normalize_hostname(&n))
-        .is_some_and(|n| n == dns::GATEWAY_HOSTNAME)
+        .filter(|n| dns::is_gateway_hostname(n))
     {
         if egress
-            .record_decision("dns", "allow", &dns::GATEWAY_HOSTNAME, "internal_gateway")
+            .record_decision("dns", "allow", &name, "internal_gateway")
             .is_err()
         {
             return DnsDecision::Immediate(dns::error_response(query, dns::DNS_RCODE_SERVFAIL));
         }
         return DnsDecision::Immediate(dns::gateway_response(query, gateway_ipv4));
+    }
+    // Names of the machines on this machine's networks are the switch's to
+    // answer, before any upstream resolver: they exist only here.
+    #[cfg(unix)]
+    if let Some(switch) = routing.switch.as_ref() {
+        if let Some(ips) = dns::question_name(query)
+            .and_then(|n| dns::normalize_hostname(&n))
+            .and_then(|n| switch.lookup(&n))
+        {
+            return DnsDecision::Immediate(dns::addresses_response(
+                query,
+                &ips,
+                crate::switch::NAME_TTL_SECS,
+            ));
+        }
     }
     if !egress.dns_filter_active() {
         let name = dns::question_name(query).unwrap_or_default();
@@ -997,6 +1174,12 @@ fn classify_dns_query(query: &[u8], egress: &EgressPolicy, gateway_ipv4: Ipv4Add
         return DnsDecision::Forward { learn: false };
     }
     match dns::question_name(query) {
+        // Addresses are learned from the answer, so the question must be a
+        // plain query: a message already carrying records could have them
+        // echoed back by a resolver that answers malformed input in kind.
+        Some(_) if !dns::is_plain_query(query) => {
+            DnsDecision::Immediate(dns::error_response(query, dns::DNS_RCODE_SERVFAIL))
+        }
         Some(name) if egress.hostname_allowed(&name) => DnsDecision::Forward { learn: true },
         Some(name) => {
             virtio_net_log!(
@@ -1019,7 +1202,7 @@ fn dispatch_dns_udp(
     dns_socket_handle: SocketHandle,
     sockets: &mut SocketSet<'_>,
     egress: &EgressPolicy,
-    routing: DnsRouting,
+    routing: &DnsRouting,
     gateway: &mut DnsGateway,
     to_relay: &SyncSender<DnsQuery>,
 ) -> bool {
@@ -1032,14 +1215,14 @@ fn dispatch_dns_udp(
             Ok((q, m)) => (q.to_vec(), m.endpoint, m.local_address),
             Err(_) => break,
         };
-        match classify_dns_query(&query, egress, routing.gateway) {
+        match classify_dns_query(&query, egress, routing) {
             DnsDecision::Immediate(response) => {
                 let response_meta = UdpMetadata {
                     endpoint,
                     local_address,
                     meta: Default::default(),
                 };
-                let _ = socket.send_slice(&response, response_meta);
+                gateway.send_udp(socket, response, response_meta);
             }
             DnsDecision::Forward { learn } => {
                 if gateway.pending_udp.len() >= MAX_PENDING_DNS {
@@ -1091,6 +1274,7 @@ fn deliver_dns_responses(
     gateway: &mut DnsGateway,
     from_relay: &Receiver<DnsResponse>,
 ) {
+    gateway.flush_backlog(sockets.get_mut::<UdpSocket>(dns_socket_handle));
     while let Ok(response) = from_relay.try_recv() {
         if let Some(pending) = gateway.pending_udp.remove(&response.id) {
             if let Some(answer) = response.answer {
@@ -1103,29 +1287,31 @@ fn deliver_dns_responses(
                     local_address: pending.local_address,
                     meta: Default::default(),
                 };
-                let _ = socket.send_slice(&answer, response_meta);
+                gateway.send_udp(socket, answer, response_meta);
             }
             continue;
         }
 
         // Otherwise it is a DNS/TCP answer: find the awaiting listener.
         for (handle, conn) in dns_tcp_handles.iter().zip(dns_tcp_conns.iter_mut()) {
-            match conn.awaiting {
-                Some(pending) if pending.id == response.id => {
-                    conn.awaiting = None;
-                    if let Some(answer) = response.answer {
-                        if pending.learn {
-                            egress.learn_dns_answer(&answer);
-                        }
-                        frame_dns_tcp_response(conn, &answer);
+            let Some(pending) = conn.awaiting.filter(|pending| pending.id == response.id) else {
+                continue;
+            };
+            conn.awaiting = None;
+            let socket = sockets.get_mut::<tcp::Socket>(*handle);
+            if socket.may_send() {
+                let now = StdInstant::now();
+                if let Some(answer) = response.answer {
+                    if pending.learn {
+                        egress.learn_dns_answer(&answer);
                     }
-                    conn.done = true;
-                    let socket = sockets.get_mut::<tcp::Socket>(*handle);
-                    drain_dns_tcp_tx(socket, conn);
-                    break;
+                    frame_dns_tcp_response(conn, &answer);
+                    conn.deadline = Some(now + DNS_TCP_IDLE_TIMEOUT);
+                } else {
+                    conn.close(socket, now);
                 }
-                _ => {}
             }
+            break;
         }
     }
 }
@@ -1140,23 +1326,51 @@ fn frame_dns_tcp_response(conn: &mut DnsTcpConn, response: &[u8]) {
 }
 
 /// Create the pool of smoltcp TCP listening sockets bound to the gateway's
-/// port 53. Each accepts one DNS-over-TCP connection at a time and is re-armed
-/// by [`process_dns_tcp`] after the connection closes.
+/// port 53. Each accepts one DNS-over-TCP connection at a time.
 fn add_dns_tcp_sockets(sockets: &mut SocketSet<'_>) -> Vec<SocketHandle> {
     (0..DNS_TCP_LISTENERS)
         .map(|_| {
             let rx_buffer = tcp::SocketBuffer::new(vec![0u8; DNS_TCP_RX_BYTES]);
             let tx_buffer = tcp::SocketBuffer::new(vec![0u8; DNS_TCP_TX_BYTES]);
             let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
-            socket
-                .listen(IpListenEndpoint {
-                    addr: None,
-                    port: DNS_SOCKET_PORT,
-                })
-                .expect("failed to listen on gateway DNS TCP socket");
+            listen_dns_tcp(&mut socket);
             sockets.add(socket)
         })
         .collect()
+}
+
+fn listen_dns_tcp(socket: &mut tcp::Socket<'_>) {
+    // smoltcp owns the handshake timeout: a reset during the handshake can
+    // return the socket directly to LISTEN and a new SYN can arrive before
+    // the DNS service pass observes that transition.
+    socket.set_timeout(Some(DNS_TCP_IDLE_TIMEOUT.into()));
+    socket
+        .listen(DNS_SOCKET_PORT)
+        .expect("failed to listen on gateway DNS TCP socket");
+}
+
+/// Run after egress, so a closed socket can send any pending RST before reuse.
+fn rearm_dns_tcp_sockets(
+    handles: &[SocketHandle],
+    conns: &mut [DnsTcpConn],
+    sockets: &mut SocketSet<'_>,
+) {
+    for (handle, conn) in handles.iter().zip(conns.iter_mut()) {
+        let socket = sockets.get_mut::<tcp::Socket>(*handle);
+        if socket.is_open() {
+            continue;
+        }
+        if socket.state() == tcp::State::Closed && socket.remote_endpoint().is_some() {
+            // If egress is blocked, give the RST a chance to go out, but don't
+            // leave the listener unavailable if the peer is unreachable.
+            let now = StdInstant::now();
+            if now < *conn.deadline.get_or_insert(now + DNS_TCP_RST_GRACE) {
+                continue;
+            }
+        }
+        *conn = DnsTcpConn::default();
+        listen_dns_tcp(socket);
+    }
 }
 
 /// Per-listener state for an in-flight DNS-over-TCP connection: the
@@ -1170,12 +1384,56 @@ struct DnsTcpConn {
     tx: Vec<u8>,
     /// Bytes of `tx` already written to the socket.
     tx_sent: usize,
-    /// The query has been answered (or rejected); drain `tx` then close.
-    done: bool,
-    /// Set once the query has been handed to the DNS offload thread and we are
-    /// waiting for its answer (carries the correlation id + learn flag). While
-    /// set, the connection is parked — `deliver_dns_responses` completes it.
+    /// At most one forwarded query per connection. Subsequent queries wait
+    /// in the socket's bounded RX buffer until this answer is queued.
     awaiting: Option<DnsTcpPending>,
+    /// Idle/stall deadline, or the deadline for the peer to finish closing.
+    deadline: Option<StdInstant>,
+}
+
+impl DnsTcpConn {
+    fn close(&mut self, socket: &mut tcp::Socket<'_>, now: StdInstant) {
+        socket.close();
+        self.deadline = Some(now + DNS_TCP_IDLE_TIMEOUT);
+    }
+
+    /// Read exactly one frame, leaving any pipelined bytes in the TCP socket.
+    /// A partial prefix or body is retained for the next poll.
+    fn read_query(&mut self, socket: &mut tcp::Socket<'_>) -> Result<Option<Vec<u8>>, ()> {
+        fill_dns_tcp_rx(socket, &mut self.rx, 2);
+        if self.rx.len() < 2 {
+            return Ok(None);
+        }
+        let msg_len = u16::from_be_bytes([self.rx[0], self.rx[1]]) as usize;
+        if msg_len == 0 || msg_len > DNS_TCP_MAX_MSG {
+            return Err(());
+        }
+        let frame_len = 2 + msg_len;
+        fill_dns_tcp_rx(socket, &mut self.rx, frame_len);
+        if self.rx.len() < frame_len {
+            return Ok(None);
+        }
+        let query = self.rx[2..].to_vec();
+        self.rx.clear();
+        Ok(Some(query))
+    }
+}
+
+fn fill_dns_tcp_rx(socket: &mut tcp::Socket<'_>, rx: &mut Vec<u8>, len: usize) {
+    while rx.len() < len && socket.can_recv() {
+        let remaining = len - rx.len();
+        if socket
+            .recv(|data| {
+                let n = data.len().min(remaining);
+                rx.extend_from_slice(&data[..n]);
+                (n, n)
+            })
+            .unwrap_or(0)
+            == 0
+        {
+            break;
+        }
+    }
 }
 
 /// Correlation state for a DNS/TCP query parked on the offload thread.
@@ -1185,108 +1443,81 @@ struct DnsTcpPending {
     learn: bool,
 }
 
-/// Service the DNS-over-TCP listening sockets: accept a connection, read the
-/// length-prefixed query, apply the allow-host filter, forward allowed queries
-/// upstream over TCP, write the length-prefixed response, and close. Closed
-/// sockets are re-armed to listen again.
+/// Service an ordered sequence of length-prefixed DNS queries on each TCP
+/// connection. Apply the allow-host filter to every query and relay allowed
+/// queries without blocking the poll loop.
 fn process_dns_tcp(
     handles: &[SocketHandle],
     conns: &mut [DnsTcpConn],
     sockets: &mut SocketSet<'_>,
     egress: &EgressPolicy,
-    routing: DnsRouting,
+    routing: &DnsRouting,
     gateway: &mut DnsGateway,
     to_relay: &SyncSender<DnsQuery>,
 ) -> bool {
     let mut queued = false;
+    let now = StdInstant::now();
     for (handle, conn) in handles.iter().zip(conns.iter_mut()) {
         let socket = sockets.get_mut::<tcp::Socket>(*handle);
 
-        // A closed/finished socket: reset state and re-arm to accept the next
-        // connection. `listen` only succeeds from the CLOSED state; if the
-        // socket is still draining (e.g. TIME-WAIT) the error is ignored and the
-        // next poll retries.
-        if !socket.is_open() {
-            if !conn.rx.is_empty() || !conn.tx.is_empty() || conn.done || conn.awaiting.is_some() {
-                *conn = DnsTcpConn::default();
+        if !socket.is_active() || socket.state() == tcp::State::SynReceived {
+            continue;
+        }
+        // The application now owns the timeout; TCP packets or incomplete DNS
+        // frames alone must not extend it.
+        socket.set_timeout(None);
+        if now >= *conn.deadline.get_or_insert(now + DNS_TCP_IDLE_TIMEOUT) {
+            if socket.may_send() && conn.tx.is_empty() && socket.send_queue() == 0 {
+                conn.close(socket, now);
+            } else {
+                // A stalled write or FIN must not hold a listener.
+                socket.abort();
+                conn.deadline = None;
             }
-            let _ = socket.listen(IpListenEndpoint {
-                addr: None,
-                port: DNS_SOCKET_PORT,
-            });
+            continue;
+        }
+        if !socket.may_send() || conn.awaiting.is_some() {
             continue;
         }
 
-        // Parked awaiting the offload thread's answer: nothing to do here until
-        // `deliver_dns_responses` fills `tx` / sets `done`.
-        if conn.awaiting.is_some() {
-            continue;
-        }
-
-        // Already answered: flush whatever response remains, then close.
-        if conn.done {
-            drain_dns_tcp_tx(socket, conn);
-            continue;
-        }
-
-        // Accumulate the length-prefixed query.
-        while socket.can_recv() {
-            let appended = socket.recv(|data| (data.len(), data.to_vec()));
-            match appended {
-                Ok(bytes) if !bytes.is_empty() => conn.rx.extend_from_slice(&bytes),
-                _ => break,
+        loop {
+            if !drain_dns_tcp_tx(socket, conn) {
+                break;
             }
-        }
-
-        // Reject a guest that floods without ever completing a message.
-        if conn.rx.len() > DNS_TCP_MAX_MSG + 2 {
-            conn.done = true;
-            socket.close();
-            continue;
-        }
-
-        if conn.rx.len() >= 2 {
-            let msg_len = u16::from_be_bytes([conn.rx[0], conn.rx[1]]) as usize;
-            if msg_len == 0 || msg_len > DNS_TCP_MAX_MSG {
-                conn.done = true;
-                socket.close();
-                continue;
-            }
-            if conn.rx.len() >= 2 + msg_len {
-                let query = conn.rx[2..2 + msg_len].to_vec();
-                virtio_net_log!(
-                    "virtio-net: DNS/TCP query query_len={} upstream_dns={}",
-                    query.len(),
-                    routing.upstream
-                );
-                match classify_dns_query(&query, egress, routing.gateway) {
-                    DnsDecision::Immediate(response) => {
-                        frame_dns_tcp_response(conn, &response);
-                        conn.done = true;
-                        drain_dns_tcp_tx(socket, conn);
-                    }
-                    DnsDecision::Forward { learn } => {
-                        // Hand the query to the offload thread and park the
-                        // connection; the poll loop stays free.
-                        let id = gateway.next_id();
-                        match to_relay.try_send(DnsQuery {
-                            id,
-                            transport: DnsTransport::Tcp,
-                            upstream: routing.upstream,
-                            query,
-                        }) {
-                            Ok(()) => {
-                                conn.awaiting = Some(DnsTcpPending { id, learn });
-                                queued = true;
-                            }
-                            Err(_) => {
-                                // Relay unavailable/full: close empty-handed
-                                // (guest sees EOF, then retries — DNS semantics).
-                                conn.done = true;
-                                socket.close();
-                            }
+            let query = match conn.read_query(socket) {
+                Ok(Some(query)) => query,
+                Ok(None) if socket.may_recv() => break,
+                // Invalid length or peer EOF with no complete query left.
+                // Finish any buffered replies before sending our FIN.
+                Ok(None) | Err(()) => {
+                    conn.close(socket, now);
+                    break;
+                }
+            };
+            conn.deadline = Some(now + DNS_TCP_IDLE_TIMEOUT);
+            virtio_net_log!(
+                "virtio-net: DNS/TCP query query_len={} upstream_dns={}",
+                query.len(),
+                routing.upstream
+            );
+            match classify_dns_query(&query, egress, routing) {
+                DnsDecision::Immediate(response) => frame_dns_tcp_response(conn, &response),
+                DnsDecision::Forward { learn } => {
+                    let id = gateway.next_id();
+                    match to_relay.try_send(DnsQuery {
+                        id,
+                        transport: DnsTransport::Tcp,
+                        upstream: routing.upstream,
+                        query,
+                    }) {
+                        Ok(()) => {
+                            conn.awaiting = Some(DnsTcpPending { id, learn });
+                            queued = true;
                         }
+                        // Preserve the existing failure behavior: EOF on relay errors.
+                        Err(_) => conn.close(socket, now),
                     }
+                    break;
                 }
             }
         }
@@ -1294,18 +1525,20 @@ fn process_dns_tcp(
     queued
 }
 
-/// Write as much of the pending framed response as the socket will accept; once
-/// fully sent, close the connection (the guest reads the answer then sees EOF).
-fn drain_dns_tcp_tx(socket: &mut tcp::Socket<'_>, conn: &mut DnsTcpConn) {
+/// Drain the pending frame into the socket; return false under backpressure.
+fn drain_dns_tcp_tx(socket: &mut tcp::Socket<'_>, conn: &mut DnsTcpConn) -> bool {
     while conn.tx_sent < conn.tx.len() && socket.can_send() {
         match socket.send_slice(&conn.tx[conn.tx_sent..]) {
             Ok(n) if n > 0 => conn.tx_sent += n,
             _ => break,
         }
     }
-    if conn.tx_sent >= conn.tx.len() {
-        socket.close();
+    if conn.tx_sent < conn.tx.len() {
+        return false;
     }
+    conn.tx.clear();
+    conn.tx_sent = 0;
+    true
 }
 
 fn flush_interface_egress(
@@ -1339,6 +1572,65 @@ fn smoltcp_now(clock: StdInstant) -> Instant {
     Instant::from_millis(elapsed.as_millis() as i64)
 }
 
+/// What the container switch does with one guest frame.
+#[cfg(unix)]
+enum SwitchAction {
+    /// An IP packet for another machine on one of this machine's networks.
+    Forward {
+        src: std::net::IpAddr,
+        dst: std::net::IpAddr,
+        packet: Vec<u8>,
+    },
+    /// A frame to hand straight back to the guest (an ARP reply or an IPv6
+    /// neighbor advertisement).
+    Reply(Vec<u8>),
+}
+
+#[cfg(unix)]
+fn switch_action(
+    frame: &[u8],
+    switch: &crate::switch::SwitchHandle,
+    gateway_mac: [u8; 6],
+) -> Option<SwitchAction> {
+    if frame.len() < 14 {
+        return None;
+    }
+    match [frame[12], frame[13]] {
+        [0x08, 0x00] => {
+            let packet = &frame[14..];
+            let (src, dst) = crate::switch::ipv4_endpoints(packet)?;
+            let (src, dst) = (std::net::IpAddr::V4(src), std::net::IpAddr::V4(dst));
+            (switch.route(dst) == crate::switch::Route::Peer).then(|| SwitchAction::Forward {
+                src,
+                dst,
+                packet: packet.to_vec(),
+            })
+        }
+        [0x86, 0xdd] => {
+            if let Some((target, reply)) = crate::switch::ndp_reply(frame, gateway_mac) {
+                return switch
+                    .answers_ndp_for(target)
+                    .then_some(SwitchAction::Reply(reply));
+            }
+            let packet = &frame[14..];
+            let (src, dst) = crate::switch::ipv6_endpoints(packet)?;
+            let (src, dst) = (std::net::IpAddr::V6(src), std::net::IpAddr::V6(dst));
+            (switch.route(dst) == crate::switch::Route::Peer).then(|| SwitchAction::Forward {
+                src,
+                dst,
+                packet: packet.to_vec(),
+            })
+        }
+        [0x08, 0x06] => {
+            let (target, reply) = crate::switch::arp_reply(frame, gateway_mac)?;
+            switch
+                .answers_arp_for(target)
+                .then_some(SwitchAction::Reply(reply))
+        }
+        _ => None,
+    }
+}
+
 fn classify_guest_frame(
     frame: &[u8],
     gateway_addrs: &[IpAddr],
@@ -1365,6 +1657,7 @@ fn classify_guest_frame(
         }
     }
 
+    let mut first_fragment = false;
     // Extract (src, dst, transport protocol, transport payload) from either IP
     // family. Anything that isn't plain IPv4/IPv6 — ARP, and IPv6 packets with
     // extension headers (which guest TCP/UDP traffic doesn't use) — passes
@@ -1375,6 +1668,21 @@ fn classify_guest_frame(
                 Ok(packet) => packet,
                 Err(_) => return FrameAction::Passthrough,
             };
+            if ipv4.more_frags() || ipv4.frag_offset() != 0 {
+                let payload_len = ipv4.payload().len();
+                // Bound the alloc-backed reassembler to one legal IPv4 payload.
+                if payload_len == 0
+                    || usize::from(ipv4.frag_offset()) + payload_len > 65_535 - 20
+                    || (ipv4.more_frags() && payload_len % 8 != 0)
+                    || ipv4.dont_frag()
+                {
+                    return FrameAction::Drop;
+                }
+                if ipv4.frag_offset() != 0 {
+                    return FrameAction::Passthrough;
+                }
+                first_fragment = true;
+            }
             (
                 IpAddr::V4(ipv4.src_addr()),
                 IpAddr::V4(ipv4.dst_addr()),
@@ -1394,10 +1702,19 @@ fn classify_guest_frame(
                 ipv6.payload(),
             )
         }
+        EthernetProtocol::Arp => return FrameAction::Neighbor,
         _ => return FrameAction::Passthrough,
     };
 
     match protocol {
+        // Router/neighbor solicitation and advertisement, and redirect.
+        smoltcp::wire::IpProtocol::Icmpv6
+            if transport
+                .first()
+                .is_some_and(|kind| (133..=137).contains(kind)) =>
+        {
+            FrameAction::Neighbor
+        }
         smoltcp::wire::IpProtocol::Tcp => {
             let tcp = match TcpPacket::new_checked(transport) {
                 Ok(packet) => packet,
@@ -1418,13 +1735,31 @@ fn classify_guest_frame(
                     }
                 }
             } else {
-                FrameAction::Passthrough
+                FrameAction::Tcp {
+                    source: SocketAddr::new(src_ip, tcp.src_port()),
+                    destination: SocketAddr::new(dst_ip, tcp.dst_port()),
+                }
             }
         }
         smoltcp::wire::IpProtocol::Udp => {
-            let udp = match UdpPacket::new_checked(transport) {
-                Ok(packet) => packet,
-                Err(_) => return FrameAction::Passthrough,
+            let udp = if first_fragment {
+                // The length field names the complete datagram, so checked
+                // parsing rejects an ordinary first fragment. Read only the
+                // complete header here; smoltcp checks the reassembled UDP
+                // length and checksum before delivering any payload.
+                if transport.len() < 8 {
+                    return FrameAction::Drop;
+                }
+                let header = UdpPacket::new_unchecked(transport);
+                if header.len() < 8 {
+                    return FrameAction::Drop;
+                }
+                header
+            } else {
+                match UdpPacket::new_checked(transport) {
+                    Ok(packet) => packet,
+                    Err(_) => return FrameAction::Passthrough,
+                }
             };
 
             if udp.dst_port() == DNS_SOCKET_PORT {
@@ -1450,6 +1785,10 @@ pub fn fuzz_classify_guest_frame(frame: &[u8]) {
 }
 
 #[cfg(test)]
+#[path = "stack_fragment_tests.rs"]
+mod fragment_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1459,10 +1798,13 @@ mod tests {
             guest_mac: [2, 0, 0, 0, 0, 2],
             gateway_ipv4: Ipv4Addr::new(100, 96, 0, 1),
             guest_ipv4: Ipv4Addr::new(100, 96, 0, 2),
+            prefix_len4: 30,
             gateway_ipv6: "fd00::1".parse().unwrap(),
             guest_ipv6: "fd00::2".parse().unwrap(),
             prefix_len6: 64,
             upstream_dns: Ipv4Addr::new(1, 1, 1, 1),
+            upstream_resolvers: [None; crate::MAX_UPSTREAM_RESOLVERS],
+            upstream_lookup: None,
             host_service: None,
             intercept: None,
             mtu: 1500,
@@ -1545,6 +1887,40 @@ mod tests {
     }
 
     #[test]
+    fn first_udp_fragment_retains_its_destination() {
+        let frame = udp_fragment(0, true, &[0x12, 0x34, 0x23, 0x45, 0x10, 0, 0, 0]);
+        assert_eq!(
+            classify_guest_frame(&frame, &[], None),
+            FrameAction::UdpFlow {
+                destination: "1.1.1.1:9029".parse().unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn later_udp_fragments_are_never_interpreted_as_transport_headers() {
+        // These payload bytes happen to look like a complete UDP header.
+        let frame = udp_fragment(8, false, &[0x12, 0x34, 0x23, 0x45, 0, 8, 0, 0]);
+        assert_eq!(
+            classify_guest_frame(&frame, &[], None),
+            FrameAction::Passthrough
+        );
+    }
+
+    fn udp_fragment(offset: u16, more: bool, payload: &[u8]) -> Vec<u8> {
+        let mut frame = tcp_syn_frame([1, 1, 1, 1], 0);
+        frame.truncate(14 + 20);
+        frame.extend_from_slice(payload);
+        let mut ip = Ipv4Packet::new_unchecked(&mut frame[14..]);
+        ip.set_total_len((20 + payload.len()) as u16);
+        ip.set_next_header(IpProtocol::Udp);
+        ip.set_frag_offset(offset);
+        ip.set_more_frags(more);
+        ip.fill_checksum();
+        frame
+    }
+
+    #[test]
     fn fabric_member_forwards_other_subnets_but_not_its_own() {
         let gw = IpAddr::V4(Ipv4Addr::new(100, 96, 3, 1));
         // Another member's guest: forwarded to its subnet regardless of port.
@@ -1567,6 +1943,206 @@ mod tests {
             classify_guest_frame(&tcp_syn_frame([100, 96, 5, 2], 443), &[gw], None),
             FrameAction::TcpSyn { .. }
         ));
+    }
+
+    #[test]
+    fn dns_tcp_answers_two_pipelined_queries_on_one_connection() {
+        check_dns_tcp_pipeline(false);
+    }
+
+    #[test]
+    fn dns_tcp_answers_a_split_pipeline_after_peer_half_close() {
+        check_dns_tcp_pipeline(true);
+    }
+
+    fn check_dns_tcp_pipeline(split_and_half_close: bool) {
+        use crate::dns_cache::tests::query;
+        use std::sync::mpsc::sync_channel;
+
+        let endpoint = |last_octet| {
+            let ip = Ipv4Addr::new(192, 0, 2, last_octet);
+            let mac = EthernetAddress([2, 0, 0, 0, 0, last_octet]);
+            let queues = NetworkFrameQueues::shared(32);
+            let mut device = VirtioNetworkDevice::new(queues.clone(), 1500);
+            let mut iface = Interface::new(
+                Config::new(HardwareAddress::Ethernet(mac)),
+                &mut device,
+                Instant::ZERO,
+            );
+            iface
+                .update_ip_addrs(|addrs| addrs.push(IpCidr::new(IpAddress::Ipv4(ip), 24)).unwrap());
+            (ip, queues, device, iface)
+        };
+        let (server_ip, server_queues, mut server_dev, mut server_iface) = endpoint(1);
+        let (client_ip, client_queues, mut client_dev, mut client_iface) = endpoint(2);
+        let mut sockets = SocketSet::new(vec![]);
+        let mut client_sockets = SocketSet::new(vec![]);
+        let udp = add_dns_socket(&mut sockets);
+        let handles = add_dns_tcp_sockets(&mut sockets);
+        let mut conns: Vec<_> = handles.iter().map(|_| DnsTcpConn::default()).collect();
+        let mut client = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 1024]),
+            tcp::SocketBuffer::new(vec![0; 1024]),
+        );
+        client
+            .connect(
+                client_iface.context(),
+                (server_ip, DNS_SOCKET_PORT),
+                (client_ip, 49152),
+            )
+            .unwrap();
+        let client = client_sockets.add(client);
+        let egress = EgressPolicy::new(None, None);
+        let routing = DnsRouting {
+            upstream: server_ip,
+            gateway: server_ip,
+            #[cfg(unix)]
+            switch: None,
+        };
+        let mut gateway = DnsGateway::new();
+        let (to_relay, queries) = sync_channel(4);
+        let (answers, from_relay) = sync_channel(4);
+        let queries_on_wire = [
+            query(123, "example.com", 1, false),
+            query(456, "example.com", 28, false),
+        ];
+        let mut sent = 0;
+        let mut forwarded = Vec::new();
+        let mut received = Vec::new();
+        let mut expected = Vec::new();
+        let frame = |out: &mut Vec<u8>, message: &[u8]| {
+            out.extend_from_slice(&(message.len() as u16).to_be_bytes());
+            out.extend_from_slice(message);
+        };
+        let mut pipeline = Vec::new();
+        for message in &queries_on_wire {
+            frame(&mut pipeline, message);
+            frame(
+                &mut expected,
+                &dns::error_response(message, dns::DNS_RCODE_NXDOMAIN),
+            );
+        }
+
+        let process =
+            |conns: &mut [DnsTcpConn], sockets: &mut SocketSet<'_>, gateway: &mut DnsGateway| {
+                process_dns_tcp(
+                    &handles, conns, sockets, &egress, &routing, gateway, &to_relay,
+                );
+            };
+        for tick in 0..100 {
+            let now = Instant::from_millis(tick * 10);
+            while client_dev.stage_next_frame().is_some() {
+                client_iface.poll_ingress_single(now, &mut client_dev, &mut client_sockets);
+            }
+            flush_interface_egress(&mut client_iface, &mut client_dev, &mut client_sockets, now);
+            while let Some(frame) = client_queues.host_to_guest.pop() {
+                server_queues.guest_to_host.push(frame).unwrap();
+            }
+            while server_dev.stage_next_frame().is_some() {
+                server_iface.poll_ingress_single(now, &mut server_dev, &mut sockets);
+            }
+            flush_interface_egress(&mut server_iface, &mut server_dev, &mut sockets, now);
+            rearm_dns_tcp_sockets(&handles, &mut conns, &mut sockets);
+            while let Some(frame) = server_queues.host_to_guest.pop() {
+                client_queues.guest_to_host.push(frame).unwrap();
+            }
+
+            let socket = client_sockets.get_mut::<tcp::Socket>(client);
+            if sent < pipeline.len() && socket.can_send() {
+                // Split the first length prefix across two poll-loop turns.
+                let end = if split_and_half_close && sent == 0 {
+                    1
+                } else {
+                    pipeline.len()
+                };
+                assert_eq!(socket.send_slice(&pipeline[sent..end]).unwrap(), end - sent);
+                sent = end;
+                if split_and_half_close && sent == pipeline.len() {
+                    socket.close();
+                }
+            }
+            while socket.can_recv() {
+                socket
+                    .recv(|data| {
+                        received.extend_from_slice(data);
+                        (data.len(), ())
+                    })
+                    .unwrap();
+            }
+            if sent == pipeline.len() {
+                if !socket.may_recv() {
+                    assert!(split_and_half_close, "gateway closed the connection early");
+                    break;
+                }
+                if !split_and_half_close
+                    && received.len() >= expected.len()
+                    && handles
+                        .iter()
+                        .all(|h| sockets.get::<tcp::Socket>(*h).send_queue() == 0)
+                {
+                    break;
+                }
+            }
+            deliver_dns_responses(
+                udp,
+                &handles,
+                &mut conns,
+                &mut sockets,
+                &egress,
+                &mut gateway,
+                &from_relay,
+            );
+            process(&mut conns, &mut sockets, &mut gateway);
+            while let Ok(query) = queries.try_recv() {
+                let answer = dns::error_response(&query.query, dns::DNS_RCODE_NXDOMAIN);
+                forwarded.push(query.query);
+                answers
+                    .send(DnsResponse {
+                        id: query.id,
+                        answer: Some(answer),
+                    })
+                    .unwrap();
+            }
+        }
+
+        assert_eq!(sent, pipeline.len(), "client did not send the pipeline");
+        if split_and_half_close {
+            assert!(
+                !client_sockets.get::<tcp::Socket>(client).may_recv(),
+                "gateway did not close after peer EOF"
+            );
+        }
+        assert_eq!(
+            received, expected,
+            "expected two framed replies on the same connection"
+        );
+        assert_eq!(forwarded, queries_on_wire);
+
+        if !split_and_half_close {
+            let (index, &handle) = handles
+                .iter()
+                .enumerate()
+                .find(|(_, h)| sockets.get::<tcp::Socket>(**h).state() == tcp::State::Established)
+                .unwrap();
+            // An idle connection gets FIN. If the peer does not finish closing,
+            // abort it and re-arm the slot only after egress has sent its RST.
+            for (now, state) in [(1000, tcp::State::FinWait1), (11000, tcp::State::Closed)] {
+                conns[index].deadline = Some(StdInstant::now());
+                process(&mut conns, &mut sockets, &mut gateway);
+                assert_eq!(sockets.get::<tcp::Socket>(handle).state(), state);
+                rearm_dns_tcp_sockets(&handles, &mut conns, &mut sockets);
+                assert_eq!(sockets.get::<tcp::Socket>(handle).state(), state);
+                flush_interface_egress(
+                    &mut server_iface,
+                    &mut server_dev,
+                    &mut sockets,
+                    Instant::from_millis(now),
+                );
+            }
+            rearm_dns_tcp_sockets(&handles, &mut conns, &mut sockets);
+            assert!(sockets.get::<tcp::Socket>(handle).is_listening());
+            assert!(conns[index].deadline.is_none());
+        }
     }
 
     #[test]
@@ -1609,7 +2185,9 @@ mod relay_capacity_tests {
     fn relay_capacity_rejects_unbounded_or_invalid_values() {
         assert_eq!(parse_tcp_relay_capacity("320"), Some(320));
         assert_eq!(parse_tcp_relay_capacity("4096"), Some(4096));
-        for value in ["0", "4097", "-1", "100000000000000000000", "bad"] {
+        assert_eq!(parse_tcp_relay_capacity("200000"), Some(200_000));
+        assert_eq!(parse_tcp_relay_capacity("1048576"), Some(1_048_576));
+        for value in ["0", "1048577", "-1", "100000000000000000000", "bad"] {
             assert_eq!(parse_tcp_relay_capacity(value), None);
         }
     }

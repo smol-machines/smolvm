@@ -288,29 +288,46 @@ pub async fn download_file(
     let file_path = file_path.trim_start_matches('/');
     let guest_path = format!("/{}", file_path);
 
-    let data = with_machine_client_traced(&entry, tid, move |c| {
-        c.use_target(target)?;
-        // Asking for a directory returns its listing rather than an error: a
-        // caller exploring a tree should not have to know in advance which
-        // paths are files, and guessing names costs a request per miss.
-        match c.read_file(&guest_path) {
-            Ok(bytes) => Ok(FilePayload::File(bytes)),
-            Err(e) if is_directory_error(&e.to_string()) => {
-                let entries = c.list_directory(&guest_path)?;
-                Ok(FilePayload::Directory(entries))
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(DOWNLOAD_QUEUE_CHUNKS);
+    let entry_clone = entry.clone();
+    tokio::task::spawn_blocking(move || {
+        // Connect under the per-machine lock and release it at once, as
+        // `with_machine_client_traced` does: the read may be long.
+        let connected = {
+            let entry = entry_clone.lock();
+            entry.manager.connect()
+        };
+        let mut client = match connected {
+            Ok(mut client) => {
+                if let Some(tid) = tid {
+                    client.set_trace_id(tid);
+                }
+                client
             }
-            Err(e) => Err(e),
-        }
-    })
-    .await?;
+            Err(e) => {
+                let _ = first_tx.send(Err(ApiError::from(e)));
+                return;
+            }
+        };
+        relay_file(&mut client, target, &guest_path, first_tx, chunk_tx);
+    });
 
-    match data {
-        FilePayload::File(bytes) => Ok((
-            [(CONTENT_TYPE, "application/octet-stream")],
-            Bytes::from(bytes),
-        )
-            .into_response()),
-        FilePayload::Directory(entries) => {
+    match first_rx
+        .await
+        .map_err(|_| ApiError::internal("file read task ended early"))??
+    {
+        FileStart::File => {
+            let body = futures_util::stream::unfold(chunk_rx, |mut chunks| async move {
+                chunks.recv().await.map(|chunk| (chunk, chunks))
+            });
+            Ok((
+                [(CONTENT_TYPE, "application/octet-stream")],
+                axum::body::Body::from_stream(body),
+            )
+                .into_response())
+        }
+        FileStart::Directory(entries) => {
             let body = serde_json::to_vec(&serde_json::json!({ "entries": entries }))
                 .map_err(|e| ApiError::internal(format!("serialize directory listing: {e}")))?;
             Ok(([(CONTENT_TYPE, "application/json")], Bytes::from(body)).into_response())
@@ -318,10 +335,81 @@ pub async fn download_file(
     }
 }
 
-/// What a path turned out to be: file bytes, or the entries of a directory.
-enum FilePayload {
-    File(Vec<u8>),
+/// Largest piece of a file queued for the response body.
+const DOWNLOAD_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Pieces of a file that may wait for the client: a download holds at most
+/// `DOWNLOAD_QUEUE_CHUNKS * DOWNLOAD_CHUNK_BYTES` (4 MiB) queued, plus the
+/// guest frame being relayed, however large the file. A client that reads
+/// slower than the guest sends pushes back on the guest.
+const DOWNLOAD_QUEUE_CHUNKS: usize = 4;
+
+/// What a downloaded path turned out to be.
+enum FileStart {
+    /// A file, whose bytes follow on the chunk channel.
+    File,
+    /// A directory, with its entries.
     Directory(Vec<smolvm_protocol::DirectoryEntry>),
+}
+
+/// Read `guest_path` on `client` and relay it: what the path is, or the error
+/// that kept it from being read, on `first`; then, for a file, its bytes on
+/// `chunks` as they arrive. An error after the first bytes ends the chunk
+/// stream with that error, which aborts the response. A client that goes away
+/// closes `chunks`, which closes the agent connection, so the read stops at
+/// once even if the guest is stalling it. Call on a blocking thread.
+fn relay_file(
+    client: &mut crate::agent::AgentClient,
+    target: WorkloadTarget,
+    guest_path: &str,
+    first: tokio::sync::oneshot::Sender<Result<FileStart, ApiError>>,
+    chunks: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
+) {
+    let mut first = Some(first);
+    let watcher = client.clone_stream().ok().map(|stream| {
+        let watch = chunks.clone();
+        tokio::runtime::Handle::current().spawn(async move {
+            watch.closed().await;
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        })
+    });
+    let result = client.use_target(target).and_then(|()| {
+        client.read_file_chunks(guest_path, |data| {
+            if let Some(first) = first.take() {
+                first.send(Ok(FileStart::File)).map_err(|_| ())?;
+            }
+            data.chunks(DOWNLOAD_CHUNK_BYTES).try_for_each(|piece| {
+                chunks
+                    .blocking_send(Ok(Bytes::copy_from_slice(piece)))
+                    .map_err(|_| ())
+            })
+        })
+    });
+    if let Some(watcher) = watcher {
+        watcher.abort();
+    }
+    let Err(error) = result else {
+        return;
+    };
+    match first.take() {
+        // Asking for a directory returns its listing rather than an error: a
+        // caller exploring a tree should not have to know in advance which
+        // paths are files, and guessing names costs a request per miss.
+        Some(first) if is_directory_error(&error.to_string()) => {
+            let listing = client
+                .list_directory(guest_path)
+                .map(FileStart::Directory)
+                .map_err(ApiError::from);
+            let _ = first.send(listing);
+        }
+        Some(first) => {
+            let _ = first.send(Err(ApiError::from(error)));
+        }
+        None => {
+            tracing::warn!(path = guest_path, %error, "file download ended early");
+            let _ = chunks.blocking_send(Err(std::io::Error::other(error.to_string())));
+        }
+    }
 }
 
 /// Whether a guest read failed because the path is a directory.

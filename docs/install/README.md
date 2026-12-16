@@ -28,14 +28,15 @@ The `teardown` packet's `references/locations.md` has the full tree, including w
 leaves behind on purpose.
 
 **To install without touching an existing copy**, point `HOME` at a scratch directory;
-`references/layout.md` has the conditions on Linux and macOS and why the directory must stay shallow.
+`references/layout.md` has the conditions on Linux and macOS and when the directory must stay
+shallow.
 
 ## Windows
 
 Download the `windows-x86_64` release, which bundles `krun.dll` and `libkrunfw.dll`, unzip it and
-run `smolvm.exe`. It needs the Windows Hypervisor Platform feature enabled. State cannot be
-relocated on Windows; `references/windows.md` has the three differences that break a Unix-shaped
-script.
+run `smolvm.exe`. It needs the Windows Hypervisor Platform feature enabled. From v1.38.2 to v1.39.0
+`SMOLVM_DATA_DIR` moved its state out of the profile; `references/windows.md` has the three differences that
+break a Unix-shaped script.
 
 ## Packaged installs
 

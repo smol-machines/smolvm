@@ -1,0 +1,7 @@
+# C code built into the static-musl guest agent (libzstd, via zstd-sys) must not
+# use glibc's fortified string functions such as `__memcpy_chk`: musl has none,
+# and a toolchain that fortifies by default (Ubuntu's gcc) would leave them
+# unresolved at link time.
+[env]
+CFLAGS_x86_64_unknown_linux_musl = "-U_FORTIFY_SOURCE"
+CFLAGS_aarch64_unknown_linux_musl = "-U_FORTIFY_SOURCE"

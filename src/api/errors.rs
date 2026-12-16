@@ -24,11 +24,18 @@ pub enum ApiError {
     /// specific, retryable failure (reallocate a different port and retry)
     /// instead of treating it as a generic 500/409.
     PortConflict(String),
+    /// Input was sent to an exec whose command has already ended (409, code
+    /// `EXEC_EXITED`). Distinct from `Conflict` so a client streaming input can
+    /// ignore the routine race with the command's exit.
+    ExecExited(String),
     /// A restored clone could not prove that its inherited machine identity was
     /// replaced. The clone has been torn down, so callers may safely retry.
     CloneIdentityRejuvenationFailed(String),
     /// Bad request - invalid input (400).
     BadRequest(String),
+    /// A well-formed request whose values break a rule, such as a label key
+    /// outside the allowed characters (422), as the cloud API answers it.
+    Unprocessable(String),
     /// The request body is larger than this route accepts (413).
     PayloadTooLarge(String),
     /// Durable refusal: retries of this operation cannot apply the resize.
@@ -49,6 +56,26 @@ pub enum ApiError {
 }
 
 impl ApiError {
+    /// The error's own text, without its kind.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Unauthorized(m)
+            | Self::Forbidden(m)
+            | Self::NotFound(m)
+            | Self::Conflict(m)
+            | Self::PortConflict(m)
+            | Self::ExecExited(m)
+            | Self::CloneIdentityRejuvenationFailed(m)
+            | Self::BadRequest(m)
+            | Self::Unprocessable(m)
+            | Self::PayloadTooLarge(m)
+            | Self::Unavailable(m)
+            | Self::Internal(m) => m,
+            Self::ResizeRejected { message, .. } => message,
+            Self::Timeout => "timed out",
+        }
+    }
+
     /// Convert any displayable error to an internal API error.
     pub fn internal(err: impl Display) -> Self {
         Self::Internal(err.to_string())
@@ -89,12 +116,16 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, "NOT_FOUND", msg),
             ApiError::Conflict(msg) => (StatusCode::CONFLICT, "CONFLICT", msg),
             ApiError::PortConflict(msg) => (StatusCode::CONFLICT, "PORT_IN_USE", msg),
+            ApiError::ExecExited(msg) => (StatusCode::CONFLICT, "EXEC_EXITED", msg),
             ApiError::CloneIdentityRejuvenationFailed(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "CLONE_IDENTITY_REJUVENATION_FAILED",
                 msg,
             ),
             ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", msg),
+            ApiError::Unprocessable(msg) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "UNPROCESSABLE", msg)
+            }
             ApiError::PayloadTooLarge(msg) => {
                 (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", msg)
             }
@@ -257,6 +288,10 @@ mod tests {
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (ApiError::BadRequest("x".into()), StatusCode::BAD_REQUEST),
+            (
+                ApiError::Unprocessable("x".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
             (
                 ApiError::PayloadTooLarge("x".into()),
                 StatusCode::PAYLOAD_TOO_LARGE,

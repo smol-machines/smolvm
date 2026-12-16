@@ -244,6 +244,8 @@ mod tests {
             target: PathBuf::from("/app"),
             read_only: true,
             staged: false,
+            recorded_ownership: false,
+            owner: None,
         };
         let from_parsed = mounts_to_virtiofs_bindings(&[host_mount]);
         let from_record =
@@ -260,12 +262,16 @@ mod tests {
                 target: PathBuf::from("/live"),
                 read_only: false,
                 staged: false,
+                recorded_ownership: false,
+                owner: None,
             },
             HostMount {
                 source: PathBuf::from("/tmp"),
                 target: PathBuf::from("/staged"),
+                recorded_ownership: false,
                 read_only: false,
                 staged: true,
+                owner: None,
             },
         ];
         assert_eq!(
@@ -292,5 +298,7 @@ mod tests {
         assert!(parse_size_bytes("0").is_err());
         assert!(parse_size_bytes("abc").is_err());
         assert!(parse_size_bytes("10X").is_err());
+        assert!(parse_size_bytes("99999999999999T").is_err());
+        assert!(parse_size_bytes("18446744073709551616").is_err());
     }
 }

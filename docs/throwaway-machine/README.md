@@ -78,7 +78,7 @@ The machine persists until deleted, so it does not have the throwaway property.
 Before v1.23.0, to run a workload with no network at all, fetch the image once with the network on,
 then take it away before the run that matters (`references/macos.md`, first choice). The
 `--oci-cache` flag serves the same purpose on a host that runs the same image repeatedly, except on
-macOS from v1.24.0 ([#1819](https://github.com/smol-machines/smolvm/issues/1819)).
+macOS from v1.24.0 to v1.29.0 ([#1819](https://github.com/smol-machines/smolvm/issues/1819), fixed in v1.29.1).
 
 ## Grant egress one host at a time
 
@@ -89,7 +89,10 @@ subdomains without the apex. `--allow-cidr <CIDR>` permits an address range. All
 DNS, and `--outbound-localhost-only` limits egress to `127.0.0.0/8` and `::1`, also implying `--net`.
 In a Smolfile, `[network] allow_host_patterns` takes the exact and wildcard forms and `allow_hosts`
 the `--allow-host` one. There is no per-host deny-list flag, and `--block-private` denies private
-ranges only: a job that needs broad access needs host or fleet controls as well.
+ranges only: a job that needs broad access needs host or fleet controls as well. A name never opens
+the host itself: an `--allow-host` answer in loopback, `0.0.0.0/8` or link-local is dropped, and a
+name with no other answer (such as `localhost`) is refused by `create` and `run` and skipped with a
+warning at `start`, so only `--allow-cidr` or `--outbound-localhost-only` reaches the host's loopback.
 
 From v1.28.1, `--block-private` blocks private, internal and link-local destinations (the LAN,
 cloud metadata, CGNAT, the host's loopback) while the public internet stays open, and implies
@@ -99,8 +102,13 @@ and can be used more than once. In a Smolfile they are `[network] block_private 
 address was reachable with `--net`, blocked with `--block-private`, and reachable again with
 `--allow-private <that address>/32`, while `example.com` stayed reachable throughout.
 
-`--deny-cidr <CIDR>` refuses a range before anything is allowed. `--allow-udp
-<CIDR>[:<PORT>[-<END>]]` admits UDP to a range, on every port or only the ones named, such as
+`--allow-host` and a credential's host do not re-open a private address under `--block-private`: a
+name that resolves into a private range stays unreachable until `--allow-private` covers it.
+`machine create`, `run` and `start` print a warning that names the host, its addresses and the
+`--allow-private` range to add.
+
+`--deny-cidr <CIDR>` refuses a range before anything is allowed, a member of a named network
+included. `--allow-udp <CIDR>[:<PORT>[-<END>]]` admits UDP to a range, on every port or only the ones named, such as
 `--allow-udp 1.1.1.1:123` for NTP or `--allow-udp 192.0.2.0/24:3478-3480` for a TURN relay; write
 an IPv6 range with a prefix or in brackets (`[2001:db8::1]:443`). A machine started with an
 external egress interceptor denies every datagram but DNS, and `--allow-udp` is how it reaches a
@@ -108,7 +116,8 @@ UDP service anyway. A deny CIDR still wins over it, cloud metadata stays blocked
 keeps private ranges closed unless `--allow-private` re-opens them, and DNS on port 53 keeps its own
 path. It implies `--net`, the Smolfile form is `[network] allow_udp`, and `machine update
 --allow-udp` / `--remove-allow-udp` change it, live on a machine started with an allow list, as
-`--allow-cidr` does.
+`--allow-cidr` does. A live removal also stops a connection whose handshake is still in progress:
+the policy in force when the handshake completes decides whether it is dialed.
 
 ```console
 $ smolvm machine run --net --image alpine --allow-host registry.npmjs.org -- \
@@ -145,6 +154,46 @@ minutes of silence. Datagrams up to 1472 bytes pass; larger ones are dropped, si
 does not fragment. TCP and UDP may publish the same host port number. A branch gets fresh host
 ports for its source's UDP forwards and prints them; `--port` on a branch pins TCP ports only.
 
+### Ports that appear on their own (`--auto-ports`)
+
+`--auto-ports` on `machine run` or `machine create` (Smolfile `auto_ports = true`, or
+`machine update --auto-ports` on a stopped machine) publishes every TCP port a process in the
+machine listens on, while it listens, with no `-p`:
+
+```bash
+smolvm machine create --name dev --net --auto-ports
+smolvm machine start --name dev
+smolvm machine exec --name dev -- sh -c 'python3 -m http.server 8000 &'
+curl http://127.0.0.1:8000/        # appears within about a second
+smolvm machine status --name dev   # port 8000 -> 8000: auto
+```
+
+The guest agent checks for listening TCP ports once a second. With `--docker-socket`,
+it also checks when Docker starts a container or reports that one has exited.
+When the set changes, the host publishes guest port `P` at
+`127.0.0.1:P` and `[::1]:P` and closes it when the guest stops listening or the machine stops.
+It reaches the server at the guest's loopback, so a server bound to `127.0.0.1` inside works as
+well as one bound to `0.0.0.0`; one bound to a single other address (a container bridge) does
+not. It works the same on TSI and virtio-net. The rules are predictable rather than clever:
+
+- The host port is the guest port. If something on the host already has it, another machine
+  included, the port is skipped with one warning, and retried on the next change; no other port
+  is chosen. `machine status` and `machine ls --json` (`auto_ports.skipped`) say why.
+- Ports below 1024 are not published automatically (macOS binds them only on the wildcard
+  address); publish those with `-p`. `--auto-ports-exclude PORT` (Smolfile
+  `auto_ports_exclude = [5432]`) leaves a port out, and a guest port already published with `-p`
+  stays with that mapping.
+- Only loopback: auto ports never listen on another host address, and stay off where
+  `SMOLVM_PUBLISH_ADDR` widens published ports.
+- Off by default, and only for machines the local CLI starts: `smolvm serve` and the SDK runtime
+  start a machine without them, and a branch does not inherit them while it runs.
+
+Every server in the guest's own network namespace is seen: dev servers, image workloads (their
+container shares the guest's network), and `docker run -p` inside the machine, whose userland
+proxy listens there. A server in a network namespace of its own is not, and neither is a port
+Docker publishes only with iptables (`"userland-proxy": false`). The guest agent must be from a
+release with auto ports; an older one reports nothing.
+
 ## Mounts are authority
 
 A mount deliberately exposes a host directory to guest code, as the
@@ -172,10 +221,9 @@ and `references/traps.md` carry the measurements and what each host does.
 
 ## Platforms
 
-The offline shape this packet is built on works on macOS from v1.20.2 through v1.23.7. From v1.24.0
-(measured through v1.29.0) no `--oci-cache` run boots on macOS
-([#1819](https://github.com/smol-machines/smolvm/issues/1819)), so it is unavailable there again,
-as `SKILL.md` says; before v1.20.2 `references/macos.md` gives a route that does and says what it
-costs. On Windows
+The offline shape this packet is built on works on macOS from v1.20.2 through v1.23.7 and again
+from v1.29.1. From v1.24.0 to v1.29.0 no `--oci-cache` run boots on macOS
+([#1819](https://github.com/smol-machines/smolvm/issues/1819)); before v1.20.2 `references/macos.md`
+gives a route that does and says what it costs. On Windows
 the bake never completes, so the offline shape is unavailable there for a different reason:
 `references/windows.md`.

@@ -366,9 +366,14 @@ pub fn volume_bind_source(tag: &str) -> PathBuf {
 /// Add each prepared mount to a container spec as a bind of its
 /// [`volume_bind_source`]. crun applies the spec's mounts in order, so a mount
 /// goes ahead of those nested below it (see [`mounts_parents_first`]).
+///
+/// A host directory is bound through [`crate::mount_owner::bind_source`], so a
+/// container whose workload is not root sees it owned by the workload's user,
+/// also when the container's own process is the keep-alive init (root).
 pub fn add_volume_bind_mounts(spec: &mut OciSpec, mounts: &[(String, String, bool)]) {
+    let (uid, gid) = spec.workload_user();
     for (tag, container_path, read_only) in mounts_parents_first(mounts) {
-        let source = volume_bind_source(tag);
+        let source = crate::mount_owner::bind_source(&volume_bind_source(tag), uid, gid);
         spec.add_bind_mount(&source.to_string_lossy(), container_path, *read_only);
     }
     // Directories attached while the machine runs reach every container,
@@ -378,8 +383,24 @@ pub fn add_volume_bind_mounts(spec: &mut OciSpec, mounts: &[(String, String, boo
         .map(|(_, target, _)| target.as_str())
         .collect();
     for (source, target, read_only) in crate::attach::container_binds(&targets) {
+        let source = crate::mount_owner::bind_source(&source, uid, gid);
         spec.add_bind_mount(&source.to_string_lossy(), &target, read_only);
     }
+}
+
+/// Mount the boot virtiofs share `tag` at its staging path (once) and return
+/// that path, for callers that bind a file or subdirectory of it themselves.
+#[cfg(target_os = "linux")]
+pub fn mount_share(tag: &str) -> Result<PathBuf> {
+    validate_storage_id(tag, "mount tag")?;
+    let mount_point = Path::new(paths::VIRTIOFS_MOUNT_ROOT).join(tag);
+    std::fs::create_dir_all(&mount_point)?;
+    if !is_mountpoint(&mount_point) {
+        mount_virtiofs(tag, &mount_point).map_err(|e| {
+            StorageError::new(format!("failed to mount virtiofs share '{tag}': {e}"))
+        })?;
+    }
+    Ok(mount_point)
 }
 
 /// Mount a virtiofs device with one policy for every host-backed filesystem:
@@ -548,8 +569,45 @@ pub fn staged_boot_mount_requested() -> bool {
     })
 }
 
+/// Set when a named volume the host attached could not be mounted.
+static VOLUME_DISKS_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a named volume could not be mounted. The machine does not start
+/// without it: a workload would write what it meant for the volume into the
+/// machine's own disk, and lose it with the machine.
+pub fn volume_disks_failed() -> bool {
+    VOLUME_DISKS_FAILED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The devices of the named volumes the host attached.
+pub(crate) fn volume_disk_devices() -> Vec<String> {
+    std::env::var(guest_env::VOLUME_DISKS)
+        .ok()
+        .and_then(|value| parse_volume_disks_env(&value))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|volume| volume.device)
+        .collect()
+}
+
 pub fn boot_volume_mounts_failed() -> bool {
     BOOT_VOLUME_MOUNTS_FAILED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// A guest path in one spelling: no empty or `.` segments and no trailing
+/// slash, as /proc/mounts and every path comparison expect. A `..` segment is
+/// kept, for the mount's own validation to refuse.
+fn plain_guest_path(path: &str) -> String {
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    if path.starts_with('/') {
+        format!("/{}", segments.join("/"))
+    } else {
+        segments.join("/")
+    }
 }
 
 /// Initialize volume mounts at boot by reading SMOLVM_MOUNT_* env vars.
@@ -601,7 +659,10 @@ pub fn init_volume_mounts() -> &'static [(String, String, bool)] {
                 continue;
             }
             let tag = parts[0].to_string();
-            let guest_path = parts[1].to_string();
+            // A machine saved before the host cleaned its guest paths can
+            // still say `/home/me/.config/`; every path the agent compares
+            // is in one spelling from here on.
+            let guest_path = plain_guest_path(parts[1]);
             let read_only = parts[2] == "ro";
 
             info!(tag = %tag, guest_path = %guest_path, read_only, staged, "boot volume mount");
@@ -626,11 +687,26 @@ pub fn init_volume_mounts() -> &'static [(String, String, bool)] {
             mounts.push(cache);
         }
         for volume in mount_disk_volumes() {
-            if mounts.iter().any(|(_, target, _)| target == &volume.1) {
+            if mounts
+                .iter()
+                .any(|(_, target, _)| Path::new(target) == Path::new(&volume.1))
+            {
                 warn!(target = %volume.1, "disk volume shadowed by a mount at the same path");
                 continue;
             }
             mounts.push(volume);
+        }
+        // Named volumes: disks the host attached, each mounted at its path.
+        // One that cannot be mounted fails the machine's mounts as a host
+        // directory that cannot be mounted does: a workload must not write
+        // what it meant for a volume into the machine's own disk.
+        match mount_volume_disks() {
+            Ok(volumes) => mounts.extend(volumes),
+            Err(error) => {
+                VOLUME_DISKS_FAILED.store(true, std::sync::atomic::Ordering::Release);
+                tracing::error!(error = %error, "a volume could not be mounted");
+                return mounts;
+            }
         }
 
         // Mount using existing logic with empty rootfs prefix so bind mounts
@@ -644,6 +720,235 @@ pub fn init_volume_mounts() -> &'static [(String, String, bool)] {
 
         mounts
     })
+}
+
+/// The staging tag a named volume's filesystem is mounted under, followed by
+/// its place among the machine's volumes.
+const VOLUME_DISK_TAG_PREFIX: &str = "smolvm_volume";
+
+/// The named volumes the host attached, from `SMOLVM_VOLUME_DISKS`: each a
+/// virtio disk, the guest path it is mounted at and whether it is read-only.
+/// `None` when the value is not one the host writes.
+fn parse_volume_disks_env(value: &str) -> Option<Vec<VolumeDisk>> {
+    value
+        .split(',')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let mut fields = entry.split(':');
+            let (device, target) = (fields.next()?, fields.next()?);
+            let (mut read_only, mut format) = (false, None);
+            for option in fields {
+                match option {
+                    "ro" if !read_only => read_only = true,
+                    "mkfs=xfs" if format.is_none() => format = Some("xfs"),
+                    "mkfs=ext4" if format.is_none() => format = Some("ext4"),
+                    _ => return None,
+                }
+            }
+            let letter = device.strip_prefix("/dev/vd")?;
+            let known = letter.len() == 1 && letter.bytes().all(|b| b.is_ascii_lowercase());
+            let plain = target.starts_with('/')
+                && target.len() > 1
+                && !target.split('/').any(|part| part == "." || part == "..");
+            // A volume mounted read-only is never given a filesystem.
+            (known && plain && !(read_only && format.is_some())).then(|| VolumeDisk {
+                device: device.to_string(),
+                target: target.to_string(),
+                read_only,
+                format,
+            })
+        })
+        .collect()
+}
+
+/// One named volume the host attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VolumeDisk {
+    /// The virtio disk it arrived as.
+    device: String,
+    /// Where it is mounted.
+    target: String,
+    /// Mounted read-only.
+    read_only: bool,
+    /// The filesystem to give it if it is blank. `None` when the host has
+    /// seen to that, or it is read-only.
+    format: Option<&'static str>,
+}
+
+/// How much of a disk's start is read to call it blank.
+const BLANK_PROBE: usize = 4 << 20;
+
+/// Whether a disk is blank: every byte of its first 4 MiB is zero. Every
+/// filesystem, partition table and volume manager this guest could meet
+/// writes something there, so a disk that passes holds none of them. A disk
+/// that cannot be read is not blank.
+#[cfg(target_os = "linux")]
+fn starts_blank(device: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(device)?;
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut left = BLANK_PROBE;
+    while left > 0 {
+        let want = buffer.len().min(left);
+        file.read_exact(&mut buffer[..want])?;
+        if buffer[..want].iter().any(|byte| *byte != 0) {
+            return Ok(false);
+        }
+        left -= want;
+    }
+    Ok(true)
+}
+
+/// Give a blank volume its filesystem. Called only for a disk
+/// [`starts_blank`] has passed.
+#[cfg(target_os = "linux")]
+fn format_volume_disk(device: &str, fstype: &str) -> std::io::Result<()> {
+    let (mkfs, args): (&str, &[&str]) = match fstype {
+        "xfs" => ("mkfs.xfs", &["-q", "-f", "-K"]),
+        _ => (
+            "mkfs.ext4",
+            &[
+                "-q",
+                "-F",
+                "-E",
+                "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
+            ],
+        ),
+    };
+    // Said on the console every few seconds while it runs: the host takes a
+    // console that grows for a boot that is getting on, and a quiet one for
+    // thirty seconds for a boot that is stuck. A blank volume in a bucket
+    // took longer than that to be given ext4, with nothing said, and the
+    // machine's first start was given up on while the format was still going.
+    let mut command = Command::new(mkfs);
+    command.args(args).arg(device);
+    let started = std::time::Instant::now();
+    let mut ticks = 0_u32;
+    let made = command_output_with_progress(&mut command, || {
+        ticks += 1;
+        if ticks.is_multiple_of(5) {
+            crate::boot_log(
+                "INFO",
+                &format!(
+                    "volume {device}: making its {fstype} filesystem, {} s so far",
+                    started.elapsed().as_secs()
+                ),
+            );
+        }
+    })?;
+    if made.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "{mkfs} on {device}: {}",
+            String::from_utf8_lossy(&made.stderr).trim()
+        )))
+    }
+}
+
+/// Mount each named volume at a staging path, as the filesystem it holds, and
+/// return its boot mount. A volume that holds no filesystem is given one only
+/// when the host asked for that (it could not reach the disk to do it
+/// itself) and the disk is blank; any other disk without one, and one that
+/// will not mount, is an error and is left as it is.
+#[cfg(target_os = "linux")]
+fn mount_volume_disks() -> std::io::Result<Vec<(String, String, bool)>> {
+    let Ok(value) = std::env::var(guest_env::VOLUME_DISKS) else {
+        return Ok(Vec::new());
+    };
+    let volumes = parse_volume_disks_env(&value).ok_or_else(|| {
+        std::io::Error::other(format!(
+            "{} is not understood: {value}",
+            guest_env::VOLUME_DISKS
+        ))
+    })?;
+    let mut mounts = Vec::new();
+    for (index, volume) in volumes.into_iter().enumerate() {
+        let VolumeDisk {
+            device,
+            target,
+            read_only,
+            format,
+        } = volume;
+        let tag = format!("{VOLUME_DISK_TAG_PREFIX}{index}");
+        let staging = Path::new(paths::VIRTIOFS_MOUNT_ROOT).join(&tag);
+        if !is_mountpoint(&staging) {
+            std::fs::create_dir_all(&staging)?;
+            let path = std::ffi::CString::new(device.as_bytes())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            if !Path::new(&device).exists() {
+                // virtio-blk is major 253, sixteen minors per disk.
+                let disk = u32::from(device.as_bytes()[device.len() - 1] - b'a');
+                // SAFETY: a block device node for a disk the host attached.
+                unsafe {
+                    libc::mknod(
+                        path.as_ptr(),
+                        libc::S_IFBLK | 0o660,
+                        libc::makedev(253, disk * 16),
+                    );
+                }
+            }
+            let holds = |device: &str| -> std::io::Result<Option<&'static str>> {
+                Ok(if crate::holds_xfs(device)? {
+                    Some("xfs")
+                } else if has_ext_superblock(Path::new(device))? {
+                    Some("ext4")
+                } else {
+                    None
+                })
+            };
+            let fstype = match (holds(&device)?, format) {
+                (Some(fstype), _) => fstype,
+                (None, Some(fstype)) if starts_blank(Path::new(&device))? => {
+                    info!(device = %device, guest_path = %target, fstype, "volume is blank, making its filesystem");
+                    format_volume_disk(&device, fstype)?;
+                    holds(&device)?.ok_or_else(|| {
+                        std::io::Error::other(format!(
+                            "the volume at {target} ({device}) holds no filesystem after {fstype} was made on it"
+                        ))
+                    })?
+                }
+                _ => {
+                    return Err(std::io::Error::other(format!(
+                        "the volume at {target} ({device}) holds something that is not a filesystem this machine can mount; it was left as it is"
+                    )))
+                }
+            };
+            let to_c = |text: &[u8]| {
+                std::ffi::CString::new(text)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+            };
+            let (mount_point, fstype_c) = (
+                to_c(staging.as_os_str().as_encoded_bytes())?,
+                to_c(fstype.as_bytes())?,
+            );
+            let flags = libc::MS_NOATIME | if read_only { libc::MS_RDONLY } else { 0 };
+            // SAFETY: valid NUL-terminated strings, and no mount data.
+            let rc = unsafe {
+                libc::mount(
+                    path.as_ptr(),
+                    mount_point.as_ptr(),
+                    fstype_c.as_ptr(),
+                    flags,
+                    std::ptr::null(),
+                )
+            };
+            if rc != 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(std::io::Error::other(format!(
+                    "the volume at {target} ({device}, {fstype}) did not mount: {error}"
+                )));
+            }
+            info!(device = %device, guest_path = %target, fstype, read_only, "volume mounted");
+        }
+        mounts.push((tag, target, read_only));
+    }
+    Ok(mounts)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_volume_disks() -> std::io::Result<Vec<(String, String, bool)>> {
+    Ok(Vec::new())
 }
 
 /// The staging tag the cache disk's filesystem is mounted under, beside the
@@ -1052,6 +1357,9 @@ pub fn repair_boot_volume_mounts() -> Result<()> {
         if is_mountpoint(&staging) {
             detach_mount(&staging);
         }
+        // Clones of the stale mount are as dead as it is; the next container
+        // gets one of the fresh mount.
+        crate::mount_owner::forget(&staging);
         setup_volume_mounts("/", std::slice::from_ref(mount))?;
         if !is_mountpoint(Path::new(target)) {
             return Err(StorageError::new(format!(
@@ -1091,6 +1399,9 @@ fn claims_workspace(target: &str) -> bool {
 /// the namespace and is listed in /proc/self/mountinfo, but no longer resolves by
 /// path, so the user sees an empty directory instead of their files.
 pub fn add_workspace_fallback(spec: &mut OciSpec, mounts: &[(String, String, bool)]) {
+    if crate::paths::workspace_disabled() {
+        return;
+    }
     let workspace_src = Path::new(STORAGE_ROOT).join(WORKSPACE_DIR);
     if !workspace_src.exists() {
         return;
@@ -1187,6 +1498,21 @@ const OPAQUE_XATTR_MARKER: &str = "opaque-xattr";
 /// wrong fails silently (stale lower content shows through), so the producer
 /// declares it rather than the consumer guessing.
 /// `,userxattr` when the packed layers need it, for the mount(8) fallback.
+/// How a container overlay treats a renamed image directory, as a mount
+/// option suffix. With redirects on, renaming a directory that comes from the
+/// image records only a redirect in the upper directory, and a commit, which
+/// tars that directory, loses every file in it. `redirect_dir=follow` makes
+/// such a rename fail with EXDEV, so `mv` copies, as under Docker, while still
+/// honoring redirects an earlier mount recorded. Linux refuses any redirect
+/// mode but `nofollow` beside `userxattr`, so those mounts keep `userxattr`.
+fn redirect_mount_suffix() -> &'static str {
+    if packed_layers_use_userxattr() {
+        userxattr_mount_suffix()
+    } else {
+        ",redirect_dir=follow"
+    }
+}
+
 fn userxattr_mount_suffix() -> &'static str {
     if packed_layers_use_userxattr() {
         ",userxattr"
@@ -1569,20 +1895,42 @@ pub(crate) fn archive_scratch_dir() -> PathBuf {
 /// last, so the image-info and overlay paths share one flatten within a start.
 fn ensure_archive_flattened_with_progress<F>(
     packed_dir: &Path,
-    mut progress: F,
+    progress: F,
 ) -> Result<Option<PathBuf>>
 where
     F: FnMut(&str, u64),
 {
-    let archive = packed_dir.join(ARCHIVE_FILE_NAME);
-    if !archive.exists() {
-        return Ok(None);
-    }
     let key = packed_dir
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("archive");
     let out_base = Path::new(STORAGE_ROOT).join("image-archives").join(key);
+    ensure_archive_flattened_at(
+        packed_dir,
+        out_base,
+        progress,
+        flatten_archive_with_progress,
+    )
+}
+
+mod archive_lock;
+
+fn ensure_archive_flattened_at<F, G>(
+    packed_dir: &Path,
+    out_base: PathBuf,
+    mut progress: F,
+    flatten: G,
+) -> Result<Option<PathBuf>>
+where
+    F: FnMut(&str, u64),
+    G: FnOnce(&Path, &Path, &mut F) -> Result<Option<Vec<u8>>>,
+{
+    let preparation = archive_lock::for_image(&out_base);
+    let _preparing = preparation.lock();
+    let archive = packed_dir.join(ARCHIVE_FILE_NAME);
+    if !archive.exists() {
+        return Ok(None);
+    }
     let marker = out_base.join(ARCHIVE_EXTRACTED_MARKER);
     let signature = archive_signature(&archive)?;
     if std::fs::read_to_string(&marker).ok().as_deref() == Some(signature.as_str()) {
@@ -1595,7 +1943,7 @@ where
     std::fs::create_dir_all(&rootfs)?;
     info!(archive = %archive.display(), rootfs = %rootfs.display(), "flattening local image archive");
     progress("flattening local image archive", 0);
-    let oci_config = flatten_archive_with_progress(&archive, &rootfs, &mut progress)?;
+    let oci_config = flatten(&archive, &rootfs, &mut progress)?;
     // Recover the image config before writing the marker, so a later reuse can
     // rely on config.json being present. A docker/podman `save` always carries
     // one.
@@ -3311,6 +3659,7 @@ where
                 .join(sanitize_image_name(cache_image) + ".json");
             let _ = std::fs::remove_file(&manifest_path);
             let _ = std::fs::remove_file(image_size_cache_path(root, cache_image));
+            let _ = std::fs::remove_file(image_ref_path(root, cache_image));
         }
     }
 
@@ -3361,11 +3710,7 @@ where
 
     let mut total_layers = layers.len();
 
-    // Save manifest
-    let manifest_path = root
-        .join(MANIFESTS_DIR)
-        .join(sanitize_image_name(cache_image) + ".json");
-    std::fs::write(&manifest_path, &manifest)?;
+    save_image_manifest(root, cache_image, &manifest)?;
 
     // Extract layers with progress updates.
     //
@@ -3465,7 +3810,7 @@ where
                 .filter_map(|l| l["digest"].as_str().map(String::from))
                 .collect();
             total_layers = layers.len();
-            std::fs::write(&manifest_path, &manifest)?;
+            save_image_manifest(root, cache_image, &manifest)?;
             pending.clear();
             seen_dirs.clear();
             for (i, layer_digest) in layers.iter().enumerate() {
@@ -3695,16 +4040,20 @@ fn query_packed_image(
 
 /// Query if an image exists locally.
 pub fn query_image(image: &str) -> Result<Option<ImageInfo>> {
+    query_image_in(Path::new(STORAGE_ROOT), image)
+}
+
+/// [`query_image`] against the image store at `root`.
+fn query_image_in(root: &Path, image: &str) -> Result<Option<ImageInfo>> {
     let image = normalize_image_ref(image);
     let image = image.as_str();
 
     // Query must not unpack an image: it has a short, single-response RPC
     // deadline. Unprepared local images go through the streaming pull path.
     if let Some(packed_dir) = get_packed_layers_dir() {
-        return query_packed_image(image, packed_dir, Path::new(STORAGE_ROOT));
+        return query_packed_image(image, packed_dir, root);
     }
 
-    let root = Path::new(STORAGE_ROOT);
     let manifest_path = root
         .join(MANIFESTS_DIR)
         .join(sanitize_image_name(image) + ".json");
@@ -3765,6 +4114,7 @@ pub fn query_image(image: &str) -> Result<Option<ImageInfo>> {
             warn!(layer = %layer_id, image = %image, "cached image has a missing or unverified layer, cleaning up and will re-pull");
             let _ = std::fs::remove_file(&manifest_path);
             let _ = std::fs::remove_file(image_size_cache_path(root, image));
+            let _ = std::fs::remove_file(image_ref_path(root, image));
             return Ok(None);
         }
     }
@@ -3810,7 +4160,11 @@ pub fn query_image(image: &str) -> Result<Option<ImageInfo>> {
 
 /// List all cached images.
 pub fn list_images() -> Result<Vec<ImageInfo>> {
-    let root = Path::new(STORAGE_ROOT);
+    list_images_in(Path::new(STORAGE_ROOT))
+}
+
+/// [`list_images`] of the image store at `root`.
+fn list_images_in(root: &Path) -> Result<Vec<ImageInfo>> {
     let manifests_dir = root.join(MANIFESTS_DIR);
 
     if !manifests_dir.exists() {
@@ -3824,14 +4178,13 @@ pub fn list_images() -> Result<Vec<ImageInfo>> {
         let path = entry.path();
 
         if path.extension().map(|e| e == "json").unwrap_or(false) {
-            // Extract image name from filename
             let name = path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .map(unsanitize_image_name)
+                .map(|stem| cached_image_ref(root, stem))
                 .unwrap_or_default();
 
-            if let Ok(Some(info)) = query_image(&name) {
+            if let Ok(Some(info)) = query_image_in(root, &name) {
                 images.push(info);
             }
         }
@@ -4025,52 +4378,147 @@ const LEGACY_WORKLOAD_TMP_DIR: &str = "tmp";
 /// overlay's. Also removes the on-disk directory that backed /tmp through a bind
 /// mount before (`overlay_root/tmp`). Best effort: a /tmp that cannot be reset
 /// is still usable, so this never fails the boot.
-fn reset_workload_tmp(overlay_root: &Path, upper_path: &Path) {
+/// Where a boot moves the previous /tmp before deleting it in the background:
+/// beside the upper layer, on the same filesystem (so the move is one rename),
+/// outside the overlay (so nothing in it is visible to the workload or to an
+/// export of the upper layer).
+const TMP_TRASH_DIR: &str = ".tmp-trash";
+
+/// Give the workload an empty /tmp in the upper layer for this boot, as a tmpfs
+/// gave it: the previous one is moved to [`TMP_TRASH_DIR`] in one rename and
+/// deleted on a background thread, so a /tmp a build filled with gigabytes
+/// costs the boot nothing, and the fresh directory is sticky, world-writable
+/// and marked opaque so the image's own /tmp stays hidden. Returns whether the
+/// upper layer's /tmp is fit to serve as the workload's /tmp; when it is not
+/// (it could not be cleared or created, or could not be made opaque), the
+/// marker [`crate::oci::TMP_KEEP_TMPFS_MARKER`] is left in the overlay root and
+/// the bundle keeps its tmpfs /tmp instead, so a boot never shows the image's
+/// /tmp or a previous boot's files.
+fn reset_workload_tmp(overlay_root: &Path, upper_path: &Path) -> bool {
+    reset_workload_tmp_with(overlay_root, upper_path, mark_opaque)
+}
+
+/// [`reset_workload_tmp`] with the opaque marking supplied, for tests.
+fn reset_workload_tmp_with(
+    overlay_root: &Path,
+    upper_path: &Path,
+    mark_opaque: impl Fn(&Path) -> bool,
+) -> bool {
+    let ready = prepare_workload_tmp(overlay_root, upper_path, &mark_opaque);
+    let marker = overlay_root.join(crate::oci::TMP_KEEP_TMPFS_MARKER);
+    if ready {
+        if let Err(e) = std::fs::remove_file(&marker) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(path = %marker.display(), error = %e, "could not remove the keep-tmpfs marker");
+            }
+        }
+    } else {
+        warn!(overlay = %overlay_root.display(), "the workload keeps a tmpfs /tmp this boot");
+        if let Err(e) = std::fs::write(&marker, b"") {
+            warn!(path = %marker.display(), error = %e, "could not write the keep-tmpfs marker");
+        }
+    }
+    sweep_tmp_trash(overlay_root);
+    ready
+}
+
+fn prepare_workload_tmp(
+    overlay_root: &Path,
+    upper_path: &Path,
+    mark_opaque: &dyn Fn(&Path) -> bool,
+) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
+    let trash = overlay_root.join(TMP_TRASH_DIR);
+    let unique = |what: &str| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        trash.join(format!("{what}-{now}-{}", std::process::id()))
+    };
+    if let Err(e) = std::fs::create_dir_all(&trash) {
+        warn!(path = %trash.display(), error = %e, "could not create the /tmp trash directory");
+    }
+    // The directory that backed /tmp through a bind mount before: gone like a
+    // previous boot's /tmp.
     let legacy = overlay_root.join(LEGACY_WORKLOAD_TMP_DIR);
-    if let Err(e) = std::fs::remove_dir_all(&legacy) {
-        if e.kind() != std::io::ErrorKind::NotFound {
+    if legacy.symlink_metadata().is_ok() && std::fs::rename(&legacy, unique("legacy")).is_err() {
+        if let Err(e) = std::fs::remove_dir_all(&legacy) {
             warn!(path = %legacy.display(), error = %e, "could not remove the old workload /tmp directory");
         }
     }
     let dir = upper_path.join("tmp");
     match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() => {
-            if let Err(e) = std::fs::remove_dir_all(&dir) {
-                warn!(path = %dir.display(), error = %e, "could not clear workload /tmp");
-                return;
-            }
-        }
-        // a whiteout or a file where /tmp should be: replaced like the directory
-        Ok(_) => {
-            if let Err(e) = std::fs::remove_file(&dir) {
-                warn!(path = %dir.display(), error = %e, "could not clear workload /tmp");
-                return;
+        // a directory, a whiteout or a file where /tmp should be: moved aside
+        Ok(m) => {
+            if std::fs::rename(&dir, unique("tmp")).is_err() {
+                let removed = if m.is_dir() {
+                    std::fs::remove_dir_all(&dir)
+                } else {
+                    std::fs::remove_file(&dir)
+                };
+                if let Err(e) = removed {
+                    warn!(path = %dir.display(), error = %e, "could not clear workload /tmp");
+                    return false;
+                }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             warn!(path = %dir.display(), error = %e, "could not read workload /tmp");
-            return;
+            return false;
         }
     }
     if let Err(e) = std::fs::create_dir_all(&dir) {
         warn!(path = %dir.display(), error = %e, "could not create workload /tmp");
-        return;
+        return false;
     }
     // Set after creation: the process umask would drop the sticky and
     // world-writable bits from create_dir's mode.
     if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)) {
         warn!(path = %dir.display(), error = %e, "could not make workload /tmp world-writable");
+        return false;
     }
-    mark_opaque(&dir);
+    mark_opaque(&dir)
+}
+
+/// Delete everything a boot moved into [`TMP_TRASH_DIR`], this boot's and any
+/// earlier boot's that did not finish, on a background thread.
+fn sweep_tmp_trash(overlay_root: &Path) {
+    let trash = overlay_root.join(TMP_TRASH_DIR);
+    let Ok(entries) = std::fs::read_dir(&trash) else {
+        return;
+    };
+    let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    if paths.is_empty() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("tmp-trash".into())
+        .spawn(move || {
+            for path in paths {
+                let removed = if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                if let Err(e) = removed {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warn!(path = %path.display(), error = %e, "could not delete a previous /tmp");
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        warn!(error = %e, "could not start the /tmp trash sweep; a later boot retries");
+    }
 }
 
 /// Mark an upper-layer directory opaque, in the xattr namespace the overlay is
-/// mounted with (see [`packed_layers_use_userxattr`]). Best effort: unmarked,
-/// the lower layers' entries show through.
+/// mounted with (see [`packed_layers_use_userxattr`]), so the lower layers'
+/// entries at that path stay hidden. Returns whether it could.
 #[cfg(target_os = "linux")]
-fn mark_opaque(dir: &Path) {
+fn mark_opaque(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let name = if packed_layers_use_userxattr() {
         c"user.overlay.opaque"
@@ -4078,7 +4526,7 @@ fn mark_opaque(dir: &Path) {
         c"trusted.overlay.opaque"
     };
     let Ok(c_path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-        return;
+        return false;
     };
     // SAFETY: path and name are NUL-terminated; the value is a valid 1-byte buffer.
     let rc = unsafe {
@@ -4092,11 +4540,15 @@ fn mark_opaque(dir: &Path) {
     };
     if rc != 0 {
         warn!(path = %dir.display(), error = %std::io::Error::last_os_error(), "could not mark workload /tmp opaque");
+        return false;
     }
+    true
 }
 
 #[cfg(not(target_os = "linux"))]
-fn mark_opaque(_dir: &Path) {}
+fn mark_opaque(_dir: &Path) -> bool {
+    false
+}
 
 /// Reject lower layers that cannot produce the image's filesystem.
 ///
@@ -4146,7 +4598,12 @@ fn verify_layers(lowerdirs: &[String]) -> Result<()> {
     Ok(())
 }
 
+// File APIs may reopen an overlay without its original ContainerStart request.
+// Keep its filesystem lifetime with the overlay, outside the writable layer.
+const CONTAINER_FILESYSTEM_MARKER: &str = "container-filesystem";
+
 struct OverlaySetup {
+    keep_tmp: bool,
     overlay_root: PathBuf,
     upper_path: PathBuf,
     work_path: PathBuf,
@@ -4159,12 +4616,19 @@ impl OverlaySetup {
     fn new(workload_id: &str) -> Result<Self> {
         let overlay_root = overlay_root_for_workload(workload_id)?;
         Ok(Self {
+            keep_tmp: overlay_root.join(CONTAINER_FILESYSTEM_MARKER).is_file(),
             upper_path: overlay_root.join("upper"),
             work_path: overlay_root.join("work"),
             merged_path: overlay_root.join("merged"),
             overlay_root,
             workload_id: workload_id.to_string(),
         })
+    }
+
+    fn prepare_tmp(&self) {
+        if !self.keep_tmp {
+            let _ = reset_workload_tmp(&self.overlay_root, &self.upper_path);
+        }
     }
 
     /// Prepare overlay directories, cleaning up any previous state.
@@ -4190,7 +4654,7 @@ impl OverlaySetup {
 
     /// Set up the upper layer with DNS resolution and /dev directory.
     fn setup_upper_layer(&self, lowerdirs: &[String]) -> Result<()> {
-        reset_workload_tmp(&self.overlay_root, &self.upper_path);
+        self.prepare_tmp();
         // Set up DNS resolution BEFORE mounting. Image-backed workloads read
         // `/etc/resolv.conf` from the overlay upper layer, so this file must
         // match the active networking mode rather than always hardcoding
@@ -4378,6 +4842,10 @@ impl OverlaySetup {
     /// remounts it preserving the upper layer (which contains previous changes).
     /// If the overlay does not exist at all, creates it fresh.
     fn execute_or_remount(self, lowerdirs: Vec<String>) -> Result<OverlayInfo> {
+        // Requests run on their own threads, and two remounts of one overlay
+        // clear the work directory under each other's mount.
+        static PREPARE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _prepare = PREPARE.lock().unwrap_or_else(|e| e.into_inner());
         let mut restored_fork = false;
         // Already mounted — reuse it only if it actually answers lookups.
         if self.merged_path.exists() && is_mountpoint(&self.merged_path) {
@@ -4416,7 +4884,7 @@ impl OverlaySetup {
             // A boot starts with an empty /tmp, as it did on the tmpfs; a fork
             // clone keeps the golden's, like the rest of its state.
             if !restored_fork {
-                reset_workload_tmp(&self.overlay_root, &self.upper_path);
+                self.prepare_tmp();
             }
             refresh_overlay_resolver(&self.upper_path)?;
 
@@ -4621,6 +5089,10 @@ fn open_overlay_etc_file(
 }
 
 fn overlay_resolv_conf_contents() -> String {
+    // A machine branched from a base moved to its own network's resolver.
+    if let Some((dns_server, options)) = crate::network::moved_resolver() {
+        return smolvm_protocol::resolv::render(&[dns_server], &options);
+    }
     // Resolver options (`--dns-option`) ride on every file.
     let options = crate::resolv_options();
 
@@ -5023,6 +5495,7 @@ pub fn run_command(
     env: &[(String, String)],
     workdir: Option<&str>,
     user: Option<&str>,
+    workload_user: Option<&str>,
     mounts: &[(String, String, bool)],
     timeout_ms: Option<u64>,
     persistent_overlay_id: Option<&str>,
@@ -5056,34 +5529,85 @@ pub fn run_command(
         let identity = crate::oci::resolve_process_identity(Path::new(&prepared.rootfs_path), user)
             .map_err(StorageError::new)?;
 
+        // The keep-alive is PID 1 and runs as root like the main keep-alive
+        // (`crate::KEEPALIVE_USER`); the command itself runs as `identity`.
+        let keepalive_identity = crate::oci::resolve_process_identity(
+            Path::new(&prepared.rootfs_path),
+            Some(crate::KEEPALIVE_USER),
+        )
+        .map_err(StorageError::new)?;
+
         // Build an OCI spec for `cmd` sharing this overlay's rootfs, virtiofs
         // mounts, workspace/storage fallbacks, and the same injections. Used for
         // both the one-shot exec spec and the keep-alive spec so a container the
-        // execs join has the identical mount view as the exec itself.
-        let build_spec = |cmd: &[String], spec_env: &[(String, String)]| {
-            let mut spec = OciSpec::new(cmd, spec_env, workdir_str, false, &identity, unprivileged);
-            spec.add_vm_devices_if_available();
-            add_volume_bind_mounts(&mut spec, mounts);
-            add_workspace_fallback(&mut spec, mounts);
-            add_storage_fallback(&mut spec, mounts, unprivileged);
-            // Forward SSH agent + published sockets + forkpoint if enabled at boot.
-            crate::ssh_agent::inject_into_container(&mut spec);
-            crate::publish_socket::inject_into_container(&mut spec);
-            crate::forkpoint::inject_into_container(&mut spec);
-            crate::cuda::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
-            crate::vulkan::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
-            crate::credentials::inject_into_container(
-                &mut spec,
-                Path::new(&prepared.rootfs_path),
-                mounts,
-            );
-            spec
+        // execs join has the identical mount view as the exec itself. The spec
+        // runs as `process_identity` and records `identity` as the workload's.
+        let build_spec =
+            |cmd: &[String],
+             spec_env: &[(String, String)],
+             process_identity: &crate::oci::ProcessIdentity,
+             workload_identity: &crate::oci::ProcessIdentity| {
+                let mut spec = OciSpec::new(
+                    cmd,
+                    spec_env,
+                    workdir_str,
+                    false,
+                    process_identity,
+                    unprivileged,
+                );
+                spec.set_workload_user(workload_identity);
+                spec.add_vm_devices_if_available();
+                add_volume_bind_mounts(&mut spec, mounts);
+                add_workspace_fallback(&mut spec, mounts);
+                add_storage_fallback(&mut spec, mounts, unprivileged);
+                // Forward SSH agent + published sockets + forkpoint if enabled at boot.
+                crate::ssh_agent::inject_into_container(&mut spec);
+                crate::publish_socket::inject_into_container(&mut spec);
+                crate::forkpoint::inject_into_container(&mut spec);
+                crate::cuda::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
+                crate::vulkan::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
+                crate::credentials::inject_into_container(
+                    &mut spec,
+                    Path::new(&prepared.rootfs_path),
+                    mounts,
+                );
+                spec
+            };
+
+        // The keep-alive is shared by every later exec and the workload, so its
+        // mounts follow the workload's user, not a caller (an `init` command, an
+        // exec naming another user) that happens to establish it first; see
+        // `crate::keepalive_workload_user`.
+        let keepalive_workload = {
+            let image_user = query_image(image).ok().flatten().and_then(|info| info.user);
+            let caller = crate::oci::user_spec_of(&identity);
+            match crate::keepalive_workload_user(
+                Some(&caller),
+                workload_user,
+                image_user.as_deref(),
+            ) {
+                Some(user) if user != caller => crate::oci::resolve_process_identity(
+                    Path::new(&prepared.rootfs_path),
+                    Some(&user),
+                )
+                .map_err(StorageError::new)?,
+                _ => identity.clone(),
+            }
         };
 
         // If a main workload container is running for this overlay, join it
         // via crun exec instead of creating a fresh isolated container.
+        // The command joins a keep-alive whose own user is root, so it names
+        // its user, and gets that user's environment (HOME and the rest),
+        // explicitly.
+        let exec_launch = crate::ResolvedLaunch {
+            command: command.to_vec(),
+            env: crate::oci::process_env_for(&identity, env),
+            workdir: workdir.map(str::to_string),
+            user: Some(crate::oci::user_spec_of(&identity)),
+        };
         if let Some(cid) = crate::resolve_main_container(persistent_overlay_id) {
-            let result = run_exec_in_container(&cid, command, env, workdir, timeout_ms, client_fd);
+            let result = run_exec_in_container(&cid, &exec_launch, timeout_ms, client_fd);
             let _ = mounted_paths;
             return result;
         }
@@ -5102,13 +5626,12 @@ pub fn run_command(
                 "/dev/null".to_string(),
             ];
             match establish_keepalive_container(
-                &build_spec(&keepalive, env),
+                &build_spec(&keepalive, env, &keepalive_identity, &keepalive_workload),
                 &bundle_path,
                 overlay_id,
             ) {
                 Ok(cid) => {
-                    let result =
-                        run_exec_in_container(&cid, command, env, workdir, timeout_ms, client_fd);
+                    let result = run_exec_in_container(&cid, &exec_launch, timeout_ms, client_fd);
                     let _ = mounted_paths;
                     return result;
                 }
@@ -5119,7 +5642,7 @@ pub fn run_command(
         }
 
         // Ephemeral overlay (or keep-alive setup failed): one-shot fresh container.
-        let spec = build_spec(command, env);
+        let spec = build_spec(command, env, &identity, &identity);
         spec.write_to(&bundle_path)
             .map_err(|e| StorageError::new(format!("failed to write OCI spec: {}", e)))?;
         let container_id = generate_container_id();
@@ -5242,9 +5765,63 @@ pub fn prepare_for_run_persistent(image: &str, overlay_id: &str) -> Result<Prepa
     prepare_for_run_persistent_with_progress(image, overlay_id, |_, _| {})
 }
 
+/// Where a persistent overlay's image layers come from.
+#[derive(Debug, Clone, Copy)]
+pub enum LayerSource<'a> {
+    /// The machine's own image: its packed layers when it has them,
+    /// otherwise the image store.
+    Machine,
+    /// The image store, by reference, even on a machine with packed layers.
+    Store,
+    /// A packed-layers directory (or staged local archive) other than the
+    /// machine's own.
+    Packed(&'a Path),
+}
+
 pub fn prepare_for_run_persistent_with_progress<F>(
     image: &str,
     overlay_id: &str,
+    progress: F,
+) -> Result<PreparedOverlayRootfs>
+where
+    F: FnMut(&str, u64),
+{
+    prepare_for_run_persistent_from(image, overlay_id, LayerSource::Machine, progress)
+}
+
+/// [`prepare_for_run_persistent_with_progress`] with the image's layers
+/// taken from `source`.
+pub fn prepare_for_run_persistent_from<F>(
+    image: &str,
+    overlay_id: &str,
+    source: LayerSource<'_>,
+    progress: F,
+) -> Result<PreparedOverlayRootfs>
+where
+    F: FnMut(&str, u64),
+{
+    prepare_persistent_from(image, overlay_id, source, false, progress)
+}
+
+/// Docker containers keep their entire writable layer between starts, including
+/// /tmp. Machine workloads continue to receive a fresh temporary directory.
+pub fn prepare_for_container_from<F>(
+    image: &str,
+    overlay_id: &str,
+    source: LayerSource<'_>,
+    progress: F,
+) -> Result<PreparedOverlayRootfs>
+where
+    F: FnMut(&str, u64),
+{
+    prepare_persistent_from(image, overlay_id, source, true, progress)
+}
+
+fn prepare_persistent_from<F>(
+    image: &str,
+    overlay_id: &str,
+    source: LayerSource<'_>,
+    keep_tmp: bool,
     mut progress: F,
 ) -> Result<PreparedOverlayRootfs>
 where
@@ -5253,11 +5830,33 @@ where
     validate_storage_id(overlay_id, "persistent overlay id")?;
     let workload_id = format!("persistent-{}", overlay_id);
 
+    // An overlay already mounted and answering this boot is reused as it
+    // stands; its layers were resolved when it was mounted. A container
+    // started in a machine booted for another image (its exec sessions name
+    // an image this machine's store does not hold) depends on that.
+    let mut setup = OverlaySetup::new(&workload_id)?;
+    setup.keep_tmp |= keep_tmp;
+    if is_mountpoint(&setup.merged_path) && mounted_overlay_is_healthy(&setup.merged_path) {
+        if setup.keep_tmp {
+            std::fs::write(setup.overlay_root.join(CONTAINER_FILESYSTEM_MARKER), b"")?;
+        }
+        let overlay = setup.execute_or_remount(Vec::new())?;
+        return Ok(PreparedOverlayRootfs {
+            workload_id,
+            rootfs_path: overlay.rootfs_path,
+        });
+    }
+
     // Resolve image layers (same logic as prepare_overlay). A local image
     // archive is flattened into a rootfs first; a packed-layers dir is used
     // as-is. A packed machine has exactly one image, so only an image-store
     // overlay records and checks which image it was built from.
-    let (lowerdirs, image_store) = if let Some(packed_dir) = get_packed_layers_dir() {
+    let packed = match source {
+        LayerSource::Machine => get_packed_layers_dir().map(PathBuf::as_path),
+        LayerSource::Store => None,
+        LayerSource::Packed(dir) => Some(dir),
+    };
+    let (lowerdirs, image_store) = if let Some(packed_dir) = packed {
         let effective = effective_packed_dir_with_progress(packed_dir, &mut progress)?;
         (get_packed_lowerdirs(&effective)?, false)
     } else {
@@ -5265,12 +5864,17 @@ where
     };
 
     progress("preparing persistent overlay", 0);
-    let setup = OverlaySetup::new(&workload_id)?;
+    let mut setup = OverlaySetup::new(&workload_id)?;
+    setup.keep_tmp |= keep_tmp;
     let overlay_root = setup.overlay_root.clone();
+    let keep_tmp = setup.keep_tmp;
     if image_store {
         check_overlay_image(&overlay_root, &workload_id, image)?;
     }
     let overlay = setup.execute_or_remount(lowerdirs)?;
+    if keep_tmp {
+        std::fs::write(overlay_root.join(CONTAINER_FILESYSTEM_MARKER), b"")?;
+    }
     if image_store {
         record_overlay_image(&overlay_root, image)?;
     }
@@ -5296,7 +5900,10 @@ where
 pub fn merged_with_boot_mounts(mounts: &[(String, String, bool)]) -> Vec<(String, String, bool)> {
     let mut v = init_volume_mounts().to_vec();
     for mount in mounts {
-        if !v.iter().any(|(_, target, _)| target == &mount.1) {
+        if !v
+            .iter()
+            .any(|(_, target, _)| Path::new(target) == Path::new(&mount.1))
+        {
             v.push(mount.clone());
         }
     }
@@ -5622,6 +6229,7 @@ fn establish_keepalive_container(
             crate::crun::create_failure_reason(&container_id, &create)
         )));
     }
+    crate::crun::remove_create_log(&container_id);
 
     let start = CrunCommand::start(&container_id)
         .output()
@@ -5651,25 +6259,41 @@ fn establish_keepalive_container(
     Ok(container_id)
 }
 
-/// Join a running container via `crun exec` (non-interactive).
+/// Join a running container via `crun exec` (non-interactive) as
+/// `launch.user` (a resolved `uid:gid`) with that user's supplementary groups,
+/// the same exec the keep-alive paths in `main` run.
 fn run_exec_in_container(
     container_id: &str,
-    command: &[String],
-    env: &[(String, String)],
-    workdir: Option<&str>,
+    launch: &crate::ResolvedLaunch,
     timeout_ms: Option<u64>,
     client_fd: Option<std::os::unix::io::RawFd>,
 ) -> Result<RunResult> {
-    info!(container_id = %container_id, command = ?command, "joining container via crun exec");
+    info!(container_id = %container_id, command = ?launch.command, "joining container via crun exec");
 
     let exec_pid_file = crate::crun::ExecPidFile::new()
         .map_err(|e| StorageError::new(format!("create crun exec pid file failed: {}", e)))?;
-    let mut child = CrunCommand::exec(container_id, env, command, workdir, false)
-        .pid_file(exec_pid_file.path())
-        .stdin_null()
-        .capture_output()
-        .spawn()
-        .map_err(|e| StorageError::new(format!("crun exec failed: {}", e)))?;
+    #[cfg(target_os = "linux")]
+    let spawned = crate::spawn_crun_foreground_exec(container_id, launch, &exec_pid_file, None)
+        .map_err(|e| e.to_string());
+    #[cfg(not(target_os = "linux"))]
+    let spawned = CrunCommand::exec(
+        container_id,
+        &launch.env,
+        &launch.command,
+        launch.workdir.as_deref(),
+        false,
+    )
+    .user(launch.user.as_deref())
+    .pid_file(exec_pid_file.path())
+    .stdin_null()
+    .capture_output()
+    .spawn()
+    .map(|child| (child, None::<()>))
+    .map_err(|e| e.to_string());
+    // `_process_file` removes the exec's process file (when it has one) once the
+    // wait below has seen crun exit.
+    let (mut child, _process_file) =
+        spawned.map_err(|e| StorageError::new(format!("crun exec failed: {}", e)))?;
 
     // On timeout/disconnect, kill only the exec'd process — NOT the main
     // container. The main container hosts the shared namespace for all execs;
@@ -5905,6 +6529,10 @@ fn mount_overlay_fsconfig(
     if packed_layers_use_userxattr() {
         rustix::mount::fsconfig_set_flag(fs.as_fd(), "userxattr")
             .map_err(|e| StorageError::new(format!("fsconfig userxattr failed: {e}")))?;
+    } else if let Err(e) = fsconfig_set_string(fs.as_fd(), "redirect_dir", "follow") {
+        // See `redirect_mount_suffix`: without it a renamed image directory
+        // is lost on commit, but the overlay still works.
+        tracing::warn!(error = %e, "fsconfig redirect_dir=follow failed");
     }
 
     fsconfig_create(fs.as_fd())
@@ -6192,7 +6820,7 @@ fn mount_overlay_sequential(
             lowerdirs[0],
             upper_path.display(),
             work_path.display(),
-            userxattr_mount_suffix()
+            redirect_mount_suffix()
         );
 
         let output = Command::new("mount")
@@ -6270,7 +6898,7 @@ fn mount_overlay_sequential(
         merged_layers_dir.display(),
         upper_path.display(),
         work_path.display(),
-        userxattr_mount_suffix()
+        redirect_mount_suffix()
     );
 
     let output = Command::new("mount")
@@ -6362,7 +6990,65 @@ fn base64_encode(input: &str) -> String {
 /// identity token, which crane takes as `identitytoken`.
 ///
 /// The returned TempDir must be kept alive for the duration of the command.
-fn setup_docker_auth(image: &str, auth: Option<&RegistryAuth>) -> Result<tempfile::TempDir> {
+/// The Docker config directory for one registry pull. With a credential it is
+/// a tmpfs of its own: a file written to the storage disk and unlinked after
+/// the pull leaves the login in a freed block, which root in the guest can
+/// read from the disk and an image seed copies to every later machine.
+struct DockerAuthDir {
+    dir: tempfile::TempDir,
+    mounted: bool,
+}
+
+impl DockerAuthDir {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for DockerAuthDir {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.mounted {
+            use std::os::unix::ffi::OsStrExt;
+            if let Ok(target) = std::ffi::CString::new(self.dir.path().as_os_str().as_bytes()) {
+                // SAFETY: target is a valid NUL-terminated path.
+                unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+            }
+        }
+    }
+}
+
+/// Mount a private tmpfs on `dir` with the tmpfs `options` (its size cap and
+/// mode), so what is written there stays in memory. Nothing on it can be run
+/// or act as a device or a setuid binary.
+#[cfg(target_os = "linux")]
+pub(crate) fn mount_private_tmpfs(dir: &Path, options: &std::ffi::CStr) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let target = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: every pointer is a valid NUL-terminated string.
+    let rc = unsafe {
+        libc::mount(
+            c"tmpfs".as_ptr(),
+            target.as_ptr(),
+            c"tmpfs".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            options.as_ptr().cast(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// The agent only runs in a Linux guest; elsewhere it is built for tests.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn mount_private_tmpfs(_dir: &Path, _options: &std::ffi::CStr) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+fn setup_docker_auth(image: &str, auth: Option<&RegistryAuth>) -> Result<DockerAuthDir> {
     // The guest root filesystem (and thus the default temp dir, /tmp) is
     // read-only, so create the auth config under the writable storage disk.
     let temp_dir = tempfile::Builder::new()
@@ -6371,9 +7057,20 @@ fn setup_docker_auth(image: &str, auth: Option<&RegistryAuth>) -> Result<tempfil
         .map_err(|e| {
             StorageError::new(format!("failed to create temp directory for auth: {}", e))
         })?;
+    let mut auth_dir = DockerAuthDir {
+        dir: temp_dir,
+        mounted: false,
+    };
 
     let config_json = match auth {
         Some(a) => {
+            mount_private_tmpfs(auth_dir.path(), c"size=64k,mode=0700").map_err(|e| {
+                StorageError::new(format!(
+                    "failed to mount tmpfs for registry credentials: {}",
+                    e
+                ))
+            })?;
+            auth_dir.mounted = true;
             let registry = extract_registry_from_image(image);
             let entry = if a.username == DOCKER_IDENTITY_TOKEN_USERNAME {
                 serde_json::json!({ "identitytoken": a.password })
@@ -6390,11 +7087,11 @@ fn setup_docker_auth(image: &str, auth: Option<&RegistryAuth>) -> Result<tempfil
         None => "{}".to_string(),
     };
 
-    let config_path = temp_dir.path().join("config.json");
+    let config_path = auth_dir.path().join("config.json");
     std::fs::write(&config_path, &config_json)
         .map_err(|e| StorageError::new(format!("failed to write docker auth config: {}", e)))?;
 
-    Ok(temp_dir)
+    Ok(auth_dir)
 }
 
 /// Set HTTP_PROXY / HTTPS_PROXY / NO_PROXY on a crane subprocess so the
@@ -6419,14 +7116,21 @@ fn apply_proxy_env(cmd: &mut Command, proxy: Option<&str>, no_proxy: Option<&str
 /// realm (a credential for our own API, whose host serves `/v2/auth`), crane
 /// meets the interceptor's certificate mid-pull, so it must trust that CA too:
 /// it gets its usual roots followed by the machine CA, as the workload does.
+///
+/// A machine's extra CA roots are appended the same way, so an image on a
+/// registry with a private CA pulls in the guest.
 fn apply_registry_trust(cmd: &mut Command) {
-    let credential_ca = Path::new(smolvm_protocol::credentials::GUEST_CA_DIR)
-        .join(smolvm_protocol::credentials::GUEST_CA_FILE);
+    use smolvm_protocol::credentials::{
+        GUEST_CA_DIR, GUEST_CA_FILE, GUEST_EXTRA_ROOTS_DIR, GUEST_EXTRA_ROOTS_FILE,
+    };
+    let credential_ca = Path::new(GUEST_CA_DIR).join(GUEST_CA_FILE);
+    let extra_roots = Path::new(GUEST_EXTRA_ROOTS_DIR).join(GUEST_EXTRA_ROOTS_FILE);
     apply_registry_trust_from(
         cmd,
         &RegistryTrust {
             host_bundle: Path::new("/etc/smolvm-host-trust/ca-bundle.pem"),
             credential_ca: &credential_ca,
+            extra_roots: &extra_roots,
             system_bundle: Path::new("/etc/ssl/certs/ca-certificates.crt"),
             assembled: Path::new("/run/smolvm-credentials/registry-ca-bundle.pem"),
         },
@@ -6439,6 +7143,8 @@ struct RegistryTrust<'a> {
     host_bundle: &'a Path,
     /// The credential interceptor's CA, when the machine has credentials.
     credential_ca: &'a Path,
+    /// The machine's extra CA roots, when it has some.
+    extra_roots: &'a Path,
     /// The agent's own roots, used when there is no host bundle.
     system_bundle: &'a Path,
     /// Where the combined bundle is written.
@@ -6446,14 +7152,23 @@ struct RegistryTrust<'a> {
 }
 
 fn apply_registry_trust_from(cmd: &mut Command, trust: &RegistryTrust<'_>) {
-    let Ok(credential_ca) = std::fs::read(trust.credential_ca) else {
+    let mut added = std::fs::read(trust.credential_ca).unwrap_or_default();
+    if let Ok(extra) = std::fs::read(trust.extra_roots) {
+        if !added.is_empty() && !added.ends_with(b"\n") {
+            added.push(b'\n');
+        }
+        added.extend(extra);
+    }
+    if added.is_empty() {
         if trust.host_bundle.is_file() {
             cmd.env("SSL_CERT_FILE", trust.host_bundle);
         }
         return;
-    };
+    }
+    let credential_ca = added;
     // SSL_CERT_FILE replaces the default store, so the bundle carries the
-    // roots crane would otherwise use, followed by the machine CA.
+    // roots crane would otherwise use, followed by the machine CA and the
+    // extra roots.
     let base = if trust.host_bundle.is_file() {
         trust.host_bundle
     } else {
@@ -6577,6 +7292,36 @@ fn crane_config(
 /// Sanitize image name for use as filename.
 fn sanitize_image_name(image: &str) -> String {
     image.replace(['/', ':', '@'], "_")
+}
+
+/// Store the manifest of `image` (a canonical reference) at `root`, with the
+/// reference beside it: the manifest's file name cannot give it back, since
+/// [`sanitize_image_name`] writes `/`, `:`, `@` and `_` alike as `_`.
+fn save_image_manifest(root: &Path, image: &str, manifest: &str) -> Result<()> {
+    std::fs::create_dir_all(root.join(IMAGE_METADATA_DIR))?;
+    std::fs::write(image_ref_path(root, image), image)?;
+    let manifest_path = root
+        .join(MANIFESTS_DIR)
+        .join(sanitize_image_name(image) + ".json");
+    std::fs::write(&manifest_path, manifest)?;
+    Ok(())
+}
+
+/// Where the reference of the cached `image` is recorded.
+fn image_ref_path(root: &Path, image: &str) -> PathBuf {
+    root.join(IMAGE_METADATA_DIR)
+        .join(sanitize_image_name(image) + ".ref")
+}
+
+/// The reference the manifest named `stem` was stored for: the one recorded
+/// beside it, or for a manifest stored before references were recorded, the
+/// guess [`unsanitize_image_name`] makes.
+fn cached_image_ref(root: &Path, stem: &str) -> String {
+    std::fs::read_to_string(root.join(IMAGE_METADATA_DIR).join(format!("{stem}.ref")))
+        .ok()
+        .map(|recorded| recorded.trim().to_string())
+        .filter(|recorded| sanitize_image_name(recorded) == stem)
+        .unwrap_or_else(|| unsanitize_image_name(stem))
 }
 
 /// Reverse sanitization of a canonical image filename back to an image reference.
@@ -6711,6 +7456,20 @@ fn dir_size(path: &Path) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_boot_mount_path_is_read_in_one_spelling() {
+        for (given, plain) in [
+            ("/home/ubuntu/.config/", "/home/ubuntu/.config"),
+            ("/home/ubuntu//.config", "/home/ubuntu/.config"),
+            ("/home/me/./my files/", "/home/me/my files"),
+            ("/data", "/data"),
+            ("/", "/"),
+            ("/a/../b", "/a/../b"),
+        ] {
+            assert_eq!(super::plain_guest_path(given), plain, "{given}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn mounts_bind_parents_before_their_nested_mounts() {
@@ -6728,9 +7487,38 @@ mod tests {
         assert_eq!(tags, ["data", "node", "npm", "cache"]);
     }
 
+    #[test]
+    fn container_overlay_preserves_temporary_files_and_image_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let upper = root.path().join("upper");
+        std::fs::create_dir_all(upper.join("tmp")).unwrap();
+        std::fs::write(upper.join("tmp/sentinel"), b"preserve me").unwrap();
+        let setup = OverlaySetup {
+            keep_tmp: true,
+            overlay_root: root.path().to_owned(),
+            upper_path: upper.clone(),
+            work_path: root.path().join("work"),
+            merged_path: root.path().join("merged"),
+            workload_id: "container-test".into(),
+        };
+        setup.prepare_tmp();
+        assert_eq!(
+            std::fs::read(upper.join("tmp/sentinel")).unwrap(),
+            b"preserve me"
+        );
+        std::fs::remove_dir_all(upper.join("tmp")).unwrap();
+        setup.prepare_tmp();
+        assert!(
+            !upper.join("tmp").exists(),
+            "an opaque upper /tmp would hide image files"
+        );
+        assert!(!root.path().join(crate::oci::TMP_KEEP_TMPFS_MARKER).exists());
+    }
+
     /// A boot gives the workload an empty, sticky, world-writable /tmp in the
-    /// upper layer, whatever was there (files, a whiteout), and removes the
-    /// directory that backed /tmp through a bind mount before.
+    /// upper layer, whatever was there (files, a whiteout), moving the previous
+    /// one aside in one rename and deleting it in the background, and removes
+    /// the directory that backed /tmp through a bind mount before.
     #[test]
     fn a_boot_gives_the_workload_an_empty_tmp_in_its_upper_layer() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -6741,8 +7529,18 @@ mod tests {
         std::fs::create_dir_all(overlay.path().join(LEGACY_WORKLOAD_TMP_DIR)).unwrap();
         std::fs::write(overlay.path().join("tmp/old"), b"x").unwrap();
 
-        reset_workload_tmp(overlay.path(), &upper);
+        let marked = std::cell::Cell::new(None);
+        let ready = reset_workload_tmp_with(overlay.path(), &upper, |dir| {
+            marked.set(Some(dir.to_path_buf()));
+            true
+        });
+        assert!(ready);
         let dir = upper.join("tmp");
+        assert_eq!(
+            marked.take(),
+            Some(dir.clone()),
+            "the fresh /tmp is marked opaque"
+        );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o1777);
@@ -6750,11 +7548,39 @@ mod tests {
             !overlay.path().join("tmp/old").exists(),
             "the old bind-mount directory is gone"
         );
+        assert!(
+            !overlay
+                .path()
+                .join(crate::oci::TMP_KEEP_TMPFS_MARKER)
+                .exists(),
+            "a prepared /tmp leaves no keep-tmpfs marker"
+        );
+        // the previous contents left the upper layer at once and are deleted
+        // from the trash shortly after
+        let trash = overlay.path().join(TMP_TRASH_DIR);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_dir(&trash).map(|d| d.count()).unwrap_or(0) > 0 {
+            assert!(std::time::Instant::now() < deadline, "trash not swept");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
 
         std::fs::remove_dir(&dir).unwrap();
         std::fs::write(&dir, b"").unwrap();
-        reset_workload_tmp(overlay.path(), &upper);
+        assert!(reset_workload_tmp_with(overlay.path(), &upper, |_| true));
         assert!(dir.is_dir(), "a file where /tmp belongs is replaced");
+
+        // when the fresh /tmp cannot be made opaque, the boot keeps the tmpfs
+        // and says so with the marker; the next boot that can clears it
+        assert!(!reset_workload_tmp_with(overlay.path(), &upper, |_| false));
+        assert!(overlay
+            .path()
+            .join(crate::oci::TMP_KEEP_TMPFS_MARKER)
+            .exists());
+        assert!(reset_workload_tmp_with(overlay.path(), &upper, |_| true));
+        assert!(!overlay
+            .path()
+            .join(crate::oci::TMP_KEEP_TMPFS_MARKER)
+            .exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -6938,6 +7764,63 @@ mod tests {
         let layout = temp.path().join(".pull-layout-test");
         assert!(failed_pull(&layout).is_err());
         assert!(!layout.exists());
+    }
+
+    #[test]
+    fn volume_disks_env_names_virtio_disks_and_absolute_paths() {
+        let disk = |device: &str, target: &str, read_only, format| super::VolumeDisk {
+            device: device.to_string(),
+            target: target.to_string(),
+            read_only,
+            format,
+        };
+        assert_eq!(
+            super::parse_volume_disks_env(
+                "/dev/vdc:/data,/dev/vdd:/ref/x:ro,/dev/vde:/new:mkfs=xfs"
+            ),
+            Some(vec![
+                disk("/dev/vdc", "/data", false, None),
+                disk("/dev/vdd", "/ref/x", true, None),
+                disk("/dev/vde", "/new", false, Some("xfs")),
+            ])
+        );
+        assert_eq!(super::parse_volume_disks_env(""), Some(Vec::new()));
+        for bad in [
+            "/dev/sda:/data",
+            "/dev/vdc1:/data",
+            "/dev/vdc:data",
+            "/dev/vdc:/",
+            "/dev/vdc:/a/../b",
+            "/dev/vdc",
+            "/dev/vdc:/data,junk",
+            "/dev/vdc:/data:mkfs=btrfs",
+            "/dev/vdc:/data:ro:mkfs=xfs",
+            "/dev/vdc:/data:rw",
+        ] {
+            assert_eq!(super::parse_volume_disks_env(bad), None, "{bad}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_disk_whose_start_is_all_zero_is_blank() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(8 << 20).unwrap();
+        assert!(super::starts_blank(&path).unwrap());
+        // One byte, at the very end of what is looked at.
+        file.write_all_at(&[1], (super::BLANK_PROBE - 1) as u64)
+            .unwrap();
+        assert!(!super::starts_blank(&path).unwrap());
+        // A disk shorter than the probe cannot be shown blank.
+        let short = dir.path().join("short");
+        std::fs::File::create(&short)
+            .unwrap()
+            .set_len(1 << 20)
+            .unwrap();
+        assert!(super::starts_blank(&short).is_err());
     }
 
     #[test]
@@ -7536,7 +8419,10 @@ mod tests {
         // `..` and absolute paths escape the layer dir — rejected.
         assert!(jailed_join(base, Path::new("../etc/passwd")).is_none());
         assert!(jailed_join(base, Path::new("tmp/../../etc")).is_none());
-        assert!(jailed_join(base, Path::new("/etc/passwd")).is_none());
+        assert_eq!(
+            jailed_join(base, Path::new("/etc/passwd")),
+            Some(base.join("etc/passwd"))
+        );
     }
 
     /// End-to-end extraction with whiteout conversion. mknod/setxattr(trusted.*)
@@ -7662,6 +8548,10 @@ mod tests {
             header.set_size(body.len() as u64);
             header.set_entry_type(tar::EntryType::Regular);
             header.set_mode(0o644);
+            // Real layers carry an owner. Root preserves it, so an unset
+            // field would fail the test only when it runs as root.
+            header.set_uid(0);
+            header.set_gid(0);
             header.set_cksum();
             builder.append(&header, &body[..]).unwrap();
 
@@ -7672,6 +8562,8 @@ mod tests {
             wh.set_mode(0o644);
             wh.set_path("tmp/.wh.RPM-GPG-KEY-kojiv2").unwrap();
             wh.set_link_name("tmp/CERN.repo").unwrap();
+            wh.set_uid(0);
+            wh.set_gid(0);
             wh.set_cksum();
             builder.append(&wh, std::io::empty()).unwrap();
 
@@ -7681,6 +8573,8 @@ mod tests {
             opq.set_size(0);
             opq.set_mode(0o644);
             opq.set_path("etc/.wh..wh..opq").unwrap();
+            opq.set_uid(0);
+            opq.set_gid(0);
             opq.set_cksum();
             builder.append(&opq, std::io::empty()).unwrap();
 
@@ -7784,6 +8678,7 @@ mod tests {
         let trust = RegistryTrust {
             host_bundle: &host,
             credential_ca: &credential,
+            extra_roots: &dir.path().join("trust/roots.pem"),
             system_bundle: &system,
             assembled: &assembled,
         };
@@ -7809,6 +8704,7 @@ mod tests {
         let trust = RegistryTrust {
             host_bundle: &host,
             credential_ca: &credential,
+            extra_roots: &dir.path().join("trust/roots.pem"),
             system_bundle: &system,
             assembled: &assembled,
         };
@@ -7838,6 +8734,31 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&assembled).unwrap(),
             "HOST ROOTS\nMACHINE CA\n"
+        );
+
+        // The machine's extra roots follow the machine CA, and stand alone without it.
+        let extra = dir.path().join("trust/roots.pem");
+        std::fs::create_dir_all(extra.parent().unwrap()).unwrap();
+        std::fs::write(&extra, "CORP ROOT\n").unwrap();
+        apply_registry_trust_from(&mut Command::new("crane"), &trust);
+        assert_eq!(
+            std::fs::read_to_string(&assembled).unwrap(),
+            "HOST ROOTS\nMACHINE CA\nCORP ROOT\n"
+        );
+        std::fs::remove_file(&credential).unwrap();
+        std::fs::remove_file(&host).unwrap();
+        let mut cmd = Command::new("crane");
+        apply_registry_trust_from(&mut cmd, &trust);
+        assert_eq!(
+            std::fs::read_to_string(&assembled).unwrap(),
+            "SYSTEM ROOTS\nCORP ROOT\n"
+        );
+        assert_eq!(
+            explicit_envs(&cmd),
+            vec![(
+                "SSL_CERT_FILE".to_string(),
+                assembled.to_string_lossy().into_owned()
+            )]
         );
     }
 
@@ -7944,6 +8865,59 @@ mod tests {
             unsanitize_image_name(&format!("docker.io_library_alpine_sha256_{hex}")),
             format!("docker.io/library/alpine@sha256:{hex}")
         );
+    }
+
+    #[test]
+    fn cached_images_are_listed_under_the_reference_they_were_pulled_as() {
+        let store = tempfile::tempdir().unwrap();
+        let root = store.path();
+        let (config, layer) = ("c".repeat(64), "d".repeat(64));
+        for dir in [MANIFESTS_DIR, CONFIGS_DIR, LAYERS_DIR] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join(CONFIGS_DIR).join(format!("{config}.json")),
+            r#"{"architecture":"arm64","os":"linux","config":{}}"#,
+        )
+        .unwrap();
+        let layer_dir = root.join(LAYERS_DIR).join(&layer);
+        std::fs::create_dir(&layer_dir).unwrap();
+        std::fs::write(layer_ok_marker(&layer_dir), "").unwrap();
+        let manifest = format!(
+            r#"{{"config":{{"digest":"sha256:{config}"}},"layers":[{{"digest":"sha256:{layer}"}}]}}"#
+        );
+
+        // A registry with a port, and an underscore in a repository and in a
+        // tag: each turns into the `_` the file name uses for `/`, `:` and `@`.
+        let pulled = [
+            "localhost:5000/app:v1",
+            "docker.io/someone/my_app:latest",
+            "ghcr.io/owner/repo:v1_2",
+        ];
+        for image in pulled {
+            save_image_manifest(root, image, &manifest).unwrap();
+        }
+        // A manifest stored before the reference was recorded beside it.
+        std::fs::write(
+            root.join(MANIFESTS_DIR)
+                .join("docker.io_library_alpine_3.20.json"),
+            &manifest,
+        )
+        .unwrap();
+
+        let mut listed: Vec<String> = list_images_in(root)
+            .unwrap()
+            .into_iter()
+            .map(|image| image.reference)
+            .collect();
+        listed.sort();
+        let mut expected: Vec<String> = pulled
+            .iter()
+            .map(|image| image.to_string())
+            .chain(["docker.io/library/alpine:3.20".to_string()])
+            .collect();
+        expected.sort();
+        assert_eq!(listed, expected);
     }
 
     #[test]
@@ -8241,6 +9215,7 @@ mod tests {
     fn setup_upper_layer_defaults_hosts_only_when_image_lacks_it() {
         let tmp = tempfile::tempdir().unwrap();
         let builder = |name: &str| OverlaySetup {
+            keep_tmp: false,
             workload_id: format!("hosts-test-{name}"),
             overlay_root: tmp.path().join(name),
             upper_path: tmp.path().join(name).join("upper"),
@@ -8569,5 +9544,62 @@ mod tests {
         assert!(!names.iter().any(|name| name == "deleted"));
 
         let _ = std::process::Command::new("umount").arg(&merged).status();
+    }
+
+    /// Two requests for a persistent overlay that is not mounted, as after a
+    /// restart, must both get it mounted once. Needs root + Linux overlayfs, so
+    /// it's `#[ignore]`d; run on a Linux host with:
+    ///   cargo test -p smolvm-agent -- --ignored concurrent_remounts_mount_the_overlay_once
+    #[test]
+    #[ignore = "requires root + Linux overlayfs"]
+    #[cfg(target_os = "linux")]
+    fn concurrent_remounts_mount_the_overlay_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layer = tmp.path().join("layer");
+        std::fs::create_dir_all(&layer).unwrap();
+        std::fs::write(layer.join("file"), b"x").unwrap();
+        let lowerdirs = vec![layer.to_string_lossy().into_owned()];
+        let root = tmp.path().join("overlay");
+        let merged = root.join("merged");
+        let setup = || OverlaySetup {
+            workload_id: "persistent-race".to_string(),
+            overlay_root: root.clone(),
+            upper_path: root.join("upper"),
+            work_path: root.join("work"),
+            merged_path: merged.clone(),
+            keep_tmp: false,
+        };
+        setup().execute_or_remount(lowerdirs.clone()).unwrap();
+
+        for round in 0..20 {
+            assert!(Command::new("umount")
+                .arg(&merged)
+                .status()
+                .unwrap()
+                .success());
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let remounts: Vec<_> = (0..2)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            setup().execute_or_remount(lowerdirs.clone())
+                        })
+                    })
+                    .collect();
+                for remount in remounts {
+                    if let Err(e) = remount.join().unwrap() {
+                        panic!("round {round}: {e}");
+                    }
+                }
+            });
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+            let mounts = mountinfo
+                .lines()
+                .filter(|line| line.split_whitespace().nth(4) == merged.to_str())
+                .count();
+            assert_eq!(mounts, 1, "round {round}");
+        }
+        let _ = Command::new("umount").arg(&merged).status();
     }
 }

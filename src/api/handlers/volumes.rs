@@ -39,8 +39,9 @@ pub struct ProvisionVolumeResponse {
 }
 
 /// Base directory for node-local volumes: `<data_local_dir>/smolvm/volumes`.
-fn volumes_base() -> std::path::PathBuf {
-    dirs::data_local_dir()
+/// Where node volumes live on this host.
+pub(crate) fn volumes_base() -> std::path::PathBuf {
+    smolvm_paths::data_local_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("smolvm")
         .join("volumes")
@@ -81,20 +82,15 @@ pub async fn provision_volume(
         "local" => {
             let path = volumes_base().join(&req.id);
             std::fs::create_dir_all(&path).map_err(ApiError::internal)?;
-            // The node service runs as root, so the dir is created root:root 0755.
-            // But a machine mounts it via virtiofs under per-VM uid isolation
-            // (#456): the guest's uid 0 is a dropped host uid (e.g. 2000025), and
-            // the virtiofs daemon writing on the guest's behalf runs as THAT uid —
-            // which has no write access to a root-owned 0755 dir, so every write
-            // into the mounted volume fails with EACCES (the volume is read-only in
-            // practice). Make the volume root world-writable so whichever per-VM
-            // uid mounts it can write; the dir is only ever virtiofs-exposed to the
-            // single VM that has it attached (volumes are single-attach), and the
-            // per-VM uid boundary — not these bits — is the isolation guarantee.
+            // Private to its owner. Under per-VM uid isolation the machine it
+            // is attached to writes it as its own dropped uid, so the launcher
+            // hands the volume to that uid (0700) when the machine boots; a
+            // world-writable volume was open to every other machine's VMM,
+            // including fork clones, which run without Landlock.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777))
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
                     .map_err(ApiError::internal)?;
             }
             let node_path = path.to_string_lossy().to_string();
@@ -142,7 +138,13 @@ pub async fn deprovision_volume(
             }
         }
     }
-    match std::fs::remove_dir_all(&path) {
+    // A guest that had the volume mounted chose its contents, nesting
+    // included: remove it without recursion, and off the reactor, since a
+    // large tree takes a while.
+    let removal = tokio::task::spawn_blocking(move || crate::util::remove_dir_all_flat(&path))
+        .await
+        .map_err(|e| ApiError::internal(format!("volume removal task failed: {e}")))?;
+    match removal {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // already gone
         Err(e) => return Err(ApiError::internal(e)),
@@ -201,5 +203,128 @@ mod tests {
         // guard is a no-op (there's nothing to yank) rather than erroring.
         let p = std::path::Path::new("/no/such/volume/dir-xyz");
         assert_eq!(canonical_volume_path_str(p), p.to_string_lossy());
+    }
+}
+
+/// What each namespace keeps in the host's volume store.
+#[derive(Debug, serde::Serialize)]
+pub struct NamedVolumeUsageResponse {
+    /// One entry for each namespace that has a volume.
+    #[cfg(unix)]
+    pub namespaces: Vec<crate::mighty_volume::NamespaceUsage>,
+    /// Seconds since the store's collector last finished a run, as this
+    /// host's volume engine reports it. Left out when the engine does not
+    /// say: the store has never been collected, or the engine did not answer.
+    #[cfg(unix)]
+    #[serde(
+        rename = "collectorAgeSeconds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub collector_age_seconds: Option<u64>,
+    /// `false` when this host's volume engine did not answer: the store was
+    /// read, but no volume is served here. Left out when it answered.
+    #[cfg(unix)]
+    #[serde(rename = "engineAnswered", skip_serializing_if = "is_true")]
+    pub engine_answered: bool,
+}
+
+#[cfg(unix)]
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// What each namespace keeps in the host's volume store: the bytes its
+/// volumes still need there, with what they share counted once. The store is
+/// the same from every host that names it, so a caller asks one host.
+pub async fn named_volume_usage() -> Result<Json<NamedVolumeUsageResponse>, ApiError> {
+    #[cfg(not(unix))]
+    {
+        Err(ApiError::BadRequest(
+            "named volumes need a Linux host".into(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let (namespaces, engine) = tokio::task::spawn_blocking(|| {
+            crate::mighty_volume::usage_by_namespace()
+                .map(|namespaces| (namespaces, crate::mighty_volume::engine_report()))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("task error: {e}")))?
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+        Ok(Json(NamedVolumeUsageResponse {
+            namespaces,
+            collector_age_seconds: engine.collector_age_seconds,
+            engine_answered: engine.answered,
+        }))
+    }
+}
+
+/// Which namespace a named volume is in.
+#[derive(Debug, serde::Deserialize)]
+pub struct NamedVolumeQuery {
+    /// The tenant's namespace, as on the create that mounted the volume.
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+/// Delete a named volume from the host's volume store: its name goes now, and
+/// the store's collector removes what no other volume needs. A volume a
+/// machine on this host has attached is refused (409); one that does not
+/// exist is not an error, so a caller may ask again.
+pub async fn delete_named_volume(
+    Path(name): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<NamedVolumeQuery>,
+) -> Result<StatusCode, ApiError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (name, query);
+        Err(ApiError::BadRequest(
+            "named volumes need a Linux host".into(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let deleted = tokio::task::spawn_blocking(move || {
+            crate::mighty_volume::delete_named(query.namespace.as_deref(), &name)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("task error: {e}")))?;
+        match deleted {
+            Ok(()) => Ok(StatusCode::NO_CONTENT),
+            Err(error) if error.to_string().contains("is attached") => {
+                Err(ApiError::Conflict(error.to_string()))
+            }
+            Err(error) => Err(ApiError::BadRequest(error.to_string())),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod usage_answer_tests {
+    use super::NamedVolumeUsageResponse;
+
+    /// The collector's age and the engine's silence are each said only when
+    /// there is something to say: a caller reads a missing age as "not known"
+    /// and a missing `engineAnswered` as an engine that answered.
+    #[test]
+    fn the_usage_answer_says_the_collectors_age_and_an_engine_that_did_not_answer() {
+        let answer = |collector_age_seconds, engine_answered| {
+            serde_json::to_value(NamedVolumeUsageResponse {
+                namespaces: Vec::new(),
+                collector_age_seconds,
+                engine_answered,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            answer(Some(1260), true),
+            serde_json::json!({"namespaces": [], "collectorAgeSeconds": 1260})
+        );
+        assert_eq!(answer(None, true), serde_json::json!({"namespaces": []}));
+        assert_eq!(
+            answer(None, false),
+            serde_json::json!({"namespaces": [], "engineAnswered": false})
+        );
     }
 }

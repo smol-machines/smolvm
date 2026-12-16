@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "directory_write.rs"]
+mod directory_write;
+
 /// Metadata applied to an uploaded file after it lands: permissions and
 /// ownership. Ownership matters for non-root workload images — a root-owned
 /// upload is unreadable/unwritable to the user the container actually runs as.
@@ -198,7 +201,7 @@ impl InteractiveInputReceiver {
         }
     }
 
-    fn try_recv(
+    pub(crate) fn try_recv(
         &mut self,
     ) -> std::result::Result<InteractiveInput, tokio::sync::mpsc::error::TryRecvError> {
         self.rx.try_recv()
@@ -395,6 +398,15 @@ fn detached_start_timeout() -> Duration {
 /// When users specify a command timeout, we add this buffer to the socket
 /// timeout to allow for protocol overhead and response transmission.
 const TIMEOUT_BUFFER_SECS: u64 = 5;
+
+/// Longest a response frame may take to finish once its first byte arrived on
+/// a connection with no read timeout (an interactive session), which is also
+/// the body window on such a connection.
+const MID_FRAME_READ_LIMIT: Duration = Duration::from_secs(DEFAULT_READ_TIMEOUT_SECS);
+
+/// Least time a frame body gets after its header, so a connection with a very
+/// short read timeout (a boot probe) still accepts a body split across reads.
+const MIN_FRAME_BODY_WINDOW: Duration = Duration::from_secs(1);
 
 /// Maximum silence between complete shutdown progress frames.
 /// A timeout is not permission to terminate a guest with unflushed storage.
@@ -773,6 +785,11 @@ pub struct RunConfig {
     pub workdir: Option<String>,
     /// User to execute as inside the container.
     pub user: Option<String>,
+    /// The user the machine's workload runs as (its configured user), sent so
+    /// a keep-alive container this run establishes maps host-directory mounts
+    /// for the workload rather than for `user` (root for an init command).
+    /// `None` = the image's `USER`.
+    pub workload_user: Option<String>,
     /// Volume mounts as (tag, guest_path, read_only) tuples.
     pub mounts: Vec<(String, String, bool)>,
     /// Timeout for command execution.
@@ -814,6 +831,7 @@ impl RunConfig {
             env: Vec::new(),
             workdir: None,
             user: None,
+            workload_user: None,
             mounts: Vec::new(),
             timeout: None,
             tty: false,
@@ -828,7 +846,8 @@ impl RunConfig {
     }
 
     /// Target an existing machine: the overlay it runs in AND the buckets it
-    /// mounts, which must travel together.
+    /// mounts, which must travel together, and the user its workload runs as,
+    /// which a keep-alive container the run establishes maps mounts for.
     ///
     /// These two facts were previously set independently at ~15 launch and exec
     /// sites, and a site that set the overlay but forgot the volumes produced a
@@ -853,8 +872,11 @@ impl RunConfig {
         self.persistent_overlay_id = Some(crate::workload::persistent_overlay_owner_with_lineage(
             machine_name,
             record.golden.as_deref(),
-            record.fork_overlay_owner.as_deref(),
+            record.overlay_lineage(),
         ));
+        // A keep-alive this run establishes is shared with the workload, so
+        // its mounts are mapped for the machine's user, whoever runs this.
+        self.workload_user = record.user.clone();
         self
     }
 
@@ -895,6 +917,12 @@ impl RunConfig {
     /// Set container user.
     pub fn with_user(mut self, user: Option<String>) -> Self {
         self.user = user;
+        self
+    }
+
+    /// Name the machine's workload user (see [`Self::workload_user`]).
+    pub fn with_workload_user(mut self, user: Option<String>) -> Self {
+        self.workload_user = user;
         self
     }
 
@@ -1083,6 +1111,21 @@ fn is_benign_shutdown_error(error_str: &str) -> bool {
 }
 
 /// Resolve credentials for the registry that will actually receive the pull.
+/// The login a pull sends. One the caller passed explicitly always goes; the
+/// host's saved ones are withheld from a machine whose image an artifact chose.
+fn pull_auth(
+    withhold_saved: bool,
+    config: &RegistryConfig,
+    effective_image: &str,
+    explicit: Option<RegistryAuth>,
+) -> Option<RegistryAuth> {
+    if withhold_saved {
+        explicit
+    } else {
+        registry_pull_credentials(config, effective_image, explicit)
+    }
+}
+
 fn registry_pull_credentials(
     config: &RegistryConfig,
     effective_image: &str,
@@ -1113,6 +1156,7 @@ fn registry_pull_credentials(
 
 /// Client for communicating with the smolvm-agent.
 pub struct AgentClient {
+    binary_stream: Arc<AtomicBool>,
     stream: UdsStream,
     /// Trace ID for correlating this client session's requests with host API calls.
     trace_id: Option<String>,
@@ -1120,6 +1164,18 @@ pub struct AgentClient {
     file_target: Option<WorkloadTarget>,
     /// The agent's advertised capabilities, read once per connection.
     capabilities: Option<Vec<String>>,
+    /// Cumulative output ceiling of a streaming exec on this connection; see
+    /// [`MAX_STREAMING_EXEC_OUTPUT`] and [`Self::set_streaming_output_cap`].
+    streaming_output_cap: Option<usize>,
+    /// Set when an interactive session ended because the reader of our output
+    /// went away, which closes this connection; see [`Self::session_reader_gone`].
+    reader_gone: bool,
+    /// Why command termination could not be confirmed after an output pipe closed.
+    /// Staged files must remain in the VM until a caller can recover them.
+    session_end_error: Option<String>,
+    /// Set for a machine whose image an artifact chose: its pulls go out
+    /// without this host's registry logins (see `VmRecord::image_from_artifact`).
+    withhold_registry_logins: bool,
 }
 
 fn stalled_read_error(bytes_read: usize, propagate_initial_wouldblock: bool) -> std::io::Error {
@@ -1303,6 +1359,10 @@ fn is_transient_connect_error(error_msg: &str) -> bool {
         || error_msg.contains("No such file or directory")
 }
 
+/// Connect attempts a state probe makes while the agent socket's accept queue
+/// is full (see [`AgentClient::connect_for_state_probe`]).
+const STATE_PROBE_CONNECT_ATTEMPTS: u32 = 5;
+
 #[cfg(test)]
 impl AgentClient {
     /// Build an `AgentClient` from a pre-connected `UnixStream`.
@@ -1316,6 +1376,11 @@ impl AgentClient {
             trace_id: None,
             file_target: None,
             capabilities: None,
+            binary_stream: Arc::new(AtomicBool::new(false)),
+            streaming_output_cap: Some(MAX_STREAMING_EXEC_OUTPUT),
+            reader_gone: false,
+            session_end_error: None,
+            withhold_registry_logins: false,
         }
     }
 }
@@ -1323,7 +1388,7 @@ impl AgentClient {
 impl AgentClient {
     /// A second handle to this client's connection, so another thread can
     /// shut it down (see `ExecCancel`) while this one is blocked reading.
-    pub(crate) fn clone_stream(&self) -> std::io::Result<UdsStream> {
+    pub fn clone_stream(&self) -> std::io::Result<UdsStream> {
         self.stream.try_clone()
     }
     /// Set socket read timeout, returning an error if it fails.
@@ -1384,8 +1449,31 @@ impl AgentClient {
     /// to avoid false "unreachable" readings when the agent is momentarily
     /// busy (e.g., processing a Run request's overlayfs setup), but short
     /// enough to not make `ls` feel sluggish when the agent is truly dead.
+    ///
+    /// libkrun listens on the agent socket with a backlog of 5. A burst of
+    /// commands fills it, and Linux then fails a non-blocking connect with
+    /// EAGAIN, which socket2 reports as "no error set after POLLHUP". The
+    /// listener is alive, so that error is retried: at most
+    /// [`STATE_PROBE_CONNECT_ATTEMPTS`] attempts, 750 ms of back-off in all.
+    /// Any other error is returned at once.
     pub fn connect_for_state_probe(socket_path: impl AsRef<Path>) -> Result<Self> {
-        Self::connect_with_timeouts_ms(socket_path.as_ref(), 3000, 3000)
+        let path = socket_path.as_ref();
+        let mut delay = Duration::from_millis(50);
+        for attempt in 1..STATE_PROBE_CONNECT_ATTEMPTS {
+            match Self::connect_with_timeouts_ms(path, 3000, 3000) {
+                Err(error) if error.to_string().contains("no error set after POLLHUP") => {
+                    tracing::debug!(
+                        %error,
+                        attempt,
+                        "agent socket's accept queue is full; retrying"
+                    );
+                    std::thread::sleep(delay);
+                    delay *= 2;
+                }
+                result => return result,
+            }
+        }
+        Self::connect_with_timeouts_ms(path, 3000, 3000)
     }
 
     /// Connect with a very short timeout for boot-time probe cycles.
@@ -1411,16 +1499,61 @@ impl AgentClient {
         )
     }
 
+    /// Connect for a periodic sampler: one short timeout for the connect and
+    /// every read and write, so a sampler thread never waits long on a guest
+    /// that is paused or shutting down.
+    pub(crate) fn connect_for_sampling(socket_path: &Path, timeout: Duration) -> Result<Self> {
+        let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        Self::connect_with_timeouts_ms(socket_path, ms, ms)
+    }
+
     /// Connect to the agent socket and configure read/write timeouts (in seconds).
     fn connect_with_timeouts(socket_path: &Path, read_secs: u64, write_secs: u64) -> Result<Self> {
         Self::connect_with_timeouts_ms(socket_path, read_secs * 1000, write_secs * 1000)
     }
 
     /// Connect to the agent socket and configure read/write timeouts (in milliseconds).
+    ///
+    /// The socket is in the machine's directory, which the machine's own user
+    /// controls under per-VM uid isolation: a link there to another machine's
+    /// socket would run this machine's requests in that machine's guest. So it
+    /// is connected only as the directory's own socket, served by its own
+    /// process ([`super::manager::connect_socket_in`]), never by its path alone.
     fn connect_with_timeouts_ms(socket_path: &Path, read_ms: u64, write_ms: u64) -> Result<Self> {
-        let stream = UdsStream::connect_timeout(socket_path, Duration::from_millis(read_ms.max(1)))
+        let timeout = Duration::from_millis(read_ms.max(1));
+        let (dir, name) = match (
+            socket_path.parent(),
+            socket_path.file_name().and_then(|name| name.to_str()),
+        ) {
+            (Some(dir), Some(name)) => (dir, name),
+            _ => {
+                return Err(Error::agent(
+                    "connect to agent",
+                    format!("{} names no socket in a directory", socket_path.display()),
+                ))
+            }
+        };
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let stream = super::manager::connect_socket_in(dir, name, timeout)
             .map_err(|e| Error::agent("connect to agent", e.to_string()))?;
+        Self::over_stream(stream, read_ms, write_ms)
+    }
 
+    /// A client over `stream`, already connected to an agent socket (by a
+    /// caller that checked what it reached), with the default timeouts.
+    pub(crate) fn over_connected(stream: UdsStream) -> Result<Self> {
+        Self::over_stream(
+            stream,
+            DEFAULT_READ_TIMEOUT_SECS * 1000,
+            DEFAULT_WRITE_TIMEOUT_SECS * 1000,
+        )
+    }
+
+    fn over_stream(stream: UdsStream, read_ms: u64, write_ms: u64) -> Result<Self> {
         stream
             .set_read_timeout(Some(Duration::from_millis(read_ms)))
             .map_err(|e| Error::agent("set read timeout", e.to_string()))?;
@@ -1433,7 +1566,21 @@ impl AgentClient {
             trace_id: None,
             file_target: None,
             capabilities: None,
+            binary_stream: Arc::new(AtomicBool::new(false)),
+            streaming_output_cap: Some(MAX_STREAMING_EXEC_OUTPUT),
+            reader_gone: false,
+            session_end_error: None,
+            withhold_registry_logins: false,
         })
+    }
+
+    /// Change the cumulative output ceiling of streaming execs on this
+    /// connection (`None`: no ceiling). Only a caller that hands every event
+    /// straight to a consumer that pushes back, such as the CLI writing to its
+    /// own stdout, should lift it: the ceiling is what stops a guest that never
+    /// stops writing when nobody is reading any more.
+    pub fn set_streaming_output_cap(&mut self, cap: Option<usize>) {
+        self.streaming_output_cap = cap;
     }
 
     /// Set a trace ID for correlating this client session's requests with host API calls.
@@ -1444,7 +1591,16 @@ impl AgentClient {
 
     /// Encode a request wrapped in an Envelope with the current trace_id.
     fn encode_traced(&self, req: &AgentRequest) -> Result<Vec<u8>> {
-        let envelope = Envelope::with_trace_id(req, self.trace_id.clone());
+        if self.binary_stream.load(Ordering::Acquire) {
+            if let Some(frame) =
+                smolvm_protocol::binary_stream::encode_request(req, self.trace_id.as_deref())
+                    .map_err(|e| Error::agent("encode binary request", e.to_string()))?
+            {
+                return Ok(frame);
+            }
+        }
+        let mut envelope = Envelope::with_trace_id(req, self.trace_id.clone());
+        envelope.binary_stream = Some(smolvm_protocol::binary_stream::VERSION);
         encode_message(&envelope).map_err(|e| Error::agent("encode message", e.to_string()))
     }
 
@@ -1579,12 +1735,16 @@ impl AgentClient {
     /// Replay host-originated filesystem changes into the guest as fsnotify
     /// events so inotify-based watchers on `-v` mounts fire. Used by the host
     /// [`FsNotifyWatcher`](super::FsNotifyWatcher); a stale connection surfaces as
-    /// an error the watcher treats as "VM gone, stop".
+    /// an error the watcher can recover from by reconnecting and replaying.
     pub fn fsnotify(&mut self, events: Vec<FsNotifyEvent>) -> Result<()> {
         if events.is_empty() {
             return Ok(());
         }
-        match self.request(&AgentRequest::FsNotify { events })? {
+        // A watcher must be able to stop even if the agent accepts the socket
+        // but never reads or answers. It can reconnect and replay this batch.
+        let timeout = Duration::from_secs(1);
+        let _timeout = self.set_extended_read_timeout(timeout)?;
+        match self.request_with_write_idle_timeout(&AgentRequest::FsNotify { events }, timeout)? {
             AgentResponse::Ok { .. } => Ok(()),
             AgentResponse::Error { message, code } => {
                 Err(agent_error("fsnotify", message, code.as_deref()))
@@ -1644,7 +1804,12 @@ impl AgentClient {
             // Credentials must be scoped to the registry that receives the
             // request. A mirror is a different host and cannot inherit the
             // upstream registry's saved token or Docker login credentials.
-            let auth = registry_pull_credentials(&registry_config, &img, options.auth);
+            let auth = pull_auth(
+                self.withhold_registry_logins,
+                &registry_config,
+                &img,
+                options.auth,
+            );
             (img, auth)
         } else {
             (image.to_string(), options.auth)
@@ -1718,6 +1883,12 @@ impl AgentClient {
     /// Shorthand for `pull(image, PullOptions::new())`.
     pub fn pull_simple(&mut self, image: &str) -> Result<ImageInfo> {
         self.pull(image, PullOptions::new())
+    }
+
+    /// Pull without this host's saved registry logins, for a machine whose
+    /// image a pack or checkpoint chose.
+    pub fn withhold_registry_logins(&mut self) {
+        self.withhold_registry_logins = true;
     }
 
     /// Pull an OCI image with automatic registry credential lookup.
@@ -2143,6 +2314,52 @@ impl AgentClient {
         }
     }
 
+    /// Hand the guest `ca_pem`, the credential CA bundle it is to trust from now on, and have it rebuild its trust
+    /// bundles from it. Err when the running agent cannot take a pushed bundle: one that only re-reads the CA file may
+    /// still see an old copy through its file cache, so the caller must not count on the guest trusting `ca_pem`.
+    pub fn push_credential_trust(&mut self, ca_pem: &str) -> Result<()> {
+        if !self.supports_capability(smolvm_protocol::PUSHED_CREDENTIAL_TRUST_CAPABILITY)? {
+            return Err(Error::agent(
+                "credential trust",
+                "this machine's guest agent cannot take a pushed CA bundle; a host needing a new CA is bound from its next start",
+            ));
+        }
+        self.refresh_credential_trust(Some(ca_pem))
+    }
+
+    /// Have the guest rebuild its credential trust bundles from the machine's CA file, which the host rewrote after
+    /// adding a CA for a binding's new host, or from `ca_pem`, that file's new contents, when the agent takes them
+    /// (its view of the file can lag the host's write). Err when the running agent predates this, so the caller can say the
+    /// machine needs a restart for that host.
+    pub fn refresh_credential_trust(&mut self, ca_pem: Option<&str>) -> Result<()> {
+        if !self.supports_capability(smolvm_protocol::LIVE_CREDENTIAL_TRUST_CAPABILITY)? {
+            return Err(Error::agent(
+                "credential trust",
+                "this machine's guest agent predates live credential hosts; restart the machine to bind a new host",
+            ));
+        }
+        // A pushed copy spares the agent re-reading the file it may still see stale.
+        let request = match ca_pem {
+            Some(ca_pem)
+                if self
+                    .supports_capability(smolvm_protocol::PUSHED_CREDENTIAL_TRUST_CAPABILITY)? =>
+            {
+                AgentRequest::SetCredentialTrust {
+                    ca_pem: ca_pem.to_string(),
+                }
+            }
+            _ => AgentRequest::RefreshCredentialTrust,
+        };
+        match self.request(&request)? {
+            AgentResponse::Ok { .. } => Ok(()),
+            AgentResponse::Error { message, .. } => Err(Error::agent("credential trust", message)),
+            other => Err(Error::agent(
+                "credential trust",
+                format!("unexpected response: {other:?}"),
+            )),
+        }
+    }
+
     /// Online only an existing block-aligned RAM range after runtime hot-add.
     pub fn online_memory(&mut self, start_address: u64, length_bytes: u64) -> Result<()> {
         if !self.supports_capability(smolvm_protocol::ONLINE_MEMORY_GROWTH_CAPABILITY)? {
@@ -2183,6 +2400,29 @@ impl AgentClient {
     pub fn memory_status(&mut self) -> Result<MemoryStatus> {
         let resp = self.request(&AgentRequest::MemoryStatus)?;
         expect_data(resp, "memory status")
+    }
+
+    /// Report the guest's pressure stall information from
+    /// `/proc/pressure/{cpu,memory,io}`.
+    ///
+    /// Agents older than this request reject it, and so does a guest kernel
+    /// without `CONFIG_PSI`; either is "not available", not a failure.
+    pub fn pressure_status(&mut self) -> Result<smolvm_protocol::PressureStatus> {
+        let resp = self.request(&AgentRequest::PressureStatus)?;
+        expect_data(resp, "pressure status")
+    }
+
+    /// [`Self::pressure_status`] for a periodic sampler, which must tell a
+    /// transport failure (outer `Err`: retry) from the agent's own refusal
+    /// (inner `Err`: it is older than the request, or the guest kernel has
+    /// no PSI, and every later answer would be the same).
+    pub(crate) fn pressure_status_or_refusal(
+        &mut self,
+    ) -> Result<std::result::Result<smolvm_protocol::PressureStatus, String>> {
+        match self.request(&AgentRequest::PressureStatus)? {
+            AgentResponse::Error { message, .. } => Ok(Err(message)),
+            resp => expect_data(resp, "pressure status").map(Ok),
+        }
     }
 
     /// Test network connectivity directly from the agent (not via chroot).
@@ -2350,16 +2590,24 @@ impl AgentClient {
     }
 
     fn shutdown_response_until(&mut self, deadline: Instant) -> Result<AgentResponse> {
+        self.response_until_deadline(deadline, "shutdown ack")
+    }
+
+    fn response_until_deadline(&mut self, deadline: Instant, op: &str) -> Result<AgentResponse> {
         let mut header = [0; 4];
         self.shutdown_read_until(&mut header, deadline)?;
         let len = u32::from_be_bytes(header) as usize;
         if len > MAX_FRAME_SIZE as usize {
-            return Err(Error::agent("shutdown ack", "response frame too large"));
+            return Err(Error::agent(op, "response frame too large"));
         }
         let mut body = vec![0; len];
         self.shutdown_read_until(&mut body, deadline)?;
-        serde_json::from_slice(&body)
-            .map_err(|error| Error::agent("shutdown ack", error.to_string()))
+        let (response, binary) = smolvm_protocol::binary_stream::decode_response(&body)
+            .map_err(|error| Error::agent(op, error.to_string()))?;
+        if binary {
+            self.binary_stream.store(true, Ordering::Release);
+        }
+        Ok(response)
     }
 
     // ========================================================================
@@ -2445,14 +2693,69 @@ impl AgentClient {
         }
     }
 
+    /// Stop the command after losing its output reader and wait for the agent
+    /// to acknowledge its exit before a caller synchronizes staged files.
+    fn end_session_reader_gone(&mut self) -> i32 {
+        self.end_session_reader_gone_with_timeout(Duration::from_secs(5))
+    }
+
+    fn end_session_reader_gone_with_timeout(&mut self, timeout: Duration) -> i32 {
+        self.reader_gone = true;
+        let result = (|| -> Result<()> {
+            // EOF on the request half tells the agent to kill and reap the
+            // command. Keep the response half open for its Exited acknowledgement.
+            self.stream.shutdown(std::net::Shutdown::Write)?;
+            self.stream.as_socket().set_nonblocking(true)?;
+            let deadline = Instant::now() + timeout;
+            loop {
+                match self.response_until_deadline(deadline, "interactive exit")? {
+                    AgentResponse::Exited { .. } => return Ok(()),
+                    AgentResponse::Stdout { .. } | AgentResponse::Stderr { .. } => {}
+                    AgentResponse::Error { message, .. } => {
+                        return Err(Error::agent("interactive exit", message))
+                    }
+                    _ => {
+                        return Err(Error::agent(
+                            "interactive exit",
+                            "expected command exit acknowledgement",
+                        ))
+                    }
+                }
+            }
+        })();
+        self.session_end_error = result.err().map(|error| error.to_string());
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        141
+    }
+
+    /// Whether an interactive session ended because its output reader went
+    /// away. This connection is closed; call [`Self::ensure_session_finished`]
+    /// before reconnecting to synchronize a staged filesystem.
+    pub fn session_reader_gone(&self) -> bool {
+        self.reader_gone
+    }
+
+    /// Refuse synchronization when an interrupted command's exit could not be
+    /// confirmed. A timeout or transport error is not evidence that it stopped.
+    pub fn ensure_session_finished(&self) -> Result<()> {
+        if let Some(error) = self.session_end_error.as_ref() {
+            return Err(Error::agent(
+                "interactive exit",
+                format!("guest command termination was not confirmed: {error}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Run an interactive I/O session.
     ///
     /// Sends `request`, waits for `Started`, then runs the poll loop
-    /// streaming stdout/stderr and forwarding stdin until `Exited`.
+    /// streaming stdout/stderr and forwarding stdin until `Exited`, or until
+    /// the reader of our output goes away (exit code 141).
     fn interactive_session(&mut self, request: AgentRequest, tty: bool, op: &str) -> Result<i32> {
         use crate::agent::terminal::{
-            check_sigwinch, flush_retry, get_terminal_size, install_sigwinch_handler, poll_io,
-            stdin_is_tty, write_all_retry, NonBlockingStdin, RawModeGuard,
+            check_sigwinch, get_terminal_size, install_sigwinch_handler, poll_io, stdin_is_tty,
+            NonBlockingStdin, RawModeGuard,
         };
         use std::io::{stderr, stdin, stdout, Read};
 
@@ -2522,6 +2825,7 @@ impl AgentClient {
         let mut stdin_buf = [0u8; STDIN_BUF_SIZE];
         let mut stdin_eof = false;
 
+        // `None` when the reader of our output went away before the command exited.
         let exit_code = loop {
             if let Some(e) = writer.take_error() {
                 return Err(Error::agent(op, format!("failed to send to agent: {}", e)));
@@ -2555,15 +2859,17 @@ impl AgentClient {
             if poll_result.socket_ready {
                 match self.receive() {
                     Ok(AgentResponse::Stdout { data }) => {
-                        write_all_retry(&mut stdout(), &data)?;
-                        flush_retry(&mut stdout())?;
+                        if !relay_output(&mut stdout(), &data)? {
+                            break None;
+                        }
                     }
                     Ok(AgentResponse::Stderr { data }) => {
-                        write_all_retry(&mut stderr(), &data)?;
-                        flush_retry(&mut stderr())?;
+                        if !relay_output(&mut stderr(), &data)? {
+                            break None;
+                        }
                     }
                     Ok(AgentResponse::Exited { exit_code, .. }) => {
-                        break exit_code;
+                        break Some(exit_code);
                     }
                     Ok(AgentResponse::Error { message, .. }) => {
                         return Err(Error::agent(op, message));
@@ -2622,6 +2928,13 @@ impl AgentClient {
             }
         };
 
+        let Some(exit_code) = exit_code else {
+            // Stop the writer before closing the connection: its drop puts the
+            // socket's write timeout back, which a closed socket may refuse.
+            drop(writer);
+            return Ok(self.end_session_reader_gone());
+        };
+
         Ok(exit_code)
     }
 
@@ -2670,6 +2983,7 @@ impl AgentClient {
             env: config.env,
             workdir: config.workdir,
             user: config.user,
+            workload_user: config.workload_user,
             mounts: config.mounts,
             timeout_ms,
             interactive: false,
@@ -2700,6 +3014,7 @@ impl AgentClient {
             env: config.env,
             workdir: config.workdir,
             user: config.user,
+            workload_user: config.workload_user,
             mounts: config.mounts,
             timeout_ms: None,
             interactive: false,
@@ -2760,6 +3075,7 @@ impl AgentClient {
             env: config.env,
             workdir: config.workdir,
             user: config.user,
+            workload_user: config.workload_user,
             mounts: config.mounts,
             timeout_ms,
             interactive: true,
@@ -2789,7 +3105,8 @@ impl AgentClient {
     ///
     /// # Returns
     ///
-    /// The exit code of the command
+    /// The exit code of the command, or 141 when our stdout or stderr reader
+    /// went away; the connection is then closed and the agent kills the command.
     pub fn run_interactive(&mut self, config: RunConfig) -> Result<i32> {
         let timeout_ms = config.timeout.map(|t| t.as_millis() as u64);
         let tty = config.tty;
@@ -2801,6 +3118,7 @@ impl AgentClient {
                 env,
                 workdir: config.workdir,
                 user: config.user,
+                workload_user: config.workload_user,
                 mounts: config.mounts,
                 timeout_ms,
                 interactive: true,
@@ -2842,6 +3160,7 @@ impl AgentClient {
             env: config.env,
             workdir: config.workdir,
             user: config.user,
+            workload_user: config.workload_user,
             mounts: config.mounts,
             timeout_ms: None,
             interactive: false,
@@ -2917,12 +3236,30 @@ impl AgentClient {
     fn interactive_session_io<F>(
         &mut self,
         request: AgentRequest,
+        input: InteractiveInputReceiver,
+        on_output: F,
+        op: &str,
+        poll_timeout_ms: i32,
+    ) -> Result<i32>
+    where
+        F: FnMut(InteractiveOutput),
+    {
+        self.interactive_session_io_started(request, input, || {}, on_output, op, poll_timeout_ms)
+    }
+
+    /// [`Self::interactive_session_io`], calling `on_started` once the agent
+    /// has spawned the command and before any of its output is delivered.
+    fn interactive_session_io_started<S, F>(
+        &mut self,
+        request: AgentRequest,
         mut input: InteractiveInputReceiver,
+        on_started: S,
         mut on_output: F,
         op: &str,
         poll_timeout_ms: i32,
     ) -> Result<i32>
     where
+        S: FnOnce(),
         F: FnMut(InteractiveOutput),
     {
         use crate::agent::terminal::poll_io;
@@ -2933,12 +3270,23 @@ impl AgentClient {
             .set_read_timeout(None)
             .map_err(|e| Error::agent("set read timeout", e.to_string()))?;
 
-        self.send(&request)?;
-        match self.receive()? {
+        let data = self.encode_traced(&request)?;
+        let Some(body) = super::interactive_start::exchange(
+            &mut self.stream,
+            &data,
+            input.wake_fd(),
+            || input.rx.is_closed(),
+            MAX_FRAME_SIZE as usize,
+        )?
+        else {
+            return Ok(DISCONNECT_EXIT_CODE);
+        };
+        match self.decode_response(&body)? {
             AgentResponse::Started => {}
             AgentResponse::Error { message, .. } => return Err(Error::agent(op, message)),
             _ => return Err(Error::agent(op, "expected Started response")),
         }
+        on_started();
 
         let socket_fd = self.stream_raw_fd();
         let mut wake_fd = input.wake_fd();
@@ -2949,6 +3297,12 @@ impl AgentClient {
         let mut pending: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
 
         let exit_code = loop {
+            // Dropping every sender means the remote peer disconnected, even
+            // if stdin is queued. Waiting to dequeue Disconnected can hang
+            // forever when the guest command is not reading its input.
+            if input.rx.is_closed() {
+                return Ok(DISCONNECT_EXIT_CODE);
+            }
             if let Some(e) = writer.take_error() {
                 return Err(Error::agent(op, format!("failed to send to agent: {}", e)));
             }
@@ -2956,7 +3310,11 @@ impl AgentClient {
 
             // The wake-up descriptor stands where a terminal's stdin would: input
             // arriving on the channel interrupts the wait. -1 is ignored by poll().
-            let poll_timeout = if pending.is_empty() {
+            // Startup may have drained input notifications while waiting for
+            // Started. Process already-queued input without needing a new wake.
+            let poll_timeout = if pending.is_empty() && !input.rx.is_empty() {
+                0
+            } else if pending.is_empty() {
                 poll_timeout_ms
             } else {
                 BACKPRESSURE_POLL_TIMEOUT_MS
@@ -2967,6 +3325,12 @@ impl AgentClient {
                 // Every sender is gone; a closed descriptor would report ready
                 // forever. The channel says so below once it has been emptied.
                 wake_fd = -1;
+            }
+
+            // The sender may have closed while poll was asleep. Cancellation
+            // must also take precedence over reading another output frame.
+            if input.rx.is_closed() {
+                return Ok(DISCONNECT_EXIT_CODE);
             }
 
             // Drain agent output first (prevents deadlock when its send buffer fills).
@@ -3095,6 +3459,7 @@ impl AgentClient {
                 env,
                 workdir: config.workdir,
                 user: config.user,
+                workload_user: config.workload_user,
                 mounts: config.mounts,
                 timeout_ms: None,
                 interactive: true,
@@ -3112,6 +3477,134 @@ impl AgentClient {
             input,
             on_output,
             "run interactive (io)",
+            POLL_TIMEOUT_MS,
+        )
+    }
+
+    /// Run a command in the VM for a node-owned exec session: stdin, resize
+    /// and end of input arrive on `input`, output goes to `on_output`, and
+    /// `on_started` runs once the command is running. Unlike
+    /// [`Self::vm_exec_interactive_io`] it passes the command's timeout to the
+    /// agent, which kills the command and reports exit code 124 when it passes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vm_exec_session_io<S, F>(
+        &mut self,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        workdir: Option<String>,
+        timeout: Option<Duration>,
+        tty: bool,
+        input: InteractiveInputReceiver,
+        on_started: S,
+        on_output: F,
+    ) -> Result<i32>
+    where
+        S: FnOnce(),
+        F: FnMut(InteractiveOutput),
+    {
+        let env = with_term_default(env, tty);
+        self.interactive_session_io_started(
+            AgentRequest::VmExec {
+                command,
+                env,
+                workdir,
+                timeout_ms: timeout.map(|t| t.as_millis() as u64),
+                interactive: true,
+                tty,
+                background: false,
+                stdin_data: None,
+            },
+            input,
+            on_started,
+            on_output,
+            "vm exec session",
+            POLL_TIMEOUT_MS,
+        )
+    }
+
+    /// Execute a VM command with signal/resize controls on a separate client.
+    /// Use a fresh unique session ID; it is revoked when the data session ends.
+    pub fn vm_exec_controlled_io<S, F>(
+        &mut self,
+        mut session: smolvm_protocol::interactive_control::Session,
+        input: InteractiveInputReceiver,
+        on_started: S,
+        on_output: F,
+    ) -> Result<i32>
+    where
+        S: FnOnce(),
+        F: FnMut(InteractiveOutput),
+    {
+        session.env = with_term_default(session.env, session.terminal.is_some());
+        self.interactive_session_io_started(
+            AgentRequest::VmExecControlled { session },
+            input,
+            on_started,
+            on_output,
+            "controlled vm exec",
+            POLL_TIMEOUT_MS,
+        )
+    }
+
+    /// Signal or resize a session. Connect a separate client so blocked session
+    /// stdin or stdout cannot delay this request.
+    pub fn interactive_control(
+        &mut self,
+        request: smolvm_protocol::interactive_control::Request,
+    ) -> Result<()> {
+        match self.request(&AgentRequest::InteractiveControl { request })? {
+            AgentResponse::Ok { .. } => Ok(()),
+            AgentResponse::Error { message, code } => {
+                Err(agent_error("interactive control", message, code.as_deref()))
+            }
+            other => Err(Error::agent(
+                "interactive control",
+                format!("unexpected response: {other:?}"),
+            )),
+        }
+    }
+
+    /// [`Self::vm_exec_session_io`] for an image machine: the command runs in
+    /// the machine's container, as the configured user, with its timeout.
+    pub fn run_session_io<S, F>(
+        &mut self,
+        config: RunConfig,
+        input: InteractiveInputReceiver,
+        on_started: S,
+        on_output: F,
+    ) -> Result<i32>
+    where
+        S: FnOnce(),
+        F: FnMut(InteractiveOutput),
+    {
+        let tty = config.tty;
+        let env = with_term_default(config.env, tty);
+        self.interactive_session_io_started(
+            AgentRequest::Run {
+                image: config.image,
+                command: config.command,
+                env,
+                workdir: config.workdir,
+                user: config.user,
+                workload_user: config.workload_user,
+                mounts: config.mounts,
+                timeout_ms: config.timeout.map(|t| t.as_millis() as u64),
+                interactive: true,
+                tty,
+                detached: false,
+                unprivileged: config.unprivileged,
+                persistent_overlay_id: config.persistent_overlay_id,
+                stdin_data: None,
+                background: false,
+                s3_volumes: config.s3_volumes.clone(),
+                stop_vm_on_exit: false,
+                stop_signal: None,
+                stop_timeout_secs: None,
+            },
+            input,
+            on_started,
+            on_output,
+            "run session",
             POLL_TIMEOUT_MS,
         )
     }
@@ -3359,6 +3852,61 @@ impl AgentClient {
         consume_streamed_read_with_progress(|| self.recv_raw(), on_progress)
     }
 
+    /// Read a file from the VM, handing each received chunk to `on_chunk` as
+    /// it arrives instead of collecting the file, so a caller relaying it
+    /// holds one chunk at a time. `on_chunk` is called once per `DataChunk`
+    /// frame, also for an empty one, so the first call says the read started;
+    /// an `Err` from it stops the read (this connection is then unusable).
+    /// Returns the bytes read. The same [`FILE_TRANSFER_MAX_TOTAL`] cap and
+    /// errors as [`Self::read_file`] apply; an error before the first call
+    /// means nothing was read.
+    pub fn read_file_chunks<F>(&mut self, path: &str, mut on_chunk: F) -> Result<u64>
+    where
+        F: FnMut(Vec<u8>) -> std::result::Result<(), ()>,
+    {
+        const FILE_READ_TIMEOUT: Duration = Duration::from_secs(600);
+
+        let _timeout_guard = self.set_extended_read_timeout(FILE_READ_TIMEOUT)?;
+        self.send_raw(&AgentRequest::FileRead {
+            path: path.to_string(),
+            target: self.file_target.clone(),
+        })?;
+        let cap = file_transfer_max_total();
+        let mut total = 0u64;
+        loop {
+            match self.recv_raw()? {
+                AgentResponse::DataChunk { data, done } => {
+                    total = total.saturating_add(data.len() as u64);
+                    if total > cap {
+                        return Err(Error::agent(
+                            "read file",
+                            format!(
+                                "guest streamed {total} bytes, exceeding the {cap} byte cap; \
+                                 use a virtiofs mount for larger files"
+                            ),
+                        ));
+                    }
+                    if on_chunk(data).is_err() {
+                        return Err(Error::agent("read file", "the reader went away"));
+                    }
+                    if done {
+                        return Ok(total);
+                    }
+                }
+                AgentResponse::Error { message, code } => {
+                    return Err(
+                        if code.as_deref() == Some(smolvm_protocol::error_codes::NOT_FOUND) {
+                            Error::agent_not_found("read file", message)
+                        } else {
+                            Error::agent("read file", message)
+                        },
+                    );
+                }
+                _ => return Err(Error::agent("read file", "unexpected response type")),
+            }
+        }
+    }
+
     /// Download a file from the VM directly to a local path.
     ///
     /// Unlike [`Self::read_file`] which accumulates the entire file
@@ -3435,7 +3983,12 @@ impl AgentClient {
         // An existing destination (including a symlink) must keep its previous
         // contents if the guest fails mid-stream. Stage those downloads until
         // the complete stream arrives; new paths still stream straight to disk.
-        let destination_existed = std::fs::symlink_metadata(local_path).is_ok();
+        let existing = std::fs::symlink_metadata(local_path).ok();
+        let destination_existed = existing.is_some();
+        // A link at the destination is replaced, never written through: the
+        // destination may be in a directory a guest shares and can plant a
+        // link in, which would aim the write at any file the user can write.
+        let replace_link = existing.is_some_and(|meta| meta.file_type().is_symlink());
         let mut file = if destination_existed {
             // Keep large downloads on the destination filesystem when possible;
             // a writable file in a read-only directory still works via /tmp.
@@ -3445,7 +3998,11 @@ impl AgentClient {
                 .unwrap_or(std::path::Path::new("."));
             tempfile::tempfile_in(parent).or_else(|_| tempfile::tempfile())
         } else {
-            std::fs::File::create(local_path)
+            // Never follows a link that appeared since the check.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(local_path)
         }
         .map_err(|e| {
             Error::agent(
@@ -3497,9 +4054,13 @@ impl AgentClient {
                 use std::io::Seek;
                 file.rewind()
                     .map_err(|e| Error::agent("read staged file", e.to_string()))?;
-                // Write through existing symlinks and hard links as File::create
-                // did before; only the guest's incomplete stream is staged.
-                let mut destination = std::fs::File::create(local_path).map_err(|e| {
+                if replace_link {
+                    replace_link_with(local_path, &mut file)?;
+                    return Ok(total);
+                }
+                // An existing file is rewritten in place, keeping its hard
+                // links; only the guest's incomplete stream is staged.
+                let mut destination = open_existing_nofollow(local_path).map_err(|e| {
                     Error::agent(
                         "write local file",
                         format!("{}: {}", local_path.display(), e),
@@ -3612,10 +4173,15 @@ impl AgentClient {
         // this one. Commands that echo as they read can otherwise fill both
         // socket directions and wait on each other indefinitely.
         let mut writer = AgentClient {
+            binary_stream: self.binary_stream.clone(),
             stream: self.stream.try_clone()?,
             trace_id: self.trace_id.clone(),
             file_target: self.file_target.clone(),
             capabilities: self.capabilities.clone(),
+            streaming_output_cap: self.streaming_output_cap,
+            reader_gone: self.reader_gone,
+            session_end_error: self.session_end_error.clone(),
+            withhold_registry_logins: self.withhold_registry_logins,
         };
         std::thread::scope(|scope| {
             let sender = scope.spawn(move || {
@@ -3733,114 +4299,147 @@ impl AgentClient {
     ///
     /// # Stall protection
     ///
-    /// When the socket has a read timeout configured, the retry loop is bounded
-    /// by a wall-clock *idle* deadline. Without it, a peer that writes a valid
-    /// length prefix and then stalls mid-frame (fewer body bytes than declared,
-    /// without closing) would spin this loop at 1ms forever, pinning the host
-    /// thread and the per-machine client lock and defeating every client-level
-    /// timeout. The idle deadline is reset on every byte of progress, so a
-    /// slow-but-steady body is never penalized — only a body that delivers *no*
-    /// bytes for a full read-timeout window fails, with a `TimedOut` error.
+    /// The whole buffer must arrive before one fixed deadline, `window` from
+    /// the start of the read. Progress does not move it: a peer that trickles
+    /// one byte just inside every timeout would otherwise hold this thread, and
+    /// whatever it serves, for as long as it liked. A buffer that misses the
+    /// deadline fails with `TimedOut` (or `WouldBlock` when nothing at all
+    /// arrived and the caller asked for that).
     ///
-    /// When no read timeout is configured (interactive sessions), WouldBlock is
-    /// treated as the spurious macOS vsock EAGAIN it is meant to be, and the loop
-    /// retries indefinitely as before — there is no deadline to enforce.
+    /// With no `window` (interactive sessions), the wait for the first byte is
+    /// unbounded, as the command may stay quiet, but once a byte has arrived
+    /// the rest must follow within [`MID_FRAME_READ_LIMIT`].
     fn read_exact_retry(
         &mut self,
         buf: &mut [u8],
         propagate_initial_wouldblock: bool,
+        window: Option<Duration>,
     ) -> std::io::Result<()> {
-        // Idle window: how long we tolerate zero progress before declaring a
-        // stall. Derived from the socket's configured read timeout so it tracks
-        // the caller's intent; `None` means blocking mode (no deadline).
-        let idle_window = self.stream.read_timeout().ok().flatten();
-        let mut deadline = idle_window.map(|w| std::time::Instant::now() + w);
-
-        let mut pos = 0;
-        while pos < buf.len() {
-            // SO_RCVTIMEO is normally enough to bound a blocking read, but a
-            // restored vsock/UDS bridge can occasionally leave recv() blocked
-            // past that socket timeout while many clones reconnect at once.
-            // Poll the descriptor against the same idle deadline before every
-            // read on Unix so a missing response cannot pin a fork-batch worker
-            // forever. A readable event also covers EOF/error; read() below
-            // preserves the precise result in those cases.
-            #[cfg(unix)]
-            if let Some(d) = deadline {
-                let mut pollfd = libc::pollfd {
-                    fd: std::os::unix::io::AsRawFd::as_raw_fd(&self.stream),
-                    events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                    revents: 0,
-                };
-                loop {
-                    let now = std::time::Instant::now();
-                    if now >= d {
-                        return Err(stalled_read_error(pos, propagate_initial_wouldblock));
-                    }
-                    let remaining = d.saturating_duration_since(now);
-                    let timeout_ms = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
-                    // SAFETY: `pollfd` points to one initialized entry for the
-                    // duration of the call; poll does not retain the pointer.
-                    let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
-                    if ready > 0 {
-                        break;
-                    }
-                    if ready == 0 {
-                        return Err(stalled_read_error(pos, propagate_initial_wouldblock));
-                    }
-                    let error = std::io::Error::last_os_error();
-                    if error.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(error);
-                }
-            }
-            match self.stream.read(&mut buf[pos..]) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "connection closed",
-                    ));
-                }
-                Ok(n) => {
-                    pos += n;
-                    // Progress made — extend the idle deadline.
-                    if let Some(w) = idle_window {
-                        deadline = Some(std::time::Instant::now() + w);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if pos == 0 && propagate_initial_wouldblock {
-                        // No data consumed yet and caller wants timeout errors — propagate
-                        return Err(e);
-                    }
-                    // Mid-read (or caller wants full retry). Retry, but bail out
-                    // if the idle deadline has passed so a stalled mid-frame body
-                    // can't busy-spin forever.
-                    if let Some(d) = deadline {
-                        if std::time::Instant::now() >= d {
+        let mut deadline = window.map(|w| Instant::now() + w);
+        // Off Unix there is no poll below, so the socket's own timeout must
+        // shrink with the deadline; it is restored before returning.
+        #[cfg(not(unix))]
+        let original_timeout = self.stream.read_timeout().ok().flatten();
+        let result = (|| {
+            let mut pos = 0;
+            while pos < buf.len() {
+                // SO_RCVTIMEO is normally enough to bound a blocking read, but a
+                // restored vsock/UDS bridge can occasionally leave recv() blocked
+                // past that socket timeout while many clones reconnect at once.
+                // Poll the descriptor against the deadline before every read on
+                // Unix so a missing response cannot pin a fork-batch worker
+                // forever. A readable event also covers EOF/error; read() below
+                // preserves the precise result in those cases.
+                #[cfg(unix)]
+                if let Some(d) = deadline {
+                    let mut pollfd = libc::pollfd {
+                        fd: std::os::unix::io::AsRawFd::as_raw_fd(&self.stream),
+                        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                        revents: 0,
+                    };
+                    loop {
+                        let now = Instant::now();
+                        if now >= d {
                             return Err(stalled_read_error(pos, propagate_initial_wouldblock));
                         }
+                        let remaining = d.saturating_duration_since(now);
+                        let timeout_ms = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
+                        // SAFETY: `pollfd` points to one initialized entry for the
+                        // duration of the call; poll does not retain the pointer.
+                        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+                        if ready > 0 {
+                            break;
+                        }
+                        if ready == 0 {
+                            return Err(stalled_read_error(pos, propagate_initial_wouldblock));
+                        }
+                        let error = std::io::Error::last_os_error();
+                        if error.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(error);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    continue;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                #[cfg(not(unix))]
+                if let Some(d) = deadline {
+                    let remaining = d.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(stalled_read_error(pos, propagate_initial_wouldblock));
+                    }
+                    self.stream
+                        .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+                }
+                match self.stream.read(&mut buf[pos..]) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "connection closed",
+                        ));
+                    }
+                    Ok(n) => {
+                        // The deadline is fixed. Only an unbounded read gains
+                        // one, once its first byte shows a frame has begun.
+                        if pos == 0 && deadline.is_none() {
+                            deadline = Some(Instant::now() + MID_FRAME_READ_LIMIT);
+                        }
+                        pos += n;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        if pos == 0 && propagate_initial_wouldblock {
+                            // No data consumed yet and caller wants timeout errors — propagate
+                            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, e));
+                        }
+                        // Mid-read (or caller wants full retry). Retry, but bail out
+                        // once the deadline has passed so a stalled read cannot
+                        // busy-spin forever.
+                        if let Some(d) = deadline {
+                            if Instant::now() >= d {
+                                return Err(stalled_read_error(pos, propagate_initial_wouldblock));
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
             }
+            Ok(())
+        })();
+        #[cfg(not(unix))]
+        if deadline.is_some() {
+            let _ = self.stream.set_read_timeout(original_timeout);
         }
-        Ok(())
+        result
     }
 
     /// Low-level receive a single response.
+    ///
+    /// The header must arrive within the socket's read timeout, and the body
+    /// within one further window counted from the end of the header (at least
+    /// [`MIN_FRAME_BODY_WINDOW`]; [`MID_FRAME_READ_LIMIT`] with no read
+    /// timeout), however the peer paces its bytes.
     fn receive(&mut self) -> Result<AgentResponse> {
         // Check if a read timeout is set — if so, WouldBlock before any data
         // means a real timeout and should be propagated. If no timeout (interactive
         // sessions), WouldBlock is always a spurious macOS vsock EAGAIN.
-        let has_timeout = self.stream.read_timeout().ok().flatten().is_some();
+        let window = self.stream.read_timeout().ok().flatten();
+        let has_timeout = window.is_some();
 
         let mut header = [0u8; 4];
-        self.read_exact_retry(&mut header, has_timeout)?;
+        if let Err(e) = self.read_exact_retry(&mut header, has_timeout, window) {
+            // Anything but "nothing arrived" may have consumed part of the
+            // header: the stream is desynchronized, so no later read may use it.
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                let _ = self.stream.shutdown(std::net::Shutdown::Read);
+            }
+            return Err(e.into());
+        }
         let len = u32::from_be_bytes(header) as usize;
 
         // Validate frame size to prevent OOM from malicious/buggy responses
@@ -3859,17 +4458,25 @@ impl AgentClient {
         }
 
         let mut buf = vec![0u8; len];
+        let body_window = window.map_or(MID_FRAME_READ_LIMIT, |w| w.max(MIN_FRAME_BODY_WINDOW));
         // Always retry body reads — header is already consumed so we can't
         // propagate an error without corrupting the stream.
-        if let Err(e) = self.read_exact_retry(&mut buf, false) {
+        if let Err(e) = self.read_exact_retry(&mut buf, false, Some(body_window)) {
             // Body read failed — stream is desynchronized. Shut down the
             // read half so future reads fail cleanly.
             let _ = self.stream.shutdown(std::net::Shutdown::Read);
             return Err(e.into());
         }
 
-        let mut resp: AgentResponse = serde_json::from_slice(&buf)
+        self.decode_response(&buf)
+    }
+
+    fn decode_response(&mut self, body: &[u8]) -> Result<AgentResponse> {
+        let (mut resp, binary) = smolvm_protocol::binary_stream::decode_response(body)
             .map_err(|e| Error::agent("deserialize response", e.to_string()))?;
+        if binary {
+            self.binary_stream.store(true, Ordering::Release);
+        }
         // Rewrite a version-skew error as it enters, so every decode site —
         // the shared match helpers and the many inline `AgentResponse::Error`
         // matches (branchpoint_*, pod_*, …) — reports the skew the same way.
@@ -3895,7 +4502,9 @@ impl AgentClient {
 /// the collect loop) instead of growing unbounded.
 ///
 /// Semantics: this is a per-exec-session cap on the BUFFERED/relayed output of
-/// the streaming exec path. Interactive PTY sessions are long-lived by design
+/// the streaming exec path, the default for every connection. The CLI lifts
+/// it (see [`AgentClient::set_streaming_output_cap`]): it writes each frame to
+/// its own stdout and stops when that pipe closes, so nothing accumulates. Interactive PTY sessions are long-lived by design
 /// and do NOT flow through here — they use
 /// [`AgentClient::interactive_session_io`], which streams frame-by-frame to the
 /// WebSocket without accumulating — so a legitimate long interactive session is
@@ -3906,7 +4515,8 @@ fn collect_exec_events<F>(client: &mut AgentClient, op: &str, on_event: F) -> Re
 where
     F: FnMut(ExecEvent),
 {
-    collect_exec_events_inner(|| client.receive(), op, MAX_STREAMING_EXEC_OUTPUT, on_event)
+    let cap = client.streaming_output_cap;
+    collect_exec_events_inner(|| client.receive(), op, cap, on_event)
 }
 
 /// Cap-parameterized core of [`collect_exec_events`], pulling responses from a
@@ -3915,7 +4525,7 @@ where
 fn collect_exec_events_inner<N, F>(
     mut next_response: N,
     op: &str,
-    cap: usize,
+    cap: Option<usize>,
     mut on_event: F,
 ) -> Result<()>
 where
@@ -3961,7 +4571,7 @@ where
         // Cap check runs after relaying each frame (matching the buffered
         // path's "send chunk, then break at the cap" order): we relay at most
         // `cap` + one frame before terminating with a truncation signal.
-        if total >= cap {
+        if let Some(cap) = cap.filter(|cap| total >= *cap) {
             on_event(ExecEvent::Error(format!(
                 "streaming output exceeded {cap} byte cap; exec terminated (output truncated)"
             )));
@@ -3995,10 +4605,37 @@ where
 /// carries a large dependency tree (e.g. a ~5 GiB torch + CUDA-wheels env)
 /// without lowering the default DoS bound for everyone else.
 pub fn file_transfer_max_total() -> u64 {
-    std::env::var("SMOLVM_FILE_TRANSFER_MAX_BYTES")
-        .ok()
-        .and_then(|s| crate::util::parse_size_bytes(s.trim()).ok())
-        .unwrap_or(FILE_TRANSFER_MAX_TOTAL)
+    transfer_cap_override().unwrap_or(FILE_TRANSFER_MAX_TOTAL)
+}
+
+/// The cap `SMOLVM_FILE_TRANSFER_MAX_BYTES` names, when it names one.
+///
+/// A value that is set but is not a usable size (a typo, a size too large for
+/// 64 bits) leaves the default cap in force, and that must not pass in
+/// silence: the operator asked for a larger transfer and would otherwise meet
+/// the default's refusal with nothing saying their setting was dropped. The
+/// warning is logged once per process, since every transfer asks.
+fn transfer_cap_override() -> Option<u64> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let raw = std::env::var("SMOLVM_FILE_TRANSFER_MAX_BYTES").ok()?;
+    match parse_transfer_cap(&raw) {
+        Ok(bytes) => Some(bytes),
+        Err(reason) => {
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    value = %raw,
+                    %reason,
+                    "SMOLVM_FILE_TRANSFER_MAX_BYTES is not a usable size; the default transfer caps apply"
+                );
+            });
+            None
+        }
+    }
+}
+
+/// `SMOLVM_FILE_TRANSFER_MAX_BYTES` as a byte count, or why it is not one.
+fn parse_transfer_cap(raw: &str) -> std::result::Result<u64, String> {
+    crate::util::parse_size_bytes(raw.trim())
 }
 
 /// Default ceiling for pack-export reads (64 GiB).
@@ -4014,10 +4651,7 @@ const PACK_EXPORT_MAX_TOTAL: u64 = 64 << 30;
 /// its own payload — is the wrong ceiling here. Every pack read shares this one
 /// so the routes of a single export cannot disagree.
 pub fn pack_export_max_total() -> u64 {
-    std::env::var("SMOLVM_FILE_TRANSFER_MAX_BYTES")
-        .ok()
-        .and_then(|s| crate::util::parse_size_bytes(s.trim()).ok())
-        .unwrap_or(PACK_EXPORT_MAX_TOTAL)
+    transfer_cap_override().unwrap_or(PACK_EXPORT_MAX_TOTAL)
 }
 
 fn consume_streamed_read_with_progress<F, P>(next_response: F, on_progress: P) -> Result<Vec<u8>>
@@ -4026,6 +4660,215 @@ where
     P: FnMut(u64),
 {
     consume_streamed_read_inner(next_response, file_transfer_max_total(), on_progress)
+}
+
+/// Relay a chunk of the command's output to our stdout or stderr. Returns
+/// `Ok(false)` when the reader of our output has gone (`run -i -- yes | head`),
+/// so the session can end with exit code 141, as `exec --stream` does.
+fn relay_output(out: &mut impl std::io::Write, data: &[u8]) -> std::io::Result<bool> {
+    use crate::agent::terminal::{flush_retry, write_all_retry};
+    match write_all_retry(out, data).and_then(|()| flush_retry(out)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Put the staged download `staged` at `path` in place of the link there,
+/// through a new file in the link's own directory renamed over it.
+fn replace_link_with(path: &std::path::Path, staged: &mut std::fs::File) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let write =
+        |e: std::io::Error| Error::agent("write local file", format!("{}: {}", path.display(), e));
+    let mut replacement = tempfile::NamedTempFile::new_in(parent).map_err(write)?;
+    std::io::copy(staged, replacement.as_file_mut()).map_err(write)?;
+    replacement.persist(path).map_err(|e| write(e.error))?;
+    Ok(())
+}
+
+/// Open the existing regular file at `path` for rewriting, refusing a link
+/// that replaced it since it was checked.
+fn open_existing_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+#[cfg(test)]
+mod relay_output_tests {
+    use super::relay_output;
+    use std::io::{self, Write};
+
+    struct FailingWriter(io::ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(self.0))
+        }
+    }
+
+    #[test]
+    fn relay_output_writes_and_continues() {
+        let mut out = Vec::new();
+        assert!(relay_output(&mut out, b"y\n").unwrap());
+        assert_eq!(out, b"y\n");
+    }
+
+    #[test]
+    fn relay_output_stops_quietly_when_the_reader_has_gone() {
+        let mut out = FailingWriter(io::ErrorKind::BrokenPipe);
+        assert!(!relay_output(&mut out, b"y\n").unwrap());
+    }
+
+    #[test]
+    fn relay_output_reports_other_write_errors() {
+        let mut out = FailingWriter(io::ErrorKind::PermissionDenied);
+        let err = relay_output(&mut out, b"y\n").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn interrupted_session_waits_for_guest_exit_before_returning() {
+        use super::{AgentClient, AgentResponse};
+        use crate::platform::uds::UdsStream;
+        use std::io::Read;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Deadlines only keep a broken run from hanging; they are not what is
+        // tested (the 50 ms window below is). At 2 s a loaded CI host let the
+        // fake agent give up and hang up before the client had half-closed,
+        // which failed the test as "termination was not confirmed".
+        let deadline = Duration::from_secs(30);
+        let (host, mut guest) = UdsStream::pair().unwrap();
+        // Short reads, retried up to the deadline: on macOS a read already
+        // blocked on a socketpair now and then is not woken by the peer's
+        // half-close (seen about once in 350 runs under load, the 30 s
+        // deadline expiring with `shutdown(Write)` having returned Ok). A
+        // fresh read sees the EOF at once.
+        guest
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let (eof_tx, eof_rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let agent = std::thread::spawn(move || -> io::Result<()> {
+            let started = std::time::Instant::now();
+            loop {
+                match guest.read(&mut [0; 1]) {
+                    Ok(0) => break,
+                    Ok(_) => panic!("the client sent data instead of closing its half"),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) && started.elapsed() < deadline => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            eof_tx.send(()).unwrap();
+            exit_rx.recv_timeout(deadline).unwrap();
+            // Output may already be queued in either negotiated binary or JSON.
+            smolvm_protocol::binary_stream::write_response(
+                &mut guest,
+                &AgentResponse::Stdout {
+                    data: b"pending output".to_vec(),
+                },
+            )?;
+            guest.write_all(
+                &smolvm_protocol::encode_message(&AgentResponse::Exited {
+                    exit_code: 124,
+                    oom: false,
+                })
+                .unwrap(),
+            )
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let mut client = AgentClient::from_stream(host);
+            // The production 5 s wait is not what is tested here, and a loaded
+            // host could outlast it between the threads below.
+            let result = client.end_session_reader_gone_with_timeout(deadline);
+            client.ensure_session_finished().unwrap();
+            done_tx.send(result).unwrap();
+        });
+        eof_rx.recv_timeout(deadline).unwrap();
+        let premature = done_rx.recv_timeout(Duration::from_millis(50));
+        exit_tx.send(()).unwrap();
+        let result = match premature {
+            Ok(code) => code,
+            Err(_) => done_rx.recv_timeout(deadline).unwrap(),
+        };
+        client.join().unwrap();
+        let agent_result = agent.join().unwrap();
+        assert!(
+            premature.is_err(),
+            "returned before the agent confirmed command termination"
+        );
+        agent_result.unwrap();
+        assert_eq!(result, 141);
+    }
+
+    #[test]
+    fn missing_exit_acknowledgement_refuses_staged_synchronization() {
+        use super::AgentClient;
+        use crate::platform::uds::UdsStream;
+        use std::io::Read;
+        let (host, mut guest) = UdsStream::pair().unwrap();
+        let agent = std::thread::spawn(move || {
+            assert_eq!(guest.read(&mut [0; 1]).unwrap(), 0);
+            // A lost connection is not an acknowledgement that the command died.
+        });
+        let mut client = AgentClient::from_stream(host);
+        assert!(!client.session_reader_gone());
+        assert_eq!(client.end_session_reader_gone(), 141);
+        assert!(client.session_reader_gone());
+        assert!(client.ensure_session_finished().is_err());
+        agent.join().unwrap();
+    }
+
+    #[test]
+    fn a_partial_exit_frame_cannot_extend_the_command_termination_deadline() {
+        use super::AgentClient;
+        use crate::platform::uds::UdsStream;
+        use std::time::Duration;
+        let (host, mut guest) = UdsStream::pair().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let agent = std::thread::spawn(move || {
+            // Establish the partial frame before starting the 20 ms deadline.
+            // Waiting for request EOF first could leave this thread unscheduled
+            // until after the client timed out and closed both halves: that
+            // exercised an absent response and could strand the fixture's read.
+            guest.write_all(&100u32.to_be_bytes()).unwrap();
+            guest.write_all(b"{").unwrap();
+            ready_tx.send(()).unwrap();
+            // Keep the incomplete response open until the assertion finishes;
+            // no sleep races against scheduling on a loaded test host.
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut client = AgentClient::from_stream(host);
+        assert_eq!(
+            client.end_session_reader_gone_with_timeout(Duration::from_millis(20)),
+            141
+        );
+        let error = client.ensure_session_finished().unwrap_err().to_string();
+        assert!(error.contains("deadline"), "{error}");
+        release_tx.send(()).unwrap();
+        agent.join().unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -4133,6 +4976,24 @@ mod read_cap_tests {
     #[test]
     fn pack_export_cap_is_never_below_the_transfer_cap() {
         assert!(pack_export_max_total() >= file_transfer_max_total());
+    }
+
+    #[test]
+    fn a_transfer_cap_that_is_not_a_size_is_refused_with_a_reason() {
+        assert_eq!(parse_transfer_cap(" 256GiB\n"), Ok(256u64 << 30));
+        // The last two are sizes too large for 64 bits, which once became the
+        // maximum and so read as "no cap".
+        for raw in [
+            "lots",
+            "10X",
+            "0",
+            "",
+            "99999999999999T",
+            "18446744073709551616",
+        ] {
+            let reason = parse_transfer_cap(raw).expect_err(raw);
+            assert!(!reason.is_empty(), "{raw:?} must say why it is not a size");
+        }
     }
 
     #[test]
@@ -4251,13 +5112,40 @@ mod collect_exec_cap_tests {
                     .ok_or_else(|| Error::agent("test", "no more responses"))
             },
             "test exec",
-            cap,
+            Some(cap),
             |e| events.push(e),
         );
         (events, res)
     }
 
     const TEST_CAP: usize = 1024;
+
+    #[test]
+    fn without_a_cap_every_frame_is_relayed_until_exit() {
+        // The CLI's --stream: far past any cap, all of it arrives, then the exit.
+        let mut responses = vec![AgentResponse::Started];
+        for _ in 0..1000 {
+            responses.push(stdout(TEST_CAP));
+        }
+        responses.push(AgentResponse::Exited {
+            exit_code: 0,
+            oom: false,
+        });
+        let mut iter = responses.into_iter();
+        let mut events = Vec::new();
+        collect_exec_events_inner(
+            || {
+                iter.next()
+                    .ok_or_else(|| Error::agent("test", "no more responses"))
+            },
+            "test exec",
+            None,
+            |e| events.push(e),
+        )
+        .unwrap();
+        assert_eq!(events.len(), 1001);
+        assert_eq!(events.last(), Some(&ExecEvent::Exit(0)));
+    }
 
     #[test]
     fn stops_at_cumulative_cap_with_truncation_signal() {
@@ -5515,7 +6403,7 @@ mod stalled_body_tests {
         // retry path (the same path receive() uses for the body).
         let mut buf = [0u8; 8];
         let err = client
-            .read_exact_retry(&mut buf, false)
+            .read_exact_retry(&mut buf, false, Some(Duration::from_millis(100)))
             .expect_err("stalled read must return a bounded error");
         let elapsed = start.elapsed();
 
@@ -5530,6 +6418,153 @@ mod stalled_body_tests {
         );
 
         server.join().expect("server thread joined");
+    }
+
+    /// Writes `prefix`, then one byte of `fill` every `gap` until `count`
+    /// bytes are out or the reader hangs up.
+    fn trickle(
+        mut peer: UdsStream,
+        prefix: Vec<u8>,
+        count: usize,
+        gap: Duration,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            if peer.write_all(&prefix).is_err() {
+                return;
+            }
+            for _ in 0..count {
+                std::thread::sleep(gap);
+                if peer.write_all(b" ").is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_body_trickled_inside_every_timeout_still_ends_at_one_deadline() {
+        // Each byte arrives well within the 200 ms read timeout, which used to
+        // restart the wait for every byte: 64 of them took 3.2 s, and a larger
+        // frame as long as the peer liked. The body gets one window instead.
+        let (client_stream, peer) = UdsStream::pair().unwrap();
+        client_stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let server = trickle(
+            peer,
+            64u32.to_be_bytes().to_vec(),
+            64,
+            Duration::from_millis(50),
+        );
+        let start = Instant::now();
+        let error = AgentClient::from_stream(client_stream)
+            .receive()
+            .expect_err("a body that misses its deadline must fail");
+        let elapsed = start.elapsed();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            elapsed >= MIN_FRAME_BODY_WINDOW - Duration::from_millis(100)
+                && elapsed < MIN_FRAME_BODY_WINDOW + Duration::from_millis(700),
+            "body read lasted {elapsed:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_header_trickled_inside_every_timeout_still_ends_at_one_deadline() {
+        let (client_stream, peer) = UdsStream::pair().unwrap();
+        client_stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let server = trickle(peer, Vec::new(), 4, Duration::from_millis(120));
+        let start = Instant::now();
+        let error = AgentClient::from_stream(client_stream)
+            .receive()
+            .expect_err("a header that misses its deadline must fail");
+        let elapsed = start.elapsed();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "header read lasted {elapsed:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_frame_split_across_reads_inside_its_window_still_arrives() {
+        // Well-behaved peers are unaffected: a reply delivered in pieces with
+        // pauses, inside the windows, is read whole.
+        let (client_stream, mut peer) = UdsStream::pair().unwrap();
+        client_stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let body = serde_json::to_vec(&AgentResponse::Ok { data: None }).unwrap();
+        let server = std::thread::spawn(move || {
+            peer.write_all(&(body.len() as u32).to_be_bytes()[..2])
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            peer.write_all(&(body.len() as u32).to_be_bytes()[2..])
+                .unwrap();
+            for piece in body.chunks(4) {
+                std::thread::sleep(Duration::from_millis(30));
+                peer.write_all(piece).unwrap();
+            }
+            peer
+        });
+        let response = AgentClient::from_stream(client_stream).receive().unwrap();
+        assert!(matches!(response, AgentResponse::Ok { data: None }));
+        drop(server.join().unwrap());
+    }
+
+    #[test]
+    fn a_file_is_handed_over_chunk_by_chunk_and_a_reader_can_stop_it() {
+        let serve = |chunks: usize| {
+            let (client_stream, mut peer) = UdsStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut header = [0u8; 4];
+                peer.read_exact(&mut header).unwrap();
+                let mut request = vec![0u8; u32::from_be_bytes(header) as usize];
+                peer.read_exact(&mut request).unwrap();
+                assert!(String::from_utf8_lossy(&request).contains("file_read"));
+                for i in 0..chunks {
+                    let frame = smolvm_protocol::encode_message(&AgentResponse::DataChunk {
+                        data: vec![i as u8; 1000],
+                        done: i + 1 == chunks,
+                    })
+                    .unwrap();
+                    if peer.write_all(&frame).is_err() {
+                        return;
+                    }
+                }
+            });
+            (AgentClient::from_stream(client_stream), server)
+        };
+
+        let (mut client, server) = serve(3);
+        let mut seen = Vec::new();
+        let total = client
+            .read_file_chunks("/f", |data| {
+                seen.push(data);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(total, 3000);
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].iter().all(|b| *b == 2));
+        server.join().unwrap();
+
+        let (mut client, server) = serve(3);
+        let mut calls = 0;
+        let error = client
+            .read_file_chunks("/f", |_| {
+                calls += 1;
+                Err(())
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1, "the read must stop at the first refused chunk");
+        assert!(error.to_string().contains("reader went away"), "{error}");
+        drop(client);
+        server.join().unwrap();
     }
 }
 
@@ -5841,11 +6876,93 @@ mod interactive_input_tests {
 
     #[test]
     fn a_vanished_peer_ends_the_session_without_waiting_for_the_poll_timeout() {
-        let (input, _output, session, guest) = session(&["cat"], 8);
+        let (input, output, session, guest) = session(&["cat"], 8);
+        runtime()
+            .block_on(input.send(InteractiveInput::Stdin(b"started".to_vec())))
+            .unwrap();
+        let mut echoed = Vec::new();
+        while echoed.len() < 7 {
+            match output.recv_timeout(DEADLINE).expect("command started") {
+                InteractiveOutput::Stdout(data) => echoed.extend(data),
+                other => panic!("unexpected output {other:?}"),
+            }
+        }
+        assert_eq!(echoed, b"started");
         drop(input);
         assert_eq!(session.join().unwrap().unwrap(), DISCONNECT_EXIT_CODE);
         // The guest sees its connection close and kills the command.
         guest.finish();
+    }
+
+    #[test]
+    fn an_already_disconnected_input_never_submits_the_command() {
+        let (client, mut peer) = UdsStream::pair().unwrap();
+        peer.set_read_timeout(Some(DEADLINE)).unwrap();
+        let (input, receiver) = interactive_input(8).unwrap();
+        drop(input);
+        let code = AgentClient::from_stream(client)
+            .interactive_session_io(
+                request(&["must-not-run"]),
+                receiver,
+                |_| {},
+                "test",
+                NEVER_MS,
+            )
+            .unwrap();
+        assert_eq!(code, DISCONNECT_EXIT_CODE);
+        assert_eq!(peer.read(&mut [0; 4]).unwrap(), 0);
+    }
+
+    #[test]
+    fn disconnect_cancels_a_session_with_a_full_writer_queue() {
+        let (client_stream, mut peer) = UdsStream::pair().unwrap();
+        client_stream
+            .as_socket()
+            .set_send_buffer_size(4096)
+            .unwrap();
+        peer.set_read_timeout(Some(DEADLINE)).unwrap();
+        let count = WRITER_QUEUE_FRAMES + 16;
+        let (input, receiver) = interactive_input(count).unwrap();
+        let runtime = runtime();
+        for _ in 0..count {
+            runtime
+                .block_on(input.send(InteractiveInput::Stdin(vec![7; 65536])))
+                .unwrap();
+        }
+        let (finished, result) = mpsc::channel();
+        let session = std::thread::spawn(move || {
+            let value = AgentClient::from_stream(client_stream).interactive_session_io(
+                request(&["never-read-stdin"]),
+                receiver,
+                |_| {},
+                "test",
+                NEVER_MS,
+            );
+            let _ = finished.send(value);
+        });
+        let mut header = [0; 4];
+        peer.read_exact(&mut header).unwrap();
+        let mut request = vec![0; u32::from_be_bytes(header) as usize];
+        peer.read_exact(&mut request).unwrap();
+        peer.write_all(&smolvm_protocol::encode_message(&AgentResponse::Started).unwrap())
+            .unwrap();
+        // No stdin is read from the peer: one write blocks, 64 frames fill the
+        // writer queue, and the session retains another pending frame.
+        let deadline = std::time::Instant::now() + DEADLINE;
+        while input.tx.capacity() < WRITER_QUEUE_FRAMES + 2 {
+            assert!(std::time::Instant::now() < deadline, "writer did not fill");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(input);
+        let ended = result.recv_timeout(WRITER_WRITE_TIMEOUT + Duration::from_secs(2));
+        // Always release the synthetic peer before asserting, including on the
+        // unfixed implementation, so a failing test cannot leave a live worker.
+        drop(peer);
+        session.join().unwrap();
+        assert_eq!(
+            ended.expect("disconnect must bypass queued stdin").unwrap(),
+            DISCONNECT_EXIT_CODE
+        );
     }
 
     #[test]
@@ -6000,6 +7117,36 @@ mod streamed_path_cleanup_tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_link_at_the_destination_is_replaced_not_written_through() {
+        let (client_stream, mut peer) = UdsStream::pair().unwrap();
+        send_response(
+            &mut peer,
+            AgentResponse::DataChunk {
+                data: b"guest key".to_vec(),
+                done: true,
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("authorized_keys");
+        std::fs::write(&outside, b"user key").unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let output = shared.join("result.txt");
+        std::os::unix::fs::symlink(&outside, &output).unwrap();
+        let mut client = AgentClient::from_stream(client_stream);
+        client
+            .receive_stream_to_path(&output, 1024, |_| {}, "read file")
+            .unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"user key");
+        assert!(!std::fs::symlink_metadata(&output)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&output).unwrap(), b"guest key");
+    }
+
+    #[test]
     fn successful_transfer_keeps_the_file() {
         let (client_stream, mut peer) = UdsStream::pair().unwrap();
         send_response(
@@ -6056,6 +7203,36 @@ password = "mirror-secret"
         assert_eq!(original.password, "upstream-secret");
     }
 
+    // An artifact chose this machine's image and its guest says when it is
+    // missing, so a re-pull must not hand the host's saved login to the guest.
+    #[test]
+    fn saved_logins_are_withheld_from_an_artifact_chosen_image() {
+        let config: RegistryConfig = toml::from_str(
+            r#"
+[registries."private.example.invalid"]
+username = "host-user"
+password = "host-secret"
+"#,
+        )
+        .unwrap();
+        let image = "private.example.invalid/app:latest";
+        assert_eq!(
+            pull_auth(false, &config, image, None).unwrap().password,
+            "host-secret"
+        );
+        assert!(pull_auth(true, &config, image, None).is_none());
+        let explicit = RegistryAuth {
+            username: "asked".into(),
+            password: "given".into(),
+        };
+        assert_eq!(
+            pull_auth(true, &config, image, Some(explicit))
+                .unwrap()
+                .password,
+            "given"
+        );
+    }
+
     #[test]
     fn local_images_never_look_up_registry_credentials() {
         let config = RegistryConfig::default();
@@ -6083,5 +7260,181 @@ password = "mirror-secret"
         .unwrap();
         assert_eq!(auth.username, "explicit");
         assert_eq!(auth.password, "secret");
+    }
+}
+
+#[cfg(test)]
+mod binary_negotiation_tests {
+    use super::*;
+
+    #[test]
+    fn requests_switch_only_after_peer_acknowledges_binary() {
+        for binary in [false, true] {
+            let (stream, mut peer) = UdsStream::pair().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let server = std::thread::spawn(move || {
+                let read = |peer: &mut UdsStream| {
+                    let mut header = [0; 4];
+                    peer.read_exact(&mut header).unwrap();
+                    let mut body = vec![0; u32::from_be_bytes(header) as usize];
+                    peer.read_exact(&mut body).unwrap();
+                    body
+                };
+                let body = read(&mut peer);
+                assert_eq!(body[0], b'{');
+                let envelope: Envelope<AgentRequest> = serde_json::from_slice(&body).unwrap();
+                assert_eq!(envelope.binary_stream, Some(1));
+                let mut response = Envelope::new(AgentResponse::Started);
+                if binary {
+                    response.binary_stream = Some(1);
+                }
+                peer.write_all(&encode_message(&response).unwrap()).unwrap();
+                let body = read(&mut peer);
+                assert_eq!(body[0] == 0, binary);
+                let envelope = smolvm_protocol::binary_stream::decode_request(&body).unwrap();
+                assert_eq!(envelope.trace_id.as_deref(), Some("stream-trace"));
+                assert!(
+                    matches!(envelope.body, AgentRequest::Stdin { data } if data == [0, 255, 10])
+                );
+                let response = AgentResponse::Stdout {
+                    data: vec![0, 255, 10],
+                };
+                let mut frame = Vec::new();
+                if binary {
+                    smolvm_protocol::binary_stream::write_response(&mut frame, &response).unwrap();
+                } else {
+                    frame = encode_message(&response).unwrap();
+                }
+                for byte in frame {
+                    peer.write_all(&[byte]).unwrap();
+                }
+            });
+            let mut client = AgentClient::from_stream(stream);
+            client.set_trace_id("stream-trace".into());
+            client.send_raw(&AgentRequest::Ping).unwrap();
+            assert!(matches!(client.recv_raw().unwrap(), AgentResponse::Started));
+            client.send_stdin(&[0, 255, 10]).unwrap();
+            assert!(
+                matches!(client.recv_raw().unwrap(), AgentResponse::Stdout { data } if data == [0, 255, 10])
+            );
+            server.join().unwrap();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod state_probe_retry_tests {
+    //! A burst of concurrent commands fills the agent socket's accept queue,
+    //! and a state probe's connect then fails ("no error set after POLLHUP").
+    //! One such failure made a healthy machine read as not running.
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_probe_that_finds_the_accept_queue_full_is_retried() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let address = SockAddr::unix(&socket).unwrap();
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&address).unwrap();
+        listener.listen(0).unwrap();
+        let mut queued = Vec::new();
+        loop {
+            let client = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+            client.set_nonblocking(true).unwrap();
+            match client.connect(&address) {
+                Ok(()) => queued.push(client),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("filling the accept queue: {error}"),
+            }
+            assert!(queued.len() < 64, "the accept queue never filled");
+        }
+        let single_attempt = AgentClient::connect_with_timeouts_ms(&socket, 3000, 3000)
+            .err()
+            .expect("a connect to a full accept queue fails");
+        assert!(
+            single_attempt.to_string().contains("POLLHUP"),
+            "{single_attempt}"
+        );
+
+        let server = std::thread::spawn(move || {
+            // The VMM catches up: the queued connections are accepted (and,
+            // their clients gone, read as closed), then the probe's retry.
+            std::thread::sleep(Duration::from_millis(25));
+            drop(queued);
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut header = [0; 4];
+                if stream.read_exact(&mut header).is_err() {
+                    continue;
+                }
+                let mut request = vec![0; u32::from_be_bytes(header) as usize];
+                stream.read_exact(&mut request).unwrap();
+                let pong = AgentResponse::Pong {
+                    version: PROTOCOL_VERSION,
+                    capabilities: Vec::new(),
+                };
+                stream.write_all(&encode_message(&pong).unwrap()).unwrap();
+                return;
+            }
+        });
+        AgentClient::connect_for_state_probe(&socket)
+            .and_then(|mut client| client.ping())
+            .expect("the retry is accepted and answered");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_probe_of_a_socket_nobody_listens_on_fails_without_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agent.sock");
+        // Leave a bound socket file without ever listening on it. If another
+        // test thread forks before close, its inherited descriptor must not
+        // keep accepting connections until exec.
+        let bound =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        bound
+            .bind(&socket2::SockAddr::unix(&socket).unwrap())
+            .unwrap();
+        drop(bound);
+        let started = Instant::now();
+        assert!(AgentClient::connect_for_state_probe(&socket).is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "a refused probe waited {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[cfg(test)]
+mod run_config_machine_tests {
+    use super::RunConfig;
+    use crate::config::VmRecord;
+
+    /// A run bound to a machine names the machine's user as the workload's,
+    /// whatever user the run itself is for, so a keep-alive container it
+    /// establishes maps host-directory mounts for the workload (#2592).
+    #[test]
+    fn a_run_in_a_machine_names_the_machine_user_as_the_workload_user() {
+        let mut record = VmRecord::new("m".into(), 1, 512, vec![], vec![], false);
+        record.image = Some("alpine".into());
+        record.user = Some("2000".into());
+        let config = RunConfig::new("alpine", vec!["true".into()])
+            .with_user(Some("0".into()))
+            .in_machine(&record, "m", &[]);
+        assert_eq!(config.user.as_deref(), Some("0"));
+        assert_eq!(config.workload_user.as_deref(), Some("2000"));
+
+        record.user = None;
+        let config = RunConfig::new("alpine", vec!["true".into()]).in_machine(&record, "m", &[]);
+        assert_eq!(config.workload_user, None);
     }
 }

@@ -19,6 +19,13 @@ source cannot run `machine exec` while frozen. The flag works with both single
 and batch branches. The HTTP branch request and automatic pool creation request
 accept `"freezeSource": true`; a pool retains this setting for refills.
 
+Every branch gets a fresh hostname, machine-id and SSH host keys. Build tools
+that key a per-machine cache by `/etc/machine-id` (Nx names its cache database
+after it) therefore see an empty cache in each child. For a fan-out that stays
+within one tenant, the HTTP branch request accepts `"keepMachineId": true` to
+leave the source's machine-id in the child; hostname and SSH host keys are still
+re-minted.
+
 ```bash
 smolvm machine branch --from source --name child --freeze-source
 smolvm machine branch --from source --name child-2  # reuses the frozen checkpoint
@@ -102,6 +109,19 @@ That branch can take longer and requires space for the flattened disk. The activ
 writable layer is never flattened; existing children retain their disk contents.
 A compaction failure fails the branch before capture instead of proceeding toward
 the limit. This does not remove the separate logical branch-ancestry safety limit.
+
+The layers a checkpoint restore installs under a machine's writable disk are
+compacted like branch layers, so a machine restored from a deep checkpoint, or
+branched from one, is shortened at its first branch instead of keeping every
+captured layer. A branch of a frozen source sits on that source's disk, which is
+never replaced while branches read it; once that disk is eight or more layers
+deep, the next branch first folds the layers beneath it, and if that is not
+enough copies it once into a standalone disk that the source keeps and every
+later branch of it shares. A chain of frozen sources, each the previous one's
+branch, therefore stays short as well. A live branch of a machine that is still
+deeper than 32 layers goes ahead and flattens the generation it creates before
+its children open it; only a chain of 64 layers, which takes that flatten failing
+again and again, is refused.
 
 `GET /api/v1/machines/{name}` reports `diskChainDepth`: the maximum number of backing
 layers across the machine's storage, overlay and cache disks. A standalone disk

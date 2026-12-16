@@ -17,4 +17,7 @@ resolve; `app` reaches `db` by address only. Each network leases from its own
 pool, so two networks can hand out the same address.
 
 `--network` implies `--net`, needs the virtio-net backend (TSI is refused) and
-cannot be combined with `--guest-subnet`.
+cannot be combined with `--guest-subnet`. Membership is a grant that no allow
+list narrows, but a `--deny-cidr` covering a member's address wins over it: the
+machine's packets to that member are dropped, both its own connections and its
+replies, and the attempts are recorded as egress denials.

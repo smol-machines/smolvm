@@ -22,6 +22,9 @@ const LOCK_DIR: &str = "locks";
 /// (see [`BlobCache::record_pull`]); a directory, so the blob walks skip it.
 const REFS_DIR: &str = "refs";
 
+/// Records of which registry and repository delivered each cached blob.
+const ORIGIN_DIR: &str = "origins";
+
 /// What one pull of a reference left in the cache.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PulledRef {
@@ -141,7 +144,7 @@ pub struct BlobCache {
 impl BlobCache {
     /// Open or create a cache at the default location.
     pub fn open_default() -> std::io::Result<Self> {
-        let cache_dir = dirs::cache_dir()
+        let cache_dir = smolvm_paths::cache_dir()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no cache dir"))?
             .join("smolvm-registry")
             .join("blobs");
@@ -194,20 +197,33 @@ impl BlobCache {
         if let Some(path) = self.get(digest) {
             return Ok(path);
         }
-        let mut source = fs::File::open(source)?;
         // A `.partial` file is excluded from eviction until it is published.
-        let mut staged = tempfile::Builder::new()
+        // `fs::copy` clones where the filesystem can (APFS, and reflinks on
+        // Linux), so a pack of gigabytes is not written out again; the copy
+        // is then hashed, so what gets published is what was checked.
+        let staged = tempfile::Builder::new()
             .suffix(".partial")
-            .tempfile_in(&self.root)?;
+            .make_in(&self.root, |path| {
+                if path.exists() {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                let staged = fs::copy(source, path)
+                    .and_then(|_| private_to_owner(path))
+                    .and_then(|()| fs::OpenOptions::new().read(true).write(true).open(path));
+                if staged.is_err() {
+                    let _ = fs::remove_file(path);
+                }
+                staged
+            })?;
         let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 1024 * 1024];
+        let mut buffer = vec![0u8; 1024 * 1024];
         let mut size = 0u64;
+        let mut copy = staged.as_file();
         loop {
-            let count = source.read(&mut buffer)?;
+            let count = copy.read(&mut buffer)?;
             if count == 0 {
                 break;
             }
-            staged.write_all(&buffer[..count])?;
             hasher.update(&buffer[..count]);
             size += count as u64;
         }
@@ -258,6 +274,7 @@ impl BlobCache {
             }
             let _ = fs::remove_dir_all(self.root.join(MANIFEST_DIR));
             let _ = fs::remove_dir_all(self.root.join(REFS_DIR));
+            let _ = fs::remove_dir_all(self.root.join(ORIGIN_DIR));
         }
         Ok(freed)
     }
@@ -515,8 +532,30 @@ impl BlobCache {
         Ok(true)
     }
 
+    /// Record that `registry`/`repo` delivered the blob `digest` here. A
+    /// cached blob serves a later pull only from a repository it came from,
+    /// so naming its digest in another repository's manifest gets nothing.
+    pub fn record_origin(&self, registry: &str, repo: &str, digest: &str) -> io::Result<()> {
+        let Some(path) = self.scoped_path(ORIGIN_DIR, registry, repo, digest) else {
+            return Ok(());
+        };
+        fs::create_dir_all(self.root.join(ORIGIN_DIR))?;
+        fs::write(path, b"")
+    }
+
+    /// Whether [`Self::record_origin`] recorded `registry`/`repo` for `digest`.
+    pub fn has_origin(&self, registry: &str, repo: &str, digest: &str) -> bool {
+        self.scoped_path(ORIGIN_DIR, registry, repo, digest)
+            .is_some_and(|path| path.is_file())
+    }
+
     /// Where a digest-addressed manifest lives, or `None` for a malformed digest.
     fn manifest_path(&self, registry: &str, repo: &str, digest: &str) -> Option<PathBuf> {
+        self.scoped_path(MANIFEST_DIR, registry, repo, digest)
+    }
+
+    /// A per-registry-and-repository record of `digest` under `dir`.
+    fn scoped_path(&self, dir: &str, registry: &str, repo: &str, digest: &str) -> Option<PathBuf> {
         let hex = digest.strip_prefix("sha256:")?;
         if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
@@ -525,7 +564,7 @@ impl BlobCache {
         scope.update(registry.as_bytes());
         scope.update([0]);
         scope.update(repo.as_bytes());
-        Some(self.root.join(MANIFEST_DIR).join(format!(
+        Some(self.root.join(dir).join(format!(
             "{:x}-{}",
             scope.finalize(),
             hex.to_ascii_lowercase()
@@ -537,6 +576,25 @@ impl BlobCache {
         // Store as flat files: "sha256:abc..." → "sha256_abc..."
         let filename = digest.replace(':', "_");
         self.root.join(filename)
+    }
+}
+
+/// Give a copied file the mode a new file of the cache has. `fs::copy` brings
+/// the source's mode with it: a read-only pack would leave a copy that cannot
+/// be opened to be synced, and a pack anyone may write would leave a blob
+/// anyone may change after its digest was checked.
+fn private_to_owner(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = fs::metadata(path)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)
     }
 }
 
@@ -564,6 +622,27 @@ mod tests {
         assert!(cache.get(digest).is_some());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_pack_does_not_take_its_source_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().join("cache"), 8).unwrap();
+        // A pack nobody may write is still imported, and one anybody may
+        // write does not leave a blob anybody may change.
+        for (mode, contents) in [(0o444, &b"read-only pack"[..]), (0o666, &b"open pack"[..])] {
+            let source = tmp.path().join(format!("pack-{mode:o}.smolmachine"));
+            fs::write(&source, contents).unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(mode)).unwrap();
+            let digest = format!("sha256:{:x}", Sha256::digest(contents));
+
+            let cached = cache.put_file_verified(&digest, &source).unwrap();
+            assert_eq!(fs::read(&cached).unwrap(), contents);
+            let cached_mode = fs::metadata(&cached).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cached_mode, 0o600, "source mode {mode:o}");
+        }
+    }
+
     #[test]
     fn local_file_import_is_content_addressed_and_independent_of_source() {
         let tmp = tempfile::tempdir().unwrap();
@@ -580,6 +659,11 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         assert!(cache.get(&wrong).is_none());
+        assert_eq!(
+            fs::read_dir(tmp.path().join("cache")).unwrap().count(),
+            0,
+            "a refused import leaves no staged copy behind"
+        );
 
         let cached = cache.put_file_verified(&digest, &source).unwrap();
         fs::remove_file(&source).unwrap();

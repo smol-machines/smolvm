@@ -922,6 +922,16 @@ pub fn generations_from_history(
         .collect()
 }
 
+/// An export forwards objects unopened and the packer follows links, so a
+/// store entry that is not a regular file is refused here the way
+/// [`decode_object`] refuses it on read.
+fn require_object_file(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(invalid("checkpoint object is not a regular file"));
+    }
+    Ok(())
+}
+
 /// Export `directory` as ONE file that carries its history: the checkpoint's
 /// index, the indexes of up to `limit` retained generations, and every object
 /// any of them references, packed as a `Chunked` checkpoint. Restoring such a
@@ -976,6 +986,7 @@ pub fn export_with_history(
     let objects = directory.join("objects");
     for hash in &hashes {
         let source = objects.join(hash);
+        require_object_file(&source)?;
         let target = staging.join("objects").join(hash);
         if fs::hard_link(&source, &target).is_err() {
             fs::copy(&source, &target)?;
@@ -1721,7 +1732,6 @@ fn allocated(meta: &fs::Metadata) -> u64 {
     meta.blocks().saturating_mul(512)
 }
 
-#[cfg(unix)]
 fn is_object_name(name: &str) -> bool {
     name.len() == 64
         && name
@@ -1878,6 +1888,55 @@ pub fn prune(_cache: &Path) -> io::Result<u64> {
         io::ErrorKind::Unsupported,
         "stored checkpoints require Linux or macOS",
     ))
+}
+
+/// Bytes materializing `index` writes: every stored chunk, holes excluded.
+/// Every entry may name the same object, so this can be far more than the
+/// objects a checkpoint file carries.
+fn written_bytes(index: &Index) -> u64 {
+    let chunk = CHUNK_SIZE as u64;
+    index
+        .files
+        .iter()
+        .map(|file| {
+            file.chunks
+                .iter()
+                .enumerate()
+                .filter(|(_, hash)| hash.is_some())
+                .map(|(i, _)| chunk.min(file.size.saturating_sub(i as u64 * chunk)))
+                .sum::<u64>()
+        })
+        .sum()
+}
+
+/// Refuse an index whose materialization would write more than the
+/// extraction limit an artifact's payload is held to.
+fn within_import_budget(index: &Index) -> io::Result<()> {
+    let written = written_bytes(index);
+    let limit = smolvm_pack::extract::max_extract_bytes();
+    if written > limit {
+        return Err(invalid(format!(
+            "checkpoint would write {written} bytes, over the extraction limit of {limit} \
+             (SMOLVM_PACK_MAX_EXTRACT_BYTES)"
+        )));
+    }
+    Ok(())
+}
+
+/// Hold a checkpoint unpacked from a file someone else wrote, its own index
+/// and every retained generation's, to the extraction limit: what restoring
+/// any of them writes is decided by the index, not by the objects carried.
+pub fn check_import_budget(directory: &Path) -> io::Result<()> {
+    within_import_budget(&read_index(directory)?)?;
+    if let Ok(generations) = fs::read_dir(directory.join(GENERATIONS)) {
+        for generation in generations {
+            let index = generation?.path().join(INDEX);
+            if index.is_file() {
+                within_import_budget(&read_index_from(&index)?)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_index(index: &Index) -> io::Result<()> {
@@ -2251,6 +2310,14 @@ fn materialize_generation(
         {
             fs::remove_file(&destination)?;
             cloned = false;
+        }
+        // macOS clonefile preserves read-only modes from the pristine base.
+        // Only our private clone needs write access while applying the diff;
+        // restore the recorded mode below once its contents are complete.
+        #[cfg(unix)]
+        if cloned {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
         }
         let file = File::options()
             .read(true)
@@ -2876,6 +2943,228 @@ pub struct ExportStats {
     pub base_objects: usize,
 }
 
+/// Marker inside a published checkpoint whose objects are still arriving.
+pub const IMPORTING: &str = ".importing";
+/// Marker inside a published checkpoint whose import stopped short: the
+/// objects it lacks will not arrive.
+pub const IMPORT_FAILED: &str = ".import-failed";
+
+/// Whether the stored checkpoint at `directory` is still being imported.
+pub fn is_importing(directory: &Path) -> bool {
+    directory.join(IMPORTING).exists()
+}
+
+/// Unpack a chunked checkpoint's payload (the zstd tar a [`export_chunked`]
+/// file carries) straight into `directory`, its final place in the store, so
+/// a restore can use it before every object has arrived.
+///
+/// `directory` must not exist. It holds [`IMPORTING`] until the last object is
+/// in. Each object appears under its name only once whole, so a reader never
+/// sees part of one; one that is not there yet is still coming. `with_index`
+/// runs once the index is in, before any object (a delta links its base's
+/// objects there). `ready` runs once every object of the files `early` names
+/// is present; a file exported in restore order reaches that well before its
+/// end; it also waits for the first chunk of every other file, an image's
+/// header. On failure the directory is marked [`IMPORT_FAILED`] and kept, since
+/// a restore may already read it.
+pub fn unpack_streamed(
+    payload: impl Read,
+    directory: &Path,
+    early: &dyn Fn(&str) -> bool,
+    with_index: impl FnOnce(&Path) -> io::Result<()>,
+    ready: impl FnOnce(),
+) -> io::Result<()> {
+    fs::create_dir(directory)?;
+    fs::write(directory.join(IMPORTING), b"1\n")?;
+    let result = unpack_streamed_into(payload, directory, early, with_index, ready);
+    match &result {
+        Ok(()) => fs::remove_file(directory.join(IMPORTING))?,
+        Err(_) => {
+            let _ = fs::write(directory.join(IMPORT_FAILED), b"1\n");
+        }
+    }
+    result
+}
+
+/// Finish an [`unpack_streamed`] that stopped short (its process ended), from
+/// the same payload: objects already in are kept, the rest are written as the
+/// first time. `directory` must still be marked [`IMPORTING`] and not
+/// [`IMPORT_FAILED`]; on failure it is marked failed.
+pub fn resume_streamed(payload: impl Read, directory: &Path) -> io::Result<()> {
+    if !is_importing(directory) || directory.join(IMPORT_FAILED).exists() {
+        return Err(invalid("no import of this checkpoint to resume"));
+    }
+    // Partial objects the stopped import was writing.
+    if let Ok(entries) = fs::read_dir(directory.join("objects")) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(".part-") {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    let result = unpack_streamed_into(payload, directory, &|_| false, |_| Ok(()), || {});
+    match &result {
+        Ok(()) => fs::remove_file(directory.join(IMPORTING))?,
+        Err(_) => {
+            let _ = fs::write(directory.join(IMPORT_FAILED), b"1\n");
+        }
+    }
+    result
+}
+
+fn unpack_streamed_into(
+    payload: impl Read,
+    directory: &Path,
+    early: &dyn Fn(&str) -> bool,
+    with_index: impl FnOnce(&Path) -> io::Result<()>,
+    ready: impl FnOnce(),
+) -> io::Result<()> {
+    let objects = directory.join("objects");
+    fs::create_dir_all(&objects)?;
+    let mut archive = tar::Archive::new(zstd::stream::Decoder::new(payload)?);
+    let mut with_index = Some(with_index);
+    let mut ready = Some(ready);
+    // Objects the early files still wait for, once the index is known.
+    let mut waiting: Option<HashSet<String>> = None;
+    let mut check_ready = |waiting: &Option<HashSet<String>>| {
+        if waiting.as_ref().is_some_and(HashSet::is_empty) {
+            if let Some(ready) = ready.take() {
+                ready();
+            }
+        }
+    };
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let name = path.to_string_lossy().trim_end_matches('/').to_string();
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            if name == "objects" || name == "layers" || name == GENERATIONS {
+                continue;
+            }
+            match name.strip_prefix("generations/") {
+                Some(id) if valid_generation_id(id) => {
+                    fs::create_dir_all(directory.join(&name))?;
+                    continue;
+                }
+                _ => return Err(invalid(format!("unexpected checkpoint entry {name}"))),
+            }
+        }
+        if !kind.is_file() {
+            return Err(invalid(format!("unexpected checkpoint entry {name}")));
+        }
+        if let Some(hash) = name.strip_prefix("objects/") {
+            if !is_object_name(hash) || entry.size() > (CHUNK_SIZE + 128 * 1024) as u64 {
+                return Err(invalid(format!("unexpected checkpoint object {name}")));
+            }
+            if waiting.is_none() {
+                return Err(invalid("a checkpoint's objects came before its index"));
+            }
+            // A resumed import, or a delta's base, may already hold it.
+            if !objects.join(hash).exists() {
+                let part = objects.join(format!(".part-{hash}"));
+                write_entry(&mut entry, &part)?;
+                fs::rename(&part, objects.join(hash))?;
+            }
+            if let Some(waiting) = waiting.as_mut() {
+                waiting.remove(hash);
+            }
+            check_ready(&waiting);
+            continue;
+        }
+        let generation_index = name
+            .strip_prefix("generations/")
+            .and_then(|rest| rest.strip_suffix("/checkpoint.json"))
+            .is_some_and(valid_generation_id);
+        if name != INDEX && !generation_index {
+            return Err(invalid(format!("unexpected checkpoint entry {name}")));
+        }
+        if entry.size() > 256 * 1024 * 1024 {
+            return Err(invalid("checkpoint index too large"));
+        }
+        let target = directory.join(&name);
+        let part = target.with_extension("json.part");
+        write_entry(&mut entry, &part)?;
+        within_import_budget(&read_index_from(&part)?)?;
+        fs::rename(&part, &target)?;
+        if name == INDEX {
+            let index = read_index(directory)?;
+            if let Some(with_index) = with_index.take() {
+                with_index(directory)?;
+            }
+            waiting = Some(
+                index
+                    .files
+                    .iter()
+                    .flat_map(|file| chunks_before_resume(file, early(&file.path)))
+                    .flatten()
+                    .filter(|hash| !objects.join(hash).exists())
+                    .cloned()
+                    .collect(),
+            );
+            check_ready(&waiting);
+        }
+    }
+    if waiting.is_none() {
+        return Err(invalid("the checkpoint carries no index"));
+    }
+    let missing = missing_objects(directory)?;
+    if !missing.is_empty() {
+        return Err(invalid(format!(
+            "checkpoint is missing {} object(s)",
+            missing.len()
+        )));
+    }
+    check_ready(&waiting);
+    Ok(())
+}
+
+fn write_entry(entry: &mut impl Read, path: &Path) -> io::Result<()> {
+    let mut file = File::options().write(true).create_new(true).open(path)?;
+    io::copy(entry, &mut file)?;
+    Ok(())
+}
+
+/// Whether `path` is a storage or overlay disk layer: what a restore can
+/// serve from the store as the guest reads it rather than before it boots.
+pub fn is_served_disk(path: &str) -> bool {
+    path.starts_with("checkpoint/disks/storage/") || path.starts_with("checkpoint/disks/overlay/")
+}
+
+/// The chunks of `file` a restore needs before the machine resumes: all of
+/// them for an `early` file, otherwise only the first (an image's header,
+/// which the restore reads to check its chain).
+fn chunks_before_resume(file: &StoredFile, early: bool) -> &[Option<String>] {
+    if early {
+        &file.chunks
+    } else {
+        &file.chunks[..file.chunks.len().min(1)]
+    }
+}
+
+/// The index's objects in the order a restore needs them: guest RAM first,
+/// then the rest of what a machine cannot resume without (files that are not
+/// [`is_served_disk`], and each disk's header), then the disks it can read as
+/// it runs, each from start to end. Each object once, where first needed.
+fn restore_order(index: &Index) -> Vec<String> {
+    let mut files: Vec<&StoredFile> = index.files.iter().collect();
+    files.sort_by_key(|file| !file.path.ends_with("memory.bin"));
+    let before_resume = files
+        .iter()
+        .flat_map(|file| chunks_before_resume(file, !is_served_disk(&file.path)));
+    let served = files
+        .iter()
+        .filter(|file| is_served_disk(&file.path))
+        .flat_map(|file| &file.chunks);
+    let mut seen = HashSet::new();
+    before_resume
+        .chain(served)
+        .flatten()
+        .filter(|hash| seen.insert(hash.as_str()))
+        .cloned()
+        .collect()
+}
+
 /// Export the stored checkpoint at `directory` as one `Chunked` file holding
 /// its index and objects. With `base` (another stored checkpoint), every
 /// object the base's own index references is left out and the manifest names
@@ -2887,6 +3176,29 @@ pub fn export_chunked(
     base: Option<&Path>,
     output: &Path,
     decorate: impl FnOnce(&mut PackManifest),
+) -> io::Result<ExportStats> {
+    export_chunked_with(directory, base, output, decorate, true)
+}
+
+/// [`export_chunked`] without syncing the artifact's bytes before it is
+/// published. The bytes are whole for every reader on this host at once, but
+/// the caller owns durability: it must sync the file before relying on it
+/// across a crash, and verify a copy it did not see synced.
+pub fn export_chunked_deferred_sync(
+    directory: &Path,
+    base: Option<&Path>,
+    output: &Path,
+    decorate: impl FnOnce(&mut PackManifest),
+) -> io::Result<ExportStats> {
+    export_chunked_with(directory, base, output, decorate, false)
+}
+
+fn export_chunked_with(
+    directory: &Path,
+    base: Option<&Path>,
+    output: &Path,
+    decorate: impl FnOnce(&mut PackManifest),
+    durable: bool,
 ) -> io::Result<ExportStats> {
     if output.exists() {
         return Err(io::Error::new(
@@ -2915,6 +3227,7 @@ pub fn export_chunked(
             continue;
         }
         let source = objects.join(hash);
+        require_object_file(&source)?;
         let target = staging.join("objects").join(hash);
         if fs::hard_link(&source, &target).is_err() {
             fs::copy(&source, &target)?;
@@ -2922,6 +3235,7 @@ pub fn export_chunked(
         stats.objects += 1;
         stats.object_bytes += fs::metadata(&target)?.len();
     }
+    let order = restore_order(&own);
     let mut manifest = own.manifest;
     {
         let checkpoint = manifest
@@ -2958,14 +3272,20 @@ pub fn export_chunked(
         };
     }
     decorate(&mut manifest);
-    let collector =
+    let mut collector =
         smolvm_pack::assets::AssetCollector::new(staging).map_err(|e| invalid(e.to_string()))?;
+    collector.set_object_order(order);
     let artifact = temporary.path().join("export.smolcheckpoint");
-    let info = smolvm_pack::packer::Packer::new(manifest)
-        .with_asset_collector(collector)
+    let mut packer = smolvm_pack::packer::Packer::new(manifest).with_asset_collector(collector);
+    if !durable {
+        packer = packer.with_deferred_artifact_sync();
+    }
+    let info = packer
         .pack_artifact(&artifact)
         .map_err(|e| invalid(e.to_string()))?;
-    File::open(&artifact)?.sync_all()?;
+    if durable {
+        File::open(&artifact)?.sync_all()?;
+    }
     publish(&artifact, output)?;
     stats.bytes = info.total_size;
     Ok(stats)
@@ -3009,6 +3329,27 @@ pub fn complete_from_base(directory: &Path, base: &Path) -> io::Result<usize> {
     Ok(linked)
 }
 
+/// Link into `directory` every object its index names that it lacks and the
+/// stored checkpoint `base` holds: a delta arriving with [`unpack_streamed`],
+/// whose other objects are still on their way. Returns how many it linked.
+pub fn link_from_base(directory: &Path, base: &Path) -> io::Result<usize> {
+    let objects = directory.join("objects");
+    let base_objects = base.join("objects");
+    let mut linked = 0;
+    for hash in missing_objects(directory)? {
+        let source = base_objects.join(&hash);
+        if !source.is_file() {
+            continue;
+        }
+        match fs::hard_link(&source, objects.join(&hash)) {
+            Ok(()) => linked += 1,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(linked)
+}
+
 /// Make a stored checkpoint's objects available to later captures through the
 /// store's object cache, so a machine restored from it captures only what it
 /// changes. Existing cache objects are kept.
@@ -3017,17 +3358,63 @@ pub fn adopt_objects(store: &Path, directory: &Path) -> io::Result<usize> {
     let _lock = cache_lock(store, false)?;
     let cache = store.join("objects");
     fs::create_dir_all(&cache)?;
-    let mut adopted = 0;
-    for entry in fs::read_dir(directory.join("objects"))? {
-        let entry = entry?;
-        match fs::hard_link(entry.path(), cache.join(entry.file_name())) {
-            Ok(()) => adopted += 1,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+    // Only objects this checkpoint's indexes name, each read the way a
+    // restore reads it: a later capture reuses a cached object by its name
+    // alone, so one whose bytes do not hash to that name would put another
+    // file's contents into that capture.
+    let expected = indexed_object_sizes(directory)?;
+    let adopted = std::sync::atomic::AtomicUsize::new(0);
+    let objects = directory.join("objects");
+    for_each_parallel(worker_threads(), expected.into_iter(), |(hash, size)| {
+        let cached = cache.join(&hash);
+        if fs::symlink_metadata(&cached).is_ok() {
+            return Ok(());
+        }
+        let source = objects.join(&hash);
+        if fs::symlink_metadata(&source).is_err() {
+            return Ok(());
+        }
+        read_object(&source, &hash, size)?;
+        match fs::hard_link(&source, &cached) {
+            Ok(()) => {
+                adopted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error),
+        }
+    })?;
+    File::open(&cache)?.sync_all()?;
+    Ok(adopted.into_inner())
+}
+
+/// Every object the checkpoint at `directory` names, in its own index or a
+/// retained generation's, with the length its chunk decodes to.
+fn indexed_object_sizes(directory: &Path) -> io::Result<HashMap<String, usize>> {
+    let mut indexes = vec![read_index(directory)?];
+    let generations = directory.join(GENERATIONS);
+    if generations.is_dir() {
+        for entry in fs::read_dir(&generations)? {
+            let entry = entry?;
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if valid_generation_id(&id) && entry.file_type()?.is_dir() {
+                indexes.push(read_index_from(&entry.path().join(INDEX))?);
+            }
         }
     }
-    File::open(&cache)?.sync_all()?;
-    Ok(adopted)
+    let mut sizes = HashMap::new();
+    for index in &indexes {
+        let chunk = index.chunk_size as u64;
+        for file in &index.files {
+            for (i, hash) in file.chunks.iter().enumerate() {
+                let Some(hash) = hash else { continue };
+                let start = i as u64 * chunk;
+                let size = chunk.min(file.size.saturating_sub(start)) as usize;
+                sizes.insert(hash.clone(), size);
+            }
+        }
+    }
+    Ok(sizes)
 }
 
 /// What [`materialize_over`] did.
@@ -3058,6 +3445,18 @@ pub fn materialize_over(
     directory: &Path,
     output: &Path,
     base: Option<(&Path, &Path)>,
+) -> io::Result<MaterializeStats> {
+    materialize_over_except(directory, output, base, &|_| false)
+}
+
+/// [`materialize_over`], leaving out the files `skip` names by index path:
+/// a restore serving its disks lazily from the stored checkpoint does not
+/// write them. [`materialize_missing`] adds them later if needed.
+pub fn materialize_over_except(
+    directory: &Path,
+    output: &Path,
+    base: Option<(&Path, &Path)>,
+    skip: &dyn Fn(&str) -> bool,
 ) -> io::Result<MaterializeStats> {
     let index = read_index(directory)?;
     let base = base
@@ -3099,6 +3498,9 @@ pub fn materialize_over(
     let threads = worker_threads();
     let mut stats = MaterializeStats::default();
     for entry in &index.files {
+        if skip(&entry.path) {
+            continue;
+        }
         let destination = output.join(&entry.path);
         fs::create_dir_all(
             destination
@@ -3160,6 +3562,265 @@ pub fn materialize_over(
         "checkpoint materialized over base"
     );
     Ok(stats)
+}
+
+/// Write into the materialization `output` each file of the stored
+/// checkpoint at `directory` that `select` names and `output` lacks: the
+/// files [`materialize_over_except`] left out. Each appears whole or not at
+/// all. Returns how many files were written.
+pub fn materialize_missing(
+    directory: &Path,
+    output: &Path,
+    select: &dyn Fn(&str) -> bool,
+) -> io::Result<usize> {
+    let index = read_index(directory)?;
+    let objects = directory.join("objects");
+    let threads = worker_threads();
+    let mut written = 0;
+    for entry in index.files.iter().filter(|entry| select(&entry.path)) {
+        let destination = output.join(&entry.path);
+        if fs::symlink_metadata(&destination).is_ok() {
+            continue;
+        }
+        let parent = destination
+            .parent()
+            .ok_or_else(|| invalid("missing asset parent"))?;
+        fs::create_dir_all(parent)?;
+        // Unique per call: two installs in one process may complete one tree.
+        static PARTIALS: AtomicU64 = AtomicU64::new(0);
+        let partial = parent.join(format!(
+            ".{}.partial-{}-{}",
+            destination
+                .file_name()
+                .ok_or_else(|| invalid("missing asset name"))?
+                .to_string_lossy(),
+            std::process::id(),
+            PARTIALS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_file(&partial);
+        let result = (|| -> io::Result<()> {
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&partial)?;
+            file.set_len(entry.size)?;
+            let jobs = entry.chunks.iter().enumerate().filter_map(|(index, hash)| {
+                let offset = index as u64 * CHUNK_SIZE as u64;
+                Some((offset, hash.as_ref()?))
+            });
+            for_each_parallel(threads, jobs, |(offset, hash)| {
+                let count = (entry.size - offset).min(CHUNK_SIZE as u64) as usize;
+                write_at(
+                    &file,
+                    offset,
+                    &read_object(&objects.join(hash), hash, count)?,
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(entry.mode))?;
+            }
+            file.sync_all()?;
+            fs::rename(&partial, &destination)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        result?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// One file of a stored checkpoint, read a chunk at a time: what a disk
+/// served lazily from the checkpoint reads before its VMM takes over.
+pub struct ChunkedFile {
+    objects: std::path::PathBuf,
+    file: StoredFile,
+}
+
+impl ChunkedFile {
+    /// The file at index path `path` of the stored checkpoint at `directory`.
+    pub fn open(directory: &Path, path: &str) -> io::Result<Self> {
+        let file = read_index(directory)?
+            .files
+            .into_iter()
+            .find(|file| file.path == path)
+            .ok_or_else(|| invalid("the checkpoint has no such file"))?;
+        Ok(Self {
+            objects: directory.join("objects"),
+            file,
+        })
+    }
+
+    /// The file's size in bytes.
+    pub fn size(&self) -> u64 {
+        self.file.size
+    }
+
+    /// Bytes per chunk; the last chunk may be shorter.
+    pub fn chunk_size() -> u64 {
+        CHUNK_SIZE as u64
+    }
+
+    /// How many chunks the file has.
+    pub fn chunks(&self) -> usize {
+        self.file.chunks.len()
+    }
+
+    /// Whether chunk `index` is all zeros, held by no object.
+    pub fn is_zero(&self, index: usize) -> bool {
+        self.file.chunks.get(index).is_some_and(Option::is_none)
+    }
+
+    /// Chunk `index`, verified against its digest; `None` when it is zeros.
+    pub fn read(&self, index: usize) -> io::Result<Option<Vec<u8>>> {
+        let hash = self
+            .file
+            .chunks
+            .get(index)
+            .ok_or_else(|| invalid("chunk index out of range"))?;
+        let Some(hash) = hash else { return Ok(None) };
+        let offset = index as u64 * CHUNK_SIZE as u64;
+        let count = (self.file.size - offset).min(CHUNK_SIZE as u64) as usize;
+        read_object(&self.objects.join(hash), hash, count).map(Some)
+    }
+}
+
+/// How many of a checkpoint's smallest chunk digests stand for all of them
+/// when two checkpoints are compared.
+const SKETCH_SIZE: usize = 256;
+const BASE_SKETCH: &str = "sketch";
+const BASE_TREE: &str = "tree";
+
+/// The `SKETCH_SIZE` smallest distinct chunk digests of `index`, sorted.
+fn sketch_of(index: &Index) -> Vec<String> {
+    let mut digests: Vec<&str> = index
+        .files
+        .iter()
+        .flat_map(|file| file.chunks.iter().flatten())
+        .map(String::as_str)
+        .collect();
+    digests.sort_unstable();
+    digests.dedup();
+    digests.truncate(SKETCH_SIZE);
+    digests.into_iter().map(str::to_owned).collect()
+}
+
+/// Estimated share of chunks two checkpoints have in common (their Jaccard
+/// similarity), from their sketches: of the smallest digests across both,
+/// the fraction both hold.
+fn sketch_similarity(a: &[String], b: &[String]) -> f64 {
+    let mut union: Vec<&String> = a.iter().chain(b).collect();
+    union.sort_unstable();
+    union.dedup();
+    union.truncate(SKETCH_SIZE);
+    if union.is_empty() {
+        return 0.0;
+    }
+    let shared = union
+        .iter()
+        .filter(|digest| a.binary_search(digest).is_ok() && b.binary_search(digest).is_ok())
+        .count();
+    shared as f64 / union.len() as f64
+}
+
+/// Record the materialized `tree` of the stored checkpoint at `directory` in
+/// `library`, so a later restore can build over it: the entry keeps its own
+/// copy of the index, so the tree stays usable after the stored checkpoint is
+/// forgotten, and a sketch of its chunks, so a checkpoint with no recorded
+/// ancestor (a sibling branched from the same machine) can still find it.
+/// Keeps the `keep` most recently used entries; the trees themselves are not
+/// touched.
+pub fn remember_base(library: &Path, directory: &Path, tree: &Path, keep: usize) -> io::Result<()> {
+    let index = read_index(directory)?;
+    fs::create_dir_all(library)?;
+    let name = digest(tree.as_os_str().as_encoded_bytes());
+    let entry = library.join(&name[..32]);
+    let staging = tempfile::Builder::new()
+        .prefix(".base-")
+        .tempdir_in(library)?;
+    fs::copy(directory.join(INDEX), staging.path().join(INDEX))?;
+    fs::write(
+        staging.path().join(BASE_SKETCH),
+        sketch_of(&index).join("\n"),
+    )?;
+    fs::write(
+        staging.path().join(BASE_TREE),
+        tree.as_os_str().as_encoded_bytes(),
+    )?;
+    let _ = fs::remove_dir_all(&entry);
+    fs::rename(staging.keep(), &entry)?;
+    let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = fs::read_dir(library)?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|entry| {
+            let used = fs::metadata(entry.path().join(BASE_SKETCH))
+                .and_then(|meta| meta.modified())
+                .ok()?;
+            Some((used, entry.path()))
+        })
+        .collect();
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    for (_, stale) in entries.into_iter().skip(keep) {
+        let _ = fs::remove_dir_all(stale);
+    }
+    Ok(())
+}
+
+/// The base in `library` sharing the most chunks with the stored checkpoint
+/// at `directory`: the entry to pass to [`materialize_over`] as the stored
+/// side, its tree, and the estimated share of chunks in common. Entries whose
+/// tree `alive` rejects are removed. `None` when no live tree shares any.
+pub fn closest_base(
+    library: &Path,
+    directory: &Path,
+    alive: impl Fn(&Path) -> bool,
+) -> io::Result<Option<(std::path::PathBuf, std::path::PathBuf, f64)>> {
+    let entries = match fs::read_dir(library) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let sketch = sketch_of(&read_index(directory)?);
+    let mut best: Option<(std::path::PathBuf, std::path::PathBuf, f64)> = None;
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let (Ok(tree), Ok(theirs)) = (
+            fs::read(path.join(BASE_TREE)),
+            fs::read_to_string(path.join(BASE_SKETCH)),
+        ) else {
+            continue;
+        };
+        #[cfg(unix)]
+        let tree = {
+            use std::os::unix::ffi::OsStringExt;
+            std::path::PathBuf::from(std::ffi::OsString::from_vec(tree))
+        };
+        #[cfg(not(unix))]
+        let tree = std::path::PathBuf::from(String::from_utf8_lossy(&tree).into_owned());
+        if !alive(&tree) {
+            let _ = fs::remove_dir_all(&path);
+            continue;
+        }
+        let theirs: Vec<String> = theirs.lines().map(str::to_owned).collect();
+        let score = sketch_similarity(&sketch, &theirs);
+        if score > 0.0 && best.as_ref().is_none_or(|(_, _, top)| score > *top) {
+            best = Some((path, tree, score));
+        }
+    }
+    if let Some((entry, _, _)) = &best {
+        // Recently used bases are the last to make room for new ones.
+        if let Ok(file) = File::options().write(true).open(entry.join(BASE_SKETCH)) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+    }
+    Ok(best)
 }
 
 /// Copy `count` bytes from `source` at `from` to `destination` at `offset`,
@@ -4099,6 +4760,8 @@ mod tests {
             sha256: String::new(),
         };
         manifest.checkpoint = Some(PortableCheckpointManifest {
+            memory_kept_beside: false,
+            volumes: Vec::new(),
             host_mounts: Vec::new(),
             version: 1,
             runtime_abi: "test".into(),
@@ -4106,6 +4769,7 @@ mod tests {
             cpu_contract: CheckpointCpuContract::LinuxKvmIntelPortableV1,
             cpus: 1,
             memory_mib: 64,
+            gpu_window_mib: None,
             storage_gib: None,
             overlay_gib: None,
             disk_durability: None,
@@ -4131,6 +4795,9 @@ mod tests {
             clock: None,
             guest_cpu_features: None,
             cache_disk: None,
+            agent_rootfs_digest: None,
+            nested_virt: false,
+            settings: Default::default(),
         });
         manifest
     }
@@ -4227,6 +4894,445 @@ mod tests {
         assert!(complete_from_base(&other, &empty).is_err());
     }
 
+    /// A deferred-sync export changes only when the bytes reach the disk:
+    /// the artifact is byte-for-byte the one a synced export writes, so every
+    /// reader (other hosts, older engines) sees the same checkpoint.
+    #[test]
+    fn a_deferred_sync_export_writes_the_same_artifact() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let directory = root.path().join("stored");
+        fs::create_dir(&directory).unwrap();
+        let chunks = |base: u8, count: usize| -> Vec<u8> {
+            (0..count)
+                .flat_map(|i| vec![base + i as u8; CHUNK_SIZE])
+                .collect()
+        };
+        let disk = chunks(10, 3);
+        let memory = chunks(20, 2);
+        let mut writer = Writer::new(&cache, &directory).unwrap();
+        let stored = [
+            ("checkpoint/disks/storage/0", &disk),
+            ("checkpoint/memory.bin", &memory),
+        ]
+        .iter()
+        .map(|(path, bytes)| {
+            writer
+                .ingest(path, bytes.len() as u64, 0o600, &mut bytes.as_slice())
+                .unwrap()
+        })
+        .collect();
+        writer
+            .finish(
+                &directory,
+                lineage_manifest(&"d".repeat(32), None, "t"),
+                stored,
+            )
+            .unwrap();
+
+        let synced = root.path().join("synced.checkpoint");
+        let deferred = root.path().join("deferred.checkpoint");
+        let a = export_chunked(&directory, None, &synced, |_| {}).unwrap();
+        let b = export_chunked_deferred_sync(&directory, None, &deferred, |_| {}).unwrap();
+        assert_eq!(a.bytes, b.bytes, "the same size is reported");
+        assert_eq!(a.objects, b.objects);
+        assert_eq!(
+            fs::read(&synced).unwrap(),
+            fs::read(&deferred).unwrap(),
+            "the same bytes are written"
+        );
+    }
+
+    #[test]
+    fn a_chunked_export_carries_the_index_then_ram_then_disks_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let directory = root.path().join("stored");
+        fs::create_dir(&directory).unwrap();
+        // Distinct chunks: disk chunk i holds 10 + i, RAM chunk i holds 20 + i.
+        let chunks = |base: u8, count: usize| -> Vec<u8> {
+            (0..count)
+                .flat_map(|i| vec![base + i as u8; CHUNK_SIZE])
+                .collect()
+        };
+        let disk = chunks(10, 3);
+        let memory = chunks(20, 2);
+        let mut writer = Writer::new(&cache, &directory).unwrap();
+        // The disk is ingested first, so the index lists it before RAM.
+        let stored = [
+            ("checkpoint/disks/storage/0", &disk),
+            ("checkpoint/memory.bin", &memory),
+        ]
+        .iter()
+        .map(|(path, bytes)| {
+            writer
+                .ingest(path, bytes.len() as u64, 0o600, &mut bytes.as_slice())
+                .unwrap()
+        })
+        .collect();
+        writer
+            .finish(
+                &directory,
+                lineage_manifest(&"c".repeat(32), None, "t"),
+                stored,
+            )
+            .unwrap();
+
+        let file = root.path().join("out.checkpoint");
+        export_chunked(&directory, None, &file, |_| {}).unwrap();
+        let footer = smolvm_pack::packer::read_footer_from_sidecar(&file).unwrap();
+        let payload = File::open(&file).unwrap().take(footer.assets_size);
+        let mut archive = tar::Archive::new(zstd::stream::Decoder::new(payload).unwrap());
+        let names: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name != "layers" && name != "layers/")
+            .collect();
+        let index = read_index(&directory).unwrap();
+        let hashes_of = |path: &str| -> Vec<String> {
+            let file = index.files.iter().find(|f| f.path == path).unwrap();
+            file.chunks
+                .iter()
+                .flatten()
+                .map(|hash| format!("objects/{hash}"))
+                .collect()
+        };
+        let mut expected = vec![INDEX.to_string(), "objects".to_string()];
+        expected.extend(hashes_of("checkpoint/memory.bin"));
+        expected.extend(hashes_of("checkpoint/disks/storage/0"));
+        let names: Vec<String> = names
+            .into_iter()
+            .map(|name| name.trim_end_matches('/').to_string())
+            .collect();
+        assert_eq!(names, expected);
+    }
+
+    /// A stored checkpoint with a 3-chunk storage disk and 2-chunk RAM, and
+    /// its chunked export.
+    fn exported_checkpoint(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let cache = root.join("cache");
+        let directory = root.join("stored");
+        fs::create_dir(&directory).unwrap();
+        let chunks = |base: u8, count: usize| -> Vec<u8> {
+            (0..count)
+                .flat_map(|i| vec![base + i as u8; CHUNK_SIZE])
+                .collect()
+        };
+        let disk = chunks(10, 3);
+        let memory = chunks(20, 2);
+        let mut writer = Writer::new(&cache, &directory).unwrap();
+        let stored = [
+            ("checkpoint/disks/storage/0", &disk),
+            ("checkpoint/memory.bin", &memory),
+        ]
+        .iter()
+        .map(|(path, bytes)| {
+            writer
+                .ingest(path, bytes.len() as u64, 0o600, &mut bytes.as_slice())
+                .unwrap()
+        })
+        .collect();
+        writer
+            .finish(
+                &directory,
+                lineage_manifest(&"c".repeat(32), None, "t"),
+                stored,
+            )
+            .unwrap();
+        let file = root.join("out.checkpoint");
+        export_chunked(&directory, None, &file, |_| {}).unwrap();
+        (directory, file)
+    }
+
+    fn payload_of(file: &Path) -> io::Take<File> {
+        let footer = smolvm_pack::packer::read_footer_from_sidecar(file).unwrap();
+        File::open(file).unwrap().take(footer.assets_size)
+    }
+
+    #[test]
+    fn a_streamed_import_is_ready_before_its_disks_arrive_and_completes() {
+        let root = tempfile::tempdir().unwrap();
+        let (stored, file) = exported_checkpoint(root.path());
+        let index = read_index(&stored).unwrap();
+        let disk_objects: Vec<String> = index
+            .files
+            .iter()
+            .filter(|f| is_served_disk(&f.path))
+            .flat_map(|f| f.chunks.iter().flatten().cloned())
+            .collect();
+        let target = root.path().join("published");
+        let present_at_ready = std::cell::Cell::new(None);
+        let indexed = std::cell::Cell::new(false);
+        unpack_streamed(
+            payload_of(&file),
+            &target,
+            &|path| !is_served_disk(path),
+            |directory| {
+                assert!(directory.join(INDEX).is_file());
+                indexed.set(true);
+                Ok(())
+            },
+            || {
+                assert!(is_importing(&target));
+                let present = disk_objects
+                    .iter()
+                    .filter(|hash| target.join("objects").join(hash).exists())
+                    .count();
+                present_at_ready.set(Some(present));
+            },
+        )
+        .unwrap();
+        assert!(indexed.get());
+        // Only the disk's header is in when the restore may go on.
+        assert_eq!(
+            present_at_ready.get(),
+            Some(1),
+            "ready before the disk's body"
+        );
+        assert!(!is_importing(&target));
+        assert!(missing_objects(&target).unwrap().is_empty());
+        let tree = root.path().join("tree");
+        materialize_over(&target, &tree, None).unwrap();
+        let original = root.path().join("original");
+        materialize_over(&stored, &original, None).unwrap();
+        for file in ["checkpoint/memory.bin", "checkpoint/disks/storage/0"] {
+            assert_eq!(
+                fs::read(tree.join(file)).unwrap(),
+                fs::read(original.join(file)).unwrap()
+            );
+        }
+        assert!(fs::read_dir(target.join("objects")).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".part-")));
+    }
+
+    #[test]
+    fn a_streamed_import_cut_short_is_marked_failed_and_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, file) = exported_checkpoint(root.path());
+        let mut payload = Vec::new();
+        payload_of(&file).read_to_end(&mut payload).unwrap();
+        payload.truncate(payload.len() / 2);
+        let target = root.path().join("published");
+        let error =
+            unpack_streamed(&payload[..], &target, &|_| true, |_| Ok(()), || {}).unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert!(target.join(IMPORT_FAILED).exists());
+        assert!(is_importing(&target));
+    }
+
+    #[test]
+    fn a_streamed_import_stopped_partway_resumes_from_the_same_file() {
+        let root = tempfile::tempdir().unwrap();
+        // Data that does not compress, so a cut partway through the file falls
+        // partway through its objects.
+        let noise = |seed: u64, len: usize| -> Vec<u8> {
+            let mut state = seed;
+            (0..len)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (state >> 33) as u8
+                })
+                .collect()
+        };
+        let cache = root.path().join("cache");
+        let stored = root.path().join("stored");
+        fs::create_dir(&stored).unwrap();
+        let mut writer = Writer::new(&cache, &stored).unwrap();
+        let disk = noise(1, 4 * CHUNK_SIZE);
+        let memory = noise(2, 2 * CHUNK_SIZE);
+        let files = [
+            ("checkpoint/disks/storage/0", &disk),
+            ("checkpoint/memory.bin", &memory),
+        ]
+        .iter()
+        .map(|(path, bytes)| {
+            writer
+                .ingest(path, bytes.len() as u64, 0o600, &mut bytes.as_slice())
+                .unwrap()
+        })
+        .collect();
+        writer
+            .finish(&stored, lineage_manifest(&"d".repeat(32), None, "t"), files)
+            .unwrap();
+        let file = root.path().join("noise.checkpoint");
+        export_chunked(&stored, None, &file, |_| {}).unwrap();
+        let mut payload = Vec::new();
+        payload_of(&file).read_to_end(&mut payload).unwrap();
+        let target = root.path().join("published");
+        // The process stops partway: the import is left marked as running,
+        // with a partial object, and not failed.
+        let _ = unpack_streamed(
+            &payload[..payload.len() * 3 / 5],
+            &target,
+            &|_| true,
+            |_| Ok(()),
+            || {},
+        );
+        fs::remove_file(target.join(IMPORT_FAILED)).unwrap();
+        fs::write(target.join("objects").join(".part-leftover"), b"half").unwrap();
+        assert!(is_importing(&target));
+        assert!(!missing_objects(&target).unwrap().is_empty());
+
+        resume_streamed(&payload[..], &target).unwrap();
+        assert!(!is_importing(&target));
+        assert!(missing_objects(&target).unwrap().is_empty());
+        assert!(!target.join("objects").join(".part-leftover").exists());
+        let tree = root.path().join("tree");
+        materialize_over(&target, &tree, None).unwrap();
+        let original = root.path().join("original");
+        materialize_over(&stored, &original, None).unwrap();
+        for path in ["checkpoint/memory.bin", "checkpoint/disks/storage/0"] {
+            assert_eq!(
+                fs::read(tree.join(path)).unwrap(),
+                fs::read(original.join(path)).unwrap()
+            );
+        }
+        // Nothing to resume once complete.
+        assert!(resume_streamed(&payload[..], &target).is_err());
+    }
+
+    #[test]
+    fn a_streamed_import_accepts_a_file_in_name_order() {
+        let root = tempfile::tempdir().unwrap();
+        let (stored, _) = exported_checkpoint(root.path());
+        // What an older smolvm wrote: the objects sorted by name.
+        let file = root.path().join("unordered.checkpoint");
+        {
+            let staging = root.path().join("staging");
+            fs::create_dir_all(staging.join("objects")).unwrap();
+            fs::copy(stored.join(INDEX), staging.join(INDEX)).unwrap();
+            for entry in fs::read_dir(stored.join("objects")).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(
+                    entry.path(),
+                    staging.join("objects").join(entry.file_name()),
+                )
+                .unwrap();
+            }
+            let manifest = read_index(&stored).unwrap().manifest;
+            let collector = smolvm_pack::assets::AssetCollector::new(staging).unwrap();
+            smolvm_pack::packer::Packer::new(manifest)
+                .with_asset_collector(collector)
+                .pack_artifact(&file)
+                .unwrap();
+        }
+        let target = root.path().join("published");
+        let ready = std::cell::Cell::new(false);
+        unpack_streamed(
+            payload_of(&file),
+            &target,
+            &|_| true,
+            |_| Ok(()),
+            || ready.set(true),
+        )
+        .unwrap();
+        assert!(ready.get());
+        assert!(missing_objects(&target).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sibling_with_no_recorded_ancestor_builds_over_the_tree_it_shares_most_with() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let store = |directory: &Path, files: &[(&str, &[u8])]| {
+            fs::create_dir(directory).unwrap();
+            let mut writer = Writer::new(&cache, directory).unwrap();
+            let stored = files
+                .iter()
+                .map(|(path, bytes)| {
+                    writer
+                        .ingest(path, bytes.len() as u64, 0o600, &mut &**bytes)
+                        .unwrap()
+                })
+                .collect();
+            writer.finish(directory, manifest(), stored).unwrap();
+        };
+        let pattern = |seed: u8, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| (i / 4096) as u8 ^ seed ^ (i % 251) as u8)
+                .collect()
+        };
+        // Two branches of one machine: the same disk, their own memory.
+        let disk = pattern(7, 6 * CHUNK_SIZE);
+        let mut changed_disk = disk.clone();
+        changed_disk[CHUNK_SIZE + 9] ^= 0xFF;
+        let first = root.path().join("first");
+        store(
+            &first,
+            &[
+                ("disks/0", &disk),
+                ("checkpoint/memory.bin", &pattern(1, 2 * CHUNK_SIZE)),
+            ],
+        );
+        let unrelated = root.path().join("unrelated");
+        store(&unrelated, &[("disks/0", &pattern(99, 3 * CHUNK_SIZE))]);
+        let second = root.path().join("second");
+        let second_memory = pattern(2, 2 * CHUNK_SIZE);
+        store(
+            &second,
+            &[
+                ("disks/1", &changed_disk),
+                ("checkpoint/memory.bin", &second_memory),
+            ],
+        );
+
+        let library = root.path().join("bases");
+        let alive = |tree: &Path| tree.is_dir();
+        assert!(closest_base(&library, &second, alive).unwrap().is_none());
+        let first_tree = root.path().join("first-tree");
+        materialize_over(&first, &first_tree, None).unwrap();
+        remember_base(&library, &first, &first_tree, 8).unwrap();
+        let unrelated_tree = root.path().join("unrelated-tree");
+        materialize_over(&unrelated, &unrelated_tree, None).unwrap();
+        remember_base(&library, &unrelated, &unrelated_tree, 8).unwrap();
+        // The first branch's stored checkpoint is forgotten; its tree stays.
+        fs::remove_dir_all(&first).unwrap();
+
+        let (entry, tree, score) = closest_base(&library, &second, alive).unwrap().unwrap();
+        assert_eq!(tree, first_tree);
+        assert!(
+            score > 0.4,
+            "5 of the 11 distinct chunks are shared, estimated {score}"
+        );
+        let second_tree = root.path().join("second-tree");
+        let stats = materialize_over(&second, &second_tree, Some((&entry, &tree))).unwrap();
+        assert_eq!(
+            stats.copied_chunks, 5,
+            "every unchanged disk chunk comes from the sibling"
+        );
+        assert_eq!(
+            stats.written_chunks,
+            1 + 2,
+            "the changed chunk and the memory"
+        );
+        assert_eq!(fs::read(second_tree.join("disks/1")).unwrap(), changed_disk);
+        assert_eq!(
+            fs::read(second_tree.join("checkpoint/memory.bin")).unwrap(),
+            second_memory
+        );
+
+        // A tree that is gone is never offered and its entry is dropped.
+        fs::remove_dir_all(&first_tree).unwrap();
+        assert!(closest_base(&library, &second, alive).unwrap().is_none());
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 1);
+        // The library keeps only the most recently used entries.
+        remember_base(&library, &second, &second_tree, 1).unwrap();
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 1);
+    }
+
     /// Capture `bytes` as generation `id`, retaining `parent`'s generations.
     fn capture_generation(
         cache: &Path,
@@ -4259,6 +5365,40 @@ mod tests {
             )
             .unwrap();
         retained
+    }
+
+    /// The history export moves objects into its staging tree by name and
+    /// the packer dereferences links, so an object that is a symlink would put
+    /// the target's bytes into the file: it is refused like any other object
+    /// that is not a regular file.
+    #[test]
+    #[cfg(unix)]
+    fn a_history_export_refuses_an_object_that_is_not_a_regular_file() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let (first, second) = (root.path().join("first"), root.path().join("second"));
+        capture_generation(&cache, &first, &[1u8; 64], G1, None, "2026-01-01T00:00:00Z");
+        capture_generation(
+            &cache,
+            &second,
+            &[2u8; 64],
+            G2,
+            Some(&first),
+            "2026-01-02T00:00:00Z",
+        );
+        let outside = root.path().join("outside");
+        fs::write(&outside, b"host secret").unwrap();
+        let hash = read_index(&second).unwrap().files[0].chunks[0]
+            .clone()
+            .unwrap();
+        let object = second.join("objects").join(&hash);
+        fs::remove_file(&object).unwrap();
+        std::os::unix::fs::symlink(&outside, &object).unwrap();
+        let file = root.path().join("history.checkpoint");
+        let error = export_with_history(&second, 32, &file, |_| {}).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(!file.exists());
     }
 
     const G1: &str = "11111111111111111111111111111111";
@@ -4354,6 +5494,46 @@ mod tests {
                 .id,
             G1
         );
+    }
+
+    #[test]
+    fn adoption_takes_only_indexed_objects_that_hash_to_their_names() {
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        let saved = root.path().join("saved");
+        capture(&objects, &saved, &vec![0x5A; 2 * CHUNK_SIZE + 17]);
+        let index = read_index(&saved).unwrap();
+        let named = own_objects(&index).len();
+        // a planted object no index names is never adopted
+        fs::write(saved.join("objects").join("f".repeat(64)), b"stray").unwrap();
+        let store = root.path().join("store");
+        assert_eq!(adopt_objects(&store, &saved).unwrap(), named);
+        assert!(!store.join("objects").join("f".repeat(64)).exists());
+
+        // an object whose bytes are another chunk's is refused
+        let forged = root.path().join("forged");
+        capture(&objects, &forged, &vec![0x33; CHUNK_SIZE]);
+        let forged_hash = own_objects(&read_index(&forged).unwrap())
+            .into_iter()
+            .next()
+            .unwrap()
+            .to_string();
+        let other = root.path().join("other");
+        capture(&objects, &other, &vec![0x77; CHUNK_SIZE]);
+        let other_hash = own_objects(&read_index(&other).unwrap())
+            .into_iter()
+            .next()
+            .unwrap()
+            .to_string();
+        fs::remove_file(forged.join("objects").join(&forged_hash)).unwrap();
+        fs::copy(
+            other.join("objects").join(&other_hash),
+            forged.join("objects").join(&forged_hash),
+        )
+        .unwrap();
+        let fresh = root.path().join("fresh-store");
+        assert!(adopt_objects(&fresh, &forged).is_err());
+        assert!(!fresh.join("objects").join(&forged_hash).exists());
     }
 
     #[test]
@@ -4636,6 +5816,66 @@ mod tests {
         let out_a3 = root.path().join("out-a3");
         materialize_with_base(&saved_a, &out_a3, Some(&root.path().join("nope"))).unwrap();
         assert_eq!(fs::read(out_a3.join("checkpoint/memory.bin")).unwrap(), a);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_base_restores_preserve_permissions_and_cached_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let objects = root.path().join("objects");
+        let base = root.path().join("base");
+        let original = vec![0xAB; 3 * CHUNK_SIZE];
+        let mut changed = original.clone();
+        changed[..CHUNK_SIZE].fill(0xCD);
+        changed[CHUNK_SIZE..2 * CHUNK_SIZE].fill(0);
+        let store = |name: &str, bytes: &[u8]| {
+            let saved = root.path().join(name);
+            capture(&objects, &saved, bytes);
+            let mut index = read_index(&saved).unwrap();
+            for entry in &mut index.files {
+                entry.mode = 0o444;
+            }
+            fs::write(saved.join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
+            saved
+        };
+        let saved = store("saved", &original);
+        let updated = store("updated", &changed);
+        let first = root.path().join("first");
+        materialize(&saved, &first).unwrap();
+        if !promote_base(&saved, &first, &base).unwrap() {
+            assert!(std::env::var_os("SMOLVM_TEST_REQUIRE_REFLINK").is_none());
+            return;
+        }
+        let asset = "checkpoint/memory.bin";
+        let cached_identity = file_identity(&base.join(asset));
+        for (i, (checkpoint, expected)) in [
+            (&saved, &original),
+            (&updated, &changed),
+            (&saved, &original),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let output = root.path().join(format!("restored-{i}"));
+            materialize_with_base(checkpoint, &output, Some(&base)).unwrap();
+            assert_eq!(fs::read(output.join(asset)).unwrap(), *expected);
+            assert_eq!(
+                fs::metadata(output.join(asset))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+            assert_eq!(fs::read(base.join(asset)).unwrap(), original);
+            assert_eq!(file_identity(&base.join(asset)), cached_identity);
+            assert_eq!(
+                fs::metadata(base.join(asset)).unwrap().permissions().mode() & 0o777,
+                0o444
+            );
+        }
     }
 
     /// A base file whose size disagrees with the base index is not trusted:
@@ -4957,6 +6197,30 @@ mod tests {
             }
         });
         assert_eq!(fs::read_dir(cache.join("objects")).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn an_index_repeating_one_object_is_held_to_the_extraction_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let saved = root.path().join("saved");
+        capture(&root.path().join("cache"), &saved, b"test");
+        let mut index = read_index(&saved).unwrap();
+        let object = index.files[0].chunks[0].clone().unwrap();
+        // holes are free; a short tail counts its own length
+        index.files[0].size = 3 * CHUNK_SIZE as u64 + 10;
+        index.files[0].chunks = vec![Some(object.clone()), None, None, Some(object.clone())];
+        assert_eq!(written_bytes(&index), CHUNK_SIZE as u64 + 10);
+        within_import_budget(&index).unwrap();
+        // one stored object named for every chunk of a file past the limit
+        let chunks = smolvm_pack::extract::max_extract_bytes() / CHUNK_SIZE as u64 + 1;
+        index.files[0].size = chunks * CHUNK_SIZE as u64;
+        index.files[0].chunks = vec![Some(object); chunks as usize];
+        validate_index(&index).unwrap();
+        let error = within_import_budget(&index).unwrap_err().to_string();
+        assert!(error.contains("extraction limit"), "{error}");
+        // and the same index unpacked from a file is refused
+        fs::write(saved.join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
+        assert!(check_import_budget(&saved).is_err());
     }
 
     #[test]

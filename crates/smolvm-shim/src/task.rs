@@ -630,6 +630,7 @@ mod tests {
             mh: Default::default(),
             metadata: Default::default(),
             timeout_nano: 0,
+            connection_data: Default::default(),
         }
     }
 

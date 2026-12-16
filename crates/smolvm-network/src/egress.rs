@@ -127,6 +127,14 @@ impl Rules {
             Some(hosts) => dns::hostname_allowed(hostname, hosts),
         }
     }
+
+    /// Whether addresses learned for `name` may be kept. Unlike a DNS query,
+    /// which a list with no hosts lets through, an answer needs a host to match.
+    fn keeps_learned(&self, name: &str) -> bool {
+        self.allowed_hosts
+            .as_deref()
+            .is_some_and(|hosts| dns::hostname_allowed(name, hosts))
+    }
 }
 
 /// An IP learned from an allowed DNS answer.
@@ -266,18 +274,19 @@ enum FloorMode {
     /// Trusted single-tenant/local override (`SMOLVM_EGRESS_ALLOW_PRIVATE=1`):
     /// floor nothing — the guest reaches exactly what the host can.
     Off,
-    /// Loopback-permitted local mode (`SMOLVM_ALLOW_HOST_LOOPBACK=1`, e.g. the
-    /// `--allow-host-loopback` CLI flag): deny ONLY the cloud-metadata link-local
-    /// range, leaving the host's own loopback reachable so a developer can hit a
-    /// service on their host's `127.0.0.1` from the sandbox on purpose.
+    /// Local DEFAULT: deny ONLY the cloud-metadata link-local range, leaving the
+    /// host's own loopback reachable (through the gateway or
+    /// `host.docker.internal`), so a machine on a developer's computer reaches
+    /// the services they run there, as a container under Docker does. A machine
+    /// with an allow-list reaches loopback only through a CIDR it names, and
+    /// `--deny-cidr 127.0.0.0/8` or `--block-private` closes it.
     MetadataOnly,
-    /// Local DEFAULT: deny the cloud-metadata link-local range
-    /// (`169.254.0.0/16`, incl. `169.254.169.254`) AND the host's own loopback
-    /// (`127.0.0.0/8`, `::1`, `0.0.0.0`/`::`). A guest reaching `127.0.0.1`
-    /// means "myself", but the gateway would forward it to the HOST's loopback —
-    /// a confused-deputy path onto host debuggers, Docker, and local databases.
-    /// The host's LAN stays reachable (legitimate local dev), and an explicit
-    /// allow-list entry can also re-open loopback (see [`EgressPolicy::allows`]).
+    /// Loopback-closed local mode (`SMOLVM_ALLOW_HOST_LOOPBACK=0`): deny the
+    /// cloud-metadata link-local range (`169.254.0.0/16`, incl.
+    /// `169.254.169.254`) AND the host's own loopback (`127.0.0.0/8`, `::1`,
+    /// `0.0.0.0`/`::`), the confused-deputy path onto host debuggers, Docker and
+    /// local databases. The host's LAN stays reachable, and an explicit
+    /// allow-list entry can re-open loopback (see [`EgressPolicy::allows`]).
     MetadataAndLoopback,
     /// Multi-tenant/fleet (`SMOLVM_PUBLISH_ADDR` set): the full floor — metadata,
     /// host/control internal subnets, loopback, link/unique-local, and the
@@ -329,9 +338,10 @@ fn floor_mode() -> FloorMode {
     if std::env::var_os("SMOLVM_PUBLISH_ADDR").is_some() {
         return FloorMode::Strict;
     }
+    // A local machine reaches its host's loopback unless that is turned off.
     let allow_host_loopback = std::env::var("SMOLVM_ALLOW_HOST_LOOPBACK")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+        .unwrap_or(true);
     if allow_host_loopback {
         FloorMode::MetadataOnly
     } else {
@@ -339,18 +349,48 @@ fn floor_mode() -> FloorMode {
     }
 }
 
-/// The cloud-metadata link-local range (`169.254.0.0/16` / `fe80::/10`) — the
-/// one destination floored in every mode except `Off`, including via an
-/// IPv4-mapped IPv6 address so it can't be smuggled past.
+/// The cloud-metadata link-local range (`169.254.0.0/16` / `fe80::/10`) and
+/// the clouds' IPv6 metadata endpoints — the one destination floored in every
+/// mode except `Off`, including via an IPv4-mapped IPv6 address so it can't be
+/// smuggled past.
 fn is_link_local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => {
             (v6.segments()[0] & 0xffc0) == 0xfe80
+                || CLOUD_METADATA_V6.contains(&v6)
                 || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
         }
     }
 }
+
+/// The cloud instance-metadata and credential endpoints themselves, for a
+/// datapath that cannot floor all of `169.254.0.0/16`: the Kubernetes pod
+/// bridge ([`crate::netns_tap`]), where link-local addresses are ordinary pod
+/// infrastructure (Calico's `169.254.1.1` gateway, NodeLocal DNSCache's
+/// `169.254.20.10`). Covers `169.254.169.0/24` (IMDS on AWS, GCP, Azure,
+/// OpenStack, Oracle and the rest, plus AWS's resolver and time service),
+/// `169.254.170.0/24` (ECS task and EKS Pod Identity credentials), Alibaba's
+/// `100.100.100.200`, [`CLOUD_METADATA_V6`] and the IPv4-mapped forms. Every
+/// address here is also floored by [`is_link_local`] except Alibaba's.
+pub fn is_cloud_metadata_endpoint(ip: IpAddr) -> bool {
+    fn v4(v4: Ipv4Addr) -> bool {
+        matches!(v4.octets(), [169, 254, 169 | 170, _] | [100, 100, 100, 200])
+    }
+    match ip {
+        IpAddr::V4(addr) => v4(addr),
+        IpAddr::V6(addr) => {
+            CLOUD_METADATA_V6.contains(&addr) || addr.to_ipv4_mapped().is_some_and(v4)
+        }
+    }
+}
+
+/// IPv6 instance-metadata endpoints outside `fe80::/10`: AWS
+/// (`fd00:ec2::254`) and Google Cloud (`fd20:ce::254`).
+const CLOUD_METADATA_V6: [Ipv6Addr; 2] = [
+    Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254),
+    Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),
+];
 
 /// The host's own loopback / unspecified addresses — what `127.0.0.1` and `::1`
 /// mean to the guest, but which the gateway forwards to the HOST. Floored in
@@ -377,6 +417,10 @@ fn is_reserved_v4(v4: Ipv4Addr) -> bool {
         || v4.is_private()    // 10/8, 172.16/12, 192.168/16 — host/control internal subnet
         || v4.is_unspecified()
         || v4.is_broadcast()
+        // 224.0.0.0/4: a group is delivered on the host's LAN, so a guest's
+        // datagram to 224.0.0.1 reaches every neighbour. 240.0.0.0/4 is reserved.
+        || v4.is_multicast()
+        || v4.octets()[0] >= 240
         // 100.64.0.0/10 (CGNAT) — the gateway's own guest/gateway addresses live here.
         || matches!(v4.octets(), [100, b, ..] if (64..=127).contains(&b))
 }
@@ -388,16 +432,110 @@ fn is_floored(ip: IpAddr, mode: FloorMode) -> bool {
         FloorMode::Off => false,
         FloorMode::MetadataOnly => is_link_local(ip),
         FloorMode::MetadataAndLoopback => is_link_local(ip) || is_host_loopback(ip),
-        FloorMode::Strict | FloorMode::Private => match ip {
-            IpAddr::V4(v4) => is_reserved_v4(v4),
-            IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
-                    || v6.to_ipv4_mapped().is_some_and(is_reserved_v4)
+        FloorMode::Strict => is_reserved(ip),
+        // `--block-private` also keeps the host's own addresses closed: a
+        // public IPv6 address on its LAN interface or a tunnel's global
+        // address reaches the host's services just as loopback does.
+        FloorMode::Private => is_reserved(ip) || crate::host_addresses::host_owns(ip),
+    }
+}
+
+/// Private, internal, link-local, loopback and multicast addresses, v4 or v6.
+fn is_reserved(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_reserved_v4(v4),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+                || v6.is_multicast() // ff00::/8, delivered on the host's LAN
+                || v6.to_ipv4_mapped().is_some_and(is_reserved_v4)
+        }
+    }
+}
+
+/// What a deny rule needs from a raw IP packet between network members.
+#[derive(Debug, PartialEq, Eq)]
+struct PeerPacket {
+    destination: IpAddr,
+    transport: Option<FlowTransport>,
+    /// Destination port, when the packet carries the transport header.
+    port: Option<u16>,
+    /// A TCP SYN, a UDP datagram or an ICMP echo request.
+    opens_flow: bool,
+}
+
+impl PeerPacket {
+    fn parse(packet: &[u8]) -> Option<Self> {
+        let (destination, protocol, transport_header) = match packet.first()? >> 4 {
+            4 => {
+                let header = usize::from(packet[0] & 0x0f) * 4;
+                if header < 20 || packet.len() < header {
+                    return None;
+                }
+                let destination = IpAddr::V4(Ipv4Addr::new(
+                    packet[16], packet[17], packet[18], packet[19],
+                ));
+                let fragment_offset = u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff;
+                let transport_header = (fragment_offset == 0).then(|| &packet[header..]);
+                (destination, packet[9], transport_header)
             }
-        },
+            6 => {
+                if packet.len() < 40 {
+                    return None;
+                }
+                let octets: [u8; 16] = packet[24..40].try_into().ok()?;
+                let destination = IpAddr::V6(Ipv6Addr::from(octets));
+                let (protocol, transport_header) = if packet[6] == 44 {
+                    // Fragment header: the transport header is in the first
+                    // fragment only.
+                    if packet.len() < 48 {
+                        return Some(Self {
+                            destination,
+                            transport: None,
+                            port: None,
+                            opens_flow: false,
+                        });
+                    }
+                    let offset = u16::from_be_bytes([packet[42], packet[43]]) >> 3;
+                    (packet[40], (offset == 0).then(|| &packet[48..]))
+                } else {
+                    (packet[6], Some(&packet[40..]))
+                };
+                (destination, protocol, transport_header)
+            }
+            _ => return None,
+        };
+        let header = transport_header.unwrap_or(&[]);
+        let port =
+            |header: &[u8]| (header.len() >= 4).then(|| u16::from_be_bytes([header[2], header[3]]));
+        let (transport, port, opens_flow) = match protocol {
+            6 => (
+                Some(FlowTransport::Tcp),
+                port(header),
+                // SYN without ACK.
+                header.get(13).is_some_and(|flags| flags & 0x12 == 0x02),
+            ),
+            17 => (
+                Some(FlowTransport::Udp),
+                port(header),
+                transport_header.is_some(),
+            ),
+            1 => (Some(FlowTransport::Icmp), None, header.first() == Some(&8)),
+            58 => (
+                Some(FlowTransport::Icmp),
+                None,
+                header.first() == Some(&128),
+            ),
+            _ => (None, None, false),
+        };
+        Some(Self {
+            destination,
+            transport,
+            port,
+            opens_flow,
+        })
     }
 }
 
@@ -424,20 +562,57 @@ pub struct EgressPolicy {
     decision_log: Option<Arc<DecisionLog>>,
 }
 
+/// Open an audit file in a machine's directory to append to, creating it
+/// readable and writable by its owner only (whatever the umask): never through
+/// a link left at its name, never blocking on a FIFO there, and only a regular
+/// file with one name. The directory is the machine's own user's, and the host
+/// reads these files back as root.
+fn open_audit_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(std::io::Error::other(format!(
+                "{} is not a regular audit file",
+                path.display()
+            )));
+        }
+        // an older file created world-writable is narrowed to its owner
+        if metadata.mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    if !metadata.is_file() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a regular audit file",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
 /// Append one timestamped line to an audit file, rotating it once past 8 MiB
 /// (`.1` suffix) so a workload repeating an event at packet rate can't fill the
 /// host disk.
 fn append_audit_line(path: &std::path::Path, message: &str) {
     const ROTATE_BYTES: u64 = 8 * 1024 * 1024;
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > ROTATE_BYTES) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.len() > ROTATE_BYTES) {
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
     use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    if let Ok(mut file) = open_audit_file(path) {
         let _ = writeln!(
             file,
             "{}",
@@ -473,6 +648,19 @@ struct CompiledRule {
 
 impl EgressPolicy {
     /// No allow-list — every destination is allowed EXCEPT the platform hard-floor.
+    /// The local floor `--allow-host-loopback` selects, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_host_loopback_allowed(mut self) -> Self {
+        self.floor = FloorMode::MetadataOnly;
+        self
+    }
+
+    /// The local default floor, whatever the test's environment says.
+    #[cfg(test)]
+    pub(crate) fn floor_for_test_default(&mut self) {
+        self.floor = FloorMode::MetadataAndLoopback;
+    }
+
     pub fn unrestricted() -> Self {
         Self {
             inner: None,
@@ -531,7 +719,7 @@ impl EgressPolicy {
                 entry
                     .name
                     .as_deref()
-                    .is_none_or(|name| next.hostname_allowed(name))
+                    .is_none_or(|name| next.keeps_learned(name))
             });
         }
         *list.rules.write().unwrap_or_else(|e| e.into_inner()) = next;
@@ -634,12 +822,87 @@ impl EgressPolicy {
         Some(RuleAction::Deny)
     }
 
+    /// Whether a deny rule covers traffic to `ip`, for a path that skips the
+    /// allow list: a named network's members, whose membership is the grant.
+    /// A deny wins over that grant as over every other. `transport` is `None`
+    /// for a protocol no rule names; `port` is `None` when the packet does not
+    /// carry it (a later fragment), and a port-scoped deny then still covers it.
+    pub fn deny_rule_covers(
+        &self,
+        transport: Option<FlowTransport>,
+        ip: IpAddr,
+        port: Option<u16>,
+    ) -> bool {
+        let mapped = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4),
+            IpAddr::V4(_) => None,
+        };
+        self.compiled_rules().iter().any(|rule| {
+            rule.action == RuleAction::Deny
+                && rule.transport.is_none_or(|value| transport == Some(value))
+                && rule.cidr.is_none_or(|cidr| {
+                    cidr.contains(ip) || mapped.is_some_and(|v4| cidr.contains(v4))
+                })
+                && rule.ports.is_none_or(|ports| {
+                    port.is_none_or(|port| (ports.start..=ports.end).contains(&port))
+                })
+        })
+    }
+
+    /// [`Self::deny_rule_covers`] for a raw IP packet a guest sends to another
+    /// member of its network. A denied packet that would open a flow (a TCP
+    /// SYN, a UDP datagram, an ICMP echo request) is recorded as a denial.
+    pub fn denies_peer_packet(&self, packet: &[u8]) -> bool {
+        let Some(peer) = PeerPacket::parse(packet) else {
+            return false;
+        };
+        if !self.deny_rule_covers(peer.transport, peer.destination, peer.port) {
+            return false;
+        }
+        if peer.opens_flow {
+            match (peer.transport, peer.port) {
+                (Some(FlowTransport::Tcp), Some(port)) => self.record_denial(
+                    "connect",
+                    &format_args!("to {}", std::net::SocketAddr::new(peer.destination, port)),
+                ),
+                (Some(FlowTransport::Udp), Some(port)) => {
+                    self.record_denial("sendto", &std::net::SocketAddr::new(peer.destination, port))
+                }
+                _ => self.record_denial("icmp", &peer.destination),
+            }
+        }
+        true
+    }
+
     pub fn allows_flow(&self, transport: FlowTransport, ip: IpAddr, port: Option<u16>) -> bool {
         match self.rule_action(transport, ip, port) {
             Some(RuleAction::Allow | RuleAction::Redirect) => true,
             Some(RuleAction::Deny) => false,
             None => self.allows(ip),
         }
+    }
+
+    /// Whether `--block-private` alone keeps TCP from `ip`: the address is
+    /// private and no allow rule covers it, so an `--allow-private` range
+    /// would reopen it. False for cloud metadata and on the strict floor,
+    /// which no exception reopens.
+    pub fn private_floor_blocks(&self, ip: IpAddr) -> bool {
+        if self.floor != FloorMode::Private || !is_floored(ip, self.floor) || is_link_local(ip) {
+            return false;
+        }
+        let mapped = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4),
+            IpAddr::V4(_) => None,
+        };
+        !self.compiled_rules().iter().any(|rule| {
+            rule.action == RuleAction::Allow
+                && rule
+                    .transport
+                    .is_none_or(|value| value == FlowTransport::Tcp)
+                && rule.cidr.is_none_or(|cidr| {
+                    cidr.contains(ip) || mapped.is_some_and(|v4| cidr.contains(v4))
+                })
+        })
     }
 
     /// Attach the structured decision record for a host-minted launch.
@@ -675,7 +938,8 @@ impl EgressPolicy {
             .lock()
             .map_err(|_| std::io::Error::other("mediated egress audit lock is poisoned"))?;
         const ROTATE_BYTES: u64 = 8 * 1024 * 1024;
-        if std::fs::metadata(&log.path).is_ok_and(|metadata| metadata.len() >= ROTATE_BYTES) {
+        if std::fs::symlink_metadata(&log.path).is_ok_and(|metadata| metadata.len() >= ROTATE_BYTES)
+        {
             std::fs::rename(&log.path, log.path.with_extension("jsonl.1"))?;
         }
         let hex_id = |bytes: &[u8; 16]| {
@@ -698,10 +962,7 @@ impl EgressPolicy {
             "reason": reason,
         });
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log.path)?;
+        let mut file = open_audit_file(&log.path)?;
         serde_json::to_writer(&mut file, &event)?;
         file.write_all(b"\n")
     }
@@ -791,6 +1052,16 @@ impl EgressPolicy {
                 false
             }
             crate::opening::Opening::ServerName(name) => self.observe_dns(name),
+            crate::opening::Opening::UnreadableHello => {
+                let Some(watchlist) = self.watchlist.as_deref() else {
+                    return false;
+                };
+                let verdict = watchlist.observe_unreadable_hello(&destination.to_string());
+                if let Some(label) = &verdict.record {
+                    self.record_signal(label, &destination);
+                }
+                verdict.block
+            }
             crate::opening::Opening::Other => false,
         }
     }
@@ -890,6 +1161,13 @@ impl EgressPolicy {
                 if list.rules().cidrs.iter().any(|cidr| cidr.contains(ip)) {
                     return true;
                 }
+                // A restricted machine reaches its host's loopback only through
+                // a CIDR it names, never through an answer it learned: a name
+                // that resolves to 127.0.0.1 must not open the host's own
+                // services (DNS rebinding), whichever local floor applies.
+                if is_host_loopback(ip) {
+                    return false;
+                }
                 list.learned
                     .lock()
                     .map(|learned| {
@@ -925,7 +1203,7 @@ impl EgressPolicy {
     pub fn learn_dns_answer(&self, answer: &[u8]) {
         let name = dns::question_name(answer).and_then(|n| dns::normalize_hostname(&n));
         if let (Some(list), Some(name)) = (&self.inner, name.as_deref()) {
-            if !list.rules().hostname_allowed(name) {
+            if !list.rules().keeps_learned(name) {
                 return;
             }
         }
@@ -959,6 +1237,75 @@ impl EgressPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit files are made owner-only, never appended through a link, and
+    /// an old world-writable one is narrowed.
+    #[cfg(unix)]
+    #[test]
+    fn audit_files_are_owner_only_and_never_written_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(crate::EGRESS_DENIALS_LOG);
+        append_audit_line(&log, "egress policy denied connect to 1.2.3.4:80");
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o666)).unwrap();
+        append_audit_line(&log, "again");
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&victim, &log).unwrap();
+        append_audit_line(&log, "through the link");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+    }
+
+    #[test]
+    fn the_clouds_ipv6_metadata_endpoints_are_floored_in_every_mode() {
+        for address in ["fd00:ec2::254", "fd20:ce::254"] {
+            let ip: IpAddr = address.parse().unwrap();
+            for mode in [
+                FloorMode::MetadataOnly,
+                FloorMode::MetadataAndLoopback,
+                FloorMode::Private,
+                FloorMode::Strict,
+            ] {
+                assert!(is_floored(ip, mode), "{address} open under {mode:?}");
+            }
+        }
+        let neighbour: IpAddr = "fd00:ec2::253".parse().unwrap();
+        assert!(!is_floored(neighbour, FloorMode::MetadataOnly));
+    }
+
+    #[test]
+    fn metadata_endpoints_are_floored_without_the_rest_of_link_local() {
+        for address in [
+            "169.254.169.254",
+            "169.254.169.253",
+            "169.254.170.2",
+            "169.254.170.23",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200",
+        ] {
+            let ip: IpAddr = address.parse().unwrap();
+            assert!(is_cloud_metadata_endpoint(ip), "{address}");
+            // Every one but Alibaba's is inside the backends' wider floor.
+            if !address.ends_with("100.100.100.200") {
+                assert!(is_floored(ip, FloorMode::MetadataOnly), "{address}");
+            }
+        }
+        // Link-local pod infrastructure (Calico gateway, NodeLocal DNSCache).
+        for address in ["169.254.1.1", "169.254.20.10", "10.0.0.1", "fd00:ec2::253"] {
+            let ip: IpAddr = address.parse().unwrap();
+            assert!(!is_cloud_metadata_endpoint(ip), "{address}");
+        }
+    }
 
     #[test]
     fn a_replaced_allow_list_grants_and_revokes_for_every_clone() {
@@ -1019,6 +1366,36 @@ mod tests {
         assert!(policy.allows(pypi));
     }
 
+    /// A list left with no hosts has no name filter, which passes every name.
+    #[test]
+    fn replacing_the_last_host_revokes_the_addresses_learned_for_it() {
+        let policy = EgressPolicy::new(None, Some(&["api.github.com".into()]));
+        let github = IpAddr::V4(Ipv4Addr::new(140, 82, 112, 6));
+        policy.learn(Some("api.github.com".into()), &[(github, 300)]);
+        assert!(policy.allows(github));
+
+        policy
+            .replace_allow_list(&render_live_policy(&["127.0.0.0/8".into()], &[]))
+            .unwrap();
+        assert!(!policy.allows(github));
+    }
+
+    #[test]
+    fn an_answer_arriving_after_the_last_host_is_removed_is_not_learned() {
+        use crate::dns_cache::tests::{answer, query};
+        let policy = EgressPolicy::new(None, Some(&["api.github.com".into()]));
+        let late = answer(
+            &query(1, "api.github.com", 1, false),
+            &[(300, [140, 82, 112, 6])],
+        );
+
+        policy
+            .replace_allow_list(&render_live_policy(&["127.0.0.0/8".into()], &[]))
+            .unwrap();
+        policy.learn_dns_answer(&late);
+        assert!(!policy.allows(IpAddr::V4(Ipv4Addr::new(140, 82, 112, 6))));
+    }
+
     #[test]
     fn an_unrestricted_policy_has_no_allow_list_to_replace() {
         let open = EgressPolicy::unrestricted();
@@ -1068,6 +1445,32 @@ mod tests {
         assert!(!policy.allows_flow(FlowTransport::Tcp, target, Some(123)));
         assert!(policy.allows_flow(FlowTransport::Udp, target, Some(123)));
         assert!(!policy.allows_flow(FlowTransport::Icmp, target, None));
+    }
+
+    // A multicast group is delivered on the host's LAN, so it is as private as
+    // the LAN itself under --block-private and the strict floor.
+    #[test]
+    fn the_private_floor_covers_multicast() {
+        use smolvm_protocol::FlowTransport;
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        for mode in [FloorMode::Private, FloorMode::Strict] {
+            for group in [
+                "224.0.0.1",
+                "239.255.255.250",
+                "ff02::1",
+                "ff05::c",
+                "::ffff:224.0.0.251",
+                "240.0.0.1",
+            ] {
+                assert!(is_floored(ip(group), mode), "{group} {mode:?}");
+            }
+            assert!(!is_floored(ip("1.1.1.1"), mode));
+        }
+        let mut policy = EgressPolicy::unrestricted();
+        policy.floor = FloorMode::MetadataAndLoopback;
+        let policy = policy.with_private_floor(&[]).unwrap();
+        assert!(!policy.allows_flow(FlowTransport::Udp, ip("224.0.0.1"), Some(9)));
+        assert!(policy.allows_flow(FlowTransport::Udp, ip("1.1.1.1"), Some(53)));
     }
 
     #[test]
@@ -1189,6 +1592,103 @@ mod tests {
         }
     }
 
+    /// An IPv4 packet to `dst` carrying `protocol` and `transport` bytes.
+    fn ipv4_packet(dst: [u8; 4], protocol: u8, fragment: u16, transport: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        packet[6..8].copy_from_slice(&fragment.to_be_bytes());
+        packet[9] = protocol;
+        packet[12..16].copy_from_slice(&[100, 96, 2, 2]);
+        packet[16..20].copy_from_slice(&dst);
+        packet.extend_from_slice(transport);
+        packet
+    }
+
+    fn tcp_header(port: u16, flags: u8) -> Vec<u8> {
+        let mut header = vec![0u8; 20];
+        header[0..2].copy_from_slice(&40_000u16.to_be_bytes());
+        header[2..4].copy_from_slice(&port.to_be_bytes());
+        header[13] = flags;
+        header
+    }
+
+    #[test]
+    fn a_deny_rule_covers_named_network_members_whatever_allows_them() {
+        let member = [100, 96, 1, 2];
+        let other = [100, 96, 3, 2];
+        // Unrestricted (named networks imply --net) with one deny.
+        let policy = EgressPolicy::unrestricted()
+            .with_rules(&[deny_cidr("100.96.1.2/32")])
+            .unwrap();
+        let syn = ipv4_packet(member, 6, 0, &tcp_header(8080, 0x02));
+        assert!(policy.denies_peer_packet(&syn));
+        // Every later segment of a flow is dropped too, not only its SYN.
+        let ack = ipv4_packet(member, 6, 0, &tcp_header(8080, 0x10));
+        assert!(policy.denies_peer_packet(&ack));
+        assert!(policy.denies_peer_packet(&ipv4_packet(member, 17, 0, &[0, 1, 0, 53, 0, 8, 0, 0])));
+        assert!(policy.denies_peer_packet(&ipv4_packet(member, 1, 0, &[8, 0, 0, 0])));
+        // A protocol no rule names is still covered by a CIDR-only deny.
+        assert!(policy.denies_peer_packet(&ipv4_packet(member, 47, 0, &[0; 4])));
+        assert!(!policy.denies_peer_packet(&ipv4_packet(other, 6, 0, &tcp_header(8080, 0x02))));
+        // An allow list never limits members; only a deny does.
+        let allow_only = EgressPolicy::new(Some(&["8.8.8.8/32".to_string()]), None);
+        assert!(!allow_only.denies_peer_packet(&syn));
+        // The IPv6 form of a member, and an IPv4-mapped one.
+        let v6 = EgressPolicy::unrestricted()
+            .with_rules(&[deny_cidr("fd00:1::/64"), deny_cidr("100.96.1.2/32")])
+            .unwrap();
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x60;
+        packet[6] = 6;
+        packet[24..40].copy_from_slice(&"fd00:1::2".parse::<Ipv6Addr>().unwrap().octets());
+        packet.extend_from_slice(&tcp_header(80, 0x02));
+        assert!(v6.denies_peer_packet(&packet));
+        packet[24..40].copy_from_slice(&"::ffff:100.96.1.2".parse::<Ipv6Addr>().unwrap().octets());
+        assert!(v6.denies_peer_packet(&packet));
+        packet[24..40].copy_from_slice(&"fd00:2::2".parse::<Ipv6Addr>().unwrap().octets());
+        assert!(!v6.denies_peer_packet(&packet));
+    }
+
+    #[test]
+    fn a_scoped_deny_covers_only_its_transport_and_ports_but_every_later_fragment() {
+        let member = [100, 96, 1, 2];
+        let policy = EgressPolicy::unrestricted()
+            .with_rules(&[EgressRule {
+                transport: Some(FlowTransport::Tcp),
+                cidr: Some("100.96.1.0/24".to_string()),
+                ports: Some(smolvm_protocol::PortRange {
+                    start: 5432,
+                    end: 5432,
+                }),
+                action: RuleAction::Deny,
+            }])
+            .unwrap();
+        assert!(policy.denies_peer_packet(&ipv4_packet(member, 6, 0, &tcp_header(5432, 0x02))));
+        assert!(!policy.denies_peer_packet(&ipv4_packet(member, 6, 0, &tcp_header(80, 0x02))));
+        assert!(!policy.denies_peer_packet(&ipv4_packet(
+            member,
+            17,
+            0,
+            &[0, 1, 0x15, 0x38, 0, 8, 0, 0]
+        )));
+        // A later fragment carries no port: the deny holds rather than guess.
+        assert!(policy.denies_peer_packet(&ipv4_packet(member, 6, 185, &[0; 8])));
+    }
+
+    #[test]
+    fn peer_packets_that_open_a_flow_are_told_apart() {
+        let dst = [100, 96, 1, 2];
+        let opens = |packet: &[u8]| PeerPacket::parse(packet).unwrap().opens_flow;
+        assert!(opens(&ipv4_packet(dst, 6, 0, &tcp_header(80, 0x02))));
+        assert!(!opens(&ipv4_packet(dst, 6, 0, &tcp_header(80, 0x12))));
+        assert!(!opens(&ipv4_packet(dst, 6, 0, &tcp_header(80, 0x10))));
+        assert!(opens(&ipv4_packet(dst, 17, 0, &[0, 1, 0, 53, 0, 8, 0, 0])));
+        assert!(opens(&ipv4_packet(dst, 1, 0, &[8, 0, 0, 0])));
+        assert!(!opens(&ipv4_packet(dst, 1, 0, &[0, 0, 0, 0])));
+        assert_eq!(PeerPacket::parse(&[0x45, 0, 0]), None);
+        assert_eq!(PeerPacket::parse(&[]), None);
+    }
+
     #[test]
     fn intercepted_datagrams_honor_udp_allow_rules_and_deny_everything_else() {
         let mut policy = EgressPolicy::new(Some(&["0.0.0.0/0".to_string()]), None)
@@ -1275,6 +1775,90 @@ mod tests {
                 assert!(udp("203.0.113.5:443"));
             }
         }
+    }
+
+    /// The host's own addresses outside the private classes (a public IPv6
+    /// address, a tunnel's global address) are closed by `--block-private`,
+    /// reopenable like any private range, and left alone without the flag.
+    #[test]
+    fn the_private_floor_covers_the_hosts_own_public_addresses() {
+        // A documentation address stands in for the host's public IPv6, so
+        // the check runs on a host that has none.
+        let own: IpAddr = "2001:db8:feed::7".parse().unwrap();
+        assert!(!is_reserved(own));
+        crate::host_addresses::seed_for_test(&[own]);
+        let open = EgressPolicy::new(None, None);
+        assert!(open.allows_flow(FlowTransport::Tcp, own, Some(22)));
+
+        let blocked = open.clone().with_private_floor(&[]).unwrap();
+        assert!(
+            !blocked.allows_flow(FlowTransport::Tcp, own, Some(22)),
+            "{own}"
+        );
+        assert!(
+            !blocked.allows_flow(FlowTransport::Udp, own, Some(53)),
+            "{own}"
+        );
+        assert!(blocked.private_floor_blocks(own));
+        let public: IpAddr = "203.0.113.5".parse().unwrap();
+        assert!(blocked.allows_flow(FlowTransport::Tcp, public, Some(443)));
+
+        let reopened = open.with_private_floor(&[ipnet_of(own)]).unwrap();
+        assert!(
+            reopened.allows_flow(FlowTransport::Tcp, own, Some(22)),
+            "{own}"
+        );
+    }
+
+    fn ipnet_of(addr: IpAddr) -> String {
+        match addr {
+            IpAddr::V4(v4) => format!("{v4}/32"),
+            IpAddr::V6(v6) => format!("{v6}/128"),
+        }
+    }
+
+    #[test]
+    fn private_floor_blocks_only_what_an_exception_would_reopen() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let mut local = EgressPolicy::new(Some(&["100.64.0.9/32".to_string()]), None);
+        local.floor = FloorMode::MetadataAndLoopback;
+        assert!(!local.private_floor_blocks(ip("100.64.0.9")));
+
+        let blocked = local.clone().with_private_floor(&[]).unwrap();
+        // Named on the allow list, yet the floor still refuses it.
+        assert!(!blocked.allows_flow(FlowTransport::Tcp, ip("100.64.0.9"), Some(443)));
+        assert!(blocked.private_floor_blocks(ip("100.64.0.9")));
+        assert!(blocked.private_floor_blocks(ip("192.168.1.1")));
+        assert!(blocked.private_floor_blocks(ip("fd7a:115c:a1e0::1")));
+        assert!(blocked.private_floor_blocks(ip("::ffff:10.0.0.1")));
+        assert!(!blocked.private_floor_blocks(ip("203.0.113.5")));
+        assert!(!blocked.private_floor_blocks(ip("169.254.169.254")));
+
+        let reopened = local
+            .clone()
+            .with_private_floor(&[
+                "100.64.0.0/10".to_string(),
+                "fd7a:115c:a1e0::/48".to_string(),
+            ])
+            .unwrap();
+        assert!(reopened.allows_flow(FlowTransport::Tcp, ip("100.64.0.9"), Some(443)));
+        assert!(!reopened.private_floor_blocks(ip("100.64.0.9")));
+        assert!(!reopened.private_floor_blocks(ip("fd7a:115c:a1e0::1")));
+        assert!(reopened.private_floor_blocks(ip("192.168.1.1")));
+
+        // A UDP rule never reopens a private range for TCP.
+        let mut udp_only = EgressPolicy::unrestricted()
+            .with_rules(&[udp_allow("10.0.0.0/8", None)])
+            .unwrap();
+        udp_only.floor = FloorMode::MetadataAndLoopback;
+        let udp_only = udp_only.with_private_floor(&[]).unwrap();
+        assert!(udp_only.private_floor_blocks(ip("10.1.2.3")));
+
+        // The strict floor is not ours to reopen.
+        let mut strict = EgressPolicy::unrestricted();
+        strict.floor = FloorMode::Strict;
+        let strict = strict.with_private_floor(&[]).unwrap();
+        assert!(!strict.private_floor_blocks(ip("10.1.2.3")));
     }
 
     #[test]
@@ -1496,15 +2080,14 @@ mod tests {
     }
 
     #[test]
-    fn unrestricted_local_floors_metadata_and_loopback() {
-        // Local default (no fleet mode): the cloud-metadata link-local range AND
-        // the host's own loopback are denied — a guest reaching `127.0.0.1` would
-        // otherwise hit the host's loopback services. The host's LAN and CGNAT
-        // stay reachable, so a local VM still behaves predictably.
+    fn unrestricted_local_floors_metadata_and_reaches_host_loopback() {
+        // Local default (no fleet mode): only the cloud-metadata link-local
+        // range is denied. The host's own loopback is reachable, as it is from a
+        // container under Docker, so a machine reaches the services its
+        // developer runs on their computer. The LAN and CGNAT stay reachable.
         let p = EgressPolicy::unrestricted();
         assert!(!p.allows_v4(Ipv4Addr::new(169, 254, 169, 254))); // metadata: denied
-        assert!(!p.allows_v4(Ipv4Addr::new(127, 0, 0, 1))); // loopback: denied
-        assert!(!p.allows_v4(Ipv4Addr::new(0, 0, 0, 0))); // unspecified: denied
+        assert!(p.allows_v4(Ipv4Addr::new(127, 0, 0, 1))); // loopback: reachable
         assert!(p.allows_v4(Ipv4Addr::new(10, 0, 0, 4))); // LAN: reachable
         assert!(p.allows_v4(Ipv4Addr::new(192, 168, 1, 1)));
         assert!(p.allows_v4(Ipv4Addr::new(172, 16, 0, 1)));

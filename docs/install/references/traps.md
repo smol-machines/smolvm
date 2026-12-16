@@ -16,15 +16,17 @@ message points somewhere other than its cause.
 
 ## `krun_start_enter returned: -22 (EINVAL ...)` on macOS
 
-**It means your install path is too long.** The error text names disks and device options; the
-cause is the path length. The one other cause is a binary that lost its hypervisor entitlement by being
-re-signed or built locally; [known limitations](../../limitations.md) has the fix for that, and the
-release binary the installer lays down has it.
+**Before v1.35.4 it means your install path is too long.** The error text names disks and device
+options; the cause is the path length. The one other cause is a binary that lost its hypervisor
+entitlement by being re-signed or built locally; [known limitations](../../limitations.md) has the
+fix for that, and the release binary the installer lays down has it.
 
 A VM's agent socket is `$HOME/Library/Caches/smolvm/vms/<16 hex>/agent.sock`. macOS
 `sockaddr_un.sun_path` holds 104 bytes including the terminator, so once `$HOME` is deep enough
-the socket path no longer fits and **every** VM start fails immediately. Measured by installing
-into `$HOME` directories of increasing length:
+the socket path no longer fits and **every** VM start fails immediately on those releases. From
+v1.35.4 smolvm binds a longer path through a short alias in /tmp and the VM starts; a named network
+(`--network`) still binds its socket at full length and fails with `path must be shorter than
+SUN_LEN`. Measured by installing into `$HOME` directories of increasing length:
 
 | socket path bytes | result |
 |---|---|
@@ -34,7 +36,8 @@ into `$HOME` directories of increasing length:
 | 106 | `-22` |
 
 `scripts/preflight.sh` computes that path and reports `socket_path_bytes` and
-`socket_path_status` before you install anything.
+`socket_path_status` before you install anything, and from v1.35.4 says `aliased` instead of
+blocking.
 
 Of the traps here this one took longest to diagnose, and it was first concluded to be "macOS is
 broken". Everything else was ruled out by running it. The same release boots from a short `$HOME`
@@ -43,9 +46,9 @@ not a regression; the installed binary matches the tarball byte for byte; `kern.
 and an ad-hoc-signed C program linking the release's own `libkrun.dylib` runs a VM to completion
 and accepts smolvm's own `storage.raw` and `overlay.raw`.
 
-**A CI job or an agent harness that installs under a deep temporary directory will hit this and
-will not be able to tell why.** Nothing in the README or the installer mentions a path-length
-limit.
+**A CI job or an agent harness on a release before v1.35.4 that installs under a deep temporary
+directory will hit this and will not be able to tell why.** Nothing in the README or the installer
+mentions a path-length limit.
 
 ## `KVM_DENIED` on a fresh Linux box
 
@@ -80,21 +83,42 @@ guest and time out on a large one, and the message is the same. Measured on Lima
 | 2048 | booted, 33 s | booted, 36 s |
 | 2560 to 8192 | `agent did not become ready within 30 seconds` | the same at 4096 and 8192 |
 
-The default is 8192, so on such a host `machine create` without `--mem` gives a machine that never
-starts, while `scripts/verify-boot.sh` at 2048 passes. Bisect on `--mem` before designing around
-it: the same host booted 8192 on v1.14.6 on 2026-09-10, when its host was not paging.
+The default was 8192 on these releases, so on such a host `machine create` without `--mem` gives a
+machine that never starts, while `scripts/verify-boot.sh` at 2048 passes. Bisect on `--mem` before
+designing around it: the same host booted 8192 on v1.14.6 on 2026-09-10, when its host was not
+paging.
 
 **From v1.22.0 a first boot can wait out that timeout before it starts.** The first run of each
 registry image builds a shared seed of it in a helper machine, `image-seed-<hash>-<pid>`, which
-boots at 8192 MiB whatever `--mem` asks for. On Lima `linux-kvm` on 2026-10-03, which booted 2048
-and timed out at 4096 and 8192, `scripts/verify-boot.sh` printed
-`WARN no image seed; pulling in the guest ... agent did not become ready within 30 seconds`, fell
-back to pulling inside its own 2048 MiB guest, and passed in 87 s. On a host that boots 8192 the
-seed is built once and later runs of that image start in about a second.
+boots at the default memory (8192 MiB on these releases) whatever `--mem` asks for. On Lima
+`linux-kvm` on 2026-10-03, which booted 2048 and timed out at 4096 and 8192,
+`scripts/verify-boot.sh` printed `WARN no image seed; pulling in the guest ... agent did not become
+ready within 30 seconds`, fell back to pulling inside its own 2048 MiB guest, and passed in 87 s. On
+a host that boots 8192 the seed is built once and later runs of that image start in about a second.
 
-The 30 s limit is a hard-coded constant (`src/agent/manager.rs`, `AGENT_READY_TIMEOUT`) and
-**there is no flag or environment variable that raises it** for `machine run` or `machine start`.
+From v1.29.0 a cold boot fails after 30 seconds without boot progress, with `agent did not become
+ready within N seconds: no boot progress for 30 seconds`, or after 180 seconds in all, with `agent
+did not become ready within 180 seconds` (`src/agent/manager.rs`, `AGENT_READY_TIMEOUT` and
+`AGENT_READY_MAX`). **No flag or environment variable changes either** for `machine run` or
+`machine start`.
 `SMOLVM_AGENT_READY_TIMEOUT_SECS` exists but is read only by `pack run`.
+
+**The 30 seconds count from the start of the boot, and on a nested host the silent start grows
+with the guest's memory.** On v1.38.2 on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB, on a 16 GiB
+Mac), 2026-12-03, two passes on a quiet host: an alpine `machine run` reported `boot_ms` of about 2 s
+at 1024 MiB, 14 s at 2048, 21 to 22 s at 3072, 23 to 26 s at 4096 and 26 to 32 s at the default
+5464, and its console first grew at 26 to 28 s at 5464. So the default size boots with a few
+seconds to spare, and any other work on the host can end it with `no boot progress for 30
+seconds`. Three default-size starts in a row did right after the CUDA probe on 2026-12-02; the
+first boot after the Vulkan line of `gpu.md` did on 2026-12-03; and once the coding-agent
+packet's ten-minute first starts had run, 4096 MiB boots failed this way six times in seven, that
+packet's restarts and branch sources among them, while 1024 booted in 2 s and 2048 in 21 s.
+`--mem 2048` is the size that held throughout. On v1.39.0 on the same Lima, 2026-12-04, after a
+day of runs with the Mac holding 6 to 9 GiB in swap, the default-size and 4096 MiB boots of two
+passes missed the window in all but one attempt (the bake, the image seed helper, the pack
+exporter, default-size machines and the coding agent's starts), and 1024 and 2048 MiB boots
+mostly held. The same default-size boots had passed on v1.38.3 that afternoon, before the
+coding-agent packet ran.
 
 ## `TOOMANYREQUESTS` from `crane manifest`
 
@@ -174,3 +198,9 @@ so the stripping is harmless and tells you nothing about a library problem.
   it still fails as `-22`, measured on v1.29.0, most likely because `control.sock` in the same
   directory is two bytes longer and is not checked. Keep `agent.sock` at 101 bytes or less; the
   preflight's `socket_path_status` check is unchanged.
+- **2026-12-02, v1.38.2 run.** On macOS 27.2 arm64, with a state root (`SMOLVM_DATA_DIR`) that
+  puts the agent socket path at 207 bytes, a VM booted, where the preflight then in use said
+  `socket_path_status=too_long` and `result=blocked` for a `HOME` that deep; it now blocks only a
+  binary older than v1.35.4 (#2234) and says `aliased` otherwise. `machine run --network` under
+  that root failed with `failed to lease a subnet on network '<name>': path must be shorter than
+  SUN_LEN`, and ran under a short one.

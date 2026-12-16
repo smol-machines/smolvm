@@ -239,6 +239,7 @@ pub struct Packer {
     manifest: PackManifest,
     asset_collector: Option<AssetCollector>,
     direct_artifact_io: bool,
+    defer_artifact_sync: bool,
 }
 
 /// Error type for try_pack_embedded_macho (internal).
@@ -258,6 +259,7 @@ impl Packer {
             manifest,
             asset_collector: None,
             direct_artifact_io: false,
+            defer_artifact_sync: false,
         }
     }
 
@@ -265,6 +267,15 @@ impl Packer {
     /// and unsupported filesystems retain buffered writes and final syncing.
     pub fn with_direct_artifact_io(mut self) -> Self {
         self.direct_artifact_io = true;
+        self
+    }
+
+    /// Publish the artifact without first syncing its bytes to disk. The
+    /// caller takes over durability: it must sync the file itself before it
+    /// relies on the artifact surviving a crash, and treat an unsynced copy
+    /// found after one as unverified. The publishing rename is still synced.
+    pub fn with_deferred_artifact_sync(mut self) -> Self {
+        self.defer_artifact_sync = true;
         self
     }
 
@@ -472,7 +483,9 @@ impl Packer {
         artifact.write_all(&footer.to_bytes())?;
         artifact.flush()?;
         let file = artifact.inner.finish()?;
-        file.sync_all()?;
+        if !self.defer_artifact_sync {
+            file.sync_all()?;
+        }
         let digest = artifact.sha256.map(DigestWorker::finish).transpose()?;
 
         publish_artifact(temp_path, output, |parent| {

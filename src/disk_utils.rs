@@ -71,15 +71,13 @@ pub(crate) fn create_sparse_disk<D: DiskType>(path: &Path, size_bytes: u64) -> R
 /// Copy a disk from a pre-formatted template, resizing to target size.
 ///
 /// On macOS, uses `clonefile()` for instant APFS copy-on-write cloning.
-/// On Linux, falls back to `fs::copy` (which uses `copy_file_range` for
-/// sparse-aware copying on supported filesystems).
+/// On Linux, uses reflinks when available. Both platforms fall back to a
+/// sparse copy when the destination cannot share the source extents.
 pub(crate) fn copy_disk_from_template<D: DiskType>(
     disk_path: &Path,
     size_bytes: u64,
     template_path: &Path,
 ) -> Result<()> {
-    use std::fs::OpenOptions;
-
     tracing::info!(
         template = %template_path.display(),
         target = %disk_path.display(),
@@ -94,20 +92,33 @@ pub(crate) fn copy_disk_from_template<D: DiskType>(
     }
 
     clone_or_copy_file(template_path, disk_path)?;
+    // Everything below goes through the copy's own descriptor: the machine's
+    // directory may belong to its VMM, which could swap the name for a link.
+    let copy = open_disk(disk_path, false)
+        .map_err(|e| Error::storage("open copied disk", e.to_string()))?;
+    // The machine's own disk is writable by its owner whatever mode the template
+    // carries. A clone keeps the source's mode, and a template left 0444 made every
+    // new disk read-only: a VMM that drops to its machine's uid refused to boot
+    // them (2026-11-25), and a non-root host could not even resize the copy below.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        copy.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| Error::storage("set copied disk mode", e.to_string()))?;
+    }
+    // The same file, now writable, reopened through its descriptor.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(descriptor_path(&copy, disk_path))
+        .map_err(|e| Error::storage("open for resize", e.to_string()))?;
 
-    // Extend the sparse file to the target size. The ext4 filesystem inside
-    // is still at the template's original size — the guest agent expands it
-    // at boot via resize2fs in a parallel thread (~10ms, non-blocking).
-    // We do NOT run resize2fs on the host: it takes ~880ms to expand the
-    // filesystem metadata synchronously, blocking the entire boot path.
-    let current_size = std::fs::metadata(disk_path)
+    // The default overlay may already have a full-size ext4. With a compact
+    // template the guest grows the filesystem to the requested size at boot.
+    let current_size = file
+        .metadata()
         .map_err(|e| Error::storage("read copied disk metadata", e.to_string()))?
         .len();
     if current_size < size_bytes {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(disk_path)
-            .map_err(|e| Error::storage("open for resize", e.to_string()))?;
         write_last_byte(&mut file, size_bytes, "seek for resize", "extend disk")?;
     } else if current_size > size_bytes {
         // A request below the template's size is a promise about an upper
@@ -120,15 +131,13 @@ pub(crate) fn copy_disk_from_template<D: DiskType>(
         // sparse file, so the filesystem usually fits already and cutting the
         // file is enough; the guest grows it to the disk. Only a filesystem
         // that really is larger than the request needs resize2fs.
-        let fits = ext4_filesystem_bytes(disk_path).is_some_and(|fs| fs <= size_bytes);
+        let opened = descriptor_path(&file, disk_path);
+        let fits = ext4_filesystem_bytes(&opened).is_some_and(|fs| fs <= size_bytes);
         if fits {
-            OpenOptions::new()
-                .write(true)
-                .open(disk_path)
-                .and_then(|file| file.set_len(size_bytes))
+            file.set_len(size_bytes)
                 .map_err(|e| Error::storage("truncate disk", e.to_string()))?;
         } else {
-            shrink_ext4_image::<D>(disk_path, size_bytes)?;
+            shrink_ext4_image::<D>(&file, &opened, size_bytes)?;
         }
     }
 
@@ -171,8 +180,14 @@ pub(crate) fn ext4_filesystem_bytes(disk_path: &Path) -> Option<u64> {
 
 /// Shrink the ext4 filesystem in `disk_path` to `size_bytes` and truncate
 /// the sparse file to match, so the guest's block device and filesystem
-/// agree on the requested size.
-fn shrink_ext4_image<D: DiskType>(disk_path: &Path, size_bytes: u64) -> Result<()> {
+/// agree on the requested size. `disk_path` reads the file behind `file`
+/// (its descriptor, see [`descriptor_path`]), so resize2fs never follows a
+/// name a machine's VMM swapped.
+fn shrink_ext4_image<D: DiskType>(
+    file: &std::fs::File,
+    disk_path: &Path,
+    size_bytes: u64,
+) -> Result<()> {
     let resize2fs = find_e2fsprogs_tool("resize2fs").ok_or_else(|| {
         let hint = if Os::current().is_macos() {
             "On macOS, install with: brew install e2fsprogs"
@@ -219,19 +234,75 @@ fn shrink_ext4_image<D: DiskType>(disk_path: &Path, size_bytes: u64) -> Result<(
             format!("resize2fs failed for {}: {detail}", disk_path.display()),
         ));
     }
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(disk_path)
-        .map_err(|e| Error::storage("open for truncate", e.to_string()))?;
     file.set_len(size_bytes)
         .map_err(|e| Error::storage("truncate disk", e.to_string()))?;
     Ok(())
 }
 
+/// Open the disk at `path`, for writing when `write`, never through a link at
+/// its name and only a regular file: a machine's disks sit in a directory its
+/// VMM may own.
+pub(crate) fn open_disk(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = crate::nofollow::open_file(path, write)?;
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(write)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// Open `path` read-only to inspect it, never blocking on a FIFO put at the
+/// name, and only a regular file. Unlike [`open_disk`] a link at the name is
+/// followed: a backing a chain names by a linked path is still read.
+pub(crate) fn open_disk_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// A path another process (resize2fs, mkfs) can open to reach the file
+/// behind `file`, which was opened from `path`: this process's descriptor on
+/// Linux, so a name swapped since is never followed; elsewhere `path`.
+pub(crate) fn descriptor_path(file: &std::fs::File, path: &Path) -> std::path::PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = path;
+        std::path::PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            file.as_raw_fd()
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        path.to_path_buf()
+    }
+}
+
 /// Expand a sparse disk image file to a new size.
 pub(crate) fn expand_sparse_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> Result<()> {
-    use std::fs::OpenOptions;
-
     // Use checked_mul so an absurd request (e.g. 2^34 GiB) returns a clean
     // error instead of overflowing u64 — which would debug-panic or, in release,
     // wrap to a tiny/zero byte count and silently truncate the sparse file.
@@ -244,9 +315,13 @@ pub(crate) fn expand_sparse_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> 
             ),
         )
     })?;
+    // One descriptor for every read and write below: the machine's directory
+    // may be its VMM's, which could swap the disk's name for a link.
+    let mut file = open_disk(path, true)
+        .map_err(|e| Error::storage("open disk for expansion", e.to_string()))?;
     // A qcow2 disk's size is its header's virtual size, not its file length:
     // lengthening the file only pads the image and the guest never sees it.
-    if let Some(current_size) = qcow2_virtual_size(path)? {
+    if let Some(current_size) = qcow2_virtual_size(&mut file)? {
         if new_size_bytes == current_size {
             return Ok(());
         }
@@ -268,9 +343,10 @@ pub(crate) fn expand_sparse_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> 
             "expanding {} qcow2 disk",
             D::NAME
         );
-        return set_qcow2_virtual_size(path, new_size_bytes);
+        return set_qcow2_virtual_size(&mut file, new_size_bytes);
     }
-    let current_size = std::fs::metadata(path)
+    let current_size = file
+        .metadata()
         .map_err(|e| Error::storage("get disk metadata", e.to_string()))?
         .len();
 
@@ -299,10 +375,6 @@ pub(crate) fn expand_sparse_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> 
         D::NAME
     );
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|e| Error::storage("open disk for expansion", e.to_string()))?;
     write_last_byte(
         &mut file,
         new_size_bytes,
@@ -347,7 +419,12 @@ pub(crate) fn format_disk_with_mkfs<D: DiskType>(disk_path: &Path) -> Result<()>
         )
     })?;
 
-    let path_str = disk_path
+    // mkfs reaches the disk through this process's descriptor of it, never
+    // by a name a machine's VMM could have swapped for a link.
+    let disk =
+        open_disk(disk_path, false).map_err(|e| Error::storage("open disk", e.to_string()))?;
+    let opened = descriptor_path(&disk, disk_path);
+    let path_str = opened
         .to_str()
         .ok_or_else(|| Error::storage("validate path", "disk path contains invalid characters"))?;
 
@@ -400,11 +477,11 @@ pub(crate) fn format_disk_with_mkfs<D: DiskType>(disk_path: &Path) -> Result<()>
 const QCOW2_SIZE_OFFSET: u64 = 24;
 
 /// The virtual size recorded in a qcow2 header, or `None` for any other file.
-fn qcow2_virtual_size(path: &Path) -> Result<Option<u64>> {
+fn qcow2_virtual_size(file: &mut std::fs::File) -> Result<Option<u64>> {
     use std::io::Read;
     let mut header = [0u8; 32];
-    let mut file =
-        std::fs::File::open(path).map_err(|e| Error::storage("open disk", e.to_string()))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| Error::storage("read disk header", e.to_string()))?;
     match file.read_exact(&mut header) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -419,12 +496,7 @@ fn qcow2_virtual_size(path: &Path) -> Result<Option<u64>> {
 /// Grow a qcow2 image by rewriting its header's virtual size. Clusters past
 /// the old end are unallocated, so they read through to any backing file and
 /// as zeros past its end; the L1 table grows on the first write that needs it.
-fn set_qcow2_virtual_size(path: &Path, new_size_bytes: u64) -> Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|e| Error::storage("open disk for expansion", e.to_string()))?;
+fn set_qcow2_virtual_size(file: &mut std::fs::File, new_size_bytes: u64) -> Result<()> {
     file.seek(SeekFrom::Start(QCOW2_SIZE_OFFSET))
         .and_then(|_| file.write_all(&new_size_bytes.to_be_bytes()))
         .and_then(|()| file.sync_all())
@@ -487,8 +559,10 @@ fn mark_file_sparse(file: &std::fs::File) -> std::io::Result<()> {
 /// Clone a file using the platform-optimal copy method.
 ///
 /// - macOS: `clonefile()` for instant APFS copy-on-write
-/// - Linux: `FICLONE` reflink, then sparse `SEEK_HOLE`/`SEEK_DATA` fallback
-/// - Fallback: `fs::copy`
+/// - Linux: `FICLONE` reflink
+/// - macOS/Linux fallback: copy data extents, or scan and skip zero chunks if
+///   the source filesystem does not support extent queries
+/// - Other platforms: their native copy fallback
 ///
 /// Disk templates are sparse files (~500KB actual data in a 512MB logical file).
 /// `std::fs::copy()` copies all bytes including zero regions. The sparse copy
@@ -498,17 +572,29 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
     {
         use std::ffi::CString;
 
-        if dst.exists() {
-            let _ = std::fs::remove_file(dst);
-        }
-
+        // clonefile() creates through a link left at its destination name, and
+        // the destination may sit in a directory a VMM owns: clone to a fresh
+        // name beside it and rename that over whatever is at `dst`.
+        let staging = dst.with_file_name(format!(
+            ".{}.clone-{}-{}",
+            dst.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default(),
+        ));
         let src_c = CString::new(src.to_string_lossy().as_bytes())
             .map_err(|e| Error::storage("clonefile src path", e.to_string()))?;
-        let dst_c = CString::new(dst.to_string_lossy().as_bytes())
+        let staging_c = CString::new(staging.to_string_lossy().as_bytes())
             .map_err(|e| Error::storage("clonefile dst path", e.to_string()))?;
 
-        let ret = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+        let ret = unsafe { libc::clonefile(src_c.as_ptr(), staging_c.as_ptr(), 0) };
         if ret == 0 {
+            if let Err(error) = std::fs::rename(&staging, dst) {
+                let _ = std::fs::remove_file(&staging);
+                return Err(Error::storage("publish cloned file", error.to_string()));
+            }
             tracing::debug!(src = %src.display(), dst = %dst.display(), "clonefile succeeded");
             return Ok(());
         }
@@ -516,8 +602,12 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
         tracing::debug!(
             src = %src.display(),
             errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
-            "clonefile failed, falling back to fs::copy"
+            "clonefile unavailable, falling back to sparse copy"
         );
+        // The sparse copy refuses a link at `dst`; take one out of its way.
+        if std::fs::symlink_metadata(dst).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(dst);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -530,11 +620,12 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
         // are flattened and packed. Unsupported filesystems return EXDEV /
         // EOPNOTSUPP and fall through to the portable sparse copier.
         const FICLONE: libc::c_ulong = 0x4004_9409;
-        if dst.exists() {
+        // A dangling link counts too: the create below refuses any name in use.
+        if std::fs::symlink_metadata(dst).is_ok() {
             let _ = std::fs::remove_file(dst);
         }
         let reflink = (|| -> std::io::Result<()> {
-            let source = std::fs::File::open(src)?;
+            let source = open_copy_source(src)?;
             let destination = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -559,18 +650,16 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
                 tracing::debug!(src = %src.display(), %error, "FICLONE unavailable, falling back to sparse copy");
             }
         }
-        match sparse_copy(src, dst) {
-            Ok(bytes) => {
-                tracing::debug!(
-                    src = %src.display(), dst = %dst.display(),
-                    bytes_copied = bytes, "sparse copy succeeded"
-                );
-                return Ok(());
-            }
-            Err(e) => {
-                tracing::debug!(src = %src.display(), error = %e, "sparse copy failed, falling back");
-            }
-        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Do not retry an I/O failure as a dense copy: that can hide a damaged
+        // source or turn a nearly empty VM disk into gigabytes of allocations.
+        let bytes =
+            sparse_copy(src, dst).map_err(|e| Error::storage("copy sparse file", e.to_string()))?;
+        tracing::debug!(src = %src.display(), dst = %dst.display(), bytes_copied = bytes, "sparse copy succeeded");
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -592,8 +681,11 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
         }
     }
 
-    std::fs::copy(src, dst).map_err(|e| Error::storage("copy file", e.to_string()))?;
-    Ok(())
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        std::fs::copy(src, dst).map_err(|e| Error::storage("copy file", e.to_string()))?;
+        Ok(())
+    }
 }
 
 /// Copy a sparse file on Windows/NTFS by replicating only its allocated regions,
@@ -703,58 +795,173 @@ fn sparse_copy_windows(src: &Path, dst: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-/// Copy only data regions of a sparse file via SEEK_HOLE/SEEK_DATA.
-#[cfg(target_os = "linux")]
+/// Open a copy's source to read: never blocking on a FIFO put at its name,
+/// and only a regular file. A caller whose source sits in a directory a VMM
+/// owns passes the descriptor path of a file it has already checked
+/// ([`descriptor_path`]), so no link at the name is followed either.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_copy_source(src: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let source = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(src)?;
+    if !source.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", src.display()),
+        ));
+    }
+    Ok(source)
+}
+
+/// Copy data extents without materializing holes, including across APFS volumes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sparse_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
-    use std::io::{Seek, SeekFrom};
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::{fs::MetadataExt, io::AsRawFd};
 
-    let mut src_file = std::fs::File::open(src)?;
-    let src_len = src_file.metadata()?.len();
-    if src_len == 0 {
-        std::fs::File::create(dst)?;
-        return Ok(0);
+    let mut source = open_copy_source(src)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file() || metadata.len() > i64::MAX as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sparse copy source must be a regular file with a supported length",
+        ));
     }
+    // Never through a link at the destination's name: copies land in machine
+    // directories a VMM may own.
+    let mut destination = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dst)?
+    };
+    let target = destination.metadata()?;
+    if metadata.dev() == target.dev() && metadata.ino() == target.ino() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sparse copy source and destination are the same file",
+        ));
+    }
+    // Truncate first: skipped zero chunks must not retain an older copy's data.
+    destination.set_len(0)?;
+    destination.set_len(metadata.len())?;
+    let fd = source.as_raw_fd();
+    let copied = {
+        #[cfg(target_os = "macos")]
+        let mut output = SparseFileOutput(&mut destination);
+        #[cfg(target_os = "linux")]
+        let mut output = &mut destination;
+        let copied =
+            copy_sparse_contents(&mut source, &mut output, metadata.len(), |offset, kind| {
+                loop {
+                    // SAFETY: fd belongs to source, which remains open throughout copying.
+                    let result = unsafe { libc::lseek(fd, offset, kind) };
+                    if result >= 0 {
+                        return Ok(result);
+                    }
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            })?;
+        #[cfg(target_os = "macos")]
+        output.seek(SeekFrom::Start(metadata.len()))?;
+        copied
+    };
+    if source.metadata()?.len() != metadata.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "sparse source length changed during copy",
+        ));
+    }
+    destination.set_permissions(metadata.permissions())?;
+    Ok(copied)
+}
 
-    let mut dst_file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(dst)?;
-    dst_file.set_len(src_len)?;
+/// This writer is used only for a freshly truncated sparse-copy destination:
+/// every forward seek skips bytes already known to be zero. Preserve those
+/// holes before APFS writeback can allocate them alongside nearby data.
+#[cfg(target_os = "macos")]
+struct SparseFileOutput<'a>(&'a mut std::fs::File);
 
-    let src_fd = src_file.as_raw_fd();
-    let mut total: u64 = 0;
-    let mut offset: i64 = 0;
-    let mut buf = vec![0u8; 256 * 1024];
+#[cfg(target_os = "macos")]
+impl Write for SparseFileOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
 
-    loop {
-        let data_start = unsafe { libc::lseek(src_fd, offset, libc::SEEK_DATA) };
-        if data_start < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
-                break;
+#[cfg(target_os = "macos")]
+impl Seek for SparseFileOutput<'_> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        let previous = self.0.stream_position()?;
+        let next = self.0.seek(position)?;
+        if next > previous {
+            tar::punch_sparse_hole(self.0, previous, next)?;
+        }
+        Ok(next)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_sparse_contents(
+    source: &mut (impl std::io::Read + Seek),
+    destination: &mut (impl Write + Seek),
+    size: u64,
+    mut extent: impl FnMut(i64, libc::c_int) -> std::io::Result<i64>,
+) -> std::io::Result<u64> {
+    let unsupported = |e: &std::io::Error| {
+        e.raw_os_error().is_some_and(|code| {
+            [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS].contains(&code)
+        })
+    };
+    let mut offset = 0i64;
+    let mut copied = 0;
+    let mut buffer = vec![0; 256 * 1024];
+    while (offset as u64) < size {
+        let range = (|| {
+            let start = match extent(offset, libc::SEEK_DATA) {
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => return Ok(None),
+                result => result?,
+            };
+            let end = extent(start, libc::SEEK_HOLE)?.min(size as i64);
+            if start < offset || start >= end {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid sparse source extent",
+                ));
             }
-            return Err(std::io::Error::last_os_error());
-        }
-        let hole_start = unsafe { libc::lseek(src_fd, data_start, libc::SEEK_HOLE) };
-        if hole_start < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let data_end = hole_start.min(src_len as i64);
-        if data_start >= data_end {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "sparse source extent changed during copy",
-            ));
-        }
-        src_file.seek(SeekFrom::Start(data_start as u64))?;
-        dst_file.seek(SeekFrom::Start(data_start as u64))?;
-        let length = (data_end - data_start) as u64;
-        copy_extent_exact(&mut src_file, &mut dst_file, length, &mut buf)?;
-        total += length;
-        offset = data_end;
+            Ok(Some((start, end)))
+        })();
+        let (start, end) = match range {
+            Ok(Some(range)) => range,
+            Ok(None) => break,
+            Err(error) if offset == 0 && unsupported(&error) => {
+                // Some network/FUSE filesystems cannot enumerate extents. Scan
+                // once, preserving zero chunks, instead of allocating holes.
+                source.seek(SeekFrom::Start(0))?;
+                destination.seek(SeekFrom::Start(0))?;
+                copy_extent_exact(source, destination, size, &mut buffer)?;
+                return Ok(size);
+            }
+            Err(error) => return Err(error),
+        };
+        source.seek(SeekFrom::Start(start as u64))?;
+        destination.seek(SeekFrom::Start(start as u64))?;
+        let length = (end - start) as u64;
+        copy_extent_exact(source, destination, length, &mut buffer)?;
+        copied += length;
+        offset = end;
     }
-    Ok(total)
+    Ok(copied)
 }
 
 /// Copy `remaining` bytes, seeking past chunks that are all zeros instead of
@@ -762,7 +969,7 @@ fn sparse_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
 /// the result is identical, but written zeros in the source (a template that
 /// was copied with a tool that fills holes) stay holes in the copy instead of
 /// becoming gigabytes of dirty page cache the guest's first flush must sync.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn copy_extent_exact(
     source: &mut impl std::io::Read,
     destination: &mut (impl std::io::Write + std::io::Seek),
@@ -782,12 +989,30 @@ fn copy_extent_exact(
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+mod sparse_archive_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::io::{Seek, SeekFrom, Write};
 
-    #[cfg(target_os = "linux")]
+    /// A copy whose source a VMM swapped for a FIFO fails at once instead of
+    /// blocking root's copy, and an inspected disk that is one is refused.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_fifo_source_never_blocks_a_copy_or_an_inspection() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("memory.bin");
+        let fifo = std::ffi::CString::new(src.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(clone_or_copy_file(&src, &dir.path().join("copy")).is_err());
+        assert!(open_disk_nonblocking(&src).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn sparse_extent_copy_retries_partial_writes_and_interruptions() {
         struct ShortWriter {
@@ -828,7 +1053,7 @@ mod tests {
         assert_eq!(destination.bytes, input);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn sparse_extent_copy_rejects_truncated_input() {
         let error = copy_extent_exact(
@@ -841,7 +1066,7 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn sparse_extent_copy_rejects_stalled_output() {
         let error = copy_extent_exact(
@@ -857,7 +1082,7 @@ mod tests {
     /// A template whose free space is written zeros rather than holes (what
     /// `scp` or a plain `cp` leaves) must still copy as a sparse file, or every
     /// machine created from it starts with its whole disk dirty in page cache.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn sparse_copy_leaves_written_zeros_as_holes() {
         use std::os::unix::fs::MetadataExt;
@@ -887,6 +1112,139 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn sparse_copy_preserves_large_logical_disks_and_overwrites_old_data() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("source");
+        let dst = root.path().join("destination");
+        let size = 32 * 1024 * 1024 * 1024;
+        let mut file = std::fs::File::create(&src).unwrap();
+        file.set_len(size).unwrap();
+        file.write_all(b"HEAD").unwrap();
+        file.seek(SeekFrom::Start(size - 4)).unwrap();
+        file.write_all(b"TAIL").unwrap();
+        file.sync_all().unwrap();
+        std::fs::write(&dst, vec![1; 1024 * 1024]).unwrap();
+        let copied = sparse_copy(&src, &dst).unwrap();
+        let metadata = std::fs::metadata(&dst).unwrap();
+        assert_eq!(metadata.len(), size);
+        assert!(metadata.blocks() * 512 < 4 * 1024 * 1024);
+        assert!(copied < 4 * 1024 * 1024, "copy scanned {copied} bytes");
+        let mut file = std::fs::File::open(&dst).unwrap();
+        let mut bytes = [0; 4];
+        for (position, expected) in [(0, *b"HEAD"), (512 * 1024, [0; 4]), (size - 4, *b"TAIL")] {
+            file.seek(SeekFrom::Start(position)).unwrap();
+            file.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes, expected);
+        }
+        println!(
+            "32 GiB sparse fallback: read {copied} bytes, allocated {} bytes",
+            metadata.blocks() * 512
+        );
+        let alias = root.path().join("alias");
+        std::fs::hard_link(&src, &alias).unwrap();
+        assert!(sparse_copy(&src, &alias).is_err());
+        assert_eq!(std::fs::metadata(&src).unwrap().len(), size);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn sparse_copy_scans_only_when_extent_queries_are_unsupported() {
+        use std::io::Cursor;
+        let mut bytes = vec![0; 1024 * 1024];
+        bytes[..4].copy_from_slice(b"HEAD");
+        bytes[1024 * 1024 - 4..].copy_from_slice(b"TAIL");
+        // Exercise both a filesystem without SEEK_DATA and one which supports
+        // SEEK_DATA but not SEEK_HOLE. Both must preserve complete contents.
+        for fail_data in [true, false] {
+            let mut output = Cursor::new(vec![0; bytes.len()]);
+            copy_sparse_contents(
+                &mut Cursor::new(&bytes),
+                &mut output,
+                bytes.len() as u64,
+                |_, kind| {
+                    if fail_data || kind == libc::SEEK_HOLE {
+                        Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+                    } else {
+                        Ok(0)
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(output.into_inner(), bytes);
+        }
+        // A read/extent failure is not permission to skip data or retry densely.
+        for code in [libc::EIO, libc::EACCES, libc::ENOSPC, libc::ENXIO] {
+            let mut output = Cursor::new(Vec::new());
+            let error = copy_sparse_contents(
+                &mut Cursor::new(&bytes),
+                &mut output,
+                bytes.len() as u64,
+                |_, kind| {
+                    if kind == libc::SEEK_DATA {
+                        Ok(0)
+                    } else {
+                        Err(std::io::Error::from_raw_os_error(code))
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert!(output.into_inner().is_empty());
+        }
+        let mut output = Cursor::new(Vec::new());
+        let error = copy_sparse_contents(
+            &mut Cursor::new(&bytes),
+            &mut output,
+            bytes.len() as u64,
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert!(output.into_inner().is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn sparse_copy_rejects_late_extent_failures_and_truncated_streams() {
+        use std::io::Cursor;
+        let mut output = Cursor::new(Vec::new());
+        let error = copy_sparse_contents(
+            &mut Cursor::new(b"first-second"),
+            &mut output,
+            12,
+            |offset, kind| match (offset, kind) {
+                (0, libc::SEEK_DATA) => Ok(0),
+                (0, libc::SEEK_HOLE) => Ok(5),
+                _ => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert_eq!(output.into_inner(), b"first");
+        for unsupported in [true, false] {
+            let error = copy_sparse_contents(
+                &mut Cursor::new(b"short"),
+                &mut Cursor::new(Vec::new()),
+                12,
+                |_, kind| {
+                    if unsupported {
+                        Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+                    } else if kind == libc::SEEK_DATA {
+                        Ok(0)
+                    } else {
+                        Ok(12)
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+    }
+
     /// `clone_or_copy_file` must reproduce a sparse file byte-for-byte on every
     /// platform — including the Windows sparse-copy path, which skips zero runs.
     /// We build a file with a head data region, a large hole, and a tail data
@@ -897,6 +1255,8 @@ mod tests {
         let src = dir.path().join("src.img");
         let dst = dir.path().join("dst.img");
 
+        // Small gaps exercise APFS allocation during writeback, which must
+        // not turn the sparse fallback into a dense copy.
         let logical_len: u64 = 8 * 1024 * 1024; // 8 MiB logical
         let head = b"HEAD-DATA-REGION";
         let tail = b"TAIL-DATA-REGION";
@@ -925,13 +1285,17 @@ mod tests {
         assert_eq!(&dst_bytes[..head.len()], head);
         assert_eq!(&dst_bytes[dst_bytes.len() - tail.len()..], tail);
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::fs::MetadataExt;
             // Exercise the fallback even on a filesystem supporting reflinks.
             let sparse_dst = dir.path().join("sparse.img");
             sparse_copy(&src, &sparse_dst).unwrap();
             assert_eq!(std::fs::read(&sparse_dst).unwrap(), src_bytes);
+            std::fs::File::open(&sparse_dst)
+                .unwrap()
+                .sync_all()
+                .unwrap();
             assert!(std::fs::metadata(&sparse_dst).unwrap().blocks() * 512 < logical_len / 2);
         }
 
@@ -955,6 +1319,36 @@ mod tests {
                 allocated < logical_len / 2,
                 "sparse clone must not allocate the full {logical_len} bytes (got {allocated} allocated)"
             );
+        }
+    }
+
+    /// A machine's disks sit in a directory its VMM may own once it has run:
+    /// a disk it swapped for a link is never grown, created or chmodded
+    /// through it.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_swapped_for_a_link_is_not_resized_or_created_through_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let victim = temp.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let disk = temp.path().join("storage.raw");
+        std::os::unix::fs::symlink(&victim, &disk).unwrap();
+        assert!(expand_sparse_disk::<crate::storage::Storage>(&disk, 1).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+
+        // A dangling link where a new disk is copied: the disk takes the
+        // link's place, and nothing is created where it pointed.
+        let template = temp.path().join("template.raw");
+        std::fs::write(&template, vec![1_u8; 4096]).unwrap();
+        let missing = temp.path().join("created-by-root");
+        let overlay = temp.path().join("overlay.raw");
+        std::os::unix::fs::symlink(&missing, &overlay).unwrap();
+        let copied =
+            copy_disk_from_template::<crate::storage::Overlay>(&overlay, 1 << 20, &template);
+        assert!(!missing.exists());
+        if copied.is_ok() {
+            let disk = std::fs::symlink_metadata(&overlay).unwrap();
+            assert!(disk.is_file() && disk.len() == 1 << 20);
         }
     }
 
@@ -1149,6 +1543,31 @@ mod tests {
         assert!(
             !msg.contains("too large"),
             "a valid (non-overflowing) size must not trip the overflow guard: {msg}"
+        );
+    }
+    /// A read-only template still gives a machine a disk it can write: the copy's
+    /// mode is set, not inherited.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_copied_from_a_read_only_template_is_writable_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let template = temp.path().join("template.ext4");
+        std::fs::File::create(&template)
+            .unwrap()
+            .set_len(1024 * 1024)
+            .unwrap();
+        std::fs::set_permissions(&template, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let disk = temp.path().join("storage.raw");
+        let want = 4 * 1024 * 1024;
+        copy_disk_from_template::<crate::storage::Storage>(&disk, want, &template).unwrap();
+        let meta = std::fs::metadata(&disk).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        assert_eq!(meta.len(), want);
+        assert_eq!(
+            std::fs::metadata(&template).unwrap().permissions().mode() & 0o777,
+            0o444,
+            "the template itself is left as it was"
         );
     }
 }

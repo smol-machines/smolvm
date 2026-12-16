@@ -212,6 +212,10 @@ test_machine_network_multiple_dns_lookups() {
     [[ $exit_code -eq 0 ]] && [[ "$output" == *"Address"* ]]
 }
 
+test_machine_network_dns_burst() {
+    dns_burst_in_machine
+}
+
 test_machine_egress_allow_cidr_permitted() {
     local vm_name="egress-allow-test-$$"
 
@@ -717,7 +721,8 @@ class S(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-S(("127.0.0.1", port), P).serve_forever()
+# The guest reaches this host via its outbound address, not host loopback.
+S(("0.0.0.0", port), P).serve_forever()
 PYEOF
     proxy_pid=$!
 
@@ -738,10 +743,17 @@ PYEOF
 
     # Run the pull. With a real tunneling proxy, this must succeed —
     # both the manifest fetch and the blob downloads flow through CONNECT.
-    pull_output=$($SMOLVM machine run --net \
+    #
+    # A cached image is not pulled again, and then nothing reaches the proxy:
+    # run from a state directory that holds no images, so the pull is real
+    # however many suites have used alpine before this one.
+    local state
+    state=$(mktemp -d)
+    pull_output=$(SMOLVM_DATA_DIR="$state" $SMOLVM machine run --net \
         --proxy "http://127.0.0.1:$proxy_port" \
         --image alpine -- echo ok 2>&1)
     pull_exit=$?
+    rm -rf "$state"
 
     kill $proxy_pid 2>/dev/null
     wait $proxy_pid 2>/dev/null
@@ -792,6 +804,7 @@ run_test "Network: DNS resolution" test_machine_network_dns_resolution || true
 run_test "Network: connect by hostname (not just by address)" test_machine_network_connect_by_hostname || true
 run_test "Network: datagram connect reports an unroutable destination" test_machine_dgram_connect_reports_unroutable || true
 run_test "Network: multiple DNS lookups" test_machine_network_multiple_dns_lookups || true
+run_test "Network: 128 concurrent DNS lookups all answer within a second" test_machine_network_dns_burst || true
 run_test "Egress: allow-cidr permits matching traffic" test_machine_egress_allow_cidr_permitted || true
 run_test "Egress: allow-cidr blocks non-matching traffic" test_machine_egress_allow_cidr_blocked || true
 run_test "Egress: --outbound-localhost-only blocks external" test_machine_egress_outbound_localhost_only || true

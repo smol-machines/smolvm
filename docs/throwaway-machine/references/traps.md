@@ -96,8 +96,9 @@ Nothing says "denied by policy". Do not spend time debugging the guest's resolve
 ## The bake helper ignores `--mem`
 
 The bake runs in a helper machine named `init-bake-<hash>-<pid>` which takes the **default** memory,
-8192 MiB, whatever `--mem` you passed to the outer command. Confirmed on Ubuntu 24.04 aarch64 on
-2026-09-08 by reading `machine ls --json` while a bake was in flight.
+whatever `--mem` you passed to the outer command: from v1.34.1 half of this host's RAM up to 8192
+MiB, before it 8192 MiB, and the Smolfile's memory when the run names one. Confirmed on Ubuntu 24.04
+aarch64 on 2026-09-08 by reading `machine ls --json` while a bake was in flight.
 
 **On a host that cannot boot a VM that large, the bake can never succeed and the error names
 neither the helper nor its memory:**
@@ -113,8 +114,8 @@ That is exactly the message a loaded host produces, so it invites the wrong diag
 `scripts/bake.sh` runs a 2048 MiB control boot on failure and tells you which of the two it is.
 
 `SMOLVM_AGENT_READY_TIMEOUT_SECS` does not help: the string is in the binary, but the failure is in
-the inner `machine start`, which uses the hard-coded 30 s limit. Verified by setting it to 180 and
-watching the bake fail at 30 s anyway.
+the inner `machine start`, whose readiness limit no flag or variable changes. Verified by setting it
+to 180 and watching the bake fail at 30 s anyway.
 
 ## A guest that runs a VPN loses its gateway and resolver
 
@@ -163,7 +164,7 @@ default.** There are two VM process shapes:
 
 | route | child | argv[1] | carries its boot config |
 |---|---|---|---|
-| plain `machine run` | exec'd | `_boot-vm` | yes, in argv[2] |
+| plain `machine run` | exec'd | `_boot-vm`, from v1.35.5 `_boot-vm-owned` | yes, in argv[2] |
 | pack-run (`--oci-cache`, or any `init`) | **forked, never exec'd** | inherited, so `machine` | **no** |
 
 The forked child inherits the parent's whole command line, so nothing in its argv says it is a VM.
@@ -184,6 +185,13 @@ On v1.20.2 a forked VM exits with its CLI, so an orphan of that shape comes from
 or from a CLI that is still running, as after an interrupted `run.sh`. The scan still catches it,
 observed 2026-09-29 on both hosts. On macOS it also lists that CLI, reparented to launchd, as
 `orphaned-under`; `--cancel` kills only the recorded VM, and the CLI then exits with it.
+
+**From v1.35.5 the exec'd child is `_boot-vm-owned <config> <token>`**, not `_boot-vm <config>`.
+On macOS, where argv is the only marker, a match on `_boot-vm` alone found nothing. Measured on
+v1.38.2 on macOS arm64, 2026-12-02: `run.sh` printed `vm_pid=not_observed` for a run that was still
+going, `cleanup.sh --cancel` printed `cancelled=none_recorded` and `vm_processes=none` while the VM
+ran, and the run lasted its whole `sleep 300`. The scripts match both names; Linux matches by
+`comm` and was not affected.
 
 ## What is cache and what is residue
 

@@ -81,7 +81,7 @@ pub fn record_overlay_owner(record: &VmRecord) -> String {
     persistent_overlay_owner_with_lineage(
         &record.name,
         record.golden.as_deref(),
-        record.fork_overlay_owner.as_deref(),
+        record.overlay_lineage(),
     )
 }
 
@@ -413,6 +413,28 @@ mod tests {
     // A plain machine's overlay is keyed by its own name; a fork clone's by
     // its golden's name, so clone execs land in the CoW-inherited overlay
     // (and its still-live restored mount) instead of a fresh empty one.
+    #[test]
+    fn a_machine_on_a_storage_volume_keeps_one_overlay_name_whatever_it_is_called() {
+        let mut record = VmRecord::new("first".to_string(), 1, 512, vec![], vec![], false);
+        assert_eq!(record_overlay_owner(&record), "first");
+        record.disk_overlay_owner = Some("disk".to_string());
+        assert_eq!(record_overlay_owner(&record), "disk");
+        // Made again under another name on the same volume: the same overlay.
+        let mut again = VmRecord::new("second".to_string(), 1, 512, vec![], vec![], false);
+        again.disk_overlay_owner = Some("disk".to_string());
+        assert_eq!(record_overlay_owner(&again), "disk");
+        // Its branch, on a clone of the volume, finds the overlay there too,
+        // and its host identity is still its source's.
+        let mut branch = record.clone();
+        branch.name = "branch".to_string();
+        branch.golden = Some("first".to_string());
+        branch.fork_overlay_owner = Some("first".to_string());
+        assert_eq!(record_overlay_owner(&branch), "disk");
+        assert_eq!(branch.vm_uid_owner(), Some("first"));
+        // A machine on a file is not treated as one of a lineage for it.
+        assert_eq!(record.vm_uid_owner(), None);
+    }
+
     #[test]
     fn overlay_owner_aliases_fork_clones_to_their_golden() {
         assert_eq!(persistent_overlay_owner("m1", None), "m1");

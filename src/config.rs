@@ -8,7 +8,7 @@
 //! and provides the same API as the old confy-based implementation.
 
 use crate::data::network;
-use crate::data::resources::{DEFAULT_MICROVM_CPU_COUNT, DEFAULT_MICROVM_MEMORY_MIB};
+use crate::data::resources::{default_microvm_memory_mib, DEFAULT_MICROVM_CPU_COUNT};
 use crate::db::SmolvmDb;
 use crate::error::Result;
 use crate::network::NetworkBackend;
@@ -31,6 +31,9 @@ pub struct PublishedSocketConfig {
     /// For `mount`, the existing host socket to bridge in (required).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_path: Option<String>,
+    /// Line speed of a `serial` entry's device; `None` for other directions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baud: Option<u32>,
 }
 
 /// VM lifecycle state.
@@ -125,7 +128,7 @@ impl std::str::FromStr for RestartPolicy {
 }
 
 /// Restart configuration for a machine.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct RestartConfig {
     /// The restart policy.
     #[serde(default)]
@@ -223,7 +226,7 @@ impl SmolvmConfig {
             db: SmolvmDb::open()?,
             version: 1,
             default_cpus: DEFAULT_MICROVM_CPU_COUNT,
-            default_mem: DEFAULT_MICROVM_MEMORY_MIB,
+            default_mem: default_microvm_memory_mib(),
             default_dns: network::default_dns(),
             #[cfg(target_os = "macos")]
             storage_volume: String::new(),
@@ -254,7 +257,7 @@ impl SmolvmConfig {
         let default_mem = config_map
             .get("default_mem")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(DEFAULT_MICROVM_MEMORY_MIB);
+            .unwrap_or_else(default_microvm_memory_mib);
         let default_dns = config_map
             .get("default_dns")
             .cloned()
@@ -417,12 +420,32 @@ impl EgressUpdate {
     }
 }
 
+/// A TCP port published on a host port the engine picked, and the run it
+/// belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllocatedPort {
+    /// The host port the OS picked.
+    pub host: u16,
+    /// The guest port it forwards to.
+    pub guest: u16,
+    /// Start time of the VM process that bound it ([`VmRecord::pid_start_time`]).
+    pub run: u64,
+}
+
 /// Record of a VM in the registry.
 ///
 /// This stores machine configuration only. Container configuration
 /// is managed separately via the container commands.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmRecord {
+    /// Host-only identity attached by a database read; never exported or restored.
+    #[serde(skip)]
+    pub(crate) database_identity: Option<crate::db::launch_admission::RecordIdentity>,
+
+    /// Host-only execution identity, retained after stop and replaced on a new boot.
+    #[serde(skip)]
+    pub(crate) execution_identity: Option<String>,
+
     /// VM name/ID.
     pub name: String,
 
@@ -451,6 +474,12 @@ pub struct VmRecord {
     /// Used alongside PID to detect PID reuse by the OS.
     #[serde(default)]
     pub pid_start_time: Option<u64>,
+
+    /// The engine build ([`crate::ENGINE_BUILD`]) that started the running
+    /// process. A branch is refused from another build; absent on records
+    /// written by engines that did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_build: Option<String>,
 
     /// Number of vCPUs.
     #[serde(default = "default_cpus")]
@@ -498,6 +527,17 @@ pub struct VmRecord {
     #[serde(default)]
     pub staged_mounts: Vec<(usize, String, String)>,
 
+    /// The live mounts keep the guest's file ownership in an xattr (see
+    /// [`crate::data::storage::HostMount::recorded_ownership`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recorded_ownership: bool,
+
+    /// The owner (`uid`, `gid`) of live mount `index` in `mounts`
+    /// ([`crate::data::storage::HostMount::owner`]). Kept apart from `mounts`
+    /// so existing records keep their tuple encoding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_owners: Vec<(usize, u32, u32)>,
+
     /// The fork source whose host directories this branch's staged working
     /// copies were seeded from. A branch keeps the copies (they live on its own
     /// cloned storage disk and survive restarts, since the mounts stay
@@ -516,6 +556,19 @@ pub struct VmRecord {
     /// TCP mappings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub udp_ports: Vec<(u16, u16)>,
+
+    /// TCP ports published on a host port the engine picked while the machine
+    /// ran (`publish_atomic`). Each lasts only for the run that picked it: the
+    /// OS may hand the number to anyone once that run ends, so no start binds
+    /// one again, and a new run publishes its own. See
+    /// [`Self::live_allocated_ports`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allocated_ports: Vec<AllocatedPort>,
+
+    /// Host addresses published ports listen on, for the ports that name
+    /// one; the others listen on the default publish address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listen_addresses: Vec<crate::data::network::ListenAddress>,
 
     /// User-published Unix-socket bridges (`--expose-socket` / `--mount-socket`).
     #[serde(default)]
@@ -543,6 +596,16 @@ pub struct VmRecord {
     /// Enable Rosetta 2 for x86_64 binary translation on Apple Silicon.
     #[serde(default)]
     pub rosetta: Option<bool>,
+
+    /// Created without a workspace (`--no-workspace`): nothing of the storage
+    /// disk is bound or linked at `/workspace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_workspace: Option<bool>,
+
+    /// Platform (`os/arch`) asked for the machine's image at create. `None`
+    /// leaves the choice to [`VmRecord::image_platform`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_platform: Option<String>,
 
     /// Restart configuration.
     #[serde(default)]
@@ -624,6 +687,10 @@ pub struct VmRecord {
     /// IPv4 subnet for the guest link (virtio-net only). None = `100.96.0.0/30`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_subnet: Option<String>,
+
+    /// Container switch this machine joins on start (virtio-net only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<crate::data::network::SwitchAttachment>,
 
     /// OCI image for auto-container creation on start.
     #[serde(default)]
@@ -729,6 +796,12 @@ pub struct VmRecord {
     #[serde(default)]
     pub docker_socket: bool,
 
+    /// Publish every TCP port the guest listens on at the same host port on
+    /// loopback while it listens (`--auto-ports`). Applied only when the local
+    /// CLI starts the machine, never by `smolvm serve`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_ports: Option<crate::data::network::AutoPorts>,
+
     /// Hostnames for DNS filtering. When set, the guest DNS proxy filters
     /// queries against this allowlist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -739,6 +812,21 @@ pub struct VmRecord {
     /// only; values are resolved on the host per request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_policy: Option<smolvm_protocol::CredentialPolicy>,
+
+    /// Extra CA roots (PEM certificates, validated and re-encoded at create or
+    /// update) the machine trusts beside the public ones: appended to the
+    /// guest's CA bundle and trusted by its credential interceptor for
+    /// upstream connections. Stored whole, so a start never reads the file
+    /// they came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_ca_roots: Option<String>,
+
+    /// Boot with the extra CA roots mount even while the machine has no roots:
+    /// it was restored from a checkpoint whose guest had the mount, and a
+    /// resumed guest needs the devices it was captured with. The mount is then
+    /// an empty directory, which the guest agent treats as no extra roots.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extra_ca_roots_mount: bool,
 
     /// A host interceptor was bound to this machine. Future boots must supply
     /// an interceptor again; the token and endpoint remain launch-scoped and
@@ -766,6 +854,23 @@ pub struct VmRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub credentials_supplied_by_api: bool,
 
+    /// Bindings an HTTP API caller or embedder added or changed on a machine
+    /// whose other bindings this host's operator set: like every binding of a
+    /// [`Self::credentials_supplied_by_api`] machine, their values come only
+    /// from what that caller supplies, never from this host's environment or
+    /// secrets, at this start or any later one. A binding loses the mark only
+    /// when the operator defines it again (`machine credentials add`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub credentials_supplied_bindings: std::collections::BTreeSet<String>,
+
+    /// Variables that backed a binding when an HTTP API caller or embedder
+    /// changed the bindings. A secret reference under one of these names is
+    /// never handed to the workload as plaintext, even once no binding names
+    /// it: unbinding a variable must not turn the operator's secret into
+    /// readable environment.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub credential_withheld_variables: std::collections::BTreeSet<String>,
+
     /// True for `machine run` VMs. Auto-deleted on exit or cleanup sweep.
     #[serde(default)]
     pub ephemeral: bool,
@@ -779,6 +884,13 @@ pub struct VmRecord {
     /// The packed image lives on the machine's storage disk, not a host share.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub packed_image_on_storage: bool,
+
+    /// `image` was chosen by an artifact (a pack or a checkpoint), not by this
+    /// host's user. Its pulls never carry this host's registry logins: the
+    /// artifact names the image and the guest says when it is missing, so a
+    /// login sent along would be handed to whoever wrote the artifact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_from_artifact: bool,
 
     /// Registry reference `source_smolmachine` was pulled from, if any. Carried
     /// into a live checkpoint so another host can fetch the same pack.
@@ -827,12 +939,51 @@ pub struct VmRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_head: Option<String>,
 
+    /// Content digest of the agent rootfs this machine's live state runs on,
+    /// recorded at each boot. A checkpoint or pause carries it, and a live
+    /// restore boots the rootfs with this digest (see `agent::rootfs_store`),
+    /// since the captured processes keep that userland mapped. A cold start
+    /// takes the host's installed rootfs and records its digest here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_rootfs_digest: Option<String>,
+
+    /// The directory that rootfs was booted from, so a branch of this machine's
+    /// live state can boot the same directory after the installed rootfs moved
+    /// on (a roll installs the new one beside the old).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_rootfs_path: Option<std::path::PathBuf>,
+
+    /// Size in MiB of the virtio-gpu shared-memory window this machine's
+    /// current boot has (`--gpu` or a display), recorded at each boot; `None`
+    /// without the device. A display is chosen per boot from the environment,
+    /// so the record is the only place a later pause can learn of it: the
+    /// window widens the guest's address space, and with it the RAM image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_window_mib: Option<u32>,
+
+    /// The network backend this machine's running VM was launched with
+    /// (`"tsi"`, `"virtio-net"`, `"host"`), recorded at boot by the process
+    /// that launched it. The default backend depends on that process: a
+    /// machine started under `serve` defaults to virtio-net, one started from
+    /// the CLI to TSI. A checkpoint or branch of the live VM must carry the
+    /// backend its saved guest actually runs on, not one replanned elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_network_backend: Option<String>,
+
     /// Persistent container-overlay owner inherited from the root of a fork
     /// lineage. A clone's live overlay keeps its original on-disk name across
     /// every generation; descendants must continue addressing that root name.
     /// Older one-level clone records omit this and fall back to `golden`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_overlay_owner: Option<String>,
+
+    /// The name a machine whose storage disk is a volume keeps its workload's
+    /// filesystem under, in place of its own name. The volume is the machine:
+    /// whatever machine is made on it next, of any name, finds what the last
+    /// one's workload had changed. Its branches keep the name too, each on
+    /// its own clone of the volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_overlay_owner: Option<String>,
 
     /// Host UID lineage, independent of names inside the guest filesystem.
     /// Portable restores establish a new host lineage while retaining guest names.
@@ -912,6 +1063,25 @@ impl VmRecord {
         }
     }
 
+    /// The platform this machine's image is pulled for, or `None` for the
+    /// guest's own architecture. Every pull of the image has to agree on it:
+    /// the guest keeps one platform per reference and re-pulls on a mismatch.
+    pub fn image_platform(&self) -> Option<&str> {
+        crate::vm::rosetta::image_platform(
+            self.oci_platform.as_deref(),
+            self.rosetta.unwrap_or(false),
+        )
+    }
+
+    /// What names the machine's persistent overlay apart from its own name:
+    /// the fixed name of a machine on a storage volume, else the root of its
+    /// fork lineage.
+    pub fn overlay_lineage(&self) -> Option<&str> {
+        self.disk_overlay_owner
+            .as_deref()
+            .or(self.fork_overlay_owner.as_deref())
+    }
+
     /// Host identity owner; guest overlay names only serve as a legacy fallback.
     pub fn vm_uid_owner(&self) -> Option<&str> {
         self.host_uid_owner
@@ -939,6 +1109,8 @@ impl VmRecord {
         network: bool,
     ) -> Self {
         Self {
+            database_identity: None,
+            execution_identity: None,
             name,
             created_at: crate::util::current_timestamp(),
             state: RecordState::Created,
@@ -946,6 +1118,7 @@ impl VmRecord {
             paused_checkpoint: None,
             pid: None,
             pid_start_time: None,
+            engine_build: None,
             cpus,
             mem,
             block_io: Default::default(),
@@ -956,15 +1129,21 @@ impl VmRecord {
             block_private: None,
             mounts,
             staged_mounts: Vec::new(),
+            recorded_ownership: false,
             staged_mounts_detached_from: None,
+            mount_owners: Vec::new(),
             ports,
             udp_ports: Vec::new(),
+            allocated_ports: Vec::new(),
+            listen_addresses: Vec::new(),
             published_sockets: Vec::new(),
             network,
             gpu: None,
             gpu_vram_mib: None,
             nested_virt: None,
             rosetta: None,
+            no_workspace: None,
+            oci_platform: None,
             restart: RestartConfig::default(),
             last_exit_code: None,
             init: Vec::new(),
@@ -984,6 +1163,7 @@ impl VmRecord {
             shm_size: None,
             network_name: None,
             guest_subnet: None,
+            switch: None,
             image: None,
             entrypoint: Vec::new(),
             cmd: Vec::new(),
@@ -1005,23 +1185,34 @@ impl VmRecord {
             cuda_vram_limit_mib: None,
             cuda_preload_modules: false,
             docker_socket: false,
+            auto_ports: None,
             dns_filter_hosts: None,
             credential_policy: None,
+            extra_ca_roots: None,
+            extra_ca_roots_mount: false,
             external_interceptor_required: false,
             mediated_egress_required: false,
             credential_placeholders: std::collections::BTreeMap::new(),
             credentials_supplied_by_api: false,
+            credentials_supplied_bindings: Default::default(),
+            credential_withheld_variables: Default::default(),
             ephemeral: false,
             source_smolmachine: None,
             packed_image_on_storage: false,
+            image_from_artifact: false,
             source_registry_ref: None,
             image_origin: None,
             image_origin_digest: None,
             golden: None,
             checkpoint_head: None,
+            agent_rootfs_digest: None,
+            agent_rootfs_path: None,
+            gpu_window_mib: None,
+            launched_network_backend: None,
             fork_generation: None,
             fork_lineage_pid_start_time: None,
             fork_overlay_owner: None,
+            disk_overlay_owner: None,
             host_uid_owner: None,
             forkpoint_held: false,
             fork_env: Vec::new(),
@@ -1040,6 +1231,8 @@ impl VmRecord {
         restart: RestartConfig,
     ) -> Self {
         Self {
+            database_identity: None,
+            execution_identity: None,
             name,
             created_at: crate::util::current_timestamp(),
             state: RecordState::Created,
@@ -1047,6 +1240,7 @@ impl VmRecord {
             paused_checkpoint: None,
             pid: None,
             pid_start_time: None,
+            engine_build: None,
             cpus,
             mem,
             block_io: Default::default(),
@@ -1057,15 +1251,21 @@ impl VmRecord {
             block_private: None,
             mounts,
             staged_mounts: Vec::new(),
+            recorded_ownership: false,
             staged_mounts_detached_from: None,
+            mount_owners: Vec::new(),
             ports,
             udp_ports: Vec::new(),
+            allocated_ports: Vec::new(),
+            listen_addresses: Vec::new(),
             published_sockets: Vec::new(),
             network,
             gpu: None,
             gpu_vram_mib: None,
             nested_virt: None,
             rosetta: None,
+            no_workspace: None,
+            oci_platform: None,
             restart,
             last_exit_code: None,
             init: Vec::new(),
@@ -1085,6 +1285,7 @@ impl VmRecord {
             shm_size: None,
             network_name: None,
             guest_subnet: None,
+            switch: None,
             image: None,
             entrypoint: Vec::new(),
             cmd: Vec::new(),
@@ -1106,23 +1307,34 @@ impl VmRecord {
             cuda_vram_limit_mib: None,
             cuda_preload_modules: false,
             docker_socket: false,
+            auto_ports: None,
             dns_filter_hosts: None,
             credential_policy: None,
+            extra_ca_roots: None,
+            extra_ca_roots_mount: false,
             external_interceptor_required: false,
             mediated_egress_required: false,
             credential_placeholders: std::collections::BTreeMap::new(),
             credentials_supplied_by_api: false,
+            credentials_supplied_bindings: Default::default(),
+            credential_withheld_variables: Default::default(),
             ephemeral: false,
             source_smolmachine: None,
             packed_image_on_storage: false,
+            image_from_artifact: false,
             source_registry_ref: None,
             image_origin: None,
             image_origin_digest: None,
             golden: None,
             checkpoint_head: None,
+            agent_rootfs_digest: None,
+            agent_rootfs_path: None,
+            gpu_window_mib: None,
+            launched_network_backend: None,
             fork_generation: None,
             fork_lineage_pid_start_time: None,
             fork_overlay_owner: None,
+            disk_overlay_owner: None,
             host_uid_owner: None,
             forkpoint_held: false,
             fork_env: Vec::new(),
@@ -1139,6 +1351,38 @@ impl VmRecord {
             crate::process::is_our_process(pid, self.pid_start_time)
         } else {
             false
+        }
+    }
+
+    /// The machine's recorded process, when the kernel is holding it after
+    /// SIGKILL: still present, running no code, and impossible to remove
+    /// before the host reboots. `None` once it is gone or if the PID now
+    /// belongs to another process.
+    pub fn held_process(&self) -> Option<crate::process::HeldProcess> {
+        let pid = self.pid?;
+        if !crate::process::is_our_process(pid, self.pid_start_time) {
+            return None;
+        }
+        crate::process::held_after_kill(pid)
+    }
+
+    /// Whether the recorded process can still run guest or VMM code: it is
+    /// alive and not held by the kernel after SIGKILL.
+    pub fn process_can_run(&self) -> bool {
+        self.is_process_alive() && self.held_process().is_none()
+    }
+
+    /// Record that the machine is stopped. This is the one way a stop
+    /// forgets the process, on every surface: the PID is cleared unless the
+    /// kernel is still holding that process, in which case it stays so a
+    /// later start is refused while the process has the machine's disks
+    /// open. [`crate::agent::state_probe::refuse_start_while_held`] clears
+    /// it once the process is gone.
+    pub fn mark_process_stopped(&mut self) {
+        self.state = RecordState::Stopped;
+        if self.held_process().is_none() {
+            self.pid = None;
+            self.pid_start_time = None;
         }
     }
 
@@ -1160,11 +1404,23 @@ impl VmRecord {
         let mut live = self
             .mounts
             .iter()
-            .map(|(host, guest, ro)| crate::data::storage::HostMount {
-                source: std::path::PathBuf::from(host),
-                target: std::path::PathBuf::from(guest),
-                read_only: *ro,
-                staged: false,
+            .enumerate()
+            .map(|(i, (host, guest, ro))| {
+                let owner = self
+                    .mount_owners
+                    .iter()
+                    .find(|(index, _, _)| *index == i)
+                    .map(|&(_, uid, gid)| (uid, gid));
+                crate::data::storage::HostMount {
+                    source: std::path::PathBuf::from(host),
+                    target: std::path::PathBuf::from(guest),
+                    read_only: *ro,
+                    staged: false,
+                    // Linux serves an owner only where owners are virtualized.
+                    recorded_ownership: self.recorded_ownership
+                        || (cfg!(target_os = "linux") && owner.is_some()),
+                    owner,
+                }
             })
             .collect::<std::collections::VecDeque<_>>();
         let staged = self
@@ -1195,17 +1451,36 @@ impl VmRecord {
         mounts
     }
 
+    /// The `(host, guest)` pairs of [`Self::allocated_ports`] that belong to the
+    /// machine's current run. Those of an earlier run are stale: their
+    /// listeners closed with it.
+    pub fn live_allocated_ports(&self) -> Vec<(u16, u16)> {
+        let Some(run) = self.pid_start_time else {
+            return Vec::new();
+        };
+        self.allocated_ports
+            .iter()
+            .filter(|port| port.run == run)
+            .map(|port| (port.host, port.guest))
+            .collect()
+    }
+
     /// Convert stored ports to PortMapping format, TCP then UDP.
     pub fn port_mappings(&self) -> Vec<crate::data::network::PortMapping> {
         use crate::data::network::{PortMapping, PortProtocol};
-        let tcp = self
-            .ports
-            .iter()
-            .map(|(host, guest)| PortMapping::new(*host, *guest));
-        let udp = self
-            .udp_ports
-            .iter()
-            .map(|(host, guest)| PortMapping::with_protocol(*host, *guest, PortProtocol::Udp));
+        let listen = |host: u16, protocol: PortProtocol| {
+            self.listen_addresses
+                .iter()
+                .find(|l| l.host == host && l.protocol == protocol)
+                .map(|l| l.address)
+        };
+        let tcp = self.ports.iter().map(|(host, guest)| {
+            PortMapping::new(*host, *guest).listening_on(listen(*host, PortProtocol::Tcp))
+        });
+        let udp = self.udp_ports.iter().map(|(host, guest)| {
+            PortMapping::with_protocol(*host, *guest, PortProtocol::Udp)
+                .listening_on(listen(*host, PortProtocol::Udp))
+        });
         tcp.chain(udp).collect()
     }
 
@@ -1214,6 +1489,7 @@ impl VmRecord {
         let (tcp, udp) = crate::data::network::PortMapping::split_tuples(mappings);
         self.ports = tcp;
         self.udp_ports = udp;
+        self.listen_addresses = crate::data::network::PortMapping::listen_addresses(mappings);
     }
 
     /// Whether this machine's registry image must be fetched on the HOST before
@@ -1269,7 +1545,6 @@ impl VmRecord {
     /// cannot be checked against hostnames here, so both send the pull to the
     /// host rather than guess.
     fn guest_can_pull(&self, image: &str) -> bool {
-        use smolvm_protocol::host_pattern::matches;
         if !self.launch_network_plan().outbound {
             return false;
         }
@@ -1279,16 +1554,7 @@ impl VmRecord {
         {
             return true;
         }
-        let hosts = self.dns_filter_hosts.as_deref().unwrap_or(&[]);
-        crate::registry::registry_pull_hosts(image)
-            .iter()
-            .all(|apex| {
-                let apex = apex.split(':').next().unwrap_or(apex);
-                let sub_host = format!("pull.{apex}");
-                hosts
-                    .iter()
-                    .any(|entry| matches(apex, entry) || matches(&sub_host, entry))
-            })
+        crate::registry::hosts_cover_pull(image, self.dns_filter_hosts.as_deref().unwrap_or(&[]))
     }
 
     /// Whether this machine's staged mounts synchronize back to their host
@@ -1418,7 +1684,14 @@ impl VmRecord {
         cidrs: Vec<String>,
         hosts: Vec<String>,
     ) -> Result<()> {
-        let rules = self.egress_rules.clone();
+        // Egress rules imply networking at launch (`plan_launch_network_with`),
+        // so turning networking off clears them alongside the allow list rather
+        // than leaving a deny rule to re-enable open egress on start.
+        let rules = if network {
+            self.egress_rules.clone()
+        } else {
+            Vec::new()
+        };
         self.replace_egress_and_rules(network, cidrs, hosts, rules)
     }
 
@@ -1439,6 +1712,22 @@ impl VmRecord {
             credentials
                 .validate(next.dns_filter_hosts.as_deref())
                 .map_err(|e| crate::Error::config("egress policy", e.to_string()))?;
+            // Bindings turn outbound networking on at launch, so turning it off
+            // under them would leave the machine reaching the internet while it
+            // reports networking off.
+            if !credentials.is_empty()
+                && self.outbound_without_credentials()
+                && !next.outbound_without_credentials()
+            {
+                return Err(crate::Error::config(
+                    "egress policy",
+                    format!(
+                        "machine '{}' has credential bindings, which require outbound networking; \
+                         remove them before turning networking off",
+                        self.name
+                    ),
+                ));
+            }
         }
         let resumes_saved_memory =
             self.paused_checkpoint.is_some() || self.checkpoint_head.is_some();
@@ -1450,7 +1739,13 @@ impl VmRecord {
         // cannot take one.
         let restricted =
             next.allowed_cidrs.is_some() || next.dns_filter_hosts.is_some() || adds_rules;
-        if restricted && after == crate::network::EffectiveNetworkBackend::Tsi {
+        if restricted
+            && matches!(
+                after,
+                crate::network::EffectiveNetworkBackend::Tsi
+                    | crate::network::EffectiveNetworkBackend::Host
+            )
+        {
             return Err(crate::Error::config(
                 "egress policy",
                 format!(
@@ -1473,6 +1768,65 @@ impl VmRecord {
         }
         *self = next;
         Ok(())
+    }
+
+    /// The private ranges a stopped machine reopens under `--block-private`
+    /// after one `machine update` amendment, or `None` when the update names
+    /// none. `reset` starts from an empty list, so the machine ends up with
+    /// exactly `add`; it cannot be combined with removals, which would have
+    /// nothing to remove. Any addition turns the block on, as `machine create
+    /// --allow-private` does; removing every entry keeps the block, with no
+    /// range reopened. A removal must name an entry the machine has.
+    pub fn updated_private_floor(
+        &self,
+        add: &[String],
+        remove: &[String],
+        reset: bool,
+    ) -> Result<Option<Vec<String>>> {
+        if add.is_empty() && remove.is_empty() && !reset {
+            return Ok(None);
+        }
+        if reset && !remove.is_empty() {
+            return Err(crate::Error::config(
+                "update",
+                "resetting the private allow list replaces it, so there is nothing for a \
+                 removal to remove; name the full new list instead",
+            ));
+        }
+        if self.block_private.is_none() && (!remove.is_empty() || (reset && add.is_empty())) {
+            return Err(crate::Error::config(
+                "update",
+                format!(
+                    "machine '{}' does not block private ranges, so it has no private allow \
+                     list to change; add a range with --allow-private to turn the block on",
+                    self.name
+                ),
+            ));
+        }
+        let mut ranges = if reset {
+            Vec::new()
+        } else {
+            self.block_private.clone().unwrap_or_default()
+        };
+        for cidr in remove {
+            let before = ranges.len();
+            ranges.retain(|stored| stored != cidr);
+            if ranges.len() == before {
+                return Err(crate::Error::config(
+                    "update",
+                    format!(
+                        "'{cidr}' is not in machine '{}''s allowed private ranges",
+                        self.name
+                    ),
+                ));
+            }
+        }
+        for cidr in add {
+            if !ranges.contains(cidr) {
+                ranges.push(cidr.clone());
+            }
+        }
+        Ok(Some(ranges))
     }
 
     /// This record after one add/remove amendment of its egress allow list, or
@@ -1635,10 +1989,43 @@ impl VmRecord {
         Ok(())
     }
 
+    /// Whether this machine's networking gives it outbound access without its
+    /// credential bindings. Bindings turn outbound networking on at launch, so
+    /// a binding change on a machine without it would open egress that
+    /// `machine status` does not report.
+    pub fn outbound_without_credentials(&self) -> bool {
+        crate::network::plan_launch_network_with(
+            &self.vm_resources(),
+            self.dns_filter_hosts.as_deref(),
+            self.ports.len() + self.udp_ports.len(),
+            false,
+        )
+        .outbound
+    }
+
+    /// Whether credential binding `binding` reads its value from this host (a
+    /// `[secrets]` reference or the environment `machine start` ran with):
+    /// only a binding this host's operator defined does. One set by an HTTP API
+    /// caller, an embedder or a restored artifact takes only supplied values.
+    pub fn credential_host_sourced(&self, binding: &str) -> bool {
+        !self.credentials_supplied_by_api && !self.credentials_supplied_bindings.contains(binding)
+    }
+
+    /// The network backend the running VM was launched with, as recorded at
+    /// its boot, or else the one this process would plan for the record (a
+    /// record written by an engine that did not record it).
+    pub fn running_network_backend(&self) -> crate::network::EffectiveNetworkBackend {
+        self.launched_network_backend
+            .as_deref()
+            .and_then(crate::network::EffectiveNetworkBackend::from_label)
+            .unwrap_or_else(|| self.launch_network_plan().backend)
+    }
+
     /// The network this machine launches with. A credential policy steers the
-    /// default backend to virtio-net, so anything that records or checks the
-    /// backend (validation, checkpoint capture) must plan it the same way the
-    /// launcher does, or a restore rebuilds a different device set.
+    /// default backend to virtio-net, so anything that checks the backend
+    /// before a launch must plan it the same way the launcher does. The default
+    /// also depends on the planning process (`serve` picks virtio-net), so what
+    /// a running VM actually uses is [`VmRecord::running_network_backend`].
     pub fn launch_network_plan(&self) -> crate::network::LaunchNetworkPlan {
         crate::network::plan_launch_network_with(
             &self.vm_resources(),
@@ -1660,6 +2047,7 @@ impl VmRecord {
             cuda: self.cuda,
             nested_virt: self.nested_virt.unwrap_or(false),
             rosetta: self.rosetta.unwrap_or(false),
+            no_workspace: self.no_workspace.unwrap_or(false),
             storage_gib: self.storage_gb,
             overlay_gib: self.overlay_gb,
             block_io: self.block_io,
@@ -1667,6 +2055,7 @@ impl VmRecord {
             disks: self.disks.clone(),
             cache_disk: self.cache_disk.clone(),
             disk_volumes: self.disk_volumes.clone(),
+            volume_mounts: Vec::new(),
             block_private: self.block_private.clone(),
             allowed_cidrs: self.allowed_cidrs.clone(),
             egress_rules: self.egress_rules.clone(),
@@ -1675,6 +2064,7 @@ impl VmRecord {
             shm_size: self.shm_size.clone(),
             network_name: self.network_name.clone(),
             guest_subnet: self.guest_subnet.clone(),
+            switch: self.switch.clone(),
         }
     }
 }
@@ -1682,6 +2072,36 @@ impl VmRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the current run's picked ports are live; an earlier run's closed
+    /// with it, and a record that is not running has none.
+    #[test]
+    fn only_the_current_runs_allocated_ports_are_live() {
+        let mut record = VmRecord::new("m".into(), 1, 512, vec![], vec![], false);
+        record.allocated_ports = vec![
+            AllocatedPort {
+                host: 49152,
+                guest: 3000,
+                run: 100,
+            },
+            AllocatedPort {
+                host: 49153,
+                guest: 3001,
+                run: 200,
+            },
+        ];
+        assert!(record.live_allocated_ports().is_empty());
+        record.pid_start_time = Some(200);
+        assert_eq!(record.live_allocated_ports(), [(49153, 3001)]);
+        let json = serde_json::to_string(&record).unwrap();
+        let back: VmRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.allocated_ports, record.allocated_ports);
+        // A record written before the field existed still loads.
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old.as_object_mut().unwrap().remove("allocated_ports");
+        let old: VmRecord = serde_json::from_value(old).unwrap();
+        assert!(old.allocated_ports.is_empty());
+    }
 
     /// UDP mappings live beside the TCP list, so a record without any reads
     /// and writes exactly as before, and an older reader still loads one with.
@@ -1894,6 +2314,77 @@ mod tests {
         record.network_backend = Some(crate::network::NetworkBackend::Tsi);
         let err = record.updated_egress(&update).unwrap_err().to_string();
         assert!(err.contains("TSI"), "{err}");
+    }
+
+    /// smolvm#2476: a stopped machine's private allow list changes without
+    /// recreating the machine.
+    #[test]
+    fn updating_the_private_allow_list_adds_removes_and_replaces() {
+        let mut record = VmRecord::new("pf".to_string(), 1, 512, vec![], vec![], true);
+        let s = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        assert_eq!(record.updated_private_floor(&[], &[], false).unwrap(), None);
+
+        // Adding turns the block on.
+        let next = record
+            .updated_private_floor(&s(&["10.1.2.3/32"]), &[], false)
+            .unwrap();
+        assert_eq!(next, Some(s(&["10.1.2.3/32"])));
+        record.block_private = next;
+
+        // Adding is idempotent and keeps what the machine had.
+        let next = record
+            .updated_private_floor(&s(&["10.1.2.3/32", "10.9.0.0/16"]), &[], false)
+            .unwrap();
+        assert_eq!(next, Some(s(&["10.1.2.3/32", "10.9.0.0/16"])));
+        record.block_private = next;
+        // Removing takes a stored entry out (an RDS endpoint that moved).
+        assert_eq!(
+            record
+                .updated_private_floor(&s(&["10.1.9.9/32"]), &s(&["10.1.2.3/32"]), false)
+                .unwrap(),
+            Some(s(&["10.9.0.0/16", "10.1.9.9/32"]))
+        );
+
+        // Removing something the machine does not have is refused by name.
+        let err = record
+            .updated_private_floor(&[], &s(&["192.168.0.0/16"]), false)
+            .unwrap_err();
+        assert!(err.to_string().contains("192.168.0.0/16"));
+
+        // Reset replaces the list atomically.
+        assert_eq!(
+            record
+                .updated_private_floor(&s(&["10.4.4.4/32"]), &[], true)
+                .unwrap(),
+            Some(s(&["10.4.4.4/32"]))
+        );
+        // Reset with nothing keeps the block with no range reopened.
+        assert_eq!(
+            record.updated_private_floor(&[], &[], true).unwrap(),
+            Some(vec![])
+        );
+        // Removing the last entry keeps the block too.
+        record.block_private = Some(s(&["10.4.4.4/32"]));
+        assert_eq!(
+            record
+                .updated_private_floor(&[], &s(&["10.4.4.4/32"]), false)
+                .unwrap(),
+            Some(vec![])
+        );
+        // Reset plus removal is refused.
+        assert!(record
+            .updated_private_floor(&[], &s(&["10.4.4.4/32"]), true)
+            .is_err());
+    }
+
+    #[test]
+    fn a_machine_without_the_private_block_has_no_private_list_to_remove_from() {
+        let record = VmRecord::new("open".to_string(), 1, 512, vec![], vec![], true);
+        assert!(record.block_private.is_none());
+        assert!(record
+            .updated_private_floor(&[], &["10.0.0.0/8".to_string()], false)
+            .is_err());
+        assert!(record.updated_private_floor(&[], &[], true).is_err());
     }
 
     #[test]
@@ -2854,6 +3345,33 @@ mod tests {
                 record.dns_filter_hosts.clone()
             ),
             (None, None)
+        );
+
+        // A machine with a deny rule (e.g. created from a pack that carried
+        // `--allow-host pypi.org --deny-cidr 1.1.1.1/32`) that has its egress
+        // replaced with `network: false` must clear `egress_rules` too, so the
+        // remaining deny rule does not re-enable networking at launch with the
+        // allow list gone.
+        record.dns_filter_hosts = Some(vec!["pypi.org".to_string()]);
+        record.egress_rules = vec![smolvm_protocol::EgressRule {
+            transport: None,
+            cidr: Some("1.1.1.1/32".to_string()),
+            ports: None,
+            action: smolvm_protocol::RuleAction::Deny,
+        }];
+        record
+            .apply_egress_policy(&network::EgressPolicy::default())
+            .unwrap();
+        assert!(!record.network);
+        assert_eq!(record.allowed_cidrs, None);
+        assert_eq!(record.dns_filter_hosts, None);
+        assert!(record.egress_rules.is_empty());
+        assert_eq!(
+            record.launch_network_plan(),
+            crate::network::LaunchNetworkPlan {
+                backend: crate::network::EffectiveNetworkBackend::None,
+                outbound: false,
+            }
         );
     }
 

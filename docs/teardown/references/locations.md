@@ -30,7 +30,8 @@ objects without removing the store.
 On macOS the VM cache also holds `_restore-base`, a clone of the last restored checkpoint with its
 memory, which stays until removed by hand or by the uninstaller. From v1.22.0 restores are cached in
 `_restore-checkpoints` instead, the three most recent and up to 16 GiB. Beside `vms/` the cache also
-keeps `agent-rootfs-tars/`; the uninstaller removes all of them with the cache directory.
+keeps `agent-rootfs-tars/`, and from v1.31.2 `_pack-templates`, one unpacked template per pack that
+machines created from it clone; the uninstaller removes all of them with the cache directory.
 
 The ones people miss are `smolvm-libs`, which appears only once a packed `.smolmachine` stub has
 run, and the last two rows, which the uninstaller deliberately leaves.
@@ -46,10 +47,11 @@ inside it. The runs recorded in this packet were isolated that way, and `scripts
 with a `--protected` for each of the real installation's prefix, data and cache directories is the
 assertion that proves it.
 
-`SMOLVM_DATA_DIR` moves the data root on **Linux only**: the function that applies it is compiled
-in for Linux and does not exist on macOS or Windows. On macOS `HOME` is still enough. On Windows
-neither works, which is what makes that platform's teardown a manual removal. See
-`references/windows.md`.
+`SMOLVM_DATA_DIR` (or `--state-dir`) moves the data root on Linux and macOS, for `smolvm` and
+`smol` alike, and carries the installed agent rootfs into it. Older releases honor it on Linux only,
+and `smol` ignored it everywhere; on those, point `HOME` at the scratch directory instead. On
+Windows `HOME` does nothing and `SMOLVM_DATA_DIR` moved the state on v1.38.2; without it that
+platform's teardown is a manual removal. See `references/windows.md`.
 
 ## Full removal
 
@@ -104,4 +106,5 @@ The repository's `scripts/install.sh --help` lists `--uninstall`.
 # drops cached images, except for a machine created from an image
 smolvm machine prune --name <NAME>
 smolvm pack prune                    # cached pack extractions
+smolvm pack prune --artifact <SHA8|FILE>   # Linux: only that pack's shared extraction, unless a machine references it
 ```

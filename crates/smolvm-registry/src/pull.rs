@@ -10,7 +10,7 @@
 
 use crate::cache::BlobCache;
 use crate::client::RegistryClient;
-use crate::{OciManifest, RegistryError, Result, LAYER_MEDIA_TYPE};
+use crate::{OciDescriptor, OciManifest, RegistryError, Result, LAYER_MEDIA_TYPE};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -119,6 +119,29 @@ async fn pull_unrecorded(
     blob_peers: &[String],
     on_progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PullResult> {
+    let layer = resolve_layer(client, repo, reference, cache).await?;
+    fetch_layer(
+        client,
+        repo,
+        &layer.digest,
+        layer.size,
+        output,
+        cache,
+        blob_peers,
+        on_progress,
+    )
+    .await
+}
+
+/// The `.smolmachine` layer `reference` names in `repo`, read from its
+/// manifest without fetching the blob. A caller that needs one particular pack
+/// can check what a tag names now before downloading it.
+pub async fn resolve_layer(
+    client: &RegistryClient,
+    repo: &str,
+    reference: &str,
+    cache: &BlobCache,
+) -> Result<OciDescriptor> {
     // 1. Fetch the manifest, resolving a multi-platform index to this machine's
     //    host-platform entry (Docker-style fan-out). Shared with `inspect`.
     //    A manifest already fetched from this repo by digest cannot have changed,
@@ -126,6 +149,9 @@ async fn pull_unrecorded(
     let manifest_bytes = match cache.manifest_by_digest(client.base_url(), repo, reference) {
         Some(bytes) => {
             tracing::info!(repo = %repo, reference = %reference, "manifest found in cache");
+            // The cache was filled by whoever pulled first; this caller must
+            // still be one the registry serves the manifest to.
+            authorize_cached_manifest(client, repo, reference).await?;
             bytes
         }
         None => {
@@ -143,20 +169,31 @@ async fn pull_unrecorded(
     let manifest: OciManifest = serde_json::from_slice(&manifest_bytes)?;
 
     // 2. Find the smolmachine layer.
-    let layer = manifest
+    manifest
         .layers
-        .iter()
+        .into_iter()
         .find(|l| l.media_type == LAYER_MEDIA_TYPE)
         .ok_or_else(|| {
             RegistryError::InvalidManifest(format!(
                 "no layer with media type {} in manifest",
                 LAYER_MEDIA_TYPE
             ))
-        })?;
+        })
+}
 
-    let digest = &layer.digest;
-    let size = layer.size;
-
+/// Fetch the `.smolmachine` blob `digest` of `size` bytes that `repo` holds:
+/// from this host's cache, then a peer, then the registry.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_layer(
+    client: &RegistryClient,
+    repo: &str,
+    digest: &str,
+    size: u64,
+    output: Option<&Path>,
+    cache: &BlobCache,
+    blob_peers: &[String],
+    on_progress: &mut (dyn FnMut(u64, u64) + Send),
+) -> Result<PullResult> {
     // Validate the digest format BEFORE it is used to build any cache filesystem
     // path. `BlobCache::blob_path` only does `digest.replace(':', "_")`, leaving
     // `/` and `..` intact, so an attacker-controlled manifest digest could
@@ -169,8 +206,17 @@ async fn pull_unrecorded(
     //    queued behind one fetching the same blob finds it cached here instead of
     //    streaming into the partial file the first one is about to rename away.
     let _download_lock = lock_blob_download(cache, digest).await?;
-    if let Some(cached_path) = cache.get(digest) {
+    // A copy already here or on a peer serves this pull only when this
+    // repository is known to hold the blob. The manifest that names it may
+    // come from a registry the caller controls, and naming another tenant's
+    // digest must not hand over that tenant's cached pack.
+    let vouched = blob_vouched(client, cache, repo, digest).await;
+    if !vouched {
+        discard_partial(&cache.blob_path_for(digest).with_extension("partial")).await;
+    }
+    if let Some(cached_path) = cache.get(digest).filter(|_| vouched) {
         tracing::info!(digest = %digest, "blob found in cache");
+        record_origin(cache, client, repo, digest);
 
         if let Some(out) = output {
             tokio::fs::copy(&cached_path, out).await?;
@@ -178,7 +224,7 @@ async fn pull_unrecorded(
 
         return Ok(PullResult {
             path: output.map(PathBuf::from).unwrap_or(cached_path),
-            digest: digest.clone(),
+            digest: digest.to_string(),
             size,
             cached: true,
         });
@@ -189,12 +235,19 @@ async fn pull_unrecorded(
     //    byte-for-byte as before. Peers arrive only from the control plane, and
     //    a node with no serve-TLS identity has no peer client, so this is also a
     //    no-op there.
-    if !blob_peers.is_empty() {
+    if vouched && !blob_peers.is_empty() {
         if let Some(peer_client) = crate::peer::peer_client() {
-            if let Some(result) =
-                crate::peer::fetch_blob_from_peers(peer_client, blob_peers, digest, output, cache)
-                    .await
+            if let Some(result) = crate::peer::fetch_blob_from_peers(
+                peer_client,
+                blob_peers,
+                digest,
+                size,
+                output,
+                cache,
+            )
+            .await
             {
+                record_origin(cache, client, repo, digest);
                 return Ok(result);
             }
             tracing::info!(digest = %digest, "no peer served the blob; falling back to registry");
@@ -216,10 +269,103 @@ async fn pull_unrecorded(
         on_progress,
     )
     .await?;
+    record_origin(cache, client, repo, digest);
 
     tracing::info!(digest = %digest, size = result.size, "pull complete");
 
     Ok(result)
+}
+
+/// Fetch a `.smolmachine` by the digest of its blob, for a caller that knows
+/// exactly which pack it needs (a checkpoint records the one its machine
+/// booted from). A tag names whatever was published last, so it cannot do
+/// this once the tag has moved; the blob stays in its repository under its
+/// digest. The registry is asked first whether `repo` holds the blob for this
+/// caller, so a digest alone never opens another repository's cached pack.
+pub async fn pull_blob(
+    client: &RegistryClient,
+    repo: &str,
+    digest: &str,
+    cache: &BlobCache,
+    blob_peers: &[String],
+) -> Result<PullResult> {
+    crate::client::validate_digest(digest)?;
+    let size = client
+        .blob_size(repo, digest)
+        .await?
+        .ok_or_else(|| RegistryError::BlobNotFound(digest.to_string()))?;
+    fetch_layer(
+        client,
+        repo,
+        digest,
+        size,
+        None,
+        cache,
+        blob_peers,
+        &mut |_, _| {},
+    )
+    .await
+}
+
+/// Whether `repo` on this registry is known to hold `digest`: it delivered
+/// the blob here before, or it is a registry trusted to say so
+/// ([`RegistryClient::vouching_for_blobs`]) and confirms it for this caller.
+async fn blob_vouched(
+    client: &RegistryClient,
+    cache: &BlobCache,
+    repo: &str,
+    digest: &str,
+) -> bool {
+    cache.has_origin(client.base_url(), repo, digest)
+        || (client.vouches_for_blobs() && client.blob_exists(repo, digest).await.unwrap_or(false))
+}
+
+fn record_origin(cache: &BlobCache, client: &RegistryClient, repo: &str, digest: &str) {
+    if let Err(error) = cache.record_origin(client.base_url(), repo, digest) {
+        tracing::debug!(%error, "could not record where a blob came from");
+    }
+}
+
+/// How long a registry's confirmation that a credential may read a
+/// repository's manifest is reused for cached manifests.
+const MANIFEST_AUTHORIZATION_TTL: Duration = Duration::from_secs(240);
+
+/// Confirm with the registry that this client's credential may read `repo`'s
+/// manifest `reference` before a cached copy is served. A confirmation is
+/// reused for a few minutes per credential and repository, so a burst of
+/// pulls costs one round trip.
+async fn authorize_cached_manifest(
+    client: &RegistryClient,
+    repo: &str,
+    reference: &str,
+) -> Result<()> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    type Key = (String, String, String);
+    static CONFIRMED: Mutex<Option<HashMap<Key, Instant>>> = Mutex::new(None);
+    let key = (
+        client.credential_fingerprint(),
+        client.base_url().to_string(),
+        repo.to_string(),
+    );
+    {
+        let mut confirmed = CONFIRMED
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let confirmed = confirmed.get_or_insert_with(HashMap::new);
+        confirmed.retain(|_, at| at.elapsed() < MANIFEST_AUTHORIZATION_TTL);
+        if confirmed.contains_key(&key) {
+            return Ok(());
+        }
+    }
+    client.head_manifest_digest(repo, reference).await?;
+    CONFIRMED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key, Instant::now());
+    Ok(())
 }
 
 /// How long an abandoned partial download is kept for a retry to resume.
@@ -321,6 +467,18 @@ async fn download_blob(
     plan: RangedPlan,
     on_progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PullResult> {
+    // The size comes from the manifest, which the registry writes: a ceiling
+    // keeps a declared size of 2^64 from sizing the ranged part list (an
+    // allocation that aborts the process) or a sparse file before anything
+    // is fetched.
+    if size > MAX_BLOB_BYTES {
+        return Err(RegistryError::ApiError {
+            status: 200,
+            body: format!(
+                "blob {digest} declares {size} bytes, over the {MAX_BLOB_BYTES}-byte limit"
+            ),
+        });
+    }
     let partial_path = cache.blob_path_for(digest).with_extension("partial");
     // Parts land at their offsets in a file sized up front, so until the last
     // part arrives it has holes: it gets its own name, renamed to the resumable
@@ -628,9 +786,17 @@ async fn fetch_into_partial(
     };
 
     let mut written = resumed_at;
+    let mut stall = StallGuard::new();
     let mut stream = std::pin::pin!(stream);
     while let Some(chunk_result) = stream.next().await {
         let chunk: bytes::Bytes = chunk_result.map_err(RegistryError::Http)?;
+        stall.note(chunk.len(), digest, expected_size)?;
+        // The size is known before the body starts: a registry that keeps
+        // sending past it is refused at the first byte too many, not written
+        // to disk until the digest check at the end.
+        if expected_size > 0 && written + chunk.len() as u64 > expected_size {
+            return Err(over_long(digest, expected_size));
+        }
         file.write_all(&chunk).await?;
         written += chunk.len() as u64;
         on_progress(written, expected_size);
@@ -650,6 +816,66 @@ async fn fetch_into_partial(
     }
 
     Ok(written)
+}
+
+/// A transfer delivering less than [`STALL_MIN_BYTES`] in a [`STALL_WINDOW`] is
+/// treated as stalled. The read timeout only bounds the gap between reads, so a
+/// sender trickling a byte every few seconds would otherwise hold the pull (and
+/// the blob's download lock, which every other pull of that blob waits on)
+/// forever. About 1 KiB/s: far below any real link.
+pub(crate) const STALL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const STALL_MIN_BYTES: u64 = 64 * 1024;
+
+/// Tracks a transfer's progress against the stall floor.
+pub(crate) struct StallGuard {
+    window: std::time::Duration,
+    min_bytes: u64,
+    started: std::time::Instant,
+    bytes: u64,
+}
+
+impl StallGuard {
+    pub(crate) fn new() -> Self {
+        Self::with(STALL_WINDOW, STALL_MIN_BYTES)
+    }
+
+    pub(crate) fn with(window: std::time::Duration, min_bytes: u64) -> Self {
+        Self {
+            window,
+            min_bytes,
+            started: std::time::Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    /// Note `n` bytes received; an error once a whole window delivered too little.
+    pub(crate) fn note(&mut self, n: usize, digest: &str, total: u64) -> Result<()> {
+        self.bytes += n as u64;
+        if self.started.elapsed() >= self.window {
+            if self.bytes < self.min_bytes {
+                return Err(RegistryError::DownloadStalled {
+                    digest: digest.to_string(),
+                    received: self.bytes,
+                    total,
+                });
+            }
+            self.started = std::time::Instant::now();
+            self.bytes = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Largest blob a manifest may declare: far beyond any real pack layer, small
+/// enough that the ranged part list stays at most 16384 entries.
+pub(crate) const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+
+/// A blob body longer than the size declared for it: refused, not retried.
+fn over_long(digest: &str, expected: u64) -> RegistryError {
+    RegistryError::ApiError {
+        status: 200,
+        body: format!("blob {digest} ran past its declared {expected} bytes"),
+    }
 }
 
 /// SHA-256 of a file on disk, read in chunks so a large layer is never buffered.
@@ -698,6 +924,7 @@ fn is_retryable(err: &RegistryError) -> bool {
 pub(crate) async fn stream_verify_adopt<S>(
     stream: S,
     digest: &str,
+    expected_size: u64,
     output: Option<&Path>,
     cache: &BlobCache,
 ) -> Result<PullResult>
@@ -708,10 +935,17 @@ where
     let mut file = tokio::fs::File::create(&partial_path).await?;
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
+    let mut stall = StallGuard::new();
 
     let mut stream = std::pin::pin!(stream);
     while let Some(chunk_result) = stream.next().await {
         let chunk: bytes::Bytes = chunk_result.map_err(RegistryError::Http)?;
+        stall.note(chunk.len(), digest, expected_size)?;
+        // A peer sends no more than the blob's declared size: past it the
+        // transfer is refused, not written until the digest check at the end.
+        if expected_size > 0 && total_bytes + chunk.len() as u64 > expected_size {
+            return Err(over_long(digest, expected_size));
+        }
         hasher.update(&chunk);
         file.write_all(&chunk).await?;
         total_bytes += chunk.len() as u64;
@@ -815,6 +1049,193 @@ mod tests {
         // MockServer drop asserts the blob endpoint's expect(1) was satisfied.
     }
 
+    /// A pack whose tag has moved on is still fetched by the digest of its blob:
+    /// the tag now names another pack, and the repository holds both.
+    #[tokio::test]
+    async fn a_pack_is_fetched_by_its_blob_digest_after_its_tag_moved() {
+        use sha2::{Digest, Sha256};
+
+        let old = b"the pack a checkpoint was captured with".to_vec();
+        let new = b"the pack published under the same tag later".to_vec();
+        let old_digest = format!("sha256:{}", hex::encode(Sha256::digest(&old)));
+        let new_digest = format!("sha256:{}", hex::encode(Sha256::digest(&new)));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/myrepo/manifests/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                serde_json::to_vec(&manifest_for(&new_digest, new.len())).unwrap(),
+                MANIFEST_MEDIA_TYPE,
+            ))
+            .mount(&server)
+            .await;
+        for (digest, data) in [(&old_digest, &old), (&new_digest, &new)] {
+            Mock::given(method("HEAD"))
+                .and(path(format!("/v2/myrepo/blobs/{digest}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-length", data.len().to_string().as_str()),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/myrepo/blobs/{digest}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(data.clone()))
+                .mount(&server)
+                .await;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let client = RegistryClient::new(server.uri());
+
+        let by_tag = pull(&client, "myrepo", "latest", None, &cache, &[])
+            .await
+            .unwrap();
+        assert_eq!(by_tag.digest, new_digest, "the tag names the newer pack");
+
+        let by_digest = pull_blob(&client, "myrepo", &old_digest, &cache, &[])
+            .await
+            .expect("the older pack is still in the repository");
+        assert_eq!(by_digest.digest, old_digest);
+        assert_eq!(std::fs::read(&by_digest.path).unwrap(), old);
+    }
+
+    /// What a tag names now is read from its manifest alone: a restore whose
+    /// pack the tag no longer names learns so without downloading the new one.
+    #[tokio::test]
+    async fn the_layer_a_tag_names_is_resolved_without_fetching_it() {
+        let new_digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/myrepo/manifests/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                serde_json::to_vec(&manifest_for(new_digest, 1 << 30)).unwrap(),
+                MANIFEST_MEDIA_TYPE,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{new_digest}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let client = RegistryClient::new(server.uri());
+        let layer = resolve_layer(&client, "myrepo", "latest", &cache)
+            .await
+            .unwrap();
+        assert_eq!(layer.digest, new_digest);
+        assert_eq!(layer.size, 1 << 30);
+    }
+
+    /// What arrives for a digest is checked against it: a body that is not the
+    /// pack is refused and never adopted into the cache.
+    #[tokio::test]
+    async fn a_blob_fetched_by_digest_is_checked_against_it() {
+        use sha2::{Digest, Sha256};
+
+        let data = b"the pack".to_vec();
+        let wrong = b"not that".to_vec();
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&data)));
+
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-length", wrong.len().to_string().as_str()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(wrong))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let client = RegistryClient::new(server.uri());
+        let refused = pull_blob(&client, "myrepo", &digest, &cache, &[]).await;
+        assert!(
+            matches!(refused, Err(RegistryError::DigestMismatch { .. })),
+            "{refused:?}"
+        );
+        assert!(cache.get(&digest).is_none(), "nothing was adopted");
+    }
+
+    /// A registry that cannot answer is not a registry that lacks the blob:
+    /// only a 404 means the repository does not hold it.
+    #[tokio::test]
+    async fn a_registry_that_cannot_answer_is_an_error_not_a_missing_blob() {
+        let digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        for status in [401u16, 403, 429, 503] {
+            let server = MockServer::start().await;
+            Mock::given(method("HEAD"))
+                .and(path(format!("/v2/myrepo/blobs/{digest}")))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+            let client = RegistryClient::new(server.uri());
+            let answer = pull_blob(&client, "myrepo", digest, &cache, &[]).await;
+            assert!(
+                !matches!(answer, Err(RegistryError::BlobNotFound(_)) | Ok(_)),
+                "{status}: {answer:?}"
+            );
+        }
+    }
+
+    /// A digest the repository does not hold is reported as missing, and a
+    /// copy of that blob cached here from another repository is not handed over.
+    #[tokio::test]
+    async fn a_blob_its_repository_does_not_hold_is_not_served_from_the_cache() {
+        use sha2::{Digest, Sha256};
+
+        let data = b"another repository's pack".to_vec();
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&data)));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/theirs/manifests/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                serde_json::to_vec(&manifest_for(&digest, data.len())).unwrap(),
+                MANIFEST_MEDIA_TYPE,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/theirs/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(data.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path(format!("/v2/mine/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let client = RegistryClient::new(server.uri()).vouching_for_blobs();
+        pull(&client, "theirs", "latest", None, &cache, &[])
+            .await
+            .unwrap();
+        assert!(cache.get(&digest).is_some(), "the blob is cached here");
+
+        let refused = pull_blob(&client, "mine", &digest, &cache, &[]).await;
+        assert!(
+            matches!(refused, Err(RegistryError::BlobNotFound(_))),
+            "{refused:?}"
+        );
+    }
+
     /// A second pull of the same repo by digest is served from the cache without
     /// asking the registry for the manifest again; a tag is always re-fetched, and
     /// the same digest under another repo still goes to the registry.
@@ -846,12 +1267,24 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        Mock::given(method("GET"))
-            .and(path(format!("/v2/myrepo/blobs/{layer}")))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(data.clone()))
+        // A cached manifest is still authorized with the registry, once for
+        // the burst of pulls by the same credential.
+        Mock::given(method("HEAD"))
+            .and(path(format!("/v2/myrepo/manifests/{pinned}")))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header("docker-content-digest", pinned.as_str()),
+            )
             .expect(1)
             .mount(&server)
             .await;
+        for repo in ["myrepo", "other"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/{repo}/blobs/{layer}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(data.clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
 
         let tmp = tempfile::tempdir().unwrap();
         let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
@@ -871,7 +1304,10 @@ mod tests {
         let other = pull(&client, "other", &pinned, None, &cache, &[])
             .await
             .unwrap();
-        assert!(other.cached, "the layer blob itself is shared by digest");
+        assert!(
+            !other.cached,
+            "a blob another repository delivered is not served to this one"
+        );
         // MockServer drop asserts each manifest endpoint's expected hit count.
     }
 
@@ -1116,6 +1552,10 @@ mod tests {
         let server = registry_refusing_ranges(&data, &digest, 0, 0).await;
         let tmp = tempfile::tempdir().unwrap();
         let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        // Left by an earlier pull of this repository.
+        cache
+            .record_origin(&server.uri(), "myrepo", &digest)
+            .unwrap();
         let partial = cache.blob_path_for(&digest).with_extension("partial");
         std::fs::write(&partial, &data).unwrap();
 
@@ -1155,6 +1595,10 @@ mod tests {
         let server = registry_refusing_ranges(&data, &digest, 1, 1).await;
         let tmp = tempfile::tempdir().unwrap();
         let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        // Left by an earlier pull of this repository.
+        cache
+            .record_origin(&server.uri(), "myrepo", &digest)
+            .unwrap();
         let partial = cache.blob_path_for(&digest).with_extension("partial");
         std::fs::write(&partial, &data[..100]).unwrap();
 
@@ -1162,6 +1606,180 @@ mod tests {
             .await
             .expect("a 416 on resume must restart from zero");
         assert_eq!(tokio::fs::read(&result.path).await.unwrap(), data);
+    }
+
+    /// A partial no earlier pull of this repository left (another repository
+    /// may have) is thrown away and the blob downloaded from the registry.
+    #[tokio::test]
+    async fn a_partial_this_repository_never_delivered_is_not_adopted() {
+        let (data, digest) = test_blob();
+        let server = registry_refusing_ranges(&data, &digest, 0, 1).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let partial = cache.blob_path_for(&digest).with_extension("partial");
+        std::fs::write(&partial, &data).unwrap();
+
+        let result = pull(&client_for(&server), "myrepo", "latest", None, &cache, &[])
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&result.path).await.unwrap(), data);
+    }
+
+    /// A registry trusted to vouch lets a cached copy serve another repository
+    /// once it confirms that repository holds the blob.
+    #[tokio::test]
+    async fn a_vouching_registry_serves_a_cached_blob_it_confirms() {
+        let (data, digest) = test_blob();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/myrepo/manifests/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                serde_json::to_vec(&manifest_for(&digest, data.len())).unwrap(),
+                MANIFEST_MEDIA_TYPE,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        cache.put(&digest, &data).unwrap();
+
+        let client = client_for(&server).vouching_for_blobs();
+        let result = pull(&client, "myrepo", "latest", None, &cache, &[])
+            .await
+            .unwrap();
+        assert!(result.cached);
+        assert!(cache.has_origin(&server.uri(), "myrepo", &digest));
+    }
+
+    /// A sender trickling bytes never trips the read timeout (it bounds only
+    /// the gap between reads); the stall floor ends the transfer once a whole
+    /// window delivered too little, and leaves a healthy one alone.
+    #[test]
+    fn a_trickle_is_stalled_and_a_steady_transfer_is_not() {
+        let window = std::time::Duration::from_millis(50);
+        let mut trickle = StallGuard::with(window, 100);
+        trickle.note(1, "sha256:x", 1000).unwrap();
+        std::thread::sleep(window + std::time::Duration::from_millis(10));
+        let err = trickle.note(1, "sha256:x", 1000).unwrap_err();
+        assert!(
+            matches!(err, RegistryError::DownloadStalled { .. }),
+            "{err:?}"
+        );
+
+        let mut steady = StallGuard::with(window, 100);
+        steady.note(80, "sha256:x", 1000).unwrap();
+        std::thread::sleep(window + std::time::Duration::from_millis(10));
+        steady.note(80, "sha256:x", 1000).unwrap();
+        // A fresh window starts once the floor was met.
+        steady.note(1, "sha256:x", 1000).unwrap();
+    }
+
+    async fn serve_manifest(server: &MockServer, digest: &str, size: usize) {
+        Mock::given(method("GET"))
+            .and(path("/v2/myrepo/manifests/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                serde_json::to_vec(&manifest_for(digest, size)).unwrap(),
+                MANIFEST_MEDIA_TYPE,
+            ))
+            .mount(server)
+            .await;
+    }
+
+    /// A manifest's declared size sizes the ranged part list and the file; one
+    /// of 2^64 used to abort the process. It is refused before any blob request.
+    #[tokio::test]
+    async fn a_declared_size_past_the_ceiling_is_refused_before_any_fetch() {
+        let digest = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+        let server = MockServer::start().await;
+        serve_manifest(&server, digest, usize::MAX).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let err = pull(&client_for(&server), "myrepo", "latest", None, &cache, &[])
+            .await
+            .expect_err("a 2^64-byte layer must be refused");
+        assert!(err.to_string().contains("over the"), "{err}");
+    }
+
+    /// A registry that keeps sending past the declared size is refused at the
+    /// first byte too many instead of filling the disk until the digest check.
+    #[tokio::test]
+    async fn a_blob_longer_than_declared_is_refused() {
+        let digest = "sha256:4444444444444444444444444444444444444444444444444444444444444444";
+        let server = MockServer::start().await;
+        serve_manifest(&server, digest, 64).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 64 * 1024]))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let err = pull(&client_for(&server), "myrepo", "latest", None, &cache, &[])
+            .await
+            .expect_err("an over-long body must fail");
+        assert!(
+            err.to_string().contains("ran past its declared 64 bytes"),
+            "{err}"
+        );
+    }
+
+    /// An error answer's body is kept to 64 KiB, so an endless one cannot grow
+    /// the host's memory.
+    #[tokio::test]
+    async fn an_error_body_is_kept_to_64_kib() {
+        let digest = "sha256:5555555555555555555555555555555555555555555555555555555555555555";
+        let server = MockServer::start().await;
+        serve_manifest(&server, digest, 64).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(403).set_body_bytes(vec![b'x'; 4 * 1024 * 1024]))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), 1024 * 1024).unwrap();
+        let err = pull(&client_for(&server), "myrepo", "latest", None, &cache, &[])
+            .await
+            .expect_err("a 403 must fail");
+        match err {
+            RegistryError::ApiError { status, body } => {
+                assert_eq!(status, 403);
+                assert!(body.len() <= 64 * 1024, "kept {} bytes", body.len());
+            }
+            other => panic!("expected ApiError, got {other:?}"),
+        }
+    }
+
+    /// A ranged part longer than the range asked for is refused, not buffered.
+    #[tokio::test]
+    async fn a_ranged_part_longer_than_asked_is_refused() {
+        let digest = "sha256:6666666666666666666666666666666666666666666666666666666666666666";
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 0-9/10")
+                    .set_body_bytes(vec![1u8; 1024 * 1024]),
+            )
+            .mount(&server)
+            .await;
+        let err = client_for(&server)
+            .pull_blob_range("myrepo", digest, 0, 9)
+            .await
+            .expect_err("an over-long part must fail");
+        assert!(err.to_string().contains("more than the 10 bytes"), "{err}");
     }
 
     fn client_for(server: &MockServer) -> RegistryClient {

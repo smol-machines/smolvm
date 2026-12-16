@@ -17,19 +17,62 @@ const GUARDIAN_MANIFEST_MAGIC: u64 = 0x534d4f4c4752444e;
 #[cfg(target_os = "linux")]
 const PREOPENED_USERFAULTFD_FD: libc::c_int = 198;
 
+/// A restore that rebuilds its RAM from the store needs a kernel-fault
+/// userfaultfd, opened here while the boot still holds root, and a branchable
+/// launch (libkrun's lazy RAM is a layered generation). A launch that is not
+/// branchable gets its RAM image written from the store instead, before boot.
 #[cfg(target_os = "linux")]
-fn preopen_guardian_userfaultfd() -> crate::Result<()> {
+fn prepare_lazy_ram(
+    snapshot_dir: &Path,
+    config: &crate::agent::boot_config::BootConfig,
+) -> crate::Result<bool> {
+    if !crate::lazy_disk::has_lazy_memory(snapshot_dir) {
+        return Ok(false);
+    }
+    if std::env::var_os("SMOLVM_FORKABLE").is_none_or(|value| value != "1") {
+        let checkpoint = boot_lazy_checkpoint(config).ok_or_else(|| {
+            crate::Error::agent(
+                "prepare restore RAM",
+                "no record of the machine's checkpoint",
+            )
+        })?;
+        // Written as root; the VMM opens it after dropping to the VM's uid,
+        // so it is handed over by descriptor, never by a name a link can take.
+        let owner = std::env::var("SMOLVM_VM_UID")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(|uid| {
+                let gid = std::env::var("SMOLVM_VM_GID")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(uid);
+                (uid, gid)
+            });
+        crate::lazy_disk::materialize_memory(&checkpoint, snapshot_dir, owner)
+            .map_err(|error| crate::Error::agent("prepare restore RAM", error.to_string()))?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn preopen_guardian_userfaultfd(
+    config: &crate::agent::boot_config::BootConfig,
+) -> crate::Result<()> {
     let Some(snapshot_dir) = std::env::var_os("SMOLVM_SNAPSHOT_DIR") else {
         return Ok(());
     };
+    let lazy_ram = prepare_lazy_ram(Path::new(&snapshot_dir), config)?;
     let manifest_path = PathBuf::from(snapshot_dir).join("manifest.bin");
-    let manifest = std::fs::read(&manifest_path)
+    // In a snapshot directory the machine's user writes: never through a
+    // link, never blocking on a FIFO, never more than a manifest's size.
+    let manifest = crate::nofollow::read_file(&manifest_path, 1024 * 1024)
         .map_err(|error| crate::Error::agent("read fork manifest", error.to_string()))?;
     let magic = manifest
         .get(..8)
         .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
         .ok_or_else(|| crate::Error::agent("read fork manifest", "manifest is truncated"))?;
-    if magic != GUARDIAN_MANIFEST_MAGIC {
+    if magic != GUARDIAN_MANIFEST_MAGIC && !lazy_ram {
         return Ok(());
     }
 
@@ -76,7 +119,37 @@ fn open_boot_disk<K: DiskType>(path: &Path, size_gb: u64) -> crate::Result<VmDis
 /// Reads the boot config from the given path, sets up libkrun, and calls
 /// `krun_start_enter` which blocks forever (or until the VM exits).
 pub fn run(config_path: PathBuf) -> crate::Result<()> {
+    run_inner(config_path, None)
+}
+
+/// Boot only after durably claiming the controller's exact startup ticket.
+/// Old helpers reject this separate entry point instead of ignoring ownership.
+pub fn run_owned(config_path: PathBuf, token: String) -> crate::Result<()> {
+    run_inner(config_path, Some(token))
+}
+
+fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
     let t_proc = std::time::Instant::now();
+    // Map the anonymous commit file before redirecting stdin or closing inherited
+    // descriptors. The mapping also survives the later credential/sandbox setup.
+    #[cfg(unix)]
+    if let Some(parent) = std::env::var_os(crate::agent::startup_transaction::PARENT_ENV) {
+        std::env::remove_var(crate::agent::startup_transaction::PARENT_ENV);
+        let parent = parent
+            .to_str()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| crate::Error::agent("watch startup transaction", "invalid owner PID"))?;
+        crate::agent::startup_transaction::watch_stdin(parent, || {
+            if let Some(socket) = AGENT_SOCKET.get() {
+                flush_guest_before_exit(socket);
+            }
+        })
+        .map_err(|error| crate::Error::agent("watch startup transaction", error.to_string()))?;
+    }
+    #[cfg(unix)]
+    crate::ssh::ownership::register_boot().map_err(|error| {
+        crate::Error::agent("register SSH startup ownership", error.to_string())
+    })?;
 
     // --- Parent-death watchdog ---------------------------------------------
     // This VMM (`smol-vmm _boot-vm`) is always spawned by an embedding parent:
@@ -118,10 +191,38 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
     }
 
     // Read boot config
-    let config_data = std::fs::read(&config_path)
+    let config_data = crate::agent::boot_config::read_boot_config_file(&config_path)
         .map_err(|e| crate::Error::agent("read boot config", e.to_string()))?;
+    // The launcher names the config it wrote by digest: the file's directory
+    // belongs to the VM's uid, which could have put another file in its place.
+    if let Some(expected) = std::env::var_os(crate::agent::boot_config::BOOT_CONFIG_SHA256_ENV) {
+        if crate::agent::boot_config::boot_config_digest(&config_data).as_str() != expected {
+            return Err(crate::Error::agent(
+                "read boot config",
+                "boot config is not the one the launcher wrote",
+            ));
+        }
+    }
     let config: BootConfig = serde_json::from_slice(&config_data)
         .map_err(|e| crate::Error::agent("parse boot config", e.to_string()))?;
+
+    if let Some(token) = token {
+        let ticket = config.startup_ticket.as_ref().ok_or_else(|| {
+            crate::Error::agent_conflict("admit VM startup", "owned boot requires a startup ticket")
+        })?;
+        if ticket.token != token || !ticket.database.is_absolute() {
+            return Err(crate::Error::agent_conflict(
+                "admit VM startup",
+                "boot config does not belong to this startup",
+            ));
+        }
+        crate::db::SmolvmDb::open_at(&ticket.database)?.admit_vm_boot(&token)?;
+    } else if config.startup_ticket.is_some() {
+        return Err(crate::Error::agent_conflict(
+            "admit VM startup",
+            "managed startup requires the owned boot entry point",
+        ));
+    }
 
     // Clean up the config file — it's no longer needed
     let _ = std::fs::remove_file(&config_path);
@@ -146,10 +247,25 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
                     unsafe {
                         let fd = libc::open(
                             cpath.as_ptr(),
-                            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                            // Still root here, in the machine's directory: never
+                            // write through a link its VMM left at the name, nor
+                            // truncate a file that has another name.
+                            libc::O_WRONLY
+                                | libc::O_CREAT
+                                | libc::O_NOFOLLOW
+                                | libc::O_NONBLOCK
+                                | libc::O_CLOEXEC,
                             0o644,
                         );
-                        if fd >= 0 {
+                        let mut st: libc::stat = std::mem::zeroed();
+                        let own = fd >= 0
+                            && libc::fstat(fd, &mut st) == 0
+                            && st.st_mode & libc::S_IFMT == libc::S_IFREG
+                            && st.st_nlink == 1
+                            && libc::ftruncate(fd, 0) == 0;
+                        if fd >= 0 && !own {
+                            libc::close(fd);
+                        } else if fd >= 0 {
                             libc::dup2(fd, 2);
                             libc::close(fd);
                         }
@@ -167,9 +283,11 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
             }
         }
     } else if let Err(e) = crate::process::detach_stdio_to_stderr_file(&config.startup_error_log) {
-        let _ = std::fs::write(
+        // Replaces whatever is at the name, a link included, still as root.
+        let _ = crate::nofollow::replace_file(
             &config.startup_error_log,
-            format!("failed to redirect stdio: {}", e),
+            format!("failed to redirect stdio: {}", e).as_bytes(),
+            0o644,
         );
         crate::process::exit_child(1);
     }
@@ -240,7 +358,7 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
         // inside KVM. Open it while this dedicated boot process still has the host
         // service's privileges; libkrun takes ownership after the uid drop.
         #[cfg(target_os = "linux")]
-        preopen_guardian_userfaultfd()?;
+        preopen_guardian_userfaultfd(&config)?;
 
         // If the supervisor delegated a cgroup v2 root (via SMOLVM_CGROUP_ROOT),
         // place this VMM in a per-VM cgroup with cpu/pids/memory caps so an untrusted
@@ -283,8 +401,22 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
     {
         // The seed belongs to the launcher uid. A mount is needed only when
         // this VMM will drop to a different, per-VM uid.
-        let seed_dirs = if std::env::var_os("SMOLVM_VM_UID").is_some() {
-            boot_seed_dirs(&config)
+        let seed_dirs = if let Some(uid) = std::env::var("SMOLVM_VM_UID")
+            .ok()
+            .and_then(|uid| uid.parse().ok())
+        {
+            // Seeds are mounted only from chains root attached, never from a
+            // name a VMM-writable header holds.
+            let backings = match admit_boot_chains(&config, uid) {
+                Ok(backings) => backings,
+                Err(e) => {
+                    eprintln!("[disk-grants] refusing to boot: {e}");
+                    crate::process::exit_child(1);
+                }
+            };
+            let mut dirs = boot_seed_dirs(&backings);
+            dirs.extend(boot_lazy_checkpoint(&config));
+            dirs
         } else {
             Vec::new()
         };
@@ -365,6 +497,34 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
         }
     }
 
+    // `--serial` devices: like the video broker, each bridge starts before the
+    // uid drop and Landlock/seccomp, opens its device with the invoking user's
+    // access, then drops to the same per-VM uid. libkrun dials its socket.
+    let serial_run_as = std::env::var("SMOLVM_VM_UID")
+        .ok()
+        .and_then(|uid| uid.parse::<u32>().ok())
+        .map(|uid| {
+            let gid = std::env::var("SMOLVM_VM_GID")
+                .ok()
+                .and_then(|gid| gid.parse::<u32>().ok())
+                .unwrap_or(uid);
+            (uid, gid)
+        });
+    let published_sockets = match config.vsock_socket.parent() {
+        Some(vm_dir) => match crate::agent::serial_bridge::prestart(
+            &config.published_sockets,
+            vm_dir,
+            serial_run_as,
+        ) {
+            Ok(sockets) => sockets,
+            Err(e) => {
+                eprintln!("[serial] {e}");
+                crate::process::exit_child(1);
+            }
+        },
+        None => config.published_sockets.clone(),
+    };
+
     // Drop to an unprivileged uid before touching the guest, so a guest→VMM
     // escape can't signal/ptrace the supervisor or neighbor VMs nor reach
     // root-owned host files. Gated by SMOLVM_VM_UID (+ optional SMOLVM_VM_GID,
@@ -385,6 +545,14 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(uid);
+        // Every path the VMM will open as `uid`, checked (and repaired where
+        // smolvm owns it) while this process can still fix it, so a mode the
+        // umask or an archive left fails here, by name, not as an EACCES after
+        // boot.
+        if let Err(e) = crate::vm_access::ensure(&config, uid, gid) {
+            eprintln!("[vm-access] refusing to boot: {e}");
+            crate::process::exit_child(1);
+        }
         if let Err(e) = crate::process::drop_privileges(uid, gid) {
             eprintln!("[uid-drop] failed, refusing to boot over-privileged: {e}");
             crate::process::exit_child(1);
@@ -406,8 +574,15 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
     // Landlock-confined clone can never open the memfd (EACCES → can't boot).
     // Clones therefore skip Landlock; they stay confined by seccomp, the per-VM
     // uid drop, and the cgroup. Goldens and normal VMs are unaffected.
+    //
+    // A machine's own pending restore (a checkpoint restore or a resume, which
+    // the launcher hands over as `<data dir>/portable-checkpoint`) maps no
+    // golden memfd: its RAM is a file in its own directory, a descriptor opened
+    // above, or the store's lazy objects granted below. It is confined like
+    // any boot.
     #[cfg(target_os = "linux")]
-    let is_fork_clone = std::env::var_os("SMOLVM_SNAPSHOT_DIR").is_some();
+    let is_fork_clone = std::env::var_os("SMOLVM_SNAPSHOT_DIR")
+        .is_some_and(|snapshot| !is_own_restore(std::path::Path::new(&snapshot), &config));
 
     // Confine the VMM's filesystem view via Landlock — BEFORE seccomp (whose
     // allowlist omits the landlock_* syscalls) and before libkrun loads. Granted:
@@ -453,7 +628,7 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
         // be able to open that backing file. Grant the template directory
         // read-only — it is the install dir (same trust level as SMOLVM_LIB_DIR,
         // which lives under it) and holds no secrets. A no-op for the copy path.
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = smolvm_paths::home_dir() {
             read_exec.push(home.join(".smolvm"));
         }
 
@@ -481,6 +656,20 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
                 read_write.push(parent.to_path_buf());
             }
         }
+        // A disk on a mighty volume is a link in the machine's directory to a
+        // device outside it. The engine wrote the link just before this
+        // process started; grant the device it leads to, as an attached raw
+        // device is granted below.
+        for p in [&config.storage_disk_path, &config.overlay_disk_path] {
+            if std::fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                if let Ok(device) = std::fs::canonicalize(p) {
+                    read_write.push(device);
+                }
+            }
+        }
+        if let Some(device) = config.storage_device.as_ref() {
+            read_write.push(device.clone());
+        }
         if let Some(parent) = config.console_log.as_ref().and_then(|c| c.parent()) {
             read_write.push(parent.to_path_buf());
         }
@@ -507,6 +696,8 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
         // configuring virtio-blk". Walk each disk's backing chain and grant
         // the files read-only. (The fork-restore boot path skips Landlock
         // entirely; this covers the plain stop -> start path.)
+        // Lazy disks read their checkpoint's index and objects from the store.
+        read_exec.extend(boot_lazy_checkpoint(&config));
         read_exec.extend(boot_disk_backing_paths(
             &config.storage_disk_path,
             &config.overlay_disk_path,
@@ -521,23 +712,11 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
             }
         }
 
-        // The guest agent signals boot-readiness by writing a marker file into
-        // the virtiofs rootfs, which the host polls. The rootfs is granted
-        // read-exec above, so that FUSE write would be denied here. Carve out
-        // write on JUST that one marker file — never the rootfs dir, which
-        // holds the shared agent binary/init/libs a guest→VMM escape must not
-        // be able to tamper with. Landlock needs an existing path to build the
-        // rule, so pre-create it empty; the guest overwrites it with content
-        // and the host treats non-empty as ready (see manager.rs wait loop).
-        // The marker name is per-VM (the host passes it via SMOLVM_READY_MARKER so
-        // concurrent boots don't share one file); fall back to the shared constant
-        // if unset. Granting/pre-creating the WRONG name would leave the agent's
-        // real (per-VM) write Landlock-denied → readiness limps to the vsock grace.
-        let marker_name = std::env::var(smolvm_protocol::guest_env::READY_MARKER)
-            .unwrap_or_else(|_| smolvm_protocol::AGENT_READY_MARKER.to_string());
-        let ready_marker = config.rootfs_path.join(marker_name);
-        let _ = std::fs::File::create(&ready_marker);
-        read_write.push(ready_marker);
+        // No per-machine file is made in the shared rootfs: every guest mounts
+        // it as its root, so a file named after a machine would tell any guest
+        // which machines run. Readiness comes through the doorbell socket and
+        // the agent ping in the machine's own directory, so the rootfs stays
+        // read-exec only.
 
         if let Err(e) = crate::process::restrict_filesystem(&read_exec, &read_write) {
             eprintln!("[landlock] restriction failed, refusing to boot unconfined: {e}");
@@ -622,10 +801,16 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
     proc_timing!("fds closed");
 
     // Open storage and overlay disks, honoring qcow2 fork-clone overlays.
-    let storage_disk = match open_boot_disk::<crate::storage::Storage>(
-        &config.storage_disk_path,
-        config.storage_size_gb,
-    ) {
+    // A volume's device: the daemon that serves it made it, and the host gave
+    // it its filesystem before this launch.
+    let opened_storage = match config.storage_device.as_deref() {
+        Some(device) => Ok(crate::storage::StorageDisk::on_device(device)),
+        None => open_boot_disk::<crate::storage::Storage>(
+            &config.storage_disk_path,
+            config.storage_size_gb,
+        ),
+    };
+    let storage_disk = match opened_storage {
         Ok(d) => d,
         Err(e) => {
             let _ = std::fs::write(
@@ -749,6 +934,17 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
             }
         });
 
+    // This process's stderr (the startup log) and the guest console are
+    // written for the machine's whole life, at a rate the guest drives (a
+    // network log line per packet, a console write loop). Keep both within
+    // the rotation limit so a guest cannot fill the host disk through them.
+    let capped_logs: Vec<std::path::PathBuf> = std::iter::once(config.startup_error_log.clone())
+        .chain(config.console_log.clone())
+        .collect();
+    if let Err(e) = crate::log_rotation::spawn_size_cap(capped_logs) {
+        tracing::warn!(error = %e, "could not start the log size cap");
+    }
+
     proc_timing!("ready to launch");
 
     // Egress telemetry lands in the per-VM dir (the vsock socket's parent), the
@@ -774,7 +970,8 @@ pub fn run(config_path: PathBuf) -> crate::Result<()> {
         cuda_socket: cuda_socket.as_deref(),
         docker_socket: docker_socket.as_deref(),
         workload_log_socket: workload_log_socket.as_deref(),
-        published_sockets: &config.published_sockets,
+        auto_ports: config.auto_ports.as_ref(),
+        published_sockets: &published_sockets,
         packed_layers_dir: config.packed_layers_dir.as_deref(),
         packed_layers_dax_window: config.packed_layers_dax_window,
         extra_disks: &config.extra_disks,
@@ -811,20 +1008,60 @@ fn boot_disk_backing_paths(
     extra_disks: &[(PathBuf, bool, DiskFormat)],
     cache_layer: Option<&Path>,
 ) -> Vec<PathBuf> {
+    boot_qcow2_disks(storage, overlay, extra_disks)
+        .chain(cache_layer)
+        .flat_map(qcow2_backing_chain)
+        .collect()
+}
+
+/// The disks this boot attaches as qcow2. A disk is opened in the format it is
+/// attached in: only a qcow2 one has a backing chain, and a raw one whose bytes
+/// the guest made look like qcow2 must not widen what the VMM may read or have
+/// a seed mounted for it. Storage and overlay are qcow2 exactly when
+/// [`open_boot_disk`] opens them so.
+#[cfg(target_os = "linux")]
+fn boot_qcow2_disks<'a>(
+    storage: &'a Path,
+    overlay: &'a Path,
+    extra_disks: &'a [(PathBuf, bool, DiskFormat)],
+) -> impl Iterator<Item = &'a Path> {
     [storage, overlay]
         .into_iter()
-        // An attached disk is opened in the format it was attached in: only a
-        // qcow2 one has a backing chain to grant, and a raw one whose bytes the
-        // guest made look like qcow2 must not widen what the VMM may read.
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("qcow2"))
         .chain(
             extra_disks
                 .iter()
                 .filter(|(_, _, format)| *format == DiskFormat::Qcow2)
                 .map(|(path, _, _)| path.as_path()),
         )
-        .chain(cache_layer)
-        .flat_map(qcow2_backing_chain)
-        .collect()
+}
+
+/// Refuse this boot's chains unless root attached every backing in them, and
+/// hand back each disk's admitted backings, nearest first, by real path. This
+/// runs while the process is still root, so nothing it mounts may come from a
+/// name a VMM-writable header holds: only what the walk admitted.
+#[cfg(target_os = "linux")]
+fn admit_boot_chains(
+    config: &crate::agent::boot_config::BootConfig,
+    uid: u32,
+) -> crate::Result<Vec<Vec<PathBuf>>> {
+    let cache_layer = cache_disk_layer(config);
+    let disks = boot_qcow2_disks(
+        &config.storage_disk_path,
+        &config.overlay_disk_path,
+        &config.extra_disks,
+    )
+    .chain(cache_layer.as_deref());
+    let mut chains = Vec::new();
+    for disk in disks {
+        let admitted = crate::disk_grants::admit_chain(disk, Some(uid), "boot")?;
+        chains.push(if admitted.is_checked() {
+            admitted.backings().to_vec()
+        } else {
+            qcow2_backing_chain(disk)
+        });
+    }
+    Ok(chains)
 }
 
 /// The machine's own layer over its cache disk's base, beside its storage disk.
@@ -839,12 +1076,9 @@ fn cache_disk_layer(config: &crate::agent::boot_config::BootConfig) -> Option<Pa
 /// extra disk, so looking only at the boot's own storage left that seed
 /// root-only and the dropped VMM could not open the source.
 #[cfg(target_os = "linux")]
-fn boot_seed_dirs(config: &crate::agent::boot_config::BootConfig) -> Vec<PathBuf> {
+fn boot_seed_dirs(chains: &[Vec<PathBuf>]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let disks = [&config.storage_disk_path, &config.overlay_disk_path]
-        .into_iter()
-        .chain(config.extra_disks.iter().map(|(path, _, _)| path));
-    for dir in disks.filter_map(|disk| seed_dir_for_disk(disk)) {
+    for dir in chains.iter().filter_map(|chain| seed_dir_in(chain)) {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
@@ -852,12 +1086,77 @@ fn boot_seed_dirs(config: &crate::agent::boot_config::BootConfig) -> Vec<PathBuf
     dirs
 }
 
-/// Find a seed in the storage backing chain, including a fork's intermediate
+/// Whether `snapshot` is this machine's own pending restore directory rather
+/// than a live fork's snapshot, which sits in its golden's data directory.
+#[cfg(target_os = "linux")]
+fn is_own_restore(
+    snapshot: &std::path::Path,
+    config: &crate::agent::boot_config::BootConfig,
+) -> bool {
+    snapshot_is_pending_restore(snapshot, config.storage_disk_path.parent())
+}
+
+/// [`is_own_restore`] for the machine directory `machine`.
+#[cfg(target_os = "linux")]
+fn snapshot_is_pending_restore(
+    snapshot: &std::path::Path,
+    machine: Option<&std::path::Path>,
+) -> bool {
+    machine.is_some_and(|machine| {
+        snapshot.parent() == Some(machine)
+            && snapshot.file_name()
+                == Some(std::ffi::OsStr::new(
+                    crate::portable_checkpoint::INSTALLED_DIR,
+                ))
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod restore_confinement_tests {
+    use super::snapshot_is_pending_restore;
+    use std::path::Path;
+
+    #[test]
+    fn only_a_machines_own_pending_restore_is_not_a_fork_clone() {
+        let machine = Path::new("/state/vms/aaaa");
+        assert!(snapshot_is_pending_restore(
+            &machine.join("portable-checkpoint"),
+            Some(machine)
+        ));
+        // a live fork's snapshot sits in its golden's directory
+        assert!(!snapshot_is_pending_restore(
+            Path::new("/state/vms/golden/fork-snapshots/g1"),
+            Some(machine)
+        ));
+        assert!(!snapshot_is_pending_restore(
+            Path::new("/state/vms/other/portable-checkpoint"),
+            Some(machine)
+        ));
+        assert!(!snapshot_is_pending_restore(
+            &machine.join("portable-checkpoint/inner"),
+            Some(machine)
+        ));
+        assert!(!snapshot_is_pending_restore(
+            &machine.join("portable-checkpoint"),
+            None
+        ));
+    }
+}
+
+/// The stored checkpoint this machine's lazy disks read, by smolvm's own record
+/// of it: the descriptors beside the disks are the VMM uid's to write.
+#[cfg(target_os = "linux")]
+fn boot_lazy_checkpoint(config: &crate::agent::boot_config::BootConfig) -> Option<PathBuf> {
+    let machine = config.storage_disk_path.parent()?;
+    crate::lazy_disk::trusted_checkpoint(&crate::checkpoint_delta::node_store(), machine)
+}
+
+/// Find a seed in a disk's admitted backings, including a fork's intermediate
 /// overlays. Only an exact cache path with a hex key is eligible for a mount.
 #[cfg(target_os = "linux")]
-fn seed_dir_for_disk(path: &Path) -> Option<PathBuf> {
+fn seed_dir_in(chain: &[PathBuf]) -> Option<PathBuf> {
     let root = crate::image_seed::seed_root().canonicalize().ok()?;
-    qcow2_backing_chain(path).into_iter().find_map(|backing| {
+    chain.iter().find_map(|backing| {
         let backing = backing.canonicalize().ok()?;
         let key_dir = backing.parent()?;
         let key = key_dir.file_name()?.to_str()?;

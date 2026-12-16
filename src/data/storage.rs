@@ -91,6 +91,22 @@ pub struct HostMount {
     /// host/guest coherence for metadata-heavy workload performance.
     #[serde(default)]
     pub staged: bool,
+
+    /// Keep the guest's view of file ownership and mode in an extended
+    /// attribute on the host file instead of the host inode, so a guest's
+    /// `chown` and `chmod` succeed on a host that cannot apply them (an
+    /// unprivileged Linux host; macOS always does this). A container engine
+    /// asks for it, as a container's root expects to own its volumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recorded_ownership: bool,
+
+    /// The guest owner (`uid`, `gid`) of every file in the mount that records
+    /// none of its own (`host:guest:uid=1000,gid=1000`), so a host directory
+    /// belongs to the guest user it is mounted for without a `chown`, and keeps
+    /// that owner when the host replaces a file. A guest `chown` still records
+    /// an owner per file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<(u32, u32)>,
 }
 
 impl HostMount {
@@ -162,9 +178,11 @@ impl HostMount {
     ) -> Result<Self> {
         let mut mount = Self {
             source: source.into(),
-            target: target.into(),
+            target: Self::plain_target(target.into())?,
             read_only,
             staged: false,
+            recorded_ownership: false,
+            owner: None,
         };
 
         if !mount.source.exists() {
@@ -197,21 +215,89 @@ impl HostMount {
         Ok(mount)
     }
 
-    /// Parse a mount specification (`host_path:guest_path[:ro|:rw]`).
+    /// Parse a mount specification (`host_path:guest_path[:ro|:rw][:uid=N[,gid=N]]`).
     ///
     /// If no mode is provided, the mount defaults to writable.
     /// The source path is validated, required to be a directory, and canonicalized.
     fn _parse(spec: &str, allow_system_mounts: bool) -> Result<Self> {
+        let invalid = || {
+            Error::invalid_mount_path(format!(
+                "invalid format '{}' (expected host:guest[:ro|:rw|:staged][:uid=N[,gid=N]])",
+                spec
+            ))
+        };
+        let (spec_rest, options) = Self::strip_owner(spec);
+        let owner = match options {
+            Some(options) => Some(Self::parse_owner(options).ok_or_else(invalid)?),
+            None => None,
+        };
+        let mut mount = Self::parse_mode(spec_rest, allow_system_mounts, invalid)?;
+        if owner.is_some() && mount.staged {
+            return Err(Error::invalid_mount_path(format!(
+                "'{}': a staged mount is a copy on the guest disk; set its owner with chown instead",
+                spec
+            )));
+        }
+        mount.owner = owner;
+        Ok(mount)
+    }
+
+    /// Split a mount specification into its host source and the rest
+    /// (`:guest[:mode][:options]`), by the grammar [`Self::parse`] reads. `None`
+    /// when it names no host source, as a guest path alone does.
+    pub fn split_source(spec: &str) -> Option<(&str, &str)> {
+        let (rest, _) = Self::strip_owner(spec);
+        let (rest, _) = Self::strip_mode(rest);
+        match rest.rsplit_once(':') {
+            Some((source, target)) if !source.is_empty() && !target.is_empty() => {
+                Some((source, &spec[source.len()..]))
+            }
+            _ => None,
+        }
+    }
+
+    /// The owner options come last; a host path cannot contain '=' in a
+    /// segment of its own after the guest path.
+    fn strip_owner(spec: &str) -> (&str, Option<&str>) {
+        match spec.rsplit_once(':') {
+            Some((head, options)) if options.contains('=') => (head, Some(options)),
+            _ => (spec, None),
+        }
+    }
+
+    /// The optional mode before the owner: `ro`, `rw` or `staged`.
+    fn strip_mode(spec: &str) -> (&str, Option<&str>) {
+        match spec.rsplit_once(':') {
+            Some((head, mode @ ("ro" | "rw" | "staged"))) => (head, Some(mode)),
+            _ => (spec, None),
+        }
+    }
+
+    /// `uid=N[,gid=N]`: the gid defaults to the uid, as for a user's own group.
+    fn parse_owner(options: &str) -> Option<(u32, u32)> {
+        let (mut uid, mut gid) = (None, None);
+        for option in options.split(',') {
+            match option.split_once('=')? {
+                ("uid", v) if uid.is_none() => uid = Some(v.parse().ok()?),
+                ("gid", v) if gid.is_none() => gid = Some(v.parse().ok()?),
+                _ => return None,
+            }
+        }
+        let uid = uid?;
+        Some((uid, gid.unwrap_or(uid)))
+    }
+
+    fn parse_mode(
+        spec: &str,
+        allow_system_mounts: bool,
+        invalid: impl Fn() -> Error,
+    ) -> Result<Self> {
         // Parse from the right so a Windows host path keeps its drive-letter
         // colon (e.g. `C:\data:/data:ro`). The guest path is a Unix path with no
         // colon, and the optional trailing mode is `ro`/`rw`; everything before
         // the guest path is the host source.
-        let (rest, read_only, staged) = match spec.rsplit_once(':') {
-            Some((head, "ro")) => (head, true, false),
-            Some((head, "rw")) => (head, false, false),
-            Some((head, "staged")) => (head, false, true),
-            _ => (spec, false, false),
-        };
+        let (rest, mode) = Self::strip_mode(spec);
+        let (read_only, staged) = (mode == Some("ro"), mode == Some("staged"));
         match rest.rsplit_once(':') {
             Some((source, target)) if !source.is_empty() && !target.is_empty() => {
                 let mut mount =
@@ -219,10 +305,7 @@ impl HostMount {
                 mount.staged = staged;
                 Ok(mount)
             }
-            _ => Err(Error::invalid_mount_path(format!(
-                "invalid format '{}' (expected host:guest[:ro|:rw|:staged])",
-                spec
-            ))),
+            _ => Err(invalid()),
         }
     }
 
@@ -267,6 +350,34 @@ impl HostMount {
 
     fn validate(mount: &Self) -> Result<()> {
         Self::validate_with_system_mounts(mount, false)
+    }
+
+    /// Refuse a launch whose recorded source now resolves to a protected
+    /// path. A source is checked when the mount is accepted, but launched by
+    /// name: a guest that can write a parent directory of it could have
+    /// replaced that directory with a link since. A source that still
+    /// resolves to itself stands as it was accepted.
+    pub fn ensure_source_still_allowed(&self) -> Result<()> {
+        let Ok(resolved) = self.source.canonicalize() else {
+            return Ok(());
+        };
+        if resolved == self.source {
+            return Ok(());
+        }
+        let moved = Self {
+            source: resolved.clone(),
+            ..self.clone()
+        };
+        Self::validate(&moved).map_err(|_| {
+            Error::mount(
+                "validate host path",
+                format!(
+                    "mount source {} now resolves to {}, a protected path; recreate the machine to mount the directory it now names",
+                    self.source.display(),
+                    resolved.display()
+                ),
+            )
+        })
     }
 
     fn validate_with_system_mounts(mount: &Self, allow_system_mounts: bool) -> Result<()> {
@@ -321,6 +432,31 @@ impl HostMount {
         }
 
         Ok(())
+    }
+
+    /// The guest path in one spelling — `/home/me/.config/` and
+    /// `/home/me//.config` become `/home/me/.config` — since the guest compares
+    /// mount paths with the kernel's, which has exactly one. Guest paths are
+    /// Linux paths whatever the host is, so this reads `/`-separated text. A
+    /// path that is not absolute is left for validation to refuse.
+    fn plain_target(target: PathBuf) -> Result<PathBuf> {
+        let Some(text) = target.to_str().filter(|t| t.starts_with('/')) else {
+            return Ok(target);
+        };
+        let mut segments = Vec::new();
+        for segment in text.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    return Err(Error::mount(
+                        "validate guest path",
+                        format!("target path on guest may not contain '..': {text}"),
+                    ))
+                }
+                segment => segments.push(segment),
+            }
+        }
+        Ok(PathBuf::from(format!("/{}", segments.join("/"))))
     }
 
     fn target_is_below_host(target: &Path) -> bool {
@@ -394,6 +530,8 @@ impl HostMount {
             target: PathBuf::from(target),
             read_only,
             staged: false,
+            recorded_ownership: false,
+            owner: None,
         }
     }
 
@@ -404,6 +542,8 @@ impl HostMount {
             target: PathBuf::from(target),
             read_only: false,
             staged: true,
+            recorded_ownership: false,
+            owner: None,
         }
     }
 
@@ -422,6 +562,17 @@ impl HostMount {
             self.source.to_string_lossy().to_string(),
             self.target.to_string_lossy().to_string(),
         )
+    }
+
+    /// The owners of the live mounts among `mounts`, by their index among the
+    /// live mounts (`split_storage_tuples`), as a record keeps them.
+    pub fn stored_owners(mounts: &[Self]) -> Vec<(usize, u32, u32)> {
+        mounts
+            .iter()
+            .filter(|m| !m.staged)
+            .enumerate()
+            .filter_map(|(i, m)| m.owner.map(|(uid, gid)| (i, uid, gid)))
+            .collect()
     }
 
     /// Split validated mounts into their backward-compatible live-mount tuples
@@ -444,6 +595,47 @@ impl HostMount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_redirected_to_a_protected_path_is_refused_at_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("project");
+        std::fs::create_dir_all(parent.join("data")).unwrap();
+        let mount = HostMount::new(parent.join("data"), "/data", false).unwrap();
+        mount.ensure_source_still_allowed().unwrap();
+
+        // the parent becomes a link: `data` now resolves under the protected tree
+        std::fs::remove_dir_all(&parent).unwrap();
+        #[cfg(target_os = "linux")]
+        let protected = Path::new("/etc");
+        #[cfg(target_os = "macos")]
+        let protected = Path::new("/private/etc");
+        std::os::unix::fs::symlink(protected.parent().unwrap(), &parent).unwrap();
+        let redirected = HostMount {
+            source: parent.join(protected.file_name().unwrap()),
+            ..mount.clone()
+        };
+        assert!(redirected.ensure_source_still_allowed().is_err());
+
+        // an unprotected redirect, or a source that is gone, is left alone
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        HostMount {
+            source: link,
+            ..mount.clone()
+        }
+        .ensure_source_still_allowed()
+        .unwrap();
+        HostMount {
+            source: root.path().join("gone"),
+            ..mount
+        }
+        .ensure_source_still_allowed()
+        .unwrap();
+    }
     use std::path::PathBuf;
 
     #[test]
@@ -509,6 +701,32 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_path_is_kept_in_one_spelling() {
+        let dir = std::env::temp_dir().join("smolvm_plain_target");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = |guest: &str| HostMount::new(&dir, guest, false).map(|m| m.target);
+        for (guest, plain) in [
+            ("/home/me/.config/", "/home/me/.config"),
+            ("/home/me//.config", "/home/me/.config"),
+            ("/home/me/./my files/", "/home/me/my files"),
+            ("/data", "/data"),
+        ] {
+            assert_eq!(target(guest).unwrap(), PathBuf::from(plain), "{guest}");
+        }
+        assert!(target("/home/me/../etc")
+            .unwrap_err()
+            .to_string()
+            .contains("may not contain '..'"));
+        let d = dir.display();
+        assert!(
+            HostMount::parse(&[format!("{d}:/data/"), format!("{d}:/data")])
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate mount target")
+        );
+    }
+
+    #[test]
     fn ensure_unique_targets_guards_the_http_path() {
         // The HTTP create handler builds HostMounts via TryFrom (which does not
         // dedup) and relies on this helper for the same duplicate-target guard
@@ -533,8 +751,93 @@ mod tests {
         assert!(HostMount::ensure_unique_targets(&ok).is_ok());
     }
 
+    #[test]
+    fn split_source_finds_the_host_path_the_parser_reads() {
+        for (spec, source) in [
+            ("/srv:/data", Some("/srv")),
+            ("C:\\data:/data:ro", Some("C:\\data")),
+            ("/srv:/data:staged", Some("/srv")),
+            ("/srv:/data:uid=1000", Some("/srv")),
+            ("/srv:/data:rw:uid=1,gid=2", Some("/srv")),
+            ("/var/lib/docker", None),
+            (":/data", None),
+        ] {
+            assert_eq!(
+                HostMount::split_source(spec).map(|(source, rest)| {
+                    assert_eq!(format!("{source}{rest}"), spec);
+                    source
+                }),
+                source,
+                "{spec}"
+            );
+        }
+    }
+
     fn parse_one(spec: &str) -> HostMount {
         HostMount::parse(&[spec.to_string()]).unwrap().remove(0)
+    }
+
+    #[test]
+    fn a_mount_names_the_owner_its_unrecorded_files_are_served_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().display().to_string();
+        let mount = parse_one(&format!("{host}:/home/ubuntu/.pi:uid=1000"));
+        assert_eq!(
+            mount.owner,
+            Some((1000, 1000)),
+            "the gid defaults to the uid"
+        );
+        assert!(!mount.read_only);
+        let mount = parse_one(&format!("{host}:/data:ro:uid=1000,gid=1001"));
+        assert_eq!((mount.owner, mount.read_only), (Some((1000, 1001)), true));
+        assert_eq!(mount.target, PathBuf::from("/data"));
+        assert_eq!(parse_one(&format!("{host}:/data")).owner, None);
+        for bad in ["gid=1000", "uid=me", "uid=1,uid=2", "uid=1,size=2"] {
+            assert!(
+                HostMount::parse(&[format!("{host}:/data:{bad}")]).is_err(),
+                "{bad} is refused"
+            );
+        }
+        assert!(
+            HostMount::parse(&[format!("{host}:/data:staged:uid=1000")]).is_err(),
+            "a staged copy takes chown, not an owner"
+        );
+    }
+
+    #[test]
+    fn a_records_mount_owners_follow_the_live_mounts_through_their_index() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mounts = HostMount::parse(&[
+            format!("{}:/staged:staged", a.path().display()),
+            format!("{}:/plain", a.path().display()),
+            format!("{}:/owned:uid=1000", b.path().display()),
+        ])
+        .unwrap();
+        let owners = HostMount::stored_owners(&mounts);
+        assert_eq!(
+            owners,
+            vec![(1, 1000, 1000)],
+            "indexed among the live mounts"
+        );
+        let (live, staged) = HostMount::split_storage_tuples(&mounts);
+        let mut record = crate::config::VmRecord::new("m".into(), 1, 512, live, vec![], false);
+        record.staged_mounts = staged;
+        record.mount_owners = owners;
+        let back = record.host_mounts();
+        let owned = back
+            .iter()
+            .find(|m| m.target == Path::new("/owned"))
+            .unwrap();
+        assert_eq!(owned.owner, Some((1000, 1000)));
+        assert!(back
+            .iter()
+            .filter(|m| m.target != Path::new("/owned"))
+            .all(|m| m.owner.is_none()));
+        // Linux serves an owner only where owners are virtualized.
+        assert_eq!(owned.recorded_ownership, cfg!(target_os = "linux"));
+        let json = serde_json::to_string(&record).unwrap();
+        let read: crate::config::VmRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.mount_owners, vec![(1, 1000, 1000)]);
     }
 
     #[test]
@@ -586,7 +889,10 @@ mod tests {
             HostMount::parse_with_system_mounts(&["/etc:/host/../etc:ro".to_string()], true)
                 .unwrap_err()
                 .to_string();
-        assert!(traversal_target.contains("must be /host or below"));
+        assert!(
+            traversal_target.contains("may not contain '..'"),
+            "{traversal_target}"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -635,6 +941,8 @@ mod tests {
                 target: PathBuf::from("/guest/path"),
                 read_only: true,
                 staged: false,
+                recorded_ownership: false,
+                owner: None,
             };
             let err = HostMount::validate(&mount).unwrap_err().to_string();
             assert!(

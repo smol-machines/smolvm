@@ -26,6 +26,55 @@ pub struct RestoreOptions {
     pub keep_identity: bool,
 }
 
+/// Per-launch settings for [`EmbeddedRuntime::resume_machine_with`].
+/// Interceptor credentials stay in host memory and must be supplied again
+/// after a pause or server restart. A retry of an already running execution
+/// does not replace its interceptor.
+#[derive(Clone, Debug, Default)]
+pub struct ResumeOptions {
+    /// Let the resumed machine outlive this runtime handle.
+    pub detached: bool,
+    /// Resume only the pause identified by this retry key.
+    pub operation_id: Option<String>,
+    /// Host loopback interceptor for this launch only.
+    pub external_interceptor: Option<smolvm_protocol::InterceptEndpoint>,
+    /// Use the mediated protocol rather than the plain TCP interceptor.
+    pub mediated_egress: bool,
+}
+
+impl ResumeOptions {
+    pub(crate) fn validate_for_record(&self, record: &crate::config::VmRecord) -> Result<()> {
+        if record.external_interceptor_required && self.external_interceptor.is_none() {
+            return Err(Error::config(
+                "egress interceptor",
+                "this machine requires egressInterceptor.address and egressInterceptor.token on every start",
+            ));
+        }
+        let needs_mediation = record.mediated_egress_required
+            || record
+                .egress_rules
+                .iter()
+                .any(|rule| rule.action == smolvm_protocol::RuleAction::Redirect);
+        if (needs_mediation || self.mediated_egress)
+            && (!self.mediated_egress || self.external_interceptor.is_none())
+        {
+            return Err(Error::config(
+                "mediated egress",
+                "this machine has redirect egress rules or requires mediation, so every start needs egressInterceptor with mediated: true",
+            ));
+        }
+        if let Some(endpoint) = self.external_interceptor.as_ref() {
+            crate::agent::validate_external_interceptor(
+                endpoint,
+                &record.vm_resources(),
+                record.credential_policy.is_some(),
+                false,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Absolute resource targets for a running machine, never increments.
 /// CPU, RAM and disk growth currently require separate requests; both disks
 /// may grow in one request. Shrinking is rejected by the runtime.
@@ -86,6 +135,28 @@ pub struct EmbeddedRuntime {
     registry: RwLock<HashMap<String, SharedHandle>>,
     name_locks: RwLock<HashMap<String, Arc<Mutex<()>>>>,
     inflight: super::inflight::Inflight,
+}
+
+/// Everything a fork can vary. [`Default`] is a plain copy-on-write child:
+/// not a checkpoint source, no CUDA weight sharing, cached in this runtime and
+/// gone with this process, a fresh identity, and a source that resumes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ForkOptions {
+    /// Make the clone a checkpoint source in turn (one eager guest-memory copy
+    /// at clone boot).
+    pub checkpointable: bool,
+    /// Share the golden's loaded CUDA weights with the clone instead of copying
+    /// them. Only correct while the base weights stay frozen.
+    pub share_weights: bool,
+    /// Let the clone outlive this process instead of caching its handle here.
+    pub detached: bool,
+    /// Keep the golden's `/etc/machine-id` (and dbus id) in the clone. Hostname
+    /// and SSH host keys are still re-minted. For same-tenant fan-out whose
+    /// tools key a per-machine cache by machine id (Nx names its cache
+    /// database after it), so a warm golden's cache stays visible in the clone.
+    pub keep_machine_id: bool,
+    /// Whether `golden` resumes afterwards or stays paused as a branch base.
+    pub source_policy: ForkSourcePolicy,
 }
 
 impl EmbeddedRuntime {
@@ -182,6 +253,22 @@ impl EmbeddedRuntime {
         })
     }
 
+    /// Create a persisted machine from `spec`: an image machine from `image`,
+    /// or a bare VM without one. Every option in `spec` is applied, or refused
+    /// by name, by the rules every creation path uses
+    /// ([`crate::machine_spec`]); [`Self::create_machine_from_pack_with`] takes
+    /// the same spec for a `.smolmachine`.
+    pub fn create_machine_with_spec(
+        &self,
+        name: &str,
+        image: Option<&str>,
+        spec: &crate::machine_spec::CreateSpec,
+    ) -> Result<()> {
+        self.with_name_lock(name, || {
+            control::create_vm_from_spec(&self.db, name, image, spec.clone())
+        })
+    }
+
     /// Capture a running checkpointable machine into a portable artifact.
     ///
     /// The source resumes as soon as its consistent RAM/disk boundary is
@@ -219,6 +306,8 @@ impl EmbeddedRuntime {
     }
 
     fn pause_machine_inner(&self, name: &str, operation: Option<&str>) -> Result<()> {
+        // Pause recovery may itself resume a partially captured VMM.
+        let _admission = self.db.admit_workload_mutation(Some(name), &[])?;
         self.with_name_lock(name, || {
             let _operation_lock = crate::agent::fork::lock_saved_execution(name)?;
             let mut record = control::get_record(&self.db, name)?;
@@ -266,12 +355,7 @@ impl EmbeddedRuntime {
                             "source is still running; refusing to stop newer execution",
                         ));
                     }
-                    crate::agent::AgentManager::for_vm_with_sizes(
-                        name,
-                        record.storage_gb,
-                        record.overlay_gb,
-                    )?
-                    .stop_paused()?;
+                    crate::agent::AgentManager::for_vm(name)?.stop_paused()?;
                     self.remove_cached_handle(name)?;
                 }
             }
@@ -288,10 +372,14 @@ impl EmbeddedRuntime {
                     "a previous pause needs recovery; use resume",
                 ));
             }
-            let output = crate::agent::vm_data_dir(name).join(format!(
-                "pause-{}.smolcheckpoint",
-                crate::db::SmolvmDb::create_reservation_token()
-            ));
+            // Beside the machine's directory, not in it: its VMM still runs
+            // while the artifact is written.
+            let output =
+                crate::portable_checkpoint::pause_artifact_dir(&crate::agent::vm_data_dir(name))?
+                    .join(format!(
+                        "pause-{}.smolcheckpoint",
+                        crate::db::SmolvmDb::create_reservation_token()
+                    ));
             // A paused machine resumes on this host, so its host mounts come along.
             let pause_options = crate::portable_checkpoint::CaptureOptions {
                 host_mounts: true,
@@ -339,6 +427,9 @@ impl EmbeddedRuntime {
                             tracing::warn!(%cleanup, "could not remove failed pause artifact");
                         }
                     }
+                    let _ = crate::portable_checkpoint::remove_paused_resume(
+                        &crate::agent::vm_data_dir(name),
+                    );
                 }
                 return Err(error);
             }
@@ -354,12 +445,20 @@ impl EmbeddedRuntime {
 
     /// Restore the saved execution under the original machine name.
     pub fn resume_machine(&self, name: &str) -> Result<()> {
-        self.resume_machine_inner(name, false, None)
+        self.resume_machine_with(name, ResumeOptions::default())
+            .map(|_| ())
     }
 
     /// Resume execution without tying its lifetime to this runtime handle.
     pub fn resume_machine_detached(&self, name: &str) -> Result<()> {
-        self.resume_machine_inner(name, true, None)
+        self.resume_machine_with(
+            name,
+            ResumeOptions {
+                detached: true,
+                ..Default::default()
+            },
+        )
+        .map(|_| ())
     }
 
     /// Resume only the pause identified by this retry key.
@@ -368,23 +467,34 @@ impl EmbeddedRuntime {
         name: &str,
         operation: &str,
     ) -> Result<()> {
-        self.resume_machine_inner(name, true, Some(operation))
+        self.resume_machine_with(
+            name,
+            ResumeOptions {
+                detached: true,
+                operation_id: Some(operation.to_owned()),
+                ..Default::default()
+            },
+        )
+        .map(|_| ())
     }
 
-    fn resume_machine_inner(
-        &self,
-        name: &str,
-        detached: bool,
-        operation: Option<&str>,
-    ) -> Result<()> {
+    /// Resume with an explicit per-launch interceptor and optional retry key.
+    /// Invalid or missing bindings are refused before touching the saved
+    /// execution. A new VMM receives a fresh mediation identity, as on start.
+    /// Returns true when a new VMM was launched, false for a running retry or
+    /// recovery of the original VMM after an interrupted pause.
+    pub fn resume_machine_with(&self, name: &str, options: ResumeOptions) -> Result<bool> {
+        // Recovery can send RESUME directly to an existing VMM, bypassing
+        // ordinary boot admission. Fence that path before touching its state.
+        let _admission = self.db.admit_workload_mutation(Some(name), &[])?;
         self.with_name_lock(name, || {
             let _operation_lock = crate::agent::fork::lock_saved_execution(name)?;
             let _source = crate::agent::fork::lock_fork_source(name)?;
             let record = control::get_record(&self.db, name)?;
-            if let Some(operation) = operation {
+            if let Some(operation) = options.operation_id.as_deref() {
                 if !self.db.pause_operation_is_active(name, operation)? {
                     if self.db.pause_operation_was_consumed(name, operation)? && record.paused_checkpoint.is_none() && record.is_process_alive() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     return Err(Error::agent_conflict("resume machine", "this is not the machine's active pause operation"));
                 }
@@ -392,10 +502,11 @@ impl EmbeddedRuntime {
             if record.paused_checkpoint.is_none() {
                 if record.state == RecordState::Running && record.is_process_alive() {
                     self.db.finish_saved_execution(name, |_| {})?;
-                    return Ok(());
+                    return Ok(false);
                 }
                 return Err(Error::agent_conflict("resume machine", "machine is not paused; use start for a fresh boot"));
             }
+            options.validate_for_record(&record)?;
             if record.is_process_alive() {
                 let control_socket = crate::agent::fork::control_socket_path(name);
                 let status = crate::agent::fork::control_socket_cmd(&control_socket, "STATUS")?;
@@ -412,17 +523,22 @@ impl EmbeddedRuntime {
                         record.paused_checkpoint = None;
                         record.state = RecordState::Running;
                     })?;
-                    return Ok(());
+                    return Ok(false);
                 }
                 if status.trim() != "OK paused" {
                     return Err(Error::agent_conflict("resume machine", "source is still running; refusing to replace its execution"));
                 }
-                crate::agent::AgentManager::for_vm_with_sizes(name, record.storage_gb, record.overlay_gb)?.stop_paused()?;
+                crate::agent::AgentManager::for_vm(name)?.stop_paused()?;
             }
             self.remove_cached_handle(name)?;
-            crate::portable_checkpoint::prepare_paused_restore(&record)?;
-            let started = control::resume_vm(&self.db, name, detached)?;
-            if detached {
+            if let Some(image) = crate::portable_checkpoint::prepare_paused_restore(&record)? {
+                // Keep the pause and its retry key active until the VM actually
+                // resumes; only replace the verified image cache reference here.
+                self.db.update_vm_durable(name, |record| image.apply(record))?
+                    .ok_or_else(|| Error::vm_not_found(name))?;
+            }
+            let started = control::resume_vm(&self.db, name, &options)?;
+            if options.detached {
                 started.handle.detach();
             } else {
                 self.insert_handle(name, started.handle)?;
@@ -438,7 +554,10 @@ impl EmbeddedRuntime {
             if let Err(error) = crate::portable_checkpoint::remove_paused_layers(&vm_data) {
                 tracing::warn!(%error, "could not remove consumed pause's pinned layers");
             }
-            Ok(())
+            if let Err(error) = crate::portable_checkpoint::remove_paused_resume(&vm_data) {
+                tracing::warn!(%error, "could not remove consumed pause's kept inputs");
+            }
+            Ok(true)
         })
     }
 
@@ -459,14 +578,32 @@ impl EmbeddedRuntime {
         artifact: &std::path::Path,
         options: RestoreOptions,
     ) -> Result<()> {
+        self.restore_checkpoint_machine_with_spec(
+            name,
+            artifact,
+            options,
+            &crate::machine_spec::CreateSpec::default(),
+        )
+    }
+
+    /// [`Self::restore_checkpoint_machine_with`] with options for the restored
+    /// machine, resolved against what the checkpoint fixes by the rules every
+    /// creation path uses ([`crate::machine_spec`]). An option a live restore
+    /// cannot apply (a device, a resource size, the workload command) is
+    /// refused by name; host-side settings such as the egress policy, labels
+    /// or the stop signal replace the captured ones.
+    pub fn restore_checkpoint_machine_with_spec(
+        &self,
+        name: &str,
+        artifact: &std::path::Path,
+        options: RestoreOptions,
+        spec: &crate::machine_spec::CreateSpec,
+    ) -> Result<()> {
+        let RestoreOptions { keep_identity } = options;
+        let mut spec = spec.clone();
+        spec.keep_identity |= keep_identity;
         self.with_name_lock(name, || {
-            crate::portable_checkpoint::restore_from_path(&self.db, name, artifact)?;
-            if options.keep_identity {
-                self.db
-                    .update_vm(name, |record| record.keep_identity = true)?
-                    .ok_or_else(|| Error::vm_not_found(name))?;
-            }
-            Ok(())
+            crate::portable_checkpoint::restore_from_path_with(&self.db, name, artifact, None, spec)
         })
     }
 
@@ -478,8 +615,29 @@ impl EmbeddedRuntime {
         name: &str,
         artifact: &std::path::Path,
     ) -> Result<()> {
+        self.restore_checkpoint_machine_detached_with_spec(
+            name,
+            artifact,
+            &crate::machine_spec::CreateSpec::default(),
+        )
+    }
+
+    /// [`Self::restore_checkpoint_machine_detached`] with options for the
+    /// restored machine, as [`Self::restore_checkpoint_machine_with_spec`].
+    pub fn restore_checkpoint_machine_detached_with_spec(
+        &self,
+        name: &str,
+        artifact: &std::path::Path,
+        spec: &crate::machine_spec::CreateSpec,
+    ) -> Result<()> {
         self.with_name_lock(name, || {
-            crate::portable_checkpoint::restore_from_path(&self.db, name, artifact)?;
+            crate::portable_checkpoint::restore_from_path_with(
+                &self.db,
+                name,
+                artifact,
+                None,
+                spec.clone(),
+            )?;
             let start = (|| -> Result<VmHandle> {
                 let started = control::start_vm(&self.db, name)?;
                 let mut handle = started.handle;
@@ -520,6 +678,7 @@ impl EmbeddedRuntime {
         name: &str,
         interceptor: Option<smolvm_protocol::InterceptEndpoint>,
     ) -> Result<()> {
+        let _admission = self.db.admit_workload_mutation(Some(name), &[])?;
         self.with_name_lock(name, || {
             if control::get_record(&self.db, name)?
                 .paused_checkpoint
@@ -543,7 +702,7 @@ impl EmbeddedRuntime {
             if started.freshly_started {
                 if let Err(error) = self.launch_image_workload(name, &mut handle) {
                     let _ = handle.stop();
-                    let _ = control::mark_stopped(&self.db, name);
+                    let _ = control::mark_stopped_for_record(&self.db, &started.record);
                     return Err(error);
                 }
             }
@@ -567,7 +726,9 @@ impl EmbeddedRuntime {
         name: &str,
         interceptor: Option<smolvm_protocol::InterceptEndpoint>,
     ) -> Result<()> {
+        let _admission = self.db.admit_workload_mutation(Some(name), &[])?;
         self.with_name_lock(name, || {
+            let startup_lock = crate::agent::fork::lock_fork_source(name)?;
             if control::get_record(&self.db, name)?
                 .paused_checkpoint
                 .is_some()
@@ -600,12 +761,13 @@ impl EmbeddedRuntime {
                 return Ok(());
             }
 
+            drop(startup_lock);
             let started = control::start_vm_with_interceptor(&self.db, name, interceptor)?;
             let mut handle = started.handle;
             if started.freshly_started {
                 if let Err(error) = self.launch_image_workload(name, &mut handle) {
                     let _ = handle.stop();
-                    let _ = control::mark_stopped(&self.db, name);
+                    let _ = control::mark_stopped_for_record(&self.db, &started.record);
                     return Err(error);
                 }
             }
@@ -620,6 +782,7 @@ impl EmbeddedRuntime {
     /// Used by the containerd shim for pod sandboxes; requires the machine to use
     /// the virtio-net backend.
     pub fn start_machine_with_netns(&self, name: &str, netns: std::path::PathBuf) -> Result<()> {
+        let _admission = self.db.admit_workload_mutation(Some(name), &[])?;
         self.with_name_lock(name, || {
             if let Some(handle) = self.cached_handle(name)? {
                 if lock_handle(&handle)?.is_process_alive() {
@@ -639,6 +802,7 @@ impl EmbeddedRuntime {
     /// with [`fork_machine`](Self::fork_machine) — the basis for local RL rollout
     /// branching.
     pub fn start_forkable_machine(&self, name: &str) -> Result<()> {
+        let _admission = self.db.admit_workload_mutation(Some(name), &[])?;
         self.with_name_lock(name, || {
             if let Some(handle) = self.cached_handle(name)? {
                 if lock_handle(&handle)?.is_process_alive() {
@@ -652,7 +816,7 @@ impl EmbeddedRuntime {
             if started.freshly_started {
                 if let Err(error) = self.launch_image_workload(name, &mut handle) {
                     let _ = handle.stop();
-                    let _ = control::mark_stopped(&self.db, name);
+                    let _ = control::mark_stopped_for_record(&self.db, &started.record);
                     return Err(error);
                 }
             }
@@ -667,13 +831,7 @@ impl EmbeddedRuntime {
     /// remaps the golden's forwards to fresh host ports. Supported hosts resume
     /// the source after publishing a consistent fork generation.
     pub fn fork_machine(&self, golden: &str, clone: &str, ports: &[(u16, u16)]) -> Result<()> {
-        self.fork_machine_with(
-            golden,
-            clone,
-            ports,
-            false,
-            ForkSourcePolicy::PlatformDefault,
-        )
+        self.fork_machine_opts(golden, clone, ports, ForkOptions::default())
     }
 
     /// Fork a machine, choosing whether the clone becomes a checkpoint source
@@ -687,18 +845,46 @@ impl EmbeddedRuntime {
         checkpointable: bool,
         source_policy: ForkSourcePolicy,
     ) -> Result<()> {
+        self.fork_machine_opts(
+            golden,
+            clone,
+            ports,
+            ForkOptions {
+                checkpointable,
+                source_policy,
+                ..ForkOptions::default()
+            },
+        )
+    }
+
+    /// Fork one clone with every option a front-end can vary. A detached clone
+    /// outlives this process instead of being cached in the runtime; all
+    /// preparation, retained snapshot reuse and fail-closed identity
+    /// rejuvenation are shared with the attached path.
+    pub fn fork_machine_opts(
+        &self,
+        golden: &str,
+        clone: &str,
+        ports: &[(u16, u16)],
+        options: ForkOptions,
+    ) -> Result<()> {
         self.with_name_locks(&[golden, clone], || {
             let handle = control::fork_vm_with_options(
                 &self.db,
                 golden,
                 clone,
                 ports,
-                checkpointable,
-                false,
-                None,
-                source_policy,
+                options.checkpointable,
+                options.share_weights,
+                if options.detached { Some(false) } else { None },
+                options.source_policy,
+                options.keep_machine_id,
             )?;
-            self.insert_handle(clone, handle)?;
+            if options.detached {
+                handle.detach();
+            } else {
+                self.insert_handle(clone, handle)?;
+            }
             Ok(())
         })
     }
@@ -731,13 +917,7 @@ impl EmbeddedRuntime {
         ports: &[(u16, u16)],
         parallel: usize,
     ) -> Result<()> {
-        self.fork_machines_with(
-            golden,
-            clones,
-            ports,
-            parallel,
-            ForkSourcePolicy::PlatformDefault,
-        )
+        self.fork_machines_opts(golden, clones, ports, parallel, ForkOptions::default())
     }
 
     /// [`Self::fork_machines`], choosing whether `golden` resumes afterwards
@@ -750,6 +930,30 @@ impl EmbeddedRuntime {
         parallel: usize,
         source_policy: ForkSourcePolicy,
     ) -> Result<()> {
+        self.fork_machines_opts(
+            golden,
+            clones,
+            ports,
+            parallel,
+            ForkOptions {
+                source_policy,
+                ..ForkOptions::default()
+            },
+        )
+    }
+
+    /// [`Self::fork_machines`] with every option. The group is prepared
+    /// transactionally from one generation. Batch children are plain leaves:
+    /// `checkpointable` and `share_weights` do not apply to them. Detached
+    /// children outlive this process instead of being cached in the runtime.
+    pub fn fork_machines_opts(
+        &self,
+        golden: &str,
+        clones: &[String],
+        ports: &[(u16, u16)],
+        parallel: usize,
+        options: ForkOptions,
+    ) -> Result<()> {
         let mut lock_names = Vec::with_capacity(clones.len() + 1);
         lock_names.push(golden);
         lock_names.extend(clones.iter().map(String::as_str));
@@ -758,8 +962,21 @@ impl EmbeddedRuntime {
                 .iter()
                 .map(|name| (name.clone(), ports.to_vec()))
                 .collect();
-            let mut started =
-                control::fork_vm_batch(&self.db, golden, &requests, parallel, source_policy)?;
+            let mut started = control::fork_vm_batch(
+                &self.db,
+                golden,
+                &requests,
+                parallel,
+                options.source_policy,
+                options.keep_machine_id,
+                if options.detached { Some(false) } else { None },
+            )?;
+            if options.detached {
+                for (_, handle) in started {
+                    handle.detach();
+                }
+                return Ok(());
+            }
             let mut registry = match self.registry.write() {
                 Ok(registry) => registry,
                 Err(error) => {
@@ -787,25 +1004,16 @@ impl EmbeddedRuntime {
         ports: &[(u16, u16)],
         parallel: usize,
     ) -> Result<()> {
-        let mut lock_names = Vec::with_capacity(clones.len() + 1);
-        lock_names.push(golden);
-        lock_names.extend(clones.iter().map(String::as_str));
-        self.with_name_locks(&lock_names, || {
-            let requests: Vec<_> = clones
-                .iter()
-                .map(|name| (name.clone(), ports.to_vec()))
-                .collect();
-            for (_, handle) in control::fork_vm_batch(
-                &self.db,
-                golden,
-                &requests,
-                parallel,
-                ForkSourcePolicy::PlatformDefault,
-            )? {
-                handle.detach();
-            }
-            Ok(())
-        })
+        self.fork_machines_opts(
+            golden,
+            clones,
+            ports,
+            parallel,
+            ForkOptions {
+                detached: true,
+                ..ForkOptions::default()
+            },
+        )
     }
 
     /// Fork a machine for a detached CLI operation. Unlike the SDK path, the
@@ -818,20 +1026,16 @@ impl EmbeddedRuntime {
         ports: &[(u16, u16)],
         share_weights: bool,
     ) -> Result<()> {
-        self.with_name_locks(&[golden, clone], || {
-            let handle = control::fork_vm_with_options(
-                &self.db,
-                golden,
-                clone,
-                ports,
-                false,
+        self.fork_machine_opts(
+            golden,
+            clone,
+            ports,
+            ForkOptions {
                 share_weights,
-                Some(false),
-                ForkSourcePolicy::PlatformDefault,
-            )?;
-            handle.detach();
-            Ok(())
-        })
+                detached: true,
+                ..ForkOptions::default()
+            },
+        )
     }
 
     /// Fork a checkpointable child for a detached CLI operation. The child
@@ -842,25 +1046,24 @@ impl EmbeddedRuntime {
         clone: &str,
         ports: &[(u16, u16)],
     ) -> Result<()> {
-        self.with_name_locks(&[source, clone], || {
-            let handle = control::fork_vm_with_options(
-                &self.db,
-                source,
-                clone,
-                ports,
-                true,
-                false,
-                Some(false),
-                ForkSourcePolicy::PlatformDefault,
-            )?;
-            handle.detach();
-            Ok(())
-        })
+        self.fork_machine_opts(
+            source,
+            clone,
+            ports,
+            ForkOptions {
+                checkpointable: true,
+                detached: true,
+                ..ForkOptions::default()
+            },
+        )
     }
 
     /// Connect to an already-running machine and cache its handle.
     pub fn connect_machine(&self, name: &str) -> Result<()> {
         self.with_name_lock(name, || {
+            // A live agent (or cached process handle) does not mean another
+            // process has finished initialization or fork rejuvenation.
+            let _startup_lock = crate::agent::fork::lock_fork_source(name)?;
             if let Some(handle) = self.cached_handle(name)? {
                 if lock_handle(&handle)?.is_process_alive() {
                     return Ok(());
@@ -884,6 +1087,7 @@ impl EmbeddedRuntime {
     /// commands and transfers finish first and overriding the workload's stop
     /// timeout. New commands are refused while the stop runs.
     pub fn stop_machine_with(&self, name: &str, options: &StopOptions) -> Result<()> {
+        let _admission = self.db.admit_workload_mutation(Some(name), &[])?;
         let _fence = self.inflight.fence(name, "stopped", options.drain);
         self.with_name_lock(name, || {
             let _source_lock = crate::agent::fork::lock_fork_source(name)?;
@@ -904,17 +1108,13 @@ impl EmbeddedRuntime {
                     ),
                 ));
             }
-            if let Some(handle) = self.remove_cached_handle(name)? {
-                let mut handle = lock_handle(&handle)?;
-                if !record.staged_mounts.is_empty() {
-                    handle.sync_staged_mounts(&record)?;
-                }
-                handle.stop_with_timeout(options.stop_timeout)?;
-                control::mark_stopped(&self.db, name)?;
+            if let Some(handle) = self.cached_handle(name)? {
+                lock_handle(&handle)?.stop_persisted(&record, options.stop_timeout)?;
+                self.remove_cached_handle(name)?;
                 return Ok(());
             }
 
-            control::stop_vm_with_timeout(&self.db, name, options.stop_timeout)
+            control::stop_vm_record_with_timeout(&self.db, &record, options.stop_timeout)
         })
     }
 
@@ -928,6 +1128,7 @@ impl EmbeddedRuntime {
     /// [`delete_machine`](Self::delete_machine), optionally letting running
     /// commands and transfers finish first.
     pub fn delete_machine_with(&self, name: &str, options: &StopOptions) -> Result<()> {
+        let _admission = self.db.admit_machine_deletion(name)?;
         let _fence = self.inflight.fence(name, "deleted", options.drain);
         let result = self.delete_machine_inner(name);
         if result.is_ok() {
@@ -958,43 +1159,12 @@ impl EmbeddedRuntime {
                 ));
             }
 
-            let state = crate::agent::state_probe::resolve_state(name, &record);
-            if matches!(
-                state,
-                crate::config::RecordState::Frozen | crate::config::RecordState::Unreachable
-            ) {
-                // Paused vCPUs cannot acknowledge the normal guest shutdown.
-                // Reap the verified VMM directly instead of waiting for a
-                // response that cannot arrive.
-                self.remove_cached_handle(name)?;
-                crate::agent::state_probe::recover_unreachable_machine_in_db(&record, &self.db)?;
-            } else if matches!(
-                state,
-                crate::config::RecordState::Stopped
-                    | crate::config::RecordState::Created
-                    | crate::config::RecordState::Paused
-            ) {
-                // A graceful stop already synchronized staged mounts. Do not
-                // reconnect to the now-absent agent and fail a subsequent delete.
-                self.remove_cached_handle(name)?;
-            } else if let Some(handle) = self.remove_cached_handle(name)? {
-                let mut handle = lock_handle(&handle)?;
-                if !record.staged_mounts.is_empty() {
-                    handle.sync_staged_mounts(&record)?;
-                }
-                // The machine is going away: its workload has nothing to save.
-                handle.stop_with_timeout(Some(Duration::ZERO))?;
+            if let Some(handle) = self.cached_handle(name)? {
+                lock_handle(&handle)?.delete_persisted(&self.db, &record)?;
             } else {
-                control::stop_vm_with_timeout(&self.db, name, Some(Duration::ZERO))?;
+                crate::deletion::delete_machine_locked(&self.db, &record, None, true, false)?;
             }
-
-            // Idempotent: deleting an already-deleted machine is a no-op success
-            // (the desired end state — gone — already holds). Lets SDK callers
-            // call delete() more than once without an error.
-            match control::delete_vm_locked(&self.db, name) {
-                Ok(()) | Err(crate::Error::VmNotFound { .. }) => {}
-                Err(e) => return Err(e),
-            }
+            self.remove_cached_handle(name)?;
             self.remove_name_lock(name)?;
             Ok(())
         })
@@ -1009,9 +1179,14 @@ impl EmbeddedRuntime {
             if record.staged_mounts.is_empty() {
                 return Ok(());
             }
-            let handle = self.started_handle(name)?;
-            let result = lock_handle(&handle)?.sync_staged_mounts(&record);
-            result
+            if let Some(error) = crate::staged_mount::refuse_detached_sync(&record, name) {
+                return Err(error);
+            }
+            if let Some(handle) = self.cached_handle(name)? {
+                lock_handle(&handle)?.sync_staged_mounts(&record)
+            } else {
+                crate::staged_mount::sync_running_machine(&record)
+            }
         })
     }
 
@@ -1128,7 +1303,10 @@ impl EmbeddedRuntime {
                 .with_stdin(options.stdin.clone())
                 .with_mounts(self.mount_bindings_for(name)?)
                 .with_s3_volumes(self.s3_volumes_for(name)?)
-                .with_persistent_overlay(Some(overlay_id)),
+                .with_persistent_overlay(Some(overlay_id))
+                // A keep-alive this command establishes is shared with the
+                // workload: map its mounts for the machine's configured user.
+                .with_workload_user(control::get_record(&self.db, name)?.user),
         ))
     }
 
@@ -1175,7 +1353,7 @@ impl EmbeddedRuntime {
         let s3_volumes = self.s3_volumes_for(name)?;
         let handle = self.started_handle(name)?;
         let mut handle = lock_handle(&handle)?;
-        handle.pull_image(image)?;
+        handle.pull_image(image, record.image_platform())?;
         handle.run_config(
             RunConfig::new(image, command)
                 .with_env(env)
@@ -1189,9 +1367,10 @@ impl EmbeddedRuntime {
 
     /// Pull an OCI image into the machine's storage.
     pub fn pull_image(&self, name: &str, image: &str) -> Result<ImageInfo> {
+        let record = control::get_record(&self.db, name)?;
         let handle = self.started_handle(name)?;
         let mut handle = lock_handle(&handle)?;
-        handle.pull_image(image)
+        handle.pull_image(image, record.image_platform())
     }
 
     /// Every machine in this host's shared DB, in name order. The DB is shared
@@ -1269,7 +1448,14 @@ impl EmbeddedRuntime {
     }
 
     fn launch_image_workload(&self, name: &str, handle: &mut VmHandle) -> Result<()> {
-        let record = control::get_record(&self.db, name)?;
+        let mut record = control::get_record(&self.db, name)?;
+        if !record.init_completed {
+            handle.initialize_machine(name, &record)?;
+            self.db
+                .update_vm(name, |record| record.init_completed = true)?
+                .ok_or_else(|| Error::vm_not_found(name))?;
+            record.init_completed = true;
+        }
         handle.launch_image_workload(name, &record)
     }
 
@@ -1290,8 +1476,15 @@ impl EmbeddedRuntime {
 
     /// `options` completed from the machine: its env, then its credential
     /// placeholders, then the caller's env, so a command sees the machine's
-    /// variables unless it sets them itself; and the machine's workdir unless
-    /// the caller gave one.
+    /// variables unless it sets them itself; and the machine's workdir and
+    /// user unless the caller gave one.
+    ///
+    /// The user is the one the machine was made to run as. `smolvm machine
+    /// exec` always fell back to it; a command through this runtime, and so
+    /// through every SDK, did not, and ran as root in a machine made with
+    /// `user = "1000:1000"`. Only an image machine has a per-command user (a
+    /// bare VM's agent runs every command as root, and refuses one that asks
+    /// otherwise), so only there is it filled in.
     fn with_machine_context(&self, name: &str, mut options: ExecOptions) -> Result<ExecOptions> {
         let record = control::get_record(&self.db, name)?;
         // The machine's own env is the baseline, as for every other way a
@@ -1304,28 +1497,131 @@ impl EmbeddedRuntime {
         if options.workdir.is_none() {
             options.workdir = record.workdir.clone();
         }
+        if options.user.is_none() && record.image.is_some() {
+            options.user = record.user.clone();
+        }
         Ok(options)
     }
 
     /// Hold credential values for `name`'s next boots, by binding name, in
     /// this process's memory only: never on disk, in a boot config or in a
-    /// checkpoint. A binding without one resolves from this process's own
-    /// variable of the binding's name, except on a machine made with
-    /// [`Self::create_machine_with_credentials`], which uses only what is
-    /// supplied. A branch uses its golden's values until it is given its own.
-    /// Supply them before the start that should use them.
+    /// checkpoint. A binding without one resolves only when this host's
+    /// operator defined it (`smolvm machine create --credential`, `smolvm
+    /// machine credentials add`), from its `[secrets]` reference or the
+    /// variable of its name; a binding this runtime set
+    /// ([`Self::set_credential_bindings`]) or a machine made with
+    /// [`Self::create_machine_with_credentials`] uses only what is supplied.
+    /// A branch uses its golden's values until it is given its own.
+    ///
+    /// A running machine also gets them at once: its next request to a bound
+    /// host carries the new value, with no restart. A value naming no binding
+    /// of the machine fails the call and holds nothing. When the running
+    /// machine cannot take them (one started before live values were
+    /// supported), the call fails, and the values still apply from its next
+    /// boot.
     pub fn supply_credential_values(
         &self,
         name: &str,
         values: std::collections::BTreeMap<String, String>,
-    ) {
-        crate::credentials::supply_values(
-            name,
-            values
+    ) -> Result<()> {
+        self.with_name_lock(name, || {
+            let record = control::get_record(&self.db, name)?;
+            let bindings: Vec<&str> = record
+                .credential_policy
+                .iter()
+                .flat_map(|policy| policy.credentials.iter().map(|b| b.name.as_str()))
+                .collect();
+            if let Some(unknown) = values.keys().find(|k| !bindings.contains(&k.as_str())) {
+                return Err(Error::config(
+                    "credentials",
+                    format!("machine '{name}' has no credential binding '{unknown}'"),
+                ));
+            }
+            for (binding, value) in &values {
+                smolvm_credentials::check_credential_value(binding, value)
+                    .map_err(|why| Error::config("credentials", why))?;
+            }
+            let values: std::collections::BTreeMap<String, zeroize::Zeroizing<String>> = values
                 .into_iter()
                 .map(|(binding, value)| (binding, zeroize::Zeroizing::new(value)))
-                .collect(),
-        );
+                .collect();
+            // A running machine resolves from the values its boot was handed,
+            // so it gets the new ones directly; the held copy covers its next boot.
+            let running =
+                crate::agent::state_probe::resolve_state(name, &record) == RecordState::Running;
+            let live = running.then(|| values.clone());
+            crate::credentials::supply_values(name, values);
+            match live {
+                Some(values) => crate::agent::apply_live_credential_values(name, &values),
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// Replace `name`'s credential bindings with `policy`, saved for its next
+    /// boots, and hold `values` for them by binding name. Values already held
+    /// for a binding that stays are kept unless `values` replaces them; those
+    /// of a removed binding are dropped. Held values belong to this process,
+    /// so they stay with their binding even when the change gives it new
+    /// hosts. A value naming no binding of `policy` fails the call before
+    /// anything changes.
+    ///
+    /// A binding this call adds or changes takes only supplied values, never
+    /// this host's environment or secrets, at once and at every later start;
+    /// one it leaves exactly as it was keeps its source. Adding a binding to a
+    /// machine whose networking is off is refused: bindings need outbound
+    /// networking.
+    ///
+    /// A running machine that booted with bindings takes the change at once:
+    /// a new host is trusted, a removed one is no longer substituted, and its
+    /// next request carries the new values. One that booted without any takes
+    /// them from its next start (`at_next_start`).
+    pub fn set_credential_bindings(
+        &self,
+        name: &str,
+        policy: crate::credentials::CredentialPolicy,
+        values: std::collections::BTreeMap<String, String>,
+    ) -> Result<crate::credentials::BindingsSet> {
+        self.with_name_lock(name, || {
+            let bindings: Vec<String> = policy.credentials.iter().map(|b| b.name.clone()).collect();
+            if let Some(unknown) = values.keys().find(|k| !bindings.contains(k)) {
+                return Err(Error::config(
+                    "credentials",
+                    format!("the new bindings of machine '{name}' have no binding '{unknown}'"),
+                ));
+            }
+            for (binding, value) in &values {
+                smolvm_credentials::check_credential_value(binding, value)
+                    .map_err(|why| Error::config("credentials", why))?;
+            }
+            // an embedder is untrusted: a binding it adds or changes never reads this host's values; the lock spans the
+            // values handed over after the change
+            let lock = crate::credentials::lock_bindings(name)?;
+            let set = crate::credentials::set_bindings_in(
+                &self.db,
+                name,
+                &lock,
+                crate::credentials::BindingsChanger::Untrusted,
+                |_| Ok(policy),
+            )?;
+            let keep: Vec<&str> = bindings.iter().map(String::as_str).collect();
+            let values = values
+                .into_iter()
+                .map(|(binding, value)| (binding, zeroize::Zeroizing::new(value)))
+                .collect();
+            // values this embedder supplied stay with their binding even when it changes their binding's hosts: they
+            // are its own, unlike a value the operator handed the running machine, which the change dropped
+            let held = crate::credentials::retain_and_supply_values(name, &keep, values);
+            // a deferred binding is not the running machine's yet
+            let live_values: std::collections::BTreeMap<_, _> = held
+                .into_iter()
+                .filter(|(binding, _)| !set.deferred.contains(binding))
+                .collect();
+            if set.live && !live_values.is_empty() {
+                crate::agent::apply_live_credential_values(name, &live_values)?;
+            }
+            Ok(set)
+        })
     }
 
     fn mount_bindings_for(&self, name: &str) -> Result<Vec<(String, String, bool)>> {
@@ -1392,8 +1688,23 @@ impl EmbeddedRuntime {
         on_event: F,
     ) -> Result<()> {
         let op = self.inflight.begin(name, "exec")?;
-        let result = self.exec_streaming_inner(name, command, options, cancel, on_event);
-        op.finish(result)
+        // The agent connection reports its own end as an error event, so a stop
+        // or delete that cuts the command off would otherwise surface only as
+        // "connection closed". Hold that event back and report the stop.
+        let mut cut_off = None;
+        let mut on_event = on_event;
+        let result =
+            self.exec_streaming_inner(name, command, options, cancel, |event| match event {
+                ExecEvent::Error(reason) => match op.interrupted(reason.clone()) {
+                    Some(error) => cut_off = Some(error),
+                    None => on_event(ExecEvent::Error(reason)),
+                },
+                event => on_event(event),
+            });
+        match cut_off {
+            Some(error) => Err(error),
+            None => op.finish(result),
+        }
     }
 
     fn exec_streaming_inner<F: FnMut(ExecEvent)>(
@@ -1426,13 +1737,17 @@ impl EmbeddedRuntime {
                 on_event(event);
             }
         };
+        // The stdin is written while the output is read, then closed, so the
+        // command sees end of input; a cancel closes the connection under both.
+        let stdin = options.stdin.map(String::into_bytes);
         let result = match config {
-            Some(config) => client.run_streaming_with(config, on_event),
-            None => client.vm_exec_streaming_with(
+            Some(config) => client.run_streaming_with_stdin(config, stdin, on_event),
+            None => client.vm_exec_streaming_with_stdin(
                 command,
                 options.env,
                 options.workdir,
                 options.timeout,
+                stdin,
                 on_event,
             ),
         };
@@ -1508,6 +1823,67 @@ impl EmbeddedRuntime {
         })
     }
 
+    /// Publish TCP guest port `guest` of running machine `name` on a host port
+    /// the OS picks, and return it. The listener is bound before the port is
+    /// known, so nothing can take the port in between. The publication lasts
+    /// for this run of the machine: a restart does not bind the port again,
+    /// and the caller publishes anew.
+    pub fn publish_atomic(&self, name: &str, guest: u16) -> Result<u16> {
+        if guest == 0 {
+            return Err(Error::config(
+                "atomic port publication",
+                "guest port must be positive",
+            ));
+        }
+        self.with_name_lock(name, || {
+            let record = control::get_record(&self.db, name)?;
+            let run = match record.pid_start_time {
+                Some(run)
+                    if crate::agent::state_probe::resolve_state(name, &record)
+                        == RecordState::Running =>
+                {
+                    run
+                }
+                _ => {
+                    return Err(Error::config(
+                        "atomic port publication",
+                        "machine must be running",
+                    ))
+                }
+            };
+            if record.ports.len() + record.udp_ports.len() + record.live_allocated_ports().len()
+                >= crate::data::network::MAX_PORT_MAPPINGS
+            {
+                return Err(Error::config(
+                    "atomic port publication",
+                    "too many published ports",
+                ));
+            }
+            let host = match crate::agent::allocate_live_port(name, guest) {
+                Ok(host) => host,
+                Err(error) => {
+                    // The engine may have bound before its reply was lost.
+                    let _ = crate::agent::apply_live_published_ports(name, &record.ports);
+                    return Err(error);
+                }
+            };
+            let saved = self.db.update_vm(name, |r| {
+                // Ports an earlier run picked closed with it.
+                r.allocated_ports.retain(|port| port.run == run);
+                r.allocated_ports
+                    .push(crate::config::AllocatedPort { host, guest, run });
+            });
+            match saved {
+                Ok(Some(_)) => Ok(host),
+                result => {
+                    let _ = crate::agent::apply_live_published_ports(name, &record.ports);
+                    result?;
+                    Err(Error::vm_not_found(name))
+                }
+            }
+        })
+    }
+
     /// Pack the stopped machine `name` into a `.smolmachine` at `output`
     /// (a `.smolmachine` extension is added when missing): its disks and
     /// configuration flattened into an artifact new machines boot from with
@@ -1541,15 +1917,56 @@ impl EmbeddedRuntime {
     /// `smolvm machine create --from` does. Start it with
     /// [`Self::start_machine`].
     pub fn create_machine_from_pack(&self, name: &str, pack: &std::path::Path) -> Result<()> {
+        self.create_machine_from_pack_with(name, pack, &crate::machine_spec::CreateSpec::default())
+    }
+
+    /// Create the stopped machine `name` from a `.smolmachine` artifact,
+    /// optionally applying an explicit caller outbound network policy before
+    /// the machine is published. Invalid policy fails before creation, so no
+    /// unrestricted intermediate record can be started by another process.
+    pub fn create_machine_from_pack_with_egress(
+        &self,
+        name: &str,
+        pack: &std::path::Path,
+        egress: Option<&crate::data::network::EgressPolicy>,
+    ) -> Result<()> {
+        self.create_machine_from_pack_with(
+            name,
+            pack,
+            &crate::machine_spec::CreateSpec {
+                egress: egress.cloned(),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// [`Self::create_machine_from_pack`] with options for the machine. The
+    /// pack supplies defaults (resources, command, environment, ...) and
+    /// `spec` overrides them by the rules every creation path uses
+    /// ([`crate::machine_spec`]); a pack that is a live checkpoint fixes its
+    /// topology, and an option asking to change it is refused by name. A
+    /// branchable spec (`forkable`) starts the machine branchable every time.
+    pub fn create_machine_from_pack_with(
+        &self,
+        name: &str,
+        pack: &std::path::Path,
+        spec: &crate::machine_spec::CreateSpec,
+    ) -> Result<()> {
+        let spec = serde_json::to_vec(spec)
+            .map_err(|e| Error::config("create from pack", e.to_string()))?;
         self.with_name_lock(name, || {
-            run_bundled_cli(&[
-                "machine".as_ref(),
-                "create".as_ref(),
-                "--name".as_ref(),
-                name.as_ref(),
-                "--from".as_ref(),
-                pack.as_os_str(),
-            ])
+            run_bundled_cli_with_stdin(
+                &[
+                    "machine".as_ref(),
+                    "create".as_ref(),
+                    "--name".as_ref(),
+                    name.as_ref(),
+                    "--from".as_ref(),
+                    pack.as_os_str(),
+                    "--spec-stdin".as_ref(),
+                ],
+                &spec,
+            )
         })
     }
 
@@ -1563,6 +1980,12 @@ impl EmbeddedRuntime {
 
     /// Get the current machine state as a string.
     pub fn state(&self, name: &str) -> String {
+        // A stop or delete past its drain is tearing the machine down, and its
+        // handle is busy doing it: the persisted record would still say
+        // running, so a command it cut off could not tell why.
+        if self.inflight.tearing_down(name) {
+            return "stopped".into();
+        }
         if let Ok(Some(record)) = self.db.get_vm(name) {
             if record.paused_checkpoint.is_some() {
                 return record.state.to_string();
@@ -1685,6 +2108,11 @@ fn lock_name(lock: &Arc<Mutex<()>>) -> Result<MutexGuard<'_, ()>> {
 /// [`crate::embedded::bundle::boot_binary`]) with `args`, for the operations
 /// that live in the CLI. Fails, with the CLI's own message, when it does.
 fn run_bundled_cli(args: &[&std::ffi::OsStr]) -> Result<()> {
+    run_bundled_cli_with_stdin(args, &[])
+}
+
+/// Run the bundled CLI with `input` on its stdin (none when empty).
+fn run_bundled_cli_with_stdin(args: &[&std::ffi::OsStr], input: &[u8]) -> Result<()> {
     let exe = super::bundle::boot_binary().ok_or_else(|| {
         Error::config(
             "smolvm binary",
@@ -1692,12 +2120,28 @@ fn run_bundled_cli(args: &[&std::ffi::OsStr]) -> Result<()> {
         )
     })?;
     let mut command = std::process::Command::new(&exe);
-    command.args(args).stdin(std::process::Stdio::null());
+    command
+        .args(args)
+        .stdin(if input.is_empty() {
+            std::process::Stdio::null()
+        } else {
+            std::process::Stdio::piped()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     if let Some(lib_dir) = super::bundle::lib_dir() {
         command.env(crate::data::consts::ENV_SMOLVM_LIB_DIR, lib_dir);
     }
-    let output = command
-        .output()
+    let mut child = command
+        .spawn()
+        .map_err(|e| Error::agent("run smolvm", format!("{}: {e}", exe.display())))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        // A CLI that exits before reading reports why on stderr below.
+        let _ = stdin.write_all(input);
+    }
+    let output = child
+        .wait_with_output()
         .map_err(|e| Error::agent("run smolvm", format!("{}: {e}", exe.display())))?;
     if output.status.success() {
         return Ok(());
@@ -1747,6 +2191,65 @@ pub fn runtime() -> Result<Arc<EmbeddedRuntime>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_rejects_invalid_interception_before_changing_saved_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("saved.smolcheckpoint");
+        std::fs::write(&artifact, b"saved execution sentinel").unwrap();
+        let db = test_db();
+        let name = format!("resume-required-{}", std::process::id());
+        let mut record = crate::config::VmRecord::new(name.clone(), 1, 512, vec![], vec![], true);
+        record.state = RecordState::Paused;
+        record.paused_checkpoint = Some(artifact.clone());
+        record.external_interceptor_required = true;
+        record.mediated_egress_required = true;
+        db.insert_vm(&name, &record).unwrap();
+        let before = serde_json::to_value(db.get_vm(&name).unwrap().unwrap()).unwrap();
+        let runtime = EmbeddedRuntime::with_db(db.clone());
+        let endpoint =
+            super::super::interceptor_endpoint("127.0.0.1:43123", &"a5".repeat(32)).unwrap();
+        for options in [
+            ResumeOptions::default(),
+            ResumeOptions {
+                external_interceptor: Some(endpoint),
+                ..Default::default()
+            },
+            ResumeOptions {
+                external_interceptor: Some(smolvm_protocol::InterceptEndpoint {
+                    addr: "192.0.2.1:43123".parse().unwrap(),
+                    ..endpoint
+                }),
+                mediated_egress: true,
+                ..Default::default()
+            },
+            ResumeOptions {
+                external_interceptor: Some(smolvm_protocol::InterceptEndpoint {
+                    token: [0; 32],
+                    ..endpoint
+                }),
+                mediated_egress: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                runtime.resume_machine_with(&name, options),
+                Err(Error::Config { .. })
+            ));
+            assert_eq!(
+                serde_json::to_value(db.get_vm(&name).unwrap().unwrap()).unwrap(),
+                before
+            );
+            assert_eq!(
+                std::fs::read(&artifact).unwrap(),
+                b"saved execution sentinel"
+            );
+        }
+        assert!(matches!(
+            runtime.resume_machine_detached(&name),
+            Err(Error::Config { .. })
+        ));
+    }
 
     #[test]
     fn embedded_resize_validates_targets_before_machine_access() {
@@ -1824,6 +2327,131 @@ mod tests {
     }
 
     #[test]
+    fn credential_values_must_name_a_binding_of_an_existing_machine() {
+        let runtime = EmbeddedRuntime::with_db(test_db());
+        let one = |binding: &str| {
+            std::collections::BTreeMap::from([(binding.to_string(), "secret".to_string())])
+        };
+        assert!(runtime
+            .supply_credential_values("absent", one("github"))
+            .is_err());
+        let mut spec = test_spec("bound", true);
+        spec.allowed_hosts = vec!["github.com".into()];
+        runtime
+            .create_machine_with_credentials(
+                spec,
+                Vec::new(),
+                None,
+                None,
+                crate::credentials::CredentialPolicy {
+                    credentials: vec![crate::credentials::parse_credential_flag(
+                        "github=GH_TOKEN@github.com",
+                    )
+                    .unwrap()],
+                },
+            )
+            .unwrap();
+        let refused = runtime
+            .supply_credential_values("bound", one("notion"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("no credential binding 'notion'"),
+            "{refused}"
+        );
+        // A stopped machine holds the value for its next boot.
+        runtime
+            .supply_credential_values("bound", one("github"))
+            .unwrap();
+        crate::credentials::forget_values("bound");
+    }
+
+    #[test]
+    fn credential_bindings_change_on_a_stopped_machine_and_keep_held_values() {
+        let runtime = EmbeddedRuntime::with_db(test_db());
+        let policy = |flags: &[&str]| crate::credentials::CredentialPolicy {
+            credentials: flags
+                .iter()
+                .map(|f| crate::credentials::parse_credential_flag(f).unwrap())
+                .collect(),
+        };
+        let one = |binding: &str, value: &str| {
+            std::collections::BTreeMap::from([(binding.to_string(), value.to_string())])
+        };
+        let mut spec = test_spec("rebind", true);
+        spec.allowed_hosts = vec!["github.com".into(), "api.notion.com".into()];
+        runtime
+            .create_machine_with_credentials(
+                spec,
+                Vec::new(),
+                None,
+                None,
+                policy(&["github=GH_TOKEN@github.com"]),
+            )
+            .unwrap();
+        runtime
+            .supply_credential_values("rebind", one("github", "gh"))
+            .unwrap();
+
+        let refused = runtime
+            .set_credential_bindings(
+                "rebind",
+                policy(&["notion=NOTION_TOKEN@api.notion.com"]),
+                one("github", "gh2"),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refused.contains("no binding 'github'"), "{refused}");
+        let unchanged = control::get_record(&runtime.db, "rebind").unwrap();
+        assert_eq!(unchanged.credential_policy.unwrap().credentials.len(), 1);
+
+        let set = runtime
+            .set_credential_bindings(
+                "rebind",
+                policy(&[
+                    "github=GH_TOKEN@github.com",
+                    "notion=NOTION_TOKEN@api.notion.com",
+                ]),
+                one("notion", "nt"),
+            )
+            .unwrap();
+        assert!(!set.live && !set.at_next_start);
+        let names: Vec<_> = set
+            .record
+            .credential_policy
+            .unwrap()
+            .credentials
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        assert_eq!(names, ["github", "notion"]);
+        let held = crate::credentials::retain_and_supply_values(
+            "rebind",
+            &["github", "notion"],
+            Default::default(),
+        );
+        assert_eq!(held.get("github").map(|v| v.as_str()), Some("gh"));
+        assert_eq!(held.get("notion").map(|v| v.as_str()), Some("nt"));
+
+        // Removing a binding drops its held value.
+        runtime
+            .set_credential_bindings(
+                "rebind",
+                policy(&["notion=NOTION_TOKEN@api.notion.com"]),
+                Default::default(),
+            )
+            .unwrap();
+        let held = crate::credentials::retain_and_supply_values(
+            "rebind",
+            &["github", "notion"],
+            Default::default(),
+        );
+        assert!(!held.contains_key("github"));
+        crate::credentials::forget_values("rebind");
+    }
+
+    #[test]
     fn saved_execution_cannot_be_started_or_accessed_as_a_fresh_machine() {
         let db = test_db();
         let runtime = EmbeddedRuntime::with_db(db.clone());
@@ -1896,6 +2524,54 @@ mod tests {
             )
             .unwrap();
         assert_eq!(options.workdir.as_deref(), Some("/tmp"));
+    }
+
+    // A machine made to run as a user runs its commands as that user, as an
+    // exec through the CLI does, unless the caller names another: a command
+    // through an SDK ran as root in a machine made with `user = "1000:1000"`.
+    #[test]
+    fn an_exec_runs_as_the_machines_user_unless_the_caller_names_one() {
+        let db = test_db();
+        let runtime = EmbeddedRuntime::with_db(db.clone());
+        runtime.create_machine(test_spec("as-user", true)).unwrap();
+        db.update_vm_durable("as-user", |r| {
+            r.image = Some("alpine:3.20".into());
+            r.user = Some("1000:1000".into());
+        })
+        .unwrap();
+        let as_machine = runtime
+            .with_machine_context("as-user", ExecOptions::default())
+            .unwrap();
+        assert_eq!(as_machine.user.as_deref(), Some("1000:1000"));
+        let as_caller = runtime
+            .with_machine_context(
+                "as-user",
+                ExecOptions {
+                    user: Some("0".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(as_caller.user.as_deref(), Some("0"), "the caller's wins");
+
+        // no user recorded: nothing is made up
+        db.update_vm_durable("as-user", |r| r.user = None).unwrap();
+        let none = runtime
+            .with_machine_context("as-user", ExecOptions::default())
+            .unwrap();
+        assert_eq!(none.user, None);
+
+        // a bare VM has no per-command user: its commands are not turned into
+        // ones it refuses
+        db.update_vm_durable("as-user", |r| {
+            r.image = None;
+            r.user = Some("1000:1000".into());
+        })
+        .unwrap();
+        let bare = runtime
+            .with_machine_context("as-user", ExecOptions::default())
+            .unwrap();
+        assert_eq!(bare.user, None);
     }
 
     #[test]
@@ -2019,7 +2695,7 @@ mod tests {
     #[test]
     fn reconnect_never_restarts_a_frozen_fork_base() {
         let db = test_db();
-        let mut record = test_spec("frozen-checkpoint", true).to_record();
+        let mut record = test_spec("frozen-checkpoint", true).to_record().unwrap();
         record.state = crate::config::RecordState::Frozen;
         db.insert_vm_if_not_exists("frozen-checkpoint", &record)
             .unwrap();
@@ -2055,7 +2731,7 @@ mod tests {
     #[test]
     fn a_clone_targets_its_golden_overlay() {
         let runtime = EmbeddedRuntime::with_db(test_db());
-        let mut record = test_spec("runtime-clone", true).to_record();
+        let mut record = test_spec("runtime-clone", true).to_record().unwrap();
         record.image = Some("example/image:latest".to_string());
         record.golden = Some("runtime-golden".to_string());
         runtime.db.insert_vm("runtime-clone", &record).unwrap();
@@ -2118,7 +2794,9 @@ mod tests {
     fn delete_already_stopped_staged_machine_does_not_reconnect() {
         let db = test_db();
         let runtime = EmbeddedRuntime::with_db(db.clone());
-        let mut record = test_spec("delete-stopped-staged", true).to_record();
+        let mut record = test_spec("delete-stopped-staged", true)
+            .to_record()
+            .unwrap();
         record.state = crate::config::RecordState::Stopped;
         record.staged_mounts = vec![(0, "/host/work".into(), "/work".into())];
         db.insert_vm("delete-stopped-staged", &record).unwrap();
@@ -2134,7 +2812,7 @@ mod tests {
         runtime
             .create_machine(test_spec("delete-parent", true))
             .unwrap();
-        let mut child = test_spec("delete-child", true).to_record();
+        let mut child = test_spec("delete-child", true).to_record().unwrap();
         child.golden = Some("delete-parent".to_string());
         db.insert_vm("delete-child", &child).unwrap();
 
@@ -2151,7 +2829,7 @@ mod tests {
         runtime
             .create_machine(test_spec("stop-parent", true))
             .unwrap();
-        let mut child = test_spec("stop-child", true).to_record();
+        let mut child = test_spec("stop-child", true).to_record().unwrap();
         child.golden = Some("stop-parent".to_string());
         db.insert_vm("stop-child", &child).unwrap();
 
@@ -2165,7 +2843,7 @@ mod tests {
     fn delete_machine_reaps_a_frozen_checkpoint_without_guest_shutdown() {
         let db = test_db();
         let runtime = EmbeddedRuntime::with_db(db.clone());
-        let mut record = test_spec("delete-frozen", true).to_record();
+        let mut record = test_spec("delete-frozen", true).to_record().unwrap();
         record.state = crate::config::RecordState::Frozen;
         db.insert_vm("delete-frozen", &record).unwrap();
 
@@ -2173,3 +2851,7 @@ mod tests {
         assert!(db.get_vm("delete-frozen").unwrap().is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_stop_tests.rs"]
+mod stop_tests;

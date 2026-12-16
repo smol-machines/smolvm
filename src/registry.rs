@@ -350,6 +350,193 @@ pub fn extract_registry(image: &str) -> String {
     DEFAULT_REGISTRY.to_string()
 }
 
+/// The bare host of a registry (`host`, `host:port`, `[v6]`, `[v6]:port`, or a
+/// bare IPv6 literal): no port, no brackets, no trailing dot, lowercase.
+fn bare_registry_host(registry: &str) -> String {
+    let bare = if let Some(rest) = registry.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if registry.matches(':').count() == 1 {
+        registry.split(':').next().unwrap_or(registry)
+    } else {
+        registry
+    };
+    bare.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// An IPv4 address in any form `inet_aton(3)` accepts, as the resolver used
+/// by a pull does: one to four parts, each decimal, `0x` hex or `0` octal, the
+/// last filling the bytes the others leave (`127.1`, `0x7f.0.0.1`,
+/// `2130706433`, `0177.0.0.1`).
+fn parse_ipv4_any_form(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let value = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() {
+                0
+            } else {
+                u64::from_str_radix(hex, 16).ok()?
+            }
+        } else if part.len() > 1 && part.starts_with('0') {
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u64>().ok()?
+        };
+        values.push(value);
+    }
+    let (last, head) = values.split_last()?;
+    if head.iter().any(|&v| v > 0xff) {
+        return None;
+    }
+    let last_bits = 8 * (4 - head.len() as u32);
+    if last_bits < 32 && *last >= 1 << last_bits || *last > u64::from(u32::MAX) {
+        return None;
+    }
+    let mut addr: u32 = 0;
+    for (i, &v) in head.iter().enumerate() {
+        addr |= (v as u32) << (24 - 8 * i as u32);
+    }
+    Some(std::net::Ipv4Addr::from(addr | *last as u32))
+}
+
+/// Whether a pull may not go to `ip`: loopback, this-network, private,
+/// link-local (cloud metadata), carrier-grade NAT, broadcast, multicast or
+/// reserved, and the IPv6 equivalents, with an IPv4 address carried in IPv6
+/// (mapped, compatible, NAT64) judged as that IPv4 address.
+pub fn private_registry_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 0
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (a == 100 && (b & 0xc0) == 64)
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return private_registry_ip(v4.into());
+            }
+            // IPv4-compatible (::a.b.c.d) and NAT64 (64:ff9b::/96) carry one too.
+            if s[..6] == [0; 6] || (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4]) {
+                let v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                );
+                return private_registry_ip(v4.into());
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (s[0] & 0xffc0) == 0xfec0 // site-local fec0::/10
+                || (s[0] & 0xfe00) == 0xfc00 // unique-local fc00::/7
+        }
+    }
+}
+
+/// Whether `registry` names a host a pull may not reach, judged from its
+/// spelling alone: `localhost`, or an IP literal in any form a resolver
+/// accepts that [`private_registry_ip`] refuses.
+pub fn private_registry_literal(registry: &str) -> bool {
+    let host = bare_registry_host(registry);
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .ok()
+        .or_else(|| parse_ipv4_any_form(&host).map(Into::into))
+        .is_some_and(private_registry_ip)
+}
+
+/// Why a pull may not go to `registry`, or `None` when it may: refused by its
+/// spelling ([`private_registry_literal`]) or because a name resolves to an
+/// address [`private_registry_ip`] refuses. A name that does not resolve is
+/// left to the pull, which fails on it like any other.
+pub async fn private_registry_host(registry: &str) -> Option<String> {
+    if private_registry_literal(registry) {
+        return Some(format!(
+            "registry host '{registry}' is a private or loopback address"
+        ));
+    }
+    let host = bare_registry_host(registry);
+    if host.parse::<std::net::IpAddr>().is_ok() || parse_ipv4_any_form(&host).is_some() {
+        return None;
+    }
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((host.as_str(), 443)),
+    )
+    .await;
+    if let Ok(Ok(addrs)) = lookup {
+        for addr in addrs {
+            if private_registry_ip(addr.ip()) {
+                return Some(format!(
+                    "registry host '{registry}' resolves to {}, a private or loopback address",
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Whether `registry` is one this server pulls from by its operator's own
+/// configuration: the smolmachines registry, the `[machines]` default, a
+/// registry listed under `[machines.registries]`, or a mirror one names. Such a
+/// registry may sit on a private network; a request may not name one that does.
+pub fn registry_is_operator_configured(config: &RegistryConfig, registry: &str) -> bool {
+    registry.eq_ignore_ascii_case(SMOLMACHINES_REGISTRY)
+        || config
+            .defaults
+            .registry
+            .as_deref()
+            .is_some_and(|default| default.eq_ignore_ascii_case(registry))
+        || config
+            .registries
+            .keys()
+            .any(|listed| listed.eq_ignore_ascii_case(registry))
+        || config
+            .registries
+            .values()
+            .filter_map(|entry| entry.mirror.as_deref())
+            .any(|mirror| mirror.eq_ignore_ascii_case(registry))
+}
+
+/// Refuse a pull a request (or a checkpoint file) asked for when it would go
+/// to a private or loopback host, unless the operator configured that
+/// registry. `image` is a full reference; its registry is what is judged.
+pub async fn refuse_private_registry_pull(
+    config: &RegistryConfig,
+    image: &str,
+) -> std::result::Result<(), String> {
+    if crate::data::image_source::is_local_ref(image) {
+        return Ok(());
+    }
+    let registry = extract_registry(image);
+    if registry_is_operator_configured(config, &registry) {
+        return Ok(());
+    }
+    match private_registry_host(&registry).await {
+        Some(why) => Err(format!(
+            "{why}; requests may only pull from public registries or one listed under [machines]"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Hosts to add to a hostname egress allow-list so a scoped machine can still
 /// PULL this image in-guest on first boot.
 ///
@@ -372,6 +559,20 @@ pub fn registry_pull_hosts(image: &str) -> Vec<String> {
         host if host.ends_with("smolmachines.com") => vec!["smolmachines.com".to_string()],
         host => vec![host.to_string()],
     }
+}
+
+/// Whether a hostname allow list lets the guest pull `image` itself: it names
+/// every apex the pull talks to ([`registry_pull_hosts`]), either the apex or
+/// its subdomains, since registries answer from sub-hosts.
+pub fn hosts_cover_pull(image: &str, hosts: &[String]) -> bool {
+    use smolvm_protocol::host_pattern::matches;
+    registry_pull_hosts(image).iter().all(|apex| {
+        let apex = apex.split(':').next().unwrap_or(apex);
+        let sub_host = format!("pull.{apex}");
+        hosts
+            .iter()
+            .any(|entry| matches(apex, entry) || matches(&sub_host, entry))
+    })
 }
 
 /// Rewrite an image reference to use a different registry.
@@ -448,6 +649,26 @@ pub struct Reference {
     pub digest: Option<String>,
 }
 
+/// An OCI distribution tag: `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`.
+fn is_valid_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// A registry host as it may appear in a reference: a name or address, an
+/// optional port, and the brackets of an IPv6 literal.
+fn is_valid_registry_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']')
+        })
+}
+
 impl Reference {
     /// Parse a reference string.
     ///
@@ -494,6 +715,11 @@ impl Reference {
                 let tag = &input[abs_colon + 1..];
                 if tag.is_empty() {
                     return Err(err("empty tag"));
+                }
+                // The tag is formatted into the manifest URL, where `..` and
+                // `\` would steer the request to another repository.
+                if !is_valid_tag(tag) {
+                    return Err(err("invalid tag (disallowed characters)"));
                 }
                 (path, Some(tag.to_string()), None)
             } else {
@@ -571,6 +797,11 @@ impl Reference {
 
         if name.is_empty() {
             return Err(err("empty name"));
+        }
+        // The registry becomes the URL's authority; nothing in it may end the
+        // authority and start a path or query of its own.
+        if !is_valid_registry_host(&registry) {
+            return Err(err("invalid registry host (disallowed characters)"));
         }
 
         // Reject empty path components (e.g. ghcr.io/org//machine from a double slash).
@@ -677,7 +908,139 @@ fn validate_digest(raw_input: &str, digest: &str) -> std::result::Result<(), Ref
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn every_spelling_of_a_private_registry_host_is_refused() {
+        for host in [
+            "127.0.0.1:10081",
+            "127.1:10081",
+            "0x7f.0.0.1:10081",
+            "2130706433:10081",
+            "127.0.0.1.:10081",
+            "0177.0.0.1",
+            "localhost:5000",
+            "LOCALHOST",
+            "registry.localhost:5000",
+            "0.0.0.0",
+            "169.254.169.254",
+            "10.0.0.5:5000",
+            "172.17.0.2:8080",
+            "192.168.1.10",
+            "100.64.0.1",
+            "255.255.255.255",
+            "[::1]:5000",
+            "::1",
+            "[::ffff:127.0.0.1]:5000",
+            "[::ffff:7f00:1]",
+            "[64:ff9b::a9fe:a9fe]",
+            "[fe80::1]",
+            "[fc00::1]:443",
+        ] {
+            assert!(private_registry_literal(host), "{host} should be refused");
+        }
+        for host in [
+            "registry-1.docker.io",
+            "registry.smolmachines.com",
+            "ghcr.io",
+            "127.example.com",
+            "0x7f.example.com",
+            "8.8.8.8",
+            "203.0.113.7:5000",
+            "[2606:4700::1111]",
+        ] {
+            assert!(!private_registry_literal(host), "{host} should be allowed");
+        }
+    }
+
+    #[test]
+    fn ipv4_is_read_in_every_form_a_resolver_reads() {
+        let lo = Some(std::net::Ipv4Addr::new(127, 0, 0, 1));
+        for form in [
+            "127.0.0.1",
+            "127.1",
+            "127.0.1",
+            "2130706433",
+            "0x7f.0.0.1",
+            "0x7f000001",
+            "0177.0.0.1",
+        ] {
+            assert_eq!(parse_ipv4_any_form(form), lo, "{form}");
+        }
+        for bad in [
+            "",
+            "1..2",
+            "256.1.1.1",
+            "1.2.3.4.5",
+            "1.2.3.256",
+            "4294967296",
+            "08.1.1.1",
+            "a.b.c.d",
+        ] {
+            assert_eq!(parse_ipv4_any_form(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_requested_pull_from_a_private_host_is_refused_unless_configured() {
+        let mut config = RegistryConfig::default();
+        for image in [
+            "127.0.0.1:10081/a/b:latest",
+            "127.1:10081/a/b:latest",
+            "2130706433:10081/a/b:latest",
+            "[::ffff:127.0.0.1]:5000/a:v1",
+            "169.254.169.254/latest:v1",
+            "100.64.0.1:5000/a:v1",
+        ] {
+            assert!(
+                refuse_private_registry_pull(&config, image).await.is_err(),
+                "{image}"
+            );
+        }
+        for image in [
+            "8.8.8.8/app:v1",
+            "203.0.113.7:5000/app:v1",
+            "local:0123456789abcdef",
+        ] {
+            refuse_private_registry_pull(&config, image).await.unwrap();
+        }
+        // An operator's own registry may be private.
+        config
+            .registries
+            .insert("10.0.0.5:5000".into(), Default::default());
+        refuse_private_registry_pull(&config, "10.0.0.5:5000/team/app:v1")
+            .await
+            .unwrap();
+        assert!(
+            refuse_private_registry_pull(&config, "10.0.0.6:5000/team/app:v1")
+                .await
+                .is_err()
+        );
+    }
     use super::*;
+
+    #[test]
+    fn a_hostname_list_covers_a_pull_only_when_it_names_every_registry_host() {
+        let list = |hosts: &[&str]| hosts.iter().map(|h| h.to_string()).collect::<Vec<_>>();
+        assert!(!hosts_cover_pull(
+            "ghcr.io/acme/app:1",
+            &list(&["api.example.com"])
+        ));
+        assert!(!hosts_cover_pull("ghcr.io/acme/app:1", &list(&["ghcr.io"])));
+        assert!(hosts_cover_pull(
+            "ghcr.io/acme/app:1",
+            &list(&["ghcr.io", "githubusercontent.com"])
+        ));
+        assert!(!hosts_cover_pull("alpine", &list(&["docker.io"])));
+        assert!(hosts_cover_pull(
+            "alpine",
+            &list(&["docker.io", "docker.com"])
+        ));
+        assert!(hosts_cover_pull(
+            "registry.vendor.example/tool:1",
+            &list(&["registry.vendor.example"])
+        ));
+        assert!(!hosts_cover_pull("registry.vendor.example/tool:1", &[]));
+    }
 
     #[test]
     fn expired_credential_warning_fires_only_when_past() {
@@ -1199,6 +1562,35 @@ mirror = "ghcr-mirror.example.com"
             "unexpected reason: {}",
             err.reason
         );
+    }
+
+    #[test]
+    fn a_tag_or_registry_that_could_reshape_the_url_is_refused() {
+        for reference in [
+            r"registry.example/victim/private:..\..\attacker\x",
+            "registry.example/app:..",
+            "registry.example/app:.",
+            "registry.example/app:latest?x=1",
+            "registry.example/app:latest#",
+            "registry.example/app:%2e%2e",
+            "registry.example/app:-v1",
+            r"127.0.0.1:8080\admin\x?q=/repo:tag",
+        ] {
+            assert!(Reference::parse(reference).is_err(), "{reference} accepted");
+        }
+        let long = format!("registry.example/app:{}", "a".repeat(129));
+        assert!(Reference::parse(&long).is_err());
+        for reference in [
+            "python:3.12-slim_x",
+            "localhost:5000/app:dev",
+            "[::1]:5000/app:v1",
+            "my_registry.internal:8443/team/app:v1",
+            "ghcr.io/org/team/machine:latest",
+        ] {
+            assert!(Reference::parse(reference).is_ok(), "{reference} refused");
+        }
+        let longest = format!("registry.example/app:{}", "a".repeat(128));
+        assert!(Reference::parse(&longest).is_ok());
     }
 
     #[test]

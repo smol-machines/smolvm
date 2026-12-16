@@ -194,10 +194,14 @@ pub struct Keep {
 impl Keep {
     /// What the machines in `db` need from `store`.
     pub fn from_db(db: &crate::db::SmolvmDb, store: &Path) -> crate::Result<Self> {
-        Ok(Self::from_records(
-            db.list_vms()?.into_iter().map(|(_, record)| record),
-            store,
-        ))
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut keep =
+            Self::from_records(db.list_vms()?.into_iter().map(|(_, record)| record), store);
+        // A lazily restored machine reads its disks from its checkpoint until
+        // they are complete.
+        #[cfg(unix)]
+        keep.dirs.extend(crate::lazy_disk::kept_checkpoints(store));
+        Ok(keep)
     }
 
     fn from_records(
@@ -541,6 +545,10 @@ fn scan(store: &Path, keep: &Keep) -> io::Result<(Vec<Entry>, Vec<String>)> {
                 .map(str::to_string)
         });
         let path = item.path();
+        // A time past now is not a use: an imported checkpoint.json keeps the
+        // time its file's tar header gave it, which the file's author chose,
+        // and a future one would count as used on every run.
+        let now = SystemTime::now();
         let last_used = [
             modified(&path.join("checkpoint.json")),
             modified(&path),
@@ -548,6 +556,7 @@ fn scan(store: &Path, keep: &Keep) -> io::Result<(Vec<Entry>, Vec<String>)> {
         ]
         .into_iter()
         .flatten()
+        .filter(|time| *time <= now)
         .max()
         .unwrap_or(SystemTime::UNIX_EPOCH);
         entries.push(Entry {
@@ -871,6 +880,26 @@ mod tests {
     }
 
     #[test]
+    fn a_future_checkpoint_time_does_not_count_as_use() {
+        let store = tempfile::tempdir().unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let dir = published_dir(store.path()).join(format!("{id}.checkpoint"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("checkpoint.json");
+        std::fs::write(&index, b"{}").unwrap();
+        let future = SystemTime::now() + Duration::from_secs(100 * 365 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&index)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        let (entries, _) = scan(store.path(), &Keep::default()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].last_used <= SystemTime::now());
+    }
+
+    #[test]
     fn age_expires_only_unkept_idle_checkpoints() {
         let now = SystemTime::now();
         let policy = Policy::default();
@@ -1010,6 +1039,9 @@ mod tests {
 
     #[test]
     fn forget_skips_pinned_and_kept_checkpoints_and_finishes_later() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let store = root.path();
         let (pinned, head, plain) = ("1".repeat(32), "2".repeat(32), "3".repeat(32));
@@ -1048,6 +1080,9 @@ mod tests {
 
     #[test]
     fn a_pin_taken_after_a_forget_sees_the_checkpoint_gone() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let store = root.path();
         let id = "4".repeat(32);
@@ -1108,6 +1143,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn forgetting_ancestors_reclaims_their_objects_and_the_head_still_restores() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         const MIB: usize = 1 << 20;
         let root = tempfile::tempdir().unwrap();
         let store = root.path().join("store");

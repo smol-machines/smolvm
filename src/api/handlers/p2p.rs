@@ -43,10 +43,30 @@ pub async fn serve_blob(Path(digest): Path<String>) -> Result<Response, ApiError
 /// hit streams the file from disk. The body is streamed (never buffered) because
 /// a `.smolmachine` layer can be hundreds of MB / multiple GB.
 async fn serve_blob_from(cache: &BlobCache, digest: &str) -> Result<Response, ApiError> {
+    serve_blob_limited(cache, digest, &PEER_DOWNLOADS).await
+}
+
+/// Peer blob downloads served at once. Each holds a file and a socket open
+/// for as long as the peer takes to read it, so a peer that opens downloads
+/// and never reads them would otherwise run serve out of file descriptors and
+/// take its whole API down; past this many it gets a retryable 503 instead.
+const MAX_PEER_DOWNLOADS: usize = 32;
+
+static PEER_DOWNLOADS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_PEER_DOWNLOADS);
+
+async fn serve_blob_limited(
+    cache: &BlobCache,
+    digest: &str,
+    slots: &'static tokio::sync::Semaphore,
+) -> Result<Response, ApiError> {
     // Reject a malformed / path-traversing digest before it is used to build any
     // cache path (mirrors the check `pull` runs before touching the cache).
     smolvm_registry::validate_digest(digest)
         .map_err(|e| ApiError::BadRequest(format!("invalid blob digest: {e}")))?;
+    let permit = slots.try_acquire().map_err(|_| {
+        ApiError::Unavailable("too many peer blob downloads in progress; retry".into())
+    })?;
 
     let Some(path) = cache.get(digest) else {
         return Err(ApiError::NotFound(format!("blob not cached: {digest}")));
@@ -61,7 +81,15 @@ async fn serve_blob_from(cache: &BlobCache, digest: &str) -> Result<Response, Ap
         .map(|m| m.len())
         .map_err(|e| ApiError::internal(format!("stat cached blob: {e}")))?;
 
-    let body = Body::from_stream(ReaderStream::new(file));
+    // The permit lives as long as the body: it is released when the peer has
+    // read the blob or the connection drops it.
+    let body = Body::from_stream(futures_util::StreamExt::map(ReaderStream::new(file), {
+        let _permit = permit;
+        move |chunk| {
+            let _ = &_permit;
+            chunk
+        }
+    }));
     Ok((
         StatusCode::OK,
         [
@@ -87,6 +115,30 @@ mod tests {
 
     fn digest_of(data: &[u8]) -> String {
         format!("sha256:{}", hex::encode(Sha256::digest(data)))
+    }
+
+    /// Past the cap a peer gets a 503 instead of another open file, and a
+    /// slot comes back once a served body is dropped.
+    #[tokio::test]
+    async fn peer_downloads_past_the_cap_get_a_503() {
+        static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let data = b"blob".to_vec();
+        let digest = digest_of(&data);
+        let (_tmp, cache) = temp_cache();
+        cache.put(&digest, &data).unwrap();
+
+        let held = serve_blob_limited(&cache, &digest, &ONE)
+            .await
+            .expect("first is served");
+        let refused = serve_blob_limited(&cache, &digest, &ONE).await;
+        assert!(
+            matches!(refused, Err(ApiError::Unavailable(_))),
+            "a second must wait its turn"
+        );
+        drop(held);
+        serve_blob_limited(&cache, &digest, &ONE)
+            .await
+            .expect("the slot is free once the first body is dropped");
     }
 
     #[tokio::test]

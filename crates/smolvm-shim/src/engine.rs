@@ -66,10 +66,45 @@ fn remove_sandbox_share_at(root: &Path, id: &str) -> std::io::Result<()> {
             "invalid sandbox id for share cleanup",
         ));
     }
+    // The share is a mount of its own (see `mount_share_nodev`); detach it
+    // so the tree under it can go.
+    let _ = nix::mount::umount2(
+        &root.join(id).join("podshare"),
+        nix::mount::MntFlags::MNT_DETACH,
+    );
     match std::fs::remove_dir_all(root.join(id)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
+}
+
+/// Make the pod share a `nodev,nosuid` mount of itself. The root shim copies
+/// image trees into it with `cp -a`, which recreates an image's device nodes
+/// and set-uid bits as they are; on this mount the host refuses to open such a
+/// node for any uid, the VMM's included, while the guest still sees the inode.
+fn mount_share_nodev(share_dir: &Path) -> Result<(), String> {
+    use nix::mount::{mount, umount2, MntFlags, MsFlags};
+    // A crashed shim may have left one behind; don't stack another on top.
+    let _ = umount2(share_dir, MntFlags::MNT_DETACH);
+    mount(
+        Some(share_dir),
+        share_dir,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .map_err(|e| format!("bind {}: {e}", share_dir.display()))?;
+    mount(
+        None::<&str>,
+        share_dir,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_NODEV | MsFlags::MS_NOSUID,
+        None::<&str>,
+    )
+    .map_err(|e| {
+        let _ = umount2(share_dir, MntFlags::MNT_DETACH);
+        format!("remount {} nodev,nosuid: {e}", share_dir.display())
+    })
 }
 
 pub(crate) fn remove_sandbox_share(id: &str) -> std::io::Result<()> {
@@ -83,9 +118,70 @@ const POD_SHARE_GUEST_PATH: &str = "/podshare";
 /// stay in lockstep with those constants.
 const POD_SHARE_GUEST_MOUNT: &str = "/run/smolvm/virtiofs/podshare";
 
-/// Default sandbox VM sizing until pod-overhead plumbing lands.
+/// Sandbox VM size for a pod that sets no limits, and the floor for one that
+/// does.
 const SANDBOX_CPUS: u8 = 2;
 const SANDBOX_MEMORY_MIB: u32 = 1024;
+
+/// The most CPUs the hypervisor gives one VM (`MAX_EFFECTIVE_CPUS` in the
+/// engine, which warns on stderr above it).
+const SANDBOX_MAX_CPUS: u8 = 16;
+
+/// Memory the guest kernel and the agent need on top of what the pod's
+/// containers are limited to, so a pod can use its whole limit.
+const SANDBOX_GUEST_OVERHEAD_MIB: u32 = 256;
+
+/// The pod's memory limit in bytes, summed over its containers by the kubelet
+/// and put on the sandbox spec by containerd. Absent or 0 when any container
+/// has no limit.
+const ANN_SANDBOX_MEMORY: &str = "io.kubernetes.cri.sandbox-memory";
+/// The pod's CPU limit as a CFS quota and period, in microseconds.
+const ANN_SANDBOX_CPU_QUOTA: &str = "io.kubernetes.cri.sandbox-cpu-quota";
+const ANN_SANDBOX_CPU_PERIOD: &str = "io.kubernetes.cri.sandbox-cpu-period";
+
+/// CPUs and memory (MiB) for the sandbox VM.
+///
+/// The VM is sized once, when the sandbox is created, and its containers run
+/// inside it: a pod limited to 8 GiB in a 1 GiB guest could never use more
+/// than the guest has. So the guest gets the pod's memory limit plus
+/// [`SANDBOX_GUEST_OVERHEAD_MIB`], and as many CPUs as the CPU limit rounds up
+/// to. The defaults are a floor, so a small pod is no smaller than before, and
+/// they apply unchanged to a pod without limits. The guest's memory is taken
+/// from the host only as it is touched, so a large limit costs nothing idle.
+fn sandbox_size(spec: Option<&serde_json::Value>) -> (u8, u32) {
+    let number = |key: &str| -> Option<i64> {
+        spec?
+            .get("annotations")?
+            .get(key)?
+            .as_str()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    let memory_mib = number(ANN_SANDBOX_MEMORY)
+        .filter(|bytes| *bytes > 0)
+        .map(|bytes| {
+            let mib = (bytes as u64).div_ceil(1024 * 1024);
+            u32::try_from(mib.saturating_add(u64::from(SANDBOX_GUEST_OVERHEAD_MIB)))
+                .unwrap_or(u32::MAX)
+        })
+        .map_or(SANDBOX_MEMORY_MIB, |mib| mib.max(SANDBOX_MEMORY_MIB));
+    let cpus = match (
+        number(ANN_SANDBOX_CPU_QUOTA).filter(|quota| *quota > 0),
+        number(ANN_SANDBOX_CPU_PERIOD).filter(|period| *period > 0),
+    ) {
+        (Some(quota), Some(period)) => {
+            let host = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+            let wanted = (quota as u64)
+                .div_ceil(period as u64)
+                .min(host)
+                .min(u64::from(SANDBOX_MAX_CPUS));
+            (wanted as u8).max(SANDBOX_CPUS)
+        }
+        _ => SANDBOX_CPUS,
+    };
+    (cpus, memory_mib)
+}
 
 /// Pod annotation opting the sandbox VM into a virtio-gpu device (Venus/Vulkan).
 ///
@@ -277,23 +373,210 @@ fn connect(socket: &Path) -> Result<AgentClient, String> {
     AgentClient::connect_with_retry(socket).map_err(|e| format!("connect to sandbox agent: {e}"))
 }
 
+/// The longest one Pod* control exchange may take once connected. The guest
+/// answers these, and the socket's own read timeout only bounds each wait for
+/// a byte: a guest that keeps sending `Progress` frames, or a byte at a time,
+/// would otherwise hold the request, and the blocking thread serving it,
+/// forever.
+const POD_REQUEST_DEADLINE: Duration = Duration::from_secs(120);
+
+/// Pod* control exchanges in flight at once to one sandbox. Each holds a
+/// blocking thread of the shim's runtime for up to [`POD_REQUEST_DEADLINE`];
+/// past this, a request fails at once instead of queuing another thread
+/// behind a guest that does not answer.
+const MAX_POD_REQUESTS_IN_FLIGHT: usize = 32;
+
 /// One-shot request/response on a fresh agent connection. All Pod* control
 /// requests (create/exec/signal/pids/delete) are single-frame exchanges, so a
 /// short-lived connection per request keeps them independent of the per-process
 /// streaming connections.
 fn pod_request(socket: &Path, req: &AgentRequest) -> Result<AgentResponse, String> {
+    pod_request_within(
+        socket,
+        req,
+        POD_REQUEST_DEADLINE,
+        MAX_POD_REQUESTS_IN_FLIGHT,
+    )
+}
+
+fn pod_request_within(
+    socket: &Path,
+    req: &AgentRequest,
+    deadline: Duration,
+    max_in_flight: usize,
+) -> Result<AgentResponse, String> {
+    let _in_flight = InFlight::enter(socket, max_in_flight).ok_or_else(|| {
+        format!(
+            "{}: the sandbox agent already has {max_in_flight} requests outstanding",
+            req.log_summary()
+        )
+    })?;
     let mut client = connect(socket)?;
+    let watch = deadlines().watch(
+        client
+            .clone_stream()
+            .map_err(|e| format!("clone agent connection: {e}"))?,
+        std::time::Instant::now() + deadline,
+    );
+    let late = |e: String| {
+        if watch.fired() {
+            format!(
+                "{}: the sandbox agent did not answer within {deadline:?}",
+                req.log_summary()
+            )
+        } else {
+            e
+        }
+    };
     client
         .send_raw(req)
-        .map_err(|e| format!("send {}: {e}", req.log_summary()))?;
+        .map_err(|e| late(format!("send {}: {e}", req.log_summary())))?;
     // Skip Progress-style frames; return the first terminal response.
     loop {
         match client
             .recv_raw()
-            .map_err(|e| format!("recv {}: {e}", req.log_summary()))?
+            .map_err(|e| late(format!("recv {}: {e}", req.log_summary())))?
         {
             AgentResponse::Progress { .. } => continue,
             resp => return Ok(resp),
+        }
+    }
+}
+
+/// Counts the requests in flight to each sandbox socket.
+struct InFlight {
+    socket: PathBuf,
+}
+
+fn in_flight() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static IN_FLIGHT: std::sync::OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+        std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(Default::default)
+}
+
+impl InFlight {
+    fn enter(socket: &Path, max: usize) -> Option<Self> {
+        let mut counts = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(socket.to_path_buf()).or_insert(0);
+        if *count >= max {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            socket: socket.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut counts = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.socket) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.socket);
+            }
+        }
+    }
+}
+
+/// One thread that shuts each watched connection once its deadline passes,
+/// so a blocked read on it returns. One thread for every request, rather than
+/// a timer thread per request.
+struct Deadlines {
+    watched: Mutex<Vec<Watched>>,
+    changed: std::sync::Condvar,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+struct Watched {
+    id: u64,
+    at: std::time::Instant,
+    stream: smolvm::platform::uds::UdsStream,
+    fired: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A connection under watch; dropping it stops the watch.
+struct Watch {
+    id: u64,
+    fired: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Watch {
+    /// Whether the deadline passed and the connection was shut.
+    fn fired(&self) -> bool {
+        self.fired.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        deadlines()
+            .watched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|w| w.id != self.id);
+    }
+}
+
+fn deadlines() -> &'static Deadlines {
+    static DEADLINES: std::sync::OnceLock<&'static Deadlines> = std::sync::OnceLock::new();
+    DEADLINES.get_or_init(|| {
+        let deadlines: &'static Deadlines = Box::leak(Box::new(Deadlines {
+            watched: Mutex::new(Vec::new()),
+            changed: std::sync::Condvar::new(),
+            next_id: std::sync::atomic::AtomicU64::new(0),
+        }));
+        let spawned = std::thread::Builder::new()
+            .name("pod-request-deadlines".into())
+            .spawn(move || deadlines.run());
+        if let Err(e) = spawned {
+            // Requests still get the socket's per-read timeout.
+            warn!("pod request deadlines unavailable: {e}");
+        }
+        deadlines
+    })
+}
+
+impl Deadlines {
+    fn watch(&self, stream: smolvm::platform::uds::UdsStream, at: std::time::Instant) -> Watch {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.watched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Watched {
+                id,
+                at,
+                stream,
+                fired: Arc::clone(&fired),
+            });
+        self.changed.notify_one();
+        Watch { id, fired }
+    }
+
+    fn run(&self) {
+        let mut watched = self.watched.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = std::time::Instant::now();
+            watched.retain(|w| {
+                if w.at > now {
+                    return true;
+                }
+                w.fired.store(true, Ordering::SeqCst);
+                let _ = w.stream.shutdown(std::net::Shutdown::Both);
+                false
+            });
+            let wait = watched
+                .iter()
+                .map(|w| w.at.saturating_duration_since(now))
+                .min()
+                .unwrap_or(Duration::from_secs(3600));
+            watched = self
+                .changed
+                .wait_timeout(watched, wait)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 }
@@ -661,6 +944,8 @@ impl PodBackend for EnginePodBackend {
                 .filter(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
                 .cloned();
             let gpu = sandbox_gpu_request(sandbox_spec.as_ref());
+            let (cpus, memory_mib) = sandbox_size(sandbox_spec.as_ref());
+            info!("sandbox {id_owned}: {cpus} CPUs, {memory_mib} MiB");
             if gpu.enabled {
                 info!(
                     "sandbox {id_owned}: GPU requested (vram_mib={})",
@@ -678,9 +963,15 @@ impl PodBackend for EnginePodBackend {
                 .join("podshare");
             std::fs::create_dir_all(&share_dir)
                 .map_err(|e| format!("mkdir {}: {e}", share_dir.display()))?;
+            mount_share_nodev(&share_dir)?;
 
             let rt = smolvm::embedded::runtime().map_err(|e| e.to_string())?;
-            let mount = HostMount::new(&share_dir, POD_SHARE_GUEST_PATH, false)
+            // Read-only: the agent only reads the share (each container runs on
+            // an overlay whose writes land on the VM's own disk), and the root
+            // shim keeps copying into this tree while the guest runs. A
+            // writable share would let the guest race those copies, through
+            // swapped symlinks, into host paths outside it.
+            let mount = HostMount::new(&share_dir, POD_SHARE_GUEST_PATH, true)
                 .map_err(|e| format!("pod share mount: {e}"))?;
             let spec = MachineSpec {
                 name: id_owned.clone(),
@@ -690,8 +981,8 @@ impl PodBackend for EnginePodBackend {
                 // own images through the CRI, not through the machine record.
                 image: None,
                 resources: VmResources {
-                    cpus: SANDBOX_CPUS,
-                    memory_mib: SANDBOX_MEMORY_MIB,
+                    cpus,
+                    memory_mib,
                     network: true,
                     // virtio-net (not TSI) gives the sandbox a real L2 NIC — the
                     // prerequisite for bridging it to a CNI tap in the pod netns
@@ -739,6 +1030,13 @@ impl PodBackend for EnginePodBackend {
                 .unwrap_or(1);
             let socket = smolvm::agent::vm_data_dir(&id_owned).join("agent.sock");
             mount_pod_share_in_guest(&socket)?;
+            // `kubectl port-forward` reaches the pod through its namespace's
+            // loopback. A node without nft and iptables runs the pod anyway.
+            if let Some(ns) = netns.as_deref() {
+                if let Err(e) = crate::portforward::start(ns, socket.clone()) {
+                    warn!("port-forward is unavailable for sandbox {id_owned}: {e}");
+                }
+            }
             // Pod net.* sysctls apply guest-wide (shared net namespace); the
             // ipc/uts ones ride on each container's spec (see materialize_bind_mounts).
             if let Some(serde_json::Value::Object(map)) = sysctls.as_ref() {
@@ -808,10 +1106,22 @@ impl PodBackend for EnginePodBackend {
             // their sources to the guest-visible path, so the agent can
             // materialize them into the container's writable overlay. Also inject
             // the pod hostname (which lives on the sandbox spec, not the container).
+            // The VMM reads the share as the sandbox's own uid when it drops
+            // privileges; its data dir (the socket's) is owned by that uid.
+            let owner = sandbox
+                .socket
+                .parent()
+                .and_then(|dir| std::fs::metadata(dir).ok())
+                .map(|meta| {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.uid(), meta.gid())
+                })
+                .filter(|(uid, _)| *uid != 0);
             let spec_json = materialize_bind_mounts(
                 &spec_json,
                 &sandbox.share_dir,
                 &id_owned,
+                owner,
                 sandbox.hostname.as_deref(),
                 sandbox.sysctls.as_ref(),
             )?;
@@ -1073,15 +1383,26 @@ impl PodBackend for EnginePodBackend {
         let sandbox = self.sandbox()?;
         let req = AgentRequest::PodStats { id: id.to_string() };
         tokio::task::spawn_blocking(move || {
-            let (cpu_ns, mem_bytes) = match pod_request(&sandbox.socket, &req)? {
+            let sample = match pod_request(&sandbox.socket, &req)? {
                 AgentResponse::Stats {
                     cpu_usage_ns,
                     memory_bytes,
-                } => (cpu_usage_ns, memory_bytes),
+                    processes,
+                    pids_limit,
+                    kernel_memory_bytes,
+                    oom_kills,
+                } => UsageSample {
+                    cpu_ns: cpu_usage_ns,
+                    memory_bytes,
+                    processes,
+                    pids_limit,
+                    kernel_memory_bytes,
+                    oom_kills,
+                },
                 AgentResponse::Error { message, .. } => return Err(format!("PodStats: {message}")),
                 other => return Err(format!("PodStats: unexpected agent response {other:?}")),
             };
-            Ok(Some(encode_cgroup_metrics(cpu_ns, mem_bytes)?))
+            Ok(Some(encode_cgroup_metrics(&sample)?))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -1101,6 +1422,7 @@ fn materialize_bind_mounts(
     spec_json: &str,
     share_dir: &Path,
     id: &str,
+    owner: Option<(u32, u32)>,
     sandbox_hostname: Option<&str>,
     sandbox_sysctls: Option<&serde_json::Value>,
 ) -> Result<String, String> {
@@ -1154,7 +1476,7 @@ fn materialize_bind_mounts(
         return Ok(serde_json::to_string(&spec).unwrap_or_else(|_| spec_json.to_string()));
     };
 
-    let mounts_dir = share_dir.join(id).join("mounts");
+    let mut mounts_dir: Option<MountsDir> = None;
     let mut n = 0usize;
     for m in mounts.iter_mut() {
         let mtype = m.get("type").and_then(|t| t.as_str()).unwrap_or_default();
@@ -1183,9 +1505,17 @@ fn materialize_bind_mounts(
             continue;
         }
 
-        std::fs::create_dir_all(&mounts_dir)
-            .map_err(|e| format!("mkdir {}: {e}", mounts_dir.display()))?;
-        let dst = mounts_dir.join(n.to_string());
+        if mounts_dir.is_none() {
+            mounts_dir = Some(MountsDir::prepare(share_dir, id, owner)?);
+        }
+        let mounts = mounts_dir.as_ref().expect("prepared above");
+        // The copy is made, and its owner and modes fixed, in a staging
+        // directory only root can enter, then renamed into `mounts/` whole:
+        // `mounts/` belongs to the sandbox's uid, whose VMM could otherwise
+        // plant a link where `cp`, `chown` or `chmod` is about to write and
+        // turn root's copy into a write anywhere on the host.
+        let staging = mounts.staging()?;
+        let dst = staging.path.join("copy");
         // `cp -aT` makes `dst` a copy of `source` (file or dir), preserving
         // modes/owners/symlinks; reflink keeps it cheap on the same fs.
         let status = std::process::Command::new("cp")
@@ -1197,16 +1527,45 @@ fn materialize_bind_mounts(
             return Err(format!("copy mount {source}: cp exited {status}"));
         }
 
-        // Make the copy world-readable/traversable so the guest agent can read it
-        // through the (uid-mapped) virtiofs share regardless of the source's
-        // original owner/mode — a CRI volume created root-only (e.g. mode 0700)
-        // is otherwise EACCES to the guest. Container-visible perms only widen
-        // read access on this ephemeral copy; write goes to the guest overlay.
-        let _ = std::process::Command::new("chmod")
-            .args(["-R", "a+rX"])
-            .arg(&dst)
-            .status();
+        // A VMM that dropped to the sandbox's uid reads the copy as that uid,
+        // so hand the copy to it. Secrets and ConfigMaps are often root-only
+        // (mode 0400 or 0700); widening them for everyone would let any local
+        // user read them here, where kubelet's own directory keeps them out.
+        if let Some((uid, gid)) = owner {
+            // -h: a link in the volume is re-owned itself, never its target.
+            let status = std::process::Command::new("chown")
+                .args(["-hR", &format!("{uid}:{gid}")])
+                .arg(&dst)
+                .status()
+                .map_err(|e| format!("spawn chown for mount {source}: {e}"))?;
+            if !status.success() {
+                return Err(format!("chown mount {source}: exited {status}"));
+            }
+            let status = std::process::Command::new("chmod")
+                .args(["-R", "u+rX"])
+                .arg(&dst)
+                .status()
+                .map_err(|e| format!("spawn chmod for mount {source}: {e}"))?;
+            if !status.success() {
+                return Err(format!("chmod mount {source}: exited {status}"));
+            }
+        }
+        mounts.install(&staging, &n.to_string())?;
 
+        // The copy flattens whatever the host had mounted below the source,
+        // so tell the guest where those mounts were: a read-only volume that
+        // is not recursive leaves a writable mount below it writable.
+        let submounts = std::fs::canonicalize(&source)
+            .ok()
+            .zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
+            .map(|(real, mountinfo)| submounts_below(&mountinfo, &real))
+            .unwrap_or_default();
+        if !submounts.is_empty() {
+            m[smolvm_protocol::POD_MOUNT_SUBMOUNTS_KEY] = submounts
+                .into_iter()
+                .map(|(path, read_only)| serde_json::json!({"path": path, "readOnly": read_only}))
+                .collect();
+        }
         m["source"] = serde_json::Value::String(format!("{POD_SHARE_GUEST_MOUNT}/{id}/mounts/{n}"));
         n += 1;
     }
@@ -1214,29 +1573,230 @@ fn materialize_bind_mounts(
     serde_json::to_string(&spec).map_err(|e| format!("reserialize spec: {e}"))
 }
 
+/// The directory a container's volume copies live in (`<share>/<id>/mounts`):
+/// readable only by the VMM that serves them (the sandbox's uid, or root when
+/// it keeps root). It is held open, reached from the share without following
+/// a link, and its owner and mode are set through that descriptor: the
+/// sandbox's VMM can write `<id>/` and could swap a name there for a link.
+struct MountsDir {
+    fd: std::os::fd::OwnedFd,
+}
+
+/// A staging directory beside the copies, private to root, held open.
+struct Staging {
+    fd: std::os::fd::OwnedFd,
+    name: std::ffi::CString,
+    /// The held directory itself (`/proc/<pid>/fd/N`), for `cp`, `chown` and
+    /// `chmod` to work in whatever is renamed around it meanwhile.
+    path: std::path::PathBuf,
+}
+
+impl MountsDir {
+    fn prepare(share_dir: &Path, id: &str, owner: Option<(u32, u32)>) -> Result<Self, String> {
+        use std::os::fd::AsRawFd;
+        std::fs::create_dir_all(share_dir)
+            .map_err(|e| format!("mkdir {}: {e}", share_dir.display()))?;
+        let share = std::fs::File::open(share_dir)
+            .map_err(|e| format!("open {}: {e}", share_dir.display()))?;
+        let share = std::os::fd::OwnedFd::from(share);
+        let container = open_or_make_dir(&share, id, 0o755)
+            .map_err(|e| format!("open {}/{id}: {e}", share_dir.display()))?;
+        let fd = open_or_make_dir(&container, "mounts", 0o700)
+            .map_err(|e| format!("open {}/{id}/mounts: {e}", share_dir.display()))?;
+        if let Some((uid, gid)) = owner {
+            // SAFETY: a live descriptor.
+            if unsafe { nix::libc::fchown(fd.as_raw_fd(), uid, gid) } != 0 {
+                return Err(format!("chown mounts: {}", std::io::Error::last_os_error()));
+            }
+        }
+        // SAFETY: a live descriptor.
+        if unsafe { nix::libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+            return Err(format!("chmod mounts: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Self { fd })
+    }
+
+    /// A new staging directory in `mounts/`, root's and mode 0700, so nobody
+    /// else can enter it while root fills it.
+    fn staging(&self) -> Result<Staging, String> {
+        use std::os::fd::AsRawFd;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!(
+            ".staging-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let c_name = std::ffi::CString::new(name.clone()).map_err(|e| e.to_string())?;
+        // SAFETY: a live directory descriptor and a NUL-terminated name.
+        if unsafe { nix::libc::mkdirat(self.fd.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
+            return Err(format!("mkdir {name}: {}", std::io::Error::last_os_error()));
+        }
+        let fd = open_dir_at(&self.fd, &c_name).map_err(|e| format!("open {name}: {e}"))?;
+        // whatever is at the name now, only root may enter it
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::File::from(fd.try_clone().map_err(|e| e.to_string())?)
+            .metadata()
+            .map_err(|e| e.to_string())?;
+        // SAFETY: geteuid has no preconditions.
+        if meta.uid() != unsafe { nix::libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err(format!("staging directory {name} is not private"));
+        }
+        // Named through this process's pid, not `self`: `cp`, `chown` and
+        // `chmod` resolve it in their own processes.
+        let path = std::path::PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            fd.as_raw_fd()
+        ));
+        Ok(Staging {
+            fd,
+            name: c_name,
+            path,
+        })
+    }
+
+    /// Move the finished copy out of `staging` to `name` in `mounts/`,
+    /// replacing whatever an earlier attempt left there, and drop the staging
+    /// directory.
+    fn install(&self, staging: &Staging, name: &str) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        let target = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+        let mounts = std::path::PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()));
+        match std::fs::symlink_metadata(mounts.join(name)) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(mounts.join(name)),
+            Ok(_) => std::fs::remove_file(mounts.join(name)),
+            Err(_) => Ok(()),
+        }
+        .map_err(|e| format!("remove old mount copy {name}: {e}"))?;
+        // SAFETY: live directory descriptors and NUL-terminated names.
+        let renamed = unsafe {
+            nix::libc::renameat(
+                staging.fd.as_raw_fd(),
+                c"copy".as_ptr(),
+                self.fd.as_raw_fd(),
+                target.as_ptr(),
+            )
+        };
+        let error = (renamed != 0).then(std::io::Error::last_os_error);
+        let _ = std::fs::remove_dir_all(&staging.path);
+        // SAFETY: a live directory descriptor and a NUL-terminated name.
+        unsafe {
+            nix::libc::unlinkat(
+                self.fd.as_raw_fd(),
+                staging.name.as_ptr(),
+                nix::libc::AT_REMOVEDIR,
+            )
+        };
+        match error {
+            Some(e) => Err(format!("install mount copy {name}: {e}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Open directory `name` in `dir` without following a link.
+fn open_dir_at(
+    dir: &std::os::fd::OwnedFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: a live directory descriptor and a NUL-terminated name.
+    let fd = unsafe {
+        nix::libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            nix::libc::O_RDONLY
+                | nix::libc::O_DIRECTORY
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a descriptor just returned, owned from here.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// Open directory `name` in `dir` without following a link, making it
+/// (mode `mode`) when missing.
+fn open_or_make_dir(
+    dir: &std::os::fd::OwnedFd,
+    name: &str,
+    mode: u32,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsRawFd;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let c_name = std::ffi::CString::new(name)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    match open_dir_at(dir, &c_name) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // SAFETY: a live directory descriptor and a NUL-terminated name.
+            if unsafe { nix::libc::mkdirat(dir.as_raw_fd(), c_name.as_ptr(), mode) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+            }
+            open_dir_at(dir, &c_name)
+        }
+        opened => opened,
+    }
+}
+
+/// A guest usage sample of one pod container.
+#[derive(Debug, Default)]
+struct UsageSample {
+    cpu_ns: u64,
+    memory_bytes: u64,
+    processes: u64,
+    pids_limit: u64,
+    kernel_memory_bytes: u64,
+    oom_kills: u64,
+}
+
 /// Build a cgroups v1 `Metrics` message (the format containerd's CRI decodes for
-/// `ContainerStats`) from a guest usage sample and serialize it. crun runs
-/// cgroup-less in the guest, so only CPU total and memory usage are populated —
-/// which is what the CRI cpu/memory stats surface.
-fn encode_cgroup_metrics(cpu_ns: u64, mem_bytes: u64) -> Result<Vec<u8>, String> {
+/// `ContainerStats` and for pod metrics) from a guest usage sample and serialize
+/// it. Every group containerd turns into a metric is present, because it leaves
+/// out the metrics of a missing group and the kubelet expects them all. CPU
+/// throttling and swap are zero: the guest gives a container no CPU quota (the
+/// VM's vCPU count holds the pod's limit) and its kernel has no swap.
+fn encode_cgroup_metrics(sample: &UsageSample) -> Result<Vec<u8>, String> {
     use containerd_shim_protos::cgroups::metrics::{
-        CPUStat, CPUUsage, MemoryEntry, MemoryStat, Metrics,
+        CPUStat, CPUUsage, MemoryEntry, MemoryOomControl, MemoryStat, Metrics, PidsStat, Throttle,
     };
     use containerd_shim_protos::protobuf::{Message, MessageField};
 
     let metrics = Metrics {
         cpu: MessageField::some(CPUStat {
             usage: MessageField::some(CPUUsage {
-                total: cpu_ns,
+                total: sample.cpu_ns,
                 ..Default::default()
             }),
+            throttling: MessageField::some(Throttle::default()),
             ..Default::default()
         }),
         memory: MessageField::some(MemoryStat {
             usage: MessageField::some(MemoryEntry {
-                usage: mem_bytes,
+                usage: sample.memory_bytes,
                 ..Default::default()
             }),
+            kernel: MessageField::some(MemoryEntry {
+                usage: sample.kernel_memory_bytes,
+                ..Default::default()
+            }),
+            swap: MessageField::some(MemoryEntry::default()),
+            ..Default::default()
+        }),
+        pids: MessageField::some(PidsStat {
+            current: sample.processes,
+            limit: sample.pids_limit,
+            ..Default::default()
+        }),
+        memory_oom_control: MessageField::some(MemoryOomControl {
+            oom_kill: sample.oom_kills,
             ..Default::default()
         }),
         ..Default::default()
@@ -1244,6 +1804,54 @@ fn encode_cgroup_metrics(cpu_ns: u64, mem_bytes: u64) -> Result<Vec<u8>, String>
     metrics
         .write_to_bytes()
         .map_err(|e| format!("encode cgroup metrics: {e}"))
+}
+
+/// The mounts below `source` in `mountinfo` (the text of
+/// `/proc/self/mountinfo`), outermost first: each one's path relative to
+/// `source` and whether it is read-only. A bind mount of `source` carries
+/// these along, and a read-only one that is not recursive leaves each as it is.
+fn submounts_below(mountinfo: &str, source: &Path) -> Vec<(String, bool)> {
+    let mut found: Vec<(String, bool)> = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let point = unescape_mountinfo(fields.nth(4)?);
+            let read_only = fields.next()?.split(',').any(|option| option == "ro");
+            let below = Path::new(&point).strip_prefix(source).ok()?;
+            let below = below.to_str().filter(|path| !path.is_empty())?;
+            Some((below.to_string(), read_only))
+        })
+        .collect();
+    // a later line for the same path is the mount on top, the one in effect
+    found.reverse();
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|(path, _)| seen.insert(path.clone()));
+    found.sort_by_key(|(path, _)| Path::new(path).components().count());
+    found
+}
+
+/// A mountinfo path with its octal escapes (`\040` for a space) undone.
+fn unescape_mountinfo(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let code = (bytes[i] == b'\\')
+            .then(|| field.get(i + 1..i + 4))
+            .flatten()
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        match code {
+            Some(byte) => {
+                out.push(byte);
+                i += 4;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ======================= mock/engine runtime switch =========================
@@ -1355,11 +1963,276 @@ impl PodBackend for ShimBackend {
 }
 
 #[cfg(test)]
+mod pod_request_tests {
+    //! A hostile guest agent answering the shim's Pod* requests, served on a
+    //! real Unix socket and driven through the real `pod_request` path.
+    use super::*;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Instant;
+
+    #[derive(Clone, Copy)]
+    enum Agent {
+        /// Reads the request and never answers.
+        Silent,
+        /// Sends a `Progress` frame every 20 ms, forever.
+        ProgressForever,
+        /// Sends a frame header, then one body byte every 20 ms.
+        Drip,
+        /// Answers properly, after one `Progress` frame.
+        Honest,
+    }
+
+    fn frame(response: &AgentResponse) -> Vec<u8> {
+        smolvm_protocol::encode_message(response).unwrap()
+    }
+
+    fn serve(mut stream: UnixStream, agent: Agent) {
+        let mut header = [0u8; 4];
+        if stream.read_exact(&mut header).is_err() {
+            return;
+        }
+        let mut body = vec![0u8; u32::from_be_bytes(header) as usize];
+        if stream.read_exact(&mut body).is_err() {
+            return;
+        }
+        let progress = frame(&AgentResponse::Progress {
+            message: "working".into(),
+            percent: None,
+            layer: None,
+        });
+        let tick = || std::thread::sleep(Duration::from_millis(20));
+        match agent {
+            Agent::Silent => {
+                // Hold the connection until the shim shuts it.
+                let _ = stream.read(&mut [0u8; 1]);
+            }
+            Agent::ProgressForever => {
+                while stream.write_all(&progress).is_ok() {
+                    tick();
+                }
+            }
+            Agent::Drip => {
+                let pids = frame(&AgentResponse::Pids { pids: vec![1] });
+                let _ = stream.write_all(&(1_000_000u32).to_be_bytes());
+                for byte in pids[4..].iter().cycle() {
+                    if stream.write_all(&[*byte]).is_err() {
+                        return;
+                    }
+                    tick();
+                }
+            }
+            Agent::Honest => {
+                let _ = stream.write_all(&progress);
+                let _ = stream.write_all(&frame(&AgentResponse::Pids { pids: vec![7] }));
+            }
+        }
+    }
+
+    fn agent(agent: Agent) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || serve(stream, agent));
+            }
+        });
+        (dir, socket)
+    }
+
+    fn pids() -> AgentRequest {
+        AgentRequest::PodPids { id: "c".into() }
+    }
+
+    #[test]
+    fn a_guest_that_never_finishes_answering_is_cut_off_at_the_deadline() {
+        for kind in [Agent::Silent, Agent::ProgressForever, Agent::Drip] {
+            let (_dir, socket) = agent(kind);
+            let started = Instant::now();
+            let error = pod_request_within(&socket, &pids(), Duration::from_millis(300), 8)
+                .expect_err("a stalled agent must not answer");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "returned after {elapsed:?}"
+            );
+            assert!(error.contains("did not answer within"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_honest_agent_is_still_answered() {
+        let (_dir, socket) = agent(Agent::Honest);
+        match pod_request_within(&socket, &pids(), Duration::from_secs(10), 8).unwrap() {
+            AgentResponse::Pids { pids } => assert_eq!(pids, [7]),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn requests_past_the_in_flight_limit_fail_at_once() {
+        let (_dir, socket) = agent(Agent::Silent);
+        let stalled: Vec<_> = (0..2)
+            .map(|_| {
+                let socket = socket.clone();
+                std::thread::spawn(move || {
+                    pod_request_within(&socket, &pids(), Duration::from_millis(800), 2)
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        let error = pod_request_within(&socket, &pids(), Duration::from_millis(800), 2)
+            .expect_err("over the limit");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(error.contains("requests outstanding"), "{error}");
+        for request in stalled {
+            assert!(request.join().unwrap().is_err());
+        }
+        // The slots come back once the stalled requests end.
+        assert_eq!(
+            in_flight()
+                .lock()
+                .unwrap()
+                .get(&socket)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "needs root to mount"]
+    fn share_mount_refuses_device_nodes_and_is_reaped_with_the_share() {
+        let root = tempfile::TempDir::new().unwrap();
+        let share = root.path().join("sandbox").join("podshare");
+        std::fs::create_dir_all(&share).unwrap();
+        mount_share_nodev(&share).unwrap();
+        let node = share.join("null");
+        nix::sys::stat::mknod(
+            &node,
+            nix::sys::stat::SFlag::S_IFCHR,
+            nix::sys::stat::Mode::from_bits_truncate(0o666),
+            nix::sys::stat::makedev(1, 3),
+        )
+        .unwrap();
+        let error = std::fs::File::open(&node).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(nix::errno::Errno::EACCES as i32));
+        std::fs::write(share.join("file"), b"served").unwrap();
+        assert_eq!(std::fs::read(share.join("file")).unwrap(), b"served");
+        remove_sandbox_share_at(root.path(), "sandbox").unwrap();
+        assert!(!root.path().join("sandbox").exists());
+    }
+
     fn spec_with(annotations: serde_json::Value) -> serde_json::Value {
         serde_json::json!({ "annotations": annotations })
+    }
+
+    // A Secret volume kubelet keeps root-only must not become readable to
+    // every local user once copied into the pod share.
+    /// Links the sandbox's VMM leaves in the share are never written,
+    /// chowned or chmodded through: not at `mounts/`, not at a copy's name.
+    #[test]
+    fn volume_copies_never_go_through_a_link_in_the_share() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("volume");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("data"), b"volume").unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"host").unwrap();
+        let spec = serde_json::json!({
+            "mounts": [{
+                "destination": "/data",
+                "type": "bind",
+                "source": source.to_str().unwrap(),
+                "options": ["rbind"],
+            }],
+        })
+        .to_string();
+        let me = std::fs::metadata(root.path()).unwrap();
+        let owner = (me.uid(), me.gid());
+
+        // `mounts` itself a link: refused, nothing written where it points
+        let share = root.path().join("share-a");
+        std::fs::create_dir_all(share.join("ctr")).unwrap();
+        std::os::unix::fs::symlink(&outside, share.join("ctr/mounts")).unwrap();
+        assert!(materialize_bind_mounts(&spec, &share, "ctr", Some(owner), None, None).is_err());
+        let mut names: Vec<_> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["keep"]);
+
+        // a copy's name planted as a link: replaced, never followed
+        let share = root.path().join("share-b");
+        std::fs::create_dir_all(share.join("ctr/mounts")).unwrap();
+        std::os::unix::fs::symlink(&outside, share.join("ctr/mounts/0")).unwrap();
+        materialize_bind_mounts(&spec, &share, "ctr", Some(owner), None, None).unwrap();
+        assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"host");
+        assert!(!outside.join("data").exists());
+        let copy = share.join("ctr/mounts/0");
+        assert!(std::fs::symlink_metadata(&copy).unwrap().is_dir());
+        assert_eq!(std::fs::read(copy.join("data")).unwrap(), b"volume");
+        let left: Vec<_> = std::fs::read_dir(share.join("ctr/mounts"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["0"], "no staging directory left behind");
+    }
+
+    #[test]
+    fn volume_copies_stay_private_to_the_vmm() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let root = tempfile::tempdir().unwrap();
+        let secret = root.path().join("secret");
+        std::fs::create_dir(&secret).unwrap();
+        std::fs::write(secret.join("token"), b"hunter2").unwrap();
+        std::fs::set_permissions(secret.join("token"), std::fs::Permissions::from_mode(0o400))
+            .unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spec = serde_json::json!({
+            "mounts": [{
+                "destination": "/var/run/secrets/app",
+                "type": "bind",
+                "source": secret.to_str().unwrap(),
+                "options": ["rbind", "ro"],
+            }],
+        })
+        .to_string();
+
+        // The VMM keeps root: nothing is widened.
+        let share = root.path().join("share-root");
+        materialize_bind_mounts(&spec, &share, "ctr", None, None, None).unwrap();
+        let mounts = share.join("ctr/mounts");
+        assert_eq!(mode(&mounts), 0o700);
+        assert_eq!(mode(&mounts.join("0")), 0o700);
+        assert_eq!(mode(&mounts.join("0/token")), 0o400);
+
+        // The VMM drops to the sandbox's uid: the copy is that uid's alone.
+        let me = std::fs::metadata(root.path()).unwrap();
+        let owner = (me.uid(), me.gid());
+        let share = root.path().join("share-dropped");
+        let rewritten =
+            materialize_bind_mounts(&spec, &share, "ctr", Some(owner), None, None).unwrap();
+        let mounts = share.join("ctr/mounts");
+        for path in [mounts.clone(), mounts.join("0"), mounts.join("0/token")] {
+            let meta = std::fs::metadata(&path).unwrap();
+            assert_eq!((meta.uid(), meta.gid()), owner, "{}", path.display());
+            assert_eq!(mode(&path) & 0o077, 0, "{} is private", path.display());
+        }
+        assert!(
+            rewritten.contains("\"ro\""),
+            "mount options pass through: {rewritten}"
+        );
     }
 
     #[test]
@@ -1377,6 +2250,65 @@ mod tests {
         assert!(live.exists());
         assert!(remove_sandbox_share_at(root.path(), "../live-pod").is_err());
         assert!(live.exists());
+    }
+
+    #[test]
+    fn a_pod_without_limits_gets_the_default_sandbox() {
+        let default = (SANDBOX_CPUS, SANDBOX_MEMORY_MIB);
+        assert_eq!(sandbox_size(None), default);
+        assert_eq!(
+            sandbox_size(Some(&spec_with(serde_json::json!({})))),
+            default
+        );
+        // containerd writes 0 when a container in the pod has no limit.
+        assert_eq!(
+            sandbox_size(Some(&spec_with(serde_json::json!({
+                ANN_SANDBOX_MEMORY: "0",
+                ANN_SANDBOX_CPU_QUOTA: "0",
+                ANN_SANDBOX_CPU_PERIOD: "100000",
+            })))),
+            default
+        );
+        assert_eq!(
+            sandbox_size(Some(&spec_with(serde_json::json!({
+                ANN_SANDBOX_MEMORY: "lots",
+                ANN_SANDBOX_CPU_QUOTA: "-1",
+                ANN_SANDBOX_CPU_PERIOD: "100000",
+            })))),
+            default
+        );
+    }
+
+    #[test]
+    fn the_sandbox_holds_the_pods_memory_and_cpu_limits() {
+        // 4 GiB and 3.5 CPUs: the guest has the limit plus its own overhead,
+        // and the CPU limit rounded up (when the host has that many).
+        let (cpus, memory_mib) = sandbox_size(Some(&spec_with(serde_json::json!({
+            ANN_SANDBOX_MEMORY: (4u64 << 30).to_string(),
+            ANN_SANDBOX_CPU_QUOTA: "350000",
+            ANN_SANDBOX_CPU_PERIOD: "100000",
+        }))));
+        assert_eq!(memory_mib, 4096 + SANDBOX_GUEST_OVERHEAD_MIB);
+        let host = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(
+            usize::from(cpus),
+            4.min(host).max(usize::from(SANDBOX_CPUS))
+        );
+    }
+
+    #[test]
+    fn a_small_pod_is_no_smaller_than_the_default_and_a_huge_one_is_capped() {
+        let (cpus, memory_mib) = sandbox_size(Some(&spec_with(serde_json::json!({
+            ANN_SANDBOX_MEMORY: (64u64 << 20).to_string(),
+            ANN_SANDBOX_CPU_QUOTA: "10000",
+            ANN_SANDBOX_CPU_PERIOD: "100000",
+        }))));
+        assert_eq!((cpus, memory_mib), (SANDBOX_CPUS, SANDBOX_MEMORY_MIB));
+        let (cpus, _) = sandbox_size(Some(&spec_with(serde_json::json!({
+            ANN_SANDBOX_CPU_QUOTA: "100000000",
+            ANN_SANDBOX_CPU_PERIOD: "100000",
+        }))));
+        assert!(cpus <= SANDBOX_MAX_CPUS);
     }
 
     #[test]
@@ -1456,5 +2388,51 @@ mod tests {
             ))),
             GpuRequest::default()
         );
+    }
+    #[test]
+    fn the_mounts_below_a_volume_are_found_outermost_first_with_their_own_setting() {
+        let mountinfo = "\
+36 25 0:31 / / rw,relatime shared:1 - ext4 /dev/root rw
+90 36 0:50 / /vol rw,relatime shared:40 - ext4 /dev/sdb rw
+91 90 0:51 / /vol/a/deep ro,nosuid shared:41 - tmpfs tmpfs rw
+92 90 0:52 / /vol/with\\040space rw,relatime - tmpfs tmpfs rw
+93 90 0:53 / /vol/a rw - tmpfs tmpfs rw
+94 36 0:54 / /volume2 rw - tmpfs tmpfs rw
+95 90 0:55 / /vol/twice ro - tmpfs tmpfs rw
+96 95 0:56 / /vol/twice rw - tmpfs tmpfs rw
+";
+        assert_eq!(
+            submounts_below(mountinfo, Path::new("/vol")),
+            [
+                ("twice".to_string(), false),
+                ("a".to_string(), false),
+                ("with space".to_string(), false),
+                ("a/deep".to_string(), true),
+            ]
+        );
+        assert!(submounts_below(mountinfo, Path::new("/volume2")).is_empty());
+    }
+
+    #[test]
+    fn a_containers_metrics_carry_every_group_the_runtime_reports() {
+        use containerd_shim_protos::cgroups::metrics::Metrics;
+        use containerd_shim_protos::protobuf::Message;
+        let bytes = encode_cgroup_metrics(&UsageSample {
+            cpu_ns: 5,
+            memory_bytes: 4096,
+            processes: 3,
+            pids_limit: 64,
+            kernel_memory_bytes: 8192,
+            oom_kills: 1,
+        })
+        .unwrap();
+        let metrics = Metrics::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(metrics.cpu.usage.total, 5);
+        assert!(metrics.cpu.throttling.is_some());
+        assert_eq!(metrics.memory.usage.usage, 4096);
+        assert_eq!(metrics.memory.kernel.usage, 8192);
+        assert!(metrics.memory.swap.is_some());
+        assert_eq!((metrics.pids.current, metrics.pids.limit), (3, 64));
+        assert_eq!(metrics.memory_oom_control.oom_kill, 1);
     }
 }

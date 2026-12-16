@@ -42,17 +42,19 @@ use crate::api::state::{
     ReservationGuard,
 };
 use crate::api::types::{
-    ApiErrorResponse, CreateMachineRequest, CredentialValuesRequest, DeleteQuery, DeleteResponse,
-    EgressEventsResponse, ExportRequest, ExportResponse, ForkReleaseRequest, ForkRequest,
-    ListMachinesResponse, MachineInfo, MountInfo, MountSpec, PortSpec, ResizeMachineRequest,
-    ResourceSpec, SetCpuLimitRequest, SetPortsRequest, StartMachineQuery, UpdateEgressRequest,
+    ApiErrorResponse, CreateMachineRequest, CredentialBindingsRequest, CredentialBindingsResponse,
+    CredentialValuesRequest, DeleteQuery, DeleteResponse, EgressEventsResponse, ExportRequest,
+    ExportResponse, ForkBatchRequest, ForkBatchResponse, ForkReleaseRequest, ForkRequest,
+    ListMachinesResponse, MachineInfo, MachineMetricsResponse, MachineNetwork, MachinePressure,
+    MountInfo, MountSpec, PortSpec, PressureReading, ResizeMachineRequest, ResourceSpec,
+    SetCpuLimitRequest, SetExtraCaRootsRequest, SetMachineEnvRequest, SetPortsRequest,
+    StartMachineQuery, UpdateEgressRequest, UpdateMachineLabelsRequest,
 };
-use crate::config::{RecordState, RestartConfig, VmRecord};
+use crate::config::{RecordState, VmRecord};
 use crate::data::disk::{Overlay, Storage};
 use crate::data::validate_vm_name;
 use crate::process::{
-    is_alive, is_our_process_strict, process_start_time, stop_vm_process, VM_SIGKILL_TIMEOUT,
-    VM_SIGTERM_TIMEOUT,
+    is_alive, is_our_process_strict, process_start_time, VM_SIGKILL_TIMEOUT, VM_SIGTERM_TIMEOUT,
 };
 use crate::storage::{expand_disk, DEFAULT_OVERLAY_SIZE_GIB, DEFAULT_STORAGE_SIZE_GIB};
 use crate::util::generate_machine_name;
@@ -65,7 +67,20 @@ use crate::Error as SmolvmError;
 /// lives in `agent::state_probe`.
 use crate::agent::state_probe::resolve_state as resolve_machine_state;
 
-/// Convert VmRecord to MachineInfo (pure mapping, no I/O).
+/// [`record_to_info`] off the async reactor. Resolving a running machine's
+/// state pings its guest agent, which a slow or silent guest can make last a
+/// whole probe; on a reactor thread that stalled every other request with it.
+async fn machine_info(name: &str, record: &VmRecord) -> Result<MachineInfo, ApiError> {
+    let name = name.to_string();
+    let record = record.clone();
+    tokio::task::spawn_blocking(move || record_to_info(&name, &record))
+        .await
+        .map_err(|error| ApiError::internal(format!("machine info task failed: {error}")))
+}
+
+/// Convert VmRecord to MachineInfo. Resolving the state of a machine recorded
+/// as running pings its agent, so call it through [`machine_info`] from async
+/// code.
 fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
     let actual_state = resolve_machine_state(name, record);
     // Clear stale PID when the process is not actually running, so clients
@@ -83,6 +98,7 @@ fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
         crate::process::process_memory_stats_cached(pid, stats.map(|s| s.rss_bytes))
     });
     MachineInfo {
+        workload_error: None,
         disk_chain_depth: None,
         runtime: pid.and_then(crate::agent::live_resize::RuntimeIdentity::observe),
         name: name.to_string(),
@@ -127,8 +143,8 @@ fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
             .cache_disk
             .as_ref()
             .map(crate::api::state::cache_disk_spec),
-        branchable: record.forkable_on_start(),
-        forkable: record.forkable_on_start(),
+        branchable: crate::agent::branchable_now(record, &actual_state),
+        forkable: crate::agent::branchable_now(record, &actual_state),
         parent_machine: record.golden.clone(),
         cuda_branch_pool_size: record.cuda_fork_pool_size,
         cuda_fork_pool_size: record.cuda_fork_pool_size,
@@ -145,6 +161,7 @@ fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
         // Set on the running VMM only, so a stopped machine has none.
         cpu_limit_millicpus: crate::agent::cpu_limit::read_active_cpu_limit(name, pid),
         egress_flows: crate::agent::read_egress_flows(name, actual_state == RecordState::Running),
+        pressure: crate::agent::read_guest_pressure(name, actual_state == RecordState::Running),
         // Per-launch identity: stale once the process is gone, so only
         // reported while it runs.
         mediation_machine_id: pid
@@ -174,6 +191,7 @@ fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
         // measured from the data dir regardless of whether the VMM is running.
         disk_used_mb: crate::agent::disk_used_mb(name),
         created_at: record.created_at,
+        labels: record.labels.clone(),
     }
 }
 
@@ -330,6 +348,16 @@ fn lock_checkpoint_cache_namespace(dir: &std::path::Path) -> std::io::Result<std
         .open(dir.join(CHECKPOINT_CACHE_LOCK))?;
     lock.lock()?;
     Ok(lock)
+}
+
+/// Run `f` while no checkpoint artifact is being verified: adding or removing
+/// a link moves an inode's ctime under a verifier.
+#[cfg(unix)]
+pub(crate) fn with_checkpoint_links_locked<R>(f: impl FnOnce() -> R) -> R {
+    let _lock = checkpoint_cache_dir()
+        .ok()
+        .and_then(|dir| lock_checkpoint_cache_namespace(&dir).ok());
+    f()
 }
 
 // Readers may verify concurrently, but cache aliases must not change ctime
@@ -697,7 +725,7 @@ impl ReceiveHasher {
 fn checkpoint_transfer_root() -> Result<std::path::PathBuf, ApiError> {
     let root = std::env::var_os("SMOLVM_PACK_STAGING")
         .map(std::path::PathBuf::from)
-        .or_else(|| dirs::cache_dir().map(|cache| cache.join("smolvm")))
+        .or_else(|| smolvm_paths::cache_dir().map(|cache| cache.join("smolvm")))
         .unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&root)
         .map_err(|error| ApiError::internal(format!("create checkpoint staging root: {error}")))?;
@@ -733,7 +761,10 @@ impl Drop for CheckpointTransfer {
             };
             #[cfg(target_os = "linux")]
             crate::artifact_cache::release_checkpoint_artifact_alias(&artifact);
-            #[cfg(not(target_os = "linux"))]
+            // An import still streaming from the upload keeps it for a restart.
+            #[cfg(unix)]
+            crate::checkpoint_delta::keep_import_source(&artifact);
+            #[cfg(not(unix))]
             let _ = &artifact;
             drop(directory);
         };
@@ -1013,6 +1044,17 @@ pub struct CaptureCheckpointQuery {
 /// Capture a live checkpoint of a running machine and stream it back as a
 /// `.checkpoint` file, keeping a node-local copy when the caller
 /// supplies a cache key.
+#[utoipa::path(
+    post,
+    path = "/api/v1/machines/{name}/checkpoint",
+    tag = "Machines",
+    params(("name" = String, Path, description = "Machine name")),
+    responses(
+        (status = 200, description = "The checkpoint artifact, or JSON naming where it was uploaded or held", content_type = "application/octet-stream"),
+        (status = 404, description = "Machine not found", body = ApiErrorResponse),
+        (status = 409, description = "Machine is not running", body = ApiErrorResponse)
+    )
+)]
 pub async fn capture_portable_checkpoint(
     State(state): State<Arc<ApiState>>,
     Path(name): Path<String>,
@@ -1090,6 +1132,13 @@ pub async fn capture_portable_checkpoint(
     })
     .await?;
     let (result, retention, incremental) = result.map_err(checkpoint_capture_error)?;
+    if incremental.is_some() {
+        // The incremental export is published unsynced so this request can
+        // answer once it is written; sync it in the background, through a
+        // descriptor that covers the cache and upload links made below.
+        crate::checkpoint_durability::begin(&artifact)
+            .map_err(|error| ApiError::internal(format!("sync checkpoint artifact: {error}")))?;
+    }
     let incremental_headers: Vec<(&'static str, String)> = match &incremental {
         Some(capture) => vec![
             (
@@ -1347,6 +1396,22 @@ pub async fn upload_held_checkpoint(
         }
         cached
     };
+    // An artifact this process did not publish may be one held from before a
+    // crash, written but never synced: verify it is whole before its bytes
+    // become the checkpoint other hosts restore.
+    if !crate::checkpoint_durability::written_here(&source) {
+        let verified = source.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::portable_checkpoint::verify_sidecar_pinned(&verified)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("verify held checkpoint: {error}")))?
+        .map_err(|error| {
+            ApiError::Conflict(format!(
+                "held checkpoint {key} failed verification: {error}"
+            ))
+        })?;
+    }
     let size = upload_checkpoint(&source, urls).await?;
     if source == held {
         let _ = std::fs::remove_file(&held);
@@ -1574,33 +1639,89 @@ async fn upload_checkpoint_file(
                 let file = file.clone();
                 let progress = progress.clone();
                 async move {
-                    let body = reqwest::Body::wrap_stream(checkpoint_part_stream(
-                        file, start, length, progress,
-                    ));
-                    let response = client
-                        .put(url)
-                        .header(header::CONTENT_TYPE, "application/octet-stream")
-                        .header(header::CONTENT_LENGTH, length)
-                        .body(body)
-                        .send()
-                        .await
-                        .map_err(|error| {
-                            ApiError::internal(format!(
-                                "upload checkpoint part {index} to object store: {}",
-                                error.without_url()
-                            ))
-                        })?;
-                    if !response.status().is_success() {
-                        return Err(ApiError::internal(format!(
-                            "object store refused checkpoint part {index}: {}",
-                            response.status()
-                        )));
-                    }
-                    Ok(())
+                    put_checkpoint_part(
+                        &client,
+                        url,
+                        file,
+                        (index, start, length),
+                        progress,
+                        PART_RETRY_BACKOFF,
+                    )
+                    .await
                 }
             });
     futures_util::future::try_join_all(uploads).await?;
     Ok(size)
+}
+
+/// Tries per checkpoint part. Each part is a whole PUT to its own pre-signed
+/// URL, so sending it again replaces the object and is safe to repeat. Object
+/// stores answer a small share of PUTs with 503 or 429 and expect the client
+/// to retry. Without retries, one refused part threw away minutes of upload
+/// work and failed the whole publish.
+const PART_UPLOAD_ATTEMPTS: u32 = 5;
+
+/// First wait before retrying a part; it doubles on each later try.
+const PART_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Whether the object store's answer to a part is worth sending again.
+fn retryable_part_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
+/// PUT one part of a checkpoint artifact, retrying transient failures.
+async fn put_checkpoint_part(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    file: Arc<std::fs::File>,
+    (index, start, length): (usize, u64, u64),
+    progress: crate::api::progress::Progress,
+    backoff: Duration,
+) -> Result<(), ApiError> {
+    let mut wait = backoff;
+    for attempt in 1..=PART_UPLOAD_ATTEMPTS {
+        let body = reqwest::Body::wrap_stream(checkpoint_part_stream(
+            file.clone(),
+            start,
+            length,
+            progress.clone(),
+        ));
+        let failure = match client
+            .put(url.clone())
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, length)
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) if retryable_part_status(response.status()) => format!(
+                "object store refused checkpoint part {index}: {}",
+                response.status()
+            ),
+            Ok(response) => {
+                return Err(ApiError::internal(format!(
+                    "object store refused checkpoint part {index}: {}",
+                    response.status()
+                )))
+            }
+            Err(error) => format!(
+                "upload checkpoint part {index} to object store: {}",
+                error.without_url()
+            ),
+        };
+        if attempt == PART_UPLOAD_ATTEMPTS {
+            return Err(ApiError::internal(format!(
+                "{failure} (after {attempt} attempts)"
+            )));
+        }
+        tracing::warn!(part = index, attempt, error = %failure, "retrying checkpoint part upload");
+        tokio::time::sleep(wait).await;
+        wait *= 2;
+    }
+    unreachable!("the last attempt returns")
 }
 
 /// Create a machine by streaming a `.checkpoint` into this node.
@@ -1629,25 +1750,19 @@ pub struct RestoreCheckpointQuery {
     /// checkpoint of a machine with one: the base it was captured over, which
     /// this node fetches from `sourceUrl` when it does not have it yet.
     pub cache_disk: Option<String>,
-}
-
-fn checkpoint_host_ports(
-    captured: &[PortSpec],
-    requested: &[PortSpec],
-) -> Result<Vec<PortSpec>, ApiError> {
-    if requested.is_empty() {
-        return Ok(captured.to_vec());
-    }
-    let mut old_guests: Vec<_> = captured.iter().map(|port| port.guest).collect();
-    let mut new_guests: Vec<_> = requested.iter().map(|port| port.guest).collect();
-    old_guests.sort_unstable();
-    new_guests.sort_unstable();
-    if old_guests != new_guests {
-        return Err(ApiError::BadRequest(
-            "checkpoint port overrides must preserve the captured guest ports".into(),
-        ));
-    }
-    Ok(requested.to_vec())
+    /// JSON `allowedCidrs` of a create request. Like the other egress fields,
+    /// it replaces the checkpoint's own as `create` with `from` does; one left
+    /// out keeps the captured value, so `[]` here and in `allowed_hosts`
+    /// denies all egress.
+    pub allowed_cidrs: Option<String>,
+    /// JSON `allowedHosts` of a create request.
+    pub allowed_hosts: Option<String>,
+    /// JSON `egressRules` of a create request.
+    pub egress_rules: Option<String>,
+    /// The namespace the machine's volumes are in, as `volumeNamespace` of a
+    /// create request: a checkpoint that names volumes outside it is refused,
+    /// and a host that requires namespaces refuses one given without it.
+    pub volume_namespace: Option<String>,
 }
 
 /// Object-store hosts a checkpoint may be fetched from.
@@ -1686,7 +1801,126 @@ fn checked_checkpoint_source(raw: &str) -> Result<reqwest::Url, ApiError> {
 
 #[cfg(test)]
 mod checkpoint_upload_tests {
-    use super::{checked_upload_urls, checkpoint_part_stream, upload_part_ranges};
+    use super::{
+        checked_upload_urls, checkpoint_part_stream, put_checkpoint_part, upload_part_ranges,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Serve PUTs on loopback, answering the first `refusals` with `status` and
+    /// later ones with 200 after checking the body. Returns the URL and a
+    /// count of requests seen.
+    async fn flaky_store(
+        refusals: usize,
+        status: u16,
+        expect: Vec<u8>,
+    ) -> (reqwest::Url, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let expect = expect.clone();
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 65536];
+                let head_end = loop {
+                    let read = sock.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..read]);
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                while raw.len() - head_end < expect.len() {
+                    let read = sock.read(&mut buf).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..read]);
+                }
+                assert_eq!(
+                    &raw[head_end..],
+                    &expect[..],
+                    "attempt {n} sent the whole part"
+                );
+                let code = if n < refusals { status } else { 200 };
+                let reply =
+                    format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{addr}/part").parse().unwrap(), seen)
+    }
+
+    fn part_file(content: &[u8]) -> (tempfile::TempDir, Arc<std::fs::File>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        std::fs::write(&path, content).unwrap();
+        let file = Arc::new(std::fs::File::open(&path).unwrap());
+        (dir, file)
+    }
+
+    #[tokio::test]
+    async fn a_part_the_store_refuses_once_is_sent_again() {
+        let content: Vec<u8> = (0..300_000_u32).map(|i| (i % 253) as u8).collect();
+        let (_dir, file) = part_file(&content);
+        let (url, seen) = flaky_store(2, 503, content[1000..201_000].to_vec()).await;
+        put_checkpoint_part(
+            &reqwest::Client::new(),
+            url,
+            file,
+            (14, 1000, 200_000),
+            crate::api::progress::Progress::default(),
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_part_the_store_rejects_outright_is_not_retried() {
+        let content = vec![7_u8; 1000];
+        let (_dir, file) = part_file(&content);
+        let (url, seen) = flaky_store(usize::MAX, 403, content.clone()).await;
+        let error = put_checkpoint_part(
+            &reqwest::Client::new(),
+            url,
+            file,
+            (0, 0, 1000),
+            crate::api::progress::Progress::default(),
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:?}").contains("403"), "{error:?}");
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_part_the_store_keeps_refusing_fails_after_the_last_attempt() {
+        let content = vec![9_u8; 1000];
+        let (_dir, file) = part_file(&content);
+        let (url, seen) = flaky_store(usize::MAX, 503, content.clone()).await;
+        let error = put_checkpoint_part(
+            &reqwest::Client::new(),
+            url,
+            file,
+            (3, 0, 1000),
+            crate::api::progress::Progress::default(),
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("after 5 attempts"),
+            "{error:?}"
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 5);
+    }
 
     /// Parts read at once from one descriptor reassemble the file exactly, even
     /// after its name is gone, as when a resume consumes a paused checkpoint.
@@ -2108,13 +2342,63 @@ mod checkpoint_source_tests {
     }
 }
 
-/// Import a live checkpoint, optionally rebinding its host-side published ports.
+/// The create request a restore runs, built from its query before the
+/// checkpoint arrives so a malformed field is refused first; the caller sets
+/// `from` once the checkpoint is staged.
+fn restore_create_request(
+    name: &str,
+    options: &RestoreCheckpointQuery,
+    registry_token: Option<String>,
+) -> Result<CreateMachineRequest, ApiError> {
+    fn field<T: serde::de::DeserializeOwned>(
+        raw: &Option<String>,
+        what: &str,
+    ) -> Result<Option<T>, ApiError> {
+        raw.as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| ApiError::BadRequest(format!("invalid restore {what}: {error}")))
+    }
+    let ports: Vec<PortSpec> = field(&options.ports, "ports")?.unwrap_or_default();
+    let cache_disk: Option<serde_json::Value> = field(&options.cache_disk, "cache disk")?;
+    let allowed_cidrs: Option<Vec<String>> = field(&options.allowed_cidrs, "allowed cidrs")?;
+    let allowed_hosts: Option<Vec<String>> = field(&options.allowed_hosts, "allowed hosts")?;
+    let egress_rules: Vec<smolvm_protocol::EgressRule> =
+        field(&options.egress_rules, "egress rules")?.unwrap_or_default();
+    serde_json::from_value(serde_json::json!({
+        "name": name,
+        "ports": ports,
+        "registryIdentityToken": registry_token,
+        "cacheDisk": cache_disk,
+        "allowedCidrs": allowed_cidrs,
+        "allowedHosts": allowed_hosts,
+        "egressRules": egress_rules,
+        "volumeNamespace": options.volume_namespace,
+    }))
+    .map_err(|error| ApiError::internal(format!("build checkpoint restore request: {error}")))
+}
+
+/// Import a live checkpoint, optionally rebinding its host-side published ports
+/// and replacing its egress policy.
+#[utoipa::path(
+    put,
+    path = "/api/v1/machines/{name}/checkpoint",
+    tag = "Machines",
+    params(("name" = String, Path, description = "Name of the machine the checkpoint becomes")),
+    request_body(content = Vec<u8>, content_type = "application/octet-stream", description = "The checkpoint artifact"),
+    responses(
+        (status = 200, description = "Machine restored from the checkpoint", body = MachineInfo),
+        (status = 400, description = "Invalid checkpoint or request", body = ApiErrorResponse),
+        (status = 409, description = "A machine of that name exists", body = ApiErrorResponse)
+    )
+)]
 pub async fn restore_portable_checkpoint(
     State(state): State<Arc<ApiState>>,
     Path(name): Path<String>,
     Query(options): Query<RestoreCheckpointQuery>,
     request: axum::extract::Request,
 ) -> Result<Response<Body>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     validate_vm_name(&name, "machine name").map_err(ApiError::BadRequest)?;
     // Pull credential for the pack a checkpoint's layers come from, sent as a
     // header so it stays out of URLs and request logs.
@@ -2123,19 +2407,7 @@ pub async fn restore_portable_checkpoint(
         .get("x-smolvm-registry-token")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let ports: Vec<PortSpec> = options
-        .ports
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|error| ApiError::BadRequest(format!("invalid restore ports: {error}")))?
-        .unwrap_or_default();
-    let cache_disk: Option<serde_json::Value> = options
-        .cache_disk
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|error| ApiError::BadRequest(format!("invalid restore cache disk: {error}")))?;
+    let mut create = restore_create_request(&name, &options, registry_token)?;
     // A cached artifact is hard-linked straight into a staging directory:
     // nothing is created or fetched, and the cache's own inode is untouched by
     // whatever the restore does with its copy. Overlapping restores of the same
@@ -2199,38 +2471,101 @@ pub async fn restore_portable_checkpoint(
                 .map_err(|error| {
                     ApiError::internal(format!("build checkpoint fetch client: {error}"))
                 })?;
-            let response = client.get(url).send().await.map_err(|error| {
-                ApiError::internal(format!(
-                    "fetch checkpoint from source url: {}",
-                    error.without_url()
-                ))
-            })?;
-            if !response.status().is_success() {
-                return Err(ApiError::BadRequest(format!(
-                    "checkpoint source url returned {}",
-                    response.status()
-                )));
-            }
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|error| {
-                    ApiError::internal(format!(
-                        "read checkpoint from source url: {}",
-                        error.without_url()
-                    ))
-                })?;
-                received = received.checked_add(chunk.len() as u64).ok_or_else(|| {
-                    ApiError::BadRequest("checkpoint upload size overflow".to_string())
-                })?;
-                if received > limit {
+            // One stream from object storage runs at about 100 MB/s, so a
+            // multi-GB checkpoint kept the restore waiting a minute or more
+            // before it began. A large one that answers ranged requests comes
+            // over parallel parts instead (the cache-base downloader, about
+            // 2 GB/s), then is read back once, in order, through the same
+            // hasher, so it is verified exactly as a streamed one is.
+            let plan = crate::api::cache_base_fetch::FetchPlan::default();
+            let ranged = crate::api::cache_base_fetch::ranged_size(&client, &url)
+                .await?
+                .filter(|total| *total >= plan.parallel_min_bytes);
+            if let Some(total) = ranged {
+                if total > limit {
                     return Err(ApiError::BadRequest(format!(
                         "checkpoint exceeds the configured {limit}-byte upload limit"
                     )));
                 }
-                file.write_all(&chunk)
+                let parts = file
+                    .try_clone()
                     .await
-                    .map_err(|error| ApiError::internal(format!("write checkpoint: {error}")))?;
-                hasher.update(chunk).await;
+                    .map_err(|error| {
+                        ApiError::internal(format!("open checkpoint upload: {error}"))
+                    })?
+                    .into_std()
+                    .await;
+                crate::api::cache_base_fetch::fetch_parts_into(
+                    &client,
+                    &url,
+                    Arc::new(parts),
+                    total,
+                    plan,
+                    "checkpoint",
+                    false,
+                )
+                .await?;
+                let mut written = tokio::fs::File::open(&artifact).await.map_err(|error| {
+                    ApiError::internal(format!("read checkpoint back: {error}"))
+                })?;
+                let mut buffer = vec![0_u8; 8 << 20];
+                loop {
+                    let count = written.read(&mut buffer).await.map_err(|error| {
+                        ApiError::internal(format!("read checkpoint back: {error}"))
+                    })?;
+                    if count == 0 {
+                        break;
+                    }
+                    received = received.checked_add(count as u64).ok_or_else(|| {
+                        ApiError::BadRequest("checkpoint upload size overflow".to_string())
+                    })?;
+                    hasher
+                        .update(axum::body::Bytes::copy_from_slice(&buffer[..count]))
+                        .await;
+                }
+                if received != total {
+                    return Err(ApiError::internal(format!(
+                        "checkpoint read back {received} of {total} bytes"
+                    )));
+                }
+            }
+            let response = match ranged {
+                Some(_) => None,
+                None => Some(client.get(url).send().await.map_err(|error| {
+                    ApiError::internal(format!(
+                        "fetch checkpoint from source url: {}",
+                        error.without_url()
+                    ))
+                })?),
+            };
+            if let Some(response) = response {
+                if !response.status().is_success() {
+                    return Err(ApiError::BadRequest(format!(
+                        "checkpoint source url returned {}",
+                        response.status()
+                    )));
+                }
+                let mut stream = response.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|error| {
+                        ApiError::internal(format!(
+                            "read checkpoint from source url: {}",
+                            error.without_url()
+                        ))
+                    })?;
+                    received = received.checked_add(chunk.len() as u64).ok_or_else(|| {
+                        ApiError::BadRequest("checkpoint upload size overflow".to_string())
+                    })?;
+                    if received > limit {
+                        return Err(ApiError::BadRequest(format!(
+                            "checkpoint exceeds the configured {limit}-byte upload limit"
+                        )));
+                    }
+                    file.write_all(&chunk).await.map_err(|error| {
+                        ApiError::internal(format!("write checkpoint: {error}"))
+                    })?;
+                    hasher.update(chunk).await;
+                }
             }
         } else {
             let mut body = request.into_body().into_data_stream();
@@ -2288,6 +2623,9 @@ pub async fn restore_portable_checkpoint(
         None => verified,
     };
 
+    // The shared tree a chunked restore materialized, if any.
+    #[cfg(target_os = "linux")]
+    let mut chunked_tree: Option<std::path::PathBuf> = None;
     // A chunked checkpoint, complete or a delta, is imported into the node's
     // store and materialized once into the shared extraction its footer
     // names; creation then reuses that tree like any extracted checkpoint.
@@ -2295,6 +2633,12 @@ pub async fn restore_portable_checkpoint(
         let import_only = options.import_only.unwrap_or(false);
         let input = artifact.clone();
         let needs_verification = verified.is_none();
+        // The SHA-256 taken as the artifact was received or cached, so the
+        // restore tree's identity is recorded without reading it again.
+        let digest = verified
+            .as_ref()
+            .filter(|verified| verified.covers(&input))
+            .and_then(|verified| verified.digest_proof());
         let started = std::time::Instant::now();
         let prepared = tokio::task::spawn_blocking(move || -> crate::Result<Option<String>> {
             // Classic artifacts take the ordinary path, which verifies them.
@@ -2314,7 +2658,7 @@ pub async fn restore_portable_checkpoint(
                 return crate::checkpoint_delta::import(&input)
                     .map(|imported| imported.map(|imported| imported.id));
             }
-            crate::checkpoint_delta::prepare_restore(&input)
+            crate::checkpoint_delta::prepare_restore_with_digest(&input, digest)
                 .map(|tree| tree.map(|tree| tree.display().to_string()))
         })
         .await
@@ -2324,6 +2668,10 @@ pub async fn restore_portable_checkpoint(
             crate::portable_checkpoint::log_phase(&name, "api_restore_chunked_prepare", &mut {
                 started
             });
+        }
+        #[cfg(target_os = "linux")]
+        if !import_only {
+            chunked_tree = prepared.as_deref().map(std::path::PathBuf::from);
         }
         if import_only {
             let Some(id) = prepared else {
@@ -2362,26 +2710,35 @@ pub async fn restore_portable_checkpoint(
         .map(|input| input.path.clone())
         .unwrap_or(restore_path);
 
-    let request: CreateMachineRequest = serde_json::from_value(serde_json::json!({
-        "name": name,
-        "from": restore_path.to_string_lossy(),
-        "ports": ports,
-        "registryIdentityToken": registry_token,
-        "cacheDisk": cache_disk,
-    }))
-    .map_err(|error| ApiError::internal(format!("build checkpoint restore request: {error}")))?;
+    create.from = Some(restore_path.to_string_lossy().into_owned());
     // create_machine consumes and verifies the artifact before this TempDir is
     // dropped, installing owned checkpoint payloads and exact qcow chains.
     // The cache take verified this request's pinned artifact; hand that
     // verification over so creation does not read the payload a second time.
     // It only applies if the path creation uses still names that exact inode.
-    let result = create_machine_inner(State(state), Json(request), verified, cache_hit).await;
+    let result = create_machine_inner(State(state), Json(create), verified, cache_hit).await;
     #[cfg(target_os = "linux")]
     drop(prepared);
     // The restore no longer leases the checkpoint's shared extraction.
     #[cfg(target_os = "linux")]
     if result.is_ok() {
         crate::artifact_cache::trim_unleased_shared_packs_soon();
+    }
+    // A refused restore starts no RAM write-back for the tree it
+    // materialized, and a tree still marked unsynced is never trimmed: make
+    // the RAM durable (clearing the mark) so the cache limits apply to it.
+    #[cfg(target_os = "linux")]
+    if result.is_err() {
+        if let Some(tree) =
+            chunked_tree.filter(|tree| smolvm_pack::extract::memory_sync_pending(tree))
+        {
+            drop(tokio::task::spawn_blocking(move || {
+                if let Err(error) = smolvm_pack::extract::sync_extracted_memory(&tree) {
+                    tracing::warn!(%error, tree = %tree.display(), "checkpoint RAM write-back after a refused restore failed");
+                }
+                crate::artifact_cache::trim_unleased_shared_packs_soon();
+            }));
+        }
     }
     // A hit is already cached; re-linking it would only change the inode's
     // ctime under the restores still sharing it.
@@ -2402,7 +2759,7 @@ pub async fn restore_portable_checkpoint(
 /// Used by `start_machine` to register a machine in ApiState after boot
 /// or during registry repair. Centralizes the record→entry conversion
 /// so the two branches don't drift.
-fn machine_entry_from_record(record: &VmRecord, manager: AgentManager) -> MachineEntry {
+pub(crate) fn machine_entry_from_record(record: &VmRecord, manager: AgentManager) -> MachineEntry {
     let mounts = record.host_mounts().iter().map(MountSpec::from).collect();
     let ports = record.port_mappings().iter().map(PortSpec::from).collect();
     MachineEntry {
@@ -2442,30 +2799,60 @@ fn machine_entry_from_record(record: &VmRecord, manager: AgentManager) -> Machin
 /// VMM to start with the same disks.
 async fn reconcile_confirmed_stopped_machine(
     state: &Arc<ApiState>,
-    name: &str,
+    reviewed: &VmRecord,
     explicitly_stopped: bool,
 ) -> Result<VmRecord, ApiError> {
-    if let Ok(entry) = state.get_machine(name) {
-        entry.lock().manager.mark_stopped();
-    }
-
-    state
-        .update_vm(name, move |record| {
-            record.state = RecordState::Stopped;
-            record.pid = None;
-            record.pid_start_time = None;
+    let expected_process = (reviewed.pid, reviewed.pid_start_time);
+    let record = state
+        .update_vm_for_record(reviewed, move |record| {
+            // Recovery may already have cleared this process. A different live
+            // execution must never inherit this delayed stopped notification.
+            if record.pid.is_some() && (record.pid, record.pid_start_time) != expected_process {
+                return Err(SmolvmError::agent_conflict(
+                    "reconcile stopped machine",
+                    "machine process changed during this operation; retry with current state",
+                ));
+            }
+            record.mark_process_stopped();
             if explicitly_stopped {
-                // An explicit stop must suppress the restart supervisor even when
-                // the process had already exited before this request arrived.
                 record.restart.user_stopped = true;
             }
+            Ok(())
         })
-        .await?
-        .ok_or_else(|| {
-            ApiError::NotFound(format!(
-                "machine '{name}' disappeared from database while reconciling its stopped state"
-            ))
-        })
+        .await?;
+    // Only release cached launch ownership after the original row accepted the
+    // transition. A stale request must leave a replacement's registry untouched.
+    if let Ok(entry) = state.get_machine(&reviewed.name) {
+        entry.lock().manager.mark_stopped();
+    }
+    Ok(record)
+}
+
+/// The machine's recorded process, when it is this machine's and the kernel is
+/// holding it after SIGKILL.
+fn held_machine_process(
+    pid: Option<i32>,
+    pid_start_time: Option<u64>,
+) -> Option<crate::process::HeldProcess> {
+    let pid = pid?;
+    if !crate::process::is_our_process(pid, pid_start_time) {
+        return None;
+    }
+    crate::process::held_after_kill(pid)
+}
+
+/// Refuse an API start while the kernel still holds the machine's previous
+/// process, with the text the CLI and the embedded runtime use, and forget
+/// that process once it is gone.
+async fn refuse_start_while_held(state: &Arc<ApiState>, name: &str) -> Result<(), ApiError> {
+    let db = state.db().clone();
+    let machine = name.to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::agent::state_probe::refuse_start_while_held(&db, &machine)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("task error: {e}")))?
+    .map_err(|error| ApiError::Conflict(error.to_string()))
 }
 
 /// How long to wait for a SIGKILLed VM process to exit before a delete gives up.
@@ -2508,6 +2895,12 @@ fn shutdown_machine_process(
             sweep_machine_scope(name);
             return true;
         }
+        // A process already killed and held by the kernel has no guest left
+        // to acknowledge anything, and no later request can stop it either.
+        if let Some(held) = held_machine_process(pid, pid_start_time) {
+            tracing::warn!("machine '{name}' is stopped, but {}", held.explain());
+            return true;
+        }
         tracing::warn!(
             name,
             "guest shutdown was not acknowledged; preserving the live VM and its disks"
@@ -2533,7 +2926,15 @@ fn shutdown_machine_process(
                 Duration::ZERO
             };
             crate::vm_exit::mark_stop_requested(&crate::agent::vm_data_dir(name), pid);
-            let _ = stop_vm_process(pid, sigterm, VM_SIGKILL_TIMEOUT);
+            if let Ok(crate::process::VmStop::Held(held)) =
+                crate::process::stop_vm_process_bounded(pid, sigterm, VM_SIGKILL_TIMEOUT)
+            {
+                // The kernel will not let the process exit and it runs no
+                // more code. Report the machine stopped instead of failing
+                // every later stop and delete until the host reboots.
+                tracing::warn!("machine '{name}' is stopped, but {}", held.explain());
+                return true;
+            }
         } else {
             tracing::debug!(pid, name, "PID already dead");
         }
@@ -2543,6 +2944,10 @@ fn shutdown_machine_process(
         // killing the systemd transient scope — its cgroup owns every process the
         // VM spawned — then wait briefly for the SIGKILL to land. Only give up if
         // STILL alive.
+        if let Some(held) = held_machine_process(Some(pid), pid_start_time) {
+            tracing::warn!("machine '{name}' is stopped, but {}", held.explain());
+            return true;
+        }
         if is_alive(pid) {
             let _ = crate::systemd_scope::kill_scope(name);
             let deadline = std::time::Instant::now() + KILLED_VM_EXIT_TIMEOUT;
@@ -2595,12 +3000,11 @@ fn shutdown_machine_process(
 /// without becoming the recorded process, so only the scope reaches it; left
 /// alone it outlives the machine. An empty or missing scope is left as is.
 fn sweep_machine_scope(name: &str) {
-    let Some(left) = crate::systemd_scope::scope_process_count(name).filter(|&n| n > 0) else {
-        return;
-    };
-    tracing::warn!(%name, processes = left, "killing processes left in the machine's scope after its VM exited");
-    if let Err(error) = crate::systemd_scope::kill_scope(name) {
-        tracing::warn!(%name, %error, "could not sweep the machine's scope after teardown");
+    match crate::db::SmolvmDb::open() {
+        Ok(db) => crate::agent::sweep_machine_leftovers(name, &db, &vm_data_dir(name)),
+        Err(error) => {
+            tracing::warn!(%name, %error, "could not open the database to sweep the machine")
+        }
     }
 }
 
@@ -2640,6 +3044,7 @@ pub async fn create_machine(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<CreateMachineRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     create_machine_inner(State(state), Json(req), None, false).await
 }
 
@@ -2678,6 +3083,21 @@ async fn create_machine_to_end(
     verified: Option<crate::portable_checkpoint::VerifiedSidecar>,
     cached_checkpoint: bool,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    req.fold_cloud_shape().map_err(ApiError::BadRequest)?;
+    for (key, value) in &req.labels {
+        check_label_key(key)?;
+        if value.chars().count() > MAX_LABEL_VALUE_LEN {
+            return Err(ApiError::Unprocessable(format!(
+                "label {key:?} value too long (max {MAX_LABEL_VALUE_LEN} chars)"
+            )));
+        }
+    }
+    if req.labels.len() > MAX_LABELS {
+        return Err(ApiError::Unprocessable(format!(
+            "too many labels ({}, max {MAX_LABELS})",
+            req.labels.len()
+        )));
+    }
     // Refused before any image pull or disk work, so a server that has not opted
     // in never builds a nested machine.
     state.ensure_nested_virt_allowed(req.nested_virt)?;
@@ -2721,6 +3141,13 @@ async fn create_machine_to_end(
     // creating or registering the machine. This persists a stable local: ref.
     if let Some(image) = req.image.take() {
         req.image = Some(resolve_api_image(&state, image).await?);
+    }
+    // The image is pulled by this server (or by the guest, through it), so a
+    // request may not aim it at a private or loopback host. The check does not
+    // hang on whether the request carries a registry token: that field is the
+    // caller's to leave out.
+    if let Some(image) = req.image.as_deref() {
+        refuse_private_registry_pull(image).await?;
     }
 
     // Published ports need the inbound path that only virtio-net has. With an
@@ -2811,114 +3238,105 @@ async fn create_machine_to_end(
     // cap are needed.
     let name = req.name.clone().unwrap_or_else(generate_machine_name);
     validate_vm_name(&name, "machine name").map_err(ApiError::BadRequest)?;
-
-    // Split remote volumes (`s3://` sources) from host mounts,
-    // mirroring the CLI's -v handling, then validate the host mount paths.
-    let mut remote_volumes = Vec::new();
-    let mut host_mount_specs: Vec<crate::api::types::MountSpec> = Vec::new();
-    for m in &req.mounts {
-        if crate::remote_volume::is_remote_source(&m.source) {
-            remote_volumes.push(
-                crate::remote_volume::from_parts(&m.source, &m.target, m.readonly)
-                    .map_err(|e| ApiError::BadRequest(e.to_string()))?,
-            );
-        } else {
-            host_mount_specs.push(m.clone());
-        }
-    }
-    let host_mounts: Vec<HostMount> = host_mount_specs
-        .iter()
-        .map(|m| HostMount::try_from(m).map_err(|e| ApiError::BadRequest(e.to_string())))
-        .collect::<Result<_, _>>()?;
-    // Reject duplicate guest targets, matching the CLI (HostMount::parse) so an
-    // ambiguous same-target mount is a clean 400 rather than a silent shadow.
-    HostMount::ensure_unique_targets(&host_mounts)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    // Named volumes, each in the request's namespace. Decided before
+    // anything is made: a name that is no volume's, a namespace the host
+    // requires and was not given, or a host with no volume store, makes no
+    // machine.
+    let volumes = std::mem::take(&mut req.volumes);
+    let volume_namespace = req.volume_namespace.take();
+    let storage_volume = req.storage_volume.take();
+    let take_volumes = std::mem::take(&mut req.take_volumes);
+    #[cfg(not(unix))]
+    if !volumes.is_empty() || volume_namespace.is_some() || storage_volume.is_some() || take_volumes
     {
-        let mut seen = std::collections::HashSet::new();
-        for target in remote_volumes
-            .iter()
-            .map(|v| v.target.as_str())
-            .chain(host_mount_specs.iter().map(|m| m.target.as_str()))
-        {
-            if !seen.insert(target) {
-                return Err(ApiError::BadRequest(format!(
-                    "duplicate mount target: {target} is specified more than once"
-                )));
-            }
+        return Err(ApiError::BadRequest(
+            "named volumes need a Linux host".into(),
+        ));
+    }
+    #[cfg(unix)]
+    let volume_mounts = volumes
+        .into_iter()
+        .map(|volume| {
+            crate::mighty_volume::check_target(&volume.target)?;
+            let (stored, key) =
+                crate::mighty_volume::in_namespace(volume_namespace.as_deref(), &volume.name)?;
+            Ok(crate::mighty_volume::Mount {
+                volume: crate::mighty_volume::StorageVolume::new(
+                    &stored,
+                    Some(&crate::mighty_volume::default_daemon_dir()),
+                    volume.size_gb,
+                )?
+                .with_attach_flags(key.as_deref(), None, None)?,
+                target: volume.target,
+                read_only: volume.read_only,
+            })
+        })
+        .collect::<crate::Result<Vec<_>>>()
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    // A machine on a storage volume keeps its workload's filesystem under a
+    // name that is the same whatever the machine is called.
+    #[cfg(unix)]
+    let disk_overlay_owner = storage_volume
+        .is_some()
+        .then(|| crate::mighty_volume::DISK_OVERLAY_OWNER.to_string());
+    #[cfg(not(unix))]
+    let disk_overlay_owner = None;
+    // The machine's own storage disk, when it is to be a volume.
+    #[cfg(unix)]
+    let volume_mounts = match storage_volume.as_deref() {
+        Some(name) => {
+            let storage = crate::mighty_volume::in_namespace(volume_namespace.as_deref(), name)
+                .and_then(|(stored, key)| {
+                    crate::mighty_volume::StorageVolume::new(
+                        &stored,
+                        Some(&crate::mighty_volume::default_daemon_dir()),
+                        None,
+                    )?
+                    .with_attach_flags(key.as_deref(), None, None)
+                })
+                .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+            let gib = req
+                .storage_gb
+                .unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB);
+            let mut mounts = volume_mounts;
+            mounts.push(
+                crate::mighty_volume::as_storage_disk(storage, gib)
+                    .map_err(|error| ApiError::BadRequest(error.to_string()))?,
+            );
+            mounts
         }
+        None => volume_mounts,
+    };
+    #[cfg(unix)]
+    if take_volumes && volume_mounts.is_empty() {
+        return Err(ApiError::BadRequest(
+            "takeVolumes is for a machine with volumes, and this one has none".into(),
+        ));
     }
-    // Disk volumes take the same lone guest paths as the CLI's `-v PATH`, and
-    // must not share a target with a mount.
-    let (not_guest_paths, disk_volumes) =
-        crate::data::storage::split_disk_volume_specs(&req.disk_volumes)
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    if let Some(spec) = not_guest_paths.first() {
-        return Err(ApiError::BadRequest(format!(
-            "diskVolumes: {spec} is not an absolute guest path"
-        )));
+    #[cfg(unix)]
+    for mount in &volume_mounts {
+        crate::mighty_volume::ensure_daemon(&mount.volume.daemon_dir)
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
     }
-    crate::data::storage::ensure_disk_volumes_distinct(
-        &disk_volumes,
-        remote_volumes
-            .iter()
-            .map(|v| v.target.as_str())
-            .chain(host_mount_specs.iter().map(|m| m.target.as_str())),
-    )
-    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    // Validate published ports, matching the CLI (which rejects these before
-    // launch): port 0 is invalid for forwarding, and each host port may be
-    // mapped only once — two guest ports on one host port can't both bind, so
-    // reject it as a clean 400 rather than an ambiguous mid-boot bind failure.
-    for p in &req.ports {
-        if p.host == 0 || p.guest == 0 {
-            return Err(ApiError::BadRequest(
-                "port 0 is not valid for VM port forwarding".to_string(),
-            ));
+    // Fetch a cache disk base this node lacks before any other work, so a bad
+    // base is a 400 and not a half-made machine.
+    let cache_disk = match req.cache_disk.as_ref() {
+        Some(spec) => {
+            fetch_cache_base(&state, spec).await?;
+            Some(state.resolve_cache_disk(spec)?)
         }
-    }
-    let port_mappings: Vec<PortMapping> = req.ports.iter().map(PortMapping::from).collect();
-    PortMapping::check_duplicates(&port_mappings).map_err(ApiError::BadRequest)?;
-
-    // Validate and normalize egress CIDRs, matching the CLI's --allow-cidr
-    // parser. Without this a malformed entry is silently dropped at launch
-    // (EgressPolicy::new filter_maps unparseable CIDRs, logging only a warn to
-    // the discarded boot log), leaving egress MORE restrictive than requested
-    // with no error. Normalizing (bare IP -> /32) keeps the stored policy
-    // identical to what the CLI persists.
-    let mut normalized_cidrs = match &req.allowed_cidrs {
-        Some(cidrs) => Some(
-            cidrs
-                .iter()
-                .map(|c| crate::smolfile::parse_cidr(c))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(ApiError::BadRequest)?,
-        ),
         None => None,
     };
-    smolvm_network::EgressPolicy::unrestricted()
-        .with_rules(&req.egress_rules)
-        .map_err(ApiError::BadRequest)?;
+    let spec = create_spec_from_request(&req, cache_disk)?;
 
     // SHA-256 taken while a restored checkpoint was received, handed to the
     // shared extraction so it does not hash the artifact again.
     let mut received_digest: Option<smolvm_pack::extract::ArtifactDigestProof> = None;
-    // If --from is set, read manifest and extract sidecar
-    let (
-        image,
-        source_smolmachine,
-        entrypoint,
-        cmd,
-        env,
-        workdir,
-        manifest_cpus,
-        manifest_mem,
-        manifest_net,
-        manifest_secret_refs,
-        vm_seed,
-        manifest_checkpoint,
-    ) = if let Some(ref sidecar_path) = req.from {
+    let mut source_smolmachine: Option<String> = None;
+    let mut vm_seed: Option<VmModeSeed> = None;
+    // If `from` is set, verify the artifact and read its manifest.
+    let manifest = if let Some(ref sidecar_path) = req.from {
         let path = std::path::Path::new(sidecar_path);
         if !path.exists() {
             return Err(ApiError::BadRequest(format!(
@@ -2952,11 +3370,6 @@ async fn create_machine_to_end(
         }).await.map_err(|e| ApiError::internal(format!("checkpoint verification task: {e}")))??;
         let manifest = smolvm_pack::packer::read_manifest_from_sidecar(path)
             .map_err(|e| ApiError::internal(format!("read .smolmachine: {}", e)))?;
-        let checkpoint = manifest.checkpoint.clone();
-        if let Some(ref checkpoint) = checkpoint {
-            crate::portable_checkpoint::validate_compatibility(checkpoint)
-                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-        }
         // Reject a cross-architecture artifact up front (400, not a mid-boot 500):
         // a packed VM/image carries native binaries that cannot run under a
         // different-arch guest kernel. Guest arch must match; host OS need not.
@@ -2964,38 +3377,16 @@ async fn create_machine_to_end(
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
         // Extraction happens after the agent manager creates this machine's data
         // dir (below), so the layers land in the machine's own dir, not here.
-        let canonical = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
-        let env_parsed: Vec<(String, String)> = manifest
-            .env
-            .iter()
-            .filter_map(|e| {
-                e.split_once('=')
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-            })
-            .collect();
-        // A .smolmachine is an untrusted, portable artifact: validate its secret
-        // refs Untrusted, which rejects every source kind, so a packed
-        // from_env/from_file can't read this host's env/files at exec time.
-        // Reject rather than carry/exfil.
-        for (key, r) in &manifest.secret_refs {
-            crate::secrets::validate_ref(r, crate::secrets::ResolutionScope::Untrusted).map_err(
-                |e| {
-                    ApiError::BadRequest(format!(
-                        "packed secret '{}': {} (packs may not carry secret refs)",
-                        key, e
-                    ))
-                },
-            )?;
-        }
+        source_smolmachine = Some(
+            path.canonicalize()
+                .unwrap_or_else(|_| path.to_path_buf())
+                .to_string_lossy()
+                .into_owned(),
+        );
         // VM-mode packs carry disks, not layers — capture the templates so the
         // machine's overlay/storage disks can be seeded from them below.
-        let vm_seed = if checkpoint.is_none() && manifest.mode == smolvm_pack::format::PackMode::Vm
-        {
-            Some(VmModeSeed {
+        if manifest.checkpoint.is_none() && manifest.mode == smolvm_pack::format::PackMode::Vm {
+            vm_seed = Some(VmModeSeed {
                 overlay_template: manifest
                     .assets
                     .overlay_template
@@ -3010,225 +3401,65 @@ async fn create_machine_to_end(
                 storage_logical_size: manifest.assets.storage_logical_size,
                 storage_gb: req.storage_gb,
                 overlay_gb: req.overlay_gb,
-            })
-        } else {
-            None
-        };
-        // A VM-mode pack is NOT a container/image machine: its `image` is the
-        // synthetic `vm://<name>` label, not a pullable ref. `record.image.is_some()`
-        // is the universal "container machine" signal (exec routing, workload
-        // launch, pull-on-start, re-pack), so storing the vm:// label would make
-        // exec run `crun` over a nonexistent image instead of `vm_exec` in the VM
-        // (the /bin/sh-not-found bug). Store None so every consumer treats it as a
-        // VM; provenance lives in `source_smolmachine`.
-        let image = if let Some(workload) = checkpoint
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.workload.as_ref())
-        {
-            Some(workload.image.clone())
-        } else if vm_seed.is_some() || checkpoint.is_some() {
-            None
-        } else {
-            Some(manifest.image)
-        };
-        // CLI-parity precedence: a request-supplied workload overrides the
-        // artifact's baked (entrypoint, cmd).
-        let (ep, cmd) = if req.entrypoint.is_empty() && req.cmd.is_empty() {
-            (manifest.entrypoint, manifest.cmd)
-        } else {
-            (req.entrypoint.clone(), req.cmd.clone())
-        };
-        (
-            image,
-            Some(canonical),
-            ep,
-            cmd,
-            env_parsed,
-            manifest.workdir,
-            manifest.cpus,
-            manifest.mem,
-            manifest.network,
-            manifest.secret_refs,
-            vm_seed,
-            checkpoint,
-        )
-    } else {
-        (
-            req.image.clone(),
-            None,
-            req.entrypoint.clone(),
-            req.cmd.clone(),
-            vec![],
-            None,
-            crate::data::resources::DEFAULT_MICROVM_CPU_COUNT,
-            crate::data::resources::DEFAULT_MICROVM_MEMORY_MIB,
-            req.network,
-            Default::default(),
-            None,
-            None,
-        )
-    };
-
-    let checkpoint_network = manifest_checkpoint
-        .as_ref()
-        .and_then(|checkpoint| checkpoint.network.as_ref());
-    let restored_storage_gb = manifest_checkpoint
-        .as_ref()
-        .and_then(|checkpoint| checkpoint.storage_gib)
-        .or(req.storage_gb);
-    let restored_overlay_gb = manifest_checkpoint
-        .as_ref()
-        .and_then(|checkpoint| checkpoint.overlay_gib)
-        .or(req.overlay_gb);
-    // Resolve before any work, so a bad base is a 400 and not a half-made machine.
-    let resolved_cache = match req.cache_disk.as_ref() {
-        Some(spec) => {
-            fetch_cache_base(&state, spec).await?;
-            Some(state.resolve_cache_disk(spec)?)
+            });
         }
-        None => None,
+        Some(manifest)
+    } else {
+        None
     };
+    let manifest_checkpoint = manifest
+        .as_ref()
+        .and_then(|manifest| manifest.checkpoint.clone());
+    // An artifact that names volumes gives the machine those, and a checkpoint
+    // resumes a machine whose disks are settled: a request cannot give volumes
+    // to either. A pack that names none (an export made without them) leaves
+    // the request to say what the machine mounts.
+    #[cfg(unix)]
+    if !volume_mounts.is_empty()
+        && manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.checkpoint.is_some() || !manifest.volumes.is_empty())
+    {
+        return Err(ApiError::BadRequest(
+            "volumes cannot be given with a machine made from a checkpoint or from an artifact that names volumes: it takes the volumes its artifact names"
+                .into(),
+        ));
+    }
+
+    // Every option against what the source supplies or fixes, by the rules
+    // every creation path uses. Refusals happen here, before any disk work.
+    let source = match manifest.as_ref() {
+        Some(manifest) => crate::machine_spec::SpecSource::from_manifest(manifest),
+        None => crate::machine_spec::SpecSource::from_image(req.image.as_deref()),
+    };
+    let resolved = crate::machine_spec::resolve(source, spec, crate::machine_spec::Caller::Api)
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    // A checkpoint can bring nested virtualization with it.
+    state.ensure_nested_virt_allowed(resolved.nested_virt)?;
     // A restored guest resumes with the devices it was captured with: a
     // checkpoint of a machine with a cache disk restores over the same base,
     // and one without takes none.
     let restore_cache_base = match manifest_checkpoint.clone() {
-        Some(checkpoint) => tokio::task::spawn_blocking(move || {
-            crate::portable_checkpoint::resolve_cache_base(&checkpoint, resolved_cache.as_ref())
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("task error: {e}")))?
-        .map_err(|error| ApiError::BadRequest(error.to_string()))?,
+        Some(checkpoint) => {
+            let cache_disk = resolved.cache_disk.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::portable_checkpoint::resolve_cache_base(&checkpoint, cache_disk.as_ref())
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("task error: {e}")))?
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?
+        }
         None => None,
     };
-    let captured_ports: Vec<PortSpec> = checkpoint_network
-        .map(|network| {
-            network
-                .ports
-                .iter()
-                .map(|port| PortSpec {
-                    host: port.host,
-                    guest: port.guest,
-                    protocol: Default::default(),
-                })
-                .collect()
-        })
-        .unwrap_or_else(|| req.ports.clone());
-    let restored_ports = if manifest_checkpoint.is_some() {
-        checkpoint_host_ports(&captured_ports, &req.ports)?
-    } else {
-        captured_ports
-    };
-    let restored_network_backend = match manifest_checkpoint.as_ref() {
-        Some(checkpoint) => crate::portable_checkpoint::restored_network_backend(checkpoint)
-            .map_err(|error| ApiError::BadRequest(error.to_string()))?,
-        None => req.network_backend,
-    };
-    let restored_allowed_hosts = checkpoint_network
-        .and_then(|network| network.dns_filter_hosts.clone())
-        .or_else(|| req.allowed_hosts.clone());
-    if let Some(network) = checkpoint_network {
-        normalized_cidrs = network.allowed_cidrs.clone();
-    }
-
-    // Use explicit API resources when provided. Otherwise, preserve packed
-    // artifact manifest defaults, or the high VM defaults for non-artifact
-    // machines. Memory is ballooned, so a generous default does not imply
-    // immediate host commitment.
-    let (cpus, mem) = resolve_create_resources(&req, manifest_cpus, manifest_mem);
-    if let Some(ref checkpoint) = manifest_checkpoint {
-        if cpus != checkpoint.cpus || mem != checkpoint.memory_mib {
-            return Err(ApiError::BadRequest(format!(
-                "checkpoint requires {} vCPU(s) and {} MiB memory (requested {cpus} and {mem})",
-                checkpoint.cpus, checkpoint.memory_mib
-            )));
-        }
-        if !host_mount_specs.is_empty()
-            || !remote_volumes.is_empty()
-            || !disk_volumes.is_empty()
-            || req.network
-            || req.gpu
-            || req.cuda
-            || req.auto_graph
-            || req.nested_virt
-            || req.storage_gb.is_some()
-            || req.overlay_gb.is_some()
-            || req.network_backend.is_some()
-            || req.guest_subnet.is_some()
-            || req.docker_socket
-        {
-            return Err(ApiError::BadRequest(
-                "a live checkpoint must restore its captured CPU, memory, disk, and device topology; topology-changing create fields are not supported"
-                    .to_string(),
-            ));
-        }
-    }
-    crate::workload::validate_stop_settings(req.stop_signal.as_deref(), req.stop_timeout_secs)
-        .map_err(ApiError::BadRequest)?;
-    // Reject invalid resources up front (as the CLI does at create time), so the
-    // API returns a clear 400 here instead of persisting an unbootable machine
-    // that only fails with a deferred 500 when it is later started.
-    crate::data::resources::VmResources {
-        cpus,
-        memory_mib: mem,
-        storage_gib: restored_storage_gb,
-        overlay_gib: restored_overlay_gb,
-        ..Default::default()
-    }
-    .validate()
-    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let network = checkpoint_network
-        .map(|network| network.enabled)
-        .unwrap_or(req.network || manifest_net);
+    let image = resolved.image.clone();
+    let restored_storage_gb = resolved.storage_gb;
+    let restored_overlay_gb = resolved.overlay_gb;
 
     if manifest_checkpoint.is_some() {
         crate::portable_checkpoint::log_phase(&name, "api_restore_verify", &mut checkpoint_phase);
     }
     // Reserve the name atomically (prevents concurrent creation)
     let guard = ReservationGuard::new(&state, name.clone())?;
-
-    let mut resources = ResourceSpec {
-        cpus: Some(cpus),
-        memory_mb: Some(mem),
-        network: Some(network),
-        gpu: Some(req.gpu),
-        cuda: Some(req.cuda || req.auto_graph),
-        nested_virt: req.nested_virt.then_some(true),
-        storage_gb: restored_storage_gb,
-        overlay_gb: restored_overlay_gb,
-        block_io: req.block_io,
-        disk_durability: req.disk_durability,
-        cache_disk: req.cache_disk.clone(),
-        allowed_cidrs: normalized_cidrs,
-        egress_rules: checkpoint_network.map_or_else(
-            || req.egress_rules.clone(),
-            |network| network.egress_rules.clone(),
-        ),
-        allowed_hosts: restored_allowed_hosts,
-        // A restored checkpoint keeps the bindings its workload was captured
-        // with unless the request names its own.
-        credentials: req
-            .credentials
-            .clone()
-            .or_else(|| checkpoint_network.and_then(|network| network.credential_policy.clone())),
-        network_backend: restored_network_backend,
-        // A restored guest already has its captured address in memory, so the
-        // checkpoint's subnet wins over anything requested.
-        guest_subnet: match manifest_checkpoint.as_ref() {
-            Some(checkpoint) => crate::portable_checkpoint::restored_guest_subnet(checkpoint)
-                .map_err(|error| ApiError::BadRequest(error.to_string()))?,
-            None => guest_subnet,
-        },
-        disk_volumes,
-    };
-    smolvm_network::EgressPolicy::unrestricted()
-        .with_rules(&resources.egress_rules)
-        .map_err(ApiError::BadRequest)?;
-    crate::network::validate_requested_network_backend(
-        &crate::api::state::resource_spec_to_vm_resources(&resources, network),
-        resources.allowed_hosts.as_deref(),
-        restored_ports.len(),
-    )
-    .map_err(|error| ApiError::BadRequest(error.to_string()))?;
 
     // A machine without networking has its registry image fetched on the host
     // at start, which repoints it at the fetched archive and seeds from that.
@@ -3239,10 +3470,10 @@ async fn create_machine_to_end(
             crate::data::image_source::ImageSource::Registry(_)
         )
     }) && !crate::network::plan_launch_network_with(
-        &crate::api::state::resource_spec_to_vm_resources(&resources, network),
-        resources.allowed_hosts.as_deref(),
-        restored_ports.len(),
-        resources.credentials.is_some(),
+        &resolved.vm_resources(),
+        resolved.allowed_hosts.as_deref(),
+        resolved.ports.len(),
+        resolved.credentials.is_some(),
     )
     .has_network();
 
@@ -3257,11 +3488,13 @@ async fn create_machine_to_end(
         .flatten();
 
     // Create manager (does not boot the VM)
-    let mut manager = tokio::task::spawn_blocking({
+    let mut manager = guard.spawn_blocking({
         let name = name.clone();
+        let creation = guard.creation();
         let storage_gb = restored_storage_gb;
         let overlay_gb = restored_overlay_gb;
         move || {
+            creation.prepare_directory().map_err(ApiError::from)?;
             if let Some(image) = seed_image {
                 let seeded = crate::image_seed::builder_exe()
                     .map_err(|e| crate::Error::config("image seed", e.to_string()))
@@ -3272,7 +3505,7 @@ async fn create_machine_to_end(
                             &image,
                             &crate::registry::PullAuth::FromConfig,
                             storage_gb,
-                            None,
+                            crate::image_seed::api_digest_ttl(),
                             None,
                             None,
                         )
@@ -3281,12 +3514,39 @@ async fn create_machine_to_end(
                     tracing::warn!(machine = %name, %error, "no image seed; pulling in the guest");
                 }
             }
-            AgentManager::for_vm_with_sizes(&name, storage_gb, overlay_gb)
+            AgentManager::for_vm_creation(&creation, storage_gb, overlay_gb)
                 .map_err(|e| ApiError::internal(format!("failed to create agent manager: {}", e)))
         }
     })
     .await
     .map_err(|e| ApiError::internal(format!("task error: {}", e)))??;
+    // Before the machine can be started: its first launch finds its volumes.
+    #[cfg(unix)]
+    if !volume_mounts.is_empty() {
+        crate::mighty_volume::record_mounts(&vm_data_dir(&name), &volume_mounts)
+            .map_err(|e| ApiError::internal(format!("recording the machine's volumes: {e}")))?;
+        if take_volumes {
+            crate::mighty_volume::take_volumes_at_next_start(&vm_data_dir(&name)).map_err(|e| {
+                ApiError::internal(format!("recording the take of the machine's volumes: {e}"))
+            })?;
+        }
+    }
+    // A pack of a machine that mounted volumes names a copy of each: this
+    // machine gets a clone of every one. (A checkpoint's volumes are given
+    // where the checkpoint is installed, below.)
+    #[cfg(unix)]
+    if let Some(manifest) = manifest.as_ref().filter(|m| m.checkpoint.is_none()) {
+        let dir = vm_data_dir(&name);
+        let (machine, volumes) = (name.clone(), manifest.volumes.clone());
+        let namespace = volume_namespace.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::mighty_volume::artifact_volumes_in_namespace(namespace.as_deref(), &volumes)?;
+            crate::mighty_volume::clone_for_restore(&dir, &machine, &volumes)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("task error: {e}")))?
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    }
 
     if manifest_checkpoint.is_some() {
         crate::portable_checkpoint::log_phase(&name, "api_restore_prepare", &mut checkpoint_phase);
@@ -3304,8 +3564,8 @@ async fn create_machine_to_end(
         let sidecar_path = sidecar_path.clone();
         let digest = received_digest.take();
         let is_checkpoint = manifest_checkpoint.is_some();
-        packed_storage_gib =
-            tokio::task::spawn_blocking(move || -> Result<Option<u64>, ApiError> {
+        packed_storage_gib = guard
+            .spawn_blocking(move || -> Result<Option<u64>, ApiError> {
                 let path = std::path::Path::new(&sidecar_path);
                 let cache_dir = crate::agent::machine_layers_cache_dir(&name);
                 if !is_checkpoint {
@@ -3350,10 +3610,6 @@ async fn create_machine_to_end(
             .map_err(|e| ApiError::internal(format!("task error: {}", e)))??;
     }
 
-    if let Some(size) = packed_storage_gib {
-        resources.storage_gb = Some(size);
-    }
-
     if manifest_checkpoint.is_some() {
         crate::portable_checkpoint::log_phase(&name, "api_restore_extract", &mut checkpoint_phase);
     }
@@ -3370,42 +3626,43 @@ async fn create_machine_to_end(
             .parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| vm_data_dir(&name));
-        let seed_result = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-            let cache_dir = crate::agent::machine_layers_cache_dir(&name2);
-            // With the shared store, the pack contents live in `_shared/<checksum>`
-            // (the per-machine `pack` dir is an empty mountpoint), so seed the
-            // VM-mode disk templates from the shared copy. Falls back to the
-            // per-machine dir when no pointer was written (macOS / kill-switch).
-            let (pack_content_dir, artifact_sha256) =
-                if let Some(shared_dir) = crate::agent::read_shared_pack_pointer(&cache_dir) {
-                    let digest = smolvm_pack::extract::read_shared_artifact_sha256(&shared_dir)
-                        .map_err(|e| {
-                            ApiError::internal(format!(
-                                "read shared artifact SHA-256 {}: {e}",
-                                shared_dir.display()
-                            ))
-                        })?;
-                    (shared_dir, Some(digest))
-                } else {
-                    (cache_dir, None)
-                };
-            crate::storage::seed_vm_mode_disks(
-                &disk_dir,
-                &pack_content_dir,
-                crate::storage::VmModeDiskSeedSpec {
-                    artifact_sha256: artifact_sha256.as_deref(),
-                    overlay_template: seed.overlay_template.as_deref(),
-                    storage_template: seed.storage_template.as_deref(),
-                    overlay_logical_size: seed.overlay_logical_size,
-                    storage_logical_size: seed.storage_logical_size,
-                    overlay_gb: seed.overlay_gb,
-                    storage_gb: seed.storage_gb,
-                },
-            )
-            .map_err(|e| ApiError::internal(format!("seed VM-mode disks: {}", e)))
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("task error: {}", e)))?;
+        let seed_result = guard
+            .spawn_blocking(move || -> Result<(), ApiError> {
+                let cache_dir = crate::agent::machine_layers_cache_dir(&name2);
+                // With the shared store, the pack contents live in `_shared/<checksum>`
+                // (the per-machine `pack` dir is an empty mountpoint), so seed the
+                // VM-mode disk templates from the shared copy. Falls back to the
+                // per-machine dir when no pointer was written (macOS / kill-switch).
+                let (pack_content_dir, artifact_sha256) =
+                    if let Some(shared_dir) = crate::agent::read_shared_pack_pointer(&cache_dir) {
+                        let digest = smolvm_pack::extract::read_shared_artifact_sha256(&shared_dir)
+                            .map_err(|e| {
+                                ApiError::internal(format!(
+                                    "read shared artifact SHA-256 {}: {e}",
+                                    shared_dir.display()
+                                ))
+                            })?;
+                        (shared_dir, Some(digest))
+                    } else {
+                        (cache_dir, None)
+                    };
+                crate::storage::seed_vm_mode_disks(
+                    &disk_dir,
+                    &pack_content_dir,
+                    crate::storage::VmModeDiskSeedSpec {
+                        artifact_sha256: artifact_sha256.as_deref(),
+                        overlay_template: seed.overlay_template.as_deref(),
+                        storage_template: seed.storage_template.as_deref(),
+                        overlay_logical_size: seed.overlay_logical_size,
+                        storage_logical_size: seed.storage_logical_size,
+                        overlay_gb: seed.overlay_gb,
+                        storage_gb: seed.storage_gb,
+                    },
+                )
+                .map_err(|e| ApiError::internal(format!("seed VM-mode disks: {}", e)))
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("task error: {}", e)))?;
         // On failure roll back the data dir the manager created, so a retry starts
         // clean (the reservation guard releases the name but leaves the dir).
         if let Err(e) = seed_result {
@@ -3424,32 +3681,50 @@ async fn create_machine_to_end(
     // backing images keep owned hard links into the verified extraction cache.
     if let Some(checkpoint) = manifest_checkpoint.clone() {
         let name_for_checkpoint = name.clone();
-        let install = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-            let cache_dir = crate::agent::machine_layers_cache_dir(&name_for_checkpoint);
-            let content_dir = crate::agent::read_shared_pack_pointer(&cache_dir)
-                .unwrap_or_else(|| cache_dir.clone());
-            // RAM the extraction left for later reaches the disk after this
-            // install, whether or not it succeeds, so it does not slow it down.
-            let mut deferred =
-                crate::portable_checkpoint::DeferredRestoreSync::for_extraction(&content_dir);
-            let installed = crate::portable_checkpoint::install_deferring_sync(
-                &content_dir,
-                &vm_data_dir(&name_for_checkpoint),
-                &checkpoint,
-                restore_cache_base.as_deref(),
-                &mut deferred,
-            )
-            .and_then(|()| {
-                crate::portable_checkpoint::discard_transport_pack(&vm_data_dir(
-                    &name_for_checkpoint,
-                ))
+        #[cfg(unix)]
+        let namespace_for_checkpoint = volume_namespace.clone();
+        let install = guard
+            .spawn_blocking(move || -> Result<(), ApiError> {
+                let cache_dir = crate::agent::machine_layers_cache_dir(&name_for_checkpoint);
+                let content_dir = crate::agent::read_shared_pack_pointer(&cache_dir)
+                    .unwrap_or_else(|| cache_dir.clone());
+                // RAM the extraction left for later reaches the disk after this
+                // install, whether or not it succeeds, so it does not slow it down.
+                let mut deferred =
+                    crate::portable_checkpoint::DeferredRestoreSync::for_extraction(&content_dir);
+                let installed = crate::portable_checkpoint::install_deferring_sync(
+                    &content_dir,
+                    &vm_data_dir(&name_for_checkpoint),
+                    &checkpoint,
+                    restore_cache_base.as_deref(),
+                    &mut deferred,
+                )
+                .and_then(|()| {
+                    crate::portable_checkpoint::discard_transport_pack(&vm_data_dir(
+                        &name_for_checkpoint,
+                    ))
+                });
+                // The volumes the checkpoint names: a clone of each at its
+                // snapshot, or, for a pause carried here from another host,
+                // the machine's own volumes taken as they are.
+                #[cfg(unix)]
+                let installed = installed.and_then(|()| {
+                    crate::mighty_volume::artifact_volumes_in_namespace(
+                        namespace_for_checkpoint.as_deref(),
+                        &checkpoint.volumes,
+                    )?;
+                    crate::mighty_volume::clone_for_restore(
+                        &vm_data_dir(&name_for_checkpoint),
+                        &name_for_checkpoint,
+                        &checkpoint.volumes,
+                    )
+                });
+                let installed = installed.map_err(|error| ApiError::BadRequest(error.to_string()));
+                deferred.start();
+                installed
             })
-            .map_err(|error| ApiError::BadRequest(error.to_string()));
-            deferred.start();
-            installed
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("task error: {e}")))?;
+            .await
+            .map_err(|e| ApiError::internal(format!("task error: {e}")))?;
         if let Err(error) = install {
             let _ = std::fs::remove_dir_all(vm_data_dir(&name));
             return Err(error);
@@ -3473,16 +3748,17 @@ async fn create_machine_to_end(
             let name = name.clone();
             let sidecar_for_task = sidecar.clone();
             let packed_for_task = packed.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::portable_checkpoint::verify_checkpoint_pack(
-                    &sidecar_for_task,
-                    &packed_for_task,
-                )?;
-                crate::portable_checkpoint::materialize_pack_layers(&name, &sidecar_for_task)
-            })
-            .await
-            .map_err(|e| ApiError::internal(format!("task error: {e}")))?
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+            guard
+                .spawn_blocking(move || {
+                    crate::portable_checkpoint::verify_checkpoint_pack(
+                        &sidecar_for_task,
+                        &packed_for_task,
+                    )?;
+                    crate::portable_checkpoint::materialize_pack_layers(&name, &sidecar_for_task)
+                })
+                .await
+                .map_err(|e| ApiError::internal(format!("task error: {e}")))?
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
             Ok::<_, ApiError>(sidecar)
         }
         .await;
@@ -3505,11 +3781,28 @@ async fn create_machine_to_end(
     // whatever the restored machine's network: the guest holds its device.
     let mut restored_host_image = None;
     if let Some(checkpoint) = manifest_checkpoint.as_ref() {
-        match crate::portable_checkpoint::fetch_checkpoint_host_image(
-            checkpoint,
-            &crate::registry::PullAuth::FromConfig,
-        )
-        .await
+        // The reference comes from the checkpoint file, whoever restores it.
+        if let Some(host) = checkpoint
+            .host_image
+            .as_ref()
+            .filter(|host| host.archive.is_none())
+        {
+            if let Err(error) = refuse_private_registry_pull(&host.reference).await {
+                let _ = std::fs::remove_dir_all(vm_data_dir(&name));
+                return Err(error);
+            }
+        }
+        let checkpoint = checkpoint.clone();
+        let data = vm_data_dir(&name);
+        match guard
+            .spawn_blocking(move || {
+                crate::portable_checkpoint::restore_checkpoint_host_image_blocking(
+                    &checkpoint,
+                    &data,
+                )
+            })
+            .await
+            .map_err(|error| ApiError::internal(format!("restore image task: {error}")))?
         {
             Ok(image) => restored_host_image = image,
             Err(error) => {
@@ -3523,83 +3816,28 @@ async fn create_machine_to_end(
         // Install may publish a disk under a different name than the one the
         // manager opened (a copy-on-write top is `.qcow2`, not `.raw`), so
         // resolve the disks again rather than launch from a stale handle.
-        manager = tokio::task::spawn_blocking({
-            let name = name.clone();
-            move || {
-                AgentManager::for_vm_with_sizes(&name, restored_storage_gb, restored_overlay_gb)
+        manager = guard
+            .spawn_blocking({
+                let creation = guard.creation();
+                move || {
+                    AgentManager::for_vm_creation(
+                        &creation,
+                        restored_storage_gb,
+                        restored_overlay_gb,
+                    )
                     .map_err(|e| ApiError::internal(format!("reopen restored disks: {e}")))
-            }
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("task error: {e}")))??;
+                }
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("task error: {e}")))??;
         crate::portable_checkpoint::log_phase(&name, "api_restore_install", &mut checkpoint_phase);
-    }
-
-    // Validate request-body secret refs before persisting. Untrusted
-    // scope rejects every source kind, so any non-empty `secrets` map on
-    // the API surface is refused regardless of server binding — secrets
-    // must be configured locally via the CLI.
-    crate::api::handlers::validate_request_secrets(&req.secrets)?;
-    crate::api::handlers::validate_request_env(&req.env)?;
-    let mut workload_env = merge_request_env(env, &req.env);
-    if req.auto_graph {
-        crate::util::enable_cuda_auto_graph_env(&mut workload_env);
     }
 
     // Complete registration: persists to DB + registers in ApiState
     let complete_result = guard.complete(MachineRegistration {
         manager,
-        mounts: host_mount_specs,
-        remote_volumes,
-        ports: restored_ports,
-        resources: resources.clone(),
-        restart: if let Some(workload) = manifest_checkpoint
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.workload.as_ref())
-        {
-            RestartConfig {
-                policy: workload
-                    .restart_policy
-                    .parse()
-                    .map_err(ApiError::BadRequest)?,
-                max_retries: workload.restart_max_retries,
-                max_backoff_secs: workload.restart_max_backoff_secs,
-                ..Default::default()
-            }
-        } else {
-            match req.restart {
-                Some(ref spec) => {
-                    let policy = spec
-                        .policy
-                        .as_deref()
-                        .unwrap_or("never")
-                        .parse()
-                        .map_err(|e: String| ApiError::BadRequest(e))?;
-                    RestartConfig {
-                        policy,
-                        max_retries: spec.max_retries.unwrap_or(0),
-                        ..Default::default()
-                    }
-                }
-                None => RestartConfig::default(),
-            }
-        },
-        network,
-        mediated_egress_required: checkpoint_network
-            .is_some_and(|network| network.mediated_egress_required),
-        forkable: manifest_checkpoint.is_some(),
-        init_completed: manifest_checkpoint.is_some(),
-        docker_socket: req.docker_socket,
-        stop_signal: req.stop_signal.clone(),
-        stop_timeout_secs: req.stop_timeout_secs,
-        image: match &restored_host_image {
-            Some(restored) => Some(restored.local.clone()),
-            None => image,
-        },
-        image_origin: restored_host_image
-            .as_ref()
-            .map(|restored| restored.origin.clone()),
-        image_origin_digest: restored_host_image.map(|restored| restored.digest),
+        resolved,
+        host_image: restored_host_image,
         source_registry_ref: if manifest_checkpoint.is_some() {
             restored_pack
                 .as_ref()
@@ -3617,67 +3855,13 @@ async fn create_machine_to_end(
         } else {
             source_smolmachine
         },
-        packed_image_on_storage: packed_storage_gib.is_some(),
-        entrypoint,
-        cmd,
-        env: workload_env,
-        workdir: req.workdir.clone().or(workdir),
-        user: manifest_checkpoint
+        packed_storage_gib,
+        checkpoint_without_host_layers: manifest_checkpoint
             .as_ref()
-            .and_then(|checkpoint| checkpoint.workload.as_ref())
-            .and_then(|workload| workload.user.clone()),
-        fork_overlay_owner: manifest_checkpoint
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.workload.as_ref())
-            .map(|workload| workload.overlay_owner.clone()),
-        host_uid_owner: manifest_checkpoint.as_ref().map(|_| name.clone()),
-        // Record secrets = packed refs from --from (validated Untrusted above)
-        // merged with request refs (validated Untrusted at ~line 333); request
-        // refs win on key collision. Both sources are store-only, so RecordReplay
-        // resolution at exec time stays safe.
-        secret_refs: {
-            let mut s = manifest_secret_refs;
-            s.extend(req.secrets.clone());
-            s
-        },
-        credential_placeholders: match (&req.credentials, checkpoint_network) {
-            (None, Some(network)) => network.credential_placeholders.clone(),
-            _ => Default::default(),
-        },
+            .is_some_and(crate::portable_checkpoint::carries_no_host_layers),
+        disk_overlay_owner,
     });
-    if complete_result.is_ok() {
-        if let Some(id) = manifest_checkpoint
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.lineage.as_ref())
-            .map(|lineage| lineage.id.clone())
-        {
-            // The next capture records this as its parent, which is what lets
-            // it be a delta of the checkpoint this machine was restored from.
-            if let Err(error) = state
-                .update_vm(&name, move |record| record.checkpoint_head = Some(id))
-                .await
-            {
-                tracing::warn!(machine = %name, ?error, "checkpoint head not recorded");
-            }
-        }
-    }
-    if let Err(e) = complete_result {
-        let data_dir = vm_data_dir(&name);
-        smolvm_pack::extract::force_detach_layers_volume(&crate::agent::machine_layers_cache_dir(
-            &name,
-        ));
-        if let Err(remove_err) = std::fs::remove_dir_all(&data_dir) {
-            if remove_err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(
-                    machine = %name,
-                    dir = %data_dir.display(),
-                    error = %remove_err,
-                    "failed to remove machine data dir after create commit failure"
-                );
-            }
-        }
-        return Err(e);
-    }
+    complete_result?;
 
     // Fetch the persisted record for the response (off the reactor).
     let record = state
@@ -3685,7 +3869,7 @@ async fn create_machine_to_end(
         .await?
         .ok_or_else(|| ApiError::internal("machine disappeared after creation".to_string()))?;
 
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// Normalize an API image before the machine is registered. A registry
@@ -3753,10 +3937,13 @@ pub async fn list_machines(
     // write park the worker pool and wedge the liveness probes (this is the path
     // the control plane polls every reconcile). See tests/reactor_wedge.rs.
     let vms = state.list_vm_records().await?;
-    let machines: Vec<MachineInfo> = vms
-        .iter()
-        .map(|(name, record)| record_to_info(name, record))
-        .collect();
+    // Every running machine is probed, each on the blocking pool and all at
+    // once: a guest that answers slowly or not at all costs one bounded probe
+    // in parallel with the rest, never a reactor thread or the sum of them.
+    let machines = futures_util::future::try_join_all(
+        vms.iter().map(|(name, record)| machine_info(name, record)),
+    )
+    .await?;
 
     Ok(Json(ListMachinesResponse { machines }))
 }
@@ -3783,12 +3970,162 @@ pub async fn get_machine(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
 
-    let mut info = record_to_info(&name, &record);
+    let mut info = machine_info(&name, &record).await?;
     info.disk_chain_depth =
         tokio::task::spawn_blocking(move || crate::agent::fork::disk_chain_depth(&name))
             .await
             .map_err(|error| ApiError::internal(format!("disk depth task failed: {error}")))?;
     Ok(Json(info))
+}
+
+/// Most labels one machine may carry, as the cloud API allows.
+const MAX_LABELS: usize = 32;
+/// Longest label key: a DNS label, as the cloud API allows.
+const MAX_LABEL_KEY_LEN: usize = 63;
+/// Longest label value, as the cloud API allows.
+const MAX_LABEL_VALUE_LEN: usize = 255;
+
+/// A label key by the cloud API's rule: 1-63 chars of
+/// `[a-z0-9]([a-z0-9._/-]*[a-z0-9])?`.
+fn check_label_key(key: &str) -> Result<(), ApiError> {
+    let bytes = key.as_bytes();
+    let edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let inner = |b: u8| edge(b) || matches!(b, b'.' | b'_' | b'/' | b'-');
+    let ok = !bytes.is_empty()
+        && bytes.len() <= MAX_LABEL_KEY_LEN
+        && edge(bytes[0])
+        && edge(bytes[bytes.len() - 1])
+        && bytes.iter().all(|b| inner(*b));
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::Unprocessable(format!(
+            "invalid label key {key:?}: must be 1-{MAX_LABEL_KEY_LEN} chars of lowercase \
+             letters, digits, '.', '_', '/' or '-', starting and ending with a letter or digit"
+        )))
+    }
+}
+
+/// Change some of a machine's labels, leaving the others as they are, as the
+/// cloud API does. Labels are host-side metadata, so any state takes this.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/machines/{name}/labels",
+    tag = "Machines",
+    params(
+        ("name" = String, Path, description = "Machine name")
+    ),
+    request_body = UpdateMachineLabelsRequest,
+    responses(
+        (status = 200, description = "Labels changed", body = MachineInfo),
+        (status = 404, description = "Machine not found", body = ApiErrorResponse),
+        (status = 422, description = "A label breaks the label rules", body = ApiErrorResponse),
+        (status = 500, description = "Update failed", body = ApiErrorResponse)
+    )
+)]
+pub async fn update_machine_labels(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateMachineLabelsRequest>,
+) -> Result<Json<MachineInfo>, ApiError> {
+    for (key, value) in &req.labels {
+        check_label_key(key)?;
+        if let Some(value) = value {
+            if value.chars().count() > MAX_LABEL_VALUE_LEN {
+                return Err(ApiError::Unprocessable(format!(
+                    "label {key:?} value too long (max {MAX_LABEL_VALUE_LEN} chars)"
+                )));
+            }
+        }
+    }
+    // The count is checked on the result, inside the same write.
+    let too_many = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = too_many.clone();
+    let updated = state
+        .update_vm(&name, move |r| {
+            let mut after = r.labels.clone();
+            for (key, value) in req.labels {
+                match value {
+                    Some(value) => after.insert(key, value),
+                    None => after.remove(&key),
+                };
+            }
+            if after.len() > MAX_LABELS {
+                seen.store(after.len(), std::sync::atomic::Ordering::SeqCst);
+            } else {
+                r.labels = after;
+            }
+        })
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    let count = too_many.load(std::sync::atomic::Ordering::SeqCst);
+    if count > 0 {
+        return Err(ApiError::Unprocessable(format!(
+            "too many labels ({count}, max {MAX_LABELS})"
+        )));
+    }
+    Ok(Json(machine_info(&name, &updated).await?))
+}
+
+/// Read a machine's CPU time, memory, disk, egress and guest pressure now, in
+/// the shape the cloud API answers it. Nothing is stored, so poll to draw a
+/// graph.
+#[utoipa::path(
+    get,
+    path = "/api/v1/machines/{name}/metrics",
+    tag = "Machines",
+    params(
+        ("name" = String, Path, description = "Machine name")
+    ),
+    responses(
+        (status = 200, description = "The machine's resource use now", body = MachineMetricsResponse),
+        (status = 404, description = "Machine not found", body = ApiErrorResponse)
+    )
+)]
+pub async fn get_machine_metrics(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+) -> Result<Json<MachineMetricsResponse>, ApiError> {
+    let record = state
+        .lookup_vm(&name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    let info = machine_info(&name, &record).await?;
+    Ok(Json(machine_metrics_from_info(
+        &info,
+        std::time::SystemTime::now(),
+    )))
+}
+
+fn machine_metrics_from_info(
+    info: &MachineInfo,
+    at: std::time::SystemTime,
+) -> MachineMetricsResponse {
+    let reading = |stall: &crate::agent::PressureStall| PressureReading {
+        some_avg10: stall.some_avg10,
+        some_avg60: stall.some_avg60,
+        full_avg10: stall.full_avg10,
+        full_avg60: stall.full_avg60,
+    };
+    MachineMetricsResponse {
+        machine_id: info.name.clone(),
+        at: humantime::format_rfc3339_millis(at).to_string(),
+        state: info.state.clone(),
+        vcpus: u32::from(info.cpus),
+        memory_limit_mb: info.mem,
+        cpu_millis: info.cpu_millis,
+        cpu_limit_millicpus: info.cpu_limit_millicpus,
+        memory_mb: info.pss_mb.or(info.rss_mb),
+        rss_mb: info.rss_mb,
+        disk_used_mb: info.disk_used_mb,
+        disk_gb: info.storage_gb,
+        egress_bytes: info.egress_bytes,
+        pressure: info.pressure.as_ref().map(|p| MachinePressure {
+            cpu: reading(&p.cpu),
+            memory: reading(&p.memory),
+            io: reading(&p.io),
+        }),
+    }
 }
 
 /// Query string for `GET /machines/{name}/egress-events`.
@@ -3857,25 +4194,14 @@ pub async fn get_machine_mediation_events(
         .ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
     let events = tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Seek, SeekFrom};
         let path = vm_data_dir(&name).join(smolvm_network::EGRESS_DECISIONS_LOG);
         let mut events: Vec<crate::api::types::MediationDecisionEvent> = Vec::new();
         for path in [path.with_extension("jsonl.1"), path] {
-            let mut file = match std::fs::File::open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+            // Decoded lossily: a destination the guest named may put a
+            // multi-byte character where the window starts.
+            let Some(bytes) = crate::agent::read_log_tail(&path, 512 * 1024) else {
+                continue;
             };
-            let len = file.metadata()?.len();
-            let start = len.saturating_sub(512 * 1024);
-            file.seek(SeekFrom::Start(start))?;
-            let mut bytes = String::new();
-            file.read_to_string(&mut bytes)?;
-            if start > 0 {
-                bytes = bytes
-                    .split_once('\n')
-                    .map_or(String::new(), |(_, rest)| rest.to_owned());
-            }
             events.extend(
                 bytes
                     .lines()
@@ -3906,6 +4232,12 @@ fn classify_launch_error(e: String) -> ApiError {
         || crate::api::error::is_refused_remote_volume(&e)
     {
         return ApiError::BadRequest(e);
+    }
+    // A volume another host still has: nothing is wrong with this host, and
+    // the caller decides whether that host is gone (`takeVolumes`). The words
+    // are smolvm's own, from the attach that was refused.
+    if e.contains("attaching volume '") && e.contains("--take-volumes") {
+        return ApiError::Conflict(e);
     }
     let lc = e.to_ascii_lowercase();
     // Windows words the same bind failure as WSAEADDRINUSE (os error 10048).
@@ -3962,6 +4294,23 @@ fn optional_json_body<T: serde::de::DeserializeOwned + Default>(
         .map_err(|error| ApiError::BadRequest(format!("invalid JSON request body: {error}")))
 }
 
+/// A machine with redirect egress rules sends those flows to a mediated
+/// interceptor, so every start must bind one. Checked again where the machine
+/// launches; rejected here so the caller learns its request was incomplete
+/// rather than seeing the start fail.
+fn require_mediated_interceptor(record: &VmRecord, mediated_egress: bool) -> Result<(), ApiError> {
+    let redirects = record
+        .egress_rules
+        .iter()
+        .any(|rule| rule.action == smolvm_protocol::RuleAction::Redirect);
+    if (redirects || record.mediated_egress_required) && !mediated_egress {
+        return Err(ApiError::BadRequest(
+            "this machine has redirect egress rules, so every start needs egressInterceptor with mediated: true".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Start a machine.
 #[utoipa::path(
     post,
@@ -3991,6 +4340,22 @@ pub async fn start_machine(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
+    with_owned_operation(move |reply| async move {
+        let result = start_machine_transaction(state, name, query, headers, body).await;
+        let _ = reply.send(result);
+    })
+    .await
+}
+
+async fn start_machine_transaction(
+    state: Arc<ApiState>,
+    name: String,
+    query: StartMachineQuery,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<Json<MachineInfo>, ApiError> {
+    let _admission = state.db().admit_machine_mutation(&name)?;
     let request: crate::api::types::StartMachineRequest = optional_json_body(&headers, &body)?;
     let query = query.with_body(&request);
     let registry_auth: Option<crate::registry::RegistryAuth> =
@@ -4069,23 +4434,20 @@ pub async fn start_machine(
         if !state.machine_exists(&name) {
             // Running in DB but not in registry (startup recovery case).
             let name_for_repair = name.clone();
-            let storage_gb = record.storage_gb;
-            let overlay_gb = record.overlay_gb;
-            let manager = tokio::task::spawn_blocking(move || {
-                AgentManager::for_vm_with_sizes(&name_for_repair, storage_gb, overlay_gb)
-            })
-            .await
-            .map_err(|e| ApiError::internal(format!("task error: {}", e)))?
-            .map_err(|e| {
-                ApiError::internal(format!(
-                    "machine '{}' is running but registry repair failed: {}",
-                    name, e
-                ))
-            })?;
+            let manager =
+                tokio::task::spawn_blocking(move || AgentManager::for_vm(&name_for_repair))
+                    .await
+                    .map_err(|e| ApiError::internal(format!("task error: {}", e)))?
+                    .map_err(|e| {
+                        ApiError::internal(format!(
+                            "machine '{}' is running but registry repair failed: {}",
+                            name, e
+                        ))
+                    })?;
 
             state.insert_machine(&name, machine_entry_from_record(&record, manager));
         }
-        return Ok(Json(record_to_info(&name, &record)));
+        return Ok(Json(machine_info(&name, &record).await?));
     }
 
     if resolved == RecordState::Frozen {
@@ -4117,6 +4479,20 @@ pub async fn start_machine(
             "this machine requires egressInterceptor.address and egressInterceptor.token on every start".into(),
         ));
     }
+    // Asked for this start alone, and only once the machine is known to be
+    // down: the launch that follows takes its volumes and forgets the ask.
+    #[cfg(unix)]
+    if request.take_volumes {
+        crate::mighty_volume::take_volumes_at_next_start(&vm_data_dir(&name))
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    }
+    #[cfg(not(unix))]
+    if request.take_volumes {
+        return Err(ApiError::BadRequest(
+            "named volumes need a Linux host".into(),
+        ));
+    }
+    require_mediated_interceptor(&record, mediated_egress)?;
 
     let mut recovered_unreachable = false;
     if resolved == RecordState::Unreachable {
@@ -4147,6 +4523,10 @@ pub async fn start_machine(
         }
     }
 
+    // A stop, or the recovery above, can end with the machine's process held
+    // by the kernel. The machine is not started on top of it.
+    refuse_start_while_held(&state, &name).await?;
+
     // A successful unreachable recovery, a Running record resolved Stopped by
     // PID+agent probing, or a durable Stopped record written by an out-of-process
     // CLI stop all prove that no VMM should still own this machine. Reconcile the
@@ -4157,7 +4537,7 @@ pub async fn start_machine(
         || (record.state == RecordState::Running && resolved == RecordState::Stopped)
         || record.state == RecordState::Stopped
     {
-        record = reconcile_confirmed_stopped_machine(&state, &name, false).await?;
+        record = reconcile_confirmed_stopped_machine(&state, &record, false).await?;
     }
 
     if let Some(pool_size) = query.fork_pool_size {
@@ -4173,9 +4553,11 @@ pub async fn start_machine(
         }
         record.cuda_fork_pool_size = Some(pool_size);
         state
-            .update_vm(&name, move |r| r.cuda_fork_pool_size = Some(pool_size))
-            .await?
-            .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+            .update_vm_for_record(&record, move |r| {
+                r.cuda_fork_pool_size = Some(pool_size);
+                Ok(())
+            })
+            .await?;
     }
     if let Some(limit_mib) = query.cuda_vram_limit_mib {
         if limit_mib == 0 {
@@ -4190,9 +4572,11 @@ pub async fn start_machine(
         }
         record.cuda_vram_limit_mib = Some(limit_mib);
         state
-            .update_vm(&name, move |r| r.cuda_vram_limit_mib = Some(limit_mib))
-            .await?
-            .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+            .update_vm_for_record(&record, move |r| {
+                r.cuda_vram_limit_mib = Some(limit_mib);
+                Ok(())
+            })
+            .await?;
     }
 
     // Like forkPoolSize above, an explicit forkable start is a durable launch
@@ -4202,9 +4586,11 @@ pub async fn start_machine(
     if query.forkable && !record.forkable {
         record.forkable = true;
         state
-            .update_vm(&name, |r| r.forkable = true)
-            .await?
-            .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+            .update_vm_for_record(&record, |r| {
+                r.forkable = true;
+                Ok(())
+            })
+            .await?;
     }
 
     // A machine with no network cannot pull its registry image in-guest; the
@@ -4222,14 +4608,15 @@ pub async fn start_machine(
             None => crate::registry::PullAuth::FromConfig,
         };
         let image = record.image.clone().unwrap_or_default();
+        refuse_private_registry_pull(&image).await?;
         let fetched = crate::image_store::fetch_image_archive(&image, &auth).await?;
         record.pin_host_fetched_image(fetched.local.clone(), fetched.digest.clone());
         state
-            .update_vm(&name, move |r| {
-                r.pin_host_fetched_image(fetched.local, fetched.digest)
+            .update_vm_for_record(&record, move |r| {
+                r.pin_host_fetched_image(fetched.local, fetched.digest);
+                Ok(())
             })
-            .await?
-            .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+            .await?;
     }
 
     let mounts = record.host_mounts();
@@ -4245,7 +4632,7 @@ pub async fn start_machine(
     // Uses subprocess launch to avoid macOS fork-in-multithreaded-process issue.
     let name_clone = name.clone();
     let storage_gb = record.storage_gb;
-    let overlay_gb = record.overlay_gb;
+    let reviewed_record = record.clone();
     let source_smolmachine = record.packed_layer_source().map(str::to_owned);
     let image_on_storage = record.packed_image_on_storage;
     let launch_image = record.image.clone();
@@ -4267,6 +4654,8 @@ pub async fn start_machine(
         && record.golden.is_none())
     .then(|| record.image.clone())
     .flatten();
+    let pull_platform = record.image_platform().map(str::to_owned);
+    let seeds_platform = crate::image_seed::serves_platform(pull_platform.as_deref());
     let start_has_credentials = registry_auth.is_some();
     let seed_auth = match &registry_auth {
         Some(auth) => crate::registry::PullAuth::Basic {
@@ -4275,19 +4664,33 @@ pub async fn start_machine(
         },
         None => crate::registry::PullAuth::FromConfig,
     };
-    let (manager, pid) = tokio::task::spawn_blocking(move || {
+    let (manager, pid, pid_start_time) = tokio::task::spawn_blocking(move || {
+        crate::network::private_floor::log_record_hosts_blocked_by_private_floor(
+            &name_clone,
+            &restore_record,
+        );
         let mut seed_image = seed_image;
+        let seedable_image = |image: &str| {
+            seeds_platform
+                .then(|| crate::image_seed::seedable_image(&name_clone, Some(image), storage_gb))
+                .flatten()
+        };
         if let Some(image) = preseeded_image {
-            match crate::image_seed::revalidate_seed(&name_clone, &image, &seed_auth) {
+            match crate::image_seed::revalidate_seed(
+                &name_clone,
+                &image,
+                &seed_auth,
+                crate::image_seed::api_digest_ttl(),
+            ) {
                 Ok(true) => {}
                 Ok(false) => {
-                    seed_image = crate::image_seed::seedable_image(&name_clone, Some(&image), storage_gb);
+                    seed_image = seedable_image(&image);
                 }
                 Err(error) => {
                     // The rejected disk is gone, so the machine can take a seed
                     // of the image it boots now, such as its host-fetched archive.
                     tracing::warn!(machine = %name_clone, %error, "pre-created image seed rejected");
-                    seed_image = crate::image_seed::seedable_image(&name_clone, Some(&image), storage_gb);
+                    seed_image = seedable_image(&image);
                 }
             }
             // A fresh machine still has the blank disk its create made. When
@@ -4301,7 +4704,7 @@ pub async fn start_machine(
                     start_has_credentials,
                 )
             {
-                seed_image = crate::image_seed::seedable_image(&name_clone, Some(&image), storage_gb);
+                seed_image = seedable_image(&image);
             }
         }
         if let Some(image) = seed_image {
@@ -4314,7 +4717,7 @@ pub async fn start_machine(
                         &image,
                         &seed_auth,
                         storage_gb,
-                        None,
+                        crate::image_seed::api_digest_ttl(),
                         None,
                         None,
                     )
@@ -4323,7 +4726,7 @@ pub async fn start_machine(
                 tracing::warn!(machine = %name_clone, %error, "no image seed; pulling in the guest");
             }
         }
-        let manager = AgentManager::for_vm_with_sizes(&name_clone, storage_gb, overlay_gb)
+        let manager = AgentManager::for_vm_record(&reviewed_record)
             .map_err(|e| format!("failed to create agent manager: {}", e))?;
 
         // Wire pre-extracted layers if this machine was created from a .smolmachine.
@@ -4371,11 +4774,14 @@ pub async fn start_machine(
         }
 
         let pid = manager.child_pid();
-        Ok::<_, String>((manager, pid))
+        Ok::<_, String>((manager, pid, pid.and_then(process_start_time)))
     })
     .await
     .map_err(|e| ApiError::internal(format!("task error: {}", e)))?
     .map_err(classify_launch_error)?;
+
+    record.pid = pid;
+    record.pid_start_time = pid_start_time;
 
     // Register in ApiState so exec/run/container endpoints can find it
     let mut entry = machine_entry_from_record(&record, manager);
@@ -4393,12 +4799,15 @@ pub async fn start_machine(
     // double-launched. Best-effort: a launch failure leaves a reachable VM
     // (Running, exec-able) rather than failing the start and stranding a retry
     // on the early-return path where the workload would never get launched.
+    // Why the image's workload did not start, when the VM did: reported on the
+    // response so the caller can see a machine whose server is not running.
+    let mut workload_error: Option<String> = None;
     if let Some(image) = record.image.clone().filter(|_| !restoring_checkpoint) {
         let entry = state.get_machine(&name)?;
         let mut command = record.entrypoint.clone();
         command.extend(record.cmd.clone());
         let mut env = record.env.clone();
-        env.extend(super::record_secret_refs_env(&entry)?);
+        env.extend(super::record_secret_refs_env(&entry, Some(&record))?);
         // Remote volumes mount inside the workload container; build the mount
         // script here and let the agent run it ahead of the image-resolved
         // command, so a service image's own entrypoint is preserved.
@@ -4416,7 +4825,7 @@ pub async fn start_machine(
         let overlay_id = crate::workload::persistent_overlay_owner_with_lineage(
             &name,
             record.golden.as_deref(),
-            record.fork_overlay_owner.as_deref(),
+            record.overlay_lineage(),
         );
         // Pull the image FIRST, as a FATAL step. A pull failure — the image /
         // tag doesn't exist, is private without access, or the machine has no
@@ -4441,6 +4850,9 @@ pub async fn start_machine(
                 if let Some(auth) = pull_auth {
                     opts = opts.auth(auth);
                 }
+                if let Some(platform) = pull_platform {
+                    opts = opts.oci_platform(platform);
+                }
                 c.pull(&image_pull, opts)?;
             }
             Ok(())
@@ -4456,7 +4868,7 @@ pub async fn start_machine(
             // machine is stopped with no live process and is cleanly retryable
             // (e.g. once a transient registry outage
             // clears) and deletable — then surface the pull failure.
-            let st = pid.and_then(process_start_time);
+            let st = pid_start_time;
             let name_rb = name.clone();
             let stopped = tokio::task::spawn_blocking(move || {
                 shutdown_machine_process(&name_rb, pid, st, false)
@@ -4464,7 +4876,7 @@ pub async fn start_machine(
             .await
             .unwrap_or(false);
             if stopped {
-                reconcile_confirmed_stopped_machine(&state, &name, false).await?;
+                reconcile_confirmed_stopped_machine(&state, &record, false).await?;
             } else {
                 tracing::warn!(machine = %name, "image pull failed and VM teardown is incomplete; retaining the launch lock");
             }
@@ -4495,20 +4907,49 @@ pub async fn start_machine(
                 error = ?e,
                 "failed to launch image workload after start; VM is up but its server is not running"
             );
+            metrics::counter!("smolvm_workload_launch_failures_total").increment(1);
+            workload_error = Some(e.message().to_string());
         }
     }
 
-    // Capture start time for PID verification
-    let pid_start_time = pid.and_then(process_start_time);
     // Past the fatal pull above, the machine's storage holds its image.
     let image_on_storage = record.image.is_some() && !restoring_checkpoint;
 
-    // Persist state to database (off the reactor)
-    let record = state
-        .update_vm(&name, move |r| {
+    let record =
+        persist_started_machine(&state, &record, pid, pid_start_time, image_on_storage).await?;
+
+    // Build response directly with state=running. We just confirmed the VM
+    // is running (wait_for_ready passed), so we bypass actual_state() which
+    // may falsely report "stopped" on macOS due to setsid/session-leader
+    // PID visibility issues.
+    let mut info = machine_info(&name, &record).await?;
+    info.state = "running".to_string();
+    info.pid = pid;
+    info.workload_error = workload_error;
+    Ok(Json(info))
+}
+
+/// Finish the exact boot this request observed; a delayed image pull may not
+/// publish Running over a later execution or a recreated machine.
+async fn persist_started_machine(
+    state: &ApiState,
+    record: &VmRecord,
+    pid: Option<i32>,
+    pid_start_time: Option<u64>,
+    image_on_storage: bool,
+) -> Result<VmRecord, ApiError> {
+    state
+        .update_vm_for_record(record, move |r| {
+            if (r.pid, r.pid_start_time) != (pid, pid_start_time) {
+                return Err(SmolvmError::agent_conflict(
+                    "finish machine start",
+                    "machine process changed before startup completed",
+                ));
+            }
             r.state = RecordState::Running;
             r.pid = pid;
             r.pid_start_time = pid_start_time;
+            r.engine_build = Some(crate::ENGINE_BUILD.to_string());
             if image_on_storage {
                 r.mark_image_on_storage();
             }
@@ -4517,23 +4958,9 @@ pub async fn start_machine(
             // exhausted max_retries can be restarted and supervised again.
             r.restart.user_stopped = false;
             r.restart.restart_count = 0;
+            Ok(())
         })
-        .await?
-        .ok_or_else(|| {
-            ApiError::NotFound(format!(
-                "machine '{}' disappeared from database during start",
-                name
-            ))
-        })?;
-
-    // Build response directly with state=running. We just confirmed the VM
-    // is running (wait_for_ready passed), so we bypass actual_state() which
-    // may falsely report "stopped" on macOS due to setsid/session-leader
-    // PID visibility issues.
-    let mut info = record_to_info(&name, &record);
-    info.state = "running".to_string();
-    info.pid = pid;
-    Ok(Json(info))
+        .await
 }
 
 /// Classify a fork-preparation failure into the right HTTP status. The golden
@@ -4609,6 +5036,7 @@ pub async fn fork_machine(
     Path(golden): Path<String>,
     Json(req): Json<ForkRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     fork_machine_inner(state, golden, req).await.map(Json)
 }
 
@@ -4634,7 +5062,148 @@ pub async fn branch_machine(
     Path(source): Path<String>,
     Json(req): Json<ForkRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
     fork_machine_inner(state, source, req).await.map(Json)
+}
+
+/// Child names for a batch branch: the caller's `names`, or `count` names
+/// `<prefix>-<n>` that skip the ones in `taken`, as the cloud API names them.
+fn batch_child_names(
+    req: &ForkBatchRequest,
+    source: &str,
+    taken: &std::collections::HashSet<String>,
+) -> Result<Vec<String>, ApiError> {
+    let names: Vec<String> = if !req.names.is_empty() {
+        req.names.clone()
+    } else {
+        if req.count == 0 {
+            return Err(ApiError::Unprocessable(
+                "batch branch requires `count` >= 1 or a non-empty `names`".into(),
+            ));
+        }
+        let prefix = req.name_prefix.as_deref().unwrap_or(source);
+        (1..)
+            .map(|i| format!("{prefix}-{i}"))
+            .filter(|name| !taken.contains(name))
+            .take(req.count as usize)
+            .collect()
+    };
+    if names.len() as u32 > crate::api::types::MAX_BRANCH_BATCH {
+        return Err(ApiError::Unprocessable(format!(
+            "batch branch size {} exceeds the maximum of {}",
+            names.len(),
+            crate::api::types::MAX_BRANCH_BATCH
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for name in &names {
+        if !seen.insert(name.as_str()) {
+            return Err(ApiError::Unprocessable(format!(
+                "duplicate child name '{name}' in batch"
+            )));
+        }
+    }
+    Ok(names)
+}
+
+/// Branch a running source into many children, in the cloud API's shape. All
+/// or nothing: a child that fails deletes every child made before it.
+#[utoipa::path(
+    post,
+    path = "/api/v1/machines/{name}/branches/batch",
+    tag = "Machines",
+    params(("name" = String, Path, description = "Branch source name")),
+    request_body = ForkBatchRequest,
+    responses(
+        (status = 201, description = "Children created, in request order", body = ForkBatchResponse),
+        (status = 404, description = "Source not found", body = ApiErrorResponse),
+        (status = 409, description = "A child could not be branched; none were kept", body = ApiErrorResponse),
+        (status = 422, description = "Invalid batch", body = ApiErrorResponse)
+    )
+)]
+pub async fn branch_machines_batch(
+    State(state): State<Arc<ApiState>>,
+    Path(source): Path<String>,
+    Json(req): Json<ForkBatchRequest>,
+) -> Result<(axum::http::StatusCode, Json<ForkBatchResponse>), ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
+    batch_branch(state, source, req).await
+}
+
+/// The older name of `POST .../branches/batch`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/machines/{name}/fork-batch",
+    tag = "Machines",
+    params(("name" = String, Path, description = "Branch source name")),
+    request_body = ForkBatchRequest,
+    responses(
+        (status = 201, description = "Children created, in request order", body = ForkBatchResponse),
+        (status = 404, description = "Source not found", body = ApiErrorResponse),
+        (status = 409, description = "A child could not be branched; none were kept", body = ApiErrorResponse),
+        (status = 422, description = "Invalid batch", body = ApiErrorResponse)
+    )
+)]
+pub async fn fork_machines_batch(
+    State(state): State<Arc<ApiState>>,
+    Path(source): Path<String>,
+    Json(req): Json<ForkBatchRequest>,
+) -> Result<(axum::http::StatusCode, Json<ForkBatchResponse>), ApiError> {
+    crate::api::cache_base_budget::defend_reserve(&state).await;
+    batch_branch(state, source, req).await
+}
+
+async fn batch_branch(
+    state: Arc<ApiState>,
+    source: String,
+    req: ForkBatchRequest,
+) -> Result<(axum::http::StatusCode, Json<ForkBatchResponse>), ApiError> {
+    let record = state
+        .lookup_vm(&source)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", source)))?;
+    let taken: std::collections::HashSet<String> = state
+        .db()
+        .list_vms()
+        .map_err(ApiError::database)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let names = batch_child_names(&req, &source, &taken)?;
+    let labels = req.labels.clone().unwrap_or_else(|| record.labels.clone());
+    let mut clones = Vec::with_capacity(names.len());
+    for name in names {
+        let child: ForkRequest = serde_json::from_value(serde_json::json!({
+            "name": name,
+            "branchable": req.branchable,
+            "freezeSource": req.freeze_source,
+            "keepMachineId": req.keep_machine_id,
+            "labels": labels,
+            "ports": req.ports,
+        }))
+        .map_err(|error| ApiError::internal(format!("build branch request: {error}")))?;
+        match fork_machine_inner(state.clone(), source.clone(), child).await {
+            Ok(info) => clones.push(info),
+            Err(error) => {
+                for made in &clones {
+                    let _ = delete_machine_transaction(
+                        state.clone(),
+                        made.name.clone(),
+                        DeleteQuery {
+                            force: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok((
+        axum::http::StatusCode::CREATED,
+        Json(ForkBatchResponse { clones }),
+    ))
 }
 
 /// Internal fork entry point shared by the HTTP handler and pool reconciler.
@@ -4713,10 +5282,28 @@ async fn branch_batch_transaction(
     golden: &str,
     batch: Vec<crate::api::state::QueuedBranch>,
 ) {
+    let _source_admission = match state.db().admit_machine_mutation(golden) {
+        Ok(admission) => admission,
+        Err(error) => {
+            let error = ApiError::from(error);
+            for queued in batch {
+                let _ = queued.reply.send(Err(error.clone()));
+            }
+            return;
+        }
+    };
+    let mut clone_admissions = Vec::with_capacity(batch.len());
     let mut accepted = Vec::with_capacity(batch.len());
     let mut names = std::collections::HashSet::new();
     let mut host_ports = std::collections::HashSet::new();
     for queued in batch {
+        match state.db().admit_machine_mutation(&queued.req.name) {
+            Ok(admission) => clone_admissions.push(admission),
+            Err(error) => {
+                let _ = queued.reply.send(Err(ApiError::from(error)));
+                continue;
+            }
+        }
         match check_queued_branch(state, golden, &queued.req, &mut names, &mut host_ports).await {
             Ok(fork_env) => accepted.push((queued, fork_env)),
             Err(error) => {
@@ -4875,6 +5462,7 @@ async fn prepare_and_boot_branches(
                     prep,
                     PreparedForkBoot {
                         share_weights: queued.req.share_weights,
+                        keep_machine_id: queued.req.keep_machine_id,
                         fork_env,
                         wait_ready,
                         hold: false,
@@ -4982,9 +5570,12 @@ async fn fork_machine_transaction(
     req: ForkRequest,
     reply: &tokio::sync::oneshot::Sender<Result<MachineInfo, ApiError>>,
 ) -> Result<MachineInfo, ApiError> {
+    let _source_admission = state.db().admit_machine_mutation(&golden)?;
+    let _clone_admission = state.db().admit_machine_mutation(&req.name)?;
     let clone = req.name.clone();
     let pinned_ports = branch_pins(&req.ports)?;
     let req_share_weights = req.share_weights;
+    let req_keep_machine_id = req.keep_machine_id;
     let req_forkable = req.forkable;
     let req_hold = req.hold;
     let source_policy = if req.freeze_source {
@@ -5128,6 +5719,7 @@ async fn fork_machine_transaction(
         prep,
         PreparedForkBoot {
             share_weights: req_share_weights,
+            keep_machine_id: req_keep_machine_id,
             fork_env,
             wait_ready,
             hold: req_hold,
@@ -5253,6 +5845,7 @@ pub(crate) async fn fork_held_machines_inner(
                         prep,
                         PreparedForkBoot {
                             share_weights,
+                            keep_machine_id: false,
                             fork_env: Vec::new(),
                             wait_ready: true,
                             hold: true,
@@ -5317,6 +5910,8 @@ where
 
 struct PreparedForkBoot {
     share_weights: bool,
+    /// Leave the source's machine-id in the clone (same-tenant cache affinity).
+    keep_machine_id: bool,
     fork_env: Vec<(String, String)>,
     wait_ready: bool,
     hold: bool,
@@ -5350,6 +5945,9 @@ async fn boot_prepared_fork_inner(
     prep: crate::agent::fork::PreparedFork,
     boot: PreparedForkBoot,
 ) -> Result<MachineInfo, ApiError> {
+    // The blocking boot owns `prep`, but publication happens after it returns.
+    // Keep other processes out through both phases and any rollback.
+    let _startup_lock = prep.startup_lock.clone();
     let inherited_interceptor = if prep.clone_record.external_interceptor_required {
         let source = prep.clone_record.golden.as_deref().ok_or_else(|| {
             ApiError::BadRequest("intercepted branch has no source machine".into())
@@ -5374,6 +5972,7 @@ async fn boot_prepared_fork_inner(
     };
     let PreparedForkBoot {
         share_weights,
+        keep_machine_id,
         fork_env,
         wait_ready,
         hold,
@@ -5393,9 +5992,8 @@ async fn boot_prepared_fork_inner(
         let ports = record.port_mappings();
         let resources = record.vm_resources();
 
-        let manager =
-            AgentManager::for_vm_with_sizes(&clone_b, record.storage_gb, record.overlay_gb)
-                .map_err(|e| format!("failed to create agent manager: {}", e))?;
+        let manager = AgentManager::for_vm_record(&record)
+            .map_err(|e| format!("failed to create agent manager: {}", e))?;
 
         let mut features = crate::api::state::build_launch_features(
             Some(&clone_b),
@@ -5440,7 +6038,7 @@ async fn boot_prepared_fork_inner(
             let _ = db.remove_vm(&clone_b);
         };
         crate::agent::fork::fail_closed_on_rejuvenation(
-            crate::agent::fork::rejuvenate_clone(&clone_b, &record),
+            crate::agent::fork::rejuvenate_clone_with(&clone_b, &record, keep_machine_id),
             teardown,
         )
         .map_err(|e| {
@@ -5534,6 +6132,7 @@ async fn boot_prepared_fork_inner(
             r.state = RecordState::Running;
             r.pid = pid;
             r.pid_start_time = pid_start_time;
+            r.engine_build = Some(crate::ENGINE_BUILD.to_string());
         })
         .await?
         .ok_or_else(|| {
@@ -5543,7 +6142,7 @@ async fn boot_prepared_fork_inner(
             ))
         })?;
 
-    let mut info = record_to_info(&clone, &record);
+    let mut info = machine_info(&clone, &record).await?;
     info.state = "running".to_string();
     info.pid = pid;
     Ok(info)
@@ -5567,6 +6166,37 @@ pub async fn release_held_fork(
     State(state): State<Arc<ApiState>>,
     Path(clone): Path<String>,
     Json(req): Json<ForkReleaseRequest>,
+) -> Result<Json<MachineInfo>, ApiError> {
+    release_held(state, clone, req).await
+}
+
+/// Assign job parameters and release one held branch-pool slot: the newer
+/// name of `fork-release`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/machines/{name}/branch-release",
+    tag = "Machines",
+    params(("name" = String, Path, description = "Held branch name")),
+    request_body = ForkReleaseRequest,
+    responses(
+        (status = 200, description = "Held branch assigned and released", body = MachineInfo),
+        (status = 404, description = "Branch not found", body = ApiErrorResponse),
+        (status = 409, description = "Machine is not a held branch slot", body = ApiErrorResponse),
+        (status = 500, description = "Activation failed", body = ApiErrorResponse)
+    )
+)]
+pub async fn release_held_branch(
+    State(state): State<Arc<ApiState>>,
+    Path(clone): Path<String>,
+    Json(req): Json<ForkReleaseRequest>,
+) -> Result<Json<MachineInfo>, ApiError> {
+    release_held(state, clone, req).await
+}
+
+async fn release_held(
+    state: Arc<ApiState>,
+    clone: String,
+    req: ForkReleaseRequest,
 ) -> Result<Json<MachineInfo>, ApiError> {
     let lifecycle = state.lifecycle_lock(&clone);
     let _guard = lifecycle.lock().await;
@@ -5642,7 +6272,7 @@ pub async fn release_held_fork(
         ))
     })?;
     debug_assert_eq!(activated, merged);
-    Ok(Json(record_to_info(&clone, &updated)))
+    Ok(Json(machine_info(&clone, &updated).await?))
 }
 
 /// Optional identity used to fence delayed cloud retries.
@@ -5664,19 +6294,50 @@ pub async fn pause_machine(
     Path(name): Path<String>,
     Query(query): Query<PauseOperationQuery>,
 ) -> Result<Json<MachineInfo>, ApiError> {
-    saved_execution_operation(state, name, false, query.operation_id).await
+    saved_execution_operation(state, name, false, query.operation_id, Default::default()).await
 }
 
 /// Resume saved execution under the same machine name.
 #[utoipa::path(post, path = "/api/v1/machines/{name}/resume", tag = "Machines",
     params(("name" = String, Path, description = "Machine name")),
-    responses((status = 200, description = "Machine resumed", body = MachineInfo)))]
+    request_body = Option<crate::api::types::ResumeMachineRequest>,
+    responses(
+        (status = 200, description = "Machine resumed", body = MachineInfo),
+        (status = 400, description = "Invalid or missing interceptor binding", body = ApiErrorResponse)
+    ))]
 pub async fn resume_machine(
     State(state): State<Arc<ApiState>>,
     Path(name): Path<String>,
     Query(query): Query<PauseOperationQuery>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
 ) -> Result<Json<MachineInfo>, ApiError> {
-    saved_execution_operation(state, name, true, query.operation_id).await
+    let request: crate::api::types::ResumeMachineRequest = optional_json_body(&headers, &body)?;
+    let mediated_egress = request
+        .egress_interceptor
+        .as_ref()
+        .is_some_and(|spec| spec.mediated);
+    let external_interceptor = request
+        .egress_interceptor
+        .map(|spec| {
+            spec.endpoint()
+                .map_err(|error| ApiError::BadRequest(error.into()))
+        })
+        .transpose()?;
+    crate::api::cache_base_budget::defend_reserve(&state).await;
+    saved_execution_operation(
+        state,
+        name,
+        true,
+        query.operation_id,
+        crate::embedded::ResumeOptions {
+            detached: true,
+            external_interceptor,
+            mediated_egress,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 async fn saved_execution_operation(
@@ -5684,10 +6345,12 @@ async fn saved_execution_operation(
     name: String,
     resume: bool,
     operation: Option<String>,
+    mut options: crate::embedded::ResumeOptions,
 ) -> Result<Json<MachineInfo>, ApiError> {
     let guard = state.lifecycle_lock(&name).lock_owned().await;
     // The operation owns its lock even if the HTTP caller disconnects.
     tokio::task::spawn_blocking(move || {
+        let _admission = state.db().admit_machine_mutation(&name)?;
         let _guard = guard;
         let runtime = crate::embedded::EmbeddedRuntime::with_db(state.db().clone());
         if resume {
@@ -5696,17 +6359,65 @@ async fn saved_execution_operation(
                 .get_vm(&name)
                 .map_err(ApiError::database)?
                 .ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
+            // A resume boots a VMM from the record like a start does, so it
+            // answers to the same gate.
+            state.ensure_nested_virt_allowed(record.nested_virt.unwrap_or(false))?;
+            // Validate before stopping a retained VMM or installing any of
+            // the saved execution. A completed resume remains an idempotent
+            // no-op and does not need (or replace) an interceptor binding.
+            if record.paused_checkpoint.is_some() {
+                options.validate_for_record(&record).map_err(|error| match error {
+                    SmolvmError::Config { reason, .. } => ApiError::BadRequest(reason),
+                    error => ApiError::from(error),
+                })?;
+            }
+            // Nothing a retry or the server can mend: the caller has to
+            // choose, so it is a conflict and not a failure of the server.
+            if crate::portable_checkpoint::paused_memory_lost(&record) {
+                return Err(ApiError::Conflict(
+                    "the machine's paused RAM image is lost, so it cannot be resumed; stop gives the pause up and leaves the machine stopped with its disks as they are"
+                        .into(),
+                ));
+            }
             if !record.is_process_alive() {
                 if let Ok(entry) = state.get_machine(&name) {
                     entry.lock().manager.mark_stopped();
                 }
             }
-            match operation {
-                Some(operation) => {
-                    runtime.resume_machine_detached_with_operation(&name, &operation)
+            options.operation_id = operation;
+            let options_endpoint = options.external_interceptor;
+            let launched = runtime.resume_machine_with(&name, options)?;
+            if launched {
+                // The server's entry for the machine is the one from before the
+                // pause, which the pause marked stopped. Exec asks that entry
+                // whether the machine runs, so it is rebuilt from the resumed
+                // record on every resume, not only when an interceptor is bound:
+                // left stale, an exec right after a 200 answered "not running"
+                // for about a second (issue #2692).
+                let record = state.db().get_vm(&name)?.ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
+                let manager = AgentManager::for_existing_vm_record(&record)?;
+                let mut entry = machine_entry_from_record(&record, manager);
+                // Branches of a resumed source must inherit this launch's
+                // binding, including after the server forgot its old registry;
+                // without a new one the machine keeps the binding it had.
+                entry.external_interceptor = options_endpoint.or_else(|| {
+                    state.get_machine(&name).ok().and_then(|old| old.lock().external_interceptor)
+                });
+                state.insert_machine(&name, entry);
+                // A 200 means ready for exec, as after a start: wait until the
+                // entry exec consults reaches the resumed agent.
+                let entry = state.get_machine(&name)?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while entry.lock().manager.try_connect_existing().is_none() {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(ApiError::internal(format!(
+                            "machine '{name}' resumed but its agent did not answer within 30 s"
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
-                None => runtime.resume_machine_detached(&name),
             }
+            Ok(())
         } else if let Some(operation) = operation {
             runtime.pause_machine_with_operation(&name, &operation)
         } else {
@@ -5723,6 +6434,7 @@ async fn saved_execution_operation(
             .get_vm(&name)
             .map_err(ApiError::database)?
             .ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
+        // Already on a blocking thread.
         Ok(Json(record_to_info(&name, &record)))
     })
     .await
@@ -5730,6 +6442,16 @@ async fn saved_execution_operation(
 }
 
 /// Download a paused machine's saved execution without consuming it.
+#[utoipa::path(
+    get,
+    path = "/api/v1/machines/{name}/pause/checkpoint",
+    tag = "Machines",
+    params(("name" = String, Path, description = "Machine name")),
+    responses(
+        (status = 200, description = "The paused execution's checkpoint artifact", content_type = "application/octet-stream"),
+        (status = 404, description = "Machine not found or not paused", body = ApiErrorResponse)
+    )
+)]
 pub async fn paused_checkpoint(
     State(state): State<Arc<ApiState>>,
     Path(name): Path<String>,
@@ -5829,6 +6551,19 @@ pub async fn stop_machine(
     Path(name): Path<String>,
     Query(query): Query<crate::api::types::StopQuery>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    with_owned_operation(move |reply| async move {
+        let result = stop_machine_transaction(state, name, query).await;
+        let _ = reply.send(result);
+    })
+    .await
+}
+
+async fn stop_machine_transaction(
+    state: Arc<ApiState>,
+    name: String,
+    query: crate::api::types::StopQuery,
+) -> Result<Json<MachineInfo>, ApiError> {
+    let _admission = state.db().admit_machine_mutation(&name)?;
     let stop_timeout = query.timeout;
     crate::workload::validate_stop_settings(None, stop_timeout).map_err(ApiError::BadRequest)?;
     let stop_timeout = stop_timeout.map(std::time::Duration::from_secs);
@@ -5853,6 +6588,23 @@ pub async fn stop_machine(
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
 
     if record.paused_checkpoint.is_some() {
+        // A pause whose RAM image is lost can never be resumed: stopping it
+        // gives the pause up, which discards nothing that still exists, and
+        // leaves the machine stopped with its disks as they are.
+        let gave_up = tokio::task::spawn_blocking({
+            let name = name.clone();
+            move || crate::portable_checkpoint::give_up_lost_pause(&name)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("task error: {error}")))?
+        .map_err(ApiError::from)?;
+        if gave_up {
+            let record = state
+                .lookup_vm(&name)
+                .await?
+                .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+            return Ok(Json(machine_info(&name, &record).await?));
+        }
         return Err(ApiError::Conflict(
             "machine has saved execution; use resume or delete".into(),
         ));
@@ -5918,94 +6670,28 @@ pub async fn stop_machine(
         // return so either this request or a later start repairs the lifecycle.
         let record = if record.state == RecordState::Running || record.state == RecordState::Stopped
         {
-            reconcile_confirmed_stopped_machine(&state, &name, true).await?
+            reconcile_confirmed_stopped_machine(&state, &record, true).await?
         } else {
             record
         };
-        return Ok(Json(record_to_info(&name, &record)));
+        return Ok(Json(machine_info(&name, &record).await?));
     }
 
-    // A staged mount makes its guest-local copy authoritative while the VM is
-    // running. Flush it before graceful shutdown; if synchronization fails,
-    // leave the VM alive so the caller can retry instead of silently losing
-    // the only current copy. An unreachable agent cannot be synchronized, but
-    // its persistent storage disk remains available for a later restart.
-    if !record.staged_mounts.is_empty() && resolved != RecordState::Unreachable {
-        let sync_name = name.clone();
-        let sync_record = record.clone();
-        tokio::task::spawn_blocking(move || {
-            let manager = AgentManager::for_vm(&sync_name)?;
-            let mut client = AgentClient::connect_with_retry(manager.vsock_socket())?;
-            crate::staged_mount::sync_staged_mounts(&sync_record, &mut client)
-        })
-        .await
-        .map_err(|error| ApiError::internal(format!("task error: {error}")))?
-        .map_err(|error| ApiError::internal(format!("sync staged mounts: {error}")))?;
-    }
-
-    // Get PID and start time from database record - this is the source of truth
-    let pid = record.pid;
-    let pid_start_time = record.pid_start_time;
-
-    // Stop VM — prefer using the registered manager (which holds the flock)
-    // over creating a throwaway one. This ensures the flock is released so
-    // a subsequent start can re-acquire it.
     let entry = state.get_machine(&name).ok();
-    let name_clone = name.clone();
-    let frozen = resolved == RecordState::Frozen;
-    let stopped = tokio::task::spawn_blocking(move || {
-        // Carry WHY a stop failed, not just that it did. The reason is the only
-        // thing that distinguishes a guest too slow to confirm its flush from a
-        // wedged agent that will never answer, and a caller reading the API
-        // response never sees this node's log.
-        let outcome: Result<(), String> = if let Some(ref entry) = entry {
-            let e = entry.lock();
-            // A frozen fork base is snapshot-paused, so its agent cannot answer
-            // a shutdown request and its filesystems were quiesced when the
-            // checkpoint froze it. Asking anyway is how a machine that is safe
-            // to terminate ends up unstoppable. Clones were already refused
-            // above, so nothing still maps its memory or disks.
-            let stop = if frozen {
-                e.manager.stop_paused()
-            } else if let Some(stop_timeout) = stop_timeout {
-                e.manager.stop_with_timeout(stop_timeout)
-            } else {
-                e.manager.stop()
-            };
-            stop.map_err(|err| {
-                tracing::warn!(name = %name_clone, error = %err, "graceful stop failed; preserving the live VM for retry");
-                err.to_string()
-            })
-        } else if shutdown_machine_process(&name_clone, pid, pid_start_time, !frozen) {
-            Ok(())
+    let record = tokio::task::spawn_blocking(move || {
+        if let Some(entry) = entry {
+            entry.lock().manager.stop_persisted(&record, stop_timeout)
         } else {
-            Err("the VM process did not exit".to_string())
-        };
-        if outcome.is_ok() {
-            // Process is gone — detach this machine's case-sensitive layers
-            // volume (macOS hdiutil mount; no-op on Linux). The volume lives
-            // under the machine's data dir. The detach helper preserves it if
-            // a continuing source still has children referencing its layers.
-            smolvm_pack::extract::force_detach_layers_volume(
-                &crate::agent::machine_layers_cache_dir(&name_clone),
-            );
+            let manager = crate::agent::AgentManager::for_existing_vm_record(&record)?;
+            manager.detach();
+            manager.stop_persisted(&record, stop_timeout)
         }
-        outcome
     })
     .await
-    .map_err(|e| ApiError::internal(format!("task error: {}", e)))?;
+    .map_err(|error| ApiError::internal(format!("task error: {error}")))?
+    .map_err(ApiError::from)?;
 
-    if let Err(reason) = stopped {
-        return Err(ApiError::Internal(format!(
-            "machine '{name}' is still running because the stop did not complete: {reason}"
-        )));
-    }
-
-    // Persist stopped state and release the long-lived registry manager's flock
-    // through the same path used for already-dead and out-of-process stops.
-    let record = reconcile_confirmed_stopped_machine(&state, &name, true).await?;
-
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// Synchronize guest-local staged mounts without stopping the machine.
@@ -6024,6 +6710,18 @@ pub async fn sync_machine(
     State(state): State<Arc<ApiState>>,
     Path(name): Path<String>,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    with_owned_operation(move |reply| async move {
+        let result = sync_machine_transaction(state, name).await;
+        let _ = reply.send(result);
+    })
+    .await
+}
+
+async fn sync_machine_transaction(
+    state: Arc<ApiState>,
+    name: String,
+) -> Result<Json<MachineInfo>, ApiError> {
+    let _admission = state.db().admit_machine_mutation(&name)?;
     let lifecycle = state.lifecycle_lock(&name);
     let _guard = lifecycle.lock().await;
     let _source_lock = acquire_fork_source_lock(name.clone()).await?;
@@ -6032,29 +6730,30 @@ pub async fn sync_machine(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{name}' not found")))?;
     if record.staged_mounts.is_empty() {
-        return Ok(Json(record_to_info(&name, &record)));
+        return Ok(Json(machine_info(&name, &record).await?));
     }
     if let Some(error) = crate::staged_mount::refuse_detached_sync(&record, &name) {
         return Err(ApiError::Conflict(error.to_string()));
     }
-    if crate::agent::state_probe::resolve_state(&name, &record) != RecordState::Running {
+    let (probe_name, probe_record) = (name.clone(), record.clone());
+    let resolved = tokio::task::spawn_blocking(move || {
+        crate::agent::state_probe::resolve_state(&probe_name, &probe_record)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("task error: {error}")))?;
+    if resolved != RecordState::Running {
         return Err(ApiError::Conflict(format!(
             "machine '{name}' must be running to synchronize staged mounts"
         )));
     }
 
-    let sync_name = name.clone();
     let sync_record = record.clone();
-    tokio::task::spawn_blocking(move || {
-        let manager = AgentManager::for_vm(&sync_name)?;
-        let mut client = AgentClient::connect_with_retry(manager.vsock_socket())?;
-        crate::staged_mount::sync_staged_mounts(&sync_record, &mut client)
-    })
-    .await
-    .map_err(|error| ApiError::internal(format!("task error: {error}")))?
-    .map_err(|error| ApiError::internal(error.to_string()))?;
+    tokio::task::spawn_blocking(move || crate::staged_mount::sync_running_machine(&sync_record))
+        .await
+        .map_err(|error| ApiError::internal(format!("task error: {error}")))?
+        .map_err(ApiError::from)?;
 
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// `POST /drain` — explicit, control-initiated node drain (decommission).
@@ -6102,9 +6801,18 @@ pub async fn drain_machines(state: &Arc<ApiState>) -> bool {
     for (name, record) in running {
         let state = state.clone();
         handles.push(tokio::spawn(async move {
+            let admission = match state.db().admit_machine_mutation(&name) {
+                Ok(admission) => Arc::new(admission),
+                Err(error) => {
+                    tracing::warn!(machine = %name, %error, "drain refused by environment transfer");
+                    return false;
+                }
+            };
             let name_for_kill = name.clone();
             let entry = state.get_machine(&name).ok();
+            let blocking_admission = admission.clone();
             let stopped = tokio::task::spawn_blocking(move || {
+                let _admission = blocking_admission;
                 let _source_lock = match crate::agent::fork::lock_fork_source(&name_for_kill) {
                     Ok(lock) => lock,
                     Err(error) => {
@@ -6112,44 +6820,22 @@ pub async fn drain_machines(state: &Arc<ApiState>) -> bool {
                         return false;
                     }
                 };
-                if !record.staged_mounts.is_empty() {
-                    let sync_result = AgentManager::for_vm(&name_for_kill).and_then(|manager| {
-                        let mut client = AgentClient::connect_with_retry(manager.vsock_socket())?;
-                        crate::staged_mount::sync_staged_mounts(&record, &mut client)
-                    });
-                    if let Err(error) = sync_result {
-                        tracing::warn!(machine = %name_for_kill, error = %error, "drain: staged mount sync failed; leaving machine running");
-                        return false;
-                    }
+                let result = if let Some(entry) = entry {
+                    entry.lock().manager.stop_persisted(&record, None)
+                } else {
+                    crate::agent::AgentManager::for_existing_vm_record(&record).and_then(|manager| {
+                        manager.detach();
+                        manager.stop_persisted(&record, None)
+                    })
+                };
+                if let Err(error) = &result {
+                    tracing::warn!(machine = %name_for_kill, %error, "drain: stop failed; preserving the machine for retry");
                 }
-                // Both paths require guest quiescence before verified signals.
-                entry.as_ref().map(|e| e.lock().manager.stop().is_ok()).unwrap_or_else(||
-                    shutdown_machine_process(
-                        &name_for_kill,
-                        record.pid,
-                        record.pid_start_time,
-                        true,
-                    ))
+                result.is_ok()
             })
             .await
             .unwrap_or(false);
-            if stopped {
-                if let Ok(entry) = state.get_machine(&name) {
-                    entry.lock().manager.mark_stopped();
-                }
-                let _ = state
-                    .update_vm(&name, |r| {
-                        r.state = RecordState::Stopped;
-                        r.pid = None;
-                        r.pid_start_time = None;
-                        // A drain is a deliberate decommission: mark the machine
-                        // user-stopped so the restart supervisor does not resurrect it
-                        // in the window before the host is terminated (or if drain is
-                        // used standalone). An explicit start elsewhere clears this.
-                        r.restart.user_stopped = true;
-                    })
-                    .await;
-            }
+            drop(admission);
             tracing::info!(machine = %name, stopped, "drain: shutdown attempt finished");
             stopped
         }));
@@ -6182,7 +6868,8 @@ pub async fn drain_machines(state: &Arc<ApiState>) -> bool {
     tag = "Machines",
     params(
         ("name" = String, Path, description = "Machine name"),
-        ("cascade" = Option<bool>, Query, description = "Also delete clones forked from this machine (fork base cannot be removed while its clones depend on it)")
+        ("cascade" = Option<bool>, Query, description = "Also delete clones forked from this machine (fork base cannot be removed while its clones depend on it)"),
+        ("force" = Option<bool>, Query, description = "Do not let a running guest hold up the delete: its staged mounts get at most 30 s to synchronize (changes not synchronized by then are lost) and it is ended without the shutdown handshake")
     ),
     responses(
         (status = 200, description = "Machine deleted", body = DeleteResponse),
@@ -6196,6 +6883,19 @@ pub async fn delete_machine(
     Path(name): Path<String>,
     Query(query): Query<DeleteQuery>,
 ) -> Result<Json<DeleteResponse>, ApiError> {
+    with_owned_operation(move |reply| async move {
+        let result = delete_machine_transaction(state, name, query).await;
+        let _ = reply.send(result);
+    })
+    .await
+}
+
+async fn delete_machine_transaction(
+    state: Arc<ApiState>,
+    name: String,
+    query: DeleteQuery,
+) -> Result<Json<DeleteResponse>, ApiError> {
+    let _admission = state.db().admit_machine_deletion(&name)?;
     // Cascade: remove the entire lineage deepest-first so every qcow2 overlay
     // disappears before the image that backs it. The read is unlocked, but
     // delete_one re-checks direct dependants under each lifecycle lock, so a
@@ -6213,13 +6913,13 @@ pub async fn delete_machine(
             // when its fork pool is deleting its workers at the same time. That
             // clone is gone, which is what the cascade wants; failing here would
             // report the golden itself as not found and leave it half-deleted.
-            match delete_one(state.clone(), clone).await {
+            match delete_one_with(state.clone(), clone, query.force).await {
                 Ok(_) | Err(ApiError::NotFound(_)) => {}
                 Err(error) => return Err(error),
             }
         }
     }
-    delete_one(state, name).await.map(Json)
+    delete_one_with(state, name, query.force).await.map(Json)
 }
 
 /// Delete a single machine (no cascade): stop it, delete its data directory,
@@ -6230,120 +6930,58 @@ pub(crate) async fn delete_one(
     state: Arc<ApiState>,
     name: String,
 ) -> Result<DeleteResponse, ApiError> {
+    delete_one_with(state, name, false).await
+}
+
+/// [`delete_one`]; `force` keeps a running guest from holding up the delete
+/// (see `deletion::delete_machine_locked_with`).
+pub(crate) async fn delete_one_with(
+    state: Arc<ApiState>,
+    name: String,
+    force: bool,
+) -> Result<DeleteResponse, ApiError> {
     // A cleanup request may outlive its caller's deadline while waiting for a
     // branch. Keep it queued, and hold its locks through the blocking teardown.
     with_owned_operation(move |reply| async move {
-        let result = delete_one_transaction(state, name).await;
+        let sessions = state.exec_sessions().clone();
+        let machine = name.clone();
+        let result = delete_one_transaction(state, name, force).await;
+        if result.is_ok() {
+            // Its commands died with it; their ids must not be read on a
+            // machine that reuses the name.
+            sessions.forget_machine(&machine).await;
+        }
         let _ = reply.send(result);
     })
     .await
 }
 
-/// Remove a stopped machine's data directory, retrying while something is
-/// still adding entries to it. A delete under heavy guest I/O has failed with
-/// "Directory not empty" and then succeeded seconds later, so the writer
-/// settles: retry for a short while, and name what was left each time so the
-/// writer can be found.
-fn remove_data_dir_settling(name: &str, data_dir: &std::path::Path) -> std::io::Result<()> {
-    const ATTEMPTS: u32 = 6;
-    let mut attempt = 1;
-    loop {
-        match std::fs::remove_dir_all(data_dir) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error)
-                if error.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempt < ATTEMPTS =>
-            {
-                tracing::warn!(
-                    machine = name,
-                    attempt,
-                    left = %data_dir_entries(data_dir).join(", "),
-                    "machine data directory gained entries while it was removed; retrying"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(250 << attempt.min(4)));
-                attempt += 1;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Up to 20 paths still under `dir`, relative to it, for a removal diagnostic.
-fn data_dir_entries(dir: &std::path::Path) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(next) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&next) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            found.push(
-                path.strip_prefix(dir)
-                    .unwrap_or(&path)
-                    .display()
-                    .to_string(),
-            );
-            if found.len() >= 20 {
-                return found;
-            }
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                pending.push(path);
-            }
-        }
-    }
-    found
-}
-
-// Called with the lifecycle and fork-source locks held, after confirmed shutdown.
-// Keep filesystem and database I/O on the blocking thread.
+#[cfg(test)]
 fn remove_machine_data_and_record(
     state: &ApiState,
     name: &str,
     data_dir: &std::path::Path,
 ) -> Result<(), ApiError> {
-    match std::fs::symlink_metadata(data_dir) {
-        Ok(_) => {
-            // Shutdown was confirmed before entering this helper. Release the
-            // uid before removing its .vm-uid file, as in CLI deletion.
-            crate::process::free_vm_uid(&crate::agent::vm_uid_registry_dir(), data_dir);
-            remove_data_dir_settling(name, data_dir).map_err(|error| {
-                ApiError::internal(format!(
-                    "failed to remove data for machine '{name}': {error}; repair host storage and retry deletion"
-                ))
-            })?;
-            // Layers a pause pinned beside the data directory go with it.
-            if let Err(error) = crate::portable_checkpoint::remove_paused_layers(data_dir) {
-                tracing::warn!(machine = name, %error, "could not remove pinned layers");
-            }
-        }
-        // Storage may already be gone after an interrupted delete or DB failure.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        // Path::exists would hide permission and I/O errors as absence.
-        Err(error) => {
-            return Err(ApiError::internal(format!(
-                "failed to inspect data for machine '{name}': {error}; retry deletion after resolving the error"
-            )));
-        }
-    }
-    match state.remove_machine(name) {
-        Ok(_) => Ok(()),
-        Err(ApiError::NotFound(_)) => {
-            // Startup recovery can leave a record without an in-memory entry.
-            let removed = state.db().remove_vm(name).map_err(ApiError::database)?;
-            if removed.is_none() {
-                return Err(ApiError::NotFound(format!("machine '{name}' not found")));
-            }
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
+    let record = state
+        .db()
+        .get_vm(name)?
+        .ok_or_else(|| ApiError::NotFound(name.into()))?;
+    let mut ownership = state
+        .db()
+        .reserve_vm_deletion_at(&record, data_dir)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    ownership.prepare_delete()?;
+    crate::deletion::remove_owned_data_and_record(state.db(), ownership, name)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(())
 }
 
 async fn delete_one_transaction(
     state: Arc<ApiState>,
     name: String,
+    force: bool,
 ) -> Result<DeleteResponse, ApiError> {
+    let _admission = state.db().admit_machine_deletion(&name)?;
     // Hold the per-machine lifecycle lock across the whole delete so the layers
     // volume detach (before the data-dir removal) cannot race a concurrent
     // start's acquire+mount+launch (review finding #3). Acquired before the DB
@@ -6382,147 +7020,141 @@ async fn delete_one_transaction(
         }
     }
 
-    // A running staged mount owns state that is newer than its host source.
-    // Flush it before delete; on failure leave both the VM and its data dir
-    // intact so the caller can repair and retry.
-    if !record.staged_mounts.is_empty() {
-        match crate::agent::state_probe::resolve_state(&name, &record) {
-            RecordState::Running => {
-                let sync_name = name.clone();
-                let sync_record = record.clone();
-                tokio::task::spawn_blocking(move || {
-                    let manager = AgentManager::for_vm(&sync_name)?;
-                    let mut client = AgentClient::connect_with_retry(manager.vsock_socket())?;
-                    crate::staged_mount::sync_staged_mounts(&sync_record, &mut client)
-                })
-                .await
-                .map_err(|error| ApiError::internal(format!("task error: {error}")))?
-                .map_err(|error| ApiError::internal(format!("sync staged mounts: {error}")))?;
-            }
-            RecordState::Unreachable => {
-                return Err(ApiError::Conflict(format!(
-                    "machine '{name}' has unsynchronized staged mounts but its agent is unreachable"
-                )));
-            }
-            _ => {}
+    let state_delete = state.clone();
+    let reviewed = record.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Ok(entry) = state_delete.get_machine(&reviewed.name) {
+            let entry = entry.lock();
+            crate::deletion::delete_machine_locked_with(
+                state_delete.db(),
+                &reviewed,
+                Some(&entry.manager),
+                true,
+                false,
+                force,
+            )?;
+        } else {
+            crate::deletion::delete_machine_locked_with(
+                state_delete.db(),
+                &reviewed,
+                None,
+                true,
+                false,
+                force,
+            )?;
         }
-    }
-
-    // Get PID and start time from database record
-    let pid = record.pid;
-    let pid_start_time = record.pid_start_time;
-
-    // Stop if running (in blocking task)
-    let name_clone = name.clone();
-    let stopped = tokio::task::spawn_blocking(move || {
-        let ok = shutdown_machine_process(&name_clone, pid, pid_start_time, false);
-        if ok {
-            // Process is gone — detach this machine's case-sensitive layers
-            // volume (macOS hdiutil mount; no-op on Linux) before the data dir is
-            // removed below, otherwise `rm -rf` fails with "Resource busy". The
-            // dependent children were checked above; the detach helper also
-            // preserves any remaining child pack references.
-            smolvm_pack::extract::force_detach_layers_volume(
-                &crate::agent::machine_layers_cache_dir(&name_clone),
-            );
-        }
-        ok
+        state_delete.forget_deleted_machine(&reviewed.name)?;
+        Ok::<_, crate::Error>(())
     })
     .await
-    .map_err(|e| ApiError::internal(format!("task error: {}", e)))?;
-
-    if !stopped {
-        return Err(ApiError::Internal(format!(
-            "machine '{}' process (pid {}) is still alive after shutdown; not removing",
-            name,
-            pid.map(|p| p.to_string())
-                .unwrap_or_else(|| "unknown".into()),
-        )));
-    }
-
-    // Re-check for dependent clones now that the golden's process (and its fork
-    // control socket) is down. API forks share the lifecycle lock held here, but
-    // a separate CLI/embedded process has no access to that in-process lock and
-    // could have registered a clone after the initial check. Abort BEFORE
-    // removing the DB record or data dir — the clones' copy-on-write disks are
-    // backed by this golden's disks, so removing them would be silent data loss.
-    // The golden is left stopped with its disks intact; delete the clones and
-    // retry.
-    {
-        let db = state.db().clone();
-        let golden = name.clone();
-        let clones = tokio::task::spawn_blocking(move || db.dependent_clones(&golden))
-            .await
-            .map_err(|e| ApiError::internal(format!("task error: {}", e)))?
-            .map_err(ApiError::database)?;
-        if !clones.is_empty() {
-            return Err(ApiError::Conflict(format!(
-                "machine '{}' gained {} clone(s) during deletion ({}); their disks are backed by \
-                 its disks — delete the clones first",
-                name,
-                clones.len(),
-                clones.join(", ")
-            )));
-        }
-    }
-
-    // Free the machine's data BEFORE the registry write, not after — the same
-    // order `cli::vm_common::remove_vm_data_and_record` uses for the CLI path.
-    //
-    // The registry lives on a filesystem an operator may have sized to share
-    // with VM storage, and a workload that fills it leaves the database with no
-    // room to commit. Removing the record first then needs space the workload
-    // has already taken: the delete fails, the machine is stopped but
-    // undeletable, and every retry hits the same wall. Releasing the disk images
-    // first makes the delete self-financing — it frees far more than the record
-    // removal needs, so cleanup still works on a full disk.
-    let state_rm = state.clone();
-    let name_rm = name.clone();
-    let cleanup = tokio::task::spawn_blocking(move || {
-        remove_machine_data_and_record(&state_rm, &name_rm, &vm_data_dir(&name_rm))
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("task error: {e}")))?;
-    if let Err(error) = cleanup {
-        // The process is confirmed dead, but its record must survive for retry.
-        // Clear its PID so startup recovery does not discard it as a crashed VM,
-        // and suppress automatic restarts over potentially half-removed disks.
-        if let Ok(entry) = state.get_machine(&name) {
-            entry.lock().restart.user_stopped = true;
-        }
-        reconcile_confirmed_stopped_machine(&state, &name, true)
-            .await
-            .map_err(|reconcile_error| {
-                ApiError::internal(format!(
-                    "cleanup failed: {error:?}; failed to persist stopped state: {reconcile_error:?}"
-                ))
-            })?;
-        return Err(error);
-    }
+    .map_err(|error| ApiError::internal(format!("task error: {error}")))??;
     // The machine may have held the last lease on a shared extraction.
     #[cfg(target_os = "linux")]
     crate::artifact_cache::trim_unleased_shared_packs_soon();
 
-    if let Some(parent) = record.golden.clone() {
-        let db = state.db().clone();
-        let parent_for_log = parent.clone();
-        let cleanup = tokio::task::spawn_blocking(move || {
-            crate::agent::fork::collect_parent_generations_after_child_delete(&db, &parent)
-        })
-        .await;
-        match cleanup {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(parent = %parent_for_log, %error, "could not collect unreferenced fork generation")
-            }
-            Err(error) => {
-                tracing::warn!(parent = %parent_for_log, %error, "fork-generation cleanup task failed")
-            }
-        }
-    }
-
     crate::credentials::forget_values(&name);
     Ok(DeleteResponse { deleted: name })
+}
+
+/// Take machine `name`'s credential bindings lock off the async runtime; a change holding it too long is a 409.
+async fn bindings_lock(name: &str) -> Result<crate::credentials::BindingsLock, ApiError> {
+    let machine = name.to_string();
+    tokio::task::spawn_blocking(move || crate::credentials::lock_bindings(&machine))
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!("credential bindings lock task failed: {error}"))
+        })?
+        .map_err(ApiError::from)
+}
+
+/// Replace a machine's credential bindings.
+#[utoipa::path(
+    put,
+    path = "/api/v1/machines/{name}/credential-bindings",
+    tag = "Machines",
+    params(
+        ("name" = String, Path, description = "Machine name")
+    ),
+    request_body = CredentialBindingsRequest,
+    responses(
+        (status = 200, description = "Bindings saved; a running machine that booted with bindings uses them from its next request (`live`) but for those its guest cannot trust yet (`deferred`), one that booted without them from its next start", body = CredentialBindingsResponse),
+        (status = 400, description = "A binding is invalid, names a host outside the machine's allow-list, or would be added to a machine whose networking is off (bindings need outbound networking)", body = ApiErrorResponse),
+        (status = 404, description = "Machine not found", body = ApiErrorResponse),
+        (status = 409, description = "Saved, but the running machine could not take them; they apply from its next start. Or another change to the machine's bindings or credential CAs held them too long, and nothing changed", body = ApiErrorResponse),
+        (status = 422, description = "Nothing saved: the machine runs on a Kubernetes pod network, where bindings cannot be enforced, and the change adds or changes one", body = ApiErrorResponse)
+    )
+)]
+pub async fn put_credential_bindings(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    Json(req): Json<CredentialBindingsRequest>,
+) -> Result<Json<CredentialBindingsResponse>, ApiError> {
+    state
+        .lookup_vm(&name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    // The bindings lock first, waiting a bounded time for another change, and only then the lifecycle lock, so a
+    // stuck change never holds up the machine's start, stop or delete.
+    let lock = bindings_lock(&name).await?;
+    // Under the lifecycle lock so a start or stop cannot land between saving the bindings and handing them over.
+    let lifecycle = state.lifecycle_lock(&name);
+    let _guard = lifecycle.lock_owned().await;
+    state
+        .lookup_vm(&name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    let policy = smolvm_protocol::CredentialPolicy {
+        credentials: req.credentials,
+    };
+    let machine = name.clone();
+    // An API caller is untrusted: a binding it adds or changes never reads this host's values.
+    let set = tokio::task::spawn_blocking(move || {
+        crate::credentials::set_bindings(
+            &machine,
+            &lock,
+            crate::credentials::BindingsChanger::Untrusted,
+            |_| Ok(policy),
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("credential bindings task failed: {error}")))?;
+    let set = match set {
+        Ok(set) => set,
+        Err(error)
+            if error
+                .to_string()
+                .contains(crate::credentials::POD_NETWORK_REFUSAL) =>
+        {
+            return Err(ApiError::Unprocessable(error.to_string()))
+        }
+        Err(error)
+            if error.code() == "CONFLICT"
+                || error.to_string().contains("could not hand machine") =>
+        {
+            return Err(ApiError::Conflict(error.to_string()))
+        }
+        Err(error) => return Err(ApiError::BadRequest(error.to_string())),
+    };
+    // new exec sessions take the placeholders of the bindings as they are now
+    if let Ok(entry) = state.get_machine(&name) {
+        let mut entry = entry.lock();
+        entry.credentials = crate::credentials::CredentialLaunch::for_record(&name, &set.record);
+        // a variable that backed a binding stays out of plaintext, also where the record is not at hand
+        let withheld = &set.record.credential_withheld_variables;
+        entry.secret_refs.retain(|var, _| !withheld.contains(var));
+    }
+    let bindings = set
+        .record
+        .credential_policy
+        .iter()
+        .flat_map(|p| p.credentials.iter().map(|b| b.name.clone()))
+        .collect();
+    Ok(Json(CredentialBindingsResponse {
+        bindings,
+        live: set.live,
+        at_next_start: set.at_next_start,
+        deferred: set.deferred,
+    }))
 }
 
 /// Supply the values for a machine's credential bindings.
@@ -6535,9 +7167,10 @@ async fn delete_one_transaction(
     ),
     request_body = CredentialValuesRequest,
     responses(
-        (status = 204, description = "Values held for the machine's next boot"),
-        (status = 400, description = "A value names no binding of the machine", body = ApiErrorResponse),
-        (status = 404, description = "Machine not found", body = ApiErrorResponse)
+        (status = 204, description = "Values held for the machine's next boot, and in use at once on a running machine"),
+        (status = 400, description = "A value names no binding of the machine, or is longer than 8192 bytes", body = ApiErrorResponse),
+        (status = 404, description = "Machine not found", body = ApiErrorResponse),
+        (status = 409, description = "The machine runs but could not take the values; they still apply from its next boot", body = ApiErrorResponse)
     )
 )]
 pub async fn put_credential_values(
@@ -6559,13 +7192,28 @@ pub async fn put_credential_values(
             "machine '{name}' has no credential binding '{unknown}'"
         )));
     }
-    crate::credentials::supply_values(
-        &name,
-        req.values
-            .into_iter()
-            .map(|(k, v)| (k, zeroize::Zeroizing::new(v)))
-            .collect(),
-    );
+    for (binding, value) in &req.values {
+        smolvm_credentials::check_credential_value(binding, value).map_err(ApiError::BadRequest)?;
+    }
+    let values: std::collections::BTreeMap<String, zeroize::Zeroizing<String>> = req
+        .values
+        .into_iter()
+        .map(|(k, v)| (k, zeroize::Zeroizing::new(v)))
+        .collect();
+    // A running machine resolves from the values its boot was handed, so it
+    // gets the new ones directly; the held copy covers its next boot.
+    let running = record.actual_state() == RecordState::Running;
+    let live = running.then(|| values.clone());
+    crate::credentials::supply_values(&name, values);
+    if let Some(values) = live {
+        let machine = name.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::agent::apply_live_credential_values(&machine, &values)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("credential values task failed: {error}")))?
+        .map_err(|error| ApiError::Conflict(error.to_string()))?;
+    }
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -6608,7 +7256,7 @@ pub async fn set_machine_ports(
     .await
     .map_err(|error| ApiError::internal(format!("set ports task failed: {error}")))?
     .map_err(classify_set_ports_error)?;
-    Ok(Json(record_to_info(&name, &saved)))
+    Ok(Json(machine_info(&name, &saved).await?))
 }
 
 /// Set or clear a running machine's live CPU limit.
@@ -6652,7 +7300,7 @@ pub async fn set_machine_cpu_limit(
         crate::Error::Config { .. } => ApiError::BadRequest(error.to_string()),
         other => ApiError::from(other),
     })?;
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// A host port something else holds is `PortConflict`, which the control plane
@@ -6747,7 +7395,7 @@ pub async fn resize_machine(
         })?;
         return match record {
             crate::agent::live_resize::ResizeOutcome::Applied(record) => {
-                Ok(Json(record_to_info(&name, &record)))
+                Ok(Json(machine_info(&name, &record).await?))
             }
             crate::agent::live_resize::ResizeOutcome::Rejected {
                 operation_id,
@@ -6809,7 +7457,7 @@ pub async fn resize_machine(
 
     if req.storage_gb.unwrap_or(current_storage_gb) < current_storage_gb {
         return Err(ApiError::BadRequest(format!(
-            "storageGb cannot be smaller than current size ({} GiB)",
+            "diskGb cannot be smaller than current size ({} GiB)",
             current_storage_gb
         )));
     }
@@ -6822,7 +7470,7 @@ pub async fn resize_machine(
 
     if req.storage_gb.is_none() && req.overlay_gb.is_none() {
         return Err(ApiError::BadRequest(
-            "at least one of storageGb or overlayGb must be specified".into(),
+            "at least one of diskGb or overlayGb must be specified".into(),
         ));
     }
 
@@ -6860,7 +7508,7 @@ pub async fn resize_machine(
             ApiError::NotFound(format!("machine '{}' disappeared during resize", name))
         })?;
 
-    Ok(Json(record_to_info(&name, &record)))
+    Ok(Json(machine_info(&name, &record).await?))
 }
 
 /// Publish a stopped machine's cache disk, its base with everything the
@@ -7058,6 +7706,64 @@ pub async fn delete_cache_base(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+/// Fetch a cache base this server does not have yet, ahead of the first
+/// machine that needs it.
+///
+/// A base is fetched whole before a machine on it can start, and one of tens
+/// of GiB is minutes: the first start on each server after a new version was
+/// published waited 100 to 220 s for it (2026-12-09). The control plane asks
+/// here when a version is published, so the fetch is over before that start.
+/// Answers at once: the fetch goes on in the background, is the one a create
+/// that needs the base meanwhile waits for, and is verified against `sha256`
+/// before the base appears under its name.
+#[utoipa::path(
+    put,
+    path = "/api/v1/cache-bases/{base}",
+    tag = "Machines",
+    params(
+        ("base" = String, Path, description = "Cache base file name")
+    ),
+    request_body = crate::api::types::PrefetchCacheBaseRequest,
+    responses(
+        (status = 204, description = "The base is already here"),
+        (status = 202, description = "The fetch has started"),
+        (status = 400, description = "Invalid name, source or digest, or cache disks disabled", body = ApiErrorResponse),
+    )
+)]
+pub async fn prefetch_cache_base(
+    State(state): State<Arc<ApiState>>,
+    Path(base): Path<String>,
+    Json(req): Json<crate::api::types::PrefetchCacheBaseRequest>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let dir = state.cache_disk_dir()?;
+    crate::data::disk::validate_base_name(&base).map_err(ApiError::BadRequest)?;
+    let target = dir.join(&base);
+    if target.exists() {
+        crate::api::cache_base_budget::mark_used(&target);
+        return Ok(axum::http::StatusCode::NO_CONTENT);
+    }
+    // Refused here, not in the background where nobody would see it.
+    checked_checkpoint_source(&req.source_url)?;
+    if req.sha256.len() != 64 || !req.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::BadRequest(
+            "sha256 must be 64 hex characters".into(),
+        ));
+    }
+    let spec = crate::api::types::CacheDiskSpec {
+        base: base.clone(),
+        mount_path: String::new(),
+        source_url: Some(req.source_url),
+        sha256: Some(req.sha256),
+        slot: false,
+    };
+    tokio::spawn(async move {
+        if let Err(error) = fetch_cache_base(&state, &spec).await {
+            tracing::warn!(base = %base, ?error, "cache base prefetch failed");
+        }
+    });
+    Ok(axum::http::StatusCode::ACCEPTED)
+}
+
 /// Make `path` durable, touching `progress` as its data reaches the disk.
 ///
 /// One fsync of a freshly written base is a single long call: tens of
@@ -7197,6 +7903,10 @@ async fn fetch_cache_base(
             .unwrap_or_default();
         let partial =
             PartialDownload(dir.join(format!(".{base}.{}.{stamp}.partial", std::process::id())));
+        // Said before and after: a base is tens of GiB and its fetch is
+        // minutes of a create's start with nothing else in the log.
+        let fetch_started = std::time::Instant::now();
+        tracing::info!(base = %base, "fetching cache base");
         let actual = crate::api::cache_base_fetch::download(
             &client,
             &url,
@@ -7216,6 +7926,12 @@ async fn fetch_cache_base(
             Ok(()) => {
                 crate::data::disk::record_base_digest(&target, &expected);
                 drop(partial);
+                tracing::info!(
+                    base = %base,
+                    size_bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or_default(),
+                    elapsed_ms = fetch_started.elapsed().as_millis() as u64,
+                    "cache base fetched"
+                );
                 crate::api::cache_base_budget::make_room(&fetch_state).await;
                 Ok(())
             }
@@ -7371,32 +8087,7 @@ pub async fn update_machine_egress(
     let lifecycle = state.lifecycle_lock(&name);
     let _guard = lifecycle.lock_owned().await;
 
-    let record = state
-        .lookup_vm(&name)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
-
-    let actual_state = record.actual_state();
-    let running = match actual_state {
-        RecordState::Stopped | RecordState::Created => false,
-        RecordState::Running => true,
-        _ => {
-            return Err(ApiError::Conflict(format!(
-                "machine '{}' must be stopped or running before its egress changes. Current state: {:?}",
-                name, actual_state
-            )));
-        }
-    };
-    let (record, _egress_lock) = if running {
-        let lock = crate::agent::lock_live_egress(&name)?;
-        let fresh = state
-            .lookup_vm(&name)
-            .await?
-            .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
-        (fresh, Some(lock))
-    } else {
-        (record, None)
-    };
+    let (record, running, _egress_lock) = egress_change_record(&state, &name).await?;
 
     // Normalize CIDRs with the CLI's parser, so a malformed entry is a 400
     // here instead of a silently narrower or wider policy later.
@@ -7433,7 +8124,80 @@ pub async fn update_machine_egress(
             other => ApiError::from(other),
         })?
         .ok_or_else(|| ApiError::BadRequest("request contains no egress changes".into()))?;
+    commit_egress_change(&state, &name, &record, next, running, None).await
+}
+
+/// A machine's record for an egress change, and whether it runs: a change
+/// needs the machine stopped or running, and a running one's allow list is
+/// locked while it changes. Hold the lifecycle lock across the call.
+async fn egress_change_record(
+    state: &Arc<ApiState>,
+    name: &str,
+) -> Result<(VmRecord, bool, Option<std::fs::File>), ApiError> {
+    let record = state
+        .lookup_vm(name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    let actual_state = record.actual_state();
+    let running = match actual_state {
+        RecordState::Stopped | RecordState::Created => false,
+        RecordState::Running => true,
+        _ => {
+            return Err(ApiError::Conflict(format!(
+                "machine '{}' must be stopped or running before its egress changes. Current state: {:?}",
+                name, actual_state
+            )));
+        }
+    };
+    if !running {
+        return Ok((record, false, None));
+    }
+    let lock = crate::agent::lock_live_egress(name)?;
+    let fresh = state
+        .lookup_vm(name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    Ok((fresh, true, Some(lock)))
+}
+
+/// Apply an egress change to a running machine, then save it; a failed save
+/// puts the running machine back on the policy its record keeps.
+async fn commit_egress_change(
+    state: &Arc<ApiState>,
+    name: &str,
+    record: &VmRecord,
+    next: VmRecord,
+    running: bool,
+    bindings_lock: Option<crate::credentials::BindingsLock>,
+) -> Result<Json<MachineInfo>, ApiError> {
+    let name = name.to_string();
     let rules_change = next.egress_rules != record.egress_rules;
+    // Bindings turn outbound networking on at launch, so networking turns off only while no binding change can land:
+    // under the bindings lock, against the record as it is now.
+    let _bindings_lock =
+        if record.outbound_without_credentials() && !next.outbound_without_credentials() {
+            let lock = match bindings_lock {
+                Some(lock) => lock,
+                None => self::bindings_lock(&name).await?,
+            };
+            let fresh = state
+                .lookup_vm(&name)
+                .await?
+                .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+            if fresh
+                .credential_policy
+                .as_ref()
+                .is_some_and(|p| !p.is_empty())
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "machine '{name}' has credential bindings, which require outbound networking; \
+                 remove them before turning networking off"
+                )));
+            }
+            Some(lock)
+        } else {
+            None
+        };
 
     if running {
         record
@@ -7462,13 +8226,218 @@ pub async fn update_machine_egress(
         Err(error) => {
             // The record keeps the old allow list, so the running machine must too.
             if running {
-                let _ = crate::agent::apply_live_egress_policy(&name, &record, rules_change);
+                let _ = crate::agent::apply_live_egress_policy(&name, record, rules_change);
             }
             return Err(error);
         }
     };
 
-    Ok(Json(record_to_info(&name, &updated)))
+    Ok(Json(machine_info(&name, &updated).await?))
+}
+
+/// Replace a machine's egress policy, in the cloud API's shape: `blocked`,
+/// `open`, or `allowCidrs` with the hosts and CIDRs it may reach. A running
+/// machine takes a policy that keeps an allow list in force, for its next
+/// connection or lookup; opening it fully or blocking it needs it stopped, as
+/// `POST .../egress` does.
+#[utoipa::path(
+    put,
+    path = "/api/v1/machines/{name}/network",
+    tag = "Machines",
+    params(
+        ("name" = String, Path, description = "Machine name")
+    ),
+    request_body = MachineNetwork,
+    responses(
+        (status = 200, description = "Policy replaced", body = MachineInfo),
+        (status = 400, description = "Invalid policy, or `blocked` on a machine with credential bindings (they need outbound networking; remove them first)", body = ApiErrorResponse),
+        (status = 404, description = "Machine not found", body = ApiErrorResponse),
+        (status = 409, description = "The change needs the machine stopped, or (`blocked`) another change to the machine's credential bindings held them too long", body = ApiErrorResponse),
+        (status = 500, description = "Update failed", body = ApiErrorResponse)
+    )
+)]
+pub async fn set_machine_network(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    Json(req): Json<MachineNetwork>,
+) -> Result<Json<MachineInfo>, ApiError> {
+    // Turning networking off waits for any change to the bindings before the lifecycle lock, as a bindings change
+    // does, so a stuck change never holds up the machine's lifecycle.
+    let bindings_lock = match req {
+        MachineNetwork::Blocked => {
+            state
+                .lookup_vm(&name)
+                .await?
+                .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+            Some(bindings_lock(&name).await?)
+        }
+        _ => None,
+    };
+    let lifecycle = state.lifecycle_lock(&name);
+    let _guard = lifecycle.lock_owned().await;
+    let (record, running, _egress_lock) = egress_change_record(&state, &name).await?;
+    let bad = |error: crate::Error| match error {
+        crate::Error::Config { .. } => ApiError::BadRequest(error.to_string()),
+        other => ApiError::from(other),
+    };
+    let next = match req {
+        MachineNetwork::Blocked => {
+            if running {
+                return Err(ApiError::Conflict(format!(
+                    "machine '{name}' is running; its networking turns off only while it is stopped"
+                )));
+            }
+            let mut next = record.clone();
+            next.replace_egress(false, Vec::new(), Vec::new())
+                .map_err(bad)?;
+            next
+        }
+        MachineNetwork::Open => record
+            .updated_egress(&crate::config::EgressUpdate {
+                reset_allow_list: true,
+                allow_all: true,
+                ..Default::default()
+            })
+            .map_err(bad)?
+            .unwrap_or_else(|| record.clone()),
+        MachineNetwork::AllowCidrs { cidrs, hosts } => {
+            if cidrs.is_empty() && hosts.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "allowCidrs network mode requires at least one CIDR or host".into(),
+                ));
+            }
+            let cidrs = cidrs
+                .iter()
+                .map(|cidr| crate::smolfile::parse_cidr(cidr))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(ApiError::BadRequest)?;
+            record
+                .updated_egress(&crate::config::EgressUpdate {
+                    reset_allow_list: true,
+                    allow_hosts: hosts,
+                    allow_cidrs: cidrs,
+                    ..Default::default()
+                })
+                .map_err(bad)?
+                .unwrap_or_else(|| record.clone())
+        }
+    };
+    commit_egress_change(&state, &name, &record, next, running, bindings_lock).await
+}
+
+/// Replace a machine's environment. A stopped machine takes it at its next
+/// start; a running one gives it to every command started from now on, since
+/// each command reads the machine's environment from its record. A process
+/// already running keeps the environment it started with.
+#[utoipa::path(
+    put,
+    path = "/api/v1/machines/{name}/env",
+    tag = "Machines",
+    params(
+        ("name" = String, Path, description = "Machine name")
+    ),
+    request_body = SetMachineEnvRequest,
+    responses(
+        (status = 200, description = "Environment replaced", body = MachineInfo),
+        (status = 400, description = "Invalid variable name", body = ApiErrorResponse),
+        (status = 404, description = "Machine not found", body = ApiErrorResponse),
+        (status = 409, description = "Machine is starting, stopping or paused", body = ApiErrorResponse),
+        (status = 500, description = "Update failed", body = ApiErrorResponse)
+    )
+)]
+pub async fn set_machine_env(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    Json(req): Json<SetMachineEnvRequest>,
+) -> Result<Json<MachineInfo>, ApiError> {
+    let vars: Vec<crate::api::types::EnvVar> = req
+        .env
+        .into_iter()
+        .map(|(name, value)| crate::api::types::EnvVar { name, value })
+        .collect();
+    crate::api::handlers::validate_request_env(&vars)?;
+    // Serialize against start/stop/delete, so the state check holds while the
+    // record changes.
+    let lifecycle = state.lifecycle_lock(&name);
+    let _guard = lifecycle.lock_owned().await;
+    let record = state
+        .lookup_vm(&name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    match record.actual_state() {
+        RecordState::Stopped | RecordState::Created | RecordState::Running => {}
+        other => {
+            return Err(ApiError::Conflict(format!(
+                "machine '{}' must be stopped or running before its environment changes. Current state: {:?}",
+                name, other
+            )));
+        }
+    }
+    let env = crate::api::types::EnvVar::to_tuples(&vars);
+    let updated = state
+        .update_vm(&name, move |r| r.env = env)
+        .await?
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("machine '{}' disappeared during update", name))
+        })?;
+    Ok(Json(machine_info(&name, &updated).await?))
+}
+
+/// Replace a stopped machine's extra CA roots, as `machine update
+/// --extra-ca-roots` does: they are added to its guest CA bundle and trusted by
+/// its credential interceptor from its next start. `null` removes them. A
+/// paused machine resumes with the trust it was paused with, so it is refused.
+#[utoipa::path(
+    put,
+    path = "/api/v1/machines/{name}/extra-ca-roots",
+    tag = "Machines",
+    params(
+        ("name" = String, Path, description = "Machine name")
+    ),
+    request_body = SetExtraCaRootsRequest,
+    responses(
+        (status = 200, description = "Extra CA roots replaced", body = MachineInfo),
+        (status = 400, description = "Not PEM certificates, a private key among them, or larger than 2 MiB", body = ApiErrorResponse),
+        (status = 404, description = "Machine not found", body = ApiErrorResponse),
+        (status = 409, description = "Machine is not stopped, or is paused", body = ApiErrorResponse),
+        (status = 500, description = "Update failed", body = ApiErrorResponse)
+    )
+)]
+pub async fn set_machine_extra_ca_roots(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    Json(req): Json<SetExtraCaRootsRequest>,
+) -> Result<Json<MachineInfo>, ApiError> {
+    let roots = req
+        .extra_ca_roots
+        .map(|pem| smolvm_credentials::validate_extra_roots(&pem).map_err(ApiError::BadRequest))
+        .transpose()?;
+    let lifecycle = state.lifecycle_lock(&name);
+    let _guard = lifecycle.lock_owned().await;
+    let record = state
+        .lookup_vm(&name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
+    if record.paused_checkpoint.is_some() {
+        return Err(ApiError::Conflict(format!(
+            "machine '{name}' is paused and resumes with the CA roots it was paused with; resume and stop it first"
+        )));
+    }
+    match record.actual_state() {
+        RecordState::Stopped | RecordState::Created => {}
+        other => {
+            return Err(ApiError::Conflict(format!(
+                "machine '{name}' must be stopped before its extra CA roots change. Current state: {other:?}"
+            )));
+        }
+    }
+    let updated = state
+        .update_vm(&name, move |r| r.extra_ca_roots = roots)
+        .await?
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("machine '{}' disappeared during update", name))
+        })?;
+    Ok(Json(machine_info(&name, &updated).await?))
 }
 
 /// Where the export subprocess writes its executable stub. `pack create -o X` derives the
@@ -7553,9 +8522,15 @@ pub async fn export_machine(
             "create",
             "--from-vm",
             &name,
+            "--volumes",
+            req.volumes.as_flag(),
             "-o",
             &tmp_path.to_string_lossy(),
         ])
+        // A request that times out or whose caller goes away drops this future:
+        // the pack must stop with it, not keep writing into a temp dir that is
+        // being removed while the machine's lifecycle lock is already released.
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| ApiError::internal(format!("spawn pack export: {}", e)))?;
@@ -7612,43 +8587,27 @@ pub async fn export_machine(
     }))
 }
 
-/// True if `host` is a loopback, link-local, or private-range address — an
-/// SSRF-prone pull destination on a fleet node (its own `127.0.0.1` services, the
-/// cloud metadata endpoint at `169.254.169.254`, or a neighbour on the private
-/// network). Hostnames that are not IP literals return false (a DNS-rebind to a
-/// private address is a residual not covered here).
-fn is_ssrf_prone_registry_host(host: &str) -> bool {
-    // localhost / 127.0.0.0/8 / ::1 / 0.0.0.0 — reuse the registry classifier.
-    if smolvm_registry::is_local_registry(host) {
-        return true;
-    }
-    // Extract the bare host (strip IPv6 brackets and any :port), then classify it
-    // only if it parses as an IP literal.
-    let bare = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(rest)
-    } else if host.matches(':').count() == 1 {
-        host.split(':').next().unwrap_or(host)
-    } else {
-        host
-    };
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => {
-            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
-        }
-        Ok(std::net::IpAddr::V6(v6)) => {
-            let first = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || (first & 0xfe00) == 0xfc00 // unique-local fc00::/7
-        }
-        Err(_) => false,
-    }
+/// Refuse a pull a request (or a checkpoint file) names when it would go to a
+/// private or loopback host, unless the operator configured that registry
+/// (see [`crate::registry::refuse_private_registry_pull`]).
+async fn refuse_private_registry_pull(image: &str) -> Result<(), ApiError> {
+    let settings = crate::settings::SmolSettings::load()
+        .map_err(|e| ApiError::internal(format!("load settings: {}", e)))?;
+    crate::registry::refuse_private_registry_pull(&settings.machines, image)
+        .await
+        .map_err(ApiError::BadRequest)
 }
 
 /// The `.smolmachine` a checkpoint's image layers came from: this host's copy
 /// when it has one, otherwise pulled from the registry reference the checkpoint
 /// recorded and checked to be the very same artifact.
+/// Whether `registry` is one this server pulls packs from by its own
+/// configuration: the smolmachines registry, the `[machines]` default, or a
+/// registry listed under `[machines.registries]`.
+fn registry_is_configured(machines: &crate::registry::RegistryConfig, registry: &str) -> bool {
+    crate::registry::registry_is_operator_configured(machines, registry)
+}
+
 async fn checkpoint_pack_sidecar(
     packed: &smolvm_pack::format::CheckpointPackedLayers,
     identity_token: Option<&str>,
@@ -7664,16 +8623,82 @@ async fn checkpoint_pack_sidecar(
             packed.artifact_sha256
         ))
     })?;
-    let pulled = pull_smolmachine(reference, identity_token, blob_peers).await?;
-    let expected = format!("sha256:{}", packed.artifact_sha256);
-    if pulled.digest != expected {
-        return Err(ApiError::Conflict(format!(
-            "{reference} now resolves to {} but this checkpoint was captured with {expected}; \
-             the pack it needs is no longer published under that reference",
-            pulled.digest
+    // The reference comes from the checkpoint file, not from the caller, so
+    // the file's author picks where this pull goes. Only a registry this
+    // server is configured for may see the caller's token, and a file may not
+    // point the pull at this host's loopback or private network.
+    let registry = crate::registry::Reference::parse(reference)
+        .map_err(|e| ApiError::BadRequest(format!("invalid registry reference: {}", e)))?
+        .registry;
+    let settings = crate::settings::SmolSettings::load()
+        .map_err(|e| ApiError::internal(format!("load settings: {}", e)))?;
+    let configured = registry_is_configured(&settings.machines, &registry);
+    if identity_token.is_some() && !configured {
+        return Err(ApiError::BadRequest(format!(
+            "this checkpoint's pack comes from registry '{registry}', which this server is not \
+             configured for; the registry token is only presented to {} or a registry listed \
+             under [machines]",
+            crate::registry::SMOLMACHINES_REGISTRY
         )));
     }
-    Ok(pulled.path)
+    if !configured
+        && crate::registry::private_registry_host(&registry)
+            .await
+            .is_some()
+    {
+        return Err(ApiError::BadRequest(format!(
+            "this checkpoint's pack comes from '{registry}', a private or loopback address; \
+             list it under [machines] to restore from it"
+        )));
+    }
+    // By the digest the checkpoint recorded, not by the tag: a tag names
+    // whatever was published last (an image rebuilt under the same name), and
+    // the machine's memory and disk layers belong to the pack it booted from,
+    // which its repository still holds under its digest.
+    let expected = format!("sha256:{}", packed.artifact_sha256);
+    if let Some(by_digest) =
+        pull_smolmachine_blob(reference, &expected, identity_token, blob_peers).await?
+    {
+        return Ok(by_digest.path);
+    }
+    // Not available by digest. The reference is still that pack unless it was
+    // published again; if it was, say what it names now, which is what the
+    // caller can act on. Its manifest says so without downloading a pack this
+    // restore cannot use.
+    let named = smolmachine_layer_digest(reference, identity_token).await?;
+    let now = if named == expected {
+        let pulled = pull_smolmachine(reference, identity_token, blob_peers).await?;
+        if pulled.digest == expected {
+            return Ok(pulled.path);
+        }
+        pulled.digest
+    } else {
+        named
+    };
+    Err(ApiError::Conflict(format!(
+        "{reference} now resolves to {now} but this checkpoint was captured with \
+         {expected}, and that pack could not be fetched from its repository by digest"
+    )))
+}
+
+/// The digest of the `.smolmachine` blob `registry_ref` names now, read from
+/// its manifest without pulling the blob.
+async fn smolmachine_layer_digest(
+    registry_ref: &str,
+    identity_token: Option<&str>,
+) -> Result<String, ApiError> {
+    let (client, parsed) = smolmachine_registry_client(registry_ref, identity_token).await?;
+    let cache = smolvm_registry::BlobCache::open_default()
+        .map_err(|e| ApiError::internal(format!("blob cache: {}", e)))?;
+    let layer = smolvm_registry::resolve_layer(
+        &client,
+        &parsed.repository(),
+        registry_reference_tag_or_digest(&parsed),
+        &cache,
+    )
+    .await
+    .map_err(registry_pull_error)?;
+    Ok(layer.digest)
 }
 
 async fn pull_from_registry(
@@ -7700,49 +8725,7 @@ pub(crate) async fn pull_smolmachine(
     identity_token: Option<&str>,
     blob_peers: &[String],
 ) -> Result<smolvm_registry::PullResult, ApiError> {
-    let parsed = crate::registry::Reference::parse(registry_ref)
-        .map_err(|e| ApiError::BadRequest(format!("invalid registry reference: {}", e)))?;
-
-    let settings = crate::settings::SmolSettings::load()
-        .map_err(|e| ApiError::internal(format!("load settings: {}", e)))?;
-
-    let effective_registry = settings
-        .machines
-        .get_mirror(&parsed.registry)
-        .unwrap_or(&parsed.registry);
-    let api_host = match effective_registry {
-        "docker.io" => "registry-1.docker.io",
-        h => h,
-    };
-
-    // A control-plane tenant pull (identity_token present) must never target a
-    // loopback/link-local/private-range host: on a fleet node that is an SSRF
-    // pivot into node-local services, not a real registry. Local dev (no token)
-    // is unaffected, and legitimate tenant pulls resolve public registries.
-    if identity_token.is_some() && is_ssrf_prone_registry_host(api_host) {
-        return Err(ApiError::BadRequest(format!(
-            "registry host '{}' is a private/loopback address and is not permitted for tenant image pulls",
-            api_host
-        )));
-    }
-
-    let base_url = if smolvm_registry::is_local_registry(api_host) {
-        format!("http://{}", api_host)
-    } else {
-        format!("https://{}", api_host)
-    };
-
-    let mut client = smolvm_registry::RegistryClient::new(base_url);
-
-    // A request-supplied identity token (the control plane's short-lived,
-    // tenant-scoped pull token) takes precedence over any persisted credential.
-    if let Some(token) = identity_token {
-        client = client.with_identity_token(token.to_string());
-    } else if let Some(entry) = settings.machines.registries.get(effective_registry) {
-        if let Some(ref token) = entry.identity_token {
-            client = client.with_identity_token(token.clone());
-        }
-    }
+    let (client, parsed) = smolmachine_registry_client(registry_ref, identity_token).await?;
 
     let cache = smolvm_registry::BlobCache::open_default()
         .map_err(|e| ApiError::internal(format!("blob cache: {}", e)))?;
@@ -7759,19 +8742,121 @@ pub(crate) async fn pull_smolmachine(
 
     let result = smolvm_registry::pull(&client, &repo, tag_or_digest, None, &cache, blob_peers)
         .await
-        .map_err(|e| match &e {
-            // A missing image/manifest is the caller's mistake (typo'd ref, or a
-            // bare name that resolved to an empty repo) — surface it as 404, not a
-            // 500. A 500 here misreports a client error as a server fault and
-            // pollutes the fleet error-rate SLO on every bad reference.
-            smolvm_registry::RegistryError::BlobNotFound(_)
-            | smolvm_registry::RegistryError::ApiError { status: 404, .. } => {
-                ApiError::NotFound(format!("image not found in registry: {}", e))
-            }
-            _ => ApiError::internal(format!("registry pull failed: {}", e)),
-        })?;
+        .map_err(registry_pull_error)?;
 
     Ok(result)
+}
+
+/// A missing image/manifest is the caller's mistake (typo'd ref, or a bare
+/// name that resolved to an empty repo): 404, not a 500. A 500 here misreports
+/// a client error as a server fault and pollutes the fleet error-rate SLO on
+/// every bad reference.
+fn registry_pull_error(e: smolvm_registry::RegistryError) -> ApiError {
+    match &e {
+        smolvm_registry::RegistryError::BlobNotFound(_)
+        | smolvm_registry::RegistryError::ApiError { status: 404, .. } => {
+            ApiError::NotFound(format!("image not found in registry: {}", e))
+        }
+        _ => ApiError::internal(format!("registry pull failed: {}", e)),
+    }
+}
+
+/// The pack a checkpoint was captured with, fetched by the digest of its blob
+/// from the repository `registry_ref` names. For a reference whose tag has
+/// moved on since the capture: the pack is still in the repository, only no
+/// longer under that tag.
+/// `None` when it could not be fetched that way, which leaves the caller no
+/// worse off than pulling by reference.
+async fn pull_smolmachine_blob(
+    registry_ref: &str,
+    digest: &str,
+    identity_token: Option<&str>,
+    blob_peers: &[String],
+) -> Result<Option<smolvm_registry::PullResult>, ApiError> {
+    let (client, parsed) = smolmachine_registry_client(registry_ref, identity_token).await?;
+    let cache = smolvm_registry::BlobCache::open_default()
+        .map_err(|e| ApiError::internal(format!("blob cache: {}", e)))?;
+    let repo = parsed.repository();
+    tracing::info!(registry_ref = %registry_ref, repo = %repo, digest = %digest, "pulling .smolmachine by digest");
+    match smolvm_registry::pull_blob(&client, &repo, digest, &cache, blob_peers).await {
+        Ok(pulled) => Ok(Some(pulled)),
+        // What the registry sent for that digest is not that pack: refuse,
+        // and do not go looking for it under the tag.
+        Err(e @ smolvm_registry::RegistryError::DigestMismatch { .. }) => {
+            Err(registry_pull_error(e))
+        }
+        // The repository does not hold the blob, or this registry does not
+        // answer for blobs the way it answers for the tag (a mirror, a token
+        // scoped to the manifest): the pull by reference decides.
+        Err(error) => {
+            tracing::info!(registry_ref = %registry_ref, digest = %digest, %error, "could not fetch the pack by digest; pulling by reference");
+            Ok(None)
+        }
+    }
+}
+
+/// The registry client a pull of `registry_ref` goes through, with the
+/// reference parsed: mirror lookup, the refusal of private hosts, and the
+/// credential precedence every pull shares.
+async fn smolmachine_registry_client(
+    registry_ref: &str,
+    identity_token: Option<&str>,
+) -> Result<(smolvm_registry::RegistryClient, crate::registry::Reference), ApiError> {
+    let parsed = crate::registry::Reference::parse(registry_ref)
+        .map_err(|e| ApiError::BadRequest(format!("invalid registry reference: {}", e)))?;
+
+    let settings = crate::settings::SmolSettings::load()
+        .map_err(|e| ApiError::internal(format!("load settings: {}", e)))?;
+
+    let effective_registry = settings
+        .machines
+        .get_mirror(&parsed.registry)
+        .unwrap_or(&parsed.registry);
+    let api_host = match effective_registry {
+        "docker.io" => "registry-1.docker.io",
+        h => h,
+    };
+
+    // A pull a request names must never reach a loopback, link-local or
+    // private host: on a node that is an SSRF pivot into node-local services,
+    // and the result comes back in the reply. This holds whether or not the
+    // request carries a registry token, which is the caller's to leave out. A
+    // registry or mirror the operator configured may sit on a private network.
+    let configured = registry_is_configured(&settings.machines, &parsed.registry)
+        || effective_registry != parsed.registry.as_str();
+    if !configured {
+        if let Some(why) = crate::registry::private_registry_host(api_host).await {
+            return Err(ApiError::BadRequest(format!(
+                "{why}; requests may only pull from public registries or one listed under [machines]"
+            )));
+        }
+    }
+
+    let base_url = if smolvm_registry::is_local_registry(api_host) {
+        format!("http://{}", api_host)
+    } else {
+        format!("https://{}", api_host)
+    };
+
+    let mut client = smolvm_registry::RegistryClient::new(base_url);
+    // Only a registry the operator configured may vouch that a repository
+    // holds a blob, letting a copy cached here or on a peer serve the pull.
+    if registry_is_configured(&settings.machines, &parsed.registry) {
+        client = client.vouching_for_blobs();
+    }
+
+    // A request-supplied identity token (the control plane's short-lived,
+    // tenant-scoped pull token) takes precedence over any persisted credential.
+    if let Some(token) = identity_token {
+        client = client.with_identity_token(token.to_string());
+    } else if let Some(entry) = settings.machines.registries.get(effective_registry) {
+        if let Some(ref token) = entry.identity_token {
+            client = client.with_identity_token(token.clone());
+        }
+    }
+
+    drop(settings);
+    Ok((client, parsed))
 }
 
 fn registry_reference_tag_or_digest(parsed: &crate::registry::Reference) -> &str {
@@ -7782,38 +8867,304 @@ fn registry_reference_tag_or_digest(parsed: &crate::registry::Reference) -> &str
         .unwrap_or("latest")
 }
 
-fn resolve_create_resources(
+/// The machine a create request asks for, as the spec every creation path
+/// resolves ([`crate::machine_spec::resolve`]). Every request field is named,
+/// so a new one does not compile until it reaches the spec or is named as
+/// something else (the source, the name). `cache_disk` is the request's cache
+/// disk, already fetched and resolved on this server.
+pub(crate) fn create_spec_from_request(
     req: &CreateMachineRequest,
-    manifest_cpus: u8,
-    manifest_mem: u32,
-) -> (u8, u32) {
-    (
-        req.cpus.unwrap_or(manifest_cpus),
-        req.mem.unwrap_or(manifest_mem),
-    )
-}
+    cache_disk: Option<crate::data::disk::CacheDisk>,
+) -> Result<crate::machine_spec::CreateSpec, ApiError> {
+    let CreateMachineRequest {
+        // The machine's name, not an option of it.
+        name: _,
+        cpus,
+        mem,
+        mounts,
+        disk_volumes,
+        volumes: _,
+        volume_namespace: _,
+        storage_volume: _,
+        take_volumes: _,
+        ports,
+        network,
+        gpu,
+        cuda,
+        nested_virt,
+        no_workspace,
+        auto_graph,
+        entrypoint,
+        cmd,
+        docker_socket,
+        stop_signal,
+        stop_timeout_secs,
+        storage_gb,
+        overlay_gb,
+        // Where the disks live is recorded in the machine's directory by the
+        // create handler, not in its spec.
+        block_io,
+        disk_durability,
+        // Resolved by the caller into `cache_disk`.
+        cache_disk: _,
+        allowed_cidrs,
+        egress_rules,
+        allowed_hosts,
+        credentials,
+        extra_ca_roots,
+        network_backend,
+        guest_subnet,
+        restart,
+        // The source, and how to fetch it.
+        image: _,
+        from: _,
+        registry_ref: _,
+        registry_identity_token: _,
+        blob_peers: _,
+        // Folded into the fields above by `fold_cloud_shape` before this runs.
+        source: _,
+        resources: _,
+        command: _,
+        labels,
+        secrets,
+        env,
+        workdir,
+    } = req;
 
-/// Manifest env is the baseline; request env layers on top and wins on name
-/// collision, so a control plane can override a packed default.
-fn merge_request_env(
-    manifest_env: Vec<(String, String)>,
-    request_env: &[crate::api::types::EnvVar],
-) -> Vec<(String, String)> {
-    let mut merged = manifest_env;
-    for (name, value) in crate::api::types::EnvVar::to_tuples(request_env) {
-        merged.retain(|(existing, _)| existing != &name);
-        merged.push((name, value));
+    // Remote volumes (`s3://` sources) apart from host mounts, mirroring the
+    // CLI's -v handling; host mount paths are validated here.
+    let mut remote_volumes = Vec::new();
+    let mut host_mounts = Vec::new();
+    for mount in mounts {
+        if crate::remote_volume::is_remote_source(&mount.source) {
+            remote_volumes.push(
+                crate::remote_volume::from_parts(&mount.source, &mount.target, mount.readonly)
+                    .map_err(|e| ApiError::BadRequest(e.to_string()))?,
+            );
+        } else {
+            host_mounts
+                .push(HostMount::try_from(mount).map_err(|e| ApiError::BadRequest(e.to_string()))?);
+        }
     }
-    merged
+    // Disk volumes take the same lone guest paths as the CLI's `-v PATH`.
+    let (not_guest_paths, disk_volumes) =
+        crate::data::storage::split_disk_volume_specs(disk_volumes)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    if let Some(spec) = not_guest_paths.first() {
+        return Err(ApiError::BadRequest(format!(
+            "diskVolumes: {spec} is not an absolute guest path"
+        )));
+    }
+    // Untrusted scope rejects every source kind, so any non-empty `secrets`
+    // map on the API surface is refused; secrets are configured locally.
+    crate::api::handlers::validate_request_secrets(secrets)?;
+    crate::api::handlers::validate_request_env(env)?;
+    let mut env = crate::api::types::EnvVar::to_tuples(env);
+    if *auto_graph {
+        crate::util::enable_cuda_auto_graph_env(&mut env);
+    }
+    // A request workload replaces the source's entrypoint and command together.
+    let (entrypoint, cmd) = if entrypoint.is_empty() && cmd.is_empty() {
+        (None, None)
+    } else {
+        (Some(entrypoint.clone()), Some(cmd.clone()))
+    };
+    let restart_policy = restart
+        .as_ref()
+        .map(|spec| spec.policy.as_deref().unwrap_or("never").parse())
+        .transpose()
+        .map_err(|e: String| ApiError::BadRequest(e))?;
+    Ok(crate::machine_spec::CreateSpec {
+        entrypoint,
+        cmd,
+        env,
+        workdir: workdir.clone(),
+        secret_refs: secrets.clone(),
+        restart_policy,
+        restart_max_retries: restart.as_ref().map(|spec| spec.max_retries.unwrap_or(0)),
+        stop_signal: stop_signal.clone(),
+        stop_timeout_secs: *stop_timeout_secs,
+        cpus: *cpus,
+        mem: *mem,
+        storage_gb: *storage_gb,
+        overlay_gb: *overlay_gb,
+        block_io: *block_io,
+        disk_durability: *disk_durability,
+        cache_disk,
+        mounts: host_mounts,
+        remote_volumes,
+        disk_volumes,
+        net: network.enabled(),
+        network_backend: *network_backend,
+        guest_subnet: guest_subnet.clone(),
+        ports: ports.iter().map(PortMapping::from).collect(),
+        allowed_cidrs: allowed_cidrs.clone(),
+        allowed_hosts: allowed_hosts.clone(),
+        egress_rules: egress_rules.clone(),
+        credentials: credentials.clone(),
+        // Values arrive over the API, never from this server's environment.
+        credentials_supplied_only: true,
+        // PEM content in the body, never a server path: checked by `resolve`.
+        extra_ca_roots: extra_ca_roots.clone(),
+        gpu: *gpu,
+        nested_virt: *nested_virt,
+        no_workspace: *no_workspace,
+        cuda: *cuda || *auto_graph,
+        docker_socket: *docker_socket,
+        labels: labels.clone(),
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
 mod tests {
 
     use super::*;
+
+    /// A prefetch answers before any fetch: a base already here is 204, and a
+    /// source or digest that could never be fetched is refused to the caller
+    /// instead of failing in the background where nobody sees it.
+    #[tokio::test]
+    async fn a_cache_base_prefetch_answers_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache-disks");
+        std::fs::create_dir(&dir).unwrap();
+        let db = crate::db::SmolvmDb::open_at(&root.path().join("smolvm.db")).unwrap();
+        let state = Arc::new(ApiState::with_db(db));
+        let ask = |state: &Arc<ApiState>, base: &str, url: &str, sha: &str| {
+            prefetch_cache_base(
+                State(state.clone()),
+                Path(base.to_string()),
+                Json(crate::api::types::PrefetchCacheBaseRequest {
+                    source_url: url.to_string(),
+                    sha256: sha.to_string(),
+                }),
+            )
+        };
+        let good = "https://storage.googleapis.com/bucket/base?X-Goog-Signature=1";
+        let sha = "ab".repeat(32);
+
+        // No cache disk directory: this server keeps no bases.
+        assert!(matches!(
+            ask(&state, "cdisk-a-v1.qcow2", good, &sha).await,
+            Err(ApiError::BadRequest(_))
+        ));
+        state.set_cache_disk_dir(Some(dir.clone()));
+
+        std::fs::write(dir.join("cdisk-a-v1.qcow2"), b"here").unwrap();
+        assert_eq!(
+            ask(&state, "cdisk-a-v1.qcow2", good, &sha).await.unwrap(),
+            axum::http::StatusCode::NO_CONTENT
+        );
+        for (base, url, sha) in [
+            ("../escape.qcow2", good, sha.as_str()),
+            (
+                "cdisk-a-v2.qcow2",
+                "http://storage.googleapis.com/bucket/base",
+                sha.as_str(),
+            ),
+            ("cdisk-a-v2.qcow2", "https://example.com/base", sha.as_str()),
+            ("cdisk-a-v2.qcow2", good, "not-a-digest"),
+        ] {
+            assert!(
+                matches!(
+                    ask(&state, base, url, sha).await,
+                    Err(ApiError::BadRequest(_))
+                ),
+                "{base} {url} {sha}"
+            );
+        }
+        assert!(!dir.join("cdisk-a-v2.qcow2").exists());
+    }
     use crate::db::SmolvmDb;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
+
+    #[test]
+    fn only_configured_registries_count_as_configured() {
+        let mut machines = crate::registry::RegistryConfig::default();
+        assert!(registry_is_configured(
+            &machines,
+            "registry.smolmachines.com"
+        ));
+        assert!(!registry_is_configured(
+            &machines,
+            "registry.attacker.example:8442"
+        ));
+        machines.defaults.registry = Some("reg.example.com".into());
+        machines
+            .registries
+            .insert("other.example.com".into(), Default::default());
+        assert!(registry_is_configured(&machines, "reg.example.com"));
+        assert!(registry_is_configured(&machines, "other.example.com"));
+        assert!(!registry_is_configured(&machines, "127.0.0.1:5000"));
+        // A registry's mirror is the operator's choice too.
+        machines.registries.insert(
+            "docker.io".into(),
+            crate::registry::RegistryEntry {
+                mirror: Some("10.0.0.9:5000".into()),
+                ..Default::default()
+            },
+        );
+        assert!(registry_is_configured(&machines, "10.0.0.9:5000"));
+    }
+
+    /// A checkpoint names where its pack is pulled from; the caller's token
+    /// must not follow it to a registry the server is not configured for,
+    /// and the file must not aim the pull at the host's loopback.
+    #[tokio::test]
+    async fn a_checkpoint_cannot_choose_where_the_restore_token_goes() {
+        let packed = |reference: &str| smolvm_pack::format::CheckpointPackedLayers {
+            artifact_sha256: "ab".repeat(32),
+            footer_checksum: 1,
+            registry_ref: Some(reference.into()),
+            dax_window_bytes: None,
+        };
+        let foreign = packed("registry.attacker.example:8442/team/app:v1");
+        let error = checkpoint_pack_sidecar(&foreign, Some("tenant-pull-token"), &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::BadRequest(_)), "{error:?}");
+
+        let loopback = packed("127.0.0.1:5000/team/app:v1");
+        let error = checkpoint_pack_sidecar(&loopback, None, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::BadRequest(_)), "{error:?}");
+    }
+
+    /// A restore's egress fields reach the create request it runs, so the
+    /// restored guest follows the caller's policy, not the one it was captured
+    /// with; a restore that names none keeps the captured one.
+    #[test]
+    fn restore_query_egress_reaches_the_create_request() {
+        let restore = |query: &[(&str, &str)]| {
+            let url = reqwest::Url::parse_with_params("http://node/checkpoint", query).unwrap();
+            let uri: axum::http::Uri = url.as_str().parse().unwrap();
+            let Query(options) = Query::<RestoreCheckpointQuery>::try_from_uri(&uri).unwrap();
+            restore_create_request("restored", &options, None)
+        };
+        let captured = restore(&[]).unwrap();
+        assert_eq!(captured.allowed_cidrs, None);
+        assert_eq!(captured.allowed_hosts, None);
+        assert!(captured.egress_rules.is_empty());
+
+        let deny_all = restore(&[("allowed_cidrs", "[]"), ("allowed_hosts", "[]")]).unwrap();
+        assert_eq!(deny_all.allowed_cidrs, Some(vec![]));
+        assert_eq!(deny_all.allowed_hosts, Some(vec![]));
+
+        let rule = r#"[{"action":"deny","cidr":"10.0.0.0/8"}]"#;
+        let replaced = restore(&[
+            ("allowed_hosts", r#"["only.test"]"#),
+            ("egress_rules", rule),
+        ])
+        .unwrap();
+        assert_eq!(replaced.allowed_hosts, Some(vec!["only.test".to_string()]));
+        assert_eq!(
+            replaced.egress_rules,
+            serde_json::from_str::<Vec<smolvm_protocol::EgressRule>>(rule).unwrap()
+        );
+    }
 
     #[test]
     fn only_partial_downloads_of_the_base_are_removed() {
@@ -8013,52 +9364,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn checkpoint_ports_allow_host_rebinding_but_preserve_guest_topology() {
-        let captured = vec![
-            PortSpec {
-                host: 30001,
-                guest: 8080,
-                protocol: Default::default(),
-            },
-            PortSpec {
-                host: 30002,
-                guest: 3000,
-                protocol: Default::default(),
-            },
-        ];
-        let requested = vec![
-            PortSpec {
-                host: 31002,
-                guest: 3000,
-                protocol: Default::default(),
-            },
-            PortSpec {
-                host: 31001,
-                guest: 8080,
-                protocol: Default::default(),
-            },
-        ];
-        let ports = checkpoint_host_ports(&captured, &requested).unwrap();
-        assert_eq!(ports[0].host, 31002);
-        assert_eq!(ports[1].host, 31001);
-        assert_eq!(
-            checkpoint_host_ports(&captured, &[]).unwrap()[0].host,
-            30001
-        );
-        assert!(checkpoint_host_ports(&captured, &requested[..1]).is_err());
-        assert!(checkpoint_host_ports(
-            &captured,
-            &[PortSpec {
-                host: 31001,
-                guest: 9090,
-                protocol: Default::default(),
-            }]
-        )
-        .is_err());
-        assert!(checkpoint_host_ports(&[], &requested).is_err());
-    }
-
     #[tokio::test]
     async fn bounded_futures_stream_results_without_exceeding_the_limit() {
         const TOTAL: usize = 8;
@@ -8247,39 +9552,6 @@ mod tests {
     }
 
     #[test]
-    fn ssrf_prone_registry_host_flags_loopback_linklocal_and_private() {
-        for host in [
-            "127.0.0.1:8081",
-            "localhost:5000",
-            "0.0.0.0",
-            "169.254.169.254", // cloud metadata
-            "10.0.0.5",
-            "172.16.4.4",
-            "192.168.1.10",
-            "[::1]:5000",
-            "[fe80::1]",
-            "[fc00::1]:443",
-        ] {
-            assert!(
-                is_ssrf_prone_registry_host(host),
-                "{host} should be flagged"
-            );
-        }
-        for host in [
-            "registry-1.docker.io",
-            "registry.smolmachines.com",
-            "ghcr.io",
-            "8.8.8.8",
-            "203.0.113.7:5000",
-        ] {
-            assert!(
-                !is_ssrf_prone_registry_host(host),
-                "{host} should NOT be flagged"
-            );
-        }
-    }
-
-    #[test]
     fn export_stub_path_is_not_the_sidecar_name() {
         // Regression: the handler used to hand `pack create` a temp file that already
         // ended in `.smolmachine`, which the CLI rejects because `-o` names the stub.
@@ -8392,6 +9664,22 @@ mod tests {
         assert!(validate_workload_image_source(false, true, &cmd, &ep).is_ok());
         // Imageless with no workload is the ordinary exec-driven machine.
         assert!(validate_workload_image_source(false, false, &[], &[]).is_ok());
+    }
+
+    #[test]
+    fn classify_launch_error_says_a_volume_another_host_has_is_a_conflict() {
+        let refused = "failed to create agent manager: agent operation failed: storage volume: attaching volume 'd': error d is attached on another machine; if another host has this volume, stop the machine there, or if that host is gone start this machine with --take-volumes (what the other host had not sent is then lost)";
+        assert!(matches!(
+            classify_launch_error(refused.to_string()),
+            ApiError::Conflict(_)
+        ));
+        // Any other failure to attach is this host's.
+        assert!(matches!(
+            classify_launch_error(
+                "storage volume: attaching volume 'd': error no such volume".to_string()
+            ),
+            ApiError::Internal(_)
+        ));
     }
 
     #[test]
@@ -8602,76 +9890,6 @@ mod tests {
         assert_eq!(registry_reference_tag_or_digest(&latest_ref), "latest");
     }
 
-    fn minimal_create_request() -> CreateMachineRequest {
-        CreateMachineRequest {
-            credentials: None,
-            name: Some("test-vm".to_string()),
-            cpus: None,
-            mem: None,
-            mounts: vec![],
-            disk_volumes: Vec::new(),
-            ports: vec![],
-            network: false,
-            gpu: false,
-            cuda: false,
-            nested_virt: false,
-            auto_graph: false,
-            entrypoint: vec![],
-            cmd: vec![],
-            docker_socket: false,
-            stop_signal: None,
-            stop_timeout_secs: None,
-            storage_gb: None,
-            overlay_gb: None,
-            block_io: None,
-            disk_durability: None,
-            cache_disk: None,
-            allowed_cidrs: None,
-            egress_rules: Vec::new(),
-            allowed_hosts: None,
-            network_backend: None,
-            guest_subnet: None,
-            restart: None,
-            image: None,
-            from: None,
-            registry_ref: None,
-            registry_identity_token: None,
-            blob_peers: vec![],
-            secrets: Default::default(),
-            env: vec![],
-            workdir: None,
-        }
-    }
-
-    #[test]
-    fn request_env_layers_over_manifest_env_and_wins_collisions() {
-        let manifest_env = vec![
-            ("KEEP".to_string(), "manifest".to_string()),
-            ("OVERRIDE".to_string(), "manifest".to_string()),
-        ];
-        let request_env = vec![
-            crate::api::types::EnvVar {
-                name: "OVERRIDE".to_string(),
-                value: "request".to_string(),
-            },
-            crate::api::types::EnvVar {
-                name: "NEW".to_string(),
-                value: "request".to_string(),
-            },
-        ];
-
-        let merged = merge_request_env(manifest_env, &request_env);
-
-        assert_eq!(
-            merged,
-            vec![
-                ("KEEP".to_string(), "manifest".to_string()),
-                ("OVERRIDE".to_string(), "request".to_string()),
-                ("NEW".to_string(), "request".to_string()),
-            ]
-        );
-    }
-
     #[test]
     fn create_request_accepts_disk_volumes() {
         let req: CreateMachineRequest = serde_json::from_value(serde_json::json!({
@@ -8716,21 +9934,18 @@ mod tests {
 
     #[test]
     fn auto_graph_policy_overrides_conflicting_request_env() {
-        let mut env = merge_request_env(
-            vec![(
-                crate::util::CUDA_AUTO_GRAPH_ENV.to_string(),
-                "0".to_string(),
-            )],
-            &[crate::api::types::EnvVar {
-                name: crate::util::TORCHINDUCTOR_CUDAGRAPHS_ENV.to_string(),
-                value: "0".to_string(),
-            }],
-        );
-
-        crate::util::enable_cuda_auto_graph_env(&mut env);
-
+        let req: CreateMachineRequest = serde_json::from_value(serde_json::json!({
+            "autoGraph": true,
+            "env": [
+                {"name": crate::util::CUDA_AUTO_GRAPH_ENV, "value": "0"},
+                {"name": crate::util::TORCHINDUCTOR_CUDAGRAPHS_ENV, "value": "0"}
+            ]
+        }))
+        .unwrap();
+        let spec = create_spec_from_request(&req, None).unwrap();
+        assert!(spec.cuda, "autoGraph implies CUDA");
         assert_eq!(
-            env,
+            spec.env,
             vec![
                 (
                     crate::util::CUDA_AUTO_GRAPH_ENV.to_string(),
@@ -8743,40 +9958,6 @@ mod tests {
             ]
         );
     }
-
-    #[test]
-    fn create_resources_use_high_defaults_when_omitted() {
-        let req = minimal_create_request();
-
-        assert_eq!(
-            resolve_create_resources(
-                &req,
-                crate::data::resources::DEFAULT_MICROVM_CPU_COUNT,
-                crate::data::resources::DEFAULT_MICROVM_MEMORY_MIB,
-            ),
-            (
-                crate::data::resources::DEFAULT_MICROVM_CPU_COUNT,
-                crate::data::resources::DEFAULT_MICROVM_MEMORY_MIB,
-            )
-        );
-    }
-
-    #[test]
-    fn create_resources_preserve_manifest_defaults_when_omitted() {
-        let req = minimal_create_request();
-
-        assert_eq!(resolve_create_resources(&req, 6, 12_288), (6, 12_288));
-    }
-
-    #[test]
-    fn create_resources_explicit_api_values_override_manifest_defaults() {
-        let mut req = minimal_create_request();
-        req.cpus = Some(2);
-        req.mem = Some(2048);
-
-        assert_eq!(resolve_create_resources(&req, 6, 12_288), (2, 2048));
-    }
-
     #[test]
     fn create_request_deserialization_keeps_resource_omission_distinct() {
         let req: CreateMachineRequest = serde_json::from_value(serde_json::json!({
@@ -9007,6 +10188,347 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn network_is_replaced_in_the_cloud_api_shape_on_a_stopped_machine() {
+        let (_dir, state) = setup_test_state();
+        create_test_vm(state.db(), "net-vm", Some(20), Some(5));
+        let body = |v: serde_json::Value| -> MachineNetwork { serde_json::from_value(v).unwrap() };
+        let saved = |state: &Arc<ApiState>| state.db().get_vm("net-vm").unwrap().unwrap();
+
+        let _ = set_machine_network(
+            State(state.clone()),
+            Path("net-vm".into()),
+            Json(body(serde_json::json!({"mode": "allowCidrs", "cidrs": ["10.0.0.0/8"], "hosts": ["api.example.com"]}))),
+        )
+        .await
+        .unwrap();
+        let record = saved(&state);
+        assert!(record.network);
+        assert_eq!(record.allowed_cidrs, Some(vec!["10.0.0.0/8".to_string()]));
+        assert!(record
+            .dns_filter_hosts
+            .as_ref()
+            .is_some_and(|h| h.len() == 1));
+
+        // A replace, not an amend: what the last call named is all there is.
+        let _ = set_machine_network(
+            State(state.clone()),
+            Path("net-vm".into()),
+            Json(body(
+                serde_json::json!({"mode": "allowCidrs", "cidrs": ["192.0.2.0/24"]}),
+            )),
+        )
+        .await
+        .unwrap();
+        let record = saved(&state);
+        assert_eq!(record.allowed_cidrs, Some(vec!["192.0.2.0/24".to_string()]));
+        assert!(record.dns_filter_hosts.is_none());
+
+        let _ = set_machine_network(
+            State(state.clone()),
+            Path("net-vm".into()),
+            Json(body(serde_json::json!({"mode": "open"}))),
+        )
+        .await
+        .unwrap();
+        let record = saved(&state);
+        assert!(
+            record.network && record.allowed_cidrs.is_none() && record.dns_filter_hosts.is_none()
+        );
+
+        let _ = set_machine_network(
+            State(state.clone()),
+            Path("net-vm".into()),
+            Json(body(serde_json::json!({"mode": "blocked"}))),
+        )
+        .await
+        .unwrap();
+        assert!(!saved(&state).network);
+
+        for bad in [
+            serde_json::json!({"mode": "allowCidrs"}),
+            serde_json::json!({"mode": "allowCidrs", "cidrs": ["not-a-cidr"]}),
+        ] {
+            let refused = set_machine_network(
+                State(state.clone()),
+                Path("net-vm".into()),
+                Json(body(bad.clone())),
+            )
+            .await;
+            assert!(
+                matches!(refused.unwrap_err(), ApiError::BadRequest(_)),
+                "{bad}"
+            );
+        }
+        assert!(serde_json::from_value::<MachineNetwork>(
+            serde_json::json!({"mode": "everything"})
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn labels_change_as_the_cloud_api_changes_them() {
+        let (_dir, state) = setup_test_state();
+        create_test_vm(state.db(), "label-vm", Some(20), Some(5));
+        let patch = |body: serde_json::Value| -> UpdateMachineLabelsRequest {
+            serde_json::from_value(body).unwrap()
+        };
+        let labels = |state: &Arc<ApiState>| state.db().get_vm("label-vm").unwrap().unwrap().labels;
+
+        let first = update_machine_labels(
+            State(state.clone()),
+            Path("label-vm".into()),
+            Json(patch(
+                serde_json::json!({"labels": {"team": "a", "tier": "web"}}),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.0.labels.len(), 2);
+        // A string replaces, null removes, an unknown null is ignored, and keys
+        // left out stay.
+        let info = update_machine_labels(
+            State(state.clone()),
+            Path("label-vm".into()),
+            Json(patch(
+                serde_json::json!({"labels": {"team": "b", "tier": null, "gone": null}}),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(info.name, "label-vm");
+        assert_eq!(
+            labels(&state),
+            std::collections::BTreeMap::from([("team".to_string(), "b".to_string())])
+        );
+
+        for bad in [
+            serde_json::json!({"labels": {"Team": "x"}}),
+            serde_json::json!({"labels": {"-team": "x"}}),
+            serde_json::json!({"labels": {"team": "x".repeat(256)}}),
+        ] {
+            let refused = update_machine_labels(
+                State(state.clone()),
+                Path("label-vm".into()),
+                Json(patch(bad.clone())),
+            )
+            .await;
+            assert!(
+                matches!(refused.unwrap_err(), ApiError::Unprocessable(_)),
+                "{bad}"
+            );
+        }
+        let many: serde_json::Map<String, serde_json::Value> = (0..32)
+            .map(|i| (format!("k{i}"), serde_json::json!("v")))
+            .collect();
+        let refused = update_machine_labels(
+            State(state.clone()),
+            Path("label-vm".into()),
+            Json(patch(serde_json::json!({"labels": many}))),
+        )
+        .await;
+        assert!(matches!(refused.unwrap_err(), ApiError::Unprocessable(_)));
+        assert_eq!(labels(&state).len(), 1, "a refused change writes nothing");
+
+        let missing = update_machine_labels(
+            State(state),
+            Path("nope".into()),
+            Json(patch(serde_json::json!({"labels": {}}))),
+        )
+        .await;
+        assert!(matches!(missing.unwrap_err(), ApiError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn metrics_report_the_size_and_no_readings_while_stopped() {
+        let (_dir, state) = setup_test_state();
+        create_test_vm(state.db(), "metrics-vm", Some(20), Some(5));
+        let metrics = get_machine_metrics(State(state.clone()), Path("metrics-vm".into()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(metrics.machine_id, "metrics-vm");
+        assert_eq!((metrics.vcpus, metrics.memory_limit_mb), (1, 512));
+        assert_eq!(metrics.disk_gb, Some(20));
+        assert!(metrics.cpu_millis.is_none() && metrics.memory_mb.is_none());
+        assert!(metrics.at.ends_with('Z'));
+        let missing = get_machine_metrics(State(state), Path("nope".into())).await;
+        assert!(matches!(missing.unwrap_err(), ApiError::NotFound(_)));
+    }
+
+    #[test]
+    fn batch_children_are_named_as_the_cloud_api_names_them() {
+        let req = |v: serde_json::Value| -> ForkBatchRequest { serde_json::from_value(v).unwrap() };
+        let taken: std::collections::HashSet<String> = ["web-2".to_string()].into();
+        assert_eq!(
+            batch_child_names(&req(serde_json::json!({"count": 3})), "web", &taken).unwrap(),
+            ["web-1", "web-3", "web-4"],
+            "a taken name is skipped, so a second batch continues the numbering"
+        );
+        assert_eq!(
+            batch_child_names(
+                &req(serde_json::json!({"count": 1, "namePrefix": "job"})),
+                "web",
+                &taken
+            )
+            .unwrap(),
+            ["job-1"]
+        );
+        assert_eq!(
+            batch_child_names(
+                &req(serde_json::json!({"names": ["a", "b"], "count": 9})),
+                "web",
+                &taken
+            )
+            .unwrap(),
+            ["a", "b"],
+            "names win over count"
+        );
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"count": 65}),
+            serde_json::json!({"names": ["a", "a"]}),
+        ] {
+            assert!(
+                matches!(
+                    batch_child_names(&req(bad.clone()), "web", &taken),
+                    Err(ApiError::Unprocessable(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn set_env_replaces_the_machine_environment() {
+        let (_dir, state) = setup_test_state();
+        create_test_vm(state.db(), "env-vm", Some(20), Some(5));
+        state
+            .db()
+            .update_vm("env-vm", |r| r.env = vec![("OLD".into(), "1".into())])
+            .unwrap();
+        let request = |body: serde_json::Value| -> SetMachineEnvRequest {
+            serde_json::from_value(body).unwrap()
+        };
+
+        let info = set_machine_env(
+            State(state.clone()),
+            Path("env-vm".into()),
+            Json(request(serde_json::json!({"env": {"B": "x=y", "A": "2"}}))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(info.name, "env-vm");
+        // Replaced, not merged, and kept in name order.
+        let saved = state.db().get_vm("env-vm").unwrap().unwrap();
+        assert_eq!(
+            saved.env,
+            vec![
+                ("A".to_string(), "2".to_string()),
+                ("B".to_string(), "x=y".to_string())
+            ]
+        );
+
+        let bad = set_machine_env(
+            State(state.clone()),
+            Path("env-vm".into()),
+            Json(request(serde_json::json!({"env": {"A=B": "1"}}))),
+        )
+        .await;
+        assert!(matches!(bad.unwrap_err(), ApiError::BadRequest(_)));
+        assert_eq!(state.db().get_vm("env-vm").unwrap().unwrap().env, saved.env);
+
+        state
+            .db()
+            .update_vm("env-vm", |r| r.state = RecordState::Paused)
+            .unwrap();
+        let paused = set_machine_env(
+            State(state.clone()),
+            Path("env-vm".into()),
+            Json(request(serde_json::json!({"env": {}}))),
+        )
+        .await;
+        assert!(matches!(paused.unwrap_err(), ApiError::Conflict(_)));
+
+        let missing = set_machine_env(
+            State(state),
+            Path("nope".into()),
+            Json(request(serde_json::json!({"env": {}}))),
+        )
+        .await;
+        assert!(matches!(missing.unwrap_err(), ApiError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn set_extra_ca_roots_validates_and_needs_a_stopped_unpaused_machine() {
+        let (_dir, state) = setup_test_state();
+        create_test_vm(state.db(), "roots-vm", Some(20), Some(5));
+        let request = |body: serde_json::Value| -> SetExtraCaRootsRequest {
+            serde_json::from_value(body).unwrap()
+        };
+        let set = |body: serde_json::Value| {
+            set_machine_extra_ca_roots(
+                State(state.clone()),
+                Path("roots-vm".into()),
+                Json(request(body)),
+            )
+        };
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
+
+        let _ = set(serde_json::json!({ "extraCaRoots": pem }))
+            .await
+            .unwrap();
+        let saved = state.db().get_vm("roots-vm").unwrap().unwrap();
+        assert_eq!(
+            saved.extra_ca_roots,
+            Some(smolvm_credentials::validate_extra_roots(&pem).unwrap())
+        );
+
+        for bad in [
+            "garbage".to_string(),
+            format!("{pem}{}", key.serialize_pem()),
+        ] {
+            let error = set(serde_json::json!({ "extraCaRoots": bad })).await;
+            assert!(matches!(error.unwrap_err(), ApiError::BadRequest(_)));
+        }
+        assert_eq!(
+            state
+                .db()
+                .get_vm("roots-vm")
+                .unwrap()
+                .unwrap()
+                .extra_ca_roots,
+            saved.extra_ca_roots
+        );
+
+        state
+            .db()
+            .update_vm("roots-vm", |r| {
+                r.paused_checkpoint = Some("pause.smolcheckpoint".into())
+            })
+            .unwrap();
+        let paused = set(serde_json::json!({ "extraCaRoots": null })).await;
+        assert!(matches!(paused.unwrap_err(), ApiError::Conflict(_)));
+        state
+            .db()
+            .update_vm("roots-vm", |r| r.paused_checkpoint = None)
+            .unwrap();
+
+        let _ = set(serde_json::json!({ "extraCaRoots": null }))
+            .await
+            .unwrap();
+        assert!(state
+            .db()
+            .get_vm("roots-vm")
+            .unwrap()
+            .unwrap()
+            .extra_ca_roots
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn update_egress_adds_and_removes_udp_allows_on_a_stopped_machine() {
         let (_dir, state) = setup_test_state();
         create_test_vm(state.db(), "udp-vm", Some(20), Some(5));
@@ -9082,4 +10604,208 @@ mod tests {
         db.insert_vm(name, &record)
             .expect("failed to insert test vm");
     }
+
+    #[test]
+    fn a_start_without_the_mediated_interceptor_its_redirect_rules_need_is_a_bad_request() {
+        let mut record = VmRecord::new("redirecting".to_string(), 1, 512, vec![], vec![], false);
+        assert!(require_mediated_interceptor(&record, false).is_ok());
+        record.egress_rules = vec![serde_json::from_value(serde_json::json!({
+            "transport": "tcp",
+            "cidr": "1.1.1.1/32",
+            "ports": {"start": 443, "end": 443},
+            "action": "redirect"
+        }))
+        .unwrap()];
+        assert!(matches!(
+            require_mediated_interceptor(&record, false),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(require_mediated_interceptor(&record, true).is_ok());
+    }
 }
+
+/// The API server's stop, start and delete around a process the kernel holds
+/// after SIGKILL, stood in for by `process::fake_held`.
+#[cfg(all(test, target_os = "linux"))]
+mod held_process_tests {
+    use super::*;
+    use crate::db::SmolvmDb;
+    use crate::process::fake_held;
+    use tempfile::TempDir;
+
+    fn state() -> (TempDir, Arc<ApiState>) {
+        let dir = TempDir::new().unwrap();
+        let db = SmolvmDb::open_at(&dir.path().join("test.db")).unwrap();
+        (dir, Arc::new(ApiState::with_db(db)))
+    }
+
+    fn running(state: &ApiState, name: &str, pid: i32, start_time: Option<u64>) {
+        let mut record = VmRecord::new(name.to_string(), 1, 512, vec![], vec![], false);
+        record.state = RecordState::Running;
+        record.pid = Some(pid);
+        record.pid_start_time = start_time;
+        state.db().insert_vm(name, &record).unwrap();
+    }
+
+    /// The two steps of the stop handler: end the process, then record it.
+    async fn api_stop(state: &Arc<ApiState>, name: &str) -> VmRecord {
+        let record = state.db().get_vm(name).unwrap().unwrap();
+        let reviewed = record.clone();
+        let machine = name.to_string();
+        let started = std::time::Instant::now();
+        let stopped = tokio::task::spawn_blocking(move || {
+            shutdown_machine_process(&machine, record.pid, record.pid_start_time, true)
+        })
+        .await
+        .unwrap();
+        assert!(stopped, "the stop must complete around a held process");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        reconcile_confirmed_stopped_machine(state, &reviewed, true)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn api_stop_of_a_held_machine_records_it_stopped_and_keeps_its_pid() {
+        let (_dir, state) = state();
+        let held = fake_held::hold();
+        let name = "api-held-stop";
+        running(&state, name, held.pid, Some(fake_held::START_TIME));
+
+        let record = api_stop(&state, name).await;
+
+        assert_eq!(record.state, RecordState::Stopped);
+        assert_eq!(record.pid, Some(held.pid));
+        assert_eq!(record.pid_start_time, Some(fake_held::START_TIME));
+        assert!(record.restart.user_stopped);
+        assert_eq!(record_to_info(name, &record).state, "stopped");
+    }
+
+    /// A second stop takes the handler's "not running" branch, which
+    /// reconciles again. That is where the PID used to be cleared.
+    #[tokio::test]
+    async fn api_stop_repeated_on_a_held_machine_still_keeps_its_pid() {
+        let (_dir, state) = state();
+        let held = fake_held::hold();
+        let name = "api-held-stop-twice";
+        running(&state, name, held.pid, Some(fake_held::START_TIME));
+        api_stop(&state, name).await;
+
+        let record = reconcile_confirmed_stopped_machine(
+            &state,
+            &state.db().get_vm(name).unwrap().unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(record.state, RecordState::Stopped);
+        assert_eq!(record.pid, Some(held.pid));
+        assert_eq!(
+            state.db().get_vm(name).unwrap().unwrap().pid,
+            Some(held.pid)
+        );
+    }
+
+    #[tokio::test]
+    async fn api_start_is_refused_while_held_with_the_text_the_cli_uses() {
+        let (_dir, state) = state();
+        let held = fake_held::hold();
+        let name = "api-held-start";
+        running(&state, name, held.pid, Some(fake_held::START_TIME));
+        api_stop(&state, name).await;
+
+        let error = refuse_start_while_held(&state, name).await.unwrap_err();
+
+        match error {
+            ApiError::Conflict(message) => assert!(
+                message.contains(&fake_held::held(held.pid).start_refusal()),
+                "{message}"
+            ),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        assert_eq!(
+            state.db().get_vm(name).unwrap().unwrap().pid,
+            Some(held.pid)
+        );
+    }
+
+    #[tokio::test]
+    async fn api_start_is_allowed_and_the_pid_forgotten_once_the_process_is_gone() {
+        let (_dir, state) = state();
+        let held = fake_held::hold();
+        let name = "api-held-then-gone";
+        running(&state, name, held.pid, Some(fake_held::START_TIME));
+        api_stop(&state, name).await;
+        assert!(refuse_start_while_held(&state, name).await.is_err());
+
+        held.disappear();
+
+        refuse_start_while_held(&state, name).await.unwrap();
+        let stored = state.db().get_vm(name).unwrap().unwrap();
+        assert_eq!(stored.state, RecordState::Stopped);
+        assert_eq!(stored.pid, None);
+        assert_eq!(stored.pid_start_time, None);
+    }
+
+    /// Delete discards the disks, so it kills at once. A held process must
+    /// not make it wait or fail, with or without a recorded start time.
+    #[tokio::test]
+    async fn api_delete_of_a_held_machine_completes_without_waiting_for_the_process() {
+        for start_time in [Some(fake_held::START_TIME), None] {
+            let held = fake_held::hold();
+            let pid = held.pid;
+            let started = std::time::Instant::now();
+            let stopped = tokio::task::spawn_blocking(move || {
+                shutdown_machine_process("api-held-delete", Some(pid), start_time, false)
+            })
+            .await
+            .unwrap();
+            assert!(stopped);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn api_stop_of_an_exited_machine_forgets_its_pid() {
+        let (_dir, state) = state();
+        let name = "api-exited-stop";
+        // No such process: Linux pids never reach 2^31.
+        running(&state, name, 0x7fff_fff0, Some(1));
+
+        let record = reconcile_confirmed_stopped_machine(
+            &state,
+            &state.db().get_vm(name).unwrap().unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(record.state, RecordState::Stopped);
+        assert_eq!(record.pid, None);
+        assert_eq!(record.pid_start_time, None);
+    }
+
+    /// A held process is not counted as a running machine or a live worker.
+    #[test]
+    fn a_held_process_does_not_count_as_running() {
+        let held = fake_held::hold();
+        let mut record = VmRecord::new("api-held-count".to_string(), 1, 512, vec![], vec![], false);
+        record.state = RecordState::Stopped;
+        record.pid = Some(held.pid);
+        record.pid_start_time = Some(fake_held::START_TIME);
+        assert!(record.is_process_alive());
+        assert!(!record.process_can_run());
+        held.disappear();
+        assert!(!record.is_process_alive());
+    }
+}
+
+#[cfg(test)]
+mod transfer_admission_tests;
+
+#[cfg(test)]
+mod reviewed_lifecycle_tests;
+
+#[cfg(test)]
+mod resume_interceptor_tests;

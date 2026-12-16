@@ -1,10 +1,15 @@
 //! API server state management.
 
+mod discovery;
+mod supervision;
+pub(crate) use discovery::externally_supervised;
+pub(crate) use supervision::same_observation;
+
 use crate::agent::{AgentManager, HostMount, PortMapping, VmResources};
 use crate::api::error::ApiError;
 use crate::api::types::{MachineInfo, MountSpec, PortSpec, ResourceSpec, RestartSpec};
 use crate::config::{RecordState, RestartConfig, RestartPolicy, VmRecord};
-use crate::data::resources::{DEFAULT_MICROVM_CPU_COUNT, DEFAULT_MICROVM_MEMORY_MIB};
+use crate::data::resources::{default_microvm_memory_mib, DEFAULT_MICROVM_CPU_COUNT};
 use crate::db::SmolvmDb;
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -37,14 +42,18 @@ pub struct NodeUtilization {
     pub disk_gb: u64,
 }
 
-/// Records whose disk state must survive startup reconciliation. A stopped or
-/// live clone keeps every ancestor in its qcow2 lineage alive even when an
-/// ancestor VMM process died; deleting that ancestor's data directory would
-/// silently break the child's backing chain.
+/// Records whose disk state must survive startup reconciliation. Every
+/// persistent machine survives, as does every stopped or live one, and each of
+/// them keeps every ancestor in its qcow2 lineage alive even when an ancestor
+/// VMM process died; deleting that ancestor's data directory would silently
+/// break the child's backing chain. Only a dead ephemeral machine that nothing
+/// depends on is left out.
 fn retained_fork_lineage(vms: &[(String, VmRecord)]) -> HashSet<String> {
     let mut retained = vms
         .iter()
-        .filter(|(_, record)| record.pid.is_none() || record.is_process_alive())
+        .filter(|(_, record)| {
+            !record.ephemeral || record.pid.is_none() || record.is_process_alive()
+        })
         .map(|(name, _)| name.clone())
         .collect::<HashSet<_>>();
 
@@ -99,6 +108,8 @@ pub struct ApiState {
     /// holds a source serves every compatible request queued by then in one
     /// transaction, so their children boot together (see `branch_machine`).
     branch_queues: parking_lot::Mutex<HashMap<String, Vec<QueuedBranch>>>,
+    /// Commands this node owns, which outlive the request that started them.
+    exec_sessions: crate::api::exec_sessions::ExecSessions,
     /// Database for persistent state.
     db: SmolvmDb,
     /// Previous CPU samples per VM PID, used to compute the fractional-CPU
@@ -205,62 +216,26 @@ pub struct MachineEntry {
 pub struct MachineRegistration {
     /// The agent manager for this machine.
     pub manager: AgentManager,
-    /// Host mounts to configure.
-    pub mounts: Vec<MountSpec>,
-    /// Remote volumes (`s3://`) to mount in the workload.
-    pub remote_volumes: Vec<crate::remote_volume::RemoteVolume>,
-    /// Port mappings to configure.
-    pub ports: Vec<PortSpec>,
-    /// VM resources to configure.
-    pub resources: ResourceSpec,
-    /// Restart configuration.
-    pub restart: RestartConfig,
-    /// Whether outbound network access is enabled.
-    pub network: bool,
-    /// A restored checkpoint cannot start until its host mediator is rebound.
-    pub mediated_egress_required: bool,
-    /// Whether ordinary starts should preserve file-backed, forkable RAM.
-    pub forkable: bool,
-    /// Whether image pull and init were already completed in captured state.
-    pub init_completed: bool,
-    /// Whether to expose the guest Docker daemon socket to the host.
-    pub docker_socket: bool,
-    /// Signal the workload is sent when the machine stops.
-    pub stop_signal: Option<String>,
-    /// Seconds the workload gets to exit after its stop signal.
-    pub stop_timeout_secs: Option<u64>,
-    /// OCI image reference (e.g., "alpine:latest").
-    pub image: Option<String>,
-    /// Path to .smolmachine sidecar this machine was created from.
+    /// Every setting of the machine, resolved by the rules every creation
+    /// path uses.
+    pub resolved: crate::machine_spec::ResolvedSpec,
+    /// The registry image the host fetched for a restored checkpoint, served
+    /// the way the captured guest read it.
+    pub host_image: Option<crate::portable_checkpoint::RestoredHostImage>,
+    /// Path to .smolmachine sidecar this machine mounts its layers from.
     pub source_smolmachine: Option<String>,
     /// Registry reference that sidecar was pulled from, if any.
     pub source_registry_ref: Option<String>,
-    /// The packed image was prepared on the machine's storage disk.
-    pub packed_image_on_storage: bool,
-    /// Registry reference a host-fetched `image` came from, if any.
-    pub image_origin: Option<String>,
-    /// Manifest digest of that host-fetched image.
-    pub image_origin_digest: Option<String>,
-    /// Container entrypoint (from manifest).
-    pub entrypoint: Vec<String>,
-    /// Container cmd (from manifest).
-    pub cmd: Vec<String>,
-    /// Environment variables (from manifest).
-    pub env: Vec<(String, String)>,
-    /// Working directory (from manifest).
-    pub workdir: Option<String>,
-    /// Container user captured with a live image workload.
-    pub user: Option<String>,
-    /// Persistent overlay identifier inherited by a restored image workload.
-    pub fork_overlay_owner: Option<String>,
-    /// Local UID lineage established by a portable restore.
-    pub host_uid_owner: Option<String>,
-    /// Secret refs to attach to this machine (from a Smolfile or
-    /// `CreateMachineRequest.secrets`).
-    pub secret_refs: std::collections::BTreeMap<String, smolvm_protocol::SecretRef>,
-    /// Placeholders a restored checkpoint's workload already holds for its
-    /// credential bindings. Empty mints fresh ones.
-    pub credential_placeholders: std::collections::BTreeMap<String, String>,
+    /// Size in GiB of the storage disk the packed image was prepared on, when
+    /// it was.
+    pub packed_storage_gib: Option<u64>,
+    /// A restored checkpoint that names no host-side image layers (see
+    /// [`crate::portable_checkpoint::carries_no_host_layers`]): a `local:`
+    /// image then lives on the restored storage disk.
+    pub checkpoint_without_host_layers: bool,
+    /// The name the machine keeps its workload's filesystem under, when its
+    /// storage disk is a volume (`VmRecord::disk_overlay_owner`).
+    pub disk_overlay_owner: Option<String>,
 }
 
 /// RAII guard for machine name reservation.
@@ -282,7 +257,7 @@ pub struct MachineRegistration {
 pub struct ReservationGuard<'a> {
     state: &'a ApiState,
     name: String,
-    token: String,
+    creation: crate::db::VmCreationLease,
     completed: bool,
 }
 
@@ -291,10 +266,15 @@ impl<'a> ReservationGuard<'a> {
     pub fn new(state: &'a ApiState, name: String) -> Result<Self, ApiError> {
         let token = SmolvmDb::create_reservation_token();
         state.reserve_machine_name(&name, &token)?;
+        let creation = crate::db::VmCreationLease::from_reserved(state.db.clone(), &name, token)
+            .map_err(|error| {
+                state.reserved_names.write().remove(&name);
+                ApiError::database(error)
+            })?;
         Ok(Self {
             state,
             name,
-            token,
+            creation,
             completed: false,
         })
     }
@@ -304,12 +284,36 @@ impl<'a> ReservationGuard<'a> {
         &self.name
     }
 
+    pub(crate) fn creation(&self) -> crate::db::VmCreationLease {
+        self.creation.clone()
+    }
+
+    /// Keep ownership inside blocking work even if its awaiting task is aborted.
+    pub(crate) fn spawn_blocking<F, T>(&self, work: F) -> tokio::task::JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let owner = self.creation.clone();
+        tokio::task::spawn_blocking(move || {
+            let _owner = owner;
+            work()
+        })
+    }
+
     /// Complete registration, consuming the guard without releasing.
     ///
     /// This transfers ownership of the name to the machine registry.
     pub fn complete(mut self, registration: MachineRegistration) -> Result<(), ApiError> {
-        self.state
-            .complete_machine_registration(self.name.clone(), &self.token, registration)?;
+        self.creation
+            .ensure_exclusive()
+            .map_err(ApiError::database)?;
+        self.state.complete_machine_registration(
+            self.name.clone(),
+            self.creation.token(),
+            registration,
+        )?;
+        self.creation.disarm();
         self.completed = true;
         Ok(())
     }
@@ -318,23 +322,9 @@ impl<'a> ReservationGuard<'a> {
 impl Drop for ReservationGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            self.state
-                .release_machine_reservation(&self.name, &self.token);
-            tracing::debug!(machine = %self.name, "reservation guard released on drop");
-            // With the name released no machine owns its data directory, so
-            // whatever this create left there (an extracted pack, disks) would
-            // stay on disk with nothing to delete it. Remove it now.
-            let dir = crate::agent::vm_data_dir(&self.name);
-            smolvm_pack::extract::force_detach_layers_volume(&dir.join("pack"));
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => {
-                    tracing::info!(machine = %self.name, "removed the data of a create that did not finish");
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    tracing::warn!(machine = %self.name, %error, "could not remove the data of a create that did not finish");
-                }
-            }
+            // The shared creation lease, including any blocking worker, cleans
+            // the files before releasing database ownership on its final drop.
+            self.state.reserved_names.write().remove(&self.name);
         }
     }
 }
@@ -348,8 +338,8 @@ fn is_vm_dir_hash(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Pure reaping decision for the dangling-dir sweep: a cache entry is dangling
-/// iff it has the VM-dir-hash shape AND no live machine record maps to it.
+/// Candidate filter only: removal also requires ownership of an abandoned
+/// creation, since an unpublished directory may still have a live writer.
 fn is_dangling_vm_dir(dir_name: &str, valid_hashes: &std::collections::HashSet<String>) -> bool {
     is_vm_dir_hash(dir_name) && !valid_hashes.contains(dir_name)
 }
@@ -370,6 +360,7 @@ impl ApiState {
             reserved_names: RwLock::new(HashSet::new()),
             lifecycle_locks: RwLock::new(HashMap::new()),
             branch_queues: parking_lot::Mutex::new(HashMap::new()),
+            exec_sessions: Default::default(),
             db,
             cpu_samples: parking_lot::Mutex::new(HashMap::new()),
             started_at: std::time::Instant::now(),
@@ -394,6 +385,7 @@ impl ApiState {
             reserved_names: RwLock::new(HashSet::new()),
             lifecycle_locks: RwLock::new(HashMap::new()),
             branch_queues: parking_lot::Mutex::new(HashMap::new()),
+            exec_sessions: Default::default(),
             db,
             cpu_samples: parking_lot::Mutex::new(HashMap::new()),
             started_at: std::time::Instant::now(),
@@ -586,19 +578,34 @@ impl ApiState {
         let mut loaded = Vec::new();
 
         for (name, mut record) in vms {
-            // Only clean up machines that have a PID (were started) but whose
-            // process is no longer alive.  Machines in "created" state (pid=None)
-            // have never been started and must be preserved — they are valid
-            // configs waiting for a start call.
-            if record.paused_checkpoint.is_none()
+            if externally_supervised(&record) {
+                continue;
+            }
+            // A restarting server must preserve transfer-owned metadata and
+            // still expose the machine for observation and recovery.
+            let admission = self.db.admit_machine_mutation(&name);
+            // A machine that was started but whose process is gone (a host
+            // reboot, a crash, a kill -9) is kept as stopped with its disks, so
+            // a start boots it again. Only a dead ephemeral machine that no
+            // retained clone depends on is removed. Machines in "created" state
+            // (pid=None) have never been started and are preserved as they are.
+            if admission.is_ok()
+                && record.paused_checkpoint.is_none()
                 && record.pid.is_some()
                 && !record.is_process_alive()
             {
                 if retained_lineage.contains(&name) {
-                    tracing::warn!(
-                        machine = %name,
-                        "machine process died but a retained fork descendant still depends on its disks; preserving it as stopped"
-                    );
+                    if record.ephemeral {
+                        tracing::warn!(
+                            machine = %name,
+                            "machine process died but a retained fork descendant still depends on its disks; preserving it as stopped"
+                        );
+                    } else {
+                        tracing::warn!(
+                            machine = %name,
+                            "machine process died while the server was down; keeping it as stopped"
+                        );
+                    }
                     record.pid = None;
                     record.pid_start_time = None;
                     record.state = RecordState::Stopped;
@@ -609,33 +616,37 @@ impl ApiState {
                     }) {
                         Ok(Some(_)) => {}
                         Ok(None) => {
-                            tracing::warn!(machine = %name, "fork ancestor disappeared during startup reconciliation");
+                            tracing::warn!(machine = %name, "dead machine disappeared during startup reconciliation");
                             continue;
                         }
                         Err(e) => {
-                            tracing::warn!(machine = %name, error = %e, "failed to preserve dead fork ancestor; leaving its data untouched");
+                            tracing::warn!(machine = %name, error = %e, "failed to mark dead machine stopped; leaving its data untouched");
                             continue;
                         }
                     }
                 } else {
-                    tracing::info!(machine = %name, "cleaning up dead machine from database");
-                    if let Err(e) = self.db.remove_vm(&name) {
-                        tracing::warn!(machine = %name, error = %e, "failed to remove dead machine from database");
-                    }
-                    // Reclaim the data dir too. Removing only the DB record leaks the
-                    // machine's storage + overlay images (multi-GB sparse files) — and
-                    // since the record is gone, nothing will ever clean them up later.
-                    // On a long-lived node that churns/crashes machines this is a slow
-                    // disk-fill across server restarts. The `pid.is_some()` guard above
-                    // means we only touch machines that were started and then died, not
-                    // intentionally-stopped (pid=None) machines whose disks must persist.
-                    let dir = crate::agent::vm_data_dir(&name);
-                    if dir.exists() {
-                        if let Err(e) = std::fs::remove_dir_all(&dir) {
-                            tracing::warn!(machine = %name, error = %e, "failed to remove dead machine data dir");
+                    tracing::info!(machine = %name, "cleaning up dead ephemeral machine from database");
+                    match self.db.remove_vm(&name) {
+                        Ok(Some(_)) => {
+                            let dir = crate::agent::vm_data_dir(&name);
+                            if let Err(error) = std::fs::remove_dir_all(&dir) {
+                                if error.kind() != std::io::ErrorKind::NotFound {
+                                    tracing::warn!(machine = %name, error = %error, "failed to remove dead machine data dir");
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(None) => continue,
+                        Err(error) => {
+                            // A live startup/preparation can own the disks even
+                            // when this scan read an older process identity.
+                            tracing::warn!(machine = %name, %error, "preserving machine after refused removal");
+                            match self.db.get_vm(&name) {
+                                Ok(Some(latest)) => record = latest,
+                                _ => continue,
+                            }
                         }
                     }
-                    continue;
                 }
             }
 
@@ -666,8 +677,12 @@ impl ApiState {
             };
 
             // Create AgentManager and try to reconnect
-            match AgentManager::for_vm_with_sizes(&name, record.storage_gb, record.overlay_gb) {
+            let manager = AgentManager::for_vm(&name);
+            match manager {
                 Ok(manager) => {
+                    // Loading inventory does not transfer ownership of guests
+                    // started by another CLI, SDK, or previous API process.
+                    manager.detach();
                     // Try to reconnect to existing running VM
                     let reconnected = manager
                         .try_connect_existing_with_pid_and_start_time(
@@ -726,23 +741,10 @@ impl ApiState {
         loaded
     }
 
-    /// Remove VM data dirs under the cache root that no current machine record
-    /// references — a filesystem-level GC for the dirs the per-record path can't
-    /// see (a dir whose record was already gone: a legacy leak, or a CLI ephemeral
-    /// orphan that resolved to the wrong hash).
-    ///
-    /// Deliberately NOT called from `load_persisted_machines`: this is a global
-    /// sweep keyed off the *current* DB, so it must only run in the real `smolvm
-    /// serve` process (which owns this node's cache), never from a unit test or an
-    /// embedded library user whose DB does not describe the host's dirs — there it
-    /// would wipe live machines. The caller invokes it at server startup, before
-    /// requests are served, so it cannot race VM creation. Returns the count
-    /// removed.
-    ///
-    /// Safe by construction: only entries whose name is a VM data-dir hash (16
-    /// lowercase hex chars, the `vm_dir_hash` shape) are candidates, so the shared
-    /// pack store (`_shared`) and marker files are never touched, and every hash
-    /// backing a live DB record is skipped.
+    /// Reclaim abandoned creations after acquiring their exact ownership.
+    /// A missing VM row alone is not proof of abandonment: another CLI or an
+    /// embedded caller can still be preparing that directory. Unknown legacy
+    /// directories are preserved until their writer lifetime can be established.
     pub fn reclaim_dangling_vm_dirs(&self) -> usize {
         let valid: std::collections::HashSet<String> = match self.db.list_vms() {
             Ok(vms) => vms
@@ -751,28 +753,41 @@ impl ApiState {
                 .collect(),
             Err(_) => return 0,
         };
-        let root = crate::agent::vm_cache_root();
-        let entries = match std::fs::read_dir(&root) {
-            Ok(e) => e,
-            Err(_) => return 0,
+        let abandoned = match self.db.abandoned_vm_creations() {
+            Ok(creations) => creations,
+            Err(error) => {
+                tracing::warn!(%error, "cannot verify abandoned creation ownership");
+                return 0;
+            }
         };
         let mut removed = 0;
-        for entry in entries.flatten() {
-            let dir_name = entry.file_name().to_string_lossy().into_owned();
-            if !is_dangling_vm_dir(&dir_name, &valid) {
+        for (name, token) in abandoned {
+            if !is_dangling_vm_dir(&crate::agent::vm_dir_hash(&name), &valid) {
                 continue;
             }
-            if entry.path().is_dir() {
-                tracing::info!(dir = %dir_name, "removing dangling VM data dir (no machine record)");
-                match std::fs::remove_dir_all(entry.path()) {
-                    Ok(()) => removed += 1,
-                    Err(e) => {
-                        tracing::warn!(dir = %dir_name, error = %e, "failed to remove dangling VM data dir")
+            let dir = crate::agent::vm_data_dir(&name);
+            let existed = dir.exists();
+            match self.db.recover_vm_creation(&name, &token) {
+                Ok(Some(owner)) => {
+                    // Cleanup remains owned until the final drop releases the
+                    // name, so a concurrent creator cannot lose its new data.
+                    drop(owner);
+                    if existed && !dir.exists() {
+                        removed += 1;
                     }
+                }
+                Ok(None) => {} // the name or creation generation changed
+                Err(error) => {
+                    tracing::warn!(%name, %error, "preserving creation data after refused recovery")
                 }
             }
         }
         removed
+    }
+
+    /// The exec sessions this node owns.
+    pub fn exec_sessions(&self) -> &crate::api::exec_sessions::ExecSessions {
+        &self.exec_sessions
     }
 
     /// Get a machine entry by name.
@@ -915,31 +930,6 @@ impl ApiState {
         Ok(true)
     }
 
-    /// Update machine state in database (call after start/stop).
-    ///
-    /// Returns an error if the database write fails. Callers in API handlers
-    /// should propagate this error; the supervisor can log and continue.
-    pub fn update_machine_state(
-        &self,
-        name: &str,
-        state: RecordState,
-        pid: Option<i32>,
-    ) -> std::result::Result<(), crate::Error> {
-        let pid_start_time = pid.and_then(crate::process::process_start_time);
-        let result = self.db.update_vm(name, |record| {
-            record.state = state;
-            record.pid = pid;
-            record.pid_start_time = pid_start_time;
-        })?;
-        match result {
-            Some(_) => Ok(()),
-            None => Err(crate::Error::database(
-                "update machine state",
-                format!("machine '{}' not found in database", name),
-            )),
-        }
-    }
-
     /// List all machines, in name order.
     pub fn list_machines(&self) -> Vec<MachineInfo> {
         let machines = self.machines.read();
@@ -1056,10 +1046,11 @@ impl ApiState {
 
         for (pid_opt, storage, overlay) in pid_and_paths {
             // Disk: stat the storage + overlay files. Cheap (one stat() each).
-            if let Ok(meta) = std::fs::metadata(&storage) {
+            // The files themselves, never what a link left at their names names.
+            if let Ok(meta) = std::fs::symlink_metadata(&storage) {
                 total_disk_bytes = total_disk_bytes.saturating_add(meta.len());
             }
-            if let Ok(meta) = std::fs::metadata(&overlay) {
+            if let Ok(meta) = std::fs::symlink_metadata(&overlay) {
                 total_disk_bytes = total_disk_bytes.saturating_add(meta.len());
             }
 
@@ -1221,93 +1212,35 @@ impl ApiState {
         reg: MachineRegistration,
     ) -> Result<(), ApiError> {
         // Persist to database (with conflict detection)
-        let host_mounts = reg
-            .mounts
-            .iter()
-            .map(HostMount::try_from)
-            .collect::<Result<Vec<_>, _>>()
+        let mut record = reg
+            .resolved
+            .to_record(&name)
             .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-        let (mounts, staged_mounts) = HostMount::split_storage_tuples(&host_mounts);
-        let mut record = VmRecord::new_with_restart(
-            name.clone(),
-            reg.resources.cpus.unwrap_or(DEFAULT_MICROVM_CPU_COUNT),
-            reg.resources
-                .memory_mb
-                .unwrap_or(DEFAULT_MICROVM_MEMORY_MIB),
-            mounts,
-            Vec::new(),
-            reg.network,
-            reg.restart.clone(),
-        );
-        record.set_port_mappings(&reg.ports.iter().map(PortMapping::from).collect::<Vec<_>>());
-        record.staged_mounts = staged_mounts;
-        record.storage_gb = reg.resources.storage_gb;
-        record.overlay_gb = reg.resources.overlay_gb;
-        record.block_io = reg.resources.block_io.unwrap_or_default();
-        record.disk_durability = reg.resources.disk_durability.unwrap_or_default();
-        record.cache_disk = reg
-            .resources
-            .cache_disk
-            .as_ref()
-            .map(|spec| self.resolve_cache_disk(spec))
-            .transpose()?;
-        // Persist egress policy + backend selection from the request (previously
-        // dropped here, so API-created machines silently lost both).
-        record.allowed_cidrs = reg.resources.allowed_cidrs.clone();
-        record.egress_rules = reg.resources.egress_rules.clone();
-        record.mediated_egress_required = reg.mediated_egress_required;
-        record.external_interceptor_required = reg.mediated_egress_required;
-        record.dns_filter_hosts = reg.resources.allowed_hosts.clone();
-        if let Some(policy) = reg.resources.credentials.clone().filter(|p| !p.is_empty()) {
-            record.credential_placeholders = if reg.credential_placeholders.is_empty() {
-                crate::credentials::prepare_policy(&policy, reg.resources.allowed_hosts.as_deref())?
-            } else {
-                policy
-                    .validate(reg.resources.allowed_hosts.as_deref())
-                    .map_err(|e| ApiError::BadRequest(format!("credentials: {e}")))?;
-                reg.credential_placeholders.clone()
-            };
-            record.credential_policy = Some(policy);
-            // Bindings from an API caller are never resolved from this host's
-            // environment; their values arrive over the API.
-            record.credentials_supplied_by_api = true;
+        record.source_smolmachine = reg.source_smolmachine;
+        record.source_registry_ref = reg.source_registry_ref;
+        record.disk_overlay_owner = reg.disk_overlay_owner;
+        if let Some(size) = reg.packed_storage_gib {
+            record.packed_image_on_storage = true;
+            record.storage_gb = Some(size);
         }
-        record.network_backend = reg.resources.network_backend;
-        record.guest_subnet = reg.resources.guest_subnet.clone();
-        record.disk_volumes = reg.resources.disk_volumes.clone();
-        // GPU flags (previously dropped here, so API-created machines
-        // silently lost CUDA/GPU on restart).
-        record.gpu = reg.resources.gpu;
-        record.cuda = reg.resources.cuda.unwrap_or(false);
-        record.nested_virt = reg.resources.nested_virt.filter(|on| *on);
-        record.forkable = reg.forkable;
-        record.init_completed = reg.init_completed;
-        record.docker_socket = reg.docker_socket;
-        record.stop_signal = reg.stop_signal;
-        record.stop_timeout_secs = reg.stop_timeout_secs;
-        record.image = reg.image;
-        record.source_smolmachine = reg.source_smolmachine.clone();
-        record.packed_image_on_storage = reg.packed_image_on_storage;
-        record.source_registry_ref = reg.source_registry_ref.clone();
-        record.image_origin = reg.image_origin;
-        record.image_origin_digest = reg.image_origin_digest;
-        record.entrypoint = reg.entrypoint;
-        record.cmd = reg.cmd;
-        record.env = reg.env;
-        record.workdir = reg.workdir;
-        record.user = reg.user;
-        record.fork_overlay_owner = reg.fork_overlay_owner;
-        record.host_uid_owner = reg.host_uid_owner;
-        record.secret_refs = reg.secret_refs.clone();
-        record.remote_volumes = reg.remote_volumes.clone();
-        record
-            .validate_remote_volumes()
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        if let Some(image) = reg.host_image {
+            image.apply(&mut record);
+        }
+        if reg.checkpoint_without_host_layers && record.local_image_layers_dir().is_some() {
+            record.packed_image_on_storage = true;
+        }
 
         // Complete the cross-process create reservation and insert the VM row
         // atomically. Only after that succeeds do we publish the in-memory entry.
-        match self.db.commit_reserved_vm(&name, token, &record) {
-            Ok(true) => {
+        match self.db.commit_reserved_vm_record(&name, token, &record) {
+            Ok(Some(record)) => {
+                // The preparation manager reviewed an absent row. Bind the
+                // registered observer to the exact incarnation just published.
+                let manager = reg.manager;
+                manager
+                    .bind_created_record(&self.db, &record)
+                    .map_err(ApiError::from)?;
+                manager.detach();
                 {
                     let mut reserved = self.reserved_names.write();
                     if !reserved.remove(&name) {
@@ -1319,32 +1252,13 @@ impl ApiState {
                 let mut machines = self.machines.write();
                 machines.insert(
                     name,
-                    Arc::new(parking_lot::Mutex::new(MachineEntry {
-                        cache_disk: record.cache_disk.clone(),
-                        image: record.image.clone(),
-                        credentials: crate::credentials::CredentialLaunch::for_record(
-                            &record.name,
-                            &record,
-                        ),
-                        external_interceptor: None,
-                        manager: reg.manager,
-                        mounts: reg.mounts,
-                        ports: reg.ports,
-                        resources: reg.resources,
-                        restart: reg.restart,
-                        network: reg.network,
-                        secret_refs: reg.secret_refs,
-                        source_smolmachine: record.packed_layer_source().map(str::to_owned),
-                        packed_image_on_storage: record.packed_image_on_storage,
-                        forkable: reg.forkable,
-                        cuda_fork_pool_size: None,
-                        cuda_vram_limit_mib: None,
-                        forkpoint_held: false,
-                    })),
+                    Arc::new(parking_lot::Mutex::new(
+                        crate::api::handlers::machines::machine_entry_from_record(&record, manager),
+                    )),
                 );
                 Ok(())
             }
-            Ok(false) => {
+            Ok(None) => {
                 // Name already exists or the DB reservation was lost.
                 Err(ApiError::Conflict(format!(
                     "machine '{}' already exists or is no longer reserved",
@@ -1407,13 +1321,33 @@ impl ApiState {
             .map_err(ApiError::database)
     }
 
+    /// Apply a request's metadata update to its original machine incarnation.
+    /// A stale request is a conflict, including after the blocking task waited
+    /// for another writer; never retry it by looking the name up again.
+    pub(crate) async fn update_vm_for_record<F>(
+        &self,
+        record: &VmRecord,
+        f: F,
+    ) -> Result<VmRecord, ApiError>
+    where
+        F: FnOnce(&mut VmRecord) -> crate::Result<()> + Send + 'static,
+    {
+        let db = self.db.clone();
+        let record = record.clone();
+        tokio::task::spawn_blocking(move || db.update_vm_for_record(&record, f))
+            .await
+            .map_err(|e| ApiError::internal(format!("reviewed update task join: {e}")))?
+            .map_err(ApiError::from)
+    }
+
     /// Insert a machine entry directly into the in-memory registry.
     ///
     /// Used by start_machine to register a booted VM so that exec/run/container
     /// endpoints can find it without server restart.
     ///
-    /// An existing entry is replaced in place rather than swapped for a new
-    /// one. A request that looked the machine up before a start finished (an
+    /// An existing entry for the same incarnation is replaced in place.
+    /// A different incarnation gets a new entry so old requests stay fenced.
+    /// A request that looked the machine up before a start finished (an
     /// exec queued behind the start's lifecycle lock) still holds the old
     /// entry; with a separate entry it would reconnect a stale manager to the
     /// new VM, adopt its process, and stop that VM when the request dropped
@@ -1423,9 +1357,21 @@ impl ApiState {
     pub fn insert_machine(&self, name: &str, entry: MachineEntry) {
         let existing = self.machines.read().get(name).cloned();
         if let Some(slot) = existing {
-            let replaced = std::mem::replace(&mut *slot.lock(), entry);
-            replaced.manager.detach();
-            self.machines.write().insert(name.to_string(), slot);
+            let mut old = slot.lock();
+            if old.manager.same_record_as(&entry.manager) {
+                let replaced = std::mem::replace(&mut *old, entry);
+                replaced.manager.detach();
+                drop(old);
+                self.machines.write().insert(name.to_string(), slot);
+            } else {
+                // Same name, different incarnation: old requests retain an
+                // invalidated handle rather than silently adopting this VM.
+                old.manager.detach();
+                drop(old);
+                self.machines
+                    .write()
+                    .insert(name.to_string(), Arc::new(parking_lot::Mutex::new(entry)));
+            }
             return;
         }
         let mut machines = self.machines.write();
@@ -1441,73 +1387,15 @@ impl ApiState {
         self.machines.read().keys().cloned().collect()
     }
 
-    /// Get restart config for a machine from the in-memory registry.
+    /// Read authoritative restart policy, including stops by another process.
     pub fn get_restart_config(&self, name: &str) -> Option<RestartConfig> {
-        let machines = self.machines.read();
-        machines.get(name).map(|entry| {
-            let entry = entry.lock();
-            entry.restart.clone()
-        })
-    }
-
-    /// Best-effort update to the VM database record. Logs warnings on
-    /// `Ok(None)` (row not found) and `Err` without propagating.
-    fn update_vm_best_effort(&self, name: &str, op_label: &str, f: impl FnOnce(&mut VmRecord)) {
-        match self.db.update_vm(name, f) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                tracing::warn!(machine = %name, op = op_label, "machine not found in database");
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, machine = %name, op = op_label, "failed to persist update");
+        match self.db.get_vm(name) {
+            Ok(record) => record.map(|record| record.restart),
+            Err(error) => {
+                tracing::warn!(machine = %name, %error, "cannot read restart policy; refusing automatic restart");
+                None
             }
         }
-    }
-
-    /// Increment restart count for a machine.
-    pub fn increment_restart_count(&self, name: &str) {
-        if let Some(entry) = self.machines.read().get(name) {
-            entry.lock().restart.restart_count += 1;
-        }
-        self.update_vm_best_effort(name, "increment_restart_count", |r| {
-            r.restart.restart_count += 1;
-        });
-    }
-
-    /// Mark machine as user-stopped.
-    pub fn mark_user_stopped(&self, name: &str, stopped: bool) {
-        if let Some(entry) = self.machines.read().get(name) {
-            entry.lock().restart.user_stopped = stopped;
-        }
-        self.update_vm_best_effort(name, "mark_user_stopped", |r| {
-            r.restart.user_stopped = stopped;
-        });
-    }
-
-    /// Reset restart count (on successful start).
-    pub fn reset_restart_count(&self, name: &str) {
-        if let Some(entry) = self.machines.read().get(name) {
-            entry.lock().restart.restart_count = 0;
-        }
-        self.update_vm_best_effort(name, "reset_restart_count", |r| {
-            r.restart.restart_count = 0;
-        });
-    }
-
-    /// Update last exit code for a machine.
-    pub fn set_last_exit_code(&self, name: &str, exit_code: Option<i32>) {
-        self.update_vm_best_effort(name, "set_last_exit_code", |r| {
-            r.last_exit_code = exit_code;
-        });
-    }
-
-    /// Get last exit code for a machine.
-    pub fn get_last_exit_code(&self, name: &str) -> Option<i32> {
-        self.db
-            .get_vm(name)
-            .ok()
-            .flatten()
-            .and_then(|r| r.last_exit_code)
     }
 
     /// Check if a machine process is alive.
@@ -1642,18 +1530,21 @@ pub(crate) struct QueuedBranch {
 /// workload launched.
 pub async fn ensure_machine_running(
     entry: &Arc<parking_lot::Mutex<MachineEntry>>,
+    record: crate::config::VmRecord,
 ) -> crate::Result<bool> {
     let entry_clone = entry.clone();
     tokio::task::spawn_blocking(move || {
-        let entry = entry_clone.lock();
-        let mounts: Vec<_> = entry
-            .mounts
-            .iter()
-            .map(HostMount::try_from)
-            .collect::<crate::Result<Vec<_>>>()?;
-        let ports: Vec<_> = entry.ports.iter().map(PortMapping::from).collect();
-        let mut resources = resource_spec_to_vm_resources(&entry.resources, entry.network);
-        resources.cache_disk = entry.cache_disk.clone();
+        let mut entry = entry_clone.lock();
+        entry.manager.require_record_incarnation(&record)?;
+        let mounts = record.host_mounts();
+        let ports = record.port_mappings();
+        let resources = record.vm_resources();
+        if !entry.manager.matches_record_execution(&record) && record.is_process_alive() {
+            let observer = AgentManager::for_existing_vm_record(&record)?;
+            observer.detach();
+            entry.manager.detach();
+            entry.manager = observer;
+        }
 
         // An implicit start (exec/run/files/images) never restarts a machine
         // that is up. `update` refuses running machines, so its recorded
@@ -1676,11 +1567,24 @@ pub async fn ensure_machine_running(
         }
         // Up but not answering (busy, or still restoring): fail this request
         // rather than stop the VM and boot it fresh.
-        if entry.manager.is_process_alive() {
+        if record.is_process_alive() || entry.manager.is_process_alive() {
             return Err(crate::Error::agent_conflict(
                 "start machine",
                 "machine is running but its agent is not answering yet; retry",
             ));
+        }
+        // A server may have loaded this entry in observation mode while a
+        // transfer owned it. Prepare disks only after admission and liveness
+        // checks, when an explicit release allows a fresh start again.
+        let manager = AgentManager::for_vm_record(&record)?;
+        let interceptor = entry.external_interceptor;
+        let replaced = std::mem::replace(
+            &mut *entry,
+            crate::api::handlers::machines::machine_entry_from_record(&record, manager),
+        );
+        replaced.manager.detach();
+        if record.external_interceptor_required {
+            entry.external_interceptor = interceptor;
         }
         // Use subprocess launch to avoid macOS fork-in-multithreaded-process issue.
         let mut features = build_launch_features(
@@ -1719,13 +1623,29 @@ fn refuse_implicit_start_of_paused(record: &crate::config::VmRecord) -> crate::R
 /// Ensure a machine is running and persist the Running state to the database.
 ///
 /// Used by handlers that implicitly start VMs (containers, exec, images).
-/// State persistence is best-effort — a DB write failure is logged but does
-/// not fail the request, matching the supervisor's error-handling pattern.
+/// Publication requires the original machine and the execution this call
+/// observed; stale completion fails before the caller proceeds with its work.
 pub async fn ensure_running_and_persist(
+    state: &Arc<ApiState>,
+    name: &str,
+    entry: &Arc<parking_lot::Mutex<MachineEntry>>,
+) -> crate::Result<()> {
+    // A disconnected exec/files request must not abandon a boot before its
+    // PID is registered or release admission while spawn_blocking still runs.
+    let state = state.clone();
+    let name = name.to_string();
+    let entry = entry.clone();
+    tokio::spawn(async move { ensure_running_and_persist_owned(&state, &name, &entry).await })
+        .await
+        .map_err(|error| crate::Error::agent("implicit startup task", error.to_string()))?
+}
+
+async fn ensure_running_and_persist_owned(
     state: &ApiState,
     name: &str,
     entry: &Arc<parking_lot::Mutex<MachineEntry>>,
 ) -> crate::Result<()> {
+    let _admission = state.db().admit_machine_mutation(name)?;
     // Hold the per-machine lifecycle lock across the implicit-start preflight.
     // ensure_machine_running mounts the macOS layers volume (via with_packed_layers)
     // when the VM is not already up — exactly like the explicit start_machine — so
@@ -1736,38 +1656,29 @@ pub async fn ensure_running_and_persist(
     // nor detaches. On Linux the guarded mount is a no-op, so this is harmless.
     let lifecycle = state.lifecycle_lock(name);
     let _guard = lifecycle.lock().await;
+    let source = name.to_string();
+    let _source_lock =
+        tokio::task::spawn_blocking(move || crate::agent::fork::lock_fork_source(&source))
+            .await
+            .map_err(|error| crate::Error::agent("start operation lock", error.to_string()))??;
 
-    // A nested machine waking on a server that has since turned nesting off
-    // stays down, the same as an explicit start.
-    let nested = entry.lock().resources.nested_virt.unwrap_or(false);
-    if nested && !state.nested_virt_allowed() {
-        return Err(crate::Error::agent_forbidden(
-            "start machine",
-            NESTED_VIRT_DISABLED,
-        ));
-    }
-
-    // Refresh the entry's launch config from the persisted record before an
-    // implicit start. The record is the source of truth and can change while
-    // the machine is stopped (`machine update` from the CLI edits the DB but
-    // not this server's in-memory entry), so booting from the cached entry
-    // launches with pre-update mounts/ports/resources. `update` refuses
-    // running machines, so a running machine's entry can't be stale — and for
-    // one, ensure_machine_running early-returns before the config matters.
-    let record = state.lookup_vm(name).await.ok().flatten();
+    // Load the settings used for this start once. CLI updates can change
+    // resources and policy without changing this server's cached entry.
+    let record = Some(
+        state
+            .lookup_vm(name)
+            .await
+            .map_err(|e| crate::Error::agent("read startup settings", format!("{e:?}")))?
+            .ok_or_else(|| crate::Error::vm_not_found(name))?,
+    );
     if let Some(record) = &record {
+        entry.lock().manager.require_record_incarnation(record)?;
         refuse_implicit_start_of_paused(record)?;
-        let mut e = entry.lock();
-        e.mounts = record.host_mounts().iter().map(MountSpec::from).collect();
-        e.ports = record.port_mappings().iter().map(PortSpec::from).collect();
-        e.resources.cpus = Some(record.cpus);
-        e.resources.memory_mb = Some(record.mem);
-        e.network = record.network;
-        e.forkable = record.forkable_on_start();
-        e.cuda_fork_pool_size = record.cuda_fork_pool_size;
-        e.cuda_vram_limit_mib = record.cuda_vram_limit_mib;
-        if !record.external_interceptor_required {
-            e.external_interceptor = None;
+        if record.nested_virt.unwrap_or(false) && !state.nested_virt_allowed() {
+            return Err(crate::Error::agent_forbidden(
+                "start machine",
+                NESTED_VIRT_DISABLED,
+            ));
         }
     }
 
@@ -1778,7 +1689,13 @@ pub async fn ensure_running_and_persist(
     let restoring_checkpoint =
         crate::portable_checkpoint::pending_dir(&crate::agent::vm_data_dir(name)).is_some();
 
-    let freshly_booted = ensure_machine_running(entry).await?;
+    let freshly_booted = ensure_machine_running(
+        entry,
+        record
+            .clone()
+            .ok_or_else(|| crate::Error::vm_not_found(name))?,
+    )
+    .await?;
 
     if freshly_booted && restoring_checkpoint {
         if let Some(record) = record.clone() {
@@ -1800,18 +1717,13 @@ pub async fn ensure_running_and_persist(
         }
     }
 
-    let pid = {
-        let entry = entry.lock();
-        entry.manager.child_pid()
-    };
-    if let Err(e) = state.update_machine_state(name, RecordState::Running, pid) {
-        tracing::warn!(machine = %name, error = %e, "failed to persist Running state after implicit start");
-    }
-    // An implicit start (exec/file/image waking a stopped machine) re-enables
-    // supervision like the explicit start handler: clear the user-stopped flag so
-    // the restart supervisor will keep this machine up again. (Retry-budget reset
-    // stays on the explicit `start` path.) Idempotent for an already-running machine.
-    state.mark_user_stopped(name, false);
+    let execution = entry.lock().manager.pid_and_start_time();
+    state.publish_observed_start(
+        record
+            .as_ref()
+            .ok_or_else(|| crate::Error::vm_not_found(name))?,
+        execution,
+    )?;
 
     // An implicit start of an image machine (exec/files/images waking a stopped
     // machine) must relaunch the image workload just like the explicit start
@@ -1860,7 +1772,7 @@ async fn relaunch_image_workload(
     command.extend(record.cmd.clone());
     let mut env = record.env.clone();
     env.extend(
-        crate::api::handlers::record_secret_refs_env(entry)
+        crate::api::handlers::record_secret_refs_env(entry, Some(&record))
             .map_err(|e| crate::Error::agent("resolve workload secrets", format!("{e:?}")))?,
     );
     // Remote volumes mount inside the workload container; build the mount script
@@ -1880,7 +1792,7 @@ async fn relaunch_image_workload(
     let overlay_id = crate::workload::persistent_overlay_owner_with_lineage(
         name,
         record.golden.as_deref(),
-        record.fork_overlay_owner.as_deref(),
+        record.overlay_lineage(),
     );
 
     let image_pull = image.clone();
@@ -2000,7 +1912,7 @@ start `smolvm serve` with --allow-nested-virt to enable it";
 pub fn resource_spec_to_vm_resources(spec: &ResourceSpec, network: bool) -> VmResources {
     VmResources {
         cpus: spec.cpus.unwrap_or(DEFAULT_MICROVM_CPU_COUNT),
-        memory_mib: spec.memory_mb.unwrap_or(DEFAULT_MICROVM_MEMORY_MIB),
+        memory_mib: spec.memory_mb.unwrap_or_else(default_microvm_memory_mib),
         network,
         network_backend: spec.network_backend,
         gpu: spec.gpu.unwrap_or(false),
@@ -2011,6 +1923,7 @@ pub fn resource_spec_to_vm_resources(spec: &ResourceSpec, network: bool) -> VmRe
         cuda: spec.cuda.unwrap_or(false),
         nested_virt: spec.nested_virt.unwrap_or(false),
         rosetta: false,
+        no_workspace: false,
         storage_gib: spec.storage_gb,
         overlay_gib: spec.overlay_gb,
         block_io: spec.block_io.unwrap_or_default(),
@@ -2018,6 +1931,7 @@ pub fn resource_spec_to_vm_resources(spec: &ResourceSpec, network: bool) -> VmRe
         disks: Vec::new(),
         cache_disk: None,
         disk_volumes: spec.disk_volumes.clone(),
+        volume_mounts: Vec::new(),
         block_private: None,
         allowed_cidrs: spec.allowed_cidrs.clone(),
         egress_rules: spec.egress_rules.clone(),
@@ -2028,6 +1942,7 @@ pub fn resource_spec_to_vm_resources(spec: &ResourceSpec, network: bool) -> VmRe
         shm_size: None,
         network_name: None,
         guest_subnet: spec.guest_subnet.clone(),
+        switch: None,
     }
 }
 
@@ -2099,6 +2014,7 @@ pub fn machine_entry_to_info(name: String, entry: &MachineEntry) -> MachineInfo 
     let cpu_limit_millicpus =
         crate::agent::cpu_limit::read_active_cpu_limit(&name, entry.manager.child_pid());
     let egress_flows = crate::agent::read_egress_flows(&name, state == "running");
+    let pressure = crate::agent::read_guest_pressure(&name, state == "running");
     let mediation_machine_id = (state == "running")
         .then(|| crate::agent::read_mediation_machine_id(&name))
         .flatten();
@@ -2120,6 +2036,7 @@ pub fn machine_entry_to_info(name: String, entry: &MachineEntry) -> MachineInfo 
     let disk_used_mb = crate::agent::disk_used_mb(&name);
 
     MachineInfo {
+        workload_error: None,
         disk_chain_depth: None,
         runtime: entry
             .manager
@@ -2172,6 +2089,7 @@ pub fn machine_entry_to_info(name: String, entry: &MachineEntry) -> MachineInfo 
         egress_signals,
         cpu_limit_millicpus,
         egress_flows,
+        pressure,
         mediation_machine_id,
         cpu_seconds,
         cpu_millis,
@@ -2187,6 +2105,7 @@ pub fn machine_entry_to_info(name: String, entry: &MachineEntry) -> MachineInfo 
             .map(|v| v / (1024 * 1024)),
         disk_used_mb,
         created_at: 0,
+        labels: Default::default(),
     }
 }
 
@@ -2217,6 +2136,37 @@ mod tests {
         (dir, ApiState::with_db(db))
     }
 
+    #[test]
+    fn restart_policy_observes_persisted_stop_and_start_transitions() {
+        let (_dir, state) = temp_api_state();
+        let mut record =
+            crate::config::VmRecord::new("restart-policy".into(), 1, 128, vec![], vec![], false);
+        record.restart.policy = crate::config::RestartPolicy::Always;
+        state.db.insert_vm(&record.name, &record).unwrap();
+        assert!(state
+            .get_restart_config(&record.name)
+            .unwrap()
+            .should_restart(None));
+        state
+            .db
+            .update_vm(&record.name, |r| r.restart.user_stopped = true)
+            .unwrap();
+        assert!(!state
+            .get_restart_config(&record.name)
+            .unwrap()
+            .should_restart(None));
+        state
+            .db
+            .update_vm(&record.name, |r| r.restart.user_stopped = false)
+            .unwrap();
+        assert!(state
+            .get_restart_config(&record.name)
+            .unwrap()
+            .should_restart(None));
+        state.db.remove_vm(&record.name).unwrap();
+        assert!(state.get_restart_config(&record.name).is_none());
+    }
+
     /// A create dropped before it registers its machine leaves nothing on disk:
     /// the data it wrote under the reserved name goes with the reservation.
     #[test]
@@ -2225,7 +2175,8 @@ mod tests {
         let name = format!("unfinished-{}", SmolvmDb::create_reservation_token());
         let data = crate::agent::vm_data_dir(&name);
         {
-            let _guard = ReservationGuard::new(&state, name.clone()).unwrap();
+            let guard = ReservationGuard::new(&state, name.clone()).unwrap();
+            guard.creation.prepare_directory().unwrap();
             std::fs::create_dir_all(data.join("pack")).unwrap();
             std::fs::write(data.join("pack").join("layer.tar"), b"partial").unwrap();
         }
@@ -2352,7 +2303,7 @@ mod tests {
         };
         let res = resource_spec_to_vm_resources(&spec, false);
         assert_eq!(res.cpus, DEFAULT_MICROVM_CPU_COUNT);
-        assert_eq!(res.memory_mib, DEFAULT_MICROVM_MEMORY_MIB);
+        assert_eq!(res.memory_mib, default_microvm_memory_mib());
         assert!(!res.network);
 
         // Test with network enabled
@@ -2485,8 +2436,15 @@ mod tests {
     /// would stop that VM.
     #[test]
     fn replacing_an_entry_updates_requests_already_holding_it() {
-        let (_dir, state) = temp_api_state();
-        let name = "replace-entry-qa";
+        let db = SmolvmDb::open().unwrap();
+        let state = ApiState::with_db(db.clone());
+        let owned_name = format!("replace-entry-{:032x}", rand::random::<u128>());
+        let name = owned_name.as_str();
+        db.insert_vm(
+            name,
+            &VmRecord::new(name.into(), 1, 128, vec![], vec![], false),
+        )
+        .unwrap();
         let entry = |image: &str| MachineEntry {
             credentials: None,
             external_interceptor: None,
@@ -2536,6 +2494,7 @@ mod tests {
         assert_eq!(seen.image.as_deref(), Some("started"));
         assert!(!seen.manager.is_detached());
         drop(seen);
+        db.remove_vm(name).unwrap();
         state.forget_deleted_machine(name).unwrap();
         std::fs::remove_dir_all(crate::agent::vm_data_dir(name)).ok();
     }
@@ -2714,13 +2673,14 @@ mod tests {
     }
 
     #[test]
-    fn test_load_persisted_machines_removes_dead_records() {
+    fn test_load_persisted_machines_removes_dead_ephemeral_records() {
         let (_dir, state) = temp_api_state();
 
         // Insert a record with a PID that doesn't exist (dead process)
         let mut record = VmRecord::new("dead-machine".into(), 1, 512, vec![], vec![], false);
         record.pid = Some(i32::MAX); // PID that certainly doesn't exist
         record.state = RecordState::Running;
+        record.ephemeral = true;
         state.db.insert_vm("dead-machine", &record).unwrap();
 
         // Give it a data dir with a marker file — reconciliation must reclaim it,
@@ -2751,6 +2711,58 @@ mod tests {
         // Name should be available for reuse
         let token = SmolvmDb::create_reservation_token();
         assert!(state.reserve_machine_name("dead-machine", &token).is_ok());
+    }
+
+    #[test]
+    fn test_load_keeps_a_dead_persistent_machine_as_stopped_with_its_disks() {
+        let (_dir, state) = temp_api_state();
+
+        let mut record = VmRecord::new("dead-persistent".into(), 1, 512, vec![], vec![], false);
+        record.pid = Some(i32::MAX);
+        record.pid_start_time = Some(1);
+        record.state = RecordState::Running;
+        state.db.insert_vm("dead-persistent", &record).unwrap();
+        let data_dir = crate::agent::vm_data_dir("dead-persistent");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join("storage.raw"), b"data").unwrap();
+
+        let loaded = state.load_persisted_machines();
+
+        assert!(loaded.contains(&"dead-persistent".to_string()));
+        let kept = state.db.get_vm("dead-persistent").unwrap().unwrap();
+        assert_eq!(kept.state, RecordState::Stopped);
+        assert_eq!(kept.pid, None);
+        assert_eq!(kept.pid_start_time, None);
+        assert_eq!(
+            std::fs::read(data_dir.join("storage.raw")).unwrap(),
+            b"data"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn test_load_keeps_a_dead_ephemeral_ancestor_of_a_dead_persistent_clone() {
+        let (_dir, state) = temp_api_state();
+
+        let mut base = VmRecord::new("dead-eph-base".into(), 1, 512, vec![], vec![], false);
+        base.pid = Some(i32::MAX);
+        base.state = RecordState::Running;
+        base.ephemeral = true;
+        state.db.insert_vm("dead-eph-base", &base).unwrap();
+        let mut child = VmRecord::new("dead-kept-child".into(), 1, 512, vec![], vec![], false);
+        child.pid = Some(i32::MAX - 1);
+        child.state = RecordState::Running;
+        child.golden = Some("dead-eph-base".to_string());
+        state.db.insert_vm("dead-kept-child", &child).unwrap();
+
+        let loaded = state.load_persisted_machines();
+
+        assert!(loaded.contains(&"dead-eph-base".to_string()));
+        assert!(loaded.contains(&"dead-kept-child".to_string()));
+        assert_eq!(
+            state.db.get_vm("dead-eph-base").unwrap().unwrap().state,
+            RecordState::Stopped
+        );
     }
 
     #[test]
@@ -2786,10 +2798,12 @@ mod tests {
         let mut base = VmRecord::new("dead-tree-base".into(), 1, 512, vec![], vec![], false);
         base.pid = Some(i32::MAX);
         base.state = RecordState::Running;
+        base.ephemeral = true;
         state.db.insert_vm("dead-tree-base", &base).unwrap();
         let mut child = VmRecord::new("dead-tree-child".into(), 1, 512, vec![], vec![], false);
         child.pid = Some(i32::MAX - 1);
         child.state = RecordState::Running;
+        child.ephemeral = true;
         child.golden = Some("dead-tree-base".to_string());
         state.db.insert_vm("dead-tree-child", &child).unwrap();
 

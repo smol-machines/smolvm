@@ -119,6 +119,72 @@ pub async fn authorized_image_config(reference: &str, auth: &PullAuth) -> Result
     })
 }
 
+/// An image's identity and full config, as a container engine reports it.
+#[derive(Debug, Clone)]
+pub struct ImageMetadata {
+    /// Digest of the original registry manifest or multi-platform index.
+    pub reference_digest: String,
+    /// Digest of the resolved single-platform manifest.
+    pub manifest_digest: String,
+    /// Digest of the config blob: the image id.
+    pub config_digest: String,
+    /// The whole config blob (`architecture`, `os`, `config`, `rootfs`,
+    /// `history`, ...).
+    pub config: serde_json::Value,
+    /// Sum of the compressed layer sizes.
+    pub compressed_size: u64,
+}
+
+/// Resolve `reference` (for `oci_platform`, or this host's platform) and
+/// fetch its config blob, authorized with `auth`. Same authorization as
+/// [`authorized_digest`]; no image layers are pulled.
+pub async fn authorized_image_metadata(
+    reference: &str,
+    auth: &PullAuth,
+    oci_platform: Option<&str>,
+) -> Result<ImageMetadata> {
+    let (client, repo, manifest_bytes, reference_digest) =
+        resolve_manifest_with_reference_digest(reference, auth, oci_platform).await?;
+    let manifest_digest = manifest_digest(&manifest_bytes);
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| Error::agent("parse image manifest", e.to_string()))?;
+    let config_digest = manifest["config"]["digest"]
+        .as_str()
+        .ok_or_else(|| Error::agent("parse image manifest", "manifest has no config"))?
+        .to_string();
+    let compressed_size = manifest["layers"]
+        .as_array()
+        .map(|layers| layers.iter().map(|l| l["size"].as_u64().unwrap_or(0)).sum())
+        .unwrap_or(0);
+    let config_bytes = client
+        .pull_blob(&repo, &config_digest)
+        .await
+        .map_err(|e| Error::agent("fetch image config", e.to_string()))?;
+    if manifest_digest_matches(&config_bytes, &config_digest).is_err() {
+        return Err(Error::agent(
+            "fetch image config",
+            format!("config blob does not match {config_digest}"),
+        ));
+    }
+    let config = serde_json::from_slice(&config_bytes)
+        .map_err(|e| Error::agent("parse image config", e.to_string()))?;
+    Ok(ImageMetadata {
+        reference_digest,
+        manifest_digest,
+        config_digest,
+        config,
+        compressed_size,
+    })
+}
+
+fn manifest_digest_matches(bytes: &[u8], digest: &str) -> std::result::Result<(), ()> {
+    if manifest_digest(bytes) == digest {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
 /// Resolve `reference` to its platform manifest and return the summed
 /// `layers[].size` — the image's total COMPRESSED footprint, authorized with
 /// `auth`. `oci_platform` selects the index entry the way the guest's pull
@@ -159,6 +225,16 @@ async fn resolve_manifest(
     auth: &PullAuth,
     oci_platform: Option<&str>,
 ) -> Result<(RegistryClient, String, Vec<u8>)> {
+    let (client, repo, bytes, _) =
+        resolve_manifest_with_reference_digest(reference, auth, oci_platform).await?;
+    Ok((client, repo, bytes))
+}
+
+async fn resolve_manifest_with_reference_digest(
+    reference: &str,
+    auth: &PullAuth,
+    oci_platform: Option<&str>,
+) -> Result<(RegistryClient, String, Vec<u8>, String)> {
     let reference = &without_pinned_tag(reference);
     let parsed = Reference::parse(reference)
         .map_err(|e| Error::config("image-auth", format!("bad reference: {}", e.reason)))?;
@@ -178,12 +254,17 @@ async fn resolve_manifest(
     let host = crate::registry::extract_registry(reference);
     let client = registry_client(&host, &config, auth);
     let repo = repo_for(&host, &parsed);
-    let platform = oci_platform.map(smolvm_registry::OciPlatform::parse);
-    let manifest_bytes = match &platform {
-        Some(p) => client.get_manifest_resolved_platform(&repo, &want, p).await,
-        None => client.get_manifest_resolved(&repo, &want).await,
-    }
-    .map_err(|e| Error::agent("image-auth", e.to_string()))?;
+    let platform = oci_platform
+        .map(smolvm_registry::OciPlatform::parse)
+        .unwrap_or_else(|| smolvm_registry::OciPlatform {
+            os: "linux".into(),
+            architecture: smolvm_registry::OciPlatform::current().architecture,
+            variant: None,
+        });
+    let (manifest_bytes, reference_digest) = client
+        .get_manifest_resolved_with_reference_digest(&repo, &want, &platform)
+        .await
+        .map_err(|e| Error::agent("image-auth", e.to_string()))?;
     // A manifest is a JSON object. Anything else is not from a registry, and
     // must not be hashed into a digest or trusted as one.
     if !matches!(
@@ -195,7 +276,7 @@ async fn resolve_manifest(
             format!("{host} did not return an image manifest for {reference}"),
         ));
     }
-    Ok((client, repo, manifest_bytes))
+    Ok((client, repo, manifest_bytes, reference_digest))
 }
 
 /// A registry image the host fetched: the `local:` reference it boots from and
@@ -222,25 +303,43 @@ pub struct FetchedImage {
 /// size before anything is staged. A repeat fetch of the same image from the
 /// same registry and repository reuses the staged archive.
 pub async fn fetch_image_archive(reference: &str, auth: &PullAuth) -> Result<FetchedImage> {
-    let (client, repo, manifest_bytes) =
-        resolve_manifest(reference, auth, None)
-            .await
-            .map_err(|error| match &error {
-                // Say what the guest's own pull says for a reference that does not
-                // exist, so callers tell a typo (never retryable) from a fault.
-                Error::Agent { reason, .. }
-                    if reason.contains("registry returned 404")
-                        || reason.contains("blob not found")
-                        || reason.contains("MANIFEST_UNKNOWN")
-                        || reason.contains("NAME_UNKNOWN") =>
-                {
-                    Error::agent_not_found(
-                        "fetch image",
-                        format!("image not found in the registry: {reference}"),
-                    )
-                }
-                _ => error,
-            })?;
+    fetch_image_archive_for_platform(reference, auth, None).await
+}
+
+/// [`fetch_image_archive`] for the OCI platform the guest runs, when it is
+/// not the host's (`--oci-platform`, or Rosetta's `linux/amd64`).
+pub async fn fetch_image_archive_for_platform(
+    reference: &str,
+    auth: &PullAuth,
+    oci_platform: Option<&str>,
+) -> Result<FetchedImage> {
+    fetch_image_archive_with_download_notice(reference, auth, oci_platform, || {}).await
+}
+
+async fn fetch_image_archive_with_download_notice(
+    reference: &str,
+    auth: &PullAuth,
+    oci_platform: Option<&str>,
+    on_download: fn(),
+) -> Result<FetchedImage> {
+    let (client, repo, manifest_bytes) = resolve_manifest(reference, auth, oci_platform)
+        .await
+        .map_err(|error| match &error {
+            // Say what the guest's own pull says for a reference that does not
+            // exist, so callers tell a typo (never retryable) from a fault.
+            Error::Agent { reason, .. }
+                if reason.contains("registry returned 404")
+                    || reason.contains("blob not found")
+                    || reason.contains("MANIFEST_UNKNOWN")
+                    || reason.contains("NAME_UNKNOWN") =>
+            {
+                Error::agent_not_found(
+                    "fetch image",
+                    format!("image not found in the registry: {reference}"),
+                )
+            }
+            _ => error,
+        })?;
     let digest = manifest_digest(&manifest_bytes);
     let key = fetched_key(
         &crate::registry::extract_registry(reference),
@@ -252,7 +351,7 @@ pub async fn fetch_image_archive(reference: &str, auth: &PullAuth) -> Result<Fet
     }
     let manifest: OciManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| Error::agent("fetch image", format!("parse manifest: {e}")))?;
-    let total = manifest.config.size + manifest.layers.iter().map(|l| l.size).sum::<u64>();
+    let total = declared_total(&manifest);
     let limit = crate::data::image_source::max_archive_bytes();
     if total > limit {
         return Err(Error::config(
@@ -262,15 +361,32 @@ pub async fn fetch_image_archive(reference: &str, auth: &PullAuth) -> Result<Fet
     }
 
     let staging = crate::data::image_source::archive_staging_dir()?;
-    let blobs = std::iter::once(&manifest.config).chain(manifest.layers.iter());
-    futures_util::future::try_join_all(
-        blobs.map(|blob| download_blob(&client, &repo, blob, staging.path().join(blob_file(blob)))),
-    )
-    .await?;
+    on_download();
+    // A manifest may name one layer twice (the 32-byte empty layer, often).
+    // Each digest is one file in staging, so fetch it once: two downloads
+    // of the same digest would truncate and write the same path at once.
+    let mut seen = std::collections::HashSet::new();
+    let blobs = std::iter::once(&manifest.config)
+        .chain(manifest.layers.iter())
+        .filter(|blob| seen.insert(blob.digest.clone()));
+    // A bounded number at a time: the registry writes the manifest, and one
+    // listing thousands of layers it never answers would otherwise open a
+    // connection per layer at once and run serve out of file descriptors.
+    {
+        use futures_util::{StreamExt, TryStreamExt};
+        let downloads: Vec<_> = blobs
+            .map(|blob| download_blob(&client, &repo, blob, staging.path().join(blob_file(blob))))
+            .collect();
+        futures_util::stream::iter(downloads)
+            .buffer_unordered(MAX_CONCURRENT_BLOB_DOWNLOADS)
+            .try_collect::<Vec<_>>()
+            .await?;
+    }
 
     let dir = staging.path().to_path_buf();
     let OciManifest { config, layers, .. } = manifest;
     let mtime = archive_mtime_for(&digest);
+    let fetch_started = std::time::SystemTime::now();
     let local = tokio::task::spawn_blocking(move || -> Result<String> {
         let archive = dir.join("image.tar");
         write_save_archive(&dir, &archive, &config, &layers)?;
@@ -281,8 +397,15 @@ pub async fn fetch_image_archive(reference: &str, auth: &PullAuth) -> Result<Fet
                 // The guest keys its flattened copy on the archive's size and
                 // time, so the same image gets the same time on every host: a
                 // checkpoint then restores onto a fresh fetch without a copy.
+                // Only an archive this fetch staged gets it. One already cached
+                // is shared read-only into running machines, and changing its
+                // time (a second manifest for the same layers names a different
+                // time) makes every one of their guests discard and rebuild its
+                // image under a mounted container.
                 if let Some(staged) = crate::data::image_source::archive_file_for_ref(&reference) {
-                    crate::data::image_source::set_archive_mtime(&staged, mtime)?;
+                    if staged_by_this_fetch(&staged, fetch_started) {
+                        crate::data::image_source::set_archive_mtime(&staged, mtime)?;
+                    }
                 }
                 Ok(reference)
             }
@@ -375,6 +498,14 @@ pub fn host_fetch_for(
     record: &crate::config::VmRecord,
     auth: &PullAuth,
 ) -> Result<Option<FetchedImage>> {
+    host_fetch_with_download_notice(record, auth, || {})
+}
+
+fn host_fetch_with_download_notice(
+    record: &crate::config::VmRecord,
+    auth: &PullAuth,
+    on_download: fn(),
+) -> Result<Option<FetchedImage>> {
     if !record.image_needs_host_fetch() {
         return Ok(None);
     }
@@ -385,7 +516,13 @@ pub fn host_fetch_for(
         .enable_all()
         .build()
         .map_err(|e| Error::agent("fetch image", e.to_string()))?;
-    rt.block_on(fetch_image_archive(image, auth)).map(Some)
+    rt.block_on(fetch_image_archive_with_download_notice(
+        image,
+        auth,
+        None,
+        on_download,
+    ))
+    .map(Some)
 }
 
 /// [`host_fetch_for`], then persist the pin on `name`'s record so this and every
@@ -396,10 +533,23 @@ pub fn pin_for_start(
     record: crate::config::VmRecord,
     auth: &PullAuth,
 ) -> Result<crate::config::VmRecord> {
-    let Some(fetched) = host_fetch_for(&record, auth)? else {
+    pin_for_start_with_download_notice(db, name, record, auth, || {})
+}
+
+/// Like [`pin_for_start`], but notify the caller before downloading image blobs.
+pub fn pin_for_start_with_download_notice(
+    db: &crate::db::SmolvmDb,
+    name: &str,
+    record: crate::config::VmRecord,
+    auth: &PullAuth,
+    on_download: fn(),
+) -> Result<crate::config::VmRecord> {
+    let review = crate::db::launch_admission::LaunchReview::from_record(&record)?;
+    review.validate(db)?;
+    let Some(fetched) = host_fetch_with_download_notice(&record, auth, on_download)? else {
         return Ok(record);
     };
-    db.update_vm_durable(name, |r| {
+    db.update_reviewed_vm_durable(&review, name, |r| {
         r.pin_host_fetched_image(fetched.local.clone(), fetched.digest.clone())
     })?
     .ok_or_else(|| Error::vm_not_found(name))
@@ -475,8 +625,15 @@ fn write_save_archive(
     header.set_mode(0o644);
     header.set_cksum();
     tar.append_data(&mut header, "manifest.json", manifest.as_slice())?;
+    let mut archived = std::collections::HashSet::new();
     for blob in std::iter::once(config).chain(layers) {
         let name = blob_file(blob);
+        // A layer the manifest names twice goes in once: `manifest.json`
+        // points at the same file for both positions, and the loose copy is
+        // gone after the first pass.
+        if !archived.insert(name.clone()) {
+            continue;
+        }
         // Fixed metadata, so the same image makes the same archive bytes on
         // every host rather than carrying this download's time and owner.
         let file = std::fs::File::open(dir.join(&name))?;
@@ -543,8 +700,80 @@ fn repo_for(host: &str, r: &Reference) -> String {
     }
 }
 
+/// Whether `staged` was written by the fetch that started at `started`. A
+/// freshly staged archive has a write time from this fetch; one already cached
+/// carries the canonical time it was given when first staged, a value derived
+/// from a digest and nowhere near the present.
+fn staged_by_this_fetch(staged: &std::path::Path, started: std::time::SystemTime) -> bool {
+    let since = started
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    std::fs::metadata(staged)
+        .and_then(|m| m.modified())
+        .is_ok_and(|written| written >= since)
+}
+
+/// Blobs of one image fetched at once.
+const MAX_CONCURRENT_BLOB_DOWNLOADS: usize = 8;
+
+/// The image's size as its manifest declares it: the config plus every layer.
+/// The sizes are the registry's to declare: summed unchecked, two layers of
+/// 2^63 bytes wrap to 0 and pass the image limit. An overflowing sum is as far
+/// over the limit as a sum can be.
+fn declared_total(manifest: &OciManifest) -> u64 {
+    manifest
+        .layers
+        .iter()
+        .try_fold(manifest.config.size, |sum, layer| {
+            sum.checked_add(layer.size)
+        })
+        .unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
+    /// An archive already cached keeps its time when another fetch resolves
+    /// to it; only one staged now is given the canonical time.
+    #[test]
+    fn only_a_freshly_staged_archive_is_retimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("image.tar");
+        std::fs::write(&archive, b"x").unwrap();
+        let started = std::time::SystemTime::now();
+        assert!(
+            super::staged_by_this_fetch(&archive, started),
+            "just written"
+        );
+        crate::data::image_source::set_archive_mtime(&archive, 1_234_567).unwrap();
+        assert!(
+            !super::staged_by_this_fetch(&archive, std::time::SystemTime::now()),
+            "an archive carrying its canonical time is left alone"
+        );
+    }
+
+    #[test]
+    fn declared_sizes_that_overflow_count_as_the_largest_image() {
+        let manifest = |layers: &[u64]| -> OciManifest {
+            serde_json::from_value(serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                           "digest": format!("sha256:{}", "0".repeat(64)), "size": 37},
+                "layers": layers.iter().map(|size| serde_json::json!({
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": format!("sha256:{}", "1".repeat(64)), "size": size})).collect::<Vec<_>>()
+            }))
+            .unwrap()
+        };
+        assert_eq!(declared_total(&manifest(&[100, 200])), 337);
+        // Two layers of 2^63 wrapped to 0 and passed the 8 GiB check.
+        assert_eq!(declared_total(&manifest(&[1 << 63, 1 << 63])), u64::MAX);
+        assert_eq!(declared_total(&manifest(&[u64::MAX - 36])), u64::MAX);
+        assert!(
+            declared_total(&manifest(&[1 << 63, 1 << 63]))
+                > crate::data::image_source::max_archive_bytes()
+        );
+    }
     use super::*;
 
     fn descriptor(bytes: &[u8]) -> smolvm_registry::OciDescriptor {
@@ -612,6 +841,62 @@ mod tests {
             !dir.path().join(blob_file(&layer)).exists(),
             "loose blobs are dropped once archived"
         );
+    }
+
+    /// `ghcr.io/tobi/wrap:desktop` names the empty layer twice; the archive
+    /// holds it once and `manifest.json` lists it at both positions (issue #2024).
+    #[test]
+    fn a_layer_the_manifest_names_twice_is_archived_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = descriptor(br#"{"architecture":"amd64"}"#);
+        let empty = descriptor(b"empty layer");
+        let other = descriptor(b"other layer");
+        std::fs::write(
+            dir.path().join(blob_file(&config)),
+            br#"{"architecture":"amd64"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(blob_file(&empty)), b"empty layer").unwrap();
+        std::fs::write(dir.path().join(blob_file(&other)), b"other layer").unwrap();
+        let archive = dir.path().join("image.tar");
+        write_save_archive(
+            dir.path(),
+            &archive,
+            &config,
+            &[
+                descriptor(b"empty layer"),
+                descriptor(b"other layer"),
+                descriptor(b"empty layer"),
+            ],
+        )
+        .unwrap();
+
+        // one entry per distinct file, each name once
+        let mut names = Vec::new();
+        for entry in tar::Archive::new(std::fs::File::open(&archive).unwrap())
+            .entries()
+            .unwrap()
+        {
+            let entry = entry.unwrap();
+            let name = entry.path().unwrap().to_string_lossy().into_owned();
+            if name == "manifest.json" {
+                let manifest: serde_json::Value = serde_json::from_reader(entry).unwrap();
+                let layers = manifest[0]["Layers"].as_array().unwrap();
+                assert_eq!(layers.len(), 3);
+                assert_eq!(layers[0], blob_file(&empty));
+                assert_eq!(layers[2], blob_file(&empty));
+            }
+            names.push(name);
+        }
+        names.sort();
+        let mut expected = vec![
+            blob_file(&config),
+            blob_file(&empty),
+            blob_file(&other),
+            "manifest.json".to_string(),
+        ];
+        expected.sort();
+        assert_eq!(names, expected);
     }
 
     #[test]
@@ -720,6 +1005,77 @@ mod tests {
         assert_eq!(repo_for("ghcr.io", &ns), "org/tool");
         // A bare name on a non-Docker-Hub host is not `library/`-prefixed.
         assert_eq!(repo_for("ghcr.io", &bare), "alpine");
+    }
+
+    #[tokio::test]
+    async fn metadata_retains_index_identity_and_platform_config() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let config = br#"{"architecture":"arm64","os":"linux","config":{"Cmd":["true"]}}"#.to_vec();
+        let config_digest = manifest_digest(&config);
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "config": {"digest": config_digest, "size": config.len()},
+            "layers": [{"size": 123}]
+        }))
+        .unwrap();
+        let child_digest = manifest_digest(&manifest);
+        let index = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": child_digest,
+                "size": manifest.len(),
+                "platform": {"os": "linux", "architecture": "arm64"}
+            }]
+        }))
+        .unwrap();
+        let index_digest = manifest_digest(&index);
+        for (endpoint, body, media_type) in [
+            (
+                format!("manifests/{index_digest}"),
+                index,
+                "application/vnd.oci.image.index.v1+json",
+            ),
+            (
+                format!("manifests/{child_digest}"),
+                manifest,
+                "application/vnd.oci.image.manifest.v1+json",
+            ),
+            (
+                format!("blobs/{config_digest}"),
+                config,
+                "application/vnd.oci.image.config.v1+json",
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/app/{endpoint}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", media_type)
+                        .set_body_bytes(body),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let host = server.uri().strip_prefix("http://").unwrap().to_string();
+        let meta = authorized_image_metadata(
+            &format!("{host}/app@{index_digest}"),
+            &PullAuth::Anonymous,
+            Some("linux/arm64"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(meta.reference_digest, index_digest);
+        assert_eq!(meta.manifest_digest, child_digest);
+        assert_eq!(meta.config_digest, config_digest);
+        assert_eq!(meta.config["config"]["Cmd"][0], "true");
+        assert_eq!(meta.compressed_size, 123);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     /// THE security property: authorization is the registry's decision, made with

@@ -15,8 +15,16 @@ env:
 
 jobs:
   # ==========================================================================
-  # Run CI checks first
+  # CI checks, beside the builds
   # ==========================================================================
+  # The builds below do not wait for these: they publish nothing (each keeps a
+  # workflow artifact, and the macOS bundle is notarized, which makes nothing
+  # public), so nothing is lost by building what CI then fails. What does wait
+  # is `release`, the one job that publishes: it needs CI and every bundle.
+  # Waiting here first put the suites' eleven minutes ahead of twenty of
+  # building, for a commit that differs from one CI had passed by its version.
+  # A nightly or on-demand run whose CI fails is a failed run whose artifacts
+  # are of a main that does not pass: read the run's result before using them.
   ci:
     uses: ./.github/workflows/ci.yml
 
@@ -25,7 +33,6 @@ jobs:
   # ==========================================================================
   build-agent:
     name: Build agent (${{ matrix.arch }})
-    needs: ci
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -92,7 +99,6 @@ jobs:
   # ==========================================================================
   build-cuda:
     name: Build CUDA shims (${{ matrix.arch }})
-    needs: ci
     # 22.04 (glibc 2.35), NOT ubuntu-latest (24.04 = 2.39): the shims are glibc
     # cdylibs linked here, so the build host's glibc is their runtime floor. A
     # 2.39 shim breaks common workload guests (Debian 12 = 2.36, Ubuntu 22.04 =
@@ -202,13 +208,23 @@ jobs:
           # driver and its closure RUNPATH=$ORIGIN so nothing in the bundle
           # has to be exposed to workloads through LD_LIBRARY_PATH.
           sudo apt-get update
-          sudo apt-get install -y patchelf
+          sudo apt-get install -y patchelf make patch pkg-config python3
           chmod +x /tmp/agent/smolvm-agent /tmp/cuda/smolvm-cuda-run
           AGENT_BINARY=/tmp/agent/smolvm-agent \
           CUDA_GUEST_BINARY=/tmp/cuda/smolvm-cuda-run \
           CUDART_SHIM_BINARY=/tmp/cuda/libcudart-shim.so \
           CUDA_DRIVER_SHIM_BINARY=/tmp/cuda/libcuda.so.1 \
             ./scripts/build-agent-rootfs.sh --arch ${{ matrix.arch }} --no-build-agent
+
+      # build-agent-rootfs.sh treats the Vulkan bundle as best-effort, so a
+      # failed fetch would otherwise ship a release whose --gpu containers
+      # have no Vulkan driver.
+      - name: Verify Vulkan guest driver bundled
+        run: |
+          d=target/agent-rootfs/usr/local/lib/smolvm-vulkan
+          test -s "$d/libvulkan_virtio.so"
+          test -s "$d/virtio_icd.json"
+          ls "$d"/loader/libvulkan.so.1* > /dev/null
 
       - name: Verify CUDA artifacts bundled
         run: |
@@ -252,19 +268,23 @@ jobs:
     name: Build dist (${{ matrix.platform }})
     needs: [build-agent, build-rootfs]
     runs-on: ${{ matrix.runner }}
+    env:
+      # A step cannot read a secret in its own `if`, so the job says once
+      # whether a Developer ID certificate is configured.
+      DEVELOPER_ID_SIGNING: ${{ secrets.APPLE_CERTIFICATE_P12 != '' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: darwin-arm64
-            runner: macos-14
+            runner: macos-15
             rootfs_arch: aarch64
             agent_arch: aarch64
             lib_dir: lib
-          # Linux dist binaries link against glibc 2.31 with zig (LINUX_GLIBC
+          # Linux dist binaries link against glibc 2.28 with zig (LINUX_GLIBC
           # below), not the runner's: symbol versioning is backward-compatible
           # only, so the glibc a binary links against is the MINIMUM a user
-          # needs at runtime. 2.31 covers Ubuntu 20.04+ / Debian 11+ / RHEL 9+;
+          # needs at runtime. 2.28 covers RHEL 8+ / Debian 10+ / Ubuntu 18.10+;
           # build-dist.sh fails the build if anything shipped needs newer.
           - platform: linux-x86_64
             runner: ubuntu-22.04
@@ -351,7 +371,7 @@ jobs:
       # Set secrets APPLE_CERTIFICATE_P12 (base64-encoded .p12) and
       # APPLE_CERTIFICATE_PASSWORD in your GitHub repo settings.
       - name: Import signing certificate (macOS)
-        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE_P12 != ''
+        if: runner.os == 'macOS' && env.DEVELOPER_ID_SIGNING == 'true'
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -359,6 +379,11 @@ jobs:
           echo "$APPLE_CERTIFICATE_P12" | base64 --decode > /tmp/certificate.p12
           KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
           security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          # A new keychain locks itself after five minutes. The build takes
+          # about twenty, so signing would then wait for a password prompt
+          # nobody can answer. Keep it unlocked for the length of the job.
+          security set-keychain-settings -lut 21600 build.keychain
+          security list-keychains -d user -s build.keychain $(security list-keychains -d user | tr -d '"')
           security default-keychain -s build.keychain
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security import /tmp/certificate.p12 -k build.keychain \
@@ -403,28 +428,44 @@ jobs:
           tool: cargo-zigbuild
 
       - name: Build distribution tarball
+        # Twice its usual time: a signing step that waits for input must fail
+        # the job, not hold it for hours.
+        timeout-minutes: 45
         run: ./scripts/build-dist.sh --skip-agent-build
         env:
           LIB_DIR: ${{ matrix.lib_dir }}
-          LINUX_GLIBC: ${{ runner.os == 'Linux' && '2.31' || '' }}
-          CODESIGN_IDENTITY: ${{ secrets.APPLE_CERTIFICATE_P12 != '' && secrets.CODESIGN_IDENTITY || '-' }}
+          LINUX_GLIBC: ${{ runner.os == 'Linux' && '2.28' || '' }}
+          CODESIGN_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_P12 != '' && secrets.CODESIGN_IDENTITY || '-' }}
 
-      # Notarize the macOS binary if Developer ID signing was used.
+      # Notarize the macOS binaries if Developer ID signing was used.
       # Requires secrets: APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD.
+      # Apple takes a zip, not a tarball, and records the ticket against each
+      # binary's signature, so the tarball built above needs no change.
       - name: Notarize (macOS)
-        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE_P12 != ''
+        if: runner.os == 'macOS' && env.DEVELOPER_ID_SIGNING == 'true'
         env:
-          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          TARBALL=$(ls dist/smolvm-*.tar.gz)
-          xcrun notarytool submit "$TARBALL" \
+          VERSION="$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)"
+          DIST="dist/smolvm-${VERSION}-${{ matrix.platform }}"
+          ditto -c -k --keepParent "$DIST" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
             --apple-id "$APPLE_ID" \
             --team-id "$APPLE_TEAM_ID" \
             --password "$APPLE_APP_PASSWORD" \
-            --wait
+            --wait --timeout 30m --output-format json > "$RUNNER_TEMP/notarize.json" || true
+          cat "$RUNNER_TEMP/notarize.json"
+          status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$RUNNER_TEMP/notarize.json")"
+          if [[ "$status" != "Accepted" ]]; then
+            id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$RUNNER_TEMP/notarize.json")"
+            [[ -n "$id" ]] && xcrun notarytool log "$id" --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" || true
+            echo "::error::Apple did not accept the notarization (status: ${status:-unknown})"
+            exit 1
+          fi
+          codesign --verify --strict -R=notarized --check-notarization "$DIST/smolvm-bin"
 
       - name: Verify bundled libraries match source
         run: |
@@ -443,13 +484,32 @@ jobs:
             if [[ -f "$src" ]]; then
               src_size=$(wc -c < "$src")
               dst_size=$(wc -c < "$lib")
-              if [[ "$src_size" != "$dst_size" ]]; then
+              # A Developer ID signature replaces the library's ad hoc one and
+              # only adds bytes, so a signed macOS library may be larger.
+              if [[ "$RUNNER_OS" == "macOS" && "$DEVELOPER_ID_SIGNING" == "true" ]]; then
+                if (( dst_size < src_size )); then
+                  echo "ERROR: $name is smaller than its source: source=$src_size bundled=$dst_size"
+                  exit 1
+                fi
+              elif [[ "$src_size" != "$dst_size" ]]; then
                 echo "ERROR: $name size mismatch: source=$src_size bundled=$dst_size"
                 exit 1
               fi
               echo "OK: $name ($dst_size bytes)"
             fi
           done
+
+      # --gpu on Linux uses the renderer in lib/ in preference to the host's,
+      # so a dist without it would silently run whatever the distro packages.
+      - name: Verify host renderer bundled
+        if: runner.os == 'Linux'
+        run: |
+          VERSION="$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)"
+          DIST_LIB="dist/smolvm-${VERSION}-${{ matrix.platform }}/lib"
+          test -s "$DIST_LIB/libvirglrenderer.so.1"
+          test -s "$DIST_LIB/libepoxy.so.0"
+          test -x "$DIST_LIB/virgl_render_server"
+          cat "${{ matrix.lib_dir }}/virglrenderer.provenance"
 
       - name: List distribution contents
         run: |
@@ -536,7 +596,8 @@ jobs:
   release:
     name: Create Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-dist, build-dist-windows]
+    # CI as well as the bundles: this is where a release that does not pass is stopped.
+    needs: [ci, build-dist, build-dist-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -559,13 +620,24 @@ jobs:
           sha256sum *.tar.gz *.zip > checksums.sha256
           cat checksums.sha256
 
+      # Release tags sit on version-bump commits that never reach main, so the
+      # notes' default start (the latest release this tag descends from) stays
+      # at the last release cut from main. Start from the previous vX.Y.Z
+      # release instead; with none, or a failed lookup, the default applies.
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "${{ github.ref_name }}" \
-            --title "smolvm ${{ github.ref_name }}" \
-            --generate-notes \
+          prev=$(
+            { gh release list --exclude-drafts --exclude-pre-releases --limit 1000 \
+                --json tagName --jq '.[].tagName'; echo "$TAG"; } \
+              | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/' | sort -uV \
+              | awk -v cur="$TAG" '$0 == cur { print prev } { prev = $0 }'
+          )
+          gh release create "$TAG" \
+            --title "smolvm $TAG" \
+            --generate-notes ${prev:+--notes-start-tag "$prev"} \
             dist/*.tar.gz \
             dist/*.zip \
             dist/checksums.sha256
@@ -612,6 +684,7 @@ jobs:
     name: Update Nix flake
     needs: release
     permissions:
+      actions: write
       contents: write
       pull-requests: write
     uses: ./.github/workflows/update-nix-flake.yml

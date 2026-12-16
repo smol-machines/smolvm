@@ -73,6 +73,14 @@ const UPLOAD_MIN_RATE: u64 = 256 * 1024;
 /// multipart backends require.
 const FALLBACK_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
+/// How many times one chunk of a chunked upload is sent before the upload is
+/// given up, and the pause before the second (doubled before each later one).
+const CHUNK_ATTEMPTS: usize = 5;
+#[cfg(not(test))]
+const CHUNK_RETRY_PAUSE: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const CHUNK_RETRY_PAUSE: Duration = Duration::from_millis(5);
+
 /// Use the host's installed roots alongside the bundled public roots. When a
 /// caller explicitly supplies the same bundle used by `--trust-host-certs`,
 /// add its certificates to both registry and auth-service requests as well.
@@ -132,9 +140,90 @@ fn native_roots() -> &'static [reqwest::Certificate] {
     })
 }
 
+/// Whether `url` names this host or a private network: `localhost`, or a
+/// loopback, link-local, private, unique-local, shared (CGNAT) or unspecified
+/// address, IPv4-mapped forms included.
+fn is_internal_url(url: &reqwest::Url) -> bool {
+    use std::net::IpAddr;
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let ip = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        Ok(ip) => ip,
+        Err(_) => {
+            let name = host.trim_end_matches('.').to_ascii_lowercase();
+            return name == "localhost" || name.ends_with(".localhost");
+        }
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_private()
+                || v4.is_unspecified()
+                || matches!(v4.octets(), [100, b, ..] if (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// Follow at most ten redirects, never from a public host onto this host or a
+/// private network, and never from HTTPS down to plain HTTP: a registry on a
+/// public address must not turn a pull into a request to the node's own
+/// services.
+/// Most of a registry's error response kept. Enough to say why a request
+/// failed; past it the body is dropped unread, so a registry that answers an
+/// error with an endless body cannot grow the host's memory.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// A registry's error response body, at most [`MAX_ERROR_BODY_BYTES`] of it.
+pub(crate) async fn error_body(mut resp: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = MAX_ERROR_BODY_BYTES - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+fn registry_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let Some(first) = attempt.previous().first().cloned() else {
+            return attempt.follow();
+        };
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let next = attempt.url();
+        if first.scheme() == "https" && next.scheme() != "https" {
+            return attempt.error("refusing a redirect from https to a plain-http address");
+        }
+        if !is_internal_url(&first) && is_internal_url(next) {
+            return attempt.error("refusing a redirect to a local or private address");
+        }
+        attempt.follow()
+    })
+}
+
 /// The shared HTTP client for every registry request, with the deadlines above.
 fn http_client() -> reqwest::Client {
     registry_tls(reqwest::Client::builder())
+        .redirect(registry_redirects())
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .build()
@@ -154,6 +243,7 @@ fn http_client() -> reqwest::Client {
 /// stalled transfer without capping a slow-but-progressing one.
 fn upload_http_client() -> reqwest::Client {
     registry_tls(reqwest::Client::builder())
+        .redirect(registry_redirects())
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -222,6 +312,9 @@ pub struct RegistryClient {
     /// own auth service after a `WWW-Authenticate: Bearer ...` challenge.
     /// Used for Docker Hub, GHCR, ECR, GCR, and any standard OCI registry.
     basic_credentials: Option<(String, String)>,
+    /// Whether this registry's answer that a repository holds a blob may stand
+    /// in for downloading it (see [`Self::vouching_for_blobs`]).
+    vouches_for_blobs: bool,
     token_cache: Mutex<HashMap<TokenCacheKey, CachedToken>>,
     /// The most recent Bearer challenge received from this registry.
     ///
@@ -242,6 +335,7 @@ impl RegistryClient {
             auth_token: None,
             identity_token: None,
             basic_credentials: None,
+            vouches_for_blobs: false,
             token_cache: Mutex::new(HashMap::new()),
             last_challenge: Mutex::new(None),
         }
@@ -273,6 +367,42 @@ impl RegistryClient {
         self
     }
 
+    /// Trust this registry's answer that a repository holds a blob, so a copy
+    /// already on this host or a peer can serve the pull. Only for a registry
+    /// the operator configured: any other registry could claim a blob it has
+    /// never seen (another tenant's, by digest) and be handed the cached copy.
+    pub fn vouching_for_blobs(mut self) -> Self {
+        self.vouches_for_blobs = true;
+        self
+    }
+
+    /// Whether [`Self::vouching_for_blobs`] was set.
+    pub fn vouches_for_blobs(&self) -> bool {
+        self.vouches_for_blobs
+    }
+
+    /// A fingerprint of the credential this client pulls with, so an
+    /// authorization one caller earned is never reused for another.
+    pub fn credential_fingerprint(&self) -> String {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        for part in [
+            self.auth_token.as_deref(),
+            self.identity_token.as_deref(),
+            self.basic_credentials
+                .as_ref()
+                .map(|(user, _)| user.as_str()),
+            self.basic_credentials
+                .as_ref()
+                .map(|(_, password)| password.as_str()),
+        ] {
+            hash.update([u8::from(part.is_some())]);
+            hash.update(part.unwrap_or_default().as_bytes());
+            hash.update([0]);
+        }
+        format!("{:x}", hash.finalize())
+    }
+
     /// Set Basic credentials for standard Docker/OCI registry Bearer challenge auth.
     ///
     /// These credentials are sent to the registry's own token endpoint when the
@@ -302,7 +432,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
         Ok(())
@@ -316,6 +446,36 @@ impl RegistryClient {
             .send_replayable(self.request(reqwest::Method::HEAD, &url))
             .await?;
         Ok(resp.status() == reqwest::StatusCode::OK)
+    }
+
+    /// The size of a blob this repository holds, or `None` when the registry
+    /// says it does not hold it (404). Any other answer is an error: a refused
+    /// credential or a busy registry is not "the blob is gone".
+    pub async fn blob_size(&self, repo: &str, digest: &str) -> Result<Option<u64>> {
+        validate_digest(digest)?;
+        let url = format!("{}/v2/{}/blobs/{}", self.base_url, repo, digest);
+        let resp = self
+            .send_replayable(self.request(reqwest::Method::HEAD, &url))
+            .await?;
+        match resp.status() {
+            reqwest::StatusCode::OK => {}
+            reqwest::StatusCode::NOT_FOUND => return Ok(None),
+            status => {
+                return Err(RegistryError::ApiError {
+                    status: status.as_u16(),
+                    body: format!("asking whether {repo} holds {digest}"),
+                })
+            }
+        }
+        resp.headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .map(Some)
+            .ok_or_else(|| RegistryError::ApiError {
+                status: 200,
+                body: format!("the registry did not say how large {digest} is"),
+            })
     }
 
     /// Upload a blob using monolithic upload (POST + PUT).
@@ -342,7 +502,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::ACCEPTED {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -376,7 +536,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::CREATED {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -401,7 +561,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -463,7 +623,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::ACCEPTED {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -496,7 +656,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::CREATED {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -600,7 +760,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::ACCEPTED {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
         let mut location = self.upload_location(&resp)?;
@@ -623,24 +783,7 @@ impl RegistryClient {
             if filled == 0 {
                 break;
             }
-            let start = offset;
-            let end = offset + filled as u64 - 1;
-            let resp = self
-                .send_replayable(
-                    self.upload_request(reqwest::Method::PATCH, &location, filled as u64)
-                        .header(CONTENT_TYPE, "application/octet-stream")
-                        .header(CONTENT_RANGE, format!("{start}-{end}"))
-                        .header(CONTENT_LENGTH, filled)
-                        .body(buf[..filled].to_vec()),
-                )
-                .await?;
-            if resp.status() != reqwest::StatusCode::ACCEPTED {
-                return Err(RegistryError::ApiError {
-                    status: resp.status().as_u16(),
-                    body: resp.text().await.unwrap_or_default(),
-                });
-            }
-            location = self.upload_location(&resp)?;
+            location = self.patch_chunk(&location, &buf[..filled], offset).await?;
             offset += filled as u64;
         }
 
@@ -649,19 +792,136 @@ impl RegistryClient {
         // responding, so the deadline is sized to the full blob, not the body.
         let separator = if location.contains('?') { "&" } else { "?" };
         let put_url = format!("{location}{separator}digest={digest}");
-        let resp = self
+        let closed = self
             .send_replayable(
                 self.upload_request(reqwest::Method::PUT, &put_url, offset)
                     .header(CONTENT_LENGTH, 0),
             )
+            .await;
+        let failure = match closed {
+            Ok(resp) if resp.status() == reqwest::StatusCode::CREATED => return Ok(()),
+            Ok(resp) => RegistryError::ApiError {
+                status: resp.status().as_u16(),
+                body: error_body(resp).await,
+            },
+            Err(e) => e,
+        };
+        // The answer to the close is not the last word on the blob. A registry
+        // can take minutes to commit a large one, and a front end that gives up
+        // on that request and sends it again to another instance gets "upload
+        // unknown" from it once the first has committed: the blob is there and
+        // the caller is told it is not. The blob is addressed by its digest,
+        // which the registry checked when it committed, so finding it is proof.
+        if matches!(self.blob_exists(repo, digest).await, Ok(true)) {
+            tracing::warn!(
+                digest = %digest,
+                error = %failure,
+                "closing the chunked upload failed, but the registry holds the blob; treating it as pushed"
+            );
+            return Ok(());
+        }
+        Err(failure)
+    }
+
+    /// Send one chunk of a chunked upload and return the URL for the next.
+    ///
+    /// An upload of ten gigabytes is over a thousand requests through whatever
+    /// stands in front of the registry, and one of them failing must not cost
+    /// the whole blob. A dropped connection or a 5xx says nothing about the
+    /// chunk itself, so the registry is asked how many bytes the upload holds:
+    /// the chunk either arrived, and the upload moves on, or it did not, and it
+    /// is sent again. Any other answer, or any 4xx, ends the upload.
+    async fn patch_chunk(&self, location: &str, chunk: &[u8], start: u64) -> Result<String> {
+        let end = start + chunk.len() as u64 - 1;
+        let mut location = location.to_string();
+        let mut pause = CHUNK_RETRY_PAUSE;
+        for attempt in 1.. {
+            let sent = self
+                .send_replayable(
+                    self.upload_request(reqwest::Method::PATCH, &location, chunk.len() as u64)
+                        .header(CONTENT_TYPE, "application/octet-stream")
+                        .header(CONTENT_RANGE, format!("{start}-{end}"))
+                        .header(CONTENT_LENGTH, chunk.len())
+                        .body(chunk.to_vec()),
+                )
+                .await;
+            let failure = match sent {
+                Ok(resp) if resp.status() == reqwest::StatusCode::ACCEPTED => {
+                    return self.upload_location(&resp);
+                }
+                Ok(resp) => {
+                    let failure = RegistryError::ApiError {
+                        status: resp.status().as_u16(),
+                        body: error_body(resp).await,
+                    };
+                    if !matches!(
+                        failure,
+                        RegistryError::ApiError {
+                            status: 500..=599,
+                            ..
+                        }
+                    ) {
+                        return Err(failure);
+                    }
+                    failure
+                }
+                Err(e @ RegistryError::Http(_)) => e,
+                Err(e) => return Err(e),
+            };
+            if attempt == CHUNK_ATTEMPTS {
+                return Err(failure);
+            }
+            tracing::warn!(start, end, attempt, error = %failure, "a chunk of the upload failed; asking the registry where the upload stands");
+            tokio::time::sleep(pause).await;
+            pause *= 2;
+            match self.upload_progress(&location).await {
+                // An upload reports its last byte, so an empty one and one of a
+                // single byte read the same; a first chunk is longer than that.
+                Ok((1, next)) if start == 0 && chunk.len() > 1 => location = next,
+                Ok((held, next)) if held == end + 1 => return Ok(next),
+                Ok((held, next)) if held == start => location = next,
+                Ok((held, _)) => {
+                    return Err(RegistryError::ApiError {
+                        status: 416,
+                        body: format!(
+                            "the upload holds {held} bytes after chunk {start}-{end} failed ({failure}); it cannot be continued"
+                        ),
+                    });
+                }
+                // The registry could not say either: send the chunk again. It
+                // refuses a chunk that is out of place, so nothing is doubled.
+                Err(_) => {}
+            }
+        }
+        unreachable!("the loop returns on its last attempt")
+    }
+
+    /// How many bytes a chunked upload holds, and the URL to continue it at.
+    async fn upload_progress(&self, location: &str) -> Result<(u64, String)> {
+        let resp = self
+            .send_replayable(self.request(reqwest::Method::GET, location))
             .await?;
-        if resp.status() != reqwest::StatusCode::CREATED {
+        if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
-        Ok(())
+        let last = resp
+            .headers()
+            .get(RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("bytes=").unwrap_or(v).strip_prefix("0-"))
+            .and_then(|last| last.trim().parse::<i64>().ok())
+            .ok_or_else(|| RegistryError::ApiError {
+                status: resp.status().as_u16(),
+                body: "upload status without a Range header".into(),
+            })?;
+        let next = match resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
+            Some(next) => self.resolve_location(next)?,
+            None => location.to_string(),
+        };
+        Ok(((last + 1).max(0) as u64, next))
     }
 
     /// Extract and resolve the `Location` (next upload URL) from an upload-step
@@ -717,7 +977,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -759,7 +1019,7 @@ impl RegistryClient {
         if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -776,15 +1036,30 @@ impl RegistryClient {
                 body: format!("asked for bytes from {start}, registry served {served_start:?}"),
             });
         }
-        let body = resp.bytes().await?;
-        if body.len() as u64 != end - start + 1 {
+        // Read only the bytes asked for: a registry that keeps sending past the
+        // range is refused at the first byte too many, never buffered.
+        let wanted = end - start + 1;
+        let mut resp = resp;
+        let mut body = bytes::BytesMut::with_capacity(wanted.min(64 * 1024 * 1024) as usize);
+        let mut stall = crate::pull::StallGuard::new();
+        while let Some(chunk) = resp.chunk().await? {
+            stall.note(chunk.len(), digest, wanted)?;
+            if body.len() as u64 + chunk.len() as u64 > wanted {
+                return Err(RegistryError::ApiError {
+                    status: 206,
+                    body: format!("registry sent more than the {wanted} bytes asked for"),
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if body.len() as u64 != wanted {
             return Err(RegistryError::DownloadStalled {
                 digest: digest.to_string(),
                 received: body.len() as u64,
-                total: end - start + 1,
+                total: wanted,
             });
         }
-        Ok(Some(body))
+        Ok(Some(body.freeze()))
     }
 
     /// Download a blob as a byte stream from the beginning.
@@ -809,7 +1084,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -840,7 +1115,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
         Ok(())
@@ -866,7 +1141,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -959,7 +1234,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -1016,7 +1291,22 @@ impl RegistryClient {
         reference: &str,
         platform: &OciPlatform,
     ) -> Result<Vec<u8>> {
+        Ok(self
+            .get_manifest_resolved_with_reference_digest(repo, reference, platform)
+            .await?
+            .0)
+    }
+
+    /// Resolve a platform manifest and retain the original registry document's
+    /// digest (the index for a multi-platform reference), from the same fetch.
+    pub async fn get_manifest_resolved_with_reference_digest(
+        &self,
+        repo: &str,
+        reference: &str,
+        platform: &OciPlatform,
+    ) -> Result<(Vec<u8>, String)> {
         let (doc_bytes, content_type) = self.get_manifest_raw(repo, reference).await?;
+        let reference_digest = format!("sha256:{}", hex::encode(Sha256::digest(&doc_bytes)));
 
         let is_index = content_type.contains(INDEX_MEDIA_TYPE)
             || serde_json::from_slice::<serde_json::Value>(&doc_bytes)
@@ -1027,7 +1317,7 @@ impl RegistryClient {
                 })
                 .unwrap_or(false);
         if !is_index {
-            return Ok(doc_bytes);
+            return Ok((doc_bytes, reference_digest));
         }
 
         let index: OciIndex = serde_json::from_slice(&doc_bytes)?;
@@ -1061,7 +1351,10 @@ impl RegistryClient {
                 ))
             })?;
         tracing::info!(platform = %want, digest = %entry.digest, "selected index entry");
-        Ok(self.get_manifest_raw(repo, &entry.digest).await?.0)
+        Ok((
+            self.get_manifest_raw(repo, &entry.digest).await?.0,
+            reference_digest,
+        ))
     }
 
     /// List the repositories in this registry via the OCI catalog endpoint
@@ -1093,7 +1386,7 @@ impl RegistryClient {
             if !resp.status().is_success() {
                 return Err(RegistryError::ApiError {
                     status: resp.status().as_u16(),
-                    body: resp.text().await.unwrap_or_default(),
+                    body: error_body(resp).await,
                 });
             }
             next = resp
@@ -1131,7 +1424,7 @@ impl RegistryClient {
         if !resp.status().is_success() {
             return Err(RegistryError::ApiError {
                 status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: error_body(resp).await,
             });
         }
 
@@ -1402,6 +1695,28 @@ impl RegistryClient {
     /// If `force_refresh` is true the cache entry for this challenge is evicted
     /// first, guaranteeing a fresh token from the token service. This is used
     /// on the second 401 retry, when a cached token has just proven invalid.
+    /// Refuse a token realm a registry could use to reach what it may not: a
+    /// plain-http realm for an https registry, or a local or private address
+    /// for a registry that is not itself on one. Every credential branch, and
+    /// the anonymous one, sends its request to the realm.
+    fn validate_realm_destination(&self, realm: &reqwest::Url) -> Result<()> {
+        let base = reqwest::Url::parse(&self.base_url).ok();
+        if base.as_ref().is_some_and(|base| base.scheme() == "https") && realm.scheme() != "https" {
+            return Err(RegistryError::Authentication {
+                message: format!("refusing a non-HTTPS token realm: {}", realm.as_str()),
+            });
+        }
+        if is_internal_url(realm) && !base.as_ref().is_some_and(is_internal_url) {
+            return Err(RegistryError::Authentication {
+                message: format!(
+                    "refusing a token realm on a local or private address: {}",
+                    realm.as_str()
+                ),
+            });
+        }
+        Ok(())
+    }
+
     async fn get_token(&self, challenge: &BearerChallenge, force_refresh: bool) -> Result<String> {
         let key = TokenCacheKey {
             realm: challenge.realm.clone(),
@@ -1440,6 +1755,7 @@ impl RegistryClient {
             }
         }
 
+        self.validate_realm_destination(&url)?;
         let req = self.http.get(url.clone());
         let resp = if let Some(identity_token) = &self.identity_token {
             // smolmachines path: upstream JWT exchanged with the token service.
@@ -1474,7 +1790,7 @@ impl RegistryClient {
                 message: format!(
                     "token service returned {}: {}",
                     resp.status(),
-                    resp.text().await.unwrap_or_default()
+                    error_body(resp).await
                 ),
             });
         }
@@ -2054,6 +2370,33 @@ mod tests {
     }
 
     #[test]
+    fn a_public_registry_cannot_point_its_realm_inside_the_host() {
+        let public = RegistryClient::new("https://registry.example.com".into());
+        for realm in [
+            "http://127.0.0.1:8460/internal/credentials",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5/token",
+            "https://[::1]/token",
+            "https://[::ffff:127.0.0.1]/token",
+            "https://localhost/token",
+            "http://auth.registry.example.com/token",
+        ] {
+            let url = reqwest::Url::parse(realm).unwrap();
+            assert!(
+                public.validate_realm_destination(&url).is_err(),
+                "{realm} allowed"
+            );
+        }
+        let url = reqwest::Url::parse("https://auth.registry.example.com/token").unwrap();
+        public.validate_realm_destination(&url).unwrap();
+
+        // A local registry keeps its local token service.
+        let local = RegistryClient::new("http://127.0.0.1:5000".into());
+        let url = reqwest::Url::parse("http://127.0.0.1:5001/token").unwrap();
+        local.validate_realm_destination(&url).unwrap();
+    }
+
+    #[test]
     fn realm_host_docker_hub_allows_auth_endpoint() {
         assert!(
             validate_realm_host("registry-1.docker.io", &url("https://auth.docker.io/token"))
@@ -2529,6 +2872,238 @@ mod http_tests {
         // MockServer drop asserts PATCH expect(4) and PUT expect(1) were satisfied.
     }
 
+    /// A registry that keeps a chunked upload's bytes, and fails chosen PATCH
+    /// requests with a 502: before taking the chunk, or after taking it.
+    struct FlakyUpload {
+        held: std::sync::Mutex<Vec<u8>>,
+        patches: std::sync::atomic::AtomicUsize,
+        lose: Vec<usize>,
+        take_then_fail: Vec<usize>,
+    }
+    struct Patch(std::sync::Arc<FlakyUpload>);
+    impl wiremock::Respond for Patch {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            let nth = self
+                .0
+                .patches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if self.0.lose.contains(&nth) {
+                return ResponseTemplate::new(502);
+            }
+            let range = req.headers.get("content-range").unwrap().to_str().unwrap();
+            let start: usize = range.split('-').next().unwrap().parse().unwrap();
+            let mut held = self.0.held.lock().unwrap();
+            if start != held.len() {
+                return ResponseTemplate::new(416);
+            }
+            held.extend_from_slice(&req.body);
+            if self.0.take_then_fail.contains(&nth) {
+                return ResponseTemplate::new(502);
+            }
+            ResponseTemplate::new(202).insert_header("Location", "/v2/myrepo/blobs/uploads/sess-1")
+        }
+    }
+    struct Progress(std::sync::Arc<FlakyUpload>);
+    impl wiremock::Respond for Progress {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            let held = self.0.held.lock().unwrap().len() as i64;
+            ResponseTemplate::new(204)
+                .insert_header("Location", "/v2/myrepo/blobs/uploads/sess-1")
+                .insert_header("Range", format!("0-{}", (held - 1).max(0)))
+        }
+    }
+
+    /// Push `content` in chunks of 4 through a registry failing as told; returns
+    /// the result, what the registry held at the end, and the PATCHes it saw.
+    async fn chunked_push_through(
+        content: &[u8],
+        lose: &[usize],
+        take_then_fail: &[usize],
+    ) -> (Result<()>, Vec<u8>, usize) {
+        let upload = std::sync::Arc::new(FlakyUpload {
+            held: Default::default(),
+            patches: Default::default(),
+            lose: lose.to_vec(),
+            take_then_fail: take_then_fail.to_vec(),
+        });
+        let server = MockServer::start().await;
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(content)));
+        Mock::given(method("HEAD"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/myrepo/blobs/uploads/"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .insert_header("Location", "/v2/myrepo/blobs/uploads/sess-1"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/v2/myrepo/blobs/uploads/sess-1"))
+            .respond_with(Patch(upload.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/myrepo/blobs/uploads/sess-1"))
+            .respond_with(Progress(upload.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/v2/myrepo/blobs/uploads/sess-1"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let blob_path = dir.path().join("blob.bin");
+        std::fs::write(&blob_path, content).unwrap();
+        let pushed = RegistryClient::new(server.uri().to_string())
+            .with_identity_token("jwt".to_string())
+            .push_blob_chunked("myrepo", &digest, &blob_path, 4)
+            .await;
+        let held = upload.held.lock().unwrap().clone();
+        let patches = upload.patches.load(std::sync::atomic::Ordering::SeqCst);
+        (pushed, held, patches)
+    }
+
+    // One failed request in a thousand must not cost the blob (a recovery
+    // export of 11 GB died on a single 502 five minutes in, 2026-12-09).
+    #[tokio::test]
+    async fn a_chunk_that_fails_is_sent_again_and_one_that_landed_is_not() {
+        let content: &[u8] = b"abcdefghijklmn"; // chunks of 4: 4 PATCHes
+                                                // The first chunk and the third are lost on the way, twice for the third.
+        let (pushed, held, patches) = chunked_push_through(content, &[1, 4, 5], &[]).await;
+        pushed.unwrap();
+        assert_eq!(held, content);
+        assert_eq!(patches, 4 + 3);
+
+        // The second chunk and the last are taken, and their answers lost.
+        let (pushed, held, patches) = chunked_push_through(content, &[], &[2, 4]).await;
+        pushed.unwrap();
+        assert_eq!(held, content, "a chunk the registry took is not sent twice");
+        assert_eq!(patches, 4);
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_keeps_failing_ends_the_upload() {
+        let lose: Vec<usize> = (2..=40).collect();
+        let (pushed, held, patches) = chunked_push_through(b"abcdefghijklmn", &lose, &[]).await;
+        let err = pushed.unwrap_err();
+        assert!(
+            matches!(err, RegistryError::ApiError { status: 502, .. }),
+            "{err}"
+        );
+        assert_eq!(held, b"abcd");
+        assert_eq!(patches, 1 + CHUNK_ATTEMPTS);
+    }
+
+    /// A chunked upload of `content` against a registry whose close answers
+    /// `close_status`, and whose blob check answers 404 before the close and
+    /// `after_close` once it has been asked to close.
+    async fn chunked_push_with_close(close_status: u16, after_close: u16) -> Result<()> {
+        use wiremock::{Request, Respond};
+        struct BlobCheck {
+            closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            after_close: u16,
+        }
+        impl Respond for BlobCheck {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    ResponseTemplate::new(self.after_close)
+                } else {
+                    ResponseTemplate::new(404)
+                }
+            }
+        }
+        struct Close {
+            closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            status: u16,
+        }
+        impl Respond for Close {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(self.status).set_body_string(
+                    r#"{"errors":[{"code":"BLOB_UPLOAD_UNKNOWN","message":"blob upload unknown to registry"}]}"#,
+                )
+            }
+        }
+
+        let server = MockServer::start().await;
+        let content: &[u8] = b"abcdefghij";
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(content)));
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        Mock::given(method("HEAD"))
+            .and(path(format!("/v2/myrepo/blobs/{digest}")))
+            .respond_with(BlobCheck {
+                closed: closed.clone(),
+                after_close,
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/myrepo/blobs/uploads/"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .insert_header("Location", "/v2/myrepo/blobs/uploads/sess-1"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/v2/myrepo/blobs/uploads/sess-1"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .insert_header("Location", "/v2/myrepo/blobs/uploads/sess-1"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/v2/myrepo/blobs/uploads/sess-1"))
+            .respond_with(Close {
+                closed,
+                status: close_status,
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let blob_path = dir.path().join("blob.bin");
+        std::fs::write(&blob_path, content).unwrap();
+        RegistryClient::new(server.uri().to_string())
+            .with_identity_token("jwt".to_string())
+            .push_blob_chunked("myrepo", &digest, &blob_path, 4)
+            .await
+    }
+
+    // A registry behind a front end that sent the close a second time answers
+    // "upload unknown" for a blob the first close committed (two recovery
+    // exports of 10 GB failed this way, 2026-12-09).
+    #[tokio::test]
+    async fn a_close_refused_for_a_blob_the_registry_holds_is_a_push() {
+        chunked_push_with_close(404, 200).await.unwrap();
+        chunked_push_with_close(504, 200).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_close_refused_for_a_blob_the_registry_lacks_stays_an_error() {
+        let err = chunked_push_with_close(404, 404).await.unwrap_err();
+        assert!(
+            matches!(err, RegistryError::ApiError { status: 404, ref body } if body.contains("BLOB_UPLOAD_UNKNOWN")),
+            "{err}"
+        );
+        // A blob check that cannot answer is not proof of the blob.
+        let err = chunked_push_with_close(404, 503).await.unwrap_err();
+        assert!(
+            matches!(err, RegistryError::ApiError { status: 404, .. }),
+            "{err}"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // A digest-addressed manifest whose bytes don't hash to the requested
     // digest must be rejected (registry tamper / MITM on index→manifest
@@ -2580,6 +3155,72 @@ mod http_tests {
         let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(manifest["schemaVersion"], 2);
         assert!(manifest["config"]["digest"].is_string());
+    }
+
+    #[tokio::test]
+    async fn resolution_retains_the_original_document_digest() {
+        let manifest = br#"{"schemaVersion":2,"config":{},"layers":[]}"#.to_vec();
+        let child_digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest)));
+        let index = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": INDEX_MEDIA_TYPE,
+            "manifests": [{
+                "mediaType": MANIFEST_MEDIA_TYPE,
+                "digest": child_digest,
+                "size": manifest.len(),
+                "platform": {"os": "linux", "architecture": "arm64"}
+            }]
+        }))
+        .unwrap();
+        let index_digest = format!("sha256:{}", hex::encode(Sha256::digest(&index)));
+        for by_digest in [false, true] {
+            for multi_platform in [false, true] {
+                let server = MockServer::start().await;
+                let (body, digest, media_type) = if multi_platform {
+                    (&index, &index_digest, INDEX_MEDIA_TYPE)
+                } else {
+                    (&manifest, &child_digest, MANIFEST_MEDIA_TYPE)
+                };
+                let reference = if by_digest { digest.as_str() } else { "latest" };
+                Mock::given(method("GET"))
+                    .and(path(format!("/v2/app/manifests/{reference}")))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .insert_header("content-type", media_type)
+                            .set_body_bytes(body.clone()),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                if multi_platform {
+                    Mock::given(method("GET"))
+                        .and(path(format!("/v2/app/manifests/{child_digest}")))
+                        .respond_with(
+                            ResponseTemplate::new(200)
+                                .insert_header("content-type", MANIFEST_MEDIA_TYPE)
+                                .set_body_bytes(manifest.clone()),
+                        )
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                }
+                let (bytes, original_digest) = RegistryClient::new(server.uri())
+                    .get_manifest_resolved_with_reference_digest(
+                        "app",
+                        reference,
+                        &OciPlatform::parse("linux/arm64"),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(bytes, manifest);
+                assert_eq!(&original_digest, digest);
+                // No second lookup of the mutable tag (or a HEAD request).
+                assert_eq!(
+                    server.received_requests().await.unwrap().len(),
+                    if multi_platform { 2 } else { 1 }
+                );
+            }
+        }
     }
 
     #[tokio::test]

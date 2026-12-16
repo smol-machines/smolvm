@@ -47,6 +47,53 @@ pub struct SmolSettings {
     /// Local usage journal and optional sharing.
     #[serde(default)]
     pub usage: crate::usage::UsageSection,
+    /// Where named volumes (`-v NAME:/path`) are kept.
+    #[serde(default)]
+    pub volumes: VolumesSection,
+}
+
+/// Where named volumes are kept, and the engine that serves them.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct VolumesSection {
+    /// The object store volumes live in: `gs://BUCKET`,
+    /// `s3://BUCKET?region=REGION`, or a directory on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// The volume engine's own directory on this host: unsent writes and
+    /// cache. On a real disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// The engine's binary, when it is not beside smolvm or on the PATH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<PathBuf>,
+    /// Refuse a volume that is not in a namespace. Set on a host that serves
+    /// more than one tenant: every volume is then some tenant's own, and no
+    /// name one tenant gives can be another's volume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_namespace: bool,
+    /// Where each namespace's data key is kept, one file a namespace, made
+    /// at the namespace's first volume. What a namespace's volumes keep in
+    /// the store is encrypted with its key and can be read with no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_dir: Option<PathBuf>,
+    /// A program that gives a namespace's data key: run with the namespace
+    /// as its one argument, it prints the key as 64 hexadecimal characters,
+    /// the same from every host. Set, no key is ever made on this host: the
+    /// key directory only keeps what the program gave, and a namespace whose
+    /// key it cannot give has no volumes here. Without it a key is made on
+    /// the host that first sees the namespace and is nowhere else, so that
+    /// host's disk is the only way to what the namespace keeps in the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_command: Option<PathBuf>,
+    /// A log beyond this host for the volumes that are machines' storage
+    /// disks (`--storage-volume`): `zonal:BUCKET` (a GCS zonal bucket in this
+    /// host's zone), `express:BUCKET` (S3 Express One Zone) or `HOST:PORT` (a
+    /// second node). Without one a flush is kept on this host's disk and
+    /// reaches the store about a second later, so losing the host loses that
+    /// second; with one, every write a machine was told is safe outlives the
+    /// host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_log: Option<String>,
 }
 
 /// smolfleet API configuration.
@@ -80,7 +127,7 @@ impl SmolSettings {
             }
             return Ok(PathBuf::from(custom));
         }
-        let home = dirs::home_dir()
+        let home = smolvm_paths::home_dir()
             .ok_or_else(|| Error::config("resolve path", "no home directory found"))?;
         Ok(home.join(".config").join("smolvm").join("config.toml"))
     }
@@ -123,6 +170,13 @@ impl SmolSettings {
 
     /// Load settings purely from the config file (or a legacy-format migration),
     /// without environment overrides.
+    /// The settings as the file holds them, for a command that changes one
+    /// and writes the file back: an environment override is not written into
+    /// the file.
+    pub fn load_for_edit() -> Result<Self> {
+        Self::load_from_disk()
+    }
+
     fn load_from_disk() -> Result<Self> {
         let config_path = match Self::config_path() {
             Ok(p) => p,

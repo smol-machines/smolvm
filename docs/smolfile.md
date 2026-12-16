@@ -26,7 +26,7 @@ smolvm machine create --name myvm -s Smolfile   # or --smolfile <PATH>
 smolvm machine start --name myvm
 ```
 
-Port mappings accept a single port (`"8080"`), an explicit mapping (`"8080:80"`), or equal-length one-to-one ranges (`"5173-5180:5173-5180"`). A machine can publish at most 64 concrete mappings.
+Port mappings accept a single port (`"8080"`), an explicit mapping (`"8080:80"`), or equal-length one-to-one ranges (`"5173-5180:5173-5180"`). A machine can publish at most 4096 concrete mappings.
 
 Unknown keys are rejected rather than ignored, so a typo fails at create time
 instead of silently doing nothing.
@@ -47,7 +47,7 @@ stop_timeout = 30                     # seconds it gets to exit before it is kil
 
 # Resources
 cpus = 2                              # vCPUs (default: 4)
-memory = 1024                         # MiB (default: 8192, elastic via balloon)
+memory = 1024                         # MiB (default: half the host's RAM, at most 8192; elastic on macOS and Linux)
 net = true                            # outbound networking (default: false)
 gpu = true                            # GPU acceleration, Vulkan via virtio-gpu (default: false)
 gpu_vram = 4096                       # GPU shared-memory region in MiB (default: 4096, ignored unless gpu = true)
@@ -55,7 +55,7 @@ storage = 40                          # storage disk GiB (default: 20)
 overlay = 4                           # overlay disk GiB (default: 10)
 
 # Mounts, ports and provisioning ([dev] lists below replace these when set)
-volumes = ["./src:/app"]              # host bind mounts; a guest path alone ("/var/lib/docker") is a directory on the machine's disk
+volumes = ["$HOME/src:/app"]          # host paths expand $VAR/${VAR} ($$ is a literal $); a guest path alone is a directory on the machine's disk
 ports = ["8080:8080", "27015:27015/udp"]  # host:guest forwarding; /udp for UDP
 init = ["pip install -r requirements.txt"]  # run once as root, on the machine's first start
 
@@ -64,10 +64,11 @@ init = ["pip install -r requirements.txt"]  # run once as root, on the machine's
 allow_hosts = ["api.stripe.com"]      # resolved at VM start; the host and its subdomains (implies net)
 allow_host_patterns = ["api.example.com", "*.files.example.com"]  # exact name, or subdomains only
 allow_cidrs = ["10.0.0.0/8"]          # IP/CIDR ranges (implies net)
-block_private = true                  # public internet open; LAN, metadata, CGNAT, host loopback blocked
+block_private = true                  # public internet open; LAN, metadata, CGNAT, host loopback and the host's own addresses blocked
 allow_private = ["10.20.0.0/16"]      # private ranges re-opened under block_private (implies it)
 deny_cidrs = ["169.254.169.254"]      # denied before any allow (implies net)
 allow_udp = ["1.1.1.1:123", "192.0.2.0/24:3478-3480"]  # UDP to CIDR[:PORT[-END]], also under an egress interceptor (implies net)
+extra_ca_roots = ["corp-root.pem"]    # PEM CA files (relative to the Smolfile) trusted by the guest's CA bundle and the credential interceptor; read at create, never packed
 
 # Dev profile (used by `machine run` and `machine create`)
 [dev]
@@ -86,7 +87,9 @@ entrypoint = ["/app/run"]             # override entrypoint for the packed binar
 cmd = ["serve"]                       # override cmd for the packed binary
 oci_platform = "linux/amd64"          # target OCI platform
 
-# Health check (used by `machine monitor`)
+# Health check (used by `machine monitor`). Durations here and in [restart]
+# are whole seconds, minutes or hours ("30s", "5m", "2h") or bare seconds;
+# any other value is refused.
 [health]
 exec = ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]  # runs in the agent, which has no curl
 interval = "10s"
@@ -108,13 +111,18 @@ ssh_agent = true                      # forward the host SSH agent into the VM
 [secrets]
 DATABASE_URL = { from_env  = "PROD_DB_URL" }      # host env var (at launch)
 GCP_CREDS    = { from_file = "/abs/creds.json" }  # absolute host file (at launch)
+API_TOKEN    = { from_keychain = "acme-api/ci" }  # macOS Keychain or Linux Secret Service item, SERVICE[/ACCOUNT] (at launch)
 ```
 
 Credential bindings are `[[network.credentials]]` tables, described in
 [credential substitution](credential-substitution.md). The other accepted keys
 are `net_backend`, `rosetta`, `cuda`, `auto_graph`, `docker_socket`,
-`block_io`, `disk_durability` and the `[branch]` (or `[fork]`) and `[service]`
-tables; `machine create --help` describes the flag each one mirrors.
+`auto_ports`, `auto_ports_exclude`, `block_io` and `disk_durability`;
+`machine create --help` describes the flag each one mirrors. The `[branch]` (or
+`[fork]`) table takes `enabled`, `pool_size` and `cuda_vram_limit_mib`, the
+Smolfile form of `machine start`'s `--branchable`, `--branch-pool-size` and
+`--cuda-vram-limit-mib`. A `[service]` table (`port`, `protocol`) is accepted as
+deployment metadata and does not change the machine.
 
 ## User names and numeric IDs
 
@@ -145,7 +153,7 @@ volumes:    [dev].volumes, else top-level volumes, then + CLI -v
 ports:      [dev].ports, else top-level ports, then + CLI -p
 init:       [dev].init, else top-level init, then + CLI --init
 workdir:    CLI -w > [dev].workdir > top-level workdir
-cpus/mem:   CLI flag > Smolfile > defaults (4 CPU, 8192 MiB)
+cpus/mem:   CLI flag > Smolfile > defaults (4 CPU, half the host's RAM up to 8192 MiB)
 ```
 
 For `pack create`:
@@ -197,3 +205,8 @@ number; `stop_timeout` is whole seconds, at most 300. The same settings are
 `machine create --stop-signal` and `--stop-timeout`, and `machine stop
 --timeout SECS` overrides the wait for one stop (`0` kills at once).
 `machine delete` does not wait.
+
+If the machine's process is still present after `SIGKILL` because the kernel
+is holding one of its threads, `machine stop` still finishes and names the
+PID, `machine delete --force` removes the machine, and a start is refused
+until that process is gone (the kernel call returns or the host reboots).

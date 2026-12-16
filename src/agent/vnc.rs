@@ -21,7 +21,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Sender, TryRecvError};
+use std::sync::mpsc::{SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +44,11 @@ const SECURITY_NONE: u8 = 1;
 /// immediately via the condvar, so shortening it costs only an empty
 /// four-byte reply per tick on an idle desktop.
 const UPDATE_WAIT: Duration = Duration::from_millis(15);
+
+/// Control messages from a client that may wait for the update loop. Each is a
+/// few bytes, except a SetEncodings list (at most 64K encodings, 256 KiB), so
+/// a full queue holds at most 16 MiB.
+const CLIENT_MSG_QUEUE: usize = 64;
 
 /// Pseudo-encoding letting us tell the client the desktop changed size, which
 /// happens when the compositor sets a mode different from the initial one.
@@ -279,6 +284,37 @@ struct HttpRequest {
     /// Present only on a well-formed upgrade request.
     websocket_key: Option<String>,
     wants_binary_subprotocol: bool,
+    /// The page origin a browser names on its requests.
+    origin: Option<String>,
+    /// The `Host` the request was addressed to.
+    host: Option<String>,
+}
+
+/// Whether a WebSocket upgrade may proceed. Browsers do not hold WebSocket
+/// handshakes to the same-origin policy, so a page on any site could open the
+/// display: a request that names a page origin must name this port's own, and
+/// one that arrived over loopback must address it as `localhost` or an IP, or
+/// a page whose own name re-resolves to 127.0.0.1 would pass. A request
+/// without an origin is a native client, not a page.
+fn upgrade_allowed(request: &HttpRequest, from_loopback: bool) -> bool {
+    let Some(origin) = request.origin.as_deref() else {
+        return true;
+    };
+    let Some(host) = request.host.as_deref() else {
+        return false;
+    };
+    let authority = origin.split_once("://").map(|(_, authority)| authority);
+    if !authority.is_some_and(|authority| authority.eq_ignore_ascii_case(host)) {
+        return false;
+    }
+    if from_loopback {
+        let name = match host.strip_prefix('[') {
+            Some(rest) => rest.split(']').next().unwrap_or(rest),
+            None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+        };
+        return name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok();
+    }
+    true
 }
 
 fn serve_http(
@@ -299,6 +335,15 @@ fn serve_http(
         let route = request.path.as_str();
         if route != "/websockify" && route != "/video" {
             return respond(&mut s, "404 Not Found", "text/plain", b"not found");
+        }
+        let from_loopback = s.peer_addr().is_ok_and(|peer| peer.ip().is_loopback());
+        if !upgrade_allowed(&request, from_loopback) {
+            return respond(
+                &mut s,
+                "403 Forbidden",
+                "text/plain",
+                b"the display only accepts its own page",
+            );
         }
         if route == "/video" && !super::video::is_available() {
             return respond(
@@ -371,6 +416,8 @@ fn read_request<R: Read>(s: &mut R) -> std::io::Result<Option<HttpRequest>> {
     let mut websocket_key = None;
     let mut upgrading = false;
     let mut wants_binary_subprotocol = false;
+    let mut origin = None;
+    let mut host = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -379,6 +426,8 @@ fn read_request<R: Read>(s: &mut R) -> std::io::Result<Option<HttpRequest>> {
         match name.trim().to_ascii_lowercase().as_str() {
             "upgrade" => upgrading = value.eq_ignore_ascii_case("websocket"),
             "sec-websocket-key" => websocket_key = Some(value.to_string()),
+            "origin" => origin = Some(value.to_string()),
+            "host" => host = Some(value.to_string()),
             "sec-websocket-protocol" => {
                 wants_binary_subprotocol = value
                     .split(',')
@@ -392,6 +441,8 @@ fn read_request<R: Read>(s: &mut R) -> std::io::Result<Option<HttpRequest>> {
         path: path.split('?').next().unwrap_or("/").to_string(),
         websocket_key: upgrading.then_some(websocket_key).flatten(),
         wants_binary_subprotocol,
+        origin,
+        host,
     }))
 }
 
@@ -538,7 +589,10 @@ fn run_client<R: Read + Send + 'static, W: Write>(
     // moment it arrives, and control messages reach this loop by channel, so
     // waiting for a frame never delays a keystroke or a pointer move.
     let size = Arc::new((AtomicU32::new(width), AtomicU32::new(height)));
-    let (tx, rx) = std::sync::mpsc::channel::<ClientMsg>();
+    // Bounded: a client that floods requests while not reading our updates
+    // (so this loop is stuck writing to it) stops being read once the queue
+    // is full, instead of growing it without limit.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<ClientMsg>(CLIENT_MSG_QUEUE);
     {
         let input = input.clone();
         let size = Arc::clone(&size);
@@ -741,7 +795,7 @@ fn read_client_messages<R: Read>(
     s: &mut R,
     input: Option<super::input::VncInput>,
     size: Arc<(AtomicU32, AtomicU32)>,
-    tx: Sender<ClientMsg>,
+    tx: SyncSender<ClientMsg>,
 ) -> std::io::Result<()> {
     let mut last_button_mask = 0u8;
     loop {
@@ -1126,6 +1180,50 @@ pub fn parse_bind_addr(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_displays_own_page_may_open_its_websocket() {
+        let request = |origin: Option<&str>, host: Option<&str>| HttpRequest {
+            path: "/websockify".into(),
+            websocket_key: Some("k".into()),
+            wants_binary_subprotocol: false,
+            origin: origin.map(Into::into),
+            host: host.map(Into::into),
+        };
+        // A native viewer sends no origin.
+        assert!(upgrade_allowed(
+            &request(None, Some("127.0.0.1:5900")),
+            true
+        ));
+        // The display's own page.
+        assert!(upgrade_allowed(
+            &request(Some("http://127.0.0.1:5900"), Some("127.0.0.1:5900")),
+            true
+        ));
+        assert!(upgrade_allowed(
+            &request(Some("http://localhost:5900"), Some("localhost:5900")),
+            true
+        ));
+        // Another site's page.
+        assert!(!upgrade_allowed(
+            &request(Some("https://evil.example"), Some("127.0.0.1:5900")),
+            true
+        ));
+        assert!(!upgrade_allowed(
+            &request(Some("null"), Some("127.0.0.1:5900")),
+            true
+        ));
+        // A page whose name was re-pointed at 127.0.0.1.
+        assert!(!upgrade_allowed(
+            &request(Some("http://evil.example:5900"), Some("evil.example:5900")),
+            true
+        ));
+        // Reached over the network by name, its own page is fine.
+        assert!(upgrade_allowed(
+            &request(Some("https://desk.example:5900"), Some("desk.example:5900")),
+            false
+        ));
+    }
 
     #[test]
     fn bare_port_binds_loopback_only() {
@@ -1615,5 +1713,45 @@ mod tests {
         let pixels = drive_rfb_session(&mut ws);
         assert_eq!(pixels.len(), (TEST_W * TEST_H * 4) as usize);
         assert_eq!(&pixels[..4], &[9, 8, 7, 255]);
+    }
+
+    #[test]
+    fn a_client_that_floods_requests_without_reading_is_pushed_back() {
+        // Each request makes the server write a full frame. A client that
+        // never reads soon has the server stuck in that write; the server
+        // must then stop reading its requests too, instead of queueing every
+        // one it is sent, so the client's own writes stall. Before the queue
+        // was bounded the server read them all, holding each in memory.
+        let mut s = connect(serve_a_test_desktop());
+        drive_rfb_session(&mut s);
+        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut request = vec![3u8, 0];
+        for value in [0u16, 0, TEST_W as u16, TEST_H as u16] {
+            request.extend_from_slice(&value.to_be_bytes());
+        }
+        let batch: Vec<u8> = request.repeat(6554); // ~64 KiB per write
+        const LIMIT: usize = 64 << 20;
+        let mut written = 0usize;
+        let stalled = loop {
+            if written >= LIMIT {
+                break false;
+            }
+            match s.write(&batch) {
+                Ok(n) => written += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break true
+                }
+                Err(e) => panic!("unexpected write error: {e}"),
+            }
+        };
+        assert!(
+            stalled,
+            "the server kept reading {written} bytes of requests from a client that reads nothing"
+        );
     }
 }

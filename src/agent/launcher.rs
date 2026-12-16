@@ -16,9 +16,7 @@ use crate::util::{libkrun_filename, libkrunfw_filename};
 
 use crate::agent::vsock_service;
 use smolvm_network::PortMapping as VirtioPortMapping;
-use smolvm_network::{
-    start_virtio_network, BoundPublishedPorts, GuestNetworkConfig, VirtioNetworkRuntime,
-};
+use smolvm_network::{BoundPublishedPorts, GuestNetworkConfig, VirtioNetworkRuntime};
 use smolvm_protocol::{guest_env, ports};
 use socket2::Socket;
 #[cfg(windows)]
@@ -220,8 +218,29 @@ pub fn create_disk_overlays(specs: &[DiskOverlaySpec]) -> Result<()> {
     })?;
 
     for (overlay, base, base_format) in specs {
-        let overlay_c = path_to_cstring(overlay)?;
+        // libkrun opens the base (and what its header names, an external data
+        // file included) as this process: a base in a machine's directory must
+        // be a chain smolvm attached.
+        crate::disk_grants::admit_chain(base, None, "disk overlay")?;
         let base_c = path_to_cstring(base)?;
+        let failed = |rc: i32| {
+            Error::agent(
+                "create disk overlay",
+                format!(
+                    "krun_create_disk_overlay failed (rc={rc}) for {} <- {}",
+                    overlay.display(),
+                    base.display()
+                ),
+            )
+        };
+        // The overlay is created in a machine's directory, which the machine's
+        // own user may control, and libkrun creates it by path (following a
+        // link left at the name). So it is made in a new directory private to
+        // this process, reached through the held directories, then renamed
+        // over whatever is at the name: never written through a link there.
+        let staged = OverlayStaging::new(overlay)
+            .map_err(|e| Error::agent("create disk overlay", e.to_string()))?;
+        let overlay_c = path_to_cstring(&staged.path())?;
         let rc = unsafe {
             create(
                 overlay_c.as_ptr(),
@@ -230,17 +249,79 @@ pub fn create_disk_overlays(specs: &[DiskOverlaySpec]) -> Result<()> {
             )
         };
         if rc < 0 {
-            return Err(Error::agent(
-                "create disk overlay",
-                format!(
-                    "krun_create_disk_overlay failed (rc={rc}) for {} <- {}",
-                    overlay.display(),
-                    base.display()
-                ),
-            ));
+            return Err(failed(rc));
         }
+        staged
+            .publish()
+            .map_err(|e| Error::agent("create disk overlay", e.to_string()))?;
+        crate::disk_grants::record(overlay, base);
     }
     Ok(())
+}
+
+/// A new disk overlay made in a private directory beside its final name
+/// ([`create_disk_overlays`]).
+struct OverlayStaging {
+    parent: crate::nofollow::PinnedDir,
+    stage: crate::nofollow::PinnedDir,
+    stage_name: String,
+    name: String,
+}
+
+impl OverlayStaging {
+    fn new(overlay: &Path) -> std::io::Result<Self> {
+        let (dir, name) = match (
+            overlay.parent(),
+            overlay.file_name().and_then(|name| name.to_str()),
+        ) {
+            (Some(dir), Some(name)) => (dir, name.to_string()),
+            _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+        };
+        let parent = crate::nofollow::pin_dir(dir, &[], false)?;
+        let stage_dir = tempfile::Builder::new()
+            .prefix(".overlay-")
+            .tempdir_in(parent.path())?
+            .keep();
+        let stage_name = stage_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?
+            .to_string();
+        let stage = match parent.pin(&stage_name, false) {
+            Ok(stage) => stage,
+            Err(e) => {
+                let _ = parent.remove_tree(&stage_name);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            parent,
+            stage,
+            stage_name,
+            name,
+        })
+    }
+
+    /// Where libkrun creates the overlay: inside the held private directory.
+    fn path(&self) -> PathBuf {
+        self.stage.join(&self.name)
+    }
+
+    /// Move the made overlay to its name, replacing what is there.
+    fn publish(self) -> std::io::Result<()> {
+        if !self.stage.is_file(&self.name) {
+            return Err(std::io::Error::other(
+                "the created overlay is not a regular file",
+            ));
+        }
+        std::fs::rename(self.stage.join(&self.name), self.parent.join(&self.name))
+    }
+}
+
+impl Drop for OverlayStaging {
+    fn drop(&mut self) {
+        let _ = self.parent.remove_tree(&self.stage_name);
+    }
 }
 
 /// Launch the agent VM (call in the forked child process).
@@ -267,6 +348,9 @@ pub struct LaunchFeatures {
     /// the VM data dir (`DOCKER_HOST=unix://…`). The guest agent proxies each
     /// host connection to its in-guest `/var/run/docker.sock`.
     pub expose_docker: bool,
+    /// Publish the TCP ports the guest listens on at the same host port on
+    /// loopback while they listen. Set only by the local CLI's launches.
+    pub auto_ports: Option<crate::data::network::AutoPorts>,
     /// Hostnames for DNS filtering. When set, the host starts a DNS filter
     /// listener and the guest agent proxies DNS queries through it.
     pub dns_filter_hosts: Option<Vec<String>>,
@@ -327,6 +411,10 @@ pub struct LaunchFeatures {
     /// `SMOLVM_BOOT_BINARY` (so `current_exe` need not handle `_boot-vm`) yet
     /// DETACHES the VM to persist after the CLI exits (e.g. `smol start`/`fork`).
     pub watch_parent: Option<bool>,
+    /// Internal batch startup commit file, passed through the boot helper's
+    /// unused stdin on Unix; provisional children exit if their owner dies.
+    #[doc(hidden)]
+    pub startup_commit: Option<std::sync::Arc<std::fs::File>>,
     /// Kubernetes pod network namespace to attach the VM's virtio-net device to
     /// (the CNI-provisioned netns for a shim-booted pod sandbox). When set, the
     /// launcher bridges the guest NIC L2 to a tap inside this netns (tc-redirect
@@ -341,6 +429,12 @@ pub struct LaunchFeatures {
     /// them, so the helper boot would fail configuring virtio-blk. Same trust
     /// domain, same uid, mirroring how a fork clone shares its golden's uid.
     pub uid_share_dir: Option<std::path::PathBuf>,
+    /// Extra CA roots (validated PEM) for a launch with no machine record yet
+    /// (`machine run`). A named machine's come from its record when this is
+    /// unset. The manager writes them to the data dir, mounts them read-only
+    /// for the guest's CA bundle and hands them to the credential interceptor,
+    /// so the VM process never reads a file of the caller's choosing.
+    pub extra_ca_roots: Option<String>,
 }
 
 /// Whether a shared-pack-store `layers/` dir actually holds image layers — i.e.
@@ -364,41 +458,6 @@ fn shared_layers_populated(layers: &Path) -> bool {
 }
 
 impl LaunchFeatures {
-    /// Fold an image's own registry into the enforced DNS egress filter so a
-    /// scoped machine's in-guest base-image pull isn't blocked by its own
-    /// allow-list.
-    ///
-    /// An image-based machine pulls its base image inside the guest on first
-    /// boot, subject to `dns_filter_hosts` (applied at VM boot). Scoping egress
-    /// to only, say, an LLM API would otherwise fail the pull with a DNS-lookup
-    /// error for the registry. Call this only when a fresh remote pull will
-    /// happen (first boot, registry-sourced). No-op when the filter is unset or
-    /// empty, when layers are packed/local (`uses_packed_layers`), or when the
-    /// reference is a `local:` source — none of which pull over the network.
-    ///
-    /// Only the enforced launch policy is widened; the caller's stored
-    /// `dns_filter_hosts` on the record keeps exactly the hosts the user asked
-    /// for. Mirrors the control plane's `create_body` registry-fold.
-    pub fn allow_image_pull_egress(&mut self, image: Option<&str>, uses_packed_layers: bool) {
-        let Some(hosts) = self.dns_filter_hosts.as_mut() else {
-            return;
-        };
-        if hosts.is_empty() || uses_packed_layers {
-            return;
-        }
-        let Some(image) = image else {
-            return;
-        };
-        if crate::data::image_source::is_local_ref(image) {
-            return;
-        }
-        for host in crate::registry::registry_pull_hosts(image) {
-            if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
-                hosts.push(host);
-            }
-        }
-    }
-
     /// Wire pre-extracted OCI layers for a machine created from a `.smolmachine`.
     ///
     /// `layers_cache_dir` is the machine's OWN extraction directory (under its
@@ -516,6 +575,7 @@ impl LaunchFeatures {
             if !has_image_layers {
                 return Ok(self);
             }
+            repair_layer_owners_before_launch(&shared);
             self.packed_layers_dir = Some(layers_cache_dir.to_path_buf());
             self.pack_idmap_source = Some(if layers.is_dir() { layers } else { shared });
             return Ok(self);
@@ -561,6 +621,9 @@ impl LaunchFeatures {
             .map_err(|e| Error::agent("extract sidecar", e.to_string()))?;
         }
 
+        if has_image_layers {
+            repair_layer_owners_before_launch(layers_cache_dir);
+        }
         if !has_image_layers {
             // On macOS a fallback extraction may have mounted the private
             // case-sensitive layers volume; no VM-mode device needs that mount.
@@ -616,6 +679,9 @@ pub struct LaunchConfig<'a> {
     pub docker_socket: Option<&'a Path>,
     /// Host socket the guest forwards the workload's stdout and stderr to.
     pub workload_log_socket: Option<&'a Path>,
+    /// Publish the TCP ports the guest listens on (see
+    /// [`crate::network::auto_ports`]).
+    pub auto_ports: Option<&'a crate::data::network::AutoPorts>,
     /// User-published Unix-socket bridges. The launcher resolves each `expose`
     /// socket's host path against the per-VM dir (the vsock socket's parent),
     /// assigns a vsock port (`ports::PUBLISH_SOCKET_BASE + i`), wires libkrun,
@@ -700,6 +766,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         cuda_socket,
         docker_socket,
         workload_log_socket,
+        auto_ports,
         published_sockets,
         packed_layers_dir,
         packed_layers_dax_window,
@@ -723,6 +790,19 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         resources,
         egress_refresh_hosts.as_deref(),
         port_mappings.len(),
+    )?;
+    if resources.network_backend == Some(crate::network::NetworkBackend::Host)
+        && (auto_ports.is_some()
+            || credentials.is_some()
+            || external_interceptor.is_some()
+            || pod_net.is_some())
+    {
+        return Err(Error::config("host network", "host networking cannot use automatic port publishing, credentials, interception or pod networks"));
+    }
+    refuse_policy_on_pod_network(
+        resources,
+        egress_refresh_hosts.as_deref(),
+        pod_net.is_some(),
     )?;
     if let Some(endpoint) = external_interceptor {
         validate_external_interceptor(
@@ -815,6 +895,8 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                         target: std::path::PathBuf::from("/opt/smolvm-ring"),
                         read_only: false,
                         staged: false,
+                        recorded_ownership: false,
+                        owner: None,
                     });
                 }
             }
@@ -951,11 +1033,28 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             tracing::info!("nested virtualization enabled for the guest");
         }
 
-        // Enable GPU if requested (virgl for OpenGL + Venus for Vulkan via virtio-gpu).
+        // Enable GPU if requested (Venus for Vulkan, and on Linux virgl for OpenGL, via virtio-gpu).
         // Requires libkrun built with `gpu` feature and host virglrenderer.
         // On macOS, also requires MoltenVK (Vulkan → Metal translation).
-        if resources.gpu {
-            let virgl_flags = super::gpu_virgl_flags();
+        //
+        // A display without `--gpu` also needs the virtio-gpu device, set up
+        // so that nothing on the host GPU is touched (see `GpuDevice`).
+        let display = super::requested_display();
+        let mut gpu_device = super::gpu_device(resources.gpu, display);
+        if gpu_device == super::GpuDevice::SoftwareDisplay
+            && (krun.set_gpu_options2.is_none()
+                || krun.add_display.is_none()
+                || krun.set_display_backend.is_none())
+        {
+            tracing::warn!(
+                "SMOLVM_DISPLAY is set but this libkrun has no display support; \
+                 starting without a display"
+            );
+            gpu_device = super::GpuDevice::None;
+        }
+        if gpu_device != super::GpuDevice::None {
+            super::select_gpu_backend(gpu_device, display.is_some());
+            let virgl_flags = super::virgl_flags_for(gpu_device);
             // Size the GPU shared-memory region. Caller may override
             // via `--gpu-vram <MiB>` (CLI) or `gpu_vram = N` (Smolfile);
             // default is `DEFAULT_GPU_VRAM_MIB`.
@@ -984,7 +1083,9 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     format!("krun_set_gpu_options2 failed (ret={}). Check that virglrenderer is installed.", ret),
                 ));
             }
-            tracing::info!("GPU enabled (Venus/Vulkan via virtio-gpu)");
+            if gpu_device == super::GpuDevice::Accelerated {
+                tracing::info!("GPU enabled (Venus/Vulkan via virtio-gpu)");
+            }
 
             // Optional virtio-gpu scanout. Venus gives the guest GPU
             // *rendering*; a scanout gives it a *display*. With no display the
@@ -994,10 +1095,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             //
             // Opt-in: a connector changes guest topology, and existing GPU
             // workloads (CUDA, headless Vulkan) neither need nor want one.
-            if let Some((w, h)) =
-                super::parse_display_size(std::env::var("SMOLVM_DISPLAY").ok().as_deref())
-            {
-                super::default_gpu_backend_for_display();
+            if let Some((w, h)) = display {
                 let add_display = match krun.add_display {
                     Some(f) => f,
                     None => {
@@ -1106,61 +1204,14 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             };
         }
 
-        // Set root filesystem via the root virtiofs tag ("/dev/root").
-        //
-        // Upstream libkrun removed krun_set_root in favor of krun_add_virtiofs*
-        // with KRUN_FS_ROOT_TAG. Use virtiofs3 for both policy states so every
-        // launcher interprets the shared rootfs DAX setting identically.
         let root = try_or_free_ctx!(
             path_to_cstring(rootfs_path),
             "set rootfs",
             "path contains null byte"
         );
-        let root_tag = cstr("/dev/root");
-        let rootfs_dax_window = super::virtiofs::rootfs_dax_window();
-        if rootfs_dax_window == 0 {
-            let Some(add_virtiofs3) = krun_add_virtiofs3 else {
-                krun_free_ctx(ctx);
-                return Err(Error::agent(
-                    "set rootfs",
-                    "SMOLVM_ROOTFS_DAX=0 requires libkrun with krun_add_virtiofs3",
-                ));
-            };
-
-            if add_virtiofs3(ctx, root_tag.as_ptr(), root.as_ptr(), 0, true) < 0 {
-                krun_free_ctx(ctx);
-                return Err(Error::agent(
-                    "set rootfs",
-                    "krun_add_virtiofs3 failed for root filesystem",
-                ));
-            }
-            tracing::info!("rootfs configured via virtiofs without DAX");
-        } else {
-            // Default: restore the 512 MB root DAX window the removed krun_set_root
-            // configured. Plain krun_add_virtiofs passes shm_size=0 (no DAX), which
-            // drops virtiofs to writeback caching and hides the guest's ready-marker
-            // write from the host until the socket-probe grace — a boot-time regression.
-            let Some(add_virtiofs3) = krun_add_virtiofs3 else {
-                krun_free_ctx(ctx);
-                return Err(Error::agent(
-                    "set rootfs",
-                    "root DAX requires libkrun with krun_add_virtiofs3",
-                ));
-            };
-            if add_virtiofs3(
-                ctx,
-                root_tag.as_ptr(),
-                root.as_ptr(),
-                rootfs_dax_window,
-                true,
-            ) < 0
-            {
-                krun_free_ctx(ctx);
-                return Err(Error::agent(
-                    "set rootfs",
-                    "krun_add_virtiofs3 failed for root filesystem",
-                ));
-            }
+        if let Err(error) = super::virtiofs::configure_rootfs(&krun, ctx, &root, true) {
+            krun_free_ctx(ctx);
+            return Err(error);
         }
 
         let network_plan = select_network_plan(
@@ -1219,6 +1270,8 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     return Err(Error::agent("set port mapping", "krun_set_port_map failed"));
                 }
 
+                start_tsi_dns_forwarder(ctx, krun.set_dns_forwarder, resources.dns);
+
                 // TSI terminates guest connects inside libkrun, so redirecting
                 // HTTPS flows to the interceptor needs the fork's hook; without
                 // it a credential policy cannot be enforced on this backend.
@@ -1231,9 +1284,11 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                              use the default virtio-net backend or update libkrun",
                         ));
                     };
-                    let interceptor = credentials.start_interceptor().inspect_err(|_| {
-                        krun_free_ctx(ctx);
-                    })?;
+                    let interceptor = credentials
+                        .start_interceptor(vsock_socket.parent())
+                        .inspect_err(|_| {
+                            krun_free_ctx(ctx);
+                        })?;
                     let endpoint = interceptor.endpoint();
                     let addr = CString::new(endpoint.addr.to_string()).expect("socket address");
                     let token: String = endpoint.token.iter().map(|b| format!("{b:02x}")).collect();
@@ -1255,6 +1310,27 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                 }
 
                 tracing::info!("network backend: tsi");
+                None
+            }
+            EffectiveNetworkBackend::Host => {
+                krun.ensure_host_network().map_err(|reason| {
+                    krun_free_ctx(ctx);
+                    Error::agent("configure host network", reason)
+                })?;
+                if krun_add_vsock(
+                    ctx,
+                    TSI_FEATURE_HIJACK_INET | crate::network::backend::TSI_FEATURE_HOST_BIND,
+                ) < 0
+                {
+                    krun_free_ctx(ctx);
+                    return Err(Error::agent(
+                        "configure host network",
+                        "krun_add_vsock rejected host networking",
+                    ));
+                }
+                // A port map, even empty, intentionally forbids direct host binds.
+                start_tsi_dns_forwarder(ctx, krun.set_dns_forwarder, resources.dns);
+                tracing::info!("network backend: host");
                 None
             }
             EffectiveNetworkBackend::VirtioNet => {
@@ -1283,11 +1359,16 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     .map_err(|reason| Error::config("configure guest rollout ingress", reason))?;
                 // The interceptor runs in this process beside the network stack;
                 // the relay dials it for every guest HTTPS flow the egress policy
-                // admits, so the guest cannot route around substitution.
-                if let Some(credentials) = credentials {
-                    let interceptor = credentials.start_interceptor().inspect_err(|_| {
-                        krun_free_ctx(ctx);
-                    })?;
+                // admits, so the guest cannot route around substitution. A pod's
+                // bridge carries guest frames past that stack, so none runs there.
+                if let Some(credentials) =
+                    crate::credentials::interceptor_on_network(*credentials, pod_net.is_some())
+                {
+                    let interceptor = credentials
+                        .start_interceptor(vsock_socket.parent())
+                        .inspect_err(|_| {
+                            krun_free_ctx(ctx);
+                        })?;
                     guest_network.intercept = Some(smolvm_network::StreamInterception::Https(
                         interceptor.endpoint(),
                     ));
@@ -1342,6 +1423,10 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                 )
                 .addr
                 .unwrap_or(guest_network.upstream_dns);
+                guest_network.upstream_resolvers =
+                    crate::data::network::dns_forwarder_upstreams(resources.dns);
+                guest_network.upstream_lookup =
+                    crate::data::network::forwarder_lookup(resources.dns);
                 // A named network (--network) leases this VM a distinct /30 so
                 // members can address each other; the lease is handed to the
                 // virtio runtime below, which starts the fabric threads.
@@ -1359,6 +1444,36 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     guest_network.gateway_ip = lease.gateway_ip;
                     guest_network.dns_server = lease.gateway_ip;
                     fabric_lease = Some(lease);
+                }
+                // A machine on a container switch boots with its primary
+                // network's address; the engine adds the others once it runs.
+                #[cfg(unix)]
+                let switch_endpoint = resources.switch.as_ref().map(|attachment| {
+                    smolvm_network::switch::SwitchEndpoint {
+                        dir: attachment.dir.clone(),
+                        id: attachment.endpoint.clone(),
+                    }
+                });
+                #[cfg(unix)]
+                if let Some((primary, ip)) = switch_endpoint.as_ref().and_then(|endpoint| {
+                    endpoint
+                        .read_members()
+                        .into_iter()
+                        .find_map(|m| match m.ip {
+                            std::net::IpAddr::V4(ip) => Some((m, ip)),
+                            std::net::IpAddr::V6(_) => None,
+                        })
+                }) {
+                    let mask = if primary.prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - u32::from(primary.prefix.min(32)))
+                    };
+                    let gateway = std::net::Ipv4Addr::from((u32::from(ip) & mask) + 1);
+                    guest_network.guest_ip = ip;
+                    guest_network.gateway_ip = gateway;
+                    guest_network.prefix_len = primary.prefix;
+                    guest_network.dns_server = gateway;
                 }
                 let mut guest_mac = guest_network.guest_mac;
 
@@ -1459,14 +1574,25 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     //     pod netns (opened + tc-redirected while privileged in
                     //     internal_boot), so the pod is reachable at its CNI IP.
                     //   * Otherwise: run the smoltcp NAT gateway (outbound + ports).
+                    // The pod bridge passes only frames sent as the pod's own MAC
+                    // (`guest_mac`, given to libkrun below) and IPv4 address, and
+                    // none to cloud metadata.
                     #[cfg(target_os = "linux")]
-                    let pod_tap_fd: Option<i32> = pod_net.as_ref().map(|p| p.tap_fd);
+                    let pod_tap_fd = pod_net.as_ref().map(|p| {
+                        (
+                            p.tap_fd,
+                            smolvm_network::netns_tap::GuestIdentity {
+                                mac: guest_mac,
+                                ipv4: p.ip,
+                            },
+                        )
+                    });
                     #[cfg(not(target_os = "linux"))]
                     let pod_tap_fd: Option<i32> = None;
 
                     match pod_tap_fd {
                         #[cfg(target_os = "linux")]
-                        Some(tap_fd) => {
+                        Some((tap_fd, guest_identity)) => {
                             use std::os::fd::{FromRawFd, OwnedFd};
                             use std::os::unix::net::UnixStream;
                             // Dup so the bridge owns an independent fd; internal_boot's
@@ -1488,6 +1614,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                             match smolvm_network::netns_tap::start_netns_tap_bridge(
                                 host_unixstream,
                                 tap_owned,
+                                guest_identity,
                             ) {
                                 Ok(bridge) => netns_bridge = Some(bridge),
                                 Err(err) => {
@@ -1507,12 +1634,14 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                             let host_stream = Socket::from_raw_fd(host_fd);
                             let runtime = match BoundPublishedPorts::bind(&virtio_port_mappings)
                                 .and_then(|ports| {
-                                    start_virtio_network(
+                                    smolvm_network::start_virtio_network_on(
                                         host_stream,
                                         guest_network,
                                         ports,
                                         egress,
                                         fabric_lease,
+                                        #[cfg(unix)]
+                                        switch_endpoint,
                                     )
                                 }) {
                                 Ok(runtime) => runtime,
@@ -1617,7 +1746,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     let spawn = std::thread::Builder::new()
                         .name("smolvm-net-accept".into())
                         .spawn(move || match listener.accept() {
-                            Ok((sock, _)) => match start_virtio_network(
+                            Ok((sock, _)) => match smolvm_network::start_virtio_network(
                                 sock,
                                 guest_network,
                                 published_ports,
@@ -1670,6 +1799,13 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             "path contains null byte"
         );
         let storage_format = disks.storage.format().to_krun_u32();
+        // A storage disk that is a volume's device is opened past the page
+        // cache, as a mounted volume's device is.
+        #[cfg(unix)]
+        let storage_is_device = std::fs::metadata(disks.storage.path())
+            .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type()));
+        #[cfg(not(unix))]
+        let storage_is_device = false;
         let storage_result = add_block_disk(
             BlockDisk {
                 ctx,
@@ -1677,6 +1813,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                 disk_path: disk_path.as_ptr(),
                 disk_format: storage_format,
                 read_only: false,
+                direct: storage_is_device,
             },
             resources.block_io,
             resources.disk_durability,
@@ -1708,6 +1845,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     disk_path: overlay_path.as_ptr(),
                     disk_format: overlay_format,
                     read_only: false,
+                    direct: false,
                 },
                 resources.block_io,
                 resources.disk_durability,
@@ -1740,6 +1878,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     disk_path: layer_path.as_ptr(),
                     disk_format: DiskFormat::Qcow2.to_krun_u32(),
                     read_only: false,
+                    direct: false,
                 },
                 resources.block_io,
                 resources.disk_durability,
@@ -1767,7 +1906,21 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
 
         // Add extra disks (e.g., source VM storage for --from-vm export)
         // These appear as /dev/vdc, /dev/vdd, ... after storage and overlay
+        // The machine's named volumes are the last of the extra disks. One the
+        // host serves as a block device is opened past the page cache.
+        let first_volume = extra_disks
+            .len()
+            .saturating_sub(resources.volume_mounts.len());
         for (i, (disk_path, read_only, format)) in extra_disks.iter().enumerate() {
+            #[cfg(unix)]
+            let volume_device = i >= first_volume
+                && std::fs::metadata(disk_path)
+                    .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type()));
+            #[cfg(not(unix))]
+            let volume_device = {
+                let _ = first_volume;
+                false
+            };
             let block_id_str = format!("extra{}", i);
             let block_id = try_or_free_ctx!(
                 CString::new(block_id_str.as_str()),
@@ -1791,6 +1944,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     disk_path: path.as_ptr(),
                     disk_format: format.to_krun_u32(),
                     read_only: *read_only,
+                    direct: volume_device,
                 },
                 resources.block_io,
                 resources.disk_durability,
@@ -1805,6 +1959,43 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                 ));
             }
             tracing::debug!(disk = i, path = %disk_path.display(), read_only, "added extra disk");
+        }
+
+        // The named volumes are the last of the extra disks. Disks get their
+        // letters in the order attached: storage, the overlay and the cache
+        // disk when there is one, then the extra disks.
+        let mut volume_disks_env = None;
+        if !resources.volume_mounts.is_empty() {
+            let before = 1
+                + usize::from(disks.overlay.is_some())
+                + usize::from(cache_disk_env.is_some())
+                + extra_disks
+                    .len()
+                    .saturating_sub(resources.volume_mounts.len());
+            if before + resources.volume_mounts.len() > 26 {
+                krun_free_ctx(ctx);
+                return Err(Error::agent(
+                    "add volume disks",
+                    "more disks than there are device letters",
+                ));
+            }
+            let entries: Vec<String> = resources
+                .volume_mounts
+                .iter()
+                .enumerate()
+                .map(|(i, (target, read_only, format))| {
+                    format!(
+                        "/dev/vd{}:{target}{}{}",
+                        char::from(b'a' + (before + i) as u8),
+                        if *read_only { ":ro" } else { "" },
+                        format
+                            .as_deref()
+                            .map(|fs| format!(":mkfs={fs}"))
+                            .unwrap_or_default()
+                    )
+                })
+                .collect();
+            volume_disks_env = Some(format!("{}={}", guest_env::VOLUME_DISKS, entries.join(",")));
         }
 
         // Add vsock port for control channel (critical - host-guest communication)
@@ -1847,11 +2038,15 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         // below to inject each service's guest-side activation env vars, so the
         // host and guest sides cannot drift.
         // A machine without virtio-net has no host listeners of its own, so the
-        // ports it publishes while running go through the port forwarder. A
-        // socket path too long for the platform only costs that live change.
-        let port_forward_socket = if network_plan.backend == EffectiveNetworkBackend::VirtioNet {
-            None
-        } else {
+        // ports it publishes while running go through the port forwarder. Auto
+        // ports use the forwarder on every backend: it reaches a guest port at
+        // the guest's loopback, where dev servers often listen. A socket path
+        // too long for the platform only costs those live changes.
+        let live_ports_via_forwarder = matches!(
+            network_plan.backend,
+            EffectiveNetworkBackend::None | EffectiveNetworkBackend::Tsi
+        );
+        let port_forward_socket = if live_ports_via_forwarder || auto_ports.is_some() {
             vsock_socket
                 .parent()
                 .map(|dir| dir.join(crate::network::port_forward::PORT_FORWARD_SOCKET))
@@ -1860,19 +2055,53 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                         .inspect_err(|e| tracing::warn!("live port forwarding disabled: {e}"))
                         .is_ok()
                 })
+        } else {
+            None
         };
+        let mut auto_ports_socket = None;
+        // What a previous boot published is not this boot's.
+        if let Some(dir) = vsock_socket.parent() {
+            let _ = std::fs::remove_file(dir.join(crate::network::auto_ports::AUTO_PORTS_FILE));
+        }
         if let (Some(socket), Some(dir)) = (&port_forward_socket, vsock_socket.parent()) {
             let _ = std::fs::remove_file(socket);
-            crate::network::port_forward::serve_forwarded_ports_control(
-                crate::network::port_forward::PortForwarder::new(socket),
-                dir,
-            );
+            if live_ports_via_forwarder {
+                match crate::network::port_forward::PortForwarder::new(socket) {
+                    Ok(forwarder) => {
+                        crate::network::port_forward::serve_forwarded_ports_control(forwarder, dir)
+                    }
+                    Err(e) => tracing::warn!("live port forwarding disabled: {e}"),
+                }
+            }
+            if let Some(auto) = auto_ports {
+                let tcp: Vec<smolvm_network::PortMapping> = port_mappings
+                    .iter()
+                    .filter(|m| m.protocol == crate::data::network::PortProtocol::Tcp)
+                    .map(|m| smolvm_network::PortMapping::new(m.host, m.guest))
+                    .collect();
+                crate::network::auto_ports::note_declared_ports(&tcp);
+                let reports = dir.join(crate::network::auto_ports::AUTO_PORTS_SOCKET);
+                match super::launcher_dynamic::check_socket_path_len(&reports) {
+                    Ok(()) => {
+                        auto_ports_socket =
+                            crate::network::auto_ports::start(dir, socket, &auto.exclude)
+                    }
+                    Err(e) => tracing::warn!("auto ports disabled: {e}"),
+                }
+            }
+        } else if auto_ports.is_some() {
+            tracing::warn!("auto ports disabled: no port forwarding socket for this machine");
         }
+        // The guest reaches the host agent only through the filter, which
+        // forwards list and sign and refuses requests that change the agent.
+        let ssh_agent_socket =
+            super::ssh_agent_filter::guard(ssh_agent_socket.as_deref(), vsock_socket);
         let vsock_inputs = vsock_service::VsockServiceInputs {
             ssh_agent_socket: ssh_agent_socket.as_deref(),
             cuda_socket: cuda_socket.as_deref(),
             docker_socket: docker_socket.as_deref(),
             port_forward_socket: port_forward_socket.as_deref(),
+            auto_ports_socket: auto_ports_socket.as_deref(),
             workload_log_socket: workload_log_socket.as_deref(),
         };
         let active_vsock: Vec<_> = vsock_service::registry()
@@ -2113,6 +2342,10 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         // The guest must mount these manually (or via the agent)
         for (i, mount) in mounts.iter().enumerate() {
             let mount_tag = HostMount::mount_tag(i);
+            // The guest only reads a staged share, to seed its working copy;
+            // its changes come back through the agent. A writable share would
+            // let it change the host tree while a sync applies to it.
+            let share_read_only = mount.read_only || mount.staged;
             let tag = try_or_free_ctx!(
                 CString::new(mount_tag.clone()),
                 "configure mount",
@@ -2128,7 +2361,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                 tag = %mount_tag,
                 host = %mount.source.display(),
                 guest = %mount.target.display(),
-                read_only = mount.read_only,
+                read_only = share_read_only,
                 "adding virtiofs mount"
             );
 
@@ -2141,15 +2374,89 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             // the COW wall entirely. The shared policy keeps this launcher,
             // packed VMs, and the direct backend on the same window size.
             let dax_window = super::virtiofs::user_mount_dax_window(&mount.target);
+            // The mount's owner (`uid=`/`gid=`) is set on its share once added.
+            let set_owner = || set_mount_owner(&krun, ctx, &tag, mount);
+            // Recorded ownership keeps guest permissions separate from host
+            // access, including on macOS where overlayfs uses mode-000 workdirs.
+            if mount.recorded_ownership {
+                let Some(add_virtiofs4) = krun.add_virtiofs4 else {
+                    krun_free_ctx(ctx);
+                    return Err(Error::agent(
+                        "add virtiofs mount",
+                        "recorded ownership requires libkrun with krun_add_virtiofs4",
+                    ));
+                };
+                if add_virtiofs4(
+                    ctx,
+                    tag.as_ptr(),
+                    host_path.as_ptr(),
+                    dax_window,
+                    share_read_only,
+                    super::krun::KRUN_VIRTIOFS_FLAG_OVERRIDE_STAT,
+                ) < 0
+                {
+                    krun_free_ctx(ctx);
+                    return Err(Error::agent(
+                        "add virtiofs mount",
+                        format!(
+                            "krun_add_virtiofs4 failed for '{}' - requested mount cannot be attached",
+                            mount.source.display()
+                        ),
+                    ));
+                }
+                if let Err(e) = set_owner() {
+                    krun_free_ctx(ctx);
+                    return Err(e);
+                }
+                continue;
+            }
             // Read-only mounts must be enforced host-side by the virtiofs
             // device (krun_add_virtiofs3's read_only flag), not only by the
             // guest's bind-remount: a root process in the guest can undo a
             // guest-side remount, but it cannot make the host server accept
             // writes. Fail closed if the symbol is missing rather than
             // silently attaching the mount writable.
-            if mount.read_only || dax_window > 0 {
+            // A watched share lets the guest keep a missing name for a second
+            // (the watcher drops the entry when the host creates it), which
+            // spares a round trip for every repeated stat of a path that does
+            // not exist. Needs krun_add_virtiofs4; older libkrun takes the
+            // paths below.
+            let mut attached = false;
+            let negative_entries = !mount.staged && super::fsnotify_watch::watching_enabled();
+            if let (true, Some(add_virtiofs4)) = (negative_entries, krun.add_virtiofs4) {
+                let ret = add_virtiofs4(
+                    ctx,
+                    tag.as_ptr(),
+                    host_path.as_ptr(),
+                    dax_window,
+                    share_read_only,
+                    super::krun::KRUN_VIRTIOFS_FLAG_NEGATIVE_ENTRIES,
+                );
+                if ret >= 0 {
+                    attached = true;
+                    if dax_window > 0 {
+                        tracing::info!(
+                            tag = %mount_tag,
+                            dax_window_mib = dax_window >> 20,
+                            "virtiofs DAX enabled"
+                        );
+                    }
+                } else if ret != -libc::EINVAL {
+                    krun_free_ctx(ctx);
+                    return Err(Error::agent(
+                        "add virtiofs mount",
+                        format!(
+                            "krun_add_virtiofs4 failed for '{}' - requested mount cannot be attached",
+                            mount.source.display()
+                        ),
+                    ));
+                }
+                // EINVAL: a libkrun that does not know the flag; attach as before.
+            }
+            if attached {
+            } else if share_read_only || dax_window > 0 {
                 let Some(add_virtiofs3) = krun_add_virtiofs3 else {
-                    if mount.read_only {
+                    if share_read_only {
                         krun_free_ctx(ctx);
                         return Err(Error::agent(
                             "add virtiofs mount",
@@ -2167,7 +2474,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     tag.as_ptr(),
                     host_path.as_ptr(),
                     dax_window,
-                    mount.read_only,
+                    share_read_only,
                 ) < 0
                 {
                     krun_free_ctx(ctx);
@@ -2195,6 +2502,10 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                         mount.source.display()
                     ),
                 ));
+            }
+            if let Err(e) = set_owner() {
+                krun_free_ctx(ctx);
+                return Err(e);
             }
         }
 
@@ -2366,6 +2677,10 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         if let Ok(trim) = std::env::var(guest_env::DISK_TRIM) {
             env_strings.push(cstr(&format!("{}={}", guest_env::DISK_TRIM, trim)));
         }
+        // Same for the idle page-cache reclaim (see the agent's memory_trim).
+        if let Ok(trim) = std::env::var(guest_env::MEMORY_TRIM) {
+            env_strings.push(cstr(&format!("{}={}", guest_env::MEMORY_TRIM, trim)));
+        }
 
         // The machine's name rides along so the guest can hostname the
         // container after it — distinct k8s node names, distinguishable
@@ -2413,6 +2728,9 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         if let Some(env) = &cache_disk_env {
             env_strings.push(cstr(env));
         }
+        if let Some(env) = &volume_disks_env {
+            env_strings.push(cstr(env));
+        }
         if !resources.disk_volumes.is_empty() {
             env_strings.push(cstr(&format!(
                 "{}={}",
@@ -2452,6 +2770,15 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         if resources.gpu {
             let gpu_env = format!("{}={}", guest_env::GPU, guest_env::VALUE_ON);
             if let Ok(cs) = CString::new(gpu_env) {
+                env_strings.push(cs);
+            }
+        }
+
+        // A machine created without a workspace: the agent binds and links
+        // nothing at /workspace. Keep in sync with the dynamic launcher.
+        if resources.no_workspace {
+            let env = format!("{}={}", guest_env::NO_WORKSPACE, guest_env::VALUE_ON);
+            if let Ok(cs) = CString::new(env) {
                 env_strings.push(cs);
             }
         }
@@ -2501,8 +2828,9 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             guest_network,
             resources.dns,
             &resources.dns_options,
-            pod_net.as_ref().and_then(|p| p.gateway_mac),
+            pod_net.as_ref(),
         ));
+        env_strings.extend(crate::agent::guest_idle_poll_env());
         env_strings.extend(crate::agent::guest_workload_env(
             resources.shm_size.as_deref(),
         ));
@@ -2649,6 +2977,16 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
             ));
         }
 
+        // The guest's pressure stalls, sampled from its agent once it is up and
+        // left beside the egress counter for serve to read. Nothing here can
+        // fail the boot.
+        if let Some(dir) = vsock_socket.parent() {
+            crate::agent::manager::spawn_pressure_sampler(
+                vsock_socket.to_path_buf(),
+                dir.join(crate::agent::manager::PRESSURE_FILE),
+            );
+        }
+
         // Start VM (this replaces the process on success)
         boot_timing!("entering vm");
         let ret = krun_start_enter(ctx);
@@ -2719,7 +3057,10 @@ pub fn validate_external_interceptor(
         Some(
             "interceptor requires a loopback address, nonzero port and random authentication token",
         )
-    } else if resources.network_backend == Some(crate::network::NetworkBackend::Tsi) {
+    } else if matches!(
+        resources.network_backend,
+        Some(crate::network::NetworkBackend::Tsi | crate::network::NetworkBackend::Host)
+    ) {
         Some("external interception requires virtio-net")
     } else if resources.network_name.is_some() || has_pod_network {
         Some("external interception cannot use named or pod networks")
@@ -2732,6 +3073,28 @@ pub fn validate_external_interceptor(
         Some(reason) => Err(Error::config("egress interceptor", reason)),
         None => Ok(()),
     }
+}
+
+/// A pod-network machine's guest is bridged straight onto the pod's network,
+/// where no smolvm egress policy runs, so a policy it carries would be ignored
+/// silently: refuse it rather than launch with less isolation than asked for.
+fn refuse_policy_on_pod_network(
+    resources: &VmResources,
+    allowed_hosts: Option<&[String]>,
+    pod_network: bool,
+) -> Result<()> {
+    let has_policy = resources.allowed_cidrs.is_some()
+        || allowed_hosts.is_some()
+        || !resources.egress_rules.is_empty()
+        || resources.block_private.is_some();
+    if pod_network && has_policy {
+        return Err(Error::config(
+            "pod network",
+            "an egress policy (--allow-cidr, --allow-host, --deny-cidr, --block-private) is not \
+             enforced on a pod network; use a Kubernetes NetworkPolicy instead",
+        ));
+    }
+    Ok(())
 }
 
 fn select_network_plan(
@@ -2780,15 +3143,13 @@ fn resolve_host_subprocess(host: &str) -> std::result::Result<Vec<String>, Strin
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     // `+short` emits CNAMEs (ending in '.') interleaved with IPs; parse::<IpAddr>
-    // silently skips the CNAME lines, leaving only valid addresses.
+    // silently skips the CNAME lines, leaving only valid addresses. A host-local
+    // answer never becomes an allow CIDR (DNS rebinding to the host's loopback).
     let cidrs: Vec<String> = stdout
         .lines()
-        .filter_map(|line| {
-            line.trim()
-                .parse::<std::net::IpAddr>()
-                .ok()
-                .map(|ip| format!("{}/32", ip))
-        })
+        .filter_map(|line| line.trim().parse::<std::net::IpAddr>().ok())
+        .filter(|ip| !crate::smolfile::is_host_local_answer(*ip))
+        .map(|ip| ipnet::IpNet::from(ip).to_string())
         .collect();
 
     if cidrs.is_empty() {
@@ -2806,21 +3167,55 @@ fn resolve_host_subprocess(host: &str) -> std::result::Result<Vec<String>, Strin
     crate::smolfile::resolve_host_to_cidrs(host)
 }
 
-/// Raise file descriptor limits (required by libkrun).
+/// Raise the open-file limit: the VMM holds one host socket per guest
+/// connection, so this caps how many a guest can have open at once.
 fn raise_fd_limits() {
-    // rlimit is a unix concept; no-op on Windows. The function stays callable
-    // on all platforms so its (unconditional) call sites need no gating.
-    #[cfg(unix)]
-    unsafe {
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
+    let _ = crate::process::raise_nofile_limit();
+}
 
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
-            limit.rlim_cur = limit.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+/// Answer a TSI guest's DNS from the host forwarder (cache, one upstream query
+/// per burst of a name, resends of a lost query), the same one a virtio-net
+/// guest's gateway uses. Best-effort: a libkrun without the hook, or a
+/// forwarder that cannot start, leaves the guest querying its resolver
+/// directly, as before.
+pub(crate) fn start_tsi_dns_forwarder(
+    ctx: u32,
+    set_dns_forwarder: Option<unsafe extern "C" fn(u32, *const libc::c_char) -> i32>,
+    dns_override: Option<std::net::Ipv4Addr>,
+) {
+    let Some(set_dns_forwarder) = set_dns_forwarder else {
+        tracing::debug!("libkrun has no krun_set_dns_forwarder; TSI guest DNS goes direct");
+        return;
+    };
+    let upstreams = crate::data::network::dns_forwarder_upstreams(dns_override)
+        .into_iter()
+        .flatten()
+        .map(|addr| std::net::SocketAddr::new(addr, 53))
+        .collect::<Vec<_>>();
+    let addr = match smolvm_network::dns_forward::serve_loopback(
+        upstreams.clone(),
+        crate::data::network::forwarder_lookup(dns_override),
+        std::sync::Arc::new(|| false),
+    ) {
+        Ok(addr) => addr,
+        Err(error) => {
+            tracing::warn!(%error, "could not start the DNS forwarder; TSI guest DNS goes direct");
+            return;
         }
+    };
+    let Ok(c_addr) = CString::new(addr.to_string()) else {
+        return;
+    };
+    // SAFETY: `ctx` is a live context and `c_addr` a NUL-terminated string
+    // that outlives the call.
+    let ret = unsafe { set_dns_forwarder(ctx, c_addr.as_ptr()) };
+    if ret < 0 {
+        tracing::warn!(
+            ret,
+            "krun_set_dns_forwarder failed; TSI guest DNS goes direct"
+        );
+    } else {
+        tracing::info!(%addr, ?upstreams, "TSI guest DNS answered by the host forwarder");
     }
 }
 
@@ -2829,9 +3224,12 @@ fn raise_fd_limits() {
 /// inflate to ~80% of guest RAM so the guest evicts page cache, then deflate
 /// so the freed pages return to the host via free-page reporting. Re-arms
 /// only after a subsequent burst of activity, so a machine that stays idle is
-/// pulsed once, not continuously. Host-side release additionally needs
-/// SMOLVM_BALLOON_RECLAIM=1 (macOS stage-2 unmap reclaim).
-pub(crate) const IDLE_RECLAIM_DEFAULT_MINUTES: u64 = 10;
+/// pulsed once, not continuously. The guest agent's own page-cache reclaim
+/// (memory_trim) usually gets there first; the pulse is the backstop for what
+/// that leaves and for agents without it. Host-side release on macOS needs
+/// SMOLVM_BALLOON_RECLAIM=1, which the manager sets unless the host env says
+/// otherwise.
+pub(crate) const IDLE_RECLAIM_DEFAULT_MINUTES: u64 = 2;
 const IDLE_RECLAIM_RSS_REARM_GROWTH: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2910,6 +3308,12 @@ struct BlockDisk {
     disk_path: *const libc::c_char,
     disk_format: u32,
     read_only: bool,
+    /// Open the disk past the host's page cache. For a device something on
+    /// this host serves with a cache and an account of its own (a volume):
+    /// through the page cache a guest's write is answered while it is still
+    /// in this host's memory, where what serves the device cannot see it,
+    /// cap it or pace it, and the same data is held twice.
+    direct: bool,
 }
 
 /// Add a block disk with the requested host engine and flush semantics.
@@ -2921,6 +3325,25 @@ unsafe fn add_block_disk(
     add_disk4: Option<AddDisk4>,
 ) -> i32 {
     use crate::data::resources::{BlockIoEngine, DiskDurability};
+    if disk.direct {
+        let Some(add_disk4) = add_disk4 else {
+            return KRUN_ADD_DISK4_MISSING;
+        };
+        // The synchronous engine: libkrun does not take direct I/O with its
+        // ring. A guest's flush goes to the device, which keeps its own promise.
+        return unsafe {
+            add_disk4(
+                disk.ctx,
+                disk.block_id,
+                disk.disk_path,
+                disk.disk_format,
+                disk.read_only,
+                true,
+                KRUN_SYNC_FULL,
+                KRUN_BLOCK_IO_SYNC,
+            )
+        };
+    }
     if engine == BlockIoEngine::Async || durability == DiskDurability::Deferred {
         let Some(add_disk4) = add_disk4 else {
             return KRUN_ADD_DISK4_MISSING;
@@ -3125,11 +3548,21 @@ pub(crate) fn virtio_port_mapping(mapping: &PortMapping) -> VirtioPortMapping {
         crate::data::network::PortProtocol::Udp => smolvm_network::PortProtocol::Udp,
     };
     VirtioPortMapping::with_protocol(mapping.host, mapping.guest, protocol)
+        .listening_on(mapping.listen)
 }
 
 /// libkrun's TSI port map as `HOST:GUEST` strings. TSI publishes only TCP, so a
 /// UDP mapping refuses the launch instead of being dropped without a word.
 pub(crate) fn tsi_port_map(mappings: &[PortMapping]) -> Result<Vec<CString>> {
+    if let Some(named) = mappings.iter().find(|m| m.listen.is_some()) {
+        return Err(Error::config(
+            "publish port",
+            format!(
+                "port {} names a listen address, which needs the virtio-net network backend",
+                named.label()
+            ),
+        ));
+    }
     if let Some(udp) = mappings
         .iter()
         .find(|m| m.protocol == crate::data::network::PortProtocol::Udp)
@@ -3151,8 +3584,75 @@ pub(crate) fn tsi_port_map(mappings: &[PortMapping]) -> Result<Vec<CString>> {
         .collect())
 }
 
+/// Serve the files of `mount`'s share that record no owner of their own as its
+/// `uid=`/`gid=` owner. Fails when the library cannot, rather than boot the
+/// mount owned by root.
+fn set_mount_owner(
+    krun: &super::krun::KrunFunctions,
+    ctx: u32,
+    tag: &std::ffi::CStr,
+    mount: &HostMount,
+) -> Result<()> {
+    let Some((uid, gid)) = mount.owner else {
+        return Ok(());
+    };
+    let Some(set_virtiofs_owner) = krun.set_virtiofs_owner else {
+        return Err(Error::agent(
+            "set mount owner",
+            "a mount's uid=/gid= needs libkrun with krun_set_virtiofs_owner",
+        ));
+    };
+    // SAFETY: `tag` names a share just added to the live context `ctx`.
+    if unsafe { set_virtiofs_owner(ctx, tag.as_ptr(), uid, gid) } < 0 {
+        return Err(Error::agent(
+            "set mount owner",
+            format!("could not set the owner of '{}'", mount.source.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Record, before a machine boots, the owners of layers an older engine
+/// unpacked with their archived owners, which the per-VM uid cannot read
+/// (see `smolvm_pack::extract::ensure_layer_owner_records`). Best effort: a
+/// failure leaves the layers as they were and the launch proceeds.
+fn repair_layer_owners_before_launch(cache_dir: &Path) {
+    if let Err(error) = smolvm_pack::extract::ensure_layer_owner_records(cache_dir) {
+        tracing::warn!(
+            cache = %cache_dir.display(),
+            %error,
+            "could not record packed layer owners; files owned by other users stay unreadable to this machine"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A new overlay is made in a private directory and renamed over its
+    /// name: a link the machine left there is replaced, never written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_overlay_replaces_a_link_at_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"host file").unwrap();
+        let overlay = dir.path().join("storage.qcow2");
+        std::os::unix::fs::symlink(&victim, &overlay).unwrap();
+        let staged = super::OverlayStaging::new(&overlay).unwrap();
+        std::fs::write(staged.path(), b"qcow2").unwrap();
+        staged.publish().unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host file");
+        assert!(std::fs::symlink_metadata(&overlay).unwrap().is_file());
+        assert_eq!(std::fs::read(&overlay).unwrap(), b"qcow2");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(".overlay-"))
+            .collect();
+        assert!(left.is_empty(), "staging left behind: {left:?}");
+    }
+
     /// A VM-mode pack has no image layers, so launching its machines must not
     /// treat the empty `layers/` as evicted and re-extract the pack (#1454).
     #[test]
@@ -3177,6 +3677,39 @@ mod tests {
 
     use super::*;
     use std::fs;
+
+    // The pod bridge runs no egress policy, so one would be ignored silently.
+    #[test]
+    fn a_pod_network_refuses_an_egress_policy_it_cannot_enforce() {
+        let open = VmResources {
+            network: true,
+            ..VmResources::default()
+        };
+        assert!(refuse_policy_on_pod_network(&open, None, true).is_ok());
+        let deny = VmResources {
+            egress_rules: vec![smolvm_protocol::EgressRule {
+                transport: None,
+                cidr: Some("10.0.0.0/8".into()),
+                ports: None,
+                action: smolvm_protocol::RuleAction::Deny,
+            }],
+            ..open.clone()
+        };
+        let allow = VmResources {
+            allowed_cidrs: Some(vec!["192.0.2.0/24".into()]),
+            ..open.clone()
+        };
+        let private = VmResources {
+            block_private: Some(vec![]),
+            ..open.clone()
+        };
+        for resources in [&deny, &allow, &private] {
+            assert!(refuse_policy_on_pod_network(resources, None, true).is_err());
+            assert!(refuse_policy_on_pod_network(resources, None, false).is_ok());
+        }
+        let hosts = ["example.com".to_string()];
+        assert!(refuse_policy_on_pod_network(&open, Some(&hosts), true).is_err());
+    }
 
     #[test]
     fn external_interceptor_requires_an_exclusive_host_binding() {
@@ -3309,71 +3842,14 @@ mod tests {
         assert!(link.symlink_metadata().is_ok());
     }
 
-    fn scoped(hosts: &[&str]) -> LaunchFeatures {
-        LaunchFeatures {
-            dns_filter_hosts: Some(hosts.iter().map(|h| h.to_string()).collect()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn allow_image_pull_egress_folds_registry_into_scope() {
-        let mut f = scoped(&["api.anthropic.com"]);
-        f.allow_image_pull_egress(Some("ghcr.io/acme/app:1"), false);
-        assert_eq!(
-            f.dns_filter_hosts.unwrap(),
-            vec![
-                "api.anthropic.com".to_string(),
-                "ghcr.io".to_string(),
-                "githubusercontent.com".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn allow_image_pull_egress_dockerhub_adds_both_apexes_without_dupes() {
-        // docker.io already listed by the user; the fold must add docker.com but
-        // not re-add docker.io.
-        let mut f = scoped(&["docker.io", "pypi.org"]);
-        f.allow_image_pull_egress(Some("alpine"), false);
-        assert_eq!(
-            f.dns_filter_hosts.unwrap(),
-            vec![
-                "docker.io".to_string(),
-                "pypi.org".to_string(),
-                "docker.com".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn allow_image_pull_egress_noop_when_unscoped_or_packed_or_local() {
-        // No filter set → unscoped machine, nothing to widen.
-        let mut f = LaunchFeatures::default();
-        f.allow_image_pull_egress(Some("alpine"), false);
-        assert!(f.dns_filter_hosts.is_none());
-
-        // Packed layers (.smolmachine / local dir) → no in-guest pull.
-        let mut f = scoped(&["api.anthropic.com"]);
-        f.allow_image_pull_egress(Some("alpine"), true);
-        assert_eq!(f.dns_filter_hosts.unwrap(), vec!["api.anthropic.com"]);
-
-        // A `local:` reference is host-assembled, never pulled.
-        let mut f = scoped(&["api.anthropic.com"]);
-        f.allow_image_pull_egress(Some("local:abc123"), false);
-        assert_eq!(f.dns_filter_hosts.unwrap(), vec!["api.anthropic.com"]);
-
-        // Bare VM (no image) → nothing to fold.
-        let mut f = scoped(&["api.anthropic.com"]);
-        f.allow_image_pull_egress(None, false);
-        assert_eq!(f.dns_filter_hosts.unwrap(), vec!["api.anthropic.com"]);
-    }
-
     /// Build a machine `pack` dir plus a `.pack-shared` pointer in its parent that
     /// names `shared`, mirroring what create writes when the pack lands in the
     /// node's content-addressed store. Returns the layers cache dir to pass to
     /// [`LaunchFeatures::with_packed_layers`].
     fn machine_with_pointer(root: &Path, shared: &Path) -> PathBuf {
+        // a pointer is followed only to an extraction under the shared root
+        let shared_root = shared.parent().unwrap().to_path_buf();
+        super::super::manager::TEST_SHARED_PACK_ROOT.with(|r| *r.borrow_mut() = Some(shared_root));
         let layers_cache_dir = root.join("vm").join("pack");
         fs::create_dir_all(&layers_cache_dir).unwrap();
         let pointer = super::super::shared_pack_pointer_path(&layers_cache_dir);
@@ -3400,7 +3876,7 @@ mod tests {
         Packer::new(manifest).pack_artifact(&artifact).unwrap();
         let artifact_path = artifact.to_str().unwrap();
 
-        let shared = tmp.path().join("_shared").join("check");
+        let shared = tmp.path().join("_shared").join("0000c0de");
         fs::create_dir_all(shared.join("layers")).unwrap();
         let cache = machine_with_pointer(tmp.path(), &shared);
         let features = LaunchFeatures::default()
@@ -3459,9 +3935,10 @@ mod tests {
     #[test]
     fn shared_pack_idmap_source_targets_layers_subdir() {
         let tmp = tempfile::tempdir().unwrap();
-        let shared = tmp.path().join("_shared").join("ea92da8fcheck");
+        let shared = tmp.path().join("_shared").join("ea92da8f");
         fs::create_dir_all(shared.join("layers").join("25f1d6b1951a")).unwrap();
         fs::create_dir_all(shared.join("agent-rootfs")).unwrap();
+        let shared = shared.canonicalize().unwrap();
         let layers_cache_dir = machine_with_pointer(tmp.path(), &shared);
 
         let features = LaunchFeatures::default()
@@ -3487,8 +3964,9 @@ mod tests {
     #[test]
     fn shared_pack_idmap_falls_back_to_root_without_layers_subdir() {
         let tmp = tempfile::tempdir().unwrap();
-        let shared = tmp.path().join("_shared").join("deadbeefcheck");
+        let shared = tmp.path().join("_shared").join("deadbeef");
         fs::create_dir_all(&shared).unwrap();
+        let shared = shared.canonicalize().unwrap();
         let layers_cache_dir = machine_with_pointer(tmp.path(), &shared);
 
         let features = LaunchFeatures::default()

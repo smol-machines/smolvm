@@ -38,6 +38,10 @@ pub enum Opening {
     Stratum(&'static str),
     /// A TLS ClientHello asking for this server name, lowercased.
     ServerName(String),
+    /// A TLS handshake opening that cannot be read as a ClientHello, or one
+    /// fragmented past [`MAX_OPENING_BYTES`]. A lenient server may still read
+    /// a name from it, so the name it asks for is unknown, not absent.
+    UnreadableHello,
     /// Anything else, including a ClientHello without a name.
     Other,
 }
@@ -51,6 +55,7 @@ pub fn classify(bytes: &[u8]) -> Option<Opening> {
             Peek::Incomplete => None,
             Peek::ServerName(name) => Some(Opening::ServerName(name)),
             Peek::NoServerName => Some(Opening::Other),
+            Peek::Unreadable => Some(Opening::UnreadableHello),
         },
         b'{' => match bytes.iter().position(|&b| b == b'\n') {
             Some(end) => {
@@ -62,6 +67,9 @@ pub fn classify(bytes: &[u8]) -> Option<Opening> {
         _ => Some(Opening::Other),
     };
     match verdict {
+        None if bytes.len() >= MAX_OPENING_BYTES && bytes[0] == 0x16 => {
+            Some(Opening::UnreadableHello)
+        }
         None if bytes.len() >= MAX_OPENING_BYTES => Some(Opening::Other),
         verdict => verdict,
     }
@@ -110,6 +118,31 @@ pub(crate) fn client_hello(sni: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_split_hello_names_its_server_and_an_odd_one_is_unreadable() {
+        let hello = client_hello("pool.blocked.example");
+        let mut split = Vec::new();
+        for chunk in hello[5..].chunks(3) {
+            split.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, chunk.len() as u8]);
+            split.extend_from_slice(chunk);
+        }
+        assert_eq!(
+            classify(&split),
+            Some(Opening::ServerName("pool.blocked.example".into()))
+        );
+        let mut odd = hello.clone();
+        odd[1] = 0xfe;
+        assert_eq!(classify(&odd), Some(Opening::UnreadableHello));
+        // endless empty records give up as unreadable, not as no name
+        let empty: Vec<u8> = [0x16, 0x03, 0x01, 0x00, 0x00]
+            .iter()
+            .copied()
+            .cycle()
+            .take(MAX_OPENING_BYTES + 5)
+            .collect();
+        assert_eq!(classify(&empty), Some(Opening::UnreadableHello));
+    }
 
     #[test]
     fn miners_opening_their_pool_login_are_stratum() {

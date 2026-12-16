@@ -59,24 +59,74 @@ pub fn resolve_host_to_cidrs(host: &str) -> Result<Vec<String>, String> {
     let host_owned = host.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result = format!("{}:0", host_owned).to_socket_addrs().map(|addrs| {
-            addrs
-                .map(|addr| IpNet::from(addr.ip()).to_string())
-                .collect::<Vec<_>>()
-        });
+        let result = format!("{}:0", host_owned)
+            .to_socket_addrs()
+            .map(|addrs| addrs.map(|addr| addr.ip()).collect::<Vec<_>>());
         let _ = tx.send(result);
     });
 
-    let addrs: Vec<String> = rx
+    let ips: Vec<IpAddr> = rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .map_err(|_| format!("DNS resolution for '{}' timed out after 10 seconds", host))?
         .map_err(|e| format!("failed to resolve '{}': {}", host, e))?;
 
-    if addrs.is_empty() {
+    if ips.is_empty() {
         return Err(format!("'{}' resolved to no addresses", host));
     }
 
-    Ok(addrs)
+    remote_answer_cidrs(host, ips)
+}
+
+/// Whether a DNS answer names this host itself rather than a remote server:
+/// loopback, `0.0.0.0/8` and `::`, and link-local, in their IPv4-mapped forms
+/// too. An allowed name's answer never becomes an allow CIDR for one of these:
+/// a name must not open the host's own services (DNS rebinding), which only an
+/// explicit `--allow-cidr` or `--outbound-localhost-only` does, as a name the
+/// guest resolves itself never does.
+pub fn is_host_local_answer(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    let v4 = |v4: Ipv4Addr| v4.is_loopback() || v4.octets()[0] == 0 || v4.is_link_local();
+    match ip {
+        IpAddr::V4(addr) => v4(addr),
+        IpAddr::V6(addr) => {
+            addr.is_loopback()
+                || addr.is_unspecified()
+                || (addr.segments()[0] & 0xffc0) == 0xfe80
+                || addr.to_ipv4_mapped().is_some_and(v4)
+        }
+    }
+}
+
+/// The allow CIDRs for `host`'s resolved addresses, without the host-local
+/// ones ([`is_host_local_answer`]). A name that resolves only to those is an
+/// error naming the `--allow-cidr` that would admit them deliberately.
+fn remote_answer_cidrs(host: &str, ips: Vec<std::net::IpAddr>) -> Result<Vec<String>, String> {
+    let (local, remote): (Vec<_>, Vec<_>) =
+        ips.into_iter().partition(|ip| is_host_local_answer(*ip));
+    let mut local_cidrs: Vec<String> = local
+        .iter()
+        .map(|ip| ipnet::IpNet::from(*ip).to_string())
+        .collect();
+    local_cidrs.sort();
+    local_cidrs.dedup();
+    if remote.is_empty() {
+        return Err(format!(
+            "'{host}' resolves only to host-local addresses ({}), which an allowed host never \
+             opens; use --allow-cidr to allow them on purpose",
+            local_cidrs.join(", ")
+        ));
+    }
+    if !local_cidrs.is_empty() {
+        tracing::warn!(
+            host,
+            ignored = %local_cidrs.join(", "),
+            "ignoring host-local addresses an allowed host resolves to"
+        );
+    }
+    Ok(remote
+        .into_iter()
+        .map(|ip| ipnet::IpNet::from(ip).to_string())
+        .collect())
 }
 
 /// Parse and validate a CIDR specification (e.g., `"10.0.0.0/8"`, `"1.1.1.1"`).
@@ -187,6 +237,46 @@ mod tests {
 
         let cidrs = resolve_host_to_cidrs("2001:db8::1").unwrap();
         assert_eq!(cidrs, vec!["2001:db8::1/128"]);
+    }
+
+    #[test]
+    fn a_hostname_answer_never_becomes_a_host_local_allow_cidr() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        for local in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "0.0.0.0",
+            "0.1.2.3",
+            "169.254.169.254",
+            "::1",
+            "::",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(is_host_local_answer(ip(local)), "{local}");
+        }
+        for remote in ["93.184.215.14", "10.0.0.4", "100.96.0.1", "2606:4700::1111"] {
+            assert!(!is_host_local_answer(ip(remote)), "{remote}");
+        }
+        // Only host-local answers: refused, naming the deliberate grant.
+        let err = remote_answer_cidrs("evil.test", vec![ip("127.0.0.1"), ip("::1")]).unwrap_err();
+        assert!(
+            err.contains("host-local") && err.contains("--allow-cidr"),
+            "{err}"
+        );
+        // Mixed answers keep the remote ones only.
+        assert_eq!(
+            remote_answer_cidrs("mixed.test", vec![ip("127.0.0.1"), ip("93.184.215.14")]).unwrap(),
+            vec!["93.184.215.14/32"]
+        );
+        // `localhost` comes from the hosts file, and is refused the same way.
+        assert!(resolve_host_to_cidrs("localhost").is_err());
+        // A literal address is the operator's explicit choice, not an answer.
+        assert_eq!(
+            resolve_host_to_cidrs("127.0.0.1").unwrap(),
+            vec!["127.0.0.1/32"]
+        );
     }
 
     #[test]

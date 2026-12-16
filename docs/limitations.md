@@ -3,28 +3,50 @@
 * Network is opt-in (`--net` on `machine create`). The default backend carries TCP and UDP without emulating a network card, so the guest shows no `eth0` and `ping` fails with `Network unreachable` even while HTTP works. Check connectivity with `wget` or `curl`, not `ping`. Pass `--net-backend virtio-net` for a real interface, an address of its own, and ICMP.
 * Volume mounts: directories only (no single files). Mounting at `/workspace` (`-v /host/dir:/workspace`) takes priority over the default storage-disk workspace, so your host directory is used instead.
 * macOS: binary must be signed with Hypervisor.framework entitlements (`com.apple.security.hypervisor`). The shipped release is; a re-signed or freshly built binary silently loses it and every VM start then fails with `krun_start_enter returned: -22 (EINVAL)`. Re-sign it (ad-hoc is fine): `codesign --force --sign - --entitlements hv.entitlements <smolvm-bin>` where `hv.entitlements` is a plist containing `<key>com.apple.security.hypervisor</key><true/>`.
-* GPU acceleration requires libkrun built with `GPU=1` and virglrenderer + a Vulkan driver on the host (see [GPU Acceleration](gpu.md)).
-* Windows: `--net` works the same as on other platforms (virtio-net with inbound port-forwarding; TSI for outbound-only VMs), as do `machine exec` / interactive sessions. Checkpoints and pause/resume are supported. A branch must use `--freeze-source` because continuing its source is not implemented. Checkpoint capture rejects active virtiofs DAX mappings. GPU acceleration remains unavailable. Pack *create* needs `storage-template.ext4` / `overlay-template.ext4` next to `smolvm.exe` (Windows has no host `mkfs.ext4`).
+* GPU acceleration: what each host needs is in [GPU Acceleration, host requirements](gpu.md#host-requirements).
+* Windows: `--net` works the same as on other platforms (virtio-net with inbound port-forwarding; TSI for outbound-only VMs), as do `machine exec` / interactive sessions. Checkpoints and pause/resume are supported. A branch must use `--freeze-source` because continuing its source is not implemented. Checkpoint capture rejects active virtiofs DAX mappings. Vulkan `--gpu` is unavailable, and `--cuda` works. Pack *create* needs `storage-template.ext4` / `overlay-template.ext4` next to `smolvm.exe` (Windows has no host `mkfs.ext4`). A pack whose image holds a file name Windows cannot store as written (a `:` as in Debian's `/var/lib/dpkg/info/<package>:amd64.list`, another reserved character or device name, or two names that differ only in case) has its layers unpacked inside each new machine instead of once on the host, so the first start of each machine from it takes longer.
 
 ## Host mounts
 
 Host directory mounts propagate host-side changes into guest inotify, so tools
-such as Vite, nodemon, and file-watch test runners reload without polling. Set
-`SMOL_NO_HOT_RELOAD=1` in the host process to disable recursive watching for a
-machine with an unusually large directory tree.
+such as Vite, nodemon, and file-watch test runners reload without polling. A
+machine starts without waiting for the host to record the mounted tree; until
+it has, host changes reach the guest's watchers late rather than at once. For
+four million files that is about 8 seconds on macOS; packed machines on macOS
+take longer, since the host looks over the tree a second time. Set `SMOL_NO_HOT_RELOAD=1` in the
+host process to disable recursive watching, and that walk, for a machine with an
+unusually large directory tree.
 
-For sequential or mmap-heavy reads, `SMOLVM_MOUNT_DAX=1` enables a 2 GiB
-virtiofs DAX window for each user mount when the machine starts. This is a host
-process setting (set it on `smolvm serve` for served machines), and an existing
-machine needs a stop/start to apply it. DAX does not materially accelerate
-metadata-heavy traversal. Confirm it in the guest with
+On x86_64 hosts, `SMOLVM_MOUNT_DAX=1` enables a 2 GiB virtiofs DAX window for
+each user mount when the machine starts, which helps sequential or mmap-heavy
+reads. This is a host process setting (set it on `smolvm serve` for served
+machines), and an existing machine needs a stop/start to apply it. DAX does not
+materially accelerate metadata-heavy traversal. Confirm it in the guest with
 `grep virtiofs /proc/mounts`; an active mount includes `dax=always`.
 
-* Virtio-net accepts up to 512 simultaneous TCP relay connections per machine by
-  default. For higher-concurrency workloads, set `SMOLVM_TCP_RELAY_CAPACITY` on
-  the host process (1–4096); this bounds the number of host relay threads and
-  their buffers. Invalid values use the default. TSI networking does not use
-  this relay table.
+On arm64 hosts, including every Apple silicon Mac, virtiofs DAX is off and
+`SMOLVM_MOUNT_DAX` has no effect: Linux's filesystem DAX is not correct on
+architectures with virtually indexed caches, so the bundled arm64 guest kernel is
+built without FUSE DAX, and the engine reserves no DAX window there
+(`src/agent/virtiofs.rs`). Host mounts on these hosts always go through the
+buffered virtiofs path.
+
+* Each guest TCP connection or UDP flow holds one socket in the machine's host
+  process, on both network backends, so the host's per-process open-file limit
+  caps how many a guest can have open at once. smolvm raises the soft limit to
+  the hard limit when a machine starts (on Linux usually 524288; set
+  `LimitNOFILE` for a service). macOS caps one process at
+  `kern.maxfilesperproc` files (10240 on a Mac with 8 GB) and only root can
+  raise it, so a Mac machine holds about 9,900 connections at once. A connect
+  past the limit fails in the guest with `EMFILE` under TSI; under virtio-net
+  the guest's connection is reset and the machine log names the limit.
+  Virtio-net also caps a machine at 65,536 open TCP connections
+  (`SMOLVM_TCP_RELAY_CAPACITY`, 1 to 1,048,576 on the host process); a connect
+  past it is refused and the machine log says so. Outbound connections leave
+  from the host's own local ports, which every machine on the host shares: a
+  closed connection keeps its port for the TCP TIME-WAIT (60 s on Linux, 30 s
+  on macOS, whose range is 16,384 ports), so a guest that opens and closes
+  connections faster than the host can recycle ports sees `EADDRNOTAVAIL`.
 
 ## S3 mounts
 

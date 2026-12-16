@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # smolvm installer
 #
-# CANONICAL SOURCE: scripts/install.sh in the smolvm repo
-# The website copy at smolmachines/static/install.sh (served at
-# https://smolmachines.com/install.sh) must be kept in sync.
-# After editing this file, copy it verbatim to smolmachines/static/install.sh.
+# https://smolmachines.com/install.sh serves this file from smolvm's main branch,
+# cached for five minutes, and serves the last good copy when GitHub cannot
+# answer. A change here reaches curl users once it merges, before any release.
 #
 # Usage:
 #   curl -sSL https://smolmachines.com/install.sh | bash
@@ -243,13 +242,14 @@ verify_checksum() {
     local filename
     filename=$(basename "$file")
 
-    # Extract expected checksum for this file
+    # Exactly one line must name the file, as "HASH  NAME" or "HASH *NAME".
+    # Compare strings: grep let "." match any character and longer names match.
     local expected
-    expected=$(grep "$filename" "$checksums_file" 2>/dev/null | awk '{print $1}')
+    expected=$(awk -v f="$filename" '$2 == f || $2 == "*"f {print $1}' "$checksums_file")
 
-    if [[ -z "$expected" ]]; then
-        warn "Checksum not found for $filename, skipping verification"
-        return 0
+    if [[ -z "$expected" || "$expected" == *$'\n'* ]]; then
+        error "checksums.sha256 needs exactly one entry for $filename"
+        return 1
     fi
 
     # Calculate actual checksum
@@ -384,7 +384,7 @@ install_smolvm() {
         exit 1
     }
 
-    # Download and verify checksums (optional - don't fail if checksums unavailable)
+    # Download and verify checksums. Releases before v0.5.1 publish none, so they fail here.
     if download "$checksums_url" "$checksums" 2>/dev/null; then
         verify_checksum "$archive" "$checksums" || {
             error "Archive failed checksum verification - aborting for security"
@@ -392,12 +392,23 @@ install_smolvm() {
             exit 1
         }
     else
-        warn "Checksums not available for this release, skipping verification"
+        error "Could not download $checksums_url - aborting for security"
+        rm -rf "$tmp_dir"
+        exit 1
     fi
 
     # Extract
     info "Extracting archive..."
-    tar -xzf "$archive" -C "$tmp_dir" || {
+    # --no-same-owner: as root, tar would otherwise give every file the uid/gid
+    # stored in the archive (the release builder's), and `cp -a` below carries
+    # that owner into the installed agent-rootfs.
+    # Preserve runtime archive permissions without adopting the build host's owners.
+    # BSD tar otherwise strips setuid/setgid when the archived owner differs.
+    local extract_owner=()
+    if [[ "$platform" == darwin-* ]]; then
+        extract_owner=(--uid "$(id -u)" --gid "$(id -g)")
+    fi
+    tar --no-same-owner "${extract_owner[@]+"${extract_owner[@]}"}" -xpzf "$archive" -C "$tmp_dir" || {
         error "Failed to extract archive"
         rm -rf "$tmp_dir"
         exit 1
@@ -496,6 +507,8 @@ install_smolvm() {
         rm -f "$prefix/overlay-template.ext4.zst"
     fi
 
+    rm -f "$prefix/overlay-default.ext4" "$prefix/overlay-default.ext4.zst"
+
     # Copy files
     cp -r "$extracted_dir/lib" "$prefix/"
     cp "$extracted_dir/smolvm" "$prefix/"
@@ -540,6 +553,10 @@ install_smolvm() {
         cp "$extracted_dir/overlay-template.ext4.zst" "$prefix/"
     elif [[ -f "$extracted_dir/overlay-template.ext4" ]]; then
         cp "$extracted_dir/overlay-template.ext4" "$prefix/"
+    fi
+
+    if [[ -f "$extracted_dir/overlay-default.ext4.zst" ]]; then
+        cp "$extracted_dir/overlay-default.ext4.zst" "$prefix/"
     fi
 
     # Size the disk templates to their default virtual size at install time, so
@@ -617,7 +634,9 @@ install_smolvm() {
     fi
 
     # Everything a dropped VM uid loads must be readable and traversable by it.
+    # Only root may change it: the agent-rootfs holds the init every VM boots.
     if [[ "$SYSTEM_INSTALL" == true ]]; then
+        chown -R 0:0 "$prefix"
         chmod -R a+rX "$prefix"
         # An earlier install under root's home would otherwise shadow this one
         # through its ~/.local/bin symlink.
@@ -628,6 +647,13 @@ install_smolvm() {
                 info "Pointed $old_link at the system install"
             fi
         done
+    fi
+
+    # The Docker Engine API is opt-in: `smolvm engine` selects the `smol` Docker
+    # context, which would redirect a user's existing docker CLI, so an install
+    # or upgrade never runs it. It only says how.
+    if [[ "$SYSTEM_INSTALL" != true ]] && "$prefix/smolvm" engine --help 2>/dev/null | grep -q 'automatic Docker API activation'; then
+        info "To run docker, Compose and Testcontainers on smolvm, run 'smolvm engine' (it switches your Docker context to 'smol')."
     fi
 
     # Create symlinks in bin directory. `smol` is the primary, user-facing CLI;
@@ -692,6 +718,9 @@ modify_path() {
 
 # Uninstall smolvm
 uninstall_smolvm() {
+    if [[ -x "$1/smolvm" ]]; then
+        "$1/smolvm" engine unregister >/dev/null 2>&1 || true
+    fi
     local prefix="$1"
 
     info "Uninstalling smolvm..."

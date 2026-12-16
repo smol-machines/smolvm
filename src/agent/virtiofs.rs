@@ -1,4 +1,4 @@
-//! Shared virtiofs DAX policy for every libkrun launch path.
+//! Shared virtiofs ownership and DAX policy for every libkrun launch path.
 
 use std::path::Path;
 
@@ -26,6 +26,56 @@ pub(crate) fn rootfs_dax_window() -> u64 {
     } else {
         ROOTFS_DAX_WINDOW
     }
+}
+
+/// Configure the root share with guest ownership independent of the account
+/// that extracted it. Explicit image ownership records still take precedence;
+/// unrecorded base-system files belong to root, including after a host move.
+/// The caller owns `ctx` and must free it if configuration fails.
+pub(crate) fn configure_rootfs(
+    krun: &super::krun::KrunFunctions,
+    ctx: u32,
+    root: &std::ffi::CStr,
+    read_only: bool,
+) -> crate::Result<()> {
+    let add = krun.add_virtiofs4.ok_or_else(|| {
+        crate::Error::agent(
+            "set rootfs",
+            "root ownership requires libkrun with krun_add_virtiofs4",
+        )
+    })?;
+    let owner = krun.set_virtiofs_owner.ok_or_else(|| {
+        crate::Error::agent(
+            "set rootfs",
+            "root ownership requires libkrun with krun_set_virtiofs_owner",
+        )
+    })?;
+    let tag = c"/dev/root";
+    // SAFETY: the caller owns the live context; both C strings live through
+    // each call. The share is added before setting its default owner.
+    unsafe {
+        if add(
+            ctx,
+            tag.as_ptr(),
+            root.as_ptr(),
+            rootfs_dax_window(),
+            read_only,
+            super::krun::KRUN_VIRTIOFS_FLAG_OVERRIDE_STAT,
+        ) < 0
+        {
+            return Err(crate::Error::agent(
+                "set rootfs",
+                "could not add the root filesystem",
+            ));
+        }
+        if owner(ctx, tag.as_ptr(), 0, 0) < 0 {
+            return Err(crate::Error::agent(
+                "set rootfs",
+                "could not set guest root ownership",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Packed-layer DAX window for a fresh boot. The guest kernel spends 64 bytes
@@ -93,7 +143,7 @@ pub(crate) fn record_launch_window(vm_dir: &Path, window: u64, pid: u32, pid_sta
 /// The window the machine's running VMM booted with, if it was recorded for
 /// exactly this process.
 pub(crate) fn running_window(vm_dir: &Path, pid: u32, pid_start_time: u64) -> Option<u64> {
-    let text = std::fs::read_to_string(vm_dir.join(PACKED_LAYERS_WINDOW_FILE)).ok()?;
+    let text = read_record(&vm_dir.join(PACKED_LAYERS_WINDOW_FILE))?;
     let mut fields = text.split_whitespace();
     let window = fields.next()?.parse().ok()?;
     let recorded_pid: u32 = fields.next()?.parse().ok()?;
@@ -112,12 +162,7 @@ pub(crate) fn record_snapshot_window(snapshot_dir: &Path, window: u64) -> std::i
 }
 
 fn read_window(path: &Path) -> Option<u64> {
-    let window = std::fs::read_to_string(path)
-        .ok()?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()?;
+    let window = read_record(path)?.split_whitespace().next()?.parse().ok()?;
     valid_window(window).then_some(window)
 }
 
@@ -127,10 +172,15 @@ fn valid_window(window: u64) -> bool {
     window > 0 && window.is_multiple_of(2 << 20) && window <= LEGACY_PACKED_LAYERS_DAX_WINDOW
 }
 
+/// Replace `path` with `contents`. Machine and snapshot directories may be a
+/// VMM's, so no link left at the name is written through.
 fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let partial = path.with_extension(format!("partial-{}", std::process::id()));
-    std::fs::write(&partial, contents)?;
-    std::fs::rename(&partial, path)
+    crate::nofollow::replace_file(path, contents, 0o644)
+}
+
+/// A small record, read without following a link at its name.
+fn read_record(path: &Path) -> Option<String> {
+    String::from_utf8(crate::nofollow::read_file(path, 4096).ok()?).ok()
 }
 
 /// DAX window for one user mount. Normal mounts are explicit opt-in; on a

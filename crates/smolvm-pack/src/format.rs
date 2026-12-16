@@ -56,17 +56,14 @@ pub const SECTION_MAGIC: &[u8; 8] = b"SMOLSECT";
 /// Magic bytes for libs footer appended to the stub binary.
 pub const LIBS_MAGIC: &[u8; 8] = b"SMOLLIBS";
 
-/// Current format version — the version stamped into newly written packs.
-pub const FORMAT_VERSION: u32 = 1;
+/// Current format version, stamped into newly written packs. Version 4
+/// requires readers to enforce the manifest's outbound network policy;
+/// older engines must reject these packs rather than ignore restrictions.
+pub const FORMAT_VERSION: u32 = 4;
 
-/// Format versions this build can READ. New packs are always WRITTEN at
-/// `FORMAT_VERSION`, but older `.smolmachine` artifacts stay readable: the
-/// on-disk layout (footer, manifest, assets blob) is identical across these
-/// versions — only the version number ever differed. It was reset 3→1 in a
-/// format refactor, which orphaned pre-reset packs behind a strict
-/// `version == FORMAT_VERSION` check. Accepting the older numbers keeps those
-/// artifacts runnable instead of failing with "unsupported version: 3".
-pub const SUPPORTED_READ_VERSIONS: &[u32] = &[1, 2, 3];
+/// Existing versions retain the same byte layout and remain readable.
+/// Version 4 adds required network-policy semantics to the manifest.
+pub const SUPPORTED_READ_VERSIONS: &[u32] = &[1, 2, 3, 4];
 
 /// Whether a pack stamped with `version` can be read by this build.
 pub fn is_supported_read_version(version: u32) -> bool {
@@ -445,10 +442,10 @@ pub struct CheckpointWorkload {
 }
 
 /// A host directory the captured machine had mounted. Recorded only when the
-/// capture opted in (`host_mounts`), because it binds the artifact to a host
-/// where the same paths exist; a restore re-attaches each one at its guest path
-/// so the saved VM finds the device topology it was captured with.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// capture opted in (`host_mounts`); its contents must be transferred separately
+/// to move hosts. A restore can relocate its host directory but retains its
+/// guest path, access and device order.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointHostMount {
     /// Host directory, as given at `machine create`.
     pub host_path: String,
@@ -457,6 +454,13 @@ pub struct CheckpointHostMount {
     /// Whether the guest sees it read-only.
     #[serde(default)]
     pub read_only: bool,
+    /// Keep guest ownership and permissions separate from host inode access.
+    /// A checkpoint with this setting requires an ownership-aware device profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recorded_ownership: bool,
+    /// Guest uid/gid for files that have no individually recorded owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<(u32, u32)>,
 }
 
 /// One host-to-guest TCP forward restored around a live VM.
@@ -481,6 +485,10 @@ pub struct CheckpointNetwork {
     /// Host listeners to recreate around the restored VM.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<CheckpointPort>,
+    /// UDP forwards to recreate around the restored VM. Absent on checkpoints
+    /// captured before they were recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub udp_ports: Vec<CheckpointPort>,
     /// Effective backend used at capture: `tsi` or `virtio-net`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -508,9 +516,18 @@ pub struct CheckpointNetwork {
     /// Restore must provide a new host mediator binding before execution.
     #[serde(default)]
     pub mediated_egress_required: bool,
+    /// The captured machine ran behind an external egress interceptor, so a
+    /// restore must be bound to one before it runs, as the source had to be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_interceptor_required: bool,
     /// Captured outbound DNS hostname allow-list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_filter_hosts: Option<Vec<String>>,
+    /// Captured private-range block (`--block-private`) and its exceptions.
+    /// Absent on checkpoints captured before it was recorded, and on machines
+    /// without the block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_private: Option<Vec<String>>,
     /// Captured credential bindings (`[[network.credentials]]`): binding names,
     /// env-var names and allowed hosts — never the values, which the restore
     /// host resolves from its own environment at request time.
@@ -531,9 +548,20 @@ pub struct CheckpointNetwork {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum CheckpointCpuContract {
-    /// Stable Haswell-era Intel/KVM virtual CPU profile. The source VM ran
-    /// under this profile from its first instruction, so host-specific extended
-    /// state cannot leak into a live checkpoint.
+    /// libkrun's portable Intel/KVM CPU profile (`KRUN_CPU_TEMPLATE_PORTABLE`).
+    /// The source VM ran under it from its first instruction, so no feature
+    /// that adds XSAVE state beyond x87/SSE/AVX (AVX-512, AMX, PKU, MPX, ...)
+    /// can leak into a live checkpoint.
+    ///
+    /// The name stays `v1` although the profile has grown (it now includes
+    /// SHA, ADX, RDSEED, CLFLUSHOPT, CLWB and RDPID): the exact CPUID the guest
+    /// was given travels in the checkpoint's vCPU state, and libkrun refuses a
+    /// restore on a host whose KVM lacks an instruction set in it (or an XSAVE
+    /// component the guest enabled), naming what is missing. Speculation
+    /// controls and other kernel- or microcode-dependent bits are not
+    /// compared, so restores between identical CPUs on different host kernels
+    /// keep working. Checkpoints captured under the older, narrower mask keep
+    /// restoring, and nothing here has to enumerate the features.
     LinuxKvmIntelPortableV1,
     /// Platforms without a hypervisor-level compatibility check require the
     /// exact source CPU feature fingerprint.
@@ -562,6 +590,28 @@ pub enum CheckpointCpuContract {
     },
 }
 
+/// A named volume as a checkpoint captured it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointVolume {
+    /// The volume's name in the store.
+    pub name: String,
+    /// The snapshot of it this checkpoint is of.
+    pub snapshot: String,
+    /// Where the machine mounts it.
+    pub target: String,
+    /// Mounted read-only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// The filesystem it was to be given if blank.
+    pub filesystem: String,
+    /// The machine made from this artifact takes the volume itself and gets no
+    /// clone of it: the artifact is a pause, the paused machine released the
+    /// volume when it stopped, and whoever resumes it (here or on another
+    /// host of the same store) goes on with that same volume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moves: bool,
+}
+
 /// Compatibility and payload metadata for a portable live checkpoint.
 ///
 /// The pack container itself is portable storage; live CPU/device state is
@@ -581,6 +631,12 @@ pub struct PortableCheckpointManifest {
     pub cpus: u8,
     /// Configured guest memory in MiB.
     pub memory_mib: u32,
+    /// Size in MiB of the virtio-gpu shared-memory window the captured
+    /// machine booted with (`--gpu` or a display), absent without one. The
+    /// window sits in the guest's address space above its RAM, so it widens the
+    /// RAM image a restore accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_window_mib: Option<u32>,
     /// Effective persistent storage size in GiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_gib: Option<u64>,
@@ -600,6 +656,17 @@ pub struct PortableCheckpointManifest {
     pub memory: CheckpointAsset,
     /// Guest physical-memory layout manifest.
     pub layout: CheckpointAsset,
+    /// The RAM image is not in this artifact: it is the file the pause kept
+    /// beside the machine, described by `memory`, and a resume needs that
+    /// file. Only a pause on the machine's own host writes such an artifact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory_kept_beside: bool,
+    /// The named volumes the machine had mounted, each at a snapshot taken at
+    /// the same paused boundary as RAM. Their data is in the volume store,
+    /// not in this artifact: a restore needs that store, and gives the new
+    /// machine a clone of each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<CheckpointVolume>,
     /// Exact block-image chains from the same paused boundary as RAM.
     #[serde(default)]
     pub disks: Vec<CheckpointDisk>,
@@ -661,6 +728,69 @@ pub struct PortableCheckpointManifest {
     /// attaches the same base, identified here, from the restoring host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_disk: Option<CheckpointCacheDisk>,
+    /// The captured guest was given the host's virtualization extensions. Its
+    /// vCPUs resume with them, so the restore must expose them again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested_virt: bool,
+    /// Host-side settings of the captured machine that its restore keeps
+    /// unless the restore sets them. Absent on checkpoints captured before
+    /// they were recorded.
+    #[serde(default, skip_serializing_if = "CheckpointSettings::is_empty")]
+    pub settings: CheckpointSettings,
+    /// Content digest (`sha256:…`) of the agent rootfs the captured guest
+    /// booted with. Its processes keep that userland mapped, so a restore boots
+    /// the same rootfs, from the host's store or the copy this artifact
+    /// carries, never whatever the host has installed since. Absent on
+    /// checkpoints written before it was recorded; a restore then takes the
+    /// digest of the carried copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_rootfs_digest: Option<String>,
+}
+
+/// Host-side settings a restored machine keeps from the captured one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CheckpointSettings {
+    /// Signal the workload is sent when the machine stops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+    /// Seconds the workload gets to exit after its stop signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_timeout_secs: Option<u64>,
+    /// Stop the machine once its workload exits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_on_exit: bool,
+    /// `/dev/shm` size the captured workload runs with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_size: Option<String>,
+    /// Health check command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_cmd: Option<Vec<String>>,
+    /// Seconds between health checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_interval_secs: Option<u64>,
+    /// Seconds a health check may take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_timeout_secs: Option<u64>,
+    /// Failed checks before the workload counts as unhealthy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_retries: Option<u32>,
+    /// Seconds after boot before health checks start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_startup_grace_secs: Option<u64>,
+    /// The captured guest had the machine's extra CA roots mounted. The roots
+    /// themselves never travel (an artifact does not choose what the restoring
+    /// host trusts), but the resumed guest needs the same devices, so the
+    /// restore mounts the directory again: with the roots the restoring user
+    /// names, else empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extra_ca_roots_mount: bool,
+}
+
+impl CheckpointSettings {
+    /// Whether nothing was recorded.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// The shared base under a checkpointed machine's cache disk.
@@ -717,15 +847,16 @@ pub struct CheckpointPackedLayers {
     pub dax_window_bytes: Option<u64>,
 }
 
-/// Identity of the registry image a checkpointed machine booted from a
-/// host-fetched archive.
+/// Identity and optional portable archive of a host-backed image.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointHostImage {
     /// Registry reference to fetch, pinned to the manifest digest the source
     /// host fetched when it recorded one.
     pub reference: String,
-    /// Digest of the image config the archive carries. A restore refuses an
-    /// archive with any other config, so a moved tag cannot swap the image.
+    /// Config identity checked by legacy registry-based restores. Carried
+    /// archives instead verify every byte with `archive.sha256`, including
+    /// OCI layouts and compressed archives without a Docker manifest.json.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub config_digest: String,
     /// Size in bytes of the archive the guest read.
     pub archive_size: u64,
@@ -733,6 +864,10 @@ pub struct CheckpointHostImage {
     /// read. The guest keys its flattened copy of the image on size and
     /// modification time, so a restore must serve an archive with both.
     pub archive_mtime: u64,
+    /// Exact archive bytes carried by newer checkpoints; legacy checkpoints
+    /// fetch `reference` from its registry instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<CheckpointAsset>,
 }
 
 /// Manifest describing the packed image and configuration.
@@ -793,6 +928,29 @@ pub struct PackManifest {
     #[serde(default)]
     pub network: bool,
 
+    /// Outbound CIDR allow-list carried with the pack (`--allow-cidr` /
+    /// `--outbound-localhost-only`; a pack made from a machine an older smolvm
+    /// created with `--allow-host` also holds the addresses it resolved to).
+    /// Absent means no CIDR restriction (or unrestricted when
+    /// `dns_filter_hosts` is also absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_cidrs: Option<Vec<String>>,
+
+    /// Hostnames and patterns permitted by the guest DNS filter (`--allow-host` /
+    /// `--allow-host-pattern`). Absent means no hostname filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_filter_hosts: Option<Vec<String>>,
+
+    /// Block private destinations, except these explicitly allowed CIDRs.
+    /// `Some([])` blocks all private ranges; `None` leaves the policy unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_private: Option<Vec<String>>,
+
+    /// Ordered outbound egress rules carried with the pack (`--deny-cidr` /
+    /// `--allow-udp`), deny rules first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_rules: Vec<smolvm_protocol::EgressRule>,
+
     /// Enable GPU acceleration (Vulkan via virtio-gpu).
     #[serde(default)]
     pub gpu: bool,
@@ -828,6 +986,13 @@ pub struct PackManifest {
     /// Live execution state when this artifact is a checkpoint (`.checkpoint`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<PortableCheckpointManifest>,
+
+    /// The named volumes the packed machine mounted, each a copy made when it
+    /// was packed (its `snapshot` is empty: the copy is a volume of its own).
+    /// Their data is in the volume store, not in this artifact: a machine is
+    /// made from it only on a host set to that store, and gets a clone of each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<CheckpointVolume>,
 }
 
 /// Inventory of assets included in the packed binary.
@@ -922,6 +1087,10 @@ impl PackManifest {
             mem: 256,
             image_size: 0,
             network: false,
+            block_private: None,
+            allowed_cidrs: None,
+            dns_filter_hosts: None,
+            egress_rules: Vec::new(),
             gpu: false,
             cuda: false,
             host_platform,
@@ -941,6 +1110,7 @@ impl PackManifest {
                 workspace_seed: None,
             },
             checkpoint: None,
+            volumes: Vec::new(),
         }
     }
 
@@ -960,6 +1130,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_intel_portable_contract_keeps_its_wire_name() {
+        // Checkpoints captured before the portable profile gained SHA carry
+        // this exact tag; it must keep parsing as the same contract.
+        let json = r#"{"kind":"linux-kvm-intel-portable-v1"}"#;
+        let contract: CheckpointCpuContract = serde_json::from_str(json).unwrap();
+        assert_eq!(contract, CheckpointCpuContract::LinuxKvmIntelPortableV1);
+        assert_eq!(serde_json::to_string(&contract).unwrap(), json);
+    }
+
+    #[test]
     fn test_manifest_secret_refs_roundtrip() {
         // Secret refs survive a JSON round-trip through the manifest, and are
         // omitted entirely when empty (skip_serializing_if) so existing packs
@@ -975,8 +1155,25 @@ mod tests {
             !json.contains("secret_refs"),
             "empty secret_refs must not be serialized"
         );
+        assert!(
+            !json.contains("allowed_cidrs")
+                && !json.contains("dns_filter_hosts")
+                && !json.contains("egress_rules"),
+            "absent egress fields must not be serialized"
+        );
 
         let mut m = empty;
+        m.allowed_cidrs = Some(vec!["198.51.100.10/32".to_string()]);
+        m.dns_filter_hosts = Some(vec![
+            "pypi.org".to_string(),
+            "*.files.pythonhosted.org".to_string(),
+        ]);
+        m.egress_rules = vec![smolvm_protocol::EgressRule {
+            transport: None,
+            cidr: Some("10.0.0.0/8".to_string()),
+            ports: None,
+            action: smolvm_protocol::RuleAction::Deny,
+        }];
         m.secret_refs.insert(
             "DB_PASSWORD".to_string(),
             smolvm_protocol::SecretRef {
@@ -991,6 +1188,9 @@ mod tests {
             restored.secret_refs["DB_PASSWORD"].from_env.as_deref(),
             Some("PGPASSWORD")
         );
+        assert_eq!(restored.allowed_cidrs, m.allowed_cidrs);
+        assert_eq!(restored.dns_filter_hosts, m.dns_filter_hosts);
+        assert_eq!(restored.egress_rules, m.egress_rules);
     }
 
     #[test]
@@ -1036,11 +1236,31 @@ mod tests {
     }
 
     #[test]
-    fn test_footer_reads_legacy_v2_v3() {
+    fn new_packs_require_a_policy_aware_reader() {
+        let footer = PackFooter {
+            stub_size: 0,
+            assets_offset: 0,
+            assets_size: 10,
+            manifest_offset: 10,
+            manifest_size: 20,
+            checksum: 0,
+        };
+        let bytes = footer.to_bytes();
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        assert_eq!(version, 4);
+        assert!(
+            ![1, 2, 3].contains(&version),
+            "legacy readers must refuse new packs"
+        );
+        assert!(PackFooter::from_bytes(&bytes).is_ok());
+    }
+
+    #[test]
+    fn test_footer_reads_legacy_v1_v2_v3() {
         // Packs written before FORMAT_VERSION was reset 3->1 stamp version 2 or 3
         // but share the identical byte layout, so they must still read. Regression
         // for "read footer: unsupported version: 3" on pre-reset .smolmachine files.
-        for legacy in [2u32, 3u32] {
+        for legacy in [1u32, 2u32, 3u32] {
             let footer = PackFooter {
                 stub_size: 0,
                 assets_offset: 0,

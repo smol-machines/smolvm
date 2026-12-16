@@ -10,8 +10,7 @@
 use clap::{Args, Subcommand};
 use smolvm::agent::{AgentClient, AgentManager, LaunchFeatures, VmResources};
 
-/// Default memory for packed VMs. Same as machine create — memory is elastic
-/// via virtio balloon, so the host only commits what the guest actually uses.
+/// Default guest RAM for packed VMs, in MiB.
 pub(crate) const PACK_DEFAULT_MEMORY_MIB: u32 = 8192;
 use sha2::{Digest, Sha256};
 use smolvm::config::{RecordState, SmolvmConfig};
@@ -79,6 +78,25 @@ impl PackCmd {
     }
 }
 
+/// Read the requirements of a portable source without interrupting it.
+#[derive(Args, Debug)]
+pub struct CheckpointRequirementsCmd {
+    /// Running machine whose transfer requirements should be inspected.
+    #[arg(long, value_name = "NAME")]
+    pub name: String,
+}
+
+impl CheckpointRequirementsCmd {
+    pub fn run(self) -> smolvm::Result<()> {
+        let requirements = smolvm::portable_checkpoint::capture_requirements(&self.name)?;
+        println!(
+            "{}",
+            serde_json::to_string(&requirements).map_err(std::io::Error::other)?
+        );
+        Ok(())
+    }
+}
+
 /// Persist one running machine, including RAM and execution state, as a
 /// portable `.checkpoint` file.
 #[derive(Args, Debug)]
@@ -121,9 +139,9 @@ pub struct CheckpointCmd {
     /// Directory under which large temporary checkpoint assets are staged.
     #[arg(long = "staging-dir", value_name = "DIR", conflicts_with = "store")]
     pub staging_dir: Option<PathBuf>,
-    /// Keep the machine's host directory mounts in the checkpoint. It then
-    /// restores only on a host where the same paths exist; each is attached
-    /// again at its guest path.
+    /// Keep host directory mounts in the checkpoint (their contents are not
+    /// included). Restore at the same host paths, or transfer the contents and
+    /// use `machine create --from CHECKPOINT -v NEW_HOST:GUEST[:ro|:rw]`.
     #[arg(long = "host-mounts")]
     pub host_mounts: bool,
 
@@ -444,6 +462,16 @@ pub struct PackCreateCmd {
     #[arg(long = "include-workspace", requires = "from_vm")]
     pub include_workspace: bool,
 
+    /// What to do with the named volumes the machine mounts: `copy` gives the pack a copy of each, which stays in the volume store; `none` leaves them out, and a machine made from the pack mounts what it is given then.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        value_name = "HOW",
+        requires = "from_vm"
+    )]
+    pub volumes: smolvm::pack_export::PackVolumes,
+
     /// Output file path for the packed binary
     #[arg(short = 'o', long, value_name = "PATH")]
     pub output: PathBuf,
@@ -454,7 +482,10 @@ pub struct PackCreateCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB machines from this pack may use [default: 8192,
-    /// or the Smolfile/source VM value]. Elastic: only touched memory is committed.
+    /// or the Smolfile/source VM value]. On macOS and Linux the host commits
+    /// only what the guest uses. On Windows a running machine that is not
+    /// branchable reserves the full amount against the commit limit (RAM plus
+    /// page file), and hands unused RAM back once idle.
     #[arg(long, value_name = "MiB")]
     pub mem: Option<u32>,
 
@@ -604,6 +635,83 @@ fn sweep_abandoned_staging(
     }
 }
 
+/// The path the stub is written to for `--output`. Windows runs the stub only
+/// under `.exe`, so it is appended to any other name; the sidecar follows the
+/// stub's full name. The stub is a copy of this host's smolvm, so `os` is the host's.
+pub(super) fn stub_output_path(output: PathBuf, os: Os) -> PathBuf {
+    if !os.is_windows()
+        || output
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return output;
+    }
+    let mut name = output.into_os_string();
+    name.push(".exe");
+    name.into()
+}
+
+/// Refuses an `--output` whose directory does not exist, or that names a
+/// directory rather than a file. The stub is written only after the pack VM
+/// has pulled and packed the image, and that late write would fail as an
+/// agent error naming no path.
+///
+/// `requested` is `--output` as given and `output` the path the stub is
+/// written to (on Windows with `.exe` appended): a trailing separator is
+/// looked for on the former, since appending `.exe` hides it.
+fn check_output_dir(requested: &std::path::Path, output: &std::path::Path) -> smolvm::Result<()> {
+    let trailing_separator = requested
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|b| std::path::is_separator(char::from(*b)));
+    let problem = if output.is_dir() {
+        Some("is a directory")
+    } else if trailing_separator {
+        Some("ends in a path separator")
+    } else {
+        None
+    };
+    if let Some(problem) = problem {
+        return Err(Error::config(
+            "pack create",
+            format!(
+                "--output {} {problem}; name the file to write",
+                if trailing_separator {
+                    requested
+                } else {
+                    output
+                }
+                .display()
+            ),
+        ));
+    }
+    let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let problem = match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => format!("{} is not a directory", dir.display()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            format!(
+                "directory {} does not exist; create it first or pick another path",
+                dir.display()
+            )
+        }
+        // Anything else (a directory we cannot stat) is left to the write itself.
+        Err(_) => return Ok(()),
+    };
+    Err(Error::config(
+        "pack create",
+        format!("--output {}: {problem}", output.display()),
+    ))
+}
+
 impl PackCreateCmd {
     /// Storage disk size (GiB) for the temporary pack VM.
     ///
@@ -673,14 +781,14 @@ impl PackCreateCmd {
             .staging_dir
             .clone()
             .or_else(|| std::env::var_os("SMOLVM_PACK_STAGING").map(PathBuf::from))
-            .or_else(|| dirs::cache_dir().map(|c| c.join("smolvm")))
+            .or_else(|| smolvm_paths::cache_dir().map(|c| c.join("smolvm")))
             .unwrap_or_else(std::env::temp_dir);
         std::fs::create_dir_all(&root)
             .map_err(|e| Error::agent("create staging root", e.to_string()))?;
         Ok(root)
     }
 
-    pub fn run(self) -> smolvm::Result<()> {
+    pub fn run(mut self) -> smolvm::Result<()> {
         // `--output foo.smolmachine` names the EXECUTABLE stub, so the sidecar
         // lands at `foo.smolmachine.smolmachine` — a footgun every time (QA
         // BUG-139). The extension belongs to the sidecar, which is derived
@@ -701,6 +809,9 @@ impl PackCreateCmd {
                 ),
             ));
         }
+        let requested = self.output.clone();
+        self.output = stub_output_path(self.output, Os::current());
+        check_output_dir(&requested, &self.output)?;
         if let Some(vm_name) = self.from_vm.clone() {
             if self.oci_platform.is_some() {
                 warn!("--oci-platform is ignored with --from-vm (VM snapshot is arch-fixed)");
@@ -851,6 +962,7 @@ impl PackCreateCmd {
                 shm_size: None,
                 network_name: None,
                 guest_subnet: None,
+                switch: None,
                 gpu: false,
                 nested_virt: false,
                 cuda: false,
@@ -861,9 +973,11 @@ impl PackCreateCmd {
                 disks: Vec::new(),
                 cache_disk: None,
                 disk_volumes: Vec::new(),
+                volume_mounts: Vec::new(),
                 block_private: None,
                 gpu_vram_mib: None,
                 rosetta: false,
+                no_workspace: false,
                 allowed_cidrs: None,
                 egress_rules: Vec::new(),
             },
@@ -1024,6 +1138,10 @@ impl PackCreateCmd {
         manifest.cpus = pack_config.cpus;
         manifest.mem = pack_config.mem;
         manifest.network = pack_config.net.unwrap_or(false);
+        manifest.block_private = pack_config.block_private;
+        manifest.allowed_cidrs = pack_config.allowed_cidrs;
+        manifest.dns_filter_hosts = pack_config.dns_filter_hosts;
+        manifest.egress_rules = pack_config.egress_rules;
         manifest.gpu = pack_config.gpu;
 
         // Start with OCI image config as baseline
@@ -1078,7 +1196,7 @@ impl PackCreateCmd {
         let vm = config
             .vms
             .get(&vm_name)
-            .ok_or_else(|| Error::agent("pack from VM", format!("VM '{}' not found", vm_name)))?;
+            .ok_or_else(|| Error::vm_not_found(&vm_name))?;
 
         if vm.actual_state() == RecordState::Running {
             return Err(Error::agent(
@@ -1178,10 +1296,36 @@ impl PackCreateCmd {
         smolvm::pack_export::seed_manifest_from_vm(&mut manifest, vm, &assets);
         manifest.cpus = pack_config.cpus;
         manifest.mem = pack_config.mem;
+        // The volumes the machine mounts, as it stands now that the machine
+        // is stopped: by default a copy of each, which the pack names; their
+        // data stays in the volume store.
+        #[cfg(unix)]
+        {
+            manifest.volumes = smolvm::mighty_volume::for_pack(
+                &smolvm::agent::vm_data_dir(&vm_name),
+                self.volumes,
+            )?;
+        }
         // Smolfile > source VM record > default
         if let Some(net) = pack_config.net {
             manifest.network = net;
+            if !net {
+                manifest.block_private = None;
+                manifest.allowed_cidrs = None;
+                manifest.dns_filter_hosts = None;
+                manifest.egress_rules.clear();
+            }
         }
+        let policy = smolvm::pack_export::validated_manifest_egress(&manifest)?.with_cli_overrides(
+            pack_config.allowed_cidrs,
+            pack_config.dns_filter_hosts,
+            pack_config.block_private,
+            pack_config.egress_rules,
+        );
+        manifest.allowed_cidrs = policy.allowed_cidrs;
+        manifest.dns_filter_hosts = policy.dns_filter_hosts;
+        manifest.block_private = policy.block_private;
+        manifest.egress_rules = policy.egress_rules;
         // CLI --gpu > Smolfile gpu > source VM record gpu > false
         manifest.gpu = pack_config.gpu || manifest.gpu;
 
@@ -1479,7 +1623,7 @@ impl PackCreateCmd {
             // The running executable itself
             std::env::current_exe().ok(),
             // User data dir
-            dirs::data_dir().map(|d| d.join("smolvm/smolvm-bin")),
+            smolvm_paths::data_dir().map(|d| d.join("smolvm/smolvm-bin")),
         ];
 
         for candidate in candidates.into_iter().flatten() {
@@ -1617,6 +1761,8 @@ impl PackCreateCmd {
 ///   smolvm pack prune --keep 2     # keep 2 most recent
 ///   smolvm pack prune --all        # remove everything
 ///   smolvm pack prune --dry-run    # show what would be removed
+///   smolvm pack prune --artifact deadbeef          # remove one pack's extraction
+///   smolvm pack prune --artifact ./app.smolmachine # same, named by its file
 #[derive(Args, Debug)]
 pub struct PackPruneCmd {
     /// Number of unused cached entries to keep (default: 5)
@@ -1630,10 +1776,47 @@ pub struct PackPruneCmd {
     /// Show what would be removed without actually removing
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Remove only this pack's shared extraction and COW bases (Linux), named
+    /// by its 8-digit checksum (its directory under _shared/) or its
+    /// .smolmachine file. Skipped if a machine still references it.
+    #[arg(long, value_name = "SHA8|PATH", conflicts_with_all = ["keep", "all"])]
+    pub artifact: Option<String>,
+}
+
+/// The cache key of an `--artifact` value: the 8-digit checksum itself, or the
+/// footer checksum of the `.smolmachine` file it names.
+fn artifact_checksum(artifact: &str) -> smolvm::Result<String> {
+    let is_checksum = artifact.len() == 8
+        && artifact
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if is_checksum {
+        return Ok(artifact.to_string());
+    }
+    let footer = smolvm_pack::packer::read_footer_from_sidecar(artifact).map_err(|e| {
+        Error::config(
+            format!("read --artifact '{artifact}' as a .smolmachine file"),
+            e.to_string(),
+        )
+    })?;
+    Ok(format!("{:08x}", footer.checksum))
 }
 
 impl PackPruneCmd {
     pub fn run(self) -> smolvm::Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        if self.artifact.is_some() {
+            return Err(Error::config(
+                "pack prune --artifact",
+                "shared pack extractions only exist on Linux",
+            ));
+        }
+        let only = self
+            .artifact
+            .as_deref()
+            .map(artifact_checksum)
+            .transpose()?;
         let keep = if self.all { 0 } else { self.keep };
 
         let mut total_freed: u64 = 0;
@@ -1644,10 +1827,15 @@ impl PackPruneCmd {
         // without first deleting unrelated generic pack caches.
         #[cfg(target_os = "linux")]
         {
-            let report = smolvm::artifact_cache::prune_artifact_caches(keep, self.dry_run)
-                .map_err(|error| {
-                    smolvm::Error::agent("prune shared artifact caches", error.to_string())
-                })?;
+            let report = match &only {
+                Some(checksum) => {
+                    smolvm::artifact_cache::prune_artifact_cache(checksum, self.dry_run)
+                }
+                None => smolvm::artifact_cache::prune_artifact_caches(keep, self.dry_run),
+            }
+            .map_err(|error| {
+                smolvm::Error::agent("prune shared artifact caches", error.to_string())
+            })?;
             if report.referenced_entries > 0 {
                 let noun = if report.referenced_entries == 1 {
                     "entry"
@@ -1686,8 +1874,9 @@ impl PackPruneCmd {
             }
         }
 
-        // Clean pack sidecar cache
-        if let Some(base) = dirs::cache_dir() {
+        // Clean pack sidecar cache. --artifact stops at the shared extraction: a
+        // pack's entry here also holds its daemon's disks, and packs share libs.
+        if let Some(base) = smolvm_paths::cache_dir().filter(|_| only.is_none()) {
             let pack_cache = base.join("smolvm-pack");
             let (freed, removed) = self.prune_cache_dir(&pack_cache, keep, "pack cache")?;
             total_freed += freed;
@@ -1732,7 +1921,7 @@ impl PackPruneCmd {
         }
 
         // Collect entries with modification time (skip entries we can't stat)
-        let mut entries: Vec<(std::path::PathBuf, std::time::SystemTime, u64)> = vec![];
+        let mut entries: Vec<(std::path::PathBuf, std::time::SystemTime)> = vec![];
         let read_dir = match std::fs::read_dir(base) {
             Ok(rd) => rd,
             Err(e) => {
@@ -1759,8 +1948,7 @@ impl PackPruneCmd {
             let modified = metadata
                 .modified()
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            let size = dir_size(&path);
-            entries.push((path, modified, size));
+            entries.push((path, modified));
         }
 
         // Sort by most recently modified (newest first)
@@ -1776,30 +1964,34 @@ impl PackPruneCmd {
         let mut freed: u64 = 0;
         let mut removed: usize = 0;
 
-        for (path, _, size) in to_remove {
+        for (path, _) in to_remove {
             // Skip caches that have active leases (running VMs or daemons).
             if smolvm_pack::extract::has_active_leases(path) {
                 println!("  skipping in-use cache: {} (active lease)", path.display());
                 continue;
             }
 
+            let size = dir_size(path);
             if self.dry_run {
                 println!(
                     "  would remove: {} ({})",
                     path.display(),
-                    crate::cli::format_bytes(*size)
+                    crate::cli::format_bytes(size)
                 );
             } else {
-                // Detach any mounted case-sensitive volume before removing.
-                // Safe because we verified no active leases above.
-                smolvm_pack::extract::force_detach_layers_volume(path);
-                if let Err(e) = std::fs::remove_dir_all(path) {
-                    tracing::warn!(error = %e, path = %path.display(), "failed to remove {}", label);
-                    continue;
+                // Rechecks the leases under the entry's extraction lock, so a
+                // run that started since the check above is not cut off.
+                match smolvm_pack::extract::remove_unused_cache_entry(path) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        println!("  skipping in-use cache: {} (active lease)", path.display());
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, path = %path.display(), "failed to remove {}", label);
+                        continue;
+                    }
                 }
-                // Also remove lock file if present
-                let lock = path.with_extension("lock");
-                let _ = std::fs::remove_file(&lock);
             }
             freed += size;
             removed += 1;
@@ -2334,13 +2526,11 @@ fn dir_size(path: &std::path::Path) -> u64 {
         .map(|entries| {
             entries
                 .filter_map(|e| e.ok())
-                .map(|e| {
-                    let meta = e.metadata().ok();
-                    if e.path().is_dir() {
-                        dir_size(&e.path())
-                    } else {
-                        meta.map(|m| m.len()).unwrap_or(0)
-                    }
+                .map(|e| match e.file_type() {
+                    // A link is counted as itself, never followed: one in a
+                    // pack's tree may point at its own parent, or anywhere.
+                    Ok(kind) if kind.is_dir() => dir_size(&e.path()),
+                    _ => e.metadata().map(|m| m.len()).unwrap_or(0),
                 })
                 .sum()
         })
@@ -2350,6 +2540,99 @@ fn dir_size(path: &std::path::Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn dir_size_counts_a_link_without_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/file"), vec![0u8; 100]).unwrap();
+        // a loop back to the top, and a link to a large tree elsewhere
+        std::os::unix::fs::symlink("..", dir.path().join("sub/up")).unwrap();
+        std::os::unix::fs::symlink("/usr", dir.path().join("usr")).unwrap();
+        let size = dir_size(dir.path());
+        assert!((100..1000).contains(&size), "{size}");
+    }
+
+    #[test]
+    fn a_windows_stub_is_written_under_a_name_windows_will_run() {
+        // Without `.exe` neither cmd nor PowerShell runs the stub `pack create` prints.
+        let cases = [
+            (Os::Windows, "p1", "p1.exe"),
+            (Os::Windows, "out/my-app-1.2", "out/my-app-1.2.exe"),
+            (Os::Windows, "p1.exe", "p1.exe"),
+            (Os::Windows, "P1.EXE", "P1.EXE"),
+            (Os::Linux, "p1", "p1"),
+        ];
+        for (os, given, written) in cases {
+            assert_eq!(
+                stub_output_path(PathBuf::from(given), os),
+                PathBuf::from(written),
+                "{os}: --output {given}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_output_that_names_no_file_to_write_is_refused_before_packing() {
+        // Without the check the pack VM boots, pulls and packs, and only the
+        // final write fails, as an agent error that names no path.
+        fn check(output: &std::path::Path) -> smolvm::Result<()> {
+            check_output_dir(output, output)
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+
+        let missing = temp.path().join("nodir");
+        let err = check(&missing.join("x")).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("directory {} does not exist", missing.display())),
+            "{err}"
+        );
+        let err = check(&file.join("x")).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("{} is not a directory", file.display())),
+            "{err}"
+        );
+
+        // Under a file, the parent's metadata fails with NotADirectory.
+        let err = check(&file.join("sub").join("x")).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "directory {} does not exist",
+                file.join("sub").display()
+            )),
+            "{err}"
+        );
+
+        // A trailing separator or an existing directory names no file to write.
+        let err = check(&temp.path().join("nodir/")).unwrap_err().to_string();
+        assert!(err.contains("ends in a path separator"), "{err}");
+        let err = check(temp.path()).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "--output {} is a directory",
+                temp.path().display()
+            )),
+            "{err}"
+        );
+
+        // On Windows `dist/` becomes `dist/.exe`; the separator is still seen.
+        let requested = temp.path().join("dist/");
+        let written = stub_output_path(requested.clone(), Os::Windows);
+        let err = check_output_dir(&requested, &written)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ends in a path separator"), "{err}");
+        // An existing directory without a separator writes `<dir>.exe` there.
+        let dir = temp.path().join("dist");
+        std::fs::create_dir(&dir).unwrap();
+        check_output_dir(&dir, &stub_output_path(dir.clone(), Os::Windows)).unwrap();
+
+        check(&temp.path().join("x")).unwrap();
+        check(std::path::Path::new("x")).unwrap();
+    }
 
     #[test]
     fn pack_list_formats_references_digests_and_ages() {
@@ -2373,6 +2656,41 @@ mod tests {
         assert_eq!(format_age(150), "2 minutes ago");
         assert_eq!(format_age(3600), "1 hour ago");
         assert_eq!(format_age(3 * 86_400), "3 days ago");
+    }
+
+    #[test]
+    fn prune_artifact_takes_a_checksum_or_a_smolmachine_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let sidecar = temp.path().join("app.smolmachine");
+        let footer = smolvm_pack::format::PackFooter {
+            stub_size: 0,
+            assets_offset: 0,
+            assets_size: 0,
+            manifest_offset: 0,
+            manifest_size: 0,
+            checksum: 0x0ead_beef,
+        };
+        std::fs::write(&sidecar, footer.to_bytes()).unwrap();
+
+        assert_eq!(artifact_checksum("cafebabe").unwrap(), "cafebabe");
+        assert_eq!(
+            artifact_checksum(sidecar.to_str().unwrap()).unwrap(),
+            "0eadbeef"
+        );
+        for rejected in ["cafe", "cafebabe0", "CAFEBABE", "../cafebabe"] {
+            assert!(artifact_checksum(rejected).is_err(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn prune_artifact_excludes_keep_and_all() {
+        use clap::Args as _;
+        let parse = |args: &[&str]| {
+            PackPruneCmd::augment_args(clap::Command::new("prune")).try_get_matches_from(args)
+        };
+        assert!(parse(&["prune", "--artifact", "cafebabe", "--dry-run"]).is_ok());
+        assert!(parse(&["prune", "--artifact", "cafebabe", "--all"]).is_err());
+        assert!(parse(&["prune", "--artifact", "cafebabe", "--keep", "1"]).is_err());
     }
 
     /// Verify that dladdr-based libkrun discovery finds the loaded library.
@@ -2506,6 +2824,7 @@ mod tests {
             from_vm: None,
             rebase_from_image: false,
             include_workspace: false,
+            volumes: Default::default(),
             output: PathBuf::from("test-output"),
             cpus: Some(2),
             mem: Some(1024),
@@ -2573,6 +2892,9 @@ mod staging_tests {
     // removes it, but never one a running pack still holds, nor anything else.
     #[test]
     fn only_abandoned_staging_directories_are_swept() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let held = create_staging(root.path()).unwrap();
         let abandoned = root.path().join("pack-staging-abandoned");

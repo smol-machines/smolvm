@@ -25,7 +25,7 @@ use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod compact;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use compact::{flatten_standalone, flatten_to_raw};
+pub(crate) use compact::{copy_onto, flatten_standalone, flatten_to_raw};
 
 /// Bound how many generations of ancestors a branch may have. Disk chains no
 /// longer grow with lineage (compaction keeps them under
@@ -34,17 +34,109 @@ pub(crate) use compact::{flatten_standalone, flatten_to_raw};
 /// all stay cheap at this depth.
 const MAX_FORK_LINEAGE_DEPTH: usize = 256;
 
+#[cfg(unix)]
+mod inherited_lock;
+
 type ForkDisk = (&'static str, PathBuf, crate::data::disk::DiskFormat);
 
+/// Set the modes of a snapshot or disk-generation index `root` (`<machine>/s`
+/// or `<machine>/d`, held open) and of its generation `generation`.
+///
+/// The machine's directory belongs to its VMM's uid, which could swap either
+/// for a link to a host directory: both modes are set by descriptor, on the
+/// directories reached without following a link ([`crate::nofollow::PinnedDir`]).
 #[cfg(target_os = "linux")]
-fn prepare_isolated_snapshot_permissions(root: &Path, snapshot: &Path) -> std::io::Result<()> {
+fn prepare_isolated_snapshot_permissions(
+    root: &crate::nofollow::PinnedDir,
+    generation: &str,
+) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     // The service owns the index directory; the VMM owns only its generation.
     // Explicit modes avoid a restrictive service umask blocking the VMM's path
     // traversal, without exposing other generations' names or contents.
-    std::fs::set_permissions(snapshot, std::fs::Permissions::from_mode(0o700))?;
-    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o711))
+    root.set_mode(generation, 0o700)?;
+    root.open()?
+        .set_permissions(std::fs::Permissions::from_mode(0o711))
 }
+
+/// Hold `name`, a directory directly in the machine directory `machine` (its
+/// trusted path), without following a link at it; with `create`, root makes
+/// it first when missing (left root's, as an index of generations is).
+fn pin_machine_subdir(
+    machine: &Path,
+    name: &str,
+    create: bool,
+) -> std::io::Result<crate::nofollow::PinnedDir> {
+    match crate::nofollow::pin_dir(machine, &[name], false) {
+        Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::create_dir(machine.join(name)) {
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(error)
+                }
+                _ => {}
+            }
+            crate::nofollow::pin_dir(machine, &[name], false)
+        }
+        pinned => pinned,
+    }
+}
+
+/// Remove a snapshot or disk generation `<machine>/<root>/<id>` (a path as
+/// smolvm names it, never a held one) with everything in it, no link on the
+/// way or inside followed: a machine's `s` swapped for a link to another
+/// machine's must not get that one's generations removed. Missing is fine.
+fn remove_snapshot_tree(dir: &Path) -> std::io::Result<()> {
+    match snapshot_parts(dir) {
+        Some((machine, root, id)) => crate::nofollow::remove_tree(machine, &[root, id]),
+        None => match std::fs::remove_dir_all(dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Whether `<snapshot>/<name>` is a regular file, reached without following
+/// a link on the way ([`snapshot_parts`]).
+fn snapshot_has(snapshot: &Path, name: &str) -> bool {
+    match snapshot_parts(snapshot) {
+        Some((machine, root, id)) => crate::nofollow::is_file(machine, &[root, id, name]),
+        None => crate::nofollow::is_file(snapshot, &[name]),
+    }
+}
+
+/// Read `<snapshot>/<name>`, at most `max` bytes, as [`crate::nofollow::read`]
+/// does from the machine's directory down.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_snapshot_file(snapshot: &Path, name: &str, max: u64) -> std::io::Result<Vec<u8>> {
+    match snapshot_parts(snapshot) {
+        Some((machine, root, id)) => crate::nofollow::read(machine, &[root, id, name], max),
+        None => crate::nofollow::read(snapshot, &[name], max),
+    }
+}
+
+/// The generation directories in a snapshot index `<machine>/s` (as paths
+/// smolvm names), listed without following a link at the index or at an
+/// entry: an entry that is a link or a file is left out.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn list_snapshot_dirs(snapshot_root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let pinned = match (
+        snapshot_root.parent(),
+        snapshot_root.file_name().and_then(|name| name.to_str()),
+    ) {
+        (Some(machine), Some(root)) => crate::nofollow::pin_dir(machine, &[root], false)?,
+        _ => crate::nofollow::pin_dir(snapshot_root, &[], false)?,
+    };
+    Ok(pinned
+        .list()?
+        .into_iter()
+        .filter(|name| pinned.is_dir(name))
+        .map(|name| snapshot_root.join(name))
+        .collect())
+}
+
+/// Largest generation disk manifest read: three short lines.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_GENERATION_MANIFEST_BYTES: u64 = 64 * 1024;
 
 /// Cross-process guard for one source machine's fork or checkpoint transaction.
 ///
@@ -62,12 +154,20 @@ impl ForkSourceLock {
             std::fs::create_dir_all(parent)
                 .map_err(|error| Error::agent("fork source lock", error.to_string()))?;
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|error| Error::agent("fork source lock", error.to_string()))?;
+        #[cfg(unix)]
+        let inherited = inherited_lock::take_matching(path)
+            .map_err(|error| Error::agent("inherited operation lock", error.to_string()))?;
+        #[cfg(not(unix))]
+        let inherited: Option<File> = None;
+        let file = match inherited {
+            Some(file) => file,
+            None => std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|error| Error::agent("fork source lock", error.to_string()))?,
+        };
         lock_file_exclusive(&file)
             .map_err(|error| Error::agent("fork source lock", error.to_string()))?;
         Ok(Self { _file: file })
@@ -78,12 +178,20 @@ impl ForkSourceLock {
             std::fs::create_dir_all(parent)
                 .map_err(|error| Error::agent("fork source lock", error.to_string()))?;
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|error| Error::agent("fork source lock", error.to_string()))?;
+        #[cfg(unix)]
+        let inherited = inherited_lock::take_matching(path)
+            .map_err(|error| Error::agent("inherited operation lock", error.to_string()))?;
+        #[cfg(not(unix))]
+        let inherited: Option<File> = None;
+        let file = match inherited {
+            Some(file) => file,
+            None => std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|error| Error::agent("fork source lock", error.to_string()))?,
+        };
         match try_lock_file_exclusive(&file) {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
@@ -106,14 +214,29 @@ pub fn lock_fork_source(source: &str) -> Result<ForkSourceLock> {
 pub(crate) fn lock_saved_execution(source: &str) -> Result<ForkSourceLock> {
     validate_vm_name(source, "saved execution")
         .map_err(|error| Error::config("saved execution", error))?;
-    ForkSourceLock::acquire_at(
-        &fork_source_lock_path(source).with_extension("pause-operation.lock"),
-    )
+    ForkSourceLock::acquire_at(&saved_execution_lock_path(source))
 }
 
 pub(crate) fn try_lock_fork_source(source: &str) -> Result<Option<ForkSourceLock>> {
     validate_vm_name(source, "fork source").map_err(|error| Error::config("fork source", error))?;
     ForkSourceLock::try_acquire_at(&fork_source_lock_path(source))
+}
+
+#[cfg(unix)]
+pub(crate) fn try_lock_saved_execution(source: &str) -> Result<Option<ForkSourceLock>> {
+    validate_vm_name(source, "saved execution")
+        .map_err(|error| Error::config("saved execution", error))?;
+    ForkSourceLock::try_acquire_at(&saved_execution_lock_path(source))
+}
+
+/// Preserve the same locked file descriptions through an owned startup child.
+/// The caller must keep both guards alive through spawn and cleanup.
+#[cfg(unix)]
+pub(crate) fn inherit_operation_locks(
+    command: &mut std::process::Command,
+    locks: &[&ForkSourceLock],
+) -> std::io::Result<()> {
+    inherited_lock::configure(command, locks.iter().map(|lock| &lock._file))
 }
 
 fn fork_source_lock_path(source: &str) -> PathBuf {
@@ -122,6 +245,12 @@ fn fork_source_lock_path(source: &str) -> PathBuf {
         .parent()
         .expect("a VM data directory always has a parent")
         .join(format!(".{source}.fork-operation.lock"))
+}
+
+/// The pause/resume lock of [`lock_saved_execution`]: a sibling of the
+/// machine's fork-source lock, for the same reason.
+fn saved_execution_lock_path(source: &str) -> PathBuf {
+    fork_source_lock_path(source).with_extension("pause-operation.lock")
 }
 
 #[cfg(unix)]
@@ -230,17 +359,19 @@ fn try_lock_file_exclusive(file: &File) -> std::io::Result<()> {
     }
 }
 
-/// The machine name a fork-source lock file belongs to, or `None` when the path
-/// is not one. The inverse of the name [`fork_source_lock_path`] builds.
+/// The machine name a fork-source or pause-operation lock file belongs to, or
+/// `None` when the path is neither. The inverse of the names
+/// [`fork_source_lock_path`] and [`saved_execution_lock_path`] build.
 fn fork_source_lock_owner(path: &Path) -> Option<String> {
-    let file_name = path.file_name()?.to_str()?;
+    let file_name = path.file_name()?.to_str()?.strip_prefix('.')?;
     let source = file_name
-        .strip_prefix('.')?
-        .strip_suffix(".fork-operation.lock")?;
+        .strip_suffix(".fork-operation.pause-operation.lock")
+        .or_else(|| file_name.strip_suffix(".fork-operation.lock"))?;
     (!source.is_empty()).then(|| source.to_string())
 }
 
-/// Remove fork-source lock files whose machine no longer exists.
+/// Remove fork-source and pause-operation lock files whose machine no longer
+/// exists.
 ///
 /// [`fork_source_lock_path`] deliberately puts the lock file *beside* the
 /// machine's data directory rather than inside it, so deleting a machine cannot
@@ -251,8 +382,9 @@ fn fork_source_lock_owner(path: &Path) -> Option<String> {
 ///
 /// Sweeping is safe here only because both conditions must hold: the machine's
 /// data directory is gone, *and* the lock can be taken without blocking, which
-/// no in-flight fork or checkpoint would permit. A file failing either check is
-/// left for a later sweep rather than raced against.
+/// no in-flight fork, checkpoint, pause, resume or saved-execution download
+/// would permit. A file failing either check is left for a later sweep rather
+/// than raced against.
 ///
 /// Best-effort by design, like [`crate::agent::prune_orphaned_ready_markers`]:
 /// a lock this process cannot open or unlink is simply left in place.
@@ -276,8 +408,10 @@ fn prune_orphaned_fork_source_locks_in(vms_dir: &Path) {
             }
             continue;
         }
-        // So are the layers its pause pinned.
-        if let Some(dir) = crate::portable_checkpoint::paused_layers_owner(&path) {
+        // So are the layers its pause pinned, and the resume inputs it kept.
+        if let Some(dir) = crate::portable_checkpoint::paused_layers_owner(&path)
+            .or_else(|| crate::portable_checkpoint::paused_resume_owner(&path))
+        {
             if !vms_dir.join(dir).is_dir() {
                 let _ = std::fs::remove_dir_all(&path);
             }
@@ -337,64 +471,156 @@ pub fn control_socket_cmd_with_timeout(
     cmd: &str,
     timeout: std::time::Duration,
 ) -> Result<String> {
-    #[cfg(not(target_os = "windows"))]
-    use crate::platform::uds::UdsStream;
-    use std::io::{Read, Write};
+    use std::io::Write;
 
+    let started = std::time::Instant::now();
+    let timed_out = || {
+        Error::agent(
+            "read control socket",
+            format!(
+                "no reply to {} within {} s",
+                verb_of(cmd),
+                timeout.as_secs()
+            ),
+        )
+    };
+    let remaining = || {
+        timeout
+            .checked_sub(started.elapsed())
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(timed_out)
+    };
     #[cfg(target_os = "windows")]
     let mut stream = {
-        // libkrun's Windows control listener uses loopback TCP and writes its
-        // assigned port to this path; it is not an AF_UNIX socket.
+        // libkrun's Windows control listener uses loopback TCP.
         let port = std::fs::read_to_string(sock)
             .map_err(|e| Error::agent("read control port", e.to_string()))?
             .trim()
             .parse::<u16>()
             .map_err(|e| Error::agent("parse control port", e.to_string()))?;
-        std::net::TcpStream::connect(("127.0.0.1", port))
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            remaining()?,
+        )
+        .map_err(|e| Error::agent("connect control socket", e.to_string()))?
+    };
+    // The control socket is in the machine's directory, which the machine's
+    // own user controls under per-VM uid isolation: a link there to another
+    // machine's control socket would send it this machine's FORK, ROLLBACK or
+    // SHARE commands. It is connected only as the directory's own socket,
+    // served by the machine's own process ([`crate::agent::connect_socket_in`]).
+    #[cfg(not(target_os = "windows"))]
+    let mut stream = {
+        let (dir, name) = match (sock.parent(), sock.file_name().and_then(|n| n.to_str())) {
+            (Some(dir), Some(name)) => (dir, name),
+            _ => {
+                return Err(Error::agent(
+                    "connect control socket",
+                    format!("{} names no socket in a directory", sock.display()),
+                ))
+            }
+        };
+        crate::agent::connect_socket_in(dir, name, remaining()?)
             .map_err(|e| Error::agent("connect control socket", e.to_string()))?
     };
-    #[cfg(not(target_os = "windows"))]
-    let mut stream = UdsStream::connect(sock)
-        .map_err(|e| Error::agent("connect control socket", e.to_string()))?;
-    stream.set_read_timeout(Some(timeout)).ok();
+    stream
+        .set_write_timeout(Some(remaining()?))
+        .map_err(|e| Error::agent("write control socket", e.to_string()))?;
     stream
         .write_all(format!("{cmd}\n").as_bytes())
         .map_err(|e| Error::agent("write control socket", e.to_string()))?;
-    let mut reply = String::new();
-    let mut byte = [0u8; 1];
+    // SHARE_LIST includes UTF-8 host paths. Turning each byte into a char
+    // corrupts those paths; decode only after the complete frame is received.
+    // The largest supported inventory (64 paths) fits well below this cap.
+    const MAX_REPLY: usize = 1024 * 1024;
+    let mut reply = Vec::new();
+    let mut buffer = [0; 8192];
     loop {
-        match stream.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
-                }
-                reply.push(byte[0] as char);
+        match read_control_chunk(&mut stream, &mut buffer, remaining()?) {
+            Ok(0) => {
+                return Err(Error::agent(
+                    "read control socket",
+                    "incomplete control reply",
+                ))
             }
-            // A signal landed during the read (SIGCHLD from a VMM child, say): the
-            // read did nothing, so do it again. `write_all` retries this itself;
-            // a byte-wise `read` does not.
+            Ok(read) => {
+                let end = buffer[..read].iter().position(|byte| *byte == b'\n');
+                let size = end.unwrap_or(read);
+                if size > MAX_REPLY - reply.len() {
+                    return Err(Error::agent(
+                        "read control socket",
+                        "control reply exceeds byte limit",
+                    ));
+                }
+                reply.extend_from_slice(&buffer[..size]);
+                if end.is_some() {
+                    return String::from_utf8(reply).map_err(|_| {
+                        Error::agent("read control socket", "control reply is not UTF-8")
+                    });
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            // A read timeout surfaces as EAGAIN, which says nothing about why.
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                return Err(Error::agent(
-                    "read control socket",
-                    format!(
-                        "no reply to {} within {} s",
-                        verb_of(cmd),
-                        timeout.as_secs()
-                    ),
-                ));
+                return Err(timed_out())
             }
             Err(e) => return Err(Error::agent("read control socket", e.to_string())),
         }
     }
-    Ok(reply)
+}
+
+#[cfg(target_os = "windows")]
+type ControlStream = std::net::TcpStream;
+#[cfg(not(target_os = "windows"))]
+type ControlStream = crate::platform::uds::UdsStream;
+
+fn read_control_chunk(
+    stream: &mut ControlStream,
+    buffer: &mut [u8],
+    timeout: Duration,
+) -> std::io::Result<usize> {
+    use std::io::Read;
+    if timeout.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    // socket2 truncates Unix timeouts to microseconds; a positive remainder
+    // smaller than one microsecond must not become zero (an unlimited wait).
+    let socket_timeout = timeout.max(Duration::from_micros(1));
+    let configured = stream.set_read_timeout(Some(socket_timeout));
+    #[cfg(not(target_os = "macos"))]
+    configured?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = configured {
+        // Darwin rejects SO_RCVTIMEO after a Unix peer closes, including when
+        // its complete reply is already buffered. Drain only immediately
+        // available bytes; never turn a failed timeout into an unbounded read.
+        if error.raw_os_error() == Some(libc::EINVAL) {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the live stream owns the descriptor and buffer is writable
+            // for its length. MSG_DONTWAIT cannot block on a still-open peer.
+            let read = unsafe {
+                libc::recv(
+                    stream.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if read >= 0 {
+                return Ok(read as usize);
+            }
+            let read_error = std::io::Error::last_os_error();
+            if read_error.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(read_error);
+            }
+        }
+        return Err(error);
+    }
+    stream.read(buffer)
 }
 
 /// The command word of a control command, without its arguments (paths).
@@ -653,15 +879,136 @@ fn branch_admission_value(name: &str, default: u64) -> Result<u64> {
 }
 
 /// What a branch must leave free on the host: a reserve kept for the host and
-/// the boot overhead charged per child. Shared by the fork-time check and
-/// `GET /capacity`, so a control plane that pre-checks a fan-out uses the same
-/// numbers this node will enforce.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// what each child is charged (a fixed boot overhead plus a share of its guest
+/// RAM). Shared by the fork-time check and `GET /capacity`, so a control plane
+/// that pre-checks a fan-out uses the same numbers this node will enforce.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BranchAdmissionParams {
     /// Host memory a branch must leave free (MiB).
     pub reserve_mib: u64,
     /// Boot overhead charged per child (MiB).
     pub child_overhead_mib: u64,
+    /// Share of a child's guest RAM (0..=1) charged per child on top of
+    /// `child_overhead_mib`, for the private pages it dirties after the fork.
+    pub child_growth_fraction: f64,
+}
+
+/// Default [`BranchAdmissionParams::child_growth_fraction`]. A child starts
+/// sharing all of its source's RAM, but test-run children dirty a private set
+/// over minutes; on 2026-11-09 thousands of 16-32 GiB children admitted at
+/// 64 MiB each grew three 755-1511 GiB workers into a global OOM. A quarter of
+/// the guest is what a busy child plausibly makes private while keeping
+/// copy-on-write density at 4x the guest-RAM sum. Only a default on large
+/// serve hosts (see [`branch_admission_defaults`]).
+const DEFAULT_BRANCH_CHILD_GROWTH_FRACTION: f64 = 0.25;
+
+/// Hosts at least this large (MiB) get the host-derived branch reserve and the
+/// per-child growth charge by default when they run `smolvm serve`. Laptops,
+/// dev boxes and CI runners keep the old 5%/4 GiB reserve and 64 MiB per child:
+/// they branch a handful of children and a 2 GiB-per-child charge would refuse
+/// fan-outs that fit there fine.
+const LARGE_SERVE_HOST_MIN_MIB: u64 = 128 * 1024;
+
+/// Set once by `smolvm serve` at startup: this process is a node that admits
+/// branches for a control plane, not a local CLI invocation.
+static SERVE_BRANCH_ADMISSION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Mark this process as `smolvm serve`, so a large host uses the stricter
+/// branch admission defaults.
+pub fn enable_serve_branch_admission() {
+    SERVE_BRANCH_ADMISSION.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The default `(reserve_mib, child_growth_fraction)` for a host with
+/// `total_mib` of memory that keeps `host_reserved_mib` out of reach of VMs.
+/// Only `smolvm serve` on a host of at least [`LARGE_SERVE_HOST_MIN_MIB`]
+/// raises the reserve to the host reserve and charges child growth; everywhere
+/// else the old defaults hold. Explicit env vars override both either way.
+fn branch_admission_defaults(
+    total_mib: u64,
+    under_serve: bool,
+    host_reserved_mib: u64,
+) -> (u64, f64) {
+    if under_serve && total_mib >= LARGE_SERVE_HOST_MIN_MIB {
+        (
+            default_branch_reserve_mib(total_mib, host_reserved_mib),
+            DEFAULT_BRANCH_CHILD_GROWTH_FRACTION,
+        )
+    } else {
+        (default_branch_reserve_mib(total_mib, 0), 0.0)
+    }
+}
+
+/// `SMOLVM_BRANCH_CHILD_GROWTH_FRACTION`, clamped to `0..=1`, or `default`
+/// when unset.
+fn branch_child_growth_fraction(configured: Option<&str>, default: f64) -> Result<f64> {
+    let Some(value) = configured else {
+        return Ok(default);
+    };
+    match value.trim().parse::<f64>() {
+        Ok(fraction) if !fraction.is_nan() => Ok(fraction.clamp(0.0, 1.0)),
+        _ => Err(Error::config(
+            "fork memory admission",
+            "SMOLVM_BRANCH_CHILD_GROWTH_FRACTION must be a number from 0 to 1",
+        )),
+    }
+}
+
+/// What admission charges one child (MiB): the fixed boot overhead plus
+/// `growth_fraction` of its guest RAM, rounded up.
+fn branch_child_charge_mib(child_overhead_mib: u64, growth_fraction: f64, guest_mib: u64) -> u64 {
+    let growth_mib = (guest_mib as f64 * growth_fraction).ceil() as u64;
+    child_overhead_mib.saturating_add(growth_mib)
+}
+
+/// Growth admission already promised to running branch children and not yet
+/// taken (MiB): for each, its charge less the private memory it holds now.
+/// Host free memory counts only what children have written so far, so a
+/// burst of batches admitted a minute apart each saw the same free memory and
+/// together promised far more than the host had (2026-11-15: 244 children of
+/// 16 GiB, 976 GiB of promised growth, on a host with 722 GiB free).
+/// Each child is `(guest_mib, private_mib)`.
+pub(crate) fn branch_growth_owed_mib(
+    children: impl IntoIterator<Item = (u64, u64)>,
+    child_overhead_mib: u64,
+    growth_fraction: f64,
+) -> u64 {
+    children
+        .into_iter()
+        .map(|(guest_mib, private_mib)| {
+            branch_child_charge_mib(child_overhead_mib, growth_fraction, guest_mib)
+                .saturating_sub(private_mib)
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+/// The running branch children among `records`, as `(guest_mib, private_mib)`
+/// for [`branch_growth_owed_mib`]. Private memory is the VMM's anonymous
+/// resident memory from `/proc/<pid>/status`, which costs microseconds per
+/// VMM, unlike `smaps_rollup`.
+pub(crate) fn running_branch_children<'a>(
+    records: impl IntoIterator<Item = &'a VmRecord>,
+) -> Vec<(u64, u64)> {
+    const MIB: u64 = 1024 * 1024;
+    records
+        .into_iter()
+        .filter(|r| {
+            r.golden.is_some()
+                && !r.forkable
+                && r.state == crate::config::RecordState::Running
+                && r.is_process_alive()
+        })
+        .map(|r| {
+            let private_mib = r
+                .pid
+                .and_then(crate::process::process_memory_counters)
+                .and_then(|stats| stats.anon_bytes)
+                .map(|bytes| bytes / MIB)
+                .unwrap_or(0);
+            (u64::from(r.mem), private_mib)
+        })
+        .collect()
 }
 
 /// The branch admission parameters for a host with `total_mib` of effective
@@ -671,61 +1018,149 @@ pub fn branch_admission_params(total_mib: u64) -> Result<Option<BranchAdmissionP
     if std::env::var("SMOLVM_BRANCH_MEMORY_ADMISSION").as_deref() == Ok("0") {
         return Ok(None);
     }
-    let reserve_mib = branch_admission_value(
-        "SMOLVM_HOST_MEMORY_RESERVE_MIB",
-        default_branch_reserve_mib(total_mib),
-    )?;
+    let (default_reserve_mib, default_growth_fraction) = branch_admission_defaults(
+        total_mib,
+        SERVE_BRANCH_ADMISSION.load(std::sync::atomic::Ordering::Relaxed),
+        crate::systemd_scope::configured_host_reserved_memory_mib(total_mib),
+    );
+    let reserve_mib =
+        branch_admission_value("SMOLVM_HOST_MEMORY_RESERVE_MIB", default_reserve_mib)?;
     // H100 and ordinary Linux QA put a booted, idle VMM at roughly 39–42 MiB.
     // Reserve 64 MiB to include thread stacks and transient launch state.
     let child_overhead_mib = branch_admission_value("SMOLVM_BRANCH_ADMISSION_MIB_PER_CHILD", 64)?;
+    let child_growth_fraction = branch_child_growth_fraction(
+        std::env::var("SMOLVM_BRANCH_CHILD_GROWTH_FRACTION")
+            .ok()
+            .as_deref(),
+        default_growth_fraction,
+    )?;
     Ok(Some(BranchAdmissionParams {
         reserve_mib,
         child_overhead_mib,
+        child_growth_fraction,
     }))
 }
 
-/// 5% of the host, at least 512 MiB and at most 4 GiB, never more than half.
-fn default_branch_reserve_mib(total_mib: u64) -> u64 {
-    (total_mib / 20).clamp(512, 4096).min(total_mib / 2)
+/// 5% of the host, at least 512 MiB and at most 4 GiB, never more than half;
+/// raised to `host_reserved_mib`, the memory the host keeps out of reach of
+/// VMs (see [`crate::systemd_scope::host_reserved_memory_mib`]). A fixed 4 GiB
+/// let a 755 GiB host admit branches down to its last 4 GiB, which its own
+/// services and the children's later growth could not live with.
+fn default_branch_reserve_mib(total_mib: u64, host_reserved_mib: u64) -> u64 {
+    (total_mib / 20)
+        .clamp(512, 4096)
+        .min(total_mib / 2)
+        .max(host_reserved_mib)
+}
+
+/// The memory a branch may count on (MiB): the host's available memory, or
+/// the VM slice's room with the reserve added back when that is less (the cap
+/// already leaves the reserve out), less the growth promised to running
+/// children and the tmpfs that captures in flight have claimed but may not
+/// have written yet. A capture's RAM image on tmpfs is charged to the slice:
+/// on 2026-12-03 four captures of 32 GiB branches each wrote 35 GB to tmpfs
+/// after their branches were admitted against the same free memory, and the
+/// slice hit its cap.
+fn branch_available_mib(
+    host_mib: u64,
+    slice_free_mib: Option<u64>,
+    reserve_mib: u64,
+    owed_mib: u64,
+    capture_tmpfs_mib: u64,
+) -> u64 {
+    slice_free_mib
+        .map(|slice| host_mib.min(slice.saturating_add(reserve_mib)))
+        .unwrap_or(host_mib)
+        .saturating_sub(owed_mib)
+        .saturating_sub(capture_tmpfs_mib)
 }
 
 fn branch_admission_required_mib(
     children: usize,
-    child_overhead_mib: u64,
+    per_child_mib: u64,
     reserve_mib: u64,
     materialized_generation_mib: u64,
 ) -> Option<u64> {
     u64::try_from(children)
         .ok()?
-        .checked_mul(child_overhead_mib)?
+        .checked_mul(per_child_mib)?
         .checked_add(reserve_mib)?
         .checked_add(materialized_generation_mib)
 }
 
+/// What the VM slice can still take before it hits `memory.max`, in bytes:
+/// the cap less what the slice holds that reclaim cannot give back (its
+/// charge less its reclaimable page cache, `file` without `shmem`). `None`
+/// when the slice has no finite cap or its files do not parse.
+pub(crate) fn slice_free_bytes(max: &str, current: &str, stat: &str) -> Option<u64> {
+    let max = crate::api::memory_pressure::parse_memory_max(max)?;
+    let current: u64 = current.trim().parse().ok()?;
+    let field = |name: &str| {
+        stat.lines().find_map(|l| {
+            let (k, v) = l.split_once(' ')?;
+            (k == name).then(|| v.trim().parse::<u64>().ok())?
+        })
+    };
+    let reclaimable = field("file")?.saturating_sub(field("shmem").unwrap_or(0));
+    Some(max.saturating_sub(current.saturating_sub(reclaimable)))
+}
+
+/// [`slice_free_bytes`] for the running VM slice; `None` without one (macOS,
+/// a host whose VMs run outside the slice, a slice not created yet).
+pub(crate) fn vm_slice_free_bytes() -> Option<u64> {
+    let dir = std::path::Path::new("/sys/fs/cgroup").join(crate::systemd_scope::VM_SLICE);
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).ok();
+    slice_free_bytes(
+        &read("memory.max")?,
+        &read("memory.current")?,
+        &read("memory.stat")?,
+    )
+}
+
 /// Refuse a fan-out before capture if it would consume the host/cgroup's safe
-/// boot headroom. This intentionally reserves only measured VMM boot overhead
-/// plus what a fresh shared generation copies—the source's private pages since
-/// its last capture, not its whole RAM and not every child's configured guest
-/// ceiling, which would erase COW density. Managed per-VM cgroups remain the
-/// hard bound for later workload writes where the service enables them.
+/// headroom. Each child is charged its VMM boot overhead plus a share of its
+/// guest RAM for the private pages it will dirty (not its whole configured
+/// guest, which would erase COW density), on top of what a fresh shared
+/// generation copies—the source's private pages since its last capture. The
+/// growth already promised to running children (`owed_children`, see
+/// [`branch_growth_owed_mib`]) is held back from the free memory first. The
+/// VM slice's memory cap and the memory pressure guard bound what children
+/// write beyond that.
 fn admit_branch_memory(
     record: &VmRecord,
     children: usize,
     materializes_shared_generation: bool,
+    owed_children: &[(u64, u64)],
 ) -> Result<()> {
     let Some(memory) = crate::process::host_memory_stats() else {
         return Ok(());
     };
     const MIB: u64 = 1024 * 1024;
     let total_mib = memory.total_bytes / MIB;
-    let available_mib = memory.available_bytes / MIB;
     let Some(BranchAdmissionParams {
         reserve_mib,
         child_overhead_mib,
+        child_growth_fraction,
     }) = branch_admission_params(total_mib)?
     else {
         return Ok(());
     };
+    let owed_mib = branch_growth_owed_mib(
+        owed_children.iter().copied(),
+        child_overhead_mib,
+        child_growth_fraction,
+    );
+    // The VMs run in the slice, so the slice's cap is where they are killed:
+    // 2026-11-17 x86-metal-worker-0 OOM-killed 27 VMs at its 710 GiB
+    // `memory.max` while host memory was free. The cap already leaves the host
+    // reserve out, so the slice's room counts with the reserve added back.
+    let available_mib = branch_available_mib(
+        memory.available_bytes / MIB,
+        vm_slice_free_bytes().map(|b| b / MIB),
+        reserve_mib,
+        owed_mib,
+        crate::portable_checkpoint::capture_tmpfs_reserved_bytes() / MIB,
+    );
     let materialized_generation_mib = if materializes_shared_generation {
         record
             .pid
@@ -737,16 +1172,22 @@ fn admit_branch_memory(
     } else {
         0
     };
+    // Children inherit the source's guest RAM size.
+    let per_child_mib = branch_child_charge_mib(
+        child_overhead_mib,
+        child_growth_fraction,
+        u64::from(record.mem),
+    );
     let required_mib = branch_admission_required_mib(
         children,
-        child_overhead_mib,
+        per_child_mib,
         reserve_mib,
         materialized_generation_mib,
     )
     .ok_or_else(|| Error::agent("fork memory admission", "memory estimate overflow"))?;
     if available_mib < required_mib {
         return Err(Error::vm_creation(format!(
-            "branch needs at least {required_mib} MiB of effective host headroom for {children} children, but only {available_mib} MiB is available; reduce the batch, free memory, or tune SMOLVM_HOST_MEMORY_RESERVE_MIB/SMOLVM_BRANCH_ADMISSION_MIB_PER_CHILD"
+            "branch needs at least {required_mib} MiB of effective host headroom for {children} children, but only {available_mib} MiB is available after {owed_mib} MiB promised to running branch children; reduce the batch, free memory, or tune SMOLVM_HOST_MEMORY_RESERVE_MIB/SMOLVM_BRANCH_ADMISSION_MIB_PER_CHILD/SMOLVM_BRANCH_CHILD_GROWTH_FRACTION"
         )));
     }
     tracing::debug!(
@@ -755,14 +1196,17 @@ fn admit_branch_memory(
         required_mib,
         reserve_mib,
         child_overhead_mib,
+        child_growth_fraction,
+        per_child_mib,
         materialized_generation_mib,
+        owed_mib,
         "branch memory admission passed"
     );
     Ok(())
 }
 
 pub(crate) fn retained_snapshot_source_continues(snapshot: &RetainedForkSnapshot) -> bool {
-    snapshot.path.join("source-continues-v1").is_file()
+    snapshot_has(&snapshot.path, "source-continues-v1")
 }
 
 pub(super) fn restart_blocking_dependent_clones_in(
@@ -779,10 +1223,7 @@ pub(super) fn restart_blocking_dependent_clones_in(
             }
             let safe_live_generation =
                 record.fork_generation.as_deref().is_some_and(|generation| {
-                    snapshot_root
-                        .join(generation)
-                        .join("source-continues-v1")
-                        .is_file()
+                    snapshot_has(&snapshot_root.join(generation), "source-continues-v1")
                 });
             (!safe_live_generation).then_some(name)
         })
@@ -832,7 +1273,7 @@ pub(super) fn stop_blocking_dependent_clones_in(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn fork_continue_snapshot(snapshot_dir: &Path) -> bool {
-    snapshot_dir.join("generation-disks.tsv").is_file()
+    snapshot_has(snapshot_dir, "generation-disks.tsv")
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -840,50 +1281,71 @@ fn fork_continue_snapshot(_snapshot_dir: &Path) -> bool {
     false
 }
 
+/// Publish `contents` at `path`, a file in a snapshot generation
+/// `<machine>/s/<id>`, whole and once (an existing file fails it).
+///
+/// The generation belongs to the machine's VMM uid, which could swap the
+/// generation or its index for a link: the generation is held open without
+/// following one ([`crate::nofollow::pin_dir`]), the partial file is created
+/// in it no-follow and handed to the generation's owner by descriptor, and
+/// published by a hard link inside that same directory.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn atomic_write_snapshot_file(path: &Path, contents: &[u8]) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
     let parent = path
         .parent()
         .ok_or_else(|| Error::agent("publish snapshot metadata", "metadata path has no parent"))?;
-    let partial = path.with_extension(format!(
-        "{}.partial",
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("tmp")
-    ));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::agent("publish snapshot metadata", "metadata path has no name"))?;
+    let directory = match snapshot_parts(parent) {
+        Some((machine, root, id)) => crate::nofollow::pin_dir(machine, &[root, id], false),
+        None => crate::nofollow::pin_dir(parent, &[], false),
+    }
+    .map_err(|error| Error::agent("open snapshot directory", error.to_string()))?;
+    let partial = Path::new(name)
+        .with_extension(format!(
+            "{}.partial",
+            Path::new(name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("tmp")
+        ))
+        .to_string_lossy()
+        .into_owned();
     let mut published = false;
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&partial)
+        let mut file = directory
+            .create_new(&partial, 0o600)
             .map_err(|error| Error::agent("create snapshot metadata", error.to_string()))?;
         // The service writes metadata after handing the generation to the VMM.
-        // Keep it private, but readable by that generation's owner.
-        let owner = std::fs::metadata(parent)
+        // Keep it private, but readable by that generation's owner (read off
+        // the held directory itself).
+        let owner = directory
+            .open()
+            .and_then(|directory| directory.metadata())
             .map_err(|error| Error::agent("inspect snapshot owner", error.to_string()))?;
-        crate::process::chown_tree(&partial, owner.uid(), owner.gid())
+        use std::os::unix::fs::MetadataExt;
+        std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()))
             .map_err(|error| Error::agent("hand snapshot metadata to VMM", error.to_string()))?;
         file.write_all(contents)
             .map_err(|error| Error::agent("write snapshot metadata", error.to_string()))?;
         file.sync_all()
             .map_err(|error| Error::agent("sync snapshot metadata", error.to_string()))?;
-        std::fs::hard_link(&partial, path)
+        std::fs::hard_link(directory.join(&partial), directory.join(name))
             .map_err(|error| Error::agent("publish snapshot metadata", error.to_string()))?;
         published = true;
-        let _ = std::fs::remove_file(&partial);
-        File::open(parent)
+        let _ = directory.remove(&partial);
+        directory
+            .open()
             .and_then(|directory| directory.sync_all())
             .map_err(|error| Error::agent("sync snapshot directory", error.to_string()))
     })();
     if result.is_err() {
         if published {
-            let _ = std::fs::remove_file(path);
+            let _ = directory.remove(name);
         }
-        let _ = std::fs::remove_file(partial);
+        let _ = directory.remove(&partial);
     }
     result
 }
@@ -893,12 +1355,48 @@ const GUARDIAN_MANIFEST_MAGIC: u64 = 0x534d4f4c4752444e;
 #[cfg(target_os = "linux")]
 const GUARDIAN_SOCKET_NAME: &str = "g";
 
+/// A fork snapshot directory `<machine>/s/<generation>` as the machine's
+/// directory, its trusted path, and the two names below it, so what is in it
+/// is reached without following a link the machine left on the way
+/// ([`crate::nofollow`]).
+fn snapshot_parts(snapshot_dir: &Path) -> Option<(&Path, &str, &str)> {
+    let generation = snapshot_dir.file_name()?.to_str()?;
+    let root = snapshot_dir.parent()?;
+    Some((root.parent()?, root.file_name()?.to_str()?, generation))
+}
+
+/// Largest snapshot manifest read: a RAM guardian manifest is a fixed header
+/// and a socket path, but a fork manifest at the same name lists every memfd
+/// region with its path.
+#[cfg(target_os = "linux")]
+const MAX_GUARDIAN_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
 #[cfg(target_os = "linux")]
 fn snapshot_guardian_identity(snapshot_dir: &Path) -> Result<Option<(i32, u64, PathBuf)>> {
-    let manifest_path = snapshot_dir.join("manifest.bin");
-    let bytes = match std::fs::read(&manifest_path) {
+    let read = match snapshot_parts(snapshot_dir) {
+        Some((machine, root, generation)) => crate::nofollow::read(
+            machine,
+            &[root, generation, "manifest.bin"],
+            MAX_GUARDIAN_MANIFEST_BYTES,
+        ),
+        None => crate::nofollow::read_file(
+            &snapshot_dir.join("manifest.bin"),
+            MAX_GUARDIAN_MANIFEST_BYTES,
+        ),
+    };
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // a link or a file where the snapshot directory should be: no guardian of ours
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ) =>
+        {
+            tracing::warn!(path = %snapshot_dir.display(), %error, "ignoring a fork snapshot that is not a directory");
+            return Ok(None);
+        }
         Err(error) => {
             return Err(Error::agent(
                 "read RAM guardian manifest",
@@ -955,13 +1453,26 @@ fn stop_snapshot_guardian(snapshot_dir: &Path) -> Result<()> {
     let Some((pid, start_time, socket_path)) = snapshot_guardian_identity(snapshot_dir)? else {
         return Ok(());
     };
-    if crate::process::is_our_process_strict(pid, Some(start_time)) {
+    // The manifest is in the machine's directory, which its VMM's user may
+    // write: a pid named there is signalled only when that process runs as
+    // the machine's own user, so a planted manifest gets no other process
+    // killed ([`crate::process::kill_machine_named_pid`]).
+    let machine_dir = snapshot_parts(snapshot_dir).map_or(snapshot_dir, |(machine, _, _)| machine);
+    if crate::process::is_our_process_strict(pid, Some(start_time))
+        && !crate::process::machine_named_pid_trusted(machine_dir, pid)
+    {
+        tracing::warn!(
+            pid,
+            path = %snapshot_dir.display(),
+            "not signalling a RAM guardian manifest's process: it does not run as the machine's own user"
+        );
+    } else if crate::process::is_our_process_strict(pid, Some(start_time)) {
         // The guardian inherits libkrun's SIGTERM handler from its source VMM,
         // so graceful termination can be consumed without exiting. The
         // versioned manifest, exact private socket path, executable identity,
-        // PID, and process start time jointly authenticate the target; use
-        // SIGKILL directly so generation cleanup is deterministic.
-        if !crate::process::kill_verified(pid, Some(start_time)) {
+        // PID, process start time and its user jointly authenticate the
+        // target; use SIGKILL directly so generation cleanup is deterministic.
+        if !crate::process::kill_machine_named_pid(machine_dir, pid, start_time) {
             return Err(Error::agent(
                 "stop RAM guardian",
                 format!("failed to terminate verified guardian PID {pid}"),
@@ -980,17 +1491,16 @@ fn stop_snapshot_guardian(snapshot_dir: &Path) -> Result<()> {
             ));
         }
     }
-    match std::fs::remove_file(&socket_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(Error::agent(
-                "remove RAM guardian socket",
-                error.to_string(),
-            ))
+    let removed = match snapshot_parts(snapshot_dir) {
+        Some((machine, root, generation)) => {
+            crate::nofollow::remove(machine, &[root, generation, GUARDIAN_SOCKET_NAME])
         }
-    }
-    Ok(())
+        None => match std::fs::remove_file(&socket_path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        },
+    };
+    removed.map_err(|error| Error::agent("remove RAM guardian socket", error.to_string()))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -999,20 +1509,23 @@ fn stop_snapshot_guardian(_snapshot_dir: &Path) -> Result<()> {
 }
 
 fn stop_snapshot_guardians(snapshot_root: &Path) -> Result<()> {
-    let entries = match std::fs::read_dir(snapshot_root) {
+    // Listed without following a link at the root: a machine's `s` swapped
+    // for a link to another machine's must not reach that one's guardians.
+    let listed = match (
+        snapshot_root.parent(),
+        snapshot_root.file_name().and_then(|name| name.to_str()),
+    ) {
+        (Some(machine), Some(root)) => crate::nofollow::list(machine, &[root]),
+        _ => crate::nofollow::list(snapshot_root, &[]),
+    };
+    let entries = match listed {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(Error::agent("list RAM guardians", error.to_string())),
     };
     for entry in entries {
-        let entry = entry.map_err(|error| Error::agent("list RAM guardians", error.to_string()))?;
-        if entry
-            .file_type()
-            .map_err(|error| Error::agent("inspect RAM guardian", error.to_string()))?
-            .is_dir()
-        {
-            stop_snapshot_guardian(&entry.path())?;
-        }
+        // A name that is not a directory has no manifest to read and is skipped there.
+        stop_snapshot_guardian(&snapshot_root.join(entry))?;
     }
     Ok(())
 }
@@ -1025,7 +1538,14 @@ fn prepare_running_disk_generation(
 ) -> Result<()> {
     use crate::data::disk::DiskFormat;
 
+    // The running source's disks become its branches' backing files, so a
+    // lazily restored one must hold every chunk first.
+    crate::lazy_disk::settle(gdir)?;
     ensure_fork_disk_chain_is_bounded(gdir)?;
+    // The uid the source's chains belong to: its VMM's.
+    let owner = vm_ids
+        .map(|(uid, _)| uid)
+        .or_else(|| crate::disk_grants::machine_owner(gdir));
 
     let generation_id = snapshot_dir.file_name().ok_or_else(|| {
         Error::agent(
@@ -1033,11 +1553,24 @@ fn prepare_running_disk_generation(
             "snapshot directory has no generation id",
         )
     })?;
-    let generation_disk_dir = gdir.join("d").join(generation_id);
-    std::fs::create_dir_all(gdir.join("d"))
+    let generation_name = generation_id.to_str().ok_or_else(|| {
+        Error::agent(
+            "fork-continue disk generation",
+            "generation id is not UTF-8",
+        )
+    })?;
+    // `d` is held without following a link at it, and the generation is named
+    // through it: the source's VMM owns its directory and could swap `d` for a
+    // link to a host directory between root's create, rename and chown.
+    let disk_root = pin_machine_subdir(gdir, "d", true)
         .map_err(|error| Error::agent("create disk generation root", error.to_string()))?;
+    let generation_disk_dir = disk_root.join(generation_name);
     std::fs::create_dir(&generation_disk_dir)
         .map_err(|error| Error::agent("create disk generation", error.to_string()))?;
+    #[cfg(unix)]
+    let storage_on_volume = crate::mighty_volume::storage_disk_on_volume(gdir);
+    #[cfg(not(unix))]
+    let storage_on_volume = false;
     let mut overlays = Vec::new();
     let mut pivot_lines = Vec::new();
     let mut generation_lines = Vec::new();
@@ -1051,7 +1584,7 @@ fn prepare_running_disk_generation(
         let active = gdir.join(Path::new(raw).with_extension("qcow2"));
         let base = if format == DiskFormat::Qcow2 {
             let generation_base = generation_disk_dir.join(format!("{id}.base.qcow2"));
-            if let Err(error) = stage_relocated_qcow2_backings(&base, &generation_base) {
+            if let Err(error) = stage_relocated_qcow2_backings(&base, &generation_base, owner) {
                 rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
                 return Err(error);
             }
@@ -1071,6 +1604,22 @@ fn prepare_running_disk_generation(
         } else {
             base
         };
+        // A raw base is the source's own disk file, which its VMM could have
+        // swapped for a link to any host file: it must be the file itself and
+        // admitted before its real path becomes every branch's backing.
+        let admitted = if format == DiskFormat::Raw {
+            match refuse_linked_disk(&base)
+                .and_then(|()| crate::disk_grants::admit_raw(&base, owner, "branch generation"))
+            {
+                Ok(admitted) => Some(admitted),
+                Err(error) => {
+                    rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let base = match base.canonicalize() {
             Ok(base) => base,
             Err(error) => {
@@ -1078,11 +1627,20 @@ fn prepare_running_disk_generation(
                 return Err(Error::agent("fork-continue disk base", error.to_string()));
             }
         };
+        if let Some(Err(error)) = admitted.map(|admitted| admitted.check_path(&base)) {
+            rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
+            return Err(error);
+        }
         if format == DiskFormat::Qcow2 {
             compacted.push((id, base.clone()));
         }
         overlays.push((active.clone(), base.clone(), format));
-        pivot_lines.push((id, active));
+        // A storage disk on a volume stays on its device: the running source
+        // is not moved onto the file beside it, which it does not use. Its
+        // branches get a clone of the volume as it was snapshotted.
+        if !(id == "storage" && storage_on_volume) {
+            pivot_lines.push((id, active));
+        }
         generation_lines.push((raw, base, format));
     }
     if overlays.is_empty() {
@@ -1099,9 +1657,8 @@ fn prepare_running_disk_generation(
     }
     if let Some((uid, gid)) = vm_ids {
         #[cfg(target_os = "linux")]
-        if let Err(error) =
-            prepare_isolated_snapshot_permissions(&gdir.join("d"), &generation_disk_dir)
-                .and_then(|()| crate::process::chown_tree(&generation_disk_dir, uid, gid))
+        if let Err(error) = prepare_isolated_snapshot_permissions(&disk_root, generation_name)
+            .and_then(|()| crate::process::chown_tree(&generation_disk_dir, uid, gid))
         {
             rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
             return Err(Error::agent(
@@ -1162,15 +1719,82 @@ fn prepare_running_disk_generation(
     Ok(())
 }
 
-/// Whether the VM process `pid` runs a different smolvm binary than this engine
-/// boots VMs with. A worker roll replaces the binary under running VMs, which
-/// keep the one they started with; branching such a VM from the new engine gave
-/// children whose workload died at once (one customer's batch of 7 on
-/// 2026-10-22). VMs boot as [`super::manager::vm_boot_executable`] run as
-/// `_boot-vm`, which for an embedding SDK is its helper, not the host process.
-/// Linux only; a process or file that cannot be read is not refused.
+/// The oldest smolvm release whose running machines this engine branches.
+///
+/// A roll replaces the engine under running machines, which keep the VM
+/// process they started with, so a branch after a roll has this engine read
+/// state an older one wrote: the source's VM process saves its CPU and device
+/// state (the CPU state carries the feature set the guest booted with), this
+/// engine's VM process restores it, and the child boots the agent rootfs its
+/// source runs on, not the installed one. Machines started by 1.35.0 and every
+/// release since are branched through an in-place upgrade to this engine
+/// before it ships. Raise the floor to the release that makes the change when
+/// one stops this engine reading what an older VM process writes.
+pub const BRANCH_SOURCE_FLOOR: &str = "1.35.0";
+
+/// The `major.minor.patch` release an engine build (`1.37.6+1da10925cec6`) or
+/// version names, `None` when it does not start with one.
+fn release_of(build: &str) -> Option<(u64, u64, u64)> {
+    let version = build.split(['+', '-']).next()?;
+    let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
+    let release = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(release)
+}
+
+/// Why this engine does not branch a running machine another engine started,
+/// `None` when it does. A machine this build started is always branched. One
+/// started by another build is branched when its release is no older than
+/// [`BRANCH_SOURCE_FLOOR`] and no newer than this engine, and its record names
+/// the agent rootfs it runs on. The rest are refused, since their children
+/// would not run: before the rootfs was recorded a child booted the installed
+/// one and its workload died at once (one customer's batch of 7 on
+/// 2026-10-22), and an engine does not know what a newer one writes. The
+/// record names the build that started the VM ([`crate::ENGINE_BUILD`]): the
+/// same release installed as two files (a CLI's embedded engine and an SDK's
+/// cached one) is one build. A record without a build comes from an engine
+/// older than the floor, told apart from this one by the executable its
+/// process runs ([`super::manager::vm_boot_executable`], run as `_boot-vm`,
+/// which for an embedding SDK is its helper, not the host process); that
+/// comparison is Linux only, and a process or file it cannot read is not
+/// refused.
+fn source_engine_refusal(record: &VmRecord) -> Option<String> {
+    let pid = record.pid?;
+    let Some(build) = record.engine_build.as_deref() else {
+        return process_runs_another_boot_binary(pid)
+            .then(|| format!("a smolvm older than {BRANCH_SOURCE_FLOOR}"));
+    };
+    if build == crate::ENGINE_BUILD {
+        return None;
+    }
+    source_release_refusal(build, crate::VERSION, record.agent_rootfs_digest.is_some())
+}
+
+/// [`source_engine_refusal`] for a source started by `build`, another build
+/// than this engine, whose release is `own`.
+fn source_release_refusal(build: &str, own: &str, records_rootfs: bool) -> Option<String> {
+    let (Some(source), Some(own), Some(floor)) = (
+        release_of(build),
+        release_of(own),
+        release_of(BRANCH_SOURCE_FLOOR),
+    ) else {
+        return Some(format!("smolvm {build}, a build with no release number"));
+    };
+    if source > own {
+        return Some(format!("smolvm {build}, which is newer than this engine"));
+    }
+    if source < floor {
+        return Some(format!("smolvm {build}"));
+    }
+    if !records_rootfs {
+        return Some(format!(
+            "smolvm {build}, which did not record the agent rootfs it runs on"
+        ));
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
-fn source_runs_another_engine(pid: i32) -> bool {
+fn process_runs_another_boot_binary(pid: i32) -> bool {
     match super::manager::vm_boot_executable() {
         Ok(boot) => process_runs_another_binary(pid, &boot),
         Err(_) => false,
@@ -1191,12 +1815,17 @@ fn process_runs_another_binary(pid: i32, binary: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn source_runs_another_engine(_pid: i32) -> bool {
+fn process_runs_another_boot_binary(_pid: i32) -> bool {
     false
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_FORK_DISK_CHAIN_DEPTH: usize = 32;
+
+/// The depth at which a live branch is refused: reached only when flattening
+/// a chain past `MAX_FORK_DISK_CHAIN_DEPTH` has failed branch after branch.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const HARD_FORK_DISK_CHAIN_DEPTH: usize = 2 * MAX_FORK_DISK_CHAIN_DEPTH;
 
 /// Every block disk a branch carries, as `(block id, role filename)`: the id
 /// libkrun pivots the running device by, and the `.raw` name its image is
@@ -1231,6 +1860,10 @@ fn qcow2_backing_depth(path: &Path) -> Result<usize> {
         let Some(backing) = qcow2_backing_name(&current)? else {
             return Ok(depth);
         };
+        // A backing declared raw is a guest's disk: it ends the chain, whatever
+        // header its own bytes hold.
+        let backing_is_raw =
+            qcow2_backing_format(&current)? == Some(crate::data::disk::DiskFormat::Raw);
         let next = if backing.is_absolute() {
             backing
         } else {
@@ -1248,6 +1881,9 @@ fn qcow2_backing_depth(path: &Path) -> Result<usize> {
         depth = depth
             .checked_add(1)
             .ok_or_else(|| Error::agent("inspect fork disk chain", "backing depth overflow"))?;
+        if backing_is_raw {
+            return Ok(depth);
+        }
         if depth > 4 * MAX_FORK_DISK_CHAIN_DEPTH {
             return Err(Error::agent(
                 "inspect fork disk chain",
@@ -1262,11 +1898,11 @@ fn disk_chain_depth_at(directory: &Path) -> Result<Option<usize>> {
     let mut maximum = None;
     for (_, raw) in FORK_DISK_ROLES {
         let (disk, format) = resolve_disk_image(directory, raw);
-        if !disk
-            .try_exists()
-            .map_err(|error| Error::agent("inspect fork disk chain", error.to_string()))?
-        {
-            continue;
+        // the name itself: a link there is refused when its header is read
+        match std::fs::symlink_metadata(&disk) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(Error::agent("inspect fork disk chain", error.to_string())),
         }
         let depth = match format {
             crate::data::disk::DiskFormat::Raw => 0,
@@ -1299,7 +1935,7 @@ pub(crate) fn disk_chain_depth(name: &str) -> Option<usize> {
 fn qcow2_backing_name(path: &Path) -> Result<Option<PathBuf>> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file = File::open(path).map_err(|error| {
+    let mut file = open_disk_header(path).map_err(|error| {
         Error::agent(
             "inspect fork disk chain",
             format!("{}: {error}", path.display()),
@@ -1353,6 +1989,126 @@ fn qcow2_backing_name(path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(PathBuf::from(backing)))
 }
 
+/// The format a qcow2 layer declares for its backing file (header extension
+/// `0xE2792ACA`), or `None` when it declares none. A backing's own first
+/// bytes cannot say: a raw backing is a guest's disk, which may start with any
+/// header the guest wrote. A header too short or malformed to carry
+/// extensions declares nothing.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn qcow2_backing_format(path: &Path) -> Result<Option<crate::data::disk::DiskFormat>> {
+    use crate::data::disk::DiskFormat;
+    use std::io::{Read, Seek, SeekFrom};
+
+    const BACKING_FORMAT: u32 = 0xE279_2ACA;
+    let fail = |reason: String| {
+        Error::agent(
+            "inspect fork disk chain",
+            format!("{}: {reason}", path.display()),
+        )
+    };
+    let mut file = open_disk_header(path).map_err(|error| fail(error.to_string()))?;
+    let mut header = Vec::with_capacity(104);
+    (&mut file)
+        .take(104)
+        .read_to_end(&mut header)
+        .map_err(|error| fail(error.to_string()))?;
+    if header.len() < 72 || header[..4] != *b"QFI\xfb" {
+        return Ok(None);
+    }
+    let version = u32::from_be_bytes(header[4..8].try_into().unwrap());
+    let header_length = if version >= 3 {
+        if header.len() < 104 {
+            return Ok(None);
+        }
+        u32::from_be_bytes(header[100..104].try_into().unwrap()) as u64
+    } else {
+        72
+    };
+    let cluster_bits = u32::from_be_bytes(header[20..24].try_into().unwrap());
+    if !(9..=21).contains(&cluster_bits) {
+        return Ok(None);
+    }
+    let cluster_size = 1_u64 << cluster_bits;
+    if header_length < 72 || header_length >= cluster_size {
+        return Ok(None);
+    }
+    // Extensions follow the header, within its first cluster.
+    let mut offset = header_length;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| fail(error.to_string()))?;
+    while offset + 8 <= cluster_size {
+        let mut extension = [0_u8; 8];
+        if file.read_exact(&mut extension).is_err() {
+            return Ok(None);
+        }
+        let kind = u32::from_be_bytes(extension[..4].try_into().unwrap());
+        let length = u32::from_be_bytes(extension[4..].try_into().unwrap()) as u64;
+        if kind == 0 {
+            return Ok(None);
+        }
+        let padded = length.div_ceil(8) * 8;
+        if offset + 8 + padded > cluster_size {
+            return Ok(None);
+        }
+        if kind == BACKING_FORMAT {
+            let mut name = vec![0_u8; length as usize];
+            file.read_exact(&mut name)
+                .map_err(|error| fail(error.to_string()))?;
+            return match name.as_slice() {
+                b"raw" => Ok(Some(DiskFormat::Raw)),
+                b"qcow2" => Ok(Some(DiskFormat::Qcow2)),
+                other => Err(fail(format!(
+                    "unsupported backing format '{}'",
+                    String::from_utf8_lossy(other)
+                ))),
+            };
+        }
+        file.seek(SeekFrom::Current(padded as i64))
+            .map_err(|error| fail(error.to_string()))?;
+        offset += 8 + padded;
+    }
+    Ok(None)
+}
+
+/// Refuse a disk that is a link, or not a regular file: a machine's own disks
+/// are files in its directory, and a link there is one its VMM made.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn refuse_linked_disk(disk: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(disk) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(Error::storage(
+            "fork disk",
+            format!("{} is a link or not a regular file", disk.display()),
+        )),
+        Err(error) => Err(Error::storage(
+            "fork disk",
+            format!("{}: {error}", disk.display()),
+        )),
+    }
+}
+
+/// Open a disk layer to read its header: never through a link at its name,
+/// never blocking on a FIFO, only a regular file.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_disk_header(path: &Path) -> std::io::Result<File> {
+    let file = crate::nofollow::open_file(path, false)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Mark a clone's disk formatted when its golden's is. A marker says so only
+/// by existing, so its bytes are not copied: the golden's VMM owns that
+/// directory and could have made the marker a link to any host file, whose
+/// copy would land in the clone's directory and pass to the clone's uid.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn copy_formatted_marker(golden: &Path, clone: &Path) {
+    if std::fs::symlink_metadata(golden).is_ok_and(|marker| marker.is_file()) {
+        let _ = crate::nofollow::replace_file(clone, b"1", 0o644);
+    }
+}
+
 /// Preserve relative backing names when an active qcow2 image is moved into a
 /// fork-generation directory. Portable checkpoint disks deliberately use
 /// compact relative names (`0`, `1`, ...); moving only the top image would make
@@ -1360,10 +2116,20 @@ fn qcow2_backing_name(path: &Path) -> Result<Option<PathBuf>> {
 /// restored machine. Hard-linking the immutable backing chain keeps the move
 /// O(metadata) and does not duplicate disk contents.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn stage_relocated_qcow2_backings(source_top: &Path, relocated_top: &Path) -> Result<()> {
+///
+/// Every link lands in the machine's own directory, which its uid owns and a
+/// later launch hands to it, so each must be a backing root attached: the
+/// chain is walked first (`owner` is the machine's uid) and a link to any
+/// file the walk did not admit is removed and refused.
+fn stage_relocated_qcow2_backings(
+    source_top: &Path,
+    relocated_top: &Path,
+    owner: Option<u32>,
+) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     use std::path::Component;
 
+    let admitted = crate::disk_grants::admit_chain(source_top, owner, "branch relocation")?;
     let mut source = source_top.canonicalize().map_err(|error| {
         Error::agent(
             "stage fork disk backing",
@@ -1372,7 +2138,7 @@ fn stage_relocated_qcow2_backings(source_top: &Path, relocated_top: &Path) -> Re
     })?;
     let mut relocated = relocated_top.to_path_buf();
     let mut seen = HashSet::new();
-    for _ in 0..MAX_FORK_DISK_CHAIN_DEPTH {
+    for _ in 0..4 * MAX_FORK_DISK_CHAIN_DEPTH {
         if !seen.insert(source.clone()) {
             return Err(Error::agent(
                 "stage fork disk backing",
@@ -1382,6 +2148,8 @@ fn stage_relocated_qcow2_backings(source_top: &Path, relocated_top: &Path) -> Re
         let Some(backing) = qcow2_backing_name(&source)? else {
             return Ok(());
         };
+        let backing_is_raw =
+            qcow2_backing_format(&source)? == Some(crate::data::disk::DiskFormat::Raw);
         if backing.is_absolute() {
             return Ok(());
         }
@@ -1417,8 +2185,8 @@ fn stage_relocated_qcow2_backings(source_top: &Path, relocated_top: &Path) -> Re
             std::fs::create_dir_all(parent)
                 .map_err(|error| Error::agent("stage fork disk backing", error.to_string()))?;
         }
-        match std::fs::hard_link(&source_next, &relocated_next) {
-            Ok(()) => {}
+        let linked = match std::fs::hard_link(&source_next, &relocated_next) {
+            Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let source_meta = std::fs::metadata(&source_next).map_err(|inspect| {
                     Error::agent("stage fork disk backing", inspect.to_string())
@@ -1437,6 +2205,7 @@ fn stage_relocated_qcow2_backings(source_top: &Path, relocated_top: &Path) -> Re
                         ),
                     ));
                 }
+                false
             }
             Err(error) => {
                 return Err(Error::agent(
@@ -1448,6 +2217,18 @@ fn stage_relocated_qcow2_backings(source_top: &Path, relocated_top: &Path) -> Re
                     ),
                 ));
             }
+        };
+        // The name was resolved apart from the walk, and the VMM may have
+        // swapped it since: only a file the walk admitted may stay linked.
+        if let Err(error) = admitted.check_path(&relocated_next) {
+            if linked {
+                let _ = std::fs::remove_file(&relocated_next);
+            }
+            return Err(error);
+        }
+        // A raw backing is linked like any other, but never read as qcow2.
+        if backing_is_raw {
+            return Ok(());
         }
         source = source_next;
         relocated = relocated_next;
@@ -1455,31 +2236,42 @@ fn stage_relocated_qcow2_backings(source_top: &Path, relocated_top: &Path) -> Re
     Err(Error::agent(
         "stage fork disk backing",
         format!(
-            "{} exceeds the safe backing depth of {MAX_FORK_DISK_CHAIN_DEPTH}",
+            "{} exceeds the backing depth a chain can be inspected to",
             source_top.display()
         ),
     ))
 }
 
+/// Refuse a live branch only when compaction has kept failing. A chain past
+/// `MAX_FORK_DISK_CHAIN_DEPTH` that nothing beneath the active disk could fold
+/// (a machine branched from frozen sources before they were kept short) still
+/// branches: the branch turns the active disk into a generation this machine
+/// owns, and that generation is flattened as soon as the branch commits. Only
+/// a chain twice as deep, which takes that flatten failing many times over,
+/// is refused.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ensure_fork_disk_chain_is_bounded(gdir: &Path) -> Result<()> {
     for (_, raw) in FORK_DISK_ROLES {
         let (disk, format) = resolve_disk_image(gdir, raw);
-        if !disk.is_file() || format != crate::data::disk::DiskFormat::Qcow2 {
+        let is_file = std::fs::symlink_metadata(&disk).is_ok_and(|metadata| metadata.is_file());
+        if !is_file || format != crate::data::disk::DiskFormat::Qcow2 {
             continue;
         }
         let depth = qcow2_backing_depth(&disk)?;
-        if depth >= MAX_FORK_DISK_CHAIN_DEPTH {
+        if depth >= HARD_FORK_DISK_CHAIN_DEPTH {
             // A limit the caller clears by packing the machine, not a fault.
             return Err(Error::agent_conflict(
                 "fork-continue",
                 format!(
-                    "{} already has {depth} qcow2 backing layers; the safe limit is \
-                     {MAX_FORK_DISK_CHAIN_DEPTH}. Stop and pack this machine into a new root \
-                     before creating another live fork",
+                    "{} already has {depth} qcow2 backing layers and flattening could not \
+                     shorten it; the limit is {HARD_FORK_DISK_CHAIN_DEPTH}. Stop and pack this \
+                     machine into a new root before creating another live fork",
                     disk.display()
                 ),
             ));
+        }
+        if depth >= MAX_FORK_DISK_CHAIN_DEPTH {
+            tracing::warn!(disk = %disk.display(), depth, "branching a deep disk chain; its new generation is flattened once the branch commits");
         }
     }
     Ok(())
@@ -1501,9 +2293,24 @@ fn rollback_uncommitted_disk_generation(gdir: &Path, snapshot_dir: &Path) -> Res
             "snapshot directory has no generation id",
         )
     })?;
-    let generation_disk_dir = gdir.join("d").join(generation_id);
-    let contents = std::fs::read_to_string(snapshot_dir.join("generation-disks.tsv"))
-        .map_err(|error| Error::agent("recover disk generation", error.to_string()))?;
+    let generation_name = generation_id
+        .to_str()
+        .ok_or_else(|| Error::agent("recover disk generation", "generation id is not UTF-8"))?;
+    // The generation is named through its held directory: the VMM owns `d`
+    // and could swap it for a link to another machine's generations.
+    let generation_disk_dir = match crate::nofollow::pin_dir(gdir, &["d", generation_name], false) {
+        Ok(pinned) => Some(pinned),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(Error::agent("recover disk generation", error.to_string())),
+    };
+    let contents = read_snapshot_file(
+        snapshot_dir,
+        "generation-disks.tsv",
+        MAX_GENERATION_MANIFEST_BYTES,
+    )
+    .map_err(|error| Error::agent("recover disk generation", error.to_string()))?;
+    let contents = String::from_utf8(contents)
+        .map_err(|_| Error::agent("recover disk generation", "manifest is not UTF-8"))?;
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     for (line_number, line) in contents.lines().enumerate() {
@@ -1568,8 +2375,12 @@ fn rollback_uncommitted_disk_generation(gdir: &Path, snapshot_dir: &Path) -> Res
                 }
             },
             DiskFormat::Qcow2 => {
-                let base = generation_disk_dir.join(format!("{role}.base.qcow2"));
-                if base.exists() {
+                let base_name = format!("{role}.base.qcow2");
+                let base = generation_disk_dir
+                    .as_ref()
+                    .filter(|directory| directory.is_file(&base_name))
+                    .map(|directory| directory.join(&base_name));
+                if let Some(base) = base {
                     match std::fs::remove_file(&active) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1580,12 +2391,11 @@ fn rollback_uncommitted_disk_generation(gdir: &Path, snapshot_dir: &Path) -> Res
                     std::fs::rename(&base, &active).map_err(|error| {
                         Error::agent("recover disk generation", error.to_string())
                     })?;
-                } else if !active.exists() {
+                } else if std::fs::symlink_metadata(&active).is_err() {
                     return Err(Error::agent(
                         "recover disk generation",
                         format!(
-                            "both rotated base {} and active disk {} are missing",
-                            base.display(),
+                            "both rotated base {base_name} and active disk {} are missing",
                             active.display()
                         ),
                     ));
@@ -1593,18 +2403,12 @@ fn rollback_uncommitted_disk_generation(gdir: &Path, snapshot_dir: &Path) -> Res
             }
         }
     }
-    match std::fs::remove_dir_all(&generation_disk_dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(Error::agent(
-                "recover disk generation",
-                format!(
-                    "remove {} after rollback: {error}",
-                    generation_disk_dir.display()
-                ),
-            ));
-        }
+    drop(generation_disk_dir);
+    if let Err(error) = crate::nofollow::remove_tree(gdir, &["d", generation_name]) {
+        return Err(Error::agent(
+            "recover disk generation",
+            format!("remove disk generation {generation_name} after rollback: {error}"),
+        ));
     }
     File::open(gdir)
         .and_then(|directory| directory.sync_all())
@@ -1618,7 +2422,7 @@ fn recover_uncommitted_generations(
     gdir: &Path,
     snapshot_root: &Path,
 ) -> Result<()> {
-    let entries = match std::fs::read_dir(snapshot_root) {
+    let entries = match list_snapshot_dirs(snapshot_root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -1626,23 +2430,13 @@ fn recover_uncommitted_generations(
         }
     };
     let retained = db.retained_fork_snapshot(golden)?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| Error::agent("recover fork generations", error.to_string()))?;
-        if !entry
-            .file_type()
-            .map_err(|error| Error::agent("recover fork generations", error.to_string()))?
-            .is_dir()
-        {
-            continue;
-        }
-        let snapshot = entry.path();
-        if !fork_continue_snapshot(&snapshot) || snapshot.join("source-continues-v1").is_file() {
+    for snapshot in entries {
+        if !fork_continue_snapshot(&snapshot) || snapshot_has(&snapshot, "source-continues-v1") {
             continue;
         }
         rollback_uncommitted_disk_generation(gdir, &snapshot)?;
         stop_snapshot_guardian(&snapshot)?;
-        std::fs::remove_dir_all(&snapshot)
+        remove_snapshot_tree(&snapshot)
             .map_err(|error| Error::agent("recover fork generation", error.to_string()))?;
         if retained
             .as_ref()
@@ -1677,35 +2471,25 @@ fn gc_unreferenced_fork_generations(
                 .flatten()
         })
         .collect::<HashSet<_>>();
-    let entries = match std::fs::read_dir(snapshot_root) {
+    let entries = match list_snapshot_dirs(snapshot_root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(Error::agent("collect fork generations", error.to_string()));
         }
     };
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| Error::agent("collect fork generations", error.to_string()))?;
-        if !entry
-            .file_type()
-            .map_err(|error| Error::agent("collect fork generations", error.to_string()))?
-            .is_dir()
-        {
-            continue;
-        }
-        let snapshot = entry.path();
+    for snapshot in entries {
         let Some(generation) = snapshot_generation_id(&snapshot) else {
             continue;
         };
-        if !snapshot.join("source-continues-v1").is_file()
+        if !snapshot_has(&snapshot, "source-continues-v1")
             || retained.is_some_and(|retained| retained.path == snapshot)
             || live_generations.contains(generation)
         {
             continue;
         }
         stop_snapshot_guardian(&snapshot)?;
-        std::fs::remove_dir_all(&snapshot)
+        remove_snapshot_tree(&snapshot)
             .map_err(|error| Error::agent("collect fork generation", error.to_string()))?;
     }
     Ok(())
@@ -1729,10 +2513,7 @@ fn referenced_fork_generation_count(
         .filter(|generation| {
             generation.len() == 8
                 && generation.as_bytes().iter().all(u8::is_ascii_hexdigit)
-                && snapshot_root
-                    .join(generation)
-                    .join("source-continues-v1")
-                    .is_file()
+                && snapshot_has(&snapshot_root.join(generation), "source-continues-v1")
         })
         .collect::<HashSet<_>>();
     if let Some(retained) = retained {
@@ -1998,7 +2779,7 @@ impl Drop for ForkLineageMemoryReservation {
         // A published commit marker means the new generation really can retain
         // one guest's worth of charged pages. Keep its bounded reservation;
         // DB-backed reconciliation after publication and GC makes it exact.
-        if self.snapshot_dir.join("source-continues-v1").is_file() {
+        if snapshot_has(&self.snapshot_dir, "source-continues-v1") {
             return;
         }
         let rollback_units = self.previous_ram_units.saturating_add(u64::from(
@@ -2110,12 +2891,21 @@ fn rollback_prepared_disk_generation(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn read_generation_fork_disks(snapshot_dir: &Path) -> Result<Option<Vec<ForkDisk>>> {
+///
+/// The manifest is in the golden's snapshot generation, which its VMM's uid
+/// owns and could rewrite: a base it names is taken only when it is the file
+/// the branch itself recorded there, the golden's own raw disk or a rotated
+/// base in the golden's own disk generation, by real path.
+fn read_generation_fork_disks(gdir: &Path, snapshot_dir: &Path) -> Result<Option<Vec<ForkDisk>>> {
     use crate::data::disk::DiskFormat;
 
-    let path = snapshot_dir.join("generation-disks.tsv");
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(contents) => contents,
+    let contents = match read_snapshot_file(
+        snapshot_dir,
+        "generation-disks.tsv",
+        MAX_GENERATION_MANIFEST_BYTES,
+    ) {
+        Ok(contents) => String::from_utf8(contents)
+            .map_err(|_| Error::agent("read generation disk manifest", "manifest is not UTF-8"))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(Error::agent(
@@ -2124,6 +2914,13 @@ fn read_generation_fork_disks(snapshot_dir: &Path) -> Result<Option<Vec<ForkDisk
             ));
         }
     };
+    let golden_dir = gdir
+        .canonicalize()
+        .map_err(|error| Error::agent("read generation disk manifest", error.to_string()))?;
+    let generation = snapshot_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::agent("read generation disk manifest", "no generation id"))?;
     let mut disks = Vec::new();
     let mut seen = HashSet::new();
     for (line_number, line) in contents.lines().enumerate() {
@@ -2174,6 +2971,30 @@ fn read_generation_fork_disks(snapshot_dir: &Path) -> Result<Option<Vec<ForkDisk
                 format!("line {}: {error}", line_number + 1),
             )
         })?;
+        let expected = match format {
+            DiskFormat::Raw => golden_dir.join(raw),
+            DiskFormat::Qcow2 => {
+                let id = FORK_DISK_ROLES
+                    .iter()
+                    .find(|(_, role)| *role == raw)
+                    .map(|(id, _)| *id)
+                    .unwrap_or_default();
+                golden_dir
+                    .join("d")
+                    .join(generation)
+                    .join(format!("{id}.base.qcow2"))
+            }
+        };
+        if base != expected {
+            return Err(Error::storage(
+                "read generation disk manifest",
+                format!(
+                    "line {} names {}, not the golden's own disk",
+                    line_number + 1,
+                    base.display()
+                ),
+            ));
+        }
         disks.push((raw, base, format));
     }
     if disks.is_empty() {
@@ -2244,6 +3065,39 @@ pub fn sync_fork_source(name: &str) -> Result<()> {
         )),
         Err(error) => Err(Error::agent("sync fork source", error.to_string())),
     }
+}
+
+/// Selects one mount point per writable virtio disk from `/proc/mounts`; a disk
+/// mounted twice is trimmed once.
+const WRITABLE_GUEST_DISKS: &str =
+    r#"$1 ~ "^/dev/vd" && $4 ~ /(^|,)rw(,|$)/ && !seen[$1]++ { print $2 }"#;
+
+/// Tell the guest's writable disks which blocks its filesystems no longer use.
+///
+/// A deleted file's blocks stay written in the host's disk image until the
+/// guest discards them, so a checkpoint would save them and the host would keep
+/// the space. A trim punches them out of the image, which the capture then
+/// skips as holes. Best effort: an older agent or a disk without discard just
+/// keeps its blocks.
+pub fn trim_guest_disks(name: &str) {
+    let socket = vm_data_dir(name).join("agent.sock");
+    let Ok(mut client) = AgentClient::connect_with_retry(&socket) else {
+        return;
+    };
+    let _ = client.vm_exec(
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "awk '{WRITABLE_GUEST_DISKS}' /proc/mounts | \
+                 while read -r mount; do fstrim \"$mount\"; done"
+            ),
+        ],
+        Vec::new(),
+        None,
+        Some(SYNC_FORK_SOURCE_TIMEOUT),
+        None,
+    );
 }
 
 /// Join the guest's scattered free pages into the large blocks free page
@@ -2330,14 +3184,23 @@ pub fn resume_golden(golden: &str, snapshot_dir: &Path) -> Result<()> {
 /// Remove every retained RAM checkpoint for a golden whose VMM is confirmed
 /// dead and which has no dependent clones. A checkpoint is tied to the exact
 /// golden PID/memfd identity and can never be valid after that process exits.
-pub(crate) fn discard_retained_snapshots(db: &SmolvmDb, golden: &str) -> Result<()> {
-    let snapshot_root = vm_data_dir(golden).join("s");
-    match std::fs::symlink_metadata(&snapshot_root) {
+pub(crate) fn discard_retained_snapshots_at(
+    db: &SmolvmDb,
+    golden: &str,
+    snapshot_root: &Path,
+) -> Result<()> {
+    match std::fs::symlink_metadata(snapshot_root) {
         Ok(metadata) if metadata.file_type().is_dir() => {
-            stop_snapshot_guardians(&snapshot_root)?;
-            std::fs::remove_dir_all(&snapshot_root).map_err(|error| {
-                Error::agent("remove retained fork snapshots", error.to_string())
-            })?;
+            stop_snapshot_guardians(snapshot_root)?;
+            // the index itself, never a directory a link swapped in names
+            match (
+                snapshot_root.parent(),
+                snapshot_root.file_name().and_then(|name| name.to_str()),
+            ) {
+                (Some(machine), Some(root)) => crate::nofollow::remove_tree(machine, &[root]),
+                _ => std::fs::remove_dir_all(snapshot_root),
+            }
+            .map_err(|error| Error::agent("remove retained fork snapshots", error.to_string()))?;
         }
         Ok(_) => {
             return Err(Error::agent(
@@ -2364,6 +3227,10 @@ pub(crate) fn discard_retained_snapshots(db: &SmolvmDb, golden: &str) -> Result<
 /// record + copy-on-write disks exist on disk. The caller boots the clone from
 /// `snapshot_dir`, then calls [`rejuvenate_clone`].
 pub struct PreparedFork {
+    /// Retain through identity reset, readiness publication, and rollback.
+    /// Shared ownership lets batch callers keep every child locked until the
+    /// whole transaction finishes, including children already booted by workers.
+    pub startup_lock: std::sync::Arc<ForkSourceLock>,
     /// Directory holding the golden's checkpoint + memfd manifest. Pass it as the
     /// clone's `LaunchFeatures::snapshot_dir` to boot from it instead of cold.
     pub snapshot_dir: PathBuf,
@@ -2554,6 +3421,7 @@ pub(crate) fn prepare_forks_reusing(
     }
 
     let mut names = HashSet::with_capacity(specs.len());
+    let mut startup_locks = Vec::with_capacity(specs.len());
     let mut reserved_ports = ReservedPorts::default();
     for spec in specs {
         validate_vm_name(spec.clone, "clone name").map_err(|e| Error::config("clone name", e))?;
@@ -2576,6 +3444,20 @@ pub(crate) fn prepare_forks_reusing(
                 format!("machine '{}' already exists", spec.clone),
             ));
         }
+        // The caller already owns the source lock. Never block while acquiring
+        // targets: overlapping or reciprocal requests must fail instead of
+        // each waiting for a name held by the other. Reserve every target
+        // before changing the source or publishing any clone record.
+        let lock = try_lock_fork_source(spec.clone)?.ok_or_else(|| {
+            Error::agent_conflict(
+                "prepare fork",
+                format!(
+                    "machine '{}' has an active lifecycle operation; retry the fork",
+                    spec.clone
+                ),
+            )
+        })?;
+        startup_locks.push(std::sync::Arc::new(lock));
         for (host, _) in spec.pinned_ports {
             if !reserved_ports.tcp.insert(*host) {
                 return Err(Error::config(
@@ -2630,13 +3512,16 @@ pub(crate) fn prepare_forks_reusing(
             "CUDA fork descendants are not supported yet; create a leaf clone without `forkable`",
         ));
     }
-    if golden_rec.pid.is_some_and(source_runs_another_engine) {
+    if let Some(started_by) = source_engine_refusal(&golden_rec) {
         // A caller-fixable refusal: a restart puts the source on this engine.
         return Err(Error::agent_conflict(
             "fork",
             format!(
-                "machine '{golden}' was started by a different smolvm engine than this server runs \
-                 (the server was upgraded since); restart it (stop, then start) to branch it"
+                "machine '{golden}' was started by a different smolvm engine than this \
+                 server can branch from ({started_by}); this engine ({}) branches machines \
+                 started by smolvm {BRANCH_SOURCE_FLOOR} up to its own release. Restart it \
+                 (stop, then start) to branch it",
+                crate::VERSION
             ),
         ));
     }
@@ -2723,6 +3608,7 @@ pub(crate) fn prepare_forks_reusing(
         &golden_rec,
         specs.len(),
         reusable.is_none() && live_ram_mode == Some(LiveBranchRamMode::Shared),
+        &running_branch_children(recorded.iter().map(|(_, record)| record)),
     )?;
     let (snapshot_dir, snapshot_reused) = if let Some(snapshot) = reusable {
         tracing::info!(
@@ -2733,7 +3619,9 @@ pub(crate) fn prepare_forks_reusing(
         );
         (snapshot.path.clone(), true)
     } else {
-        std::fs::create_dir_all(&snapshot_root)
+        // `s` is held without following a link at it: the golden's VMM owns
+        // its directory and could swap `s` for a link to a host directory.
+        let pinned_root = pin_machine_subdir(&gdir, "s", true)
             .map_err(|e| Error::agent("create snapshot root", e.to_string()))?;
         let snapshot_dir = (0..128)
             .find_map(|_| {
@@ -2741,8 +3629,8 @@ pub(crate) fn prepare_forks_reusing(
                     Ok(suffix) => suffix,
                     Err(error) => return Some(Err(std::io::Error::other(error.to_string()))),
                 };
-                let candidate = snapshot_root.join(suffix);
-                match std::fs::create_dir(&candidate) {
+                let candidate = snapshot_root.join(&suffix);
+                match std::fs::create_dir(pinned_root.join(&suffix)) {
                     Ok(()) => Some(Ok(candidate)),
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
                     Err(error) => Some(Err(error)),
@@ -2762,15 +3650,21 @@ pub(crate) fn prepare_forks_reusing(
         .transpose()
         .map_err(|e| Error::agent("fork: resolve golden uid", e.to_string()))?;
         if let Some((uid, gid)) = vm_ids {
+            let generation = snapshot_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error::agent("create snapshot dir", "generation id is not UTF-8"))?;
             #[cfg(target_os = "linux")]
-            prepare_isolated_snapshot_permissions(&snapshot_root, &snapshot_dir)
+            prepare_isolated_snapshot_permissions(&pinned_root, generation)
                 .map_err(|e| Error::agent("fork: prepare snapshot permissions", e.to_string()))?;
-            crate::process::chown_tree(&snapshot_dir, uid, gid)
+            // through the held index, so the walk starts in the real generation
+            crate::process::chown_tree(&pinned_root.join(generation), uid, gid)
                 .map_err(|e| Error::agent("fork: chown snapshot dir", e.to_string()))?;
         }
+        drop(pinned_root);
 
         if let Err(error) = sync_fork_source(golden) {
-            let _ = std::fs::remove_dir_all(&snapshot_dir);
+            let _ = remove_snapshot_tree(&snapshot_dir);
             return Err(error);
         }
         tracing::info!(%golden, phase = "guest_synced", elapsed_ms = preparation_started.elapsed().as_millis() as u64, "fork preparation progress");
@@ -2782,7 +3676,7 @@ pub(crate) fn prepare_forks_reusing(
                 // its capture loop. Best-effort parking keeps a failed capture
                 // from turning into a permanent host-CPU leak.
                 let _ = park_forkpoint_after_capture(golden);
-                let _ = std::fs::remove_dir_all(&snapshot_dir);
+                let _ = remove_snapshot_tree(&snapshot_dir);
                 return Err(error);
             }
         };
@@ -2793,7 +3687,7 @@ pub(crate) fn prepare_forks_reusing(
                 if forkpoint_armed {
                     let _ = park_forkpoint_after_capture(golden);
                 }
-                let _ = std::fs::remove_dir_all(&snapshot_dir);
+                let _ = remove_snapshot_tree(&snapshot_dir);
                 return Err(error);
             }
         }
@@ -2820,7 +3714,7 @@ pub(crate) fn prepare_forks_reusing(
                     if forkpoint_armed {
                         let _ = park_forkpoint_after_capture(golden);
                     }
-                    let _ = std::fs::remove_dir_all(&snapshot_dir);
+                    let _ = remove_snapshot_tree(&snapshot_dir);
                     return Err(error);
                 }
             }
@@ -2843,11 +3737,57 @@ pub(crate) fn prepare_forks_reusing(
         } else {
             "FORK"
         };
+        // A source that goes on running has its volumes copied before the
+        // capture, at the instant the capture will be of: it is paused here
+        // with its devices drained, its volumes are snapshotted, and the fork
+        // that follows captures that same paused machine and starts it again.
+        #[cfg(unix)]
+        let volumes_held = fork_continue && crate::mighty_volume::on_volumes(&gdir);
+        #[cfg(not(unix))]
+        let volumes_held = false;
+        #[cfg(unix)]
+        if volumes_held {
+            let held = control_socket_cmd(&ctl, "PAUSE_QUIESCED").and_then(|reply| {
+                if reply.starts_with("OK") {
+                    Ok(())
+                } else if reply.trim() == "ERR EINVAL unknown command" {
+                    Err(Error::agent_conflict(
+                        "branching",
+                        format!(
+                            "machine '{golden}' mounts volumes and runs on a runtime that cannot hold it still for their copy; branch it with its source frozen (--freeze-source), or restart it under this smolvm"
+                        ),
+                    ))
+                } else {
+                    Err(Error::agent("fork", explain_fork_reply(golden, &reply)))
+                }
+            });
+            let copied = held.and_then(|()| {
+                crate::mighty_volume::snapshot_for_branches(&gdir).inspect_err(|_| {
+                    let _ = control_socket_cmd(&ctl, "RESUME");
+                })
+            });
+            if let Err(error) = copied {
+                if forkpoint_armed {
+                    let _ = park_forkpoint_after_capture(golden);
+                }
+                return Err(rollback_new_snapshot(
+                    db,
+                    golden,
+                    &snapshot_dir,
+                    false,
+                    error,
+                ));
+            }
+        }
         let reply = control_socket_cmd_with_timeout(
             &ctl,
             &format!("{fork_verb} {}", snapshot_dir.display()),
             fork_capture_timeout(golden_rec.mem),
         );
+        // A fork that did not happen leaves the source as this left it.
+        if volumes_held && !reply.as_ref().is_ok_and(|reply| reply.starts_with("OK")) {
+            let _ = control_socket_cmd(&ctl, "RESUME");
+        }
         if fork_continue && forkpoint_armed {
             if let Err(error) = park_forkpoint_after_capture(golden) {
                 tracing::warn!(%golden, %error, "continued source did not park after capture");
@@ -2903,6 +3843,34 @@ pub(crate) fn prepare_forks_reusing(
             response = %reply,
             "fork: golden RAM checkpoint written"
         );
+        // A source frozen by this capture writes nothing more: its volumes
+        // are snapshotted now, as its branches' memory knows them. (One that
+        // goes on running had them snapshotted before the capture, above.)
+        // Every branch of this capture is given a clone of that snapshot.
+        #[cfg(unix)]
+        if !volumes_held {
+            if let Err(error) = crate::mighty_volume::snapshot_for_branches(&gdir) {
+                return Err(rollback_new_snapshot(
+                    db,
+                    golden,
+                    &snapshot_dir,
+                    false,
+                    error,
+                ));
+            }
+        }
+        // The generation this branch made is immutable now that the source
+        // runs on its new overlay. A chain still past the limit (nothing below
+        // the old active disk could be folded) is flattened through it before
+        // any clone opens it. A failure leaves a deep but valid chain.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if fork_continue_snapshot(&snapshot_dir) {
+            if let Err(error) =
+                compact::compact_if_deeper_than(&gdir, vm_ids, MAX_FORK_DISK_CHAIN_DEPTH)
+            {
+                tracing::warn!(%golden, %error, "could not flatten a deep disk chain after branching");
+            }
+        }
         // Clones restore the golden's guest, so they need the packed-layer DAX
         // window it booted with. Without a record they use the legacy window.
         if let Some(window) =
@@ -2974,7 +3942,9 @@ pub(crate) fn prepare_forks_reusing(
     }
 
     let mut prepared = Vec::with_capacity(specs.len());
-    for spec in specs {
+    // Keep the reservations here as well as in each returned clone: a failed
+    // preparation drops its own guard before removing partial files/records.
+    for (spec, startup_lock) in specs.iter().zip(startup_locks.iter().cloned()) {
         match prepare_clone_from_snapshot(
             db,
             golden,
@@ -2983,6 +3953,7 @@ pub(crate) fn prepare_forks_reusing(
             &snapshot_dir,
             spec,
             &mut reserved_ports,
+            startup_lock,
         ) {
             Ok(clone) => prepared.push(clone),
             Err(error) => {
@@ -3061,7 +4032,7 @@ pub(crate) fn rollback_retained_fork_snapshot(
                 ),
             ));
         }
-        if !snapshot_dir.join("source-continues-v1").is_file() {
+        if !snapshot_has(snapshot_dir, "source-continues-v1") {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             rollback_uncommitted_disk_generation(&vm_data_dir(golden), snapshot_dir)?;
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -3087,7 +4058,7 @@ pub(crate) fn rollback_retained_fork_snapshot(
     if let Err(stop_error) = stop_snapshot_guardian(snapshot_dir) {
         tracing::warn!(path = %snapshot_dir.display(), %stop_error, "failed to stop rolled-back RAM guardian");
         rollback_errors.push(format!("RAM guardian cleanup failed: {stop_error}"));
-    } else if let Err(remove_error) = std::fs::remove_dir_all(snapshot_dir) {
+    } else if let Err(remove_error) = remove_snapshot_tree(snapshot_dir) {
         tracing::warn!(path = %snapshot_dir.display(), %remove_error, "failed to remove rolled-back fork snapshot");
         if remove_error.kind() != std::io::ErrorKind::NotFound {
             rollback_errors.push(format!("snapshot cleanup failed: {remove_error}"));
@@ -3150,6 +4121,7 @@ pub(crate) fn retained_snapshot_matches_golden(
         && reusable_snapshot_path(snapshot_root, &snapshot.path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_clone_from_snapshot(
     db: &SmolvmDb,
     golden: &str,
@@ -3158,6 +4130,7 @@ fn prepare_clone_from_snapshot(
     snapshot_dir: &Path,
     spec: &ForkSpec<'_>,
     reserved_ports: &mut ReservedPorts,
+    startup_lock: std::sync::Arc<ForkSourceLock>,
 ) -> Result<PreparedFork> {
     let clone = spec.clone;
     let clone_dir = vm_data_dir(clone);
@@ -3168,6 +4141,9 @@ fn prepare_clone_from_snapshot(
         }
         std::fs::create_dir_all(&clone_dir)
             .map_err(|e| Error::agent("create clone dir", e.to_string()))?;
+        // A clone of each of the source's volumes, as the capture left them.
+        #[cfg(unix)]
+        crate::mighty_volume::clone_for_branch(golden_dir, &clone_dir, clone)?;
 
         let golden_layers = crate::agent::machine_layers_cache_dir(golden);
         #[cfg(target_os = "linux")]
@@ -3214,6 +4190,8 @@ fn prepare_clone_from_snapshot(
         }
         apply_clone_labels(&mut clone_rec.labels, spec.labels);
 
+        // Ports the source's run picked for itself stay with that run.
+        clone_rec.allocated_ports.clear();
         let mut port_remaps = Vec::new();
         if !spec.pinned_ports.is_empty() {
             clone_rec.ports = spec.pinned_ports.to_vec();
@@ -3274,7 +4252,7 @@ fn prepare_clone_from_snapshot(
         clone_rec.forkable = spec.clone_forkable;
         clone_rec.forkpoint_held = spec.hold;
         clone_rec.fork_env = spec.fork_env.to_vec();
-        db.insert_vm(clone, &clone_rec)?;
+        clone_rec = db.insert_vm_for_launch(clone, &clone_rec)?;
 
         let t_disk = std::time::Instant::now();
         clone_fork_disks(golden_dir, snapshot_dir, &clone_dir)?;
@@ -3284,6 +4262,7 @@ fn prepare_clone_from_snapshot(
             "fork: clone disk overlays created"
         );
         Ok(PreparedFork {
+            startup_lock,
             snapshot_dir: snapshot_dir.to_path_buf(),
             clone_record: clone_rec,
             port_remaps,
@@ -3294,6 +4273,14 @@ fn prepare_clone_from_snapshot(
 
     if result.is_err() {
         let _ = db.remove_vm(clone);
+        // The volumes cloned for it, and its record of them, which is kept
+        // outside its directory: left, the clones stayed in the store and
+        // the next branch of this name was refused their names.
+        #[cfg(unix)]
+        {
+            crate::mighty_volume::delete_owned(&clone_dir);
+            crate::mighty_volume::forget(&clone_dir);
+        }
         let _ = std::fs::remove_dir_all(&clone_dir);
     }
     result
@@ -3311,6 +4298,10 @@ fn prepare_clone_from_snapshot(
 fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Result<()> {
     #[cfg(target_os = "windows")]
     let _ = snapshot_dir;
+    // The clone's disks are backed by the source's, so a lazily restored
+    // source must hold every chunk first.
+    #[cfg(unix)]
+    crate::lazy_disk::settle(gdir)?;
     // The golden's actual disks that exist, resolved by file presence (`.qcow2`
     // if the golden is itself a clone, else `.raw`) — the same single source of
     // truth the agent manager uses. Each entry pairs the canonical `.raw`
@@ -3328,7 +4319,28 @@ fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Resul
             .collect()
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let disks = read_generation_fork_disks(snapshot_dir)?.unwrap_or_else(fallback_disks);
+    let (disks, _gc_guards) = match read_generation_fork_disks(gdir, snapshot_dir)? {
+        Some(disks) => (disks, Vec::new()),
+        // A frozen source's active disks are the clone's base. Nothing may
+        // replace them while branches read them, so a base whose chain has
+        // grown deep is swapped for a short one before the clone stacks on it.
+        None => {
+            let mut guards = Vec::new();
+            let mut disks = fallback_disks();
+            for (raw, src, format) in &mut disks {
+                if *format != crate::data::disk::DiskFormat::Qcow2 {
+                    continue;
+                }
+                let Some((id, _)) = FORK_DISK_ROLES.iter().find(|(_, role)| role == raw) else {
+                    continue;
+                };
+                let (base, guard) = compact::shallow_clone_base(gdir, id, src)?;
+                *src = base;
+                guards.extend(guard);
+            }
+            (disks, guards)
+        }
+    };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let disks = fallback_disks();
 
@@ -3340,10 +4352,24 @@ fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Resul
         // header), then copy the `.formatted` markers so the clone never
         // reformats and wipes the inherited filesystem.
         let mut specs = Vec::with_capacity(disks.len());
+        // The golden's VMM owns the files these name: each base becomes the
+        // clone's recorded backing only once admitted as the golden's own
+        // disk (no link, a chain root attached), by the real path checked.
+        let owner = crate::disk_grants::machine_owner(gdir);
         for (raw, src, fmt) in &disks {
+            refuse_linked_disk(src)?;
+            let admitted = match fmt {
+                crate::data::disk::DiskFormat::Raw => {
+                    crate::disk_grants::admit_raw(src, owner, "branch")?
+                }
+                crate::data::disk::DiskFormat::Qcow2 => {
+                    crate::disk_grants::admit_chain(src, owner, "branch")?
+                }
+            };
             let base = src
                 .canonicalize()
                 .map_err(|e| Error::agent("clone disk", format!("{}: {e}", src.display())))?;
+            admitted.check_path(&base)?;
             let overlay = clone_dir.join(Path::new(raw).with_extension("qcow2"));
             specs.push((overlay, base, *fmt));
         }
@@ -3352,10 +4378,7 @@ fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Resul
             // Marker basename is the disk stem + ".formatted" (same for the
             // golden's `.raw`/`.qcow2` and the clone's `.qcow2`).
             let marker = Path::new(raw).with_extension("formatted");
-            let src_marker = gdir.join(&marker);
-            if src_marker.exists() {
-                let _ = std::fs::copy(&src_marker, clone_dir.join(&marker));
-            }
+            copy_formatted_marker(&gdir.join(&marker), &clone_dir.join(&marker));
         }
     }
     #[cfg(target_os = "macos")]
@@ -3388,10 +4411,7 @@ fn clone_fork_disks(gdir: &Path, snapshot_dir: &Path, clone_dir: &Path) -> Resul
                     .map_err(|e| Error::agent("clone disk", format!("{}: {e}", src.display())))?;
             }
             let marker = Path::new(raw).with_extension("formatted");
-            let src_marker = gdir.join(&marker);
-            if src_marker.exists() {
-                let _ = std::fs::copy(&src_marker, clone_dir.join(&marker));
-            }
+            copy_formatted_marker(&gdir.join(&marker), &clone_dir.join(&marker));
         }
     }
     Ok(())
@@ -3540,6 +4560,7 @@ fn build_rejuvenation_script(
     seed: &str,
     host_epoch: u64,
     record: &VmRecord,
+    keep_machine_id: bool,
 ) -> String {
     // An image machine's identity files live in the workload container's
     // rootfs, NOT the VM rootfs the agent execs in — writing them unprefixed
@@ -3553,7 +4574,7 @@ fn build_rejuvenation_script(
             let owner = crate::workload::persistent_overlay_owner_with_lineage(
                 clone,
                 record.golden.as_deref(),
-                record.fork_overlay_owner.as_deref(),
+                record.overlay_lineage(),
             );
             let merged = format!("/storage/overlays/persistent-{owner}/merged");
             let container_id = format!("/storage/overlays/persistent-{owner}/main_container_id");
@@ -3679,6 +4700,20 @@ fn build_rejuvenation_script(
         "echo 'rejuvenate-stage=clock-skipped' >&2".to_string()
     };
     let hosts_block = rejuvenation_hosts_script(&root, clone);
+    // `keep_machine_id` is the one opt-out of the fail-hard identity set: a
+    // same-tenant fan-out may keep the source's machine-id so per-machine caches
+    // keyed by it (Nx names its cache database after it) survive the fork. SSH
+    // host keys and the hostname are never kept.
+    let machine_id_block = if keep_machine_id {
+        "echo 'rejuvenate-stage=machine-id-kept' >&2; ".to_string()
+    } else {
+        format!(
+            "printf '%s\\n' \"$MID\" > {root}/etc/machine-id; \
+             if [ -f {root}/var/lib/dbus/machine-id ] && [ ! -L {root}/var/lib/dbus/machine-id ]; then \
+                 printf '%s\\n' \"$MID\" > {root}/var/lib/dbus/machine-id; \
+             fi; "
+        )
+    };
     format!(
         "set -e; \
          echo 'rejuvenate-stage=overlay' >&2; \
@@ -3694,10 +4729,7 @@ fn build_rejuvenation_script(
          MID=$(printf '%.32s' '{s}'); \
          printf '%s\\n' '{c}' > {root}/etc/hostname; \
          {hosts_block}; \
-         printf '%s\\n' \"$MID\" > {root}/etc/machine-id; \
-         if [ -f {root}/var/lib/dbus/machine-id ] && [ ! -L {root}/var/lib/dbus/machine-id ]; then \
-             printf '%s\\n' \"$MID\" > {root}/var/lib/dbus/machine-id; \
-         fi; \
+         {machine_id_block}\
          {ssh_block}; \
          rm -rf {root}/var/lib/cloud/instance {root}/var/lib/cloud/instances/* {root}/var/lib/cloud/data/instance-id 2>/dev/null || true; \
          umask 077; \
@@ -3708,6 +4740,7 @@ fn build_rejuvenation_script(
         s = seed,
         clock_block = clock_block,
         hosts_block = hosts_block,
+        machine_id_block = machine_id_block,
         runtime_hostname = runtime_hostname,
         restored_container = restored_container,
         state_dir = smolvm_protocol::forkpoint::STATE_DIR,
@@ -3768,12 +4801,20 @@ fn clock_reset_failed(stderr: &[u8]) -> bool {
 /// (no `RNDADDENTROPY`/VMGENID yet) and does not re-address the network
 /// (MAC/IP; safe under the default TSI backend) — both are follow-ups.
 pub fn rejuvenate_clone(clone: &str, record: &VmRecord) -> Result<()> {
+    rejuvenate_clone_with(clone, record, false)
+}
+
+/// [`rejuvenate_clone`] with the machine-id opt-out: `keep_machine_id` leaves
+/// `/etc/machine-id` (and the dbus copy) as the source's. Everything else
+/// (hostname, SSH host keys, cloud-init state, clock, RNG) is still re-minted
+/// and still fail-closed. Only for clones that stay within the source's tenant.
+pub fn rejuvenate_clone_with(clone: &str, record: &VmRecord, keep_machine_id: bool) -> Result<()> {
     let sock = vm_data_dir(clone).join("agent.sock");
     let seed = host_random_hex(64)?;
 
     let mut last_err = String::from("unknown error");
     for attempt in 1..=REJUVENATE_ATTEMPTS {
-        match rejuvenate_once(&sock, clone, &seed, record) {
+        match rejuvenate_once(&sock, clone, &seed, record, keep_machine_id) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 tracing::warn!(
@@ -3797,6 +4838,46 @@ pub fn rejuvenate_clone(clone: &str, record: &VmRecord) -> Result<()> {
     ))
 }
 
+/// Confirm a restored guest that keeps its identity (a resume, a rewind) can
+/// run a program, before its restore is reported as done. The agent answers
+/// its ping from memory, so a guest whose agent rootfs changed under its frozen
+/// processes looks alive while every program it starts dies with a signal; a
+/// clone finds that out from its re-mint script, this is the same check for a
+/// guest that runs none.
+pub fn probe_restored_guest(name: &str) -> Result<()> {
+    let sock = vm_data_dir(name).join("agent.sock");
+    let failed = |detail: String| {
+        Error::agent(
+            "probe restored guest",
+            format!(
+                "the restored guest cannot run a program ({detail}); its live state was captured \
+                 on an agent rootfs this host does not boot it with, so stop the machine and \
+                 start it cold, or restore the checkpoint again"
+            ),
+        )
+    };
+    let mut client = AgentClient::connect_with_retry(&sock)
+        .map_err(|e| failed(format!("agent connect: {e}")))?;
+    match client.vm_exec(
+        vec!["/bin/true".into()],
+        vec![],
+        None,
+        Some(REJUVENATE_TIMEOUT),
+        None,
+    ) {
+        Ok((0, _, _)) => Ok(()),
+        Ok((code, _, stderr)) => Err(failed(format!(
+            "/bin/true exited {code}{}",
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", String::from_utf8_lossy(&stderr).trim())
+            }
+        ))),
+        Err(e) => Err(failed(format!("exec: {e}"))),
+    }
+}
+
 /// One attempt: connect to the clone's agent and run the re-mint script. Any
 /// connect error, exec error, or non-zero exit is a failure (fail-closed).
 fn rejuvenate_once(
@@ -3804,6 +4885,7 @@ fn rejuvenate_once(
     clone: &str,
     seed: &str,
     record: &VmRecord,
+    keep_machine_id: bool,
 ) -> std::result::Result<(), String> {
     let mut client =
         AgentClient::connect_with_retry(sock).map_err(|e| format!("agent connect: {e}"))?;
@@ -3811,7 +4893,13 @@ fn rejuvenate_once(
     // keeps the Linux/KVM correction within the exec round-trip of host time
     // instead of reusing an epoch made stale by retries. Other hosts pass zero:
     // their libkrun time-sync pusher already owns CLOCK_REALTIME correction.
-    let script = build_rejuvenation_script(clone, seed, rejuvenation_host_epoch(), record);
+    let script = build_rejuvenation_script(
+        clone,
+        seed,
+        rejuvenation_host_epoch(),
+        record,
+        keep_machine_id,
+    );
     match client.vm_exec(
         rejuvenation_command(script),
         vec![],
@@ -3985,7 +5073,7 @@ pub fn write_fork_env(clone: &str, record: &VmRecord, env: &[(String, String)]) 
     let owner = crate::workload::persistent_overlay_owner_with_lineage(
         clone,
         record.golden.as_deref(),
-        record.fork_overlay_owner.as_deref(),
+        record.overlay_lineage(),
     );
     let merged = format!("/storage/overlays/persistent-{owner}/merged");
     let sock = vm_data_dir(clone).join("agent.sock");
@@ -4053,7 +5141,7 @@ pub fn activate_held_fork(
     let owner = crate::workload::persistent_overlay_owner_with_lineage(
         clone,
         record.golden.as_deref(),
-        record.fork_overlay_owner.as_deref(),
+        record.overlay_lineage(),
     );
     let merged_root = format!("/storage/overlays/persistent-{owner}/merged");
     let env_path = if record.image.is_some() {
@@ -4423,7 +5511,7 @@ fn check_pinned_ports_keep_network_backend(
     if pinned_ports.is_empty() {
         return Ok(());
     }
-    let golden_backend = golden_rec.launch_network_plan().backend;
+    let golden_backend = golden_rec.running_network_backend();
     let mut clone_rec = golden_rec.clone();
     clone_rec.ports = pinned_ports.to_vec();
     if clone_rec.launch_network_plan().backend == golden_backend {
@@ -4431,6 +5519,7 @@ fn check_pinned_ports_keep_network_backend(
     }
     let runs = match golden_backend {
         EffectiveNetworkBackend::None => "has no network",
+        EffectiveNetworkBackend::Host => "shares host ports directly",
         EffectiveNetworkBackend::Tsi => "runs on TSI networking because it publishes no ports",
         EffectiveNetworkBackend::VirtioNet => "runs on virtio-net networking",
     };
@@ -4444,6 +5533,31 @@ fn check_pinned_ports_keep_network_backend(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn the_trim_reaches_each_writable_guest_disk_once() {
+        let mounts = "\
+/dev/vda /storage ext4 rw,noatime 0 0
+/dev/vdb /oldroot/mnt/overlay ext4 rw,noatime 0 0
+/dev/vda /storage/workspace ext4 rw,noatime 0 0
+/dev/vdc /mnt/layers ext4 ro,noatime 0 0
+none / overlay rw,relatime 0 0
+tmpfs /tmp tmpfs rw 0 0
+";
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), mounts).unwrap();
+        let output = std::process::Command::new("awk")
+            .arg(super::WRITABLE_GUEST_DISKS)
+            .arg(file.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "/storage\n/oldroot/mnt/overlay\n"
+        );
+    }
+
     #[test]
     fn clone_labels_override_inherited_ones_and_keep_the_rest() {
         let mut labels = std::collections::BTreeMap::from([
@@ -4470,6 +5584,9 @@ mod tests {
     /// swept; one beside a machine that still exists is left to its export.
     #[test]
     fn a_left_export_directory_is_swept_once_its_machine_is_gone() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let vms = tempfile::tempdir().unwrap();
         std::fs::create_dir(vms.path().join("live")).unwrap();
         let live = vms.path().join(".live.export-abc123");
@@ -4579,7 +5696,8 @@ mod tests {
                 .unwrap();
             std::fs::set_permissions(&snapshot, std::fs::Permissions::from_mode(original_mode))
                 .unwrap();
-            prepare_isolated_snapshot_permissions(&root, &snapshot).unwrap();
+            let pinned = crate::nofollow::pin_dir(temp.path(), &["s"], false).unwrap();
+            prepare_isolated_snapshot_permissions(&pinned, "generation").unwrap();
             assert_eq!(
                 std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
                 0o711
@@ -4593,6 +5711,150 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    /// A machine's first fork makes its snapshot index: without it no
+    /// generation directory can be created and no branch is made.
+    #[test]
+    fn pinning_a_missing_snapshot_index_makes_it() {
+        let machine = tempfile::tempdir().unwrap();
+        let root = pin_machine_subdir(machine.path(), "s", true).unwrap();
+        std::fs::create_dir(root.join("generation")).unwrap();
+        assert!(machine.path().join("s").join("generation").is_dir());
+    }
+
+    /// The modes are set on the directories themselves: an index swapped
+    /// for a link to a host directory is refused, never chmodded through.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_permissions_never_follow_a_linked_index_or_generation() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let host = temp.path().join("host");
+        std::fs::create_dir(&host).unwrap();
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let machine = temp.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        std::os::unix::fs::symlink(&host, machine.join("s")).unwrap();
+        assert!(pin_machine_subdir(&machine, "s", true).is_err());
+        std::fs::remove_file(machine.join("s")).unwrap();
+        let root = pin_machine_subdir(&machine, "s", true).unwrap();
+        std::os::unix::fs::symlink(&host, machine.join("s").join("generation")).unwrap();
+        assert!(prepare_isolated_snapshot_permissions(&root, "generation").is_err());
+        assert_eq!(
+            std::fs::metadata(&host).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+    }
+
+    /// Removing a generation, listing generations and reading their markers
+    /// never go through a machine's `s` swapped for a link to another
+    /// machine's: the other machine's generation survives.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_linked_snapshot_index_reaches_no_other_machines_generations() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("other");
+        let victim = other.join("s").join("0123abcd");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("source-continues-v1"), b"").unwrap();
+        std::fs::write(victim.join("generation-disks.tsv"), b"x").unwrap();
+        let machine = temp.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        std::os::unix::fs::symlink(other.join("s"), machine.join("s")).unwrap();
+        let named = machine.join("s").join("0123abcd");
+
+        assert!(!snapshot_has(&named, "source-continues-v1"));
+        assert!(!fork_continue_snapshot(&named));
+        assert!(read_snapshot_file(&named, "generation-disks.tsv", 64).is_err());
+        assert!(list_snapshot_dirs(&machine.join("s")).is_err());
+        assert!(remove_snapshot_tree(&named).is_err());
+        assert!(victim.join("source-continues-v1").exists());
+
+        // a generation that is itself a link is listed as nothing
+        std::fs::remove_file(machine.join("s")).unwrap();
+        std::fs::create_dir(machine.join("s")).unwrap();
+        std::os::unix::fs::symlink(&victim, machine.join("s").join("0123abcd")).unwrap();
+        assert!(list_snapshot_dirs(&machine.join("s")).unwrap().is_empty());
+        remove_snapshot_tree(&named).unwrap();
+        assert!(
+            victim.join("source-continues-v1").exists(),
+            "only the link went"
+        );
+    }
+
+    /// Snapshot metadata is never published through a generation swapped for
+    /// a link, and a link left at the partial's name fails the write.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn snapshot_metadata_is_never_written_through_a_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = temp.path().join("host");
+        std::fs::create_dir(&host).unwrap();
+        let machine = temp.path().join("machine");
+        std::fs::create_dir_all(machine.join("s")).unwrap();
+        std::os::unix::fs::symlink(&host, machine.join("s").join("0123abcd")).unwrap();
+        let path = machine.join("s").join("0123abcd").join("block-pivots.tsv");
+        assert!(atomic_write_snapshot_file(&path, b"x").is_err());
+        assert_eq!(std::fs::read_dir(&host).unwrap().count(), 0);
+
+        std::fs::remove_file(machine.join("s").join("0123abcd")).unwrap();
+        std::fs::create_dir(machine.join("s").join("0123abcd")).unwrap();
+        let victim = host.join("victim");
+        std::fs::write(&victim, b"host").unwrap();
+        std::os::unix::fs::symlink(
+            &victim,
+            machine
+                .join("s")
+                .join("0123abcd")
+                .join("block-pivots.tsv.partial"),
+        )
+        .unwrap();
+        assert!(atomic_write_snapshot_file(&path, b"x").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"host");
+    }
+
+    /// A generation manifest naming any file but the golden's own disk (a
+    /// host file, another machine's disk) is refused, so it never becomes a
+    /// clone's backing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_generation_manifest_naming_a_foreign_base_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let golden = temp.path().join("golden");
+        let generation = golden.join("s").join("0123abcd");
+        std::fs::create_dir_all(&generation).unwrap();
+        std::fs::create_dir_all(golden.join("d").join("0123abcd")).unwrap();
+        let own = golden.join(crate::data::storage::STORAGE_DISK_FILENAME);
+        std::fs::write(&own, b"disk").unwrap();
+        let foreign = temp.path().join("secret");
+        std::fs::write(&foreign, b"secret").unwrap();
+        let manifest = |base: &Path| {
+            std::fs::write(
+                generation.join("generation-disks.tsv"),
+                format!(
+                    "{}\t{}\traw\n",
+                    crate::data::storage::STORAGE_DISK_FILENAME,
+                    base.display()
+                ),
+            )
+            .unwrap()
+        };
+        manifest(&foreign);
+        let error = read_generation_fork_disks(&golden, &generation).unwrap_err();
+        assert!(
+            error.to_string().contains("not the golden's own disk"),
+            "{error}"
+        );
+        manifest(&own);
+        let disks = read_generation_fork_disks(&golden, &generation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(disks[0].1, own.canonicalize().unwrap());
+        // the golden's raw disk swapped for a link is refused before it is admitted
+        std::fs::remove_file(&own).unwrap();
+        std::os::unix::fs::symlink(&foreign, &own).unwrap();
+        assert!(refuse_linked_disk(&own).is_err());
     }
 
     #[test]
@@ -4626,6 +5888,26 @@ mod tests {
     }
 
     #[test]
+    fn captures_in_flight_count_against_branch_headroom() {
+        // Host 100 GiB available, slice room 40 GiB plus a 4 GiB reserve.
+        assert_eq!(
+            branch_available_mib(102_400, Some(40_960), 4096, 0, 0),
+            45_056
+        );
+        // Promised growth and a capture's unwritten tmpfs both come off.
+        assert_eq!(
+            branch_available_mib(102_400, Some(40_960), 4096, 1024, 0),
+            44_032
+        );
+        assert_eq!(
+            branch_available_mib(102_400, Some(40_960), 4096, 1024, 41_984),
+            2048
+        );
+        // Without a slice the host decides; never below zero.
+        assert_eq!(branch_available_mib(8192, None, 4096, 0, 41_984), 0);
+    }
+
+    #[test]
     fn branch_memory_admission_scales_with_children_and_new_generation() {
         assert_eq!(branch_admission_required_mib(8, 64, 1024, 512), Some(2048));
         assert_eq!(branch_admission_required_mib(8, 64, 1024, 0), Some(1536));
@@ -4637,10 +5919,160 @@ mod tests {
 
     #[test]
     fn branch_reserve_defaults_to_five_percent_within_bounds() {
-        assert_eq!(default_branch_reserve_mib(64 * 1024), 3276);
-        assert_eq!(default_branch_reserve_mib(256 * 1024), 4096);
-        assert_eq!(default_branch_reserve_mib(4 * 1024), 512);
-        assert_eq!(default_branch_reserve_mib(800), 400);
+        assert_eq!(default_branch_reserve_mib(64 * 1024, 0), 3276);
+        assert_eq!(default_branch_reserve_mib(256 * 1024, 0), 4096);
+        assert_eq!(default_branch_reserve_mib(4 * 1024, 0), 512);
+        assert_eq!(default_branch_reserve_mib(800, 0), 400);
+    }
+
+    #[test]
+    fn branch_reserve_keeps_the_host_reserve_on_big_hosts() {
+        let host = 755 * 1024;
+        let host_reserved = crate::systemd_scope::host_reserved_memory_mib(host, None);
+        assert_eq!(default_branch_reserve_mib(host, host_reserved), 46387);
+        // The host reserve never lowers the old default.
+        assert_eq!(default_branch_reserve_mib(64 * 1024, 1024), 3276);
+        assert_eq!(default_branch_reserve_mib(64 * 1024, 8192), 8192);
+    }
+
+    #[test]
+    fn each_child_is_charged_its_overhead_plus_a_share_of_its_guest() {
+        // A 32 GiB child at the default quarter: 64 + 8192 MiB.
+        assert_eq!(
+            branch_child_charge_mib(64, DEFAULT_BRANCH_CHILD_GROWTH_FRACTION, 32 * 1024),
+            8256
+        );
+        assert_eq!(branch_child_charge_mib(64, 0.0, 32 * 1024), 64);
+        assert_eq!(branch_child_charge_mib(64, 1.0, 1000), 1064);
+        // Rounded up so a tiny share is never free.
+        assert_eq!(branch_child_charge_mib(0, 0.25, 3), 1);
+        // A 755 GiB host at 200 GiB free fits 19 such children above its reserve.
+        let required = |n| branch_admission_required_mib(n, 8256, 46387, 0).unwrap();
+        assert!(required(19) <= 200 * 1024);
+        assert!(required(20) > 200 * 1024);
+    }
+
+    #[test]
+    fn the_slices_room_is_its_cap_less_what_reclaim_cannot_free() {
+        const GIB: u64 = 1 << 30;
+        // worker-0 at the kill: 710 GiB cap, 709 GiB charged, of which 100 GiB
+        // file pages but 90 GiB of those shmem (guest RAM): 10 GiB reclaimable
+        let stat = format!(
+            "anon {}\nfile {}\nshmem {}\n",
+            600 * GIB,
+            100 * GIB,
+            90 * GIB
+        );
+        let free = slice_free_bytes(
+            &format!("{}\n", 710 * GIB),
+            &format!("{}\n", 709 * GIB),
+            &stat,
+        );
+        assert_eq!(free, Some(11 * GIB));
+        assert_eq!(
+            slice_free_bytes("max\n", "1", &stat),
+            None,
+            "no cap, no bound"
+        );
+        assert_eq!(
+            slice_free_bytes("10", "1", "anon 1\n"),
+            None,
+            "no file line, no guess"
+        );
+    }
+
+    #[test]
+    fn growth_owed_is_each_childs_charge_less_what_it_already_holds() {
+        // 16 GiB children charged 64 MiB + 25%: 4160 MiB each.
+        let charge = branch_child_charge_mib(64, 0.25, 16384);
+        assert_eq!(charge, 4160);
+        // Fresh, half grown, and grown past its charge (owes nothing, never negative).
+        let children = [(16384, 0), (16384, 2080), (16384, 9000)];
+        assert_eq!(branch_growth_owed_mib(children, 64, 0.25), 4160 + 2080);
+        // No growth charge (laptops): only the boot overhead is owed until used.
+        assert_eq!(
+            branch_growth_owed_mib([(16384, 0), (16384, 100)], 64, 0.0),
+            64
+        );
+        assert_eq!(branch_growth_owed_mib(std::iter::empty(), 64, 0.25), 0);
+    }
+
+    #[test]
+    fn a_burst_of_batches_is_refused_once_promised_growth_fills_the_host() {
+        // 2026-11-15: 722 GiB free, 45 GiB reserve, 16 GiB children charged
+        // 4160 MiB each. Without the owed growth every batch saw 722 GiB free
+        // and all 244 children got in; with it admission stops near 162.
+        let available_mib = 722 * 1024;
+        let reserve_mib = 45 * 1024;
+        let per_child = branch_child_charge_mib(64, 0.25, 16384);
+        let mut running: Vec<(u64, u64)> = Vec::new();
+        let mut admitted = 0;
+        for _batch in 0..61 {
+            let owed = branch_growth_owed_mib(running.iter().copied(), 64, 0.25);
+            let free = u64::saturating_sub(available_mib, owed);
+            let required = branch_admission_required_mib(4, per_child, reserve_mib, 0).unwrap();
+            if free >= required {
+                running.extend([(16384, 0); 4]);
+                admitted += 4;
+            }
+        }
+        assert!(admitted < 244, "admitted {admitted}");
+        assert!(
+            admitted as u64 * per_child <= available_mib - reserve_mib,
+            "promised {} MiB of {} MiB",
+            admitted as u64 * per_child,
+            available_mib - reserve_mib
+        );
+    }
+
+    #[test]
+    fn child_growth_fraction_defaults_clamps_and_rejects_junk() {
+        assert_eq!(branch_child_growth_fraction(None, 0.25).unwrap(), 0.25);
+        assert_eq!(branch_child_growth_fraction(None, 0.0).unwrap(), 0.0);
+        // An explicit value wins over either default.
+        assert_eq!(branch_child_growth_fraction(Some("0.5"), 0.0).unwrap(), 0.5);
+        assert_eq!(
+            branch_child_growth_fraction(Some(" 0 "), 0.25).unwrap(),
+            0.0
+        );
+        assert_eq!(branch_child_growth_fraction(Some("3"), 0.25).unwrap(), 1.0);
+        assert_eq!(branch_child_growth_fraction(Some("-1"), 0.25).unwrap(), 0.0);
+        assert!(branch_child_growth_fraction(Some("NaN"), 0.25).is_err());
+        assert!(branch_child_growth_fraction(Some("lots"), 0.25).is_err());
+    }
+
+    #[test]
+    fn only_serve_on_a_large_host_gets_the_stricter_branch_defaults() {
+        let host_reserved = |total| crate::systemd_scope::host_reserved_memory_mib(total, None);
+        // 755 GiB worker under serve: host reserve + quarter-guest growth.
+        let worker = 755 * 1024;
+        assert_eq!(
+            branch_admission_defaults(worker, true, host_reserved(worker)),
+            (46387, 0.25)
+        );
+        // The same host from the CLI keeps the old defaults.
+        assert_eq!(
+            branch_admission_defaults(worker, false, host_reserved(worker)),
+            (4096, 0.0)
+        );
+        // A 64 GiB dev box keeps them even under serve.
+        let dev = 64 * 1024;
+        assert_eq!(
+            branch_admission_defaults(dev, true, host_reserved(dev)),
+            (3276, 0.0)
+        );
+        // 128 GiB is the threshold.
+        let edge = 128 * 1024;
+        assert_eq!(
+            branch_admission_defaults(edge, true, host_reserved(edge)),
+            (8192, 0.25)
+        );
+        assert_eq!(
+            branch_admission_defaults(edge - 1, true, host_reserved(edge - 1)),
+            (4096, 0.0)
+        );
+        // SMOLVM_HOST_RESERVED_MEMORY_MB=0 leaves the old reserve on a worker.
+        assert_eq!(branch_admission_defaults(worker, true, 0), (4096, 0.25));
     }
 
     #[test]
@@ -4712,7 +6144,7 @@ mod tests {
         let generation = temp.path().join("d/generation");
         std::fs::create_dir_all(&generation).unwrap();
         let relocated = generation.join("storage.base.qcow2");
-        stage_relocated_qcow2_backings(&top, &relocated).unwrap();
+        stage_relocated_qcow2_backings(&top, &relocated, None).unwrap();
         std::fs::rename(&top, &relocated).unwrap();
 
         assert_eq!(qcow2_backing_depth(&relocated).unwrap(), 1);
@@ -4723,18 +6155,94 @@ mod tests {
         );
     }
 
-    /// A process running this very binary is this engine's; one running any other
-    /// binary, as a VM left over from before an upgrade does, is not.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_source_on_another_engine_binary_is_told_apart() {
-        assert!(!source_runs_another_engine(std::process::id() as i32));
-        let mut other = std::process::Command::new("sleep")
+    fn a_clone_gets_a_formatted_marker_but_never_what_a_link_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let golden = temp.path().join("golden");
+        let clone = temp.path().join("clone");
+        std::fs::create_dir_all(&golden).unwrap();
+        std::fs::create_dir_all(&clone).unwrap();
+        let secret = temp.path().join("secret");
+        std::fs::write(&secret, b"host secret").unwrap();
+
+        // The golden's VMM made its marker a link to a host file.
+        std::os::unix::fs::symlink(&secret, golden.join("storage.formatted")).unwrap();
+        copy_formatted_marker(
+            &golden.join("storage.formatted"),
+            &clone.join("storage.formatted"),
+        );
+        assert!(!clone.join("storage.formatted").exists());
+
+        std::fs::write(golden.join("overlay.formatted"), b"1").unwrap();
+        // And left a link where the clone's marker goes.
+        std::os::unix::fs::symlink(&secret, clone.join("overlay.formatted")).unwrap();
+        copy_formatted_marker(
+            &golden.join("overlay.formatted"),
+            &clone.join("overlay.formatted"),
+        );
+        assert_eq!(
+            std::fs::read(clone.join("overlay.formatted")).unwrap(),
+            b"1"
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"host secret");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relocating_refuses_to_link_a_backing_root_did_not_attach() {
+        let passwd = Path::new("/etc/passwd");
+        if unsafe { libc::geteuid() } == 0 || !passwd.is_file() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        // A relative name that is a link the VMM left to a root-owned file:
+        // the link would land in the machine's own directory, and the next
+        // launch hands that directory, links and all, to the machine's uid.
+        std::os::unix::fs::symlink(passwd, temp.path().join("0")).unwrap();
+        let top = temp.path().join("storage.qcow2");
+        write_test_qcow2(&top, Some("0"));
+        // As long as a real qcow2 header.
+        let mut header = std::fs::read(&top).unwrap();
+        header.resize(512, 0);
+        std::fs::write(&top, header).unwrap();
+        let generation = temp.path().join("d/generation");
+        std::fs::create_dir_all(&generation).unwrap();
+        let relocated = generation.join("storage.base.qcow2");
+
+        crate::disk_grants::enforce_on_this_thread(Some(temp.path().join("grants")));
+        let refused = stage_relocated_qcow2_backings(&top, &relocated, None);
+        let linked_anyway = generation.join("0").exists();
+        // A chain the machine owns still relocates.
+        std::fs::remove_file(temp.path().join("0")).unwrap();
+        std::fs::write(temp.path().join("0"), vec![0_u8; 20]).unwrap();
+        let kept = stage_relocated_qcow2_backings(&top, &relocated, None);
+        crate::disk_grants::enforce_on_this_thread(None);
+
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("did not attach"), "{error}");
+        assert!(!linked_anyway, "a refused backing was linked");
+        kept.unwrap();
+        assert!(generation.join("0").is_file());
+    }
+
+    /// A running record carrying a build id, as every engine now writes.
+    fn running_on_build(pid: u32, build: Option<&str>) -> VmRecord {
+        let mut record = VmRecord::new("golden".into(), 1, 128, vec![], vec![], false);
+        record.pid = Some(pid as i32);
+        record.engine_build = build.map(str::to_string);
+        record
+    }
+
+    /// Spawn a process that runs another binary than this test, waiting past
+    /// the window between spawn() and its exec in which it is still a copy of
+    /// this binary.
+    #[cfg(target_os = "linux")]
+    fn spawn_another_binary() -> std::process::Child {
+        let other = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .unwrap();
-        // spawn() returns once the child exists, which can be before its exec: until then
-        // it is still a copy of this binary, and the check below read "same engine"
         let own = std::fs::read_link("/proc/self/exe").unwrap();
         for _ in 0..200 {
             match std::fs::read_link(format!("/proc/{}/exe", other.id())) {
@@ -4742,7 +6250,106 @@ mod tests {
                 _ => std::thread::sleep(std::time::Duration::from_millis(5)),
             }
         }
-        let differs = source_runs_another_engine(other.id() as i32);
+        other
+    }
+
+    /// The build that started the source decides, not the file its process
+    /// runs: the same release installed twice (a CLI's embedded engine and an
+    /// SDK's cached copy) is one build, and a source on it is branched from
+    /// the other file, whatever else its record holds.
+    #[test]
+    fn a_source_this_build_started_is_branched() {
+        assert_eq!(
+            source_engine_refusal(&running_on_build(
+                std::process::id(),
+                Some(crate::ENGINE_BUILD)
+            )),
+            None
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let mut other = spawn_another_binary();
+            let same_build_other_file =
+                source_engine_refusal(&running_on_build(other.id(), Some(crate::ENGINE_BUILD)));
+            let _ = other.kill();
+            let _ = other.wait();
+            assert_eq!(same_build_other_file, None);
+        }
+        let mut stopped = running_on_build(std::process::id(), Some("0.0.1+000000000000"));
+        stopped.pid = None;
+        assert_eq!(
+            source_engine_refusal(&stopped),
+            None,
+            "a record without a process is not refused here"
+        );
+    }
+
+    /// A source an older engine started is branched after a roll, as long as
+    /// that engine is no older than the floor and recorded the agent rootfs
+    /// the machine runs on; one from before the floor, from a newer engine, or
+    /// without a rootfs on record is refused and names the build.
+    #[test]
+    fn a_source_another_build_started_is_branched_within_the_supported_releases() {
+        let refusal =
+            |build: &str, own: &str, rootfs: bool| source_release_refusal(build, own, rootfs);
+        assert_eq!(refusal("1.35.0+22a315c544e0", "1.37.6", true), None);
+        assert_eq!(refusal("1.37.5+aaaaaaaaaaaa", "1.37.6", true), None);
+        assert_eq!(
+            refusal("1.37.6+aaaaaaaaaaaa", "1.37.6", true),
+            None,
+            "two builds of one release"
+        );
+        assert_eq!(refusal(BRANCH_SOURCE_FLOOR, "2.0.0", true), None);
+        assert_eq!(
+            refusal("1.9.0+aaaaaaaaaaaa", "1.37.6", true).as_deref(),
+            Some("smolvm 1.9.0+aaaaaaaaaaaa"),
+            "releases compare as numbers, not text"
+        );
+        assert!(refusal("1.34.4+aaaaaaaaaaaa", "1.37.6", true).is_some());
+        assert!(refusal("1.37.7+aaaaaaaaaaaa", "1.37.6", true)
+            .unwrap()
+            .contains("newer than this engine"));
+        assert!(refusal("1.35.0+22a315c544e0", "1.37.6", false)
+            .unwrap()
+            .contains("agent rootfs"));
+        for unreadable in ["", "unknown", "1.37", "1.37.6.1+aaaa", "v1.37.6"] {
+            assert!(
+                refusal(unreadable, "1.37.6", true).is_some(),
+                "{unreadable}"
+            );
+        }
+
+        let mut record = running_on_build(std::process::id(), Some("0.0.1+000000000000"));
+        record.agent_rootfs_digest = Some(format!("sha256:{}", "1".repeat(64)));
+        assert_eq!(
+            source_engine_refusal(&record).as_deref(),
+            Some("smolvm 0.0.1+000000000000")
+        );
+    }
+
+    #[test]
+    fn a_release_is_read_from_a_build_or_a_version() {
+        assert_eq!(release_of("1.37.6+1da10925cec6"), Some((1, 37, 6)));
+        assert_eq!(release_of("1.37.6"), Some((1, 37, 6)));
+        assert_eq!(release_of("1.38.0-rc.1+abc"), Some((1, 38, 0)));
+        assert_eq!(release_of(crate::ENGINE_BUILD), release_of(crate::VERSION));
+        assert!(release_of(crate::VERSION) >= release_of(BRANCH_SOURCE_FLOOR));
+        assert_eq!(release_of("1.37"), None);
+        assert_eq!(release_of("unknown"), None);
+    }
+
+    /// A record from an engine that did not record its build falls back to the
+    /// binary: a process running this very binary is this engine's; one running
+    /// any other binary, as a VM left over from before an upgrade does, is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_source_on_another_engine_binary_is_told_apart() {
+        assert_eq!(
+            source_engine_refusal(&running_on_build(std::process::id(), None)),
+            None
+        );
+        let mut other = spawn_another_binary();
+        let differs = source_engine_refusal(&running_on_build(other.id(), None));
         let sleep_bin = std::fs::read_link(format!("/proc/{}/exe", other.id())).unwrap();
         // An embedding SDK boots VMs with its helper, not the host process: a
         // VM running that helper is this engine's, whatever the host runs.
@@ -4751,11 +6358,12 @@ mod tests {
             process_runs_another_binary(std::process::id() as i32, &sleep_bin);
         let _ = other.kill();
         let _ = other.wait();
-        assert!(differs);
+        assert!(differs.is_some());
         assert!(helper_is_this_engine);
         assert!(host_is_not_the_helper);
-        assert!(
-            !source_runs_another_engine(i32::MAX),
+        assert_eq!(
+            source_engine_refusal(&running_on_build(i32::MAX as u32, None)),
+            None,
             "an unreadable process is not refused"
         );
     }
@@ -4763,21 +6371,29 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn live_fork_refuses_an_unbounded_disk_chain() {
-        let temp = tempfile::tempdir().unwrap();
-        let raw = temp.path().join("base.raw");
-        std::fs::write(&raw, vec![0_u8; 20]).unwrap();
-        let mut backing = "base.raw".to_string();
-        for index in 0..MAX_FORK_DISK_CHAIN_DEPTH {
-            let name = if index + 1 == MAX_FORK_DISK_CHAIN_DEPTH {
-                crate::data::storage::STORAGE_DISK_FILENAME.replace(".raw", ".qcow2")
-            } else {
-                format!("layer-{index}.qcow2")
-            };
-            write_test_qcow2(&temp.path().join(&name), Some(&backing));
-            backing = name;
-        }
-        let error = ensure_fork_disk_chain_is_bounded(temp.path()).unwrap_err();
-        assert!(error.to_string().contains("safe limit is 32"));
+        let chain_of = |depth: usize| {
+            let temp = tempfile::tempdir().unwrap();
+            let raw = temp.path().join("base.raw");
+            std::fs::write(&raw, vec![0_u8; 20]).unwrap();
+            let mut backing = "base.raw".to_string();
+            for index in 0..depth {
+                let name = if index + 1 == depth {
+                    crate::data::storage::STORAGE_DISK_FILENAME.replace(".raw", ".qcow2")
+                } else {
+                    format!("layer-{index}.qcow2")
+                };
+                write_test_qcow2(&temp.path().join(&name), Some(&backing));
+                backing = name;
+            }
+            temp
+        };
+        // Past the depth compaction keeps chains under, a branch still goes
+        // ahead: the generation it makes is flattened once it commits.
+        let deep = chain_of(MAX_FORK_DISK_CHAIN_DEPTH);
+        ensure_fork_disk_chain_is_bounded(deep.path()).unwrap();
+        let runaway = chain_of(HARD_FORK_DISK_CHAIN_DEPTH);
+        let error = ensure_fork_disk_chain_is_bounded(runaway.path()).unwrap_err();
+        assert!(error.to_string().contains("the limit is 64"), "{error}");
         assert!(matches!(
             error,
             Error::Agent {
@@ -4807,14 +6423,45 @@ mod tests {
         std::fs::write(snapshot_dir.join("manifest.bin"), bytes).unwrap();
     }
 
+    /// A machine's control socket swapped for a link to another machine's
+    /// is refused: no command reaches the other machine.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_control_socket_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(other.join("control.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let machine = temp.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        std::os::unix::fs::symlink(other.join("control.sock"), machine.join("control.sock"))
+            .unwrap();
+        let error = control_socket_cmd_with_timeout(
+            &machine.join("control.sock"),
+            "STATUS",
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("connect control socket"),
+            "{error}"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "nothing connected to the other socket"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn snapshot_cleanup_terminates_only_the_recorded_guardian_generation() {
         use std::process::Command;
 
         let temp = tempfile::tempdir().unwrap();
-        let snapshot = temp.path().join("generation");
-        std::fs::create_dir(&snapshot).unwrap();
+        // in a machine directory of this user's, as smolvm lays snapshots out
+        let snapshot = temp.path().join("machine").join("s").join("generation");
+        std::fs::create_dir_all(&snapshot).unwrap();
         let mut child = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = child.id() as i32;
         let start_time = crate::process::process_start_time(pid).unwrap();
@@ -4875,9 +6522,20 @@ mod tests {
     /// `.<name>.fork-operation.lock` shape makes ambiguous to a naive split.
     #[test]
     fn a_lock_files_owner_round_trips_through_its_path() {
-        for source in ["golden", "worker.one", "a.b.c", "trailing.lock"] {
+        for source in [
+            "golden",
+            "worker.one",
+            "a.b.c",
+            "trailing.lock",
+            "odd.fork-operation",
+            "odd.fork-operation.pause-operation",
+        ] {
             assert_eq!(
                 fork_source_lock_owner(&fork_source_lock_path(source)).as_deref(),
+                Some(source)
+            );
+            assert_eq!(
+                fork_source_lock_owner(&saved_execution_lock_path(source)).as_deref(),
                 Some(source)
             );
         }
@@ -4893,6 +6551,9 @@ mod tests {
     /// machine never takes it.
     #[test]
     fn an_orphaned_lock_is_swept() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join(".gone.fork-operation.lock");
         std::fs::write(&lock, b"").unwrap();
@@ -4905,11 +6566,63 @@ mod tests {
         );
     }
 
+    /// Pausing a machine takes a second sibling lock, which its deletion must
+    /// not leave behind either.
+    #[test]
+    fn an_orphaned_pause_operation_lock_is_swept() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join(".gone.fork-operation.pause-operation.lock");
+        let alive = dir
+            .path()
+            .join(".alive.fork-operation.pause-operation.lock");
+        std::fs::write(&gone, b"").unwrap();
+        std::fs::write(&alive, b"").unwrap();
+        std::fs::create_dir_all(dir.path().join(crate::agent::vm_dir_hash("alive"))).unwrap();
+
+        prune_orphaned_fork_source_locks_in(dir.path());
+
+        assert!(
+            !gone.exists(),
+            "a pause lock whose machine is gone must be removed"
+        );
+        assert!(
+            alive.exists(),
+            "a live machine's pause lock must not be swept"
+        );
+    }
+
+    /// An in-flight pause or resume holds its lock after the machine is gone
+    /// as well, and the sweep must leave it to them.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_pause_operation_lock_is_never_swept() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(".busy.fork-operation.pause-operation.lock");
+        std::fs::write(&lock, b"").unwrap();
+        let held = ForkSourceLock::acquire_at(&lock).unwrap();
+
+        prune_orphaned_fork_source_locks_in(dir.path());
+
+        assert!(lock.exists(), "an in-flight pause's lock must not be swept");
+        drop(held);
+        prune_orphaned_fork_source_locks_in(dir.path());
+        assert!(!lock.exists(), "once released it is sweepable");
+    }
+
     /// A machine that still exists is still forkable, so its lock must survive.
     /// The data directory is hash-named, so the sweep has to hash the recovered
     /// name rather than look for a directory called after it.
     #[test]
     fn a_live_machines_lock_survives_the_sweep() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join(".alive.fork-operation.lock");
         std::fs::write(&lock, b"").unwrap();
@@ -4933,6 +6646,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_held_lock_is_never_swept_even_without_its_machine() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join(".busy.fork-operation.lock");
         std::fs::write(&lock, b"").unwrap();
@@ -4950,6 +6666,9 @@ mod tests {
     /// runs in the VM cache root, which holds every machine's data directory.
     #[test]
     fn the_sweep_touches_nothing_but_lock_files() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let bystanders = [".hidden", "machine-dir-ish", "name.lock", "_shared"];
         for f in bystanders {
@@ -4965,6 +6684,9 @@ mod tests {
 
     #[test]
     fn a_paused_disks_record_is_swept_with_its_machine() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("0123abcd");
         std::fs::create_dir(&live).unwrap();
@@ -5451,7 +7173,8 @@ mod tests {
         let root = temp.path().join("s");
         let generation = root.join("generation");
         std::fs::create_dir_all(&generation).unwrap();
-        prepare_isolated_snapshot_permissions(&root, &generation).unwrap();
+        let pinned = crate::nofollow::pin_dir(temp.path(), &["s"], false).unwrap();
+        prepare_isolated_snapshot_permissions(&pinned, "generation").unwrap();
         crate::process::chown_tree(&generation, 2_000_000, 2_000_000).unwrap();
         let metadata = generation.join("block-pivots.tsv");
         atomic_write_snapshot_file(&metadata, b"storage\t/private/disk\n").unwrap();
@@ -5605,7 +7328,7 @@ mod tests {
     #[test]
     fn rejuvenation_runs_a_plain_shell_that_leaves_no_orphan() {
         let script =
-            build_rejuvenation_script("clone-a", "deadbeef", 1_700_000_000, &image_record());
+            build_rejuvenation_script("clone-a", "deadbeef", 1_700_000_000, &image_record(), false);
         let command = rejuvenation_command(script.clone());
 
         // Anything that outlives the script is reparented to init.krun, and
@@ -5619,9 +7342,41 @@ mod tests {
     }
 
     #[test]
+    fn rejuvenation_script_keeps_machine_id_only_when_asked() {
+        let kept = build_rejuvenation_script(
+            "clone-a",
+            "deadbeef",
+            1_700_000_000,
+            &bare_vm_record(),
+            true,
+        );
+        assert!(
+            !kept.contains("/etc/machine-id") && !kept.contains("/var/lib/dbus/machine-id"),
+            "keep_machine_id must leave both machine-id files untouched: {kept}"
+        );
+        assert!(kept.contains("rejuvenate-stage=machine-id-kept"));
+        // Everything else is still re-minted: hostname, SSH host keys, cloud-init.
+        assert!(kept.contains("> /etc/hostname"));
+        assert!(kept.contains(r#""$KG" -A"#));
+        assert!(kept.contains("/var/lib/cloud/instance"));
+
+        let image =
+            build_rejuvenation_script("clone-a", "deadbeef", 1_700_000_000, &image_record(), true);
+        assert!(
+            !image.contains("machine-id;"),
+            "image clones keep it too: {image}"
+        );
+    }
+
+    #[test]
     fn rejuvenation_script_regenerates_per_machine_secrets() {
-        let script =
-            build_rejuvenation_script("clone-a", "deadbeef", 1_700_000_000, &bare_vm_record());
+        let script = build_rejuvenation_script(
+            "clone-a",
+            "deadbeef",
+            1_700_000_000,
+            &bare_vm_record(),
+            false,
+        );
 
         // SSH host keys: delete the golden's, then regenerate fresh ones.
         assert!(
@@ -5669,7 +7424,7 @@ mod tests {
     #[test]
     fn rejuvenation_script_leaves_the_inherited_overlay_alone() {
         let script =
-            build_rejuvenation_script("clone-a", "deadbeef", 1_700_000_000, &image_record());
+            build_rejuvenation_script("clone-a", "deadbeef", 1_700_000_000, &image_record(), false);
         // Writing files THROUGH the merged mount is how the workload's rootfs is
         // reached (same as `write_fork_env`); what breaks a live overlayfs is
         // renaming or removing its backing dirs.
@@ -5744,7 +7499,7 @@ mod tests {
     #[test]
     fn image_clones_rejuvenate_identity_inside_the_workload_rootfs() {
         let script =
-            build_rejuvenation_script("clone-a", "deadbeef", 1_700_000_000, &image_record());
+            build_rejuvenation_script("clone-a", "deadbeef", 1_700_000_000, &image_record(), false);
         let merged = "/storage/overlays/persistent-clone-a/merged";
         assert!(
             script.contains(&format!("{merged}/etc/hostname")),
@@ -5787,8 +7542,13 @@ mod tests {
     // A bare VM has no workload container, so paths stay VM-rootfs relative.
     #[test]
     fn bare_vm_clones_keep_plain_vm_paths() {
-        let script =
-            build_rejuvenation_script("clone-a", "deadbeef", 1_700_000_000, &bare_vm_record());
+        let script = build_rejuvenation_script(
+            "clone-a",
+            "deadbeef",
+            1_700_000_000,
+            &bare_vm_record(),
+            false,
+        );
         assert!(script.contains("> /etc/hostname"));
         assert!(!script.contains("/storage/overlays"));
         assert!(script.contains(r#""$KG" -A"#));
@@ -5804,8 +7564,13 @@ mod tests {
     // `notBefore` validation break inside every clone.
     #[test]
     fn rejuvenation_script_restamps_the_wall_clock() {
-        let script =
-            build_rejuvenation_script("clone-a", "deadbeef", 1_700_000_000, &bare_vm_record());
+        let script = build_rejuvenation_script(
+            "clone-a",
+            "deadbeef",
+            1_700_000_000,
+            &bare_vm_record(),
+            false,
+        );
         assert!(
             script.contains("date -u -s @1700000000"),
             "script must re-stamp the wall clock from the host epoch: {script}"
@@ -5826,7 +7591,7 @@ mod tests {
         );
         // A zero / unavailable host epoch skips rather than setting the guest to
         // 1970 (which would be worse than a stale-but-plausible inherited clock).
-        let skip = build_rejuvenation_script("clone-a", "deadbeef", 0, &bare_vm_record());
+        let skip = build_rejuvenation_script("clone-a", "deadbeef", 0, &bare_vm_record(), false);
         assert!(skip.contains("rejuvenate-stage=clock-skipped"));
         assert!(!skip.contains("date -u -s @"));
     }
@@ -5946,5 +7711,117 @@ mod tests {
             false,
             true
         ));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn control_replies_preserve_utf8_and_refuse_partial_invalid_or_oversized_frames() {
+        use std::io::{BufRead, Write};
+        for (reply, expected) in [
+            (
+                "OK a=/tmp/é a= b \n".as_bytes().to_vec(),
+                Some("OK a=/tmp/é a= b "),
+            ),
+            (b"OK partial".to_vec(), None),
+            (b"OK \xff\n".to_vec(), None),
+            (vec![b'x'; 1024 * 1024 + 1], None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("control.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut command = String::new();
+                std::io::BufReader::new(&mut stream)
+                    .read_line(&mut command)
+                    .unwrap();
+                assert_eq!(command, "SHARE_LIST mounts\n");
+                for chunk in reply.chunks(137) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                }
+            });
+            let result =
+                control_socket_cmd_with_timeout(&sock, "SHARE_LIST mounts", Duration::from_secs(5));
+            if let Some(expected) = expected {
+                assert_eq!(result.unwrap(), expected);
+            } else {
+                assert!(result.is_err());
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_control_peer_keeps_its_buffered_reply_and_eof() {
+        use std::io::Write;
+        for reply in [b"".as_slice(), "OK /tmp/é= value\n".as_bytes()] {
+            let (mut client, mut server) = crate::platform::uds::UdsStream::pair().unwrap();
+            server.write_all(reply).unwrap();
+            drop(server); // Deterministically close before setting any read timeout.
+            let mut received = Vec::new();
+            let mut buffer = [0; 3];
+            loop {
+                let count =
+                    read_control_chunk(&mut client, &mut buffer, Duration::from_secs(1)).unwrap();
+                if count == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buffer[..count]);
+            }
+            assert_eq!(received, reply);
+            assert!(read_control_chunk(&mut client, &mut buffer, Duration::ZERO).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_submicrosecond_control_deadline_never_disables_the_socket_timeout() {
+        use std::io::Write;
+        let (mut client, mut server) = crate::platform::uds::UdsStream::pair().unwrap();
+        server.write_all(b"x").unwrap();
+        let mut buffer = [0; 1];
+        assert_eq!(
+            read_control_chunk(&mut client, &mut buffer, Duration::from_nanos(1)).unwrap(),
+            1
+        );
+        assert_eq!(buffer, *b"x");
+        assert!(client
+            .read_timeout()
+            .unwrap()
+            .is_some_and(|timeout| !timeout.is_zero()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_reply_deadline_does_not_restart_when_bytes_keep_arriving() {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut command = String::new();
+            std::io::BufReader::new(&mut stream)
+                .read_line(&mut command)
+                .unwrap();
+            for _ in 0..100 {
+                if stream.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let started = std::time::Instant::now();
+        let error =
+            control_socket_cmd_with_timeout(&sock, "SHARE_LIST mounts", Duration::from_millis(150))
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("no reply to SHARE_LIST"),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server.join().unwrap();
     }
 }

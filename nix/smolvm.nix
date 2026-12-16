@@ -17,23 +17,23 @@
   gnutar,
   coreutils,
 }: let
-  version = "1.32.2";
+  version = "1.41.2";
 
   releases = {
     x86_64-linux = {
       asset = "smolvm-${version}-linux-x86_64.tar.gz";
       root = "smolvm-${version}-linux-x86_64";
-      hash = "sha256-qkXJg/ENXQ7rOGvuHQxYb1/c/SfrSEO8pGJ0Q/MRc0Y=";
+      hash = "sha256-NyPUHwxep2f4neQiUiEuJpdH+hn2MT3Pzvp2HT4Fsck=";
     };
     aarch64-linux = {
       asset = "smolvm-${version}-linux-arm64.tar.gz";
       root = "smolvm-${version}-linux-arm64";
-      hash = "sha256-3iWgwakjcwmGIxjehcYJ4+urCbQKs+RaYdgkprZ+3P0=";
+      hash = "sha256-XfF2Q9p3L+XWKSDCt2al1icnQfSDOAFRMFPDaOhnDqo=";
     };
     aarch64-darwin = {
       asset = "smolvm-${version}-darwin-arm64.tar.gz";
       root = "smolvm-${version}-darwin-arm64";
-      hash = "sha256-Mg8xi81jMET3O1sqtA56cqX7iJmf7coHTgXNw72M6lk=";
+      hash = "sha256-EBQIoq8MEiI8bPFGF0oW+iHVqfxoS+V5tRGPqrsnhNE=";
     };
   };
 
@@ -86,6 +86,9 @@ in
     dontPatchELF = true;
     dontPatchShebangs = true;
     dontStrip = true;
+    # agent-rootfs is the guest's root filesystem: its links resolve inside the
+    # VM (etc/mtab -> /proc/mounts), never in the store.
+    dontCheckForBrokenSymlinks = true;
 
     installPhase =
       ''

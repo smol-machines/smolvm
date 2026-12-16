@@ -1,6 +1,6 @@
 [package]
 name = "smolvm-credentials"
-version = "1.32.2"
+version = "1.40.12"
 edition = "2021"
 license = "Apache-2.0"
 description = "Credential substitution for Smol machines: policy, resolvers and the transparent HTTPS interceptor"
@@ -10,7 +10,10 @@ name = "smolvm_credentials"
 path = "src/lib.rs"
 
 [dependencies]
+aho-corasick = "1"
 anyhow = "1"
+base64 = { workspace = true }
+flate2 = "1"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
 getrandom = { version = "0.3", features = ["std"] }

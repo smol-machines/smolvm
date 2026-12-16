@@ -104,7 +104,7 @@ fn macos_sparse_extents(file: &mut File) -> std::io::Result<Option<Vec<SparseExt
 }
 
 #[cfg(target_os = "macos")]
-fn append_macos_sparse_file<W: Write>(
+pub(crate) fn append_macos_sparse_file<W: Write>(
     builder: &mut tar::Builder<W>,
     source: &Path,
     archive_path: &Path,
@@ -310,19 +310,189 @@ fn compression_slots(parallelism: usize) -> usize {
     (parallelism / MAX_COMPRESSION_WORKERS).max(1)
 }
 
-/// Where an agent rootfs tar built from `rootfs_dir` as it is now is kept, so
-/// later packs can reuse it. The name is a digest of every entry's path, type,
-/// size, mode, owner, inode and change time: any change to the tree, including
-/// a reinstall, gives a new name. `None` when the tree cannot be read.
-fn agent_rootfs_tar_cache(rootfs_dir: &Path) -> Option<PathBuf> {
+/// Content digest, `sha256:<hex>`, of the agent rootfs at `rootfs_dir`: every
+/// entry's path, type and permission bits, a regular file's bytes and a
+/// symlink's target, in sorted order. Owners and times are left out, so the
+/// tree a checkpoint's `agent-rootfs.tar` unpacks to has the digest of the tree
+/// it was packed from, and the host's per-boot ready markers are skipped as the
+/// tar skips them. This names the userland a guest booted with: a checkpoint
+/// records it and a restore boots the rootfs with that digest, since the
+/// captured processes keep that userland mapped.
+///
+/// A symlink counts with mode `0o777` whatever its own bits: Linux gives every
+/// symlink those and ignores them, while macOS keeps the bits it was created
+/// with, so a tree packed on a Mac and unpacked on Linux would otherwise never
+/// have the digest the Mac recorded.
+pub fn agent_rootfs_digest(rootfs_dir: &Path) -> std::io::Result<String> {
+    rootfs_digest(rootfs_dir, false)
+}
+
+/// [`agent_rootfs_digest`] as smolvm 1.34.3 and older computed it, counting a
+/// symlink's own mode bits. On Linux it is always equal to the current digest;
+/// on macOS it is the digest machines started there before the change recorded.
+pub fn legacy_agent_rootfs_digest(rootfs_dir: &Path) -> std::io::Result<String> {
+    rootfs_digest(rootfs_dir, true)
+}
+
+/// Mode every symlink counts with in [`agent_rootfs_digest`].
+#[cfg(unix)]
+const SYMLINK_DIGEST_MODE: u32 = 0o777;
+
+/// Deepest directory nesting an agent rootfs may have. A real one is a few
+/// dozen levels; the tree may come from a checkpoint someone else wrote.
+pub const MAX_ROOTFS_DEPTH: usize = 256;
+
+/// The names in `dir`, sorted, with the directory closed again before the
+/// caller descends: a `DirEntry` keeps its directory open, so walks that held
+/// entries across their recursion needed one descriptor per level.
+fn sorted_names(dir: &Path, depth: usize) -> std::io::Result<Vec<std::ffi::OsString>> {
+    if depth > MAX_ROOTFS_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("agent rootfs nests deeper than {MAX_ROOTFS_DEPTH} directories"),
+        ));
+    }
+    let mut names: Vec<std::ffi::OsString> = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    names.sort();
+    Ok(names)
+}
+
+fn rootfs_digest(rootfs_dir: &Path, symlink_own_mode: bool) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    /// Content digests already taken, by (device, inode): a file with many
+    /// hard links is read once, not once per name.
+    type Seen = std::collections::HashMap<(u64, u64), [u8; 32]>;
+
+    fn walk(
+        dir: &Path,
+        relative: &Path,
+        depth: usize,
+        symlink_own_mode: bool,
+        hash: &mut Sha256,
+        seen: &mut Seen,
+    ) -> std::io::Result<()> {
+        let top = depth == 0;
+        for name in sorted_names(dir, depth)? {
+            if top
+                && name
+                    .to_string_lossy()
+                    .starts_with(smolvm_protocol::AGENT_READY_MARKER)
+            {
+                continue;
+            }
+            let path = dir.join(&name);
+            let metadata = fs::symlink_metadata(&path)?;
+            let relative = relative.join(&name);
+            hash.update(relative.to_string_lossy().as_bytes());
+            hash.update([0]);
+            let kind = metadata.file_type();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let mode = if kind.is_symlink() && !symlink_own_mode {
+                    SYMLINK_DIGEST_MODE
+                } else {
+                    metadata.mode() & 0o7777
+                };
+                hash.update(mode.to_le_bytes());
+            }
+            #[cfg(not(unix))]
+            let _ = symlink_own_mode;
+            if kind.is_symlink() {
+                hash.update(b"l");
+                hash.update(fs::read_link(&path)?.to_string_lossy().as_bytes());
+            } else if kind.is_dir() {
+                hash.update(b"d");
+                walk(&path, &relative, depth + 1, symlink_own_mode, hash, seen)?;
+            } else if kind.is_file() {
+                hash.update(b"f");
+                hash.update(metadata.len().to_le_bytes());
+                #[cfg(unix)]
+                let key = {
+                    use std::os::unix::fs::MetadataExt;
+                    (metadata.nlink() > 1).then(|| (metadata.dev(), metadata.ino()))
+                };
+                #[cfg(not(unix))]
+                let key: Option<(u64, u64)> = None;
+                let digest = match key.and_then(|key| seen.get(&key).copied()) {
+                    Some(digest) => digest,
+                    None => {
+                        let mut file = File::open(&path)?;
+                        let mut content = Sha256::new();
+                        std::io::copy(&mut file, &mut content)?;
+                        let digest: [u8; 32] = content.finalize().into();
+                        if let Some(key) = key {
+                            seen.insert(key, digest);
+                        }
+                        digest
+                    }
+                };
+                hash.update(digest);
+            } else {
+                // a device node or fifo in the tree: its kind and name count
+                hash.update(b"o");
+            }
+            hash.update([0]);
+        }
+        Ok(())
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"smolvm-agent-rootfs-v1\0");
+    walk(
+        rootfs_dir,
+        Path::new(""),
+        0,
+        symlink_own_mode,
+        &mut hash,
+        &mut Seen::new(),
+    )?;
+    Ok(format!("sha256:{:x}", hash.finalize()))
+}
+
+/// [`agent_rootfs_digest`], remembered beside the rootfs tar cache under the
+/// tree's metadata hash, so a tree that has not changed is not read again: a
+/// launch asks for the digest of the rootfs it boots, and reading a rootfs is
+/// a few hundred milliseconds. Any change to the tree misses the cache.
+pub fn cached_agent_rootfs_digest(rootfs_dir: &Path) -> std::io::Result<String> {
+    let cached = rootfs_metadata_hash(rootfs_dir).and_then(|hash| {
+        let dir = smolvm_paths::cache_dir()?
+            .join("smolvm")
+            // v2: symlinks count with one fixed mode (see agent_rootfs_digest),
+            // so a value cached before that change may be wrong on macOS.
+            .join("agent-rootfs-digests-v2");
+        fs::create_dir_all(&dir).ok()?;
+        Some(dir.join(hash))
+    });
+    if let Some(path) = &cached {
+        if let Ok(digest) = fs::read_to_string(path) {
+            let digest = digest.trim();
+            if digest.len() == "sha256:".len() + 64 && digest.starts_with("sha256:") {
+                return Ok(digest.to_string());
+            }
+        }
+    }
+    let digest = agent_rootfs_digest(rootfs_dir)?;
+    if let Some(path) = &cached {
+        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+        if fs::write(&temporary, &digest).is_ok() && fs::rename(&temporary, path).is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+    }
+    Ok(digest)
+}
+
+/// A hash of every entry's path, type, size, mode, owner, inode and change
+/// time under `rootfs_dir`: any change to the tree, including a reinstall,
+/// gives a new value. `None` when the tree cannot be read.
+fn rootfs_metadata_hash(rootfs_dir: &Path) -> Option<String> {
     use sha2::{Digest, Sha256};
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    fn walk(dir: &Path, relative: &Path, top: bool, hash: &mut Sha256) -> std::io::Result<()> {
-        let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name();
+    fn walk(dir: &Path, relative: &Path, depth: usize, hash: &mut Sha256) -> std::io::Result<()> {
+        let top = depth == 0;
+        for name in sorted_names(dir, depth)? {
             // Skipped by the tar too: host-side readiness markers.
             if top
                 && name
@@ -331,7 +501,7 @@ fn agent_rootfs_tar_cache(rootfs_dir: &Path) -> Option<PathBuf> {
             {
                 continue;
             }
-            let path = entry.path();
+            let path = dir.join(&name);
             let metadata = fs::symlink_metadata(&path)?;
             let relative = relative.join(&name);
             hash.update(relative.to_string_lossy().as_bytes());
@@ -353,21 +523,38 @@ fn agent_rootfs_tar_cache(rootfs_dir: &Path) -> Option<PathBuf> {
                 }
             }
             #[cfg(not(unix))]
-            hash.update(metadata.len().to_le_bytes());
+            {
+                hash.update(metadata.len().to_le_bytes());
+                if let Ok(modified) = metadata.modified() {
+                    if let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH) {
+                        hash.update(since.as_nanos().to_le_bytes());
+                    }
+                }
+            }
             if metadata.file_type().is_symlink() {
                 hash.update(fs::read_link(&path)?.to_string_lossy().as_bytes());
             } else if metadata.is_dir() {
-                walk(&path, &relative, false, hash)?;
+                walk(&path, &relative, depth + 1, hash)?;
             }
         }
         Ok(())
     }
     let mut hash = Sha256::new();
     hash.update(b"agent-rootfs-tar-v1\0");
-    walk(rootfs_dir, Path::new(""), true, &mut hash).ok()?;
-    let cache = dirs::cache_dir()?.join("smolvm").join("agent-rootfs-tars");
+    walk(rootfs_dir, Path::new(""), 0, &mut hash).ok()?;
+    Some(format!("{:x}", hash.finalize()))
+}
+
+/// Where an agent rootfs tar built from `rootfs_dir` as it is now is kept, so
+/// later packs can reuse it. The name is the tree's metadata hash, so any
+/// change to the tree gives a new name. `None` when the tree cannot be read.
+fn agent_rootfs_tar_cache(rootfs_dir: &Path) -> Option<PathBuf> {
+    let hash = rootfs_metadata_hash(rootfs_dir)?;
+    let cache = smolvm_paths::cache_dir()?
+        .join("smolvm")
+        .join("agent-rootfs-tars");
     fs::create_dir_all(&cache).ok()?;
-    Some(cache.join(format!("{:x}.tar", hash.finalize())))
+    Some(cache.join(format!("{hash}.tar")))
 }
 
 /// Keep the tar just built at `built` as `cached` for later packs, and drop
@@ -408,16 +595,21 @@ fn publish_agent_rootfs_tar(built: &Path, cached: &Path) {
 /// 2. `~/.smolvm/{filename}` (installed location)
 /// 3. Next to the current executable (development)
 ///
-/// Each location is checked for the plain file first and then for a `.zst`
-/// sibling, which is expanded on demand by [`materialize_template`]. Releases
+/// Plain files are checked across these locations first, then `.zst` archives
+/// are expanded on demand by [`materialize_template`]. Releases
 /// ship only the compressed form; the plain file is still honored so existing
 /// installs and development trees keep working untouched.
 pub fn find_existing_template(filename: &str) -> Option<PathBuf> {
+    find_template_with_sibling(filename, None)
+}
+
+/// Prefer an optional pre-sized sibling in the same distribution as the selected template.
+pub fn find_template_with_sibling(filename: &str, preferred: Option<&str>) -> Option<PathBuf> {
     let mut roots: Vec<PathBuf> = TEMPLATE_ROOTS
         .lock()
         .map(|roots| roots.clone())
         .unwrap_or_default();
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = smolvm_paths::home_dir() {
         roots.push(home.join(".smolvm"));
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -426,23 +618,36 @@ pub fn find_existing_template(filename: &str) -> Option<PathBuf> {
         }
     }
 
-    for root in &roots {
-        let plain = root.join(filename);
-        if plain.exists() {
-            return Some(plain);
-        }
-    }
-    for root in &roots {
-        let compressed = root.join(format!("{filename}.zst"));
-        if compressed.exists() {
-            match expand_template(&compressed, filename) {
-                Ok(path) => return Some(path),
-                Err(e) => {
-                    // Falling through would report the template as simply
-                    // missing, which hides the real cause (usually no space or
-                    // no writable location).
-                    eprintln!("warning: could not expand {}: {e}", compressed.display());
+    resolve_template(&roots, filename, preferred)
+}
+
+fn resolve_template(roots: &[PathBuf], filename: &str, preferred: Option<&str>) -> Option<PathBuf> {
+    // Preserve plain-template overrides, even over an archive in an earlier root.
+    for suffix in ["", ".zst"] {
+        for root in roots {
+            let original = root.join(format!("{filename}{suffix}"));
+            if !original.is_file() {
+                continue;
+            }
+            if let Some(name) = preferred {
+                let plain = root.join(name);
+                if plain.is_file() {
+                    return Some(plain);
                 }
+                let archive = root.join(format!("{name}.zst"));
+                if archive.is_file() {
+                    match expand_template(&archive, name) {
+                        Ok(path) => return Some(path),
+                        Err(e) => eprintln!("warning: could not expand {}: {e}", archive.display()),
+                    }
+                }
+            }
+            if suffix.is_empty() {
+                return Some(original);
+            }
+            match expand_template(&original, filename) {
+                Ok(path) => return Some(path),
+                Err(e) => eprintln!("warning: could not expand {}: {e}", original.display()),
             }
         }
     }
@@ -472,7 +677,7 @@ pub fn add_template_root(dir: PathBuf) {
 /// above finds it first, so expansion happens once per install.
 fn expand_template(compressed: &Path, filename: &str) -> std::io::Result<PathBuf> {
     let beside = compressed.parent().map(|d| d.join(filename));
-    let cached = dirs::cache_dir().map(|c| c.join("smolvm").join(filename));
+    let cached = smolvm_paths::cache_dir().map(|c| c.join("smolvm").join(filename));
 
     let mut last_err = None;
     for dest in [beside, cached].into_iter().flatten() {
@@ -487,9 +692,9 @@ fn expand_template(compressed: &Path, filename: &str) -> std::io::Result<PathBuf
         match materialize_template(compressed, &dest) {
             Ok(()) => return Ok(dest),
             Err(e) => {
-                // A partial file would be mistaken for a good template by the
-                // plain-file lookup, so remove it before trying the next root.
-                let _ = fs::remove_file(&dest);
+                // materialize_template owns and removes its private staging
+                // file. Never remove dest here: another VM may have completed
+                // an expansion while this attempt failed.
                 last_err = Some(e);
             }
         }
@@ -508,20 +713,30 @@ fn expand_template(compressed: &Path, filename: &str) -> std::io::Result<PathBuf
 /// or a full disk cannot leave a truncated template behind for the next run to
 /// treat as valid.
 fn materialize_template(src: &Path, dest: &Path) -> std::io::Result<()> {
-    let tmp = dest.with_extension("partial");
-    let _ = fs::remove_file(&tmp);
-    let result = decompress_sparse(src, &tmp);
-    if result.is_ok() {
-        if let Err(e) = fs::rename(&tmp, dest) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        return Ok(());
+    // Several machines can need the same template on first launch. Each owns
+    // a separate staging file, so none can unlink or truncate another's work.
+    // Keep it beside dest so publication is an atomic same-filesystem rename.
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
+    let tmp = tempfile::Builder::new()
+        .prefix(".smolvm-template-")
+        .tempfile_in(parent.unwrap_or_else(|| Path::new(".")))?
+        .into_temp_path();
+    decompress_sparse(src, &tmp)?;
+    // The staging file is created 0600, but a root host's VM process opens the
+    // template after dropping to its own uid.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
     }
-    // Leave nothing behind on failure: a stray scratch file wastes space, and a
-    // renamed partial would be picked up as a valid template by the next run.
-    let _ = fs::remove_file(&tmp);
-    result
+    // A completed cache entry is immutable. Keep the first publisher's file
+    // instead of replacing it underneath readers or another Windows rename.
+    // Close our file handle before publication as well.
+    match tmp.persist_noclobber(dest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && dest.is_file() => Ok(()),
+        Err(e) => Err(e.error),
+    }
 }
 
 /// Stream `src` into `dest`, skipping the zero runs so they stay holes.
@@ -541,6 +756,10 @@ fn decompress_sparse(src: &Path, dest: &Path) -> std::io::Result<()> {
 
     let mut decoder = zstd::Decoder::new(File::open(src)?)?;
     let mut buf = vec![0u8; 512 * 1024];
+    // Slice equality uses the platform's bulk comparison instead of branching
+    // on every byte of the multi-GiB zero runs in a disk template. This scratch
+    // buffer is released when first-use expansion finishes.
+    let zeros = vec![0u8; buf.len()];
     let mut offset: u64 = 0;
     loop {
         let mut filled = 0;
@@ -556,7 +775,7 @@ fn decompress_sparse(src: &Path, dest: &Path) -> std::io::Result<()> {
             break;
         }
         let chunk = &buf[..filled];
-        if chunk.iter().any(|&b| b != 0) {
+        if chunk != &zeros[..filled] {
             out.seek(SeekFrom::Start(offset))?;
             out.write_all(chunk)?;
         }
@@ -605,6 +824,8 @@ pub struct AssetCollector {
     link_host_assets: bool,
     /// Files packed under `checkpoint/` from outside the staging tree.
     patched_files: Vec<PatchedFile>,
+    /// Names under the staging tree's `objects/`, in the order to pack them.
+    object_order: Vec<String>,
 }
 
 impl AssetCollector {
@@ -630,7 +851,15 @@ impl AssetCollector {
             },
             link_host_assets: false,
             patched_files: Vec::new(),
+            object_order: Vec::new(),
         })
+    }
+
+    /// Pack the files under the staging tree's `objects/` in this order, any
+    /// not named after them. A chunked checkpoint lists what a restore needs
+    /// first, so a restore reading the file as it arrives can start early.
+    pub fn set_object_order(&mut self, order: Vec<String>) {
+        self.object_order = order;
     }
 
     /// Pack `file` under `checkpoint/`, after the staged checkpoint files.
@@ -1218,7 +1447,7 @@ impl AssetCollector {
         // The permit also covers finish(), which drains outstanding zstd jobs.
         let parallelism =
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        let cache = dirs::cache_dir()
+        let cache = smolvm_paths::cache_dir()
             .ok_or_else(|| PackError::Compression("cannot locate compression cache".into()))?
             .join("smolvm");
         let _permit =
@@ -1285,6 +1514,10 @@ impl AssetCollector {
                 }
                 continue;
             }
+            if name == "objects" && path.is_dir() && !self.object_order.is_empty() {
+                append_objects_in_order(&mut tar_builder, &path, &self.object_order)?;
+                continue;
+            }
             #[cfg(target_os = "macos")]
             append_macos_tree(&mut tar_builder, &path, Path::new(&name))?;
             #[cfg(not(target_os = "macos"))]
@@ -1308,6 +1541,38 @@ impl AssetCollector {
             .finish()
             .map_err(|e| PackError::Compression(e.to_string()))
     }
+}
+
+/// Pack the flat directory `objects` as `objects/`, its files named in
+/// `order` first and in that order, then the rest sorted by name.
+fn append_objects_in_order<W: Write>(
+    builder: &mut tar::Builder<W>,
+    objects: &Path,
+    order: &[String],
+) -> Result<()> {
+    let tar = |error: std::io::Error| PackError::Tar(error.to_string());
+    builder.append_dir("objects", objects).map_err(tar)?;
+    let mut rest: std::collections::BTreeSet<std::ffi::OsString> = fs::read_dir(objects)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    let ordered = order
+        .iter()
+        .filter(|name| rest.remove(std::ffi::OsStr::new(name.as_str())))
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+    for name in ordered.into_iter().chain(rest) {
+        let path = objects.join(&name);
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(PackError::Tar(format!(
+                "checkpoint object {} is not a file",
+                path.display()
+            )));
+        }
+        builder
+            .append_path_with_name(&path, Path::new("objects").join(&name))
+            .map_err(tar)?;
+    }
+    Ok(())
 }
 
 /// The data ranges of `file`, `len` bytes long, as `(offset, length)`.
@@ -1750,7 +2015,7 @@ pub fn decompress_assets(compressed: &[u8], output_dir: &Path) -> Result<()> {
 
     let decoder = zstd::stream::Decoder::new(compressed)
         .map_err(|e| PackError::Compression(e.to_string()))?;
-    let mut archive = tar::Archive::new(decoder);
+    let mut archive = crate::meta_guard::guarded_archive(decoder);
 
     archive
         .unpack(output_dir)
@@ -1766,7 +2031,7 @@ pub fn decompress_assets_from_file(compressed_path: &Path, output_dir: &Path) ->
     let file = File::open(compressed_path)?;
     let decoder =
         zstd::stream::Decoder::new(file).map_err(|e| PackError::Compression(e.to_string()))?;
-    let mut archive = tar::Archive::new(decoder);
+    let mut archive = crate::meta_guard::guarded_archive(decoder);
 
     archive
         .unpack(output_dir)
@@ -1835,6 +2100,56 @@ pub fn crc32_reader_range<R: std::io::Read + std::io::Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_template_respects_original_root_and_custom_size_fallback() {
+        let bundle = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let roots = [bundle.path().to_owned(), other.path().to_owned()];
+        let name = "overlay-template.ext4";
+        let fast = "overlay-default.ext4";
+        fs::write(other.path().join(name), b"custom").unwrap();
+        fs::write(bundle.path().join(format!("{name}.zst")), b"unused").unwrap();
+        fs::write(bundle.path().join(fast), b"full").unwrap();
+        assert_eq!(
+            resolve_template(&roots, name, Some(fast)),
+            Some(other.path().join(name))
+        );
+        fs::remove_file(other.path().join(name)).unwrap();
+        assert_eq!(
+            resolve_template(&roots, name, Some(fast)),
+            Some(bundle.path().join(fast))
+        );
+        fs::write(bundle.path().join(name), b"compact").unwrap();
+        assert_eq!(
+            resolve_template(&roots, name, None),
+            Some(bundle.path().join(name))
+        );
+        fs::remove_file(bundle.path().join(fast)).unwrap();
+        assert_eq!(
+            resolve_template(&roots, name, Some(fast)),
+            Some(bundle.path().join(name))
+        );
+    }
+
+    #[test]
+    fn expands_preferred_archive_and_falls_back_if_unreadable() {
+        let bundle = tempfile::tempdir().unwrap();
+        let roots = [bundle.path().to_owned()];
+        let name = "compact.ext4";
+        let fast = "preferred.ext4";
+        let archive = bundle.path().join(format!("{fast}.zst"));
+        fs::write(bundle.path().join(name), b"compact").unwrap();
+        fs::write(&archive, zstd::encode_all(&b"prepared"[..], 1).unwrap()).unwrap();
+        let path = resolve_template(&roots, name, Some(fast)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"prepared");
+        fs::remove_file(path).unwrap();
+        fs::write(&archive, b"invalid").unwrap();
+        assert_eq!(
+            resolve_template(&roots, name, Some(fast)),
+            Some(bundle.path().join(name))
+        );
+    }
 
     // An embedder's registered directory is searched first, so an SDK that
     // ships templates beside its assets gets them without touching ~/.smolvm.
@@ -2009,6 +2324,146 @@ mod tests {
         // lib/ is only created when collect_libraries() is called
         assert!(!staging.join("lib").exists());
         assert!(staging.join("layers").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_symlinks_own_mode_does_not_change_the_rootfs_digest() {
+        // macOS keeps a symlink's mode bits and Linux reports 0o777 for every
+        // one, so a tree packed on a Mac and unpacked on Linux must keep its
+        // digest. The legacy digest still counts them, for machines that
+        // recorded it.
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rootfs");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin/busybox"), b"busybox").unwrap();
+        std::os::unix::fs::symlink("busybox", root.join("bin/sh")).unwrap();
+        let set_link_mode = |mode: libc::mode_t| {
+            let path = CString::new(root.join("bin/sh").as_os_str().as_bytes()).unwrap();
+            let set = unsafe {
+                libc::fchmodat(
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    mode,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        };
+        set_link_mode(0o777);
+        let linux_like = agent_rootfs_digest(&root).unwrap();
+        let legacy_linux_like = legacy_agent_rootfs_digest(&root).unwrap();
+        assert_eq!(
+            legacy_linux_like, linux_like,
+            "the formulas agree on a 0o777 symlink"
+        );
+        set_link_mode(0o700);
+        assert_eq!(agent_rootfs_digest(&root).unwrap(), linux_like);
+        assert_ne!(legacy_agent_rootfs_digest(&root).unwrap(), linux_like);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rootfs_digest_names_content_not_times_owners_or_markers() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            let rootfs = temp.path().join(name);
+            fs::create_dir_all(rootfs.join("bin")).unwrap();
+            fs::create_dir_all(rootfs.join("sbin")).unwrap();
+            fs::write(rootfs.join("bin/sh"), b"#!/bin/sh\nexec busybox sh\n").unwrap();
+            fs::set_permissions(rootfs.join("bin/sh"), fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("/usr/local/bin/smolvm-agent", rootfs.join("sbin/init"))
+                .unwrap();
+            rootfs
+        };
+        let a = make("a");
+        let b = make("b");
+        // a host's per-boot marker and a later modification time are not content
+        fs::write(
+            b.join(format!("{}.cafef00d", smolvm_protocol::AGENT_READY_MARKER)),
+            b"1",
+        )
+        .unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        File::open(b.join("bin/sh"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let digest = agent_rootfs_digest(&a).unwrap();
+        assert!(
+            digest.starts_with("sha256:") && digest.len() == 71,
+            "{digest}"
+        );
+        assert_eq!(agent_rootfs_digest(&b).unwrap(), digest);
+        assert_eq!(cached_agent_rootfs_digest(&a).unwrap(), digest);
+
+        // a byte, a permission bit and a link target each change it
+        fs::write(b.join("bin/sh"), b"#!/bin/sh\nexec busybox ash\n").unwrap();
+        let changed_bytes = agent_rootfs_digest(&b).unwrap();
+        assert_ne!(changed_bytes, digest);
+        fs::set_permissions(b.join("bin/sh"), fs::Permissions::from_mode(0o700)).unwrap();
+        let changed_mode = agent_rootfs_digest(&b).unwrap();
+        assert_ne!(changed_mode, changed_bytes);
+        fs::remove_file(b.join("sbin/init")).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", b.join("sbin/init")).unwrap();
+        assert_ne!(agent_rootfs_digest(&b).unwrap(), changed_mode);
+
+        // the tar a checkpoint carries unpacks to a tree with the same digest
+        let staging = temp.path().join("staging");
+        let mut collector = AssetCollector::new(staging.clone()).unwrap();
+        collector.collect_agent_rootfs(&a).unwrap();
+        let unpacked = temp.path().join("unpacked");
+        fs::create_dir_all(&unpacked).unwrap();
+        let mut archive = tar::Archive::new(File::open(staging.join("agent-rootfs.tar")).unwrap());
+        archive.set_preserve_permissions(true);
+        archive.unpack(&unpacked).unwrap();
+        assert_eq!(agent_rootfs_digest(&unpacked).unwrap(), digest);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_hard_link_digests_as_its_content_and_is_read_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let linked = temp.path().join("linked");
+        let copied = temp.path().join("copied");
+        for root in [&linked, &copied] {
+            fs::create_dir_all(root.join("d")).unwrap();
+            fs::write(root.join("big"), vec![3u8; 8192]).unwrap();
+            fs::set_permissions(root.join("big"), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        for i in 0..4 {
+            let name = format!("d/{i}");
+            fs::hard_link(linked.join("big"), linked.join(&name)).unwrap();
+            fs::copy(copied.join("big"), copied.join(&name)).unwrap();
+            fs::set_permissions(copied.join(&name), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(
+            agent_rootfs_digest(&linked).unwrap(),
+            agent_rootfs_digest(&copied).unwrap()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_rootfs_nested_past_the_limit_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut path = temp.path().to_path_buf();
+        for _ in 0..MAX_ROOTFS_DEPTH {
+            path.push("d");
+        }
+        fs::create_dir_all(&path).unwrap();
+        // at the limit: fine
+        agent_rootfs_digest(temp.path()).unwrap();
+        assert!(rootfs_metadata_hash(temp.path()).is_some());
+        path.push("d");
+        fs::create_dir_all(&path).unwrap();
+        let error = agent_rootfs_digest(temp.path()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(rootfs_metadata_hash(temp.path()).is_none());
     }
 
     #[test]
@@ -2475,6 +2930,102 @@ mod template_expand_tests {
         assert_eq!(fs::read(&dest).expect("read"), data);
     }
 
+    #[test]
+    fn expansion_preserves_isolated_bytes_at_chunk_and_partial_tail_boundaries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("boundaries.ext4.zst");
+        let dest = tmp.path().join("boundaries.ext4");
+        let chunk = 512 * 1024;
+        let mut data = vec![0; 3 * chunk + 17];
+        for offset in [
+            0,
+            chunk - 1,
+            chunk,
+            2 * chunk - 1,
+            3 * chunk,
+            3 * chunk + 16,
+        ] {
+            data[offset] = 0x80;
+        }
+        compress_to(&src, &data);
+
+        materialize_template(&src, &dest).expect("materialize");
+
+        assert_eq!(fs::read(&dest).expect("read"), data);
+    }
+
+    #[test]
+    fn simultaneous_expansions_publish_complete_templates_without_interference() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("concurrent.ext4.zst");
+        let dest = tmp.path().join("concurrent.ext4");
+        let data = template_bytes();
+        compress_to(&src, &data);
+        let barrier = std::sync::Barrier::new(8);
+
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        materialize_template(&src, &dest)
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().expect("worker").expect("materialize");
+            }
+        });
+
+        assert_eq!(fs::read(&dest).expect("read"), data);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_failed_expansion_preserves_an_already_published_template() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("bad.ext4.zst");
+        let dest = tmp.path().join("valid.ext4");
+        fs::write(&src, b"not a zstd archive").unwrap();
+        fs::write(&dest, b"existing template").unwrap();
+
+        assert!(materialize_template(&src, &dest).is_err());
+
+        assert_eq!(fs::read(&dest).unwrap(), b"existing template");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn publication_keeps_the_first_complete_template() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("second.ext4.zst");
+        let dest = tmp.path().join("first.ext4");
+        compress_to(&src, b"second template");
+        fs::write(&dest, b"first template").unwrap();
+
+        materialize_template(&src, &dest).expect("reuse first published template");
+
+        assert_eq!(fs::read(&dest).unwrap(), b"first template");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    /// A root host's VM process opens the template after dropping to its own
+    /// uid, so a template only its owner can read stops every machine start.
+    #[cfg(unix)]
+    #[test]
+    fn an_expanded_template_is_readable_by_every_uid() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("t.ext4.zst");
+        let dest = tmp.path().join("t.ext4");
+        compress_to(&src, &template_bytes());
+
+        materialize_template(&src, &dest).expect("materialize");
+
+        let mode = fs::metadata(&dest).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "published mode {mode:o}");
+    }
+
     /// The point of the exercise: the hole must not be written out.
     #[cfg(unix)]
     #[test]
@@ -2598,9 +3149,10 @@ mod template_expand_tests {
 
         assert!(materialize_template(&src, &dest).is_err());
         assert!(!dest.exists(), "no template should be left behind");
-        assert!(
-            !dest.with_extension("partial").exists(),
-            "no scratch file should be left behind"
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            1,
+            "only the source archive should remain after failure"
         );
     }
 }

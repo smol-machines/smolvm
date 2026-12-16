@@ -24,7 +24,7 @@ struct Cli {
 
     /// Keep all smolvm state (machines, images, caches, the database) under
     /// PATH instead of the user's default directories, for example to run a
-    /// second engine version beside an installed one. Linux only.
+    /// second engine version beside an installed one.
     #[arg(long, global = true, value_name = "PATH")]
     state_dir: Option<std::path::PathBuf>,
 
@@ -41,7 +41,7 @@ enum ErrorFormat {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Manage machines (create, start, stop, exec)
-    /// (boxed: the machine arg structs dwarf every other variant)
+    // Boxed: the machine arg structs dwarf every other variant.
     #[command(subcommand, visible_alias = "vm")]
     Machine(Box<cli::machine::MachineCmd>),
 
@@ -57,6 +57,11 @@ enum Commands {
     #[command(subcommand)]
     Config(cli::config::ConfigCmd),
 
+    /// Serve the Docker Engine API: docker, Compose and Testcontainers run
+    /// every container as a machine
+    #[cfg(unix)]
+    Engine(cli::engine::EngineCmd),
+
     /// Print a shell completion script to stdout
     #[command(after_help = cli::completion::AFTER_HELP)]
     Completion {
@@ -69,6 +74,13 @@ enum Commands {
     BootVm {
         /// Path to boot config JSON file
         config: std::path::PathBuf,
+    },
+
+    /// Internal: boot with durable startup ownership (not for direct use)
+    #[command(name = "_boot-vm-owned", hide = true)]
+    BootVmOwned {
+        config: std::path::PathBuf,
+        token: String,
     },
 
     /// Internal: run the shared CUDA daemon (not for direct use)
@@ -110,6 +122,29 @@ enum Commands {
         run_as_gid: Option<u32>,
     },
 
+    /// Internal: relay a host serial device to one VM (`--serial`)
+    #[command(name = "_serial-bridge", hide = true)]
+    SerialBridge {
+        /// Host serial device
+        #[arg(long)]
+        device: std::path::PathBuf,
+        /// Line speed
+        #[arg(long)]
+        baud: u32,
+        /// Mode-0600 Unix socket the owning VMM dials
+        #[arg(long)]
+        socket: std::path::PathBuf,
+        /// VMM process whose lifetime owns this helper
+        #[arg(long)]
+        owner_pid: u32,
+        /// Per-VM uid to drop to once the device is open
+        #[arg(long, requires = "run_as_gid")]
+        run_as_uid: Option<u32>,
+        /// Primary gid paired with `run_as_uid`
+        #[arg(long, requires = "run_as_uid")]
+        run_as_gid: Option<u32>,
+    },
+
     /// Internal: clean up an ephemeral VM after its command exits (not for direct use)
     #[command(name = "_cleanup-ephemeral", hide = true)]
     CleanupEphemeral {
@@ -137,13 +172,16 @@ const PLAIN_CLI_NAMES: [&str; 2] = ["smolvm", "smolvm-bin"];
 /// Split out from `main` so the name rule is testable — the regression this
 /// guards against (warning on the shipped `smolvm-bin`) is invisible in a unit
 /// test of anything coarser.
-fn stray_stub_note(exe_stem: &str) -> Option<String> {
-    if PLAIN_CLI_NAMES.contains(&exe_stem) {
+fn stray_stub_note(exe: &std::path::Path) -> Option<String> {
+    let exe_stem = exe.file_stem()?.to_string_lossy();
+    if PLAIN_CLI_NAMES.contains(&exe_stem.as_ref()) {
         return None;
     }
+    let sidecar = smolvm_pack::sidecar_path_for(exe);
+    let sidecar = sidecar.file_name()?.to_string_lossy();
     Some(format!(
         "note: no packed assets found for '{exe_stem}' (looked for a \
-         '{exe_stem}.smolmachine' sidecar next to the executable); \
+         '{sidecar}' sidecar next to the executable); \
          running as the plain smolvm CLI. If this is a packed \
          binary, keep its .smolmachine file alongside it."
     ))
@@ -154,7 +192,6 @@ fn stray_stub_note(exe_stem: &str) -> Option<String> {
 /// `SMOLVM_DATA_DIR` root that child processes inherit. Arguments after `--`
 /// belong to the workload and are never read. A relative path is made
 /// absolute so children started in another directory agree on it.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn state_dir_from_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Option<std::path::PathBuf> {
@@ -180,6 +217,17 @@ fn state_dir_from_args(
 }
 
 fn main() {
+    cli::broken_pipe::install();
+    cli::broken_pipe::run(run_cli);
+}
+
+fn run_cli() {
+    if let Err(error) =
+        smolvm::ssh::apply_proxy_context(&std::env::args_os().skip(1).collect::<Vec<_>>())
+    {
+        eprintln!("SSH startup failed: {error:#}");
+        std::process::exit(2);
+    }
     // Lets pack extraction pick host-side layers when this host's virtiofs
     // server can present their recorded ownership.
     smolvm_pack::extract::set_host_layers_probe(smolvm::agent::host_layers_supported);
@@ -187,7 +235,6 @@ fn main() {
     // agree on where smolvm state lives) before anything computes a path. The
     // auto /var/lib/smolvm default is serve-only (applied in its run()). Done
     // first, single-threaded, so the set_var is safe.
-    #[cfg(target_os = "linux")]
     if let Some(dir) = state_dir_from_args(std::env::args_os().skip(1)) {
         std::env::set_var("SMOLVM_DATA_DIR", dir);
     }
@@ -211,6 +258,7 @@ fn main() {
             .as_deref()
             .and_then(|s| s.to_str()),
         Some("_boot-vm")
+            | Some("_boot-vm-owned")
             | Some("_cuda-daemon")
             | Some("_cuda-clone-worker")
             | Some("_cuda-mps-supervisor")
@@ -225,11 +273,8 @@ fn main() {
         // but silently becoming a different program strands users (QA
         // BUG-167). An unexpected executable name is the tell: say what
         // happened before falling through to the normal CLI.
-        let exe_name = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
-        if let Some(name) = exe_name {
-            if let Some(note) = stray_stub_note(&name) {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(note) = stray_stub_note(&exe) {
                 eprintln!("{note}");
             }
         }
@@ -237,11 +282,6 @@ fn main() {
 
     let cli = Cli::parse();
     let error_format = cli.error_format;
-    if cli.state_dir.is_some() && !cfg!(target_os = "linux") {
-        eprintln!("Error: --state-dir is only supported on Linux");
-        std::process::exit(2);
-    }
-
     // Initialize logging based on RUST_LOG or default to warn
     init_logging();
 
@@ -254,11 +294,14 @@ fn main() {
         Commands::Serve(cmd) => cmd.run(),
         Commands::Pack(cmd) => (*cmd).run(),
         Commands::Config(cmd) => cmd.run(),
+        #[cfg(unix)]
+        Commands::Engine(cmd) => cmd.run(),
         Commands::Completion { shell } => {
             let mut cmd = cli::completion::without_hidden(&Cli::command());
             cli::completion::print(shell, &mut cmd).map_err(smolvm::Error::Io)
         }
         Commands::BootVm { config } => smolvm::internal_boot::run(config),
+        Commands::BootVmOwned { config, token } => smolvm::internal_boot::run_owned(config, token),
         #[cfg(unix)]
         Commands::CudaDaemon { socket } => {
             smolvm::cuda_daemon::run(&socket).map_err(smolvm::Error::Io)
@@ -293,6 +336,21 @@ fn main() {
             run_as_gid,
         } => smolvm::agent::video::run_helper(&socket, owner_pid, run_as_uid.zip(run_as_gid))
             .map_err(smolvm::Error::Io),
+        Commands::SerialBridge {
+            device,
+            baud,
+            socket,
+            owner_pid,
+            run_as_uid,
+            run_as_gid,
+        } => smolvm::agent::serial_bridge::run_helper(
+            &device,
+            baud,
+            &socket,
+            owner_pid,
+            run_as_uid.zip(run_as_gid),
+        )
+        .map_err(smolvm::Error::Io),
         Commands::CleanupEphemeral {
             vm_name,
             pid,
@@ -354,6 +412,7 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn state_dir_is_read_before_the_workload_arguments_only() {
@@ -362,13 +421,15 @@ mod tests {
                 .map(std::ffi::OsString::from)
                 .collect::<Vec<_>>()
         };
+        let absolute = std::env::temp_dir().join("smol state");
+        let path = absolute.to_str().unwrap();
         assert_eq!(
-            state_dir_from_args(args(&["--state-dir", "/srv/smol", "machine", "ls"])),
-            Some("/srv/smol".into())
+            state_dir_from_args(args(&["--state-dir", path, "machine", "ls"])),
+            Some(absolute.clone())
         );
         assert_eq!(
-            state_dir_from_args(args(&["machine", "ls", "--state-dir=/srv/smol"])),
-            Some("/srv/smol".into())
+            state_dir_from_args(args(&["machine", "ls", &format!("--state-dir={path}")])),
+            Some(absolute)
         );
         assert_eq!(
             state_dir_from_args(args(&["machine", "run", "--", "app", "--state-dir", "/x"])),
@@ -398,12 +459,12 @@ mod tests {
         // The regression this file exists to prevent: install.sh ships
         // `smolvm-bin` behind a `smolvm` launcher, so flagging it printed a
         // note on EVERY command of a correct install (shipped in 1.7.0).
-        assert_eq!(stray_stub_note("smolvm-bin"), None);
+        assert_eq!(stray_stub_note(Path::new("smolvm-bin")), None);
     }
 
     #[test]
     fn the_launcher_name_is_not_flagged() {
-        assert_eq!(stray_stub_note("smolvm"), None);
+        assert_eq!(stray_stub_note(Path::new("smolvm")), None);
     }
 
     #[test]
@@ -477,10 +538,16 @@ mod tests {
 
     #[test]
     fn a_renamed_stub_is_still_flagged() {
-        let note = stray_stub_note("myapp").expect("a foreign name should warn");
+        let note = stray_stub_note(Path::new("myapp")).expect("a foreign name should warn");
         assert!(
             note.contains("myapp.smolmachine"),
             "names the sidecar to add"
+        );
+        // The lookup appends to the whole file name, extension included.
+        let note = stray_stub_note(Path::new("myapp.exe")).expect("a foreign name should warn");
+        assert!(
+            note.contains("'myapp.exe.smolmachine'"),
+            "names the sidecar the stub looks for"
         );
         assert!(
             note.contains("plain smolvm CLI"),

@@ -25,13 +25,54 @@ use crate::data::storage::HostMount;
 use tokio::sync::Semaphore;
 
 /// Refuse, rather than boot, a machine that is not already running.
-async fn require_running(
+///
+/// The entry is this server's copy of the machine, and a launch it did not see
+/// (a resume, a restore, the CLI, a restart after a crash) can leave it saying
+/// stopped while the machine runs. The record decides: when the entry cannot
+/// reach the machine but the record says its process is alive, the entry is
+/// rebuilt from the record and asked again, briefly, since a machine just
+/// launched may still be restoring. Only then is the machine not running.
+/// (An exec right after a resume answered "not running" for a second, #2692.)
+pub(crate) async fn require_running(
+    state: &Arc<ApiState>,
+    name: &str,
     entry: &std::sync::Arc<parking_lot::Mutex<crate::api::state::MachineEntry>>,
 ) -> Result<(), ApiError> {
-    let entry = entry.clone();
-    let running =
-        tokio::task::spawn_blocking(move || entry.lock().manager.try_connect_existing().is_some())
-            .await?;
+    let (state, name, entry) = (state.clone(), name.to_string(), entry.clone());
+    let running = tokio::task::spawn_blocking(move || -> Result<bool, ApiError> {
+        if entry.lock().manager.try_connect_existing().is_some() {
+            return Ok(true);
+        }
+        let Some(record) = state.db().get_vm(&name).map_err(ApiError::database)? else {
+            return Ok(false);
+        };
+        if !record.is_process_alive() {
+            return Ok(false);
+        }
+        let manager = crate::agent::AgentManager::for_existing_vm_record(&record)?;
+        {
+            let mut current = entry.lock();
+            let interceptor = current.external_interceptor;
+            let replaced = std::mem::replace(
+                &mut *current,
+                crate::api::handlers::machines::machine_entry_from_record(&record, manager),
+            );
+            replaced.manager.detach();
+            if record.external_interceptor_required {
+                current.external_interceptor = interceptor;
+            }
+        }
+        tracing::info!(machine = %name, "machine entry was stale; rebuilt from its record");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while entry.lock().manager.try_connect_existing().is_none() {
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(true)
+    })
+    .await??;
     if running {
         Ok(())
     } else {
@@ -53,7 +94,7 @@ async fn require_running(
     ),
     request_body = ExecRequest,
     responses(
-        (status = 200, description = "Command executed", body = ExecResponse),
+        (status = 200, description = "Command executed; with `stream`, its output as Server-Sent Events", body = ExecResponse),
         (status = 400, description = "Invalid request", body = ApiErrorResponse),
         (status = 404, description = "Machine not found", body = ApiErrorResponse),
         (status = 409, description = "Machine not running and autoStart is false", body = ApiErrorResponse),
@@ -61,10 +102,45 @@ async fn require_running(
     )
 )]
 pub async fn exec_command(
+    state: State<Arc<ApiState>>,
+    id: Path<String>,
+    trace_id: Option<axum::Extension<TraceId>>,
+    Json(req): Json<ExecRequest>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    // `stream` answers as `/exec/stream` does, as the cloud API's exec does.
+    if req.stream {
+        return exec_stream(state, id, trace_id, Json(req))
+            .await
+            .map(IntoResponse::into_response);
+    }
+    let asked = id.0.clone();
+    let answered = exec_buffered(state, id, trace_id, req).await;
+    if let Err(ApiError::NotFound(answer)) = &answered {
+        note_exec_not_found(&asked, answer);
+    }
+    answered.map(IntoResponse::into_response)
+}
+
+/// Say which machine an exec was asked of when it is answered "not found".
+/// Requests are not logged, and the answer may name another machine: a caller
+/// was told `machine not found` of a branch being deleted for an exec it had
+/// sent to the branch's source (2026-12-06), and nothing here recorded which
+/// of the two it had asked.
+fn note_exec_not_found(asked: &str, answer: &str) {
+    tracing::warn!(
+        machine = %asked,
+        answer = %answer,
+        names_another = !answer.contains(asked),
+        "exec answered not found"
+    );
+}
+
+async fn exec_buffered(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
     trace_id: Option<axum::Extension<TraceId>>,
-    Json(req): Json<ExecRequest>,
+    req: ExecRequest,
 ) -> Result<Json<ExecResponse>, ApiError> {
     let tid = trace_id.map(|t| t.0 .0.clone());
     validate_command(&req.command)?;
@@ -77,7 +153,7 @@ pub async fn exec_command(
             .await
             .map_err(classify_ensure_running_error)?;
     } else {
-        require_running(&entry).await?;
+        require_running(&state, &id, &entry).await?;
     }
 
     // Resolve secrets ONCE, before the background/foreground split, so a
@@ -102,7 +178,8 @@ pub async fn exec_command(
     // overlay); plain machines run it in the VM.
     if req.background {
         let command = req.command.clone();
-        let user = req.user.clone();
+        let user =
+            crate::api::handlers::machine_command_user(req.user.clone(), machine_rec.as_ref());
         let machine_rec = machine_rec.clone();
         // An exec may be what establishes the workload container — the machine's
         // command exited, or the image's own default was short-lived — and that
@@ -154,7 +231,7 @@ pub async fn exec_command(
     // Env and workdir were resolved once above, shared with the background
     // path (see `machine_command_context` for precedence).
     let command = req.command.clone();
-    let user = req.user.clone();
+    let user = crate::api::handlers::machine_command_user(req.user.clone(), machine_rec.as_ref());
     let timeout = req.timeout_secs.map(Duration::from_secs);
     let stdin_data = req.stdin.clone();
 
@@ -252,7 +329,7 @@ pub async fn exec_stream(
             .await
             .map_err(classify_ensure_running_error)?;
     } else {
-        require_running(&entry).await?;
+        require_running(&state, &id, &entry).await?;
     }
 
     let machine_rec = state.lookup_vm(&id).await?;
@@ -265,7 +342,7 @@ pub async fn exec_stream(
     )?;
 
     let command = req.command.clone();
-    let user = req.user.clone();
+    let user = crate::api::handlers::machine_command_user(req.user.clone(), machine_rec.as_ref());
     let timeout = req.timeout_secs.map(Duration::from_secs);
     let stdin_data = req.stdin.map(String::into_bytes);
 
@@ -574,6 +651,69 @@ const STDIN_CHUNK_BYTES: usize = 64 * 1024;
 /// WebSocket is no longer read, which pushes back on the client.
 const INPUT_QUEUE_EVENTS: usize = 64;
 
+/// Largest output chunk queued for the WebSocket. [`send_output`] splits a
+/// larger agent frame (a guest may send up to the protocol's frame limit), so
+/// the queue's memory is counted in bytes, not in frames of any size.
+const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Output chunks that may wait for the WebSocket: at most
+/// `OUTPUT_QUEUE_CHUNKS * OUTPUT_CHUNK_BYTES` (4 MiB) per session. Beyond it
+/// the session stops reading the agent, which pushes back on the guest.
+const OUTPUT_QUEUE_CHUNKS: usize = 64;
+
+/// How long a terminal whose client went away waits for its session to wind
+/// down before it stops waiting. Its agent connection is closed first, so the
+/// session ends at once whatever the guest does.
+const SESSION_END_GRACE: Duration = Duration::from_secs(10);
+
+/// Queue one session output event for the WebSocket, in chunks of at most
+/// [`OUTPUT_CHUNK_BYTES`], waiting while the queue is full. Returns `false`
+/// once the WebSocket side is gone. Call from a blocking thread.
+fn send_output(
+    out_tx: &tokio::sync::mpsc::Sender<crate::agent::InteractiveOutput>,
+    output: crate::agent::InteractiveOutput,
+) -> bool {
+    use crate::agent::InteractiveOutput;
+    let (data, stderr) = match output {
+        InteractiveOutput::Stdout(data) => (data, false),
+        InteractiveOutput::Stderr(data) => (data, true),
+    };
+    if data.len() <= OUTPUT_CHUNK_BYTES {
+        let event = if stderr {
+            InteractiveOutput::Stderr(data)
+        } else {
+            InteractiveOutput::Stdout(data)
+        };
+        return out_tx.blocking_send(event).is_ok();
+    }
+    data.chunks(OUTPUT_CHUNK_BYTES).all(|chunk| {
+        let chunk = chunk.to_vec();
+        let event = if stderr {
+            InteractiveOutput::Stderr(chunk)
+        } else {
+            InteractiveOutput::Stdout(chunk)
+        };
+        out_tx.blocking_send(event).is_ok()
+    })
+}
+
+/// Close `stream` (a session's dedicated agent connection) when the terminal's
+/// output queue closes, which [`bridge_interactive`] does once the client is
+/// gone. That ends the session at once, even while it waits on a guest that
+/// stalls a reply. Abort the returned task when the session has ended.
+fn close_agent_on_disconnect(
+    out_tx: &tokio::sync::mpsc::Sender<crate::agent::InteractiveOutput>,
+    stream: Option<crate::platform::uds::UdsStream>,
+) -> tokio::task::JoinHandle<()> {
+    let watch = out_tx.clone();
+    tokio::spawn(async move {
+        watch.closed().await;
+        if let Some(stream) = stream {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    })
+}
+
 /// The command an interactive session runs: the program, then every `arg`
 /// query parameter in the order given (an empty argument is an argument).
 fn interactive_command(
@@ -615,6 +755,23 @@ fn interactive_command(
 ///
 /// Image machines run the program in their persistent-overlay container (the
 /// same filesystem `exec` uses); plain machines run it directly in the VM.
+#[utoipa::path(
+    get,
+    path = "/api/v1/machines/{id}/exec/interactive",
+    tag = "Execution",
+    params(
+        ("id" = String, Path, description = "Machine name"),
+        ("cmd" = Option<String>, Query, description = "Program to run (the machine's shell when absent)"),
+        ("arg" = Option<Vec<String>>, Query, description = "One argument to the program, repeated in order"),
+        ("tty" = Option<bool>, Query, description = "Run on a pseudo-terminal (the default) or on pipes")
+    ),
+    responses(
+        (status = 101, description = "Switching to the WebSocket terminal protocol"),
+        (status = 400, description = "Invalid command", body = ApiErrorResponse),
+        (status = 404, description = "Machine not found", body = ApiErrorResponse),
+        (status = 500, description = "The machine could not be started", body = ApiErrorResponse)
+    )
+)]
 pub async fn exec_interactive(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
@@ -678,10 +835,12 @@ pub async fn exec_interactive(
                         return -1;
                     }
                 };
-                tokio::task::spawn_blocking(move || {
+                let watcher = close_agent_on_disconnect(&out_tx, client.clone_stream().ok());
+                let code = tokio::task::spawn_blocking(move || {
                     let on_output = move |o| {
-                        // If the WS side is gone, the receiver is dropped; ignore.
-                        let _ = out_tx.blocking_send(o);
+                        // If the WS side is gone, the receiver is dropped and
+                        // the watcher has closed the agent connection.
+                        send_output(&out_tx, o);
                     };
                     if let Some(image) = machine_image {
                         match client.query(&image) {
@@ -719,7 +878,9 @@ pub async fn exec_interactive(
                     }
                 })
                 .await
-                .unwrap_or(-1)
+                .unwrap_or(-1);
+                watcher.abort();
+                code
             }
         })
     }))
@@ -758,7 +919,11 @@ pub(crate) async fn bridge_interactive<S, F>(
         }
     };
     // Output channel: blocking session -> WS task (the session blocks in send).
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<InteractiveOutput>(256);
+    // Bounded in bytes: every queued chunk is at most OUTPUT_CHUNK_BYTES.
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<InteractiveOutput>(OUTPUT_QUEUE_CHUNKS);
+    // Cancelled once the client is gone (its socket ended or a send to it
+    // failed), which stops both pumps and the session.
+    let client_gone = tokio_util::sync::CancellationToken::new();
 
     // Seed the initial PTY size before any input.
     if tty {
@@ -774,6 +939,7 @@ pub(crate) async fn bridge_interactive<S, F>(
 
     // Pump WS -> session input. Dropping `in_tx` (when this task ends) tells the
     // session its peer is gone.
+    let gone = client_gone.clone();
     let input_pump = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws_rx.next().await {
             let sent = match msg {
@@ -824,10 +990,21 @@ pub(crate) async fn bridge_interactive<S, F>(
                 return;
             }
         }
+        // The socket ended without a close frame, or failed: the client is gone.
+        gone.cancel();
     });
 
-    // Pump session output -> WS. Ends when the session drops `out_tx` (command exit).
-    while let Some(o) = out_rx.recv().await {
+    // Pump session output -> WS. Ends when the session drops `out_tx` (command
+    // exit), or when the client is gone, even while a send to it is stuck.
+    loop {
+        let o = tokio::select! {
+            biased;
+            _ = client_gone.cancelled() => break,
+            o = out_rx.recv() => match o {
+                Some(o) => o,
+                None => break,
+            },
+        };
         let message = match o {
             InteractiveOutput::Stdout(d) => Message::Binary(d.into()),
             // A PTY has one output stream, which the agent reports as stdout. On
@@ -839,9 +1016,30 @@ pub(crate) async fn bridge_interactive<S, F>(
                     .into(),
             ),
         };
-        if ws_tx.send(message).await.is_err() {
+        let sent = tokio::select! {
+            _ = client_gone.cancelled() => false,
+            sent = ws_tx.send(message) => sent.is_ok(),
+        };
+        if !sent {
+            client_gone.cancel();
             break;
         }
+    }
+
+    if client_gone.is_cancelled() {
+        // Nobody reads the output any more. Closing the queue frees a session
+        // blocked on a full one (and makes the session's owner close its agent
+        // connection); ending the input pump drops the session's input, which
+        // it takes as the peer hanging up. Neither waits on the guest.
+        drop(out_rx);
+        input_pump.abort();
+        match tokio::time::timeout(SESSION_END_GRACE, session).await {
+            Ok(_) => {}
+            Err(_) => tracing::warn!(
+                "interactive: session did not end within {SESSION_END_GRACE:?} of its client leaving"
+            ),
+        }
+        return;
     }
 
     // Report the exit code and close.
@@ -877,7 +1075,12 @@ pub async fn stream_logs(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
     Query(query): Query<LogsQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, ApiError> {
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
     let log_path = match query.source.as_deref() {
         None | Some("console") => console_log_path(&state, &id)?,
         Some("workload") => workload_log_path(&state, &id).await?,
@@ -887,7 +1090,7 @@ pub async fn stream_logs(
             )))
         }
     };
-    stream_log_file(&id, log_path, query).await
+    stream_log_file(&id, log_path, query, last_event_id).await
 }
 
 /// A machine's workload log. It lives in the machine's data directory and is
@@ -937,6 +1140,7 @@ async fn stream_log_file(
     id: &str,
     log_path: PathBuf,
     query: LogsQuery,
+    last_event_id: Option<u64>,
 ) -> Result<axum::response::Response, ApiError> {
     // Check if file exists (blocking check is acceptable here since it's fast)
     let path_check = log_path.clone();
@@ -958,6 +1162,11 @@ async fn stream_log_file(
     let follow = query.follow;
     let tail = query.tail;
     let json_only = query.format.as_deref() == Some("json");
+    // A resumed read starts at the offset the client last received (`after`,
+    // or the SSE `Last-Event-ID` its client library sends on reconnect), and
+    // every event then carries the offset just past its line as its `id`.
+    let resume_from = query.after.or(last_event_id);
+    let with_ids = query.ids || resume_from.is_some();
 
     // Validate tail value upfront
     const MAX_TAIL_LINES: usize = 10_000;
@@ -983,24 +1192,29 @@ async fn stream_log_file(
         None
     };
 
-    // For tail, read last N lines upfront using spawn_blocking with bounded memory
-    let (initial_lines, start_pos) = if let Some(n) = tail {
-        let path = log_path.clone();
-        tokio::task::spawn_blocking(move || read_last_n_lines_bounded(&path, n))
-            .await
-            .map_err(ApiError::internal)?
-            .map_err(ApiError::internal)?
-    } else {
-        (Vec::new(), 0)
+    // For tail, read last N lines upfront using spawn_blocking with bounded
+    // memory. A resumed read has no tail: it continues where it left off.
+    let (initial_lines, start_pos) = match (tail, resume_from) {
+        (Some(n), None) => {
+            let path = log_path.clone();
+            tokio::task::spawn_blocking(move || read_last_n_lines_bounded(&path, n))
+                .await
+                .map_err(ApiError::internal)?
+                .map_err(ApiError::internal)?
+        }
+        _ => (Vec::new(), 0),
     };
 
     let stream = log_event_stream(
         log_path,
-        follow,
-        tail,
-        start_pos,
+        LogRead {
+            follow,
+            tail: tail.filter(|_| resume_from.is_none()),
+            start_pos: resume_from.unwrap_or(start_pos),
+            json_only,
+            with_ids,
+        },
         initial_lines,
-        json_only,
         follow_permit,
     );
 
@@ -1015,18 +1229,44 @@ async fn stream_log_file(
         .into_response())
 }
 
-/// The console log at `log_path` as an SSE body: the `tail` lines already read
-/// (`initial_lines`, ending at `start_pos`), then the file from there, to its
-/// end or, with `follow`, as it grows.
+/// How to read a log for [`log_event_stream`].
+#[derive(Debug, Clone, Copy)]
+struct LogRead {
+    /// Keep reading as the file grows.
+    follow: bool,
+    /// The read began with this many tail lines (already read).
+    tail: Option<usize>,
+    /// The file offset to read from: where the tail lines end, or where a
+    /// resumed read left off; 0 for a read of the whole file.
+    start_pos: u64,
+    /// Only lines that parse as JSON.
+    json_only: bool,
+    /// Give every event the offset just past its line as its SSE `id`.
+    with_ids: bool,
+}
+
+/// The log at `log_path` as an SSE body: the `tail` lines already read
+/// (`initial_lines`, each with the offset just past it), then the file from
+/// `start_pos`, to its end or, with `follow`, as it grows.
+///
+/// The live log is rotated by copying it to `<log>.1` and truncating it. A
+/// read whose offset is past the end of the file therefore lost the race
+/// with a rotation: it finishes the copied part from `<log>.1` and goes on
+/// from the start of the live file, instead of waiting for the file to grow
+/// back past its old offset.
 fn log_event_stream(
     log_path: PathBuf,
-    follow: bool,
-    tail: Option<usize>,
-    start_pos: u64,
-    initial_lines: Vec<String>,
-    json_only: bool,
+    read: LogRead,
+    initial_lines: Vec<(String, u64)>,
     follow_permit: Option<tokio::sync::SemaphorePermit<'static>>,
 ) -> impl tokio_stream::Stream<Item = Result<axum::body::Bytes, Infallible>> {
+    let LogRead {
+        follow,
+        tail,
+        start_pos,
+        json_only,
+        with_ids,
+    } = read;
     // One SSE event per line, as before, but many lines per write. Each write
     // reaches an HTTP/2 client as its own DATA frame, and a client that receives
     // too many small frames faster than it reads them (h2 counts them per
@@ -1036,13 +1276,14 @@ fn log_event_stream(
         // when the client disconnects or the stream ends.
         let _permit = follow_permit;
         let mut batch = LogEvents::default();
+        let keep = |line: &str| !json_only || serde_json::from_str::<serde_json::Value>(line).is_ok();
 
         // Emit initial tail lines first
-        for line in initial_lines {
-            if json_only && serde_json::from_str::<serde_json::Value>(&line).is_err() {
+        for (line, end) in initial_lines {
+            if !keep(&line) {
                 continue; // skip non-JSON lines in json mode
             }
-            batch.push(&line);
+            batch.push_event(&line, with_ids.then_some(end));
             if batch.is_full() {
                 yield Ok::<_, Infallible>(batch.take());
             }
@@ -1055,14 +1296,23 @@ fn log_event_stream(
             return;
         }
 
+        // A resumable read names where it stands before any line arrives, so a
+        // client that loses the stream before the first line still resumes
+        // from here (an event of an id alone sets the client's last id).
+        if with_ids {
+            yield Ok(axum::body::Bytes::from(format!("id: {start_pos}\n\n")));
+        }
+
         // For following or full read, poll the file for new content
-        let mut pos = if tail.is_some() { start_pos } else { 0 };
-        let mut partial_line = String::new();
+        let mut pos = start_pos;
+        let mut partial: Vec<u8> = Vec::new();
         let mut last_write = tokio::time::Instant::now();
+        // A read from the copy of a rotated log, then the live file from 0.
+        let mut reading_rotated = false;
 
         loop {
             // Read new content in spawn_blocking
-            let path = log_path.clone();
+            let path = if reading_rotated { rotated_log_path(&log_path) } else { log_path.clone() };
             let current_pos = pos;
 
             let result = tokio::task::spawn_blocking(move || {
@@ -1072,34 +1322,71 @@ fn log_event_stream(
             .unwrap_or_else(|e| Err(std::io::Error::other(e)));
 
             let read_more = match result {
-                Ok((new_data, new_pos)) => {
-                    let advanced = new_pos > pos;
-                    pos = new_pos;
-                    if !new_data.is_empty() {
-                        partial_line.push_str(&new_data);
-                        // Queue complete lines
-                        while let Some(newline_pos) = partial_line.find('\n') {
-                            let line = partial_line[..newline_pos].trim_end_matches('\r').to_string();
-                            partial_line = partial_line[newline_pos + 1..].to_string();
-                            if json_only && serde_json::from_str::<serde_json::Value>(&line).is_err() {
-                                continue; // skip non-JSON lines in json mode
-                            }
-                            batch.push(&line);
+                Ok(ReadAt::Data(data)) => {
+                    let chunk_start = pos;
+                    pos += data.len() as u64;
+                    let mut line_start = 0;
+                    for (i, b) in data.iter().enumerate() {
+                        if *b != b'\n' {
+                            continue;
                         }
-                        // Flush partial line if it exceeds the safety cap
-                        if partial_line.len() > MAX_PARTIAL_LINE {
-                            batch.push(&partial_line);
-                            partial_line.clear();
+                        partial.extend_from_slice(&data[line_start..i]);
+                        line_start = i + 1;
+                        let line = String::from_utf8_lossy(&partial).trim_end_matches('\r').to_string();
+                        partial.clear();
+                        if keep(&line) {
+                            batch.push_event(&line, with_ids.then_some(chunk_start + i as u64 + 1));
                         }
                     }
-                    advanced
+                    partial.extend_from_slice(&data[line_start..]);
+                    // Flush partial line if it exceeds the safety cap
+                    if partial.len() > MAX_PARTIAL_LINE {
+                        let line = String::from_utf8_lossy(&partial).into_owned();
+                        partial.clear();
+                        batch.push_event(&line, with_ids.then_some(pos));
+                    }
+                    true
+                }
+                Ok(ReadAt::End) => false,
+                Ok(ReadAt::PastEnd) if !reading_rotated => {
+                    // Rotated since this offset: finish the copy, if it is
+                    // the generation the offset belongs to.
+                    reading_rotated = true;
+                    true
+                }
+                Ok(ReadAt::PastEnd) => {
+                    // The copy is shorter too: it was rotated more than once.
+                    // Go on from the start of the live file.
+                    reading_rotated = false;
+                    pos = 0;
+                    partial.clear();
+                    true
+                }
+                Err(e) if reading_rotated && e.kind() == std::io::ErrorKind::NotFound => {
+                    reading_rotated = false;
+                    pos = 0;
+                    true
                 }
                 Err(e) => {
-                    batch.push(&format!("error: {}", e));
+                    batch.push_event(&format!("error: {}", e), None);
                     yield Ok(batch.take());
                     break;
                 }
             };
+            if reading_rotated && !read_more {
+                // The copy is read to its end: its last line is complete (a
+                // rotation copies whole writes). Continue with the live file.
+                if !partial.is_empty() {
+                    let line = String::from_utf8_lossy(&partial).into_owned();
+                    partial.clear();
+                    if keep(&line) {
+                        batch.push_event(&line, with_ids.then_some(pos));
+                    }
+                }
+                reading_rotated = false;
+                pos = 0;
+                continue;
+            }
             if !batch.is_empty() {
                 yield Ok(batch.take());
                 last_write = tokio::time::Instant::now();
@@ -1111,11 +1398,15 @@ fn log_event_stream(
                     continue;
                 }
                 // Yield any remaining partial line
-                if !partial_line.is_empty() {
-                    batch.push(&partial_line);
+                if !partial.is_empty() {
+                    let line = String::from_utf8_lossy(&partial).into_owned();
+                    batch.push_event(&line, with_ids.then_some(pos));
                     yield Ok(batch.take());
                 }
                 break;
+            }
+            if read_more {
+                continue;
             }
 
             // Keep an idle follower's connection open, as SSE keep-alive did.
@@ -1128,6 +1419,13 @@ fn log_event_stream(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// Where the log rotation copies the live log.
+fn rotated_log_path(path: &std::path::Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".1");
+    PathBuf::from(name)
 }
 
 /// How long a followed log stream may go quiet before it sends a keep-alive
@@ -1144,8 +1442,17 @@ impl LogEvents {
     /// `Event::default().data(line)`: a `data: ` field per `\r`- or
     /// `\n`-delimited piece, then a blank line; an empty line is the blank line
     /// alone.
+    #[cfg(test)]
     fn push(&mut self, line: &str) {
+        self.push_event(line, None)
+    }
+
+    /// [`Self::push`], with an `id: <offset>` field first when given.
+    fn push_event(&mut self, line: &str, id: Option<u64>) {
         let out = &mut self.0;
+        if let Some(id) = id {
+            out.extend_from_slice(format!("id: {id}\n").as_bytes());
+        }
         if !line.is_empty() {
             out.extend_from_slice(b"data: ");
             let bytes = line.as_bytes();
@@ -1161,6 +1468,10 @@ impl LogEvents {
             }
             out.extend_from_slice(&bytes[last..]);
             out.push(b'\n');
+        } else if id.is_some() {
+            // An event of an id alone is dispatched by no client; an empty
+            // line still has to reach it as an (empty) data field.
+            out.extend_from_slice(b"data: \n");
         }
         out.push(b'\n');
     }
@@ -1179,14 +1490,14 @@ impl LogEvents {
 }
 
 /// Read the last N lines from a file using a bounded ring buffer.
-/// Returns (lines, file_position_at_end) for follow mode.
+/// Returns each line with the offset just past it, and the file's length.
 fn read_last_n_lines_bounded(
     path: &std::path::Path,
     n: usize,
-) -> std::io::Result<(Vec<String>, u64)> {
+) -> std::io::Result<(Vec<(String, u64)>, u64)> {
     use std::collections::VecDeque;
 
-    let file = std::fs::File::open(path)?;
+    let mut file = open_log(path)?;
     let metadata = file.metadata()?;
     let file_len = metadata.len();
 
@@ -1195,21 +1506,53 @@ fn read_last_n_lines_bounded(
         return Ok((Vec::new(), file_len));
     }
 
-    let reader = BufReader::new(file);
+    // Only the end of a long log is scanned for its last lines: the machine's
+    // own process writes it and can make it as long as its disk allows.
+    let mut pos = file_len.saturating_sub(MAX_TAIL_SCAN);
+    file.seek(SeekFrom::Start(pos))?;
+    let mut reader = BufReader::new(std::io::Read::take(file, file_len - pos));
+    if pos > 0 {
+        // The scan starts mid-line: skip to the first whole one.
+        let mut skipped = Vec::new();
+        pos += reader.read_until(b'\n', &mut skipped)? as u64;
+    }
 
     // Use a ring buffer to keep only the last N lines in memory
-    let mut ring: VecDeque<String> = VecDeque::with_capacity(n + 1);
-
-    for line in reader.lines() {
-        let line = line?;
+    let mut ring: VecDeque<(String, u64)> = VecDeque::with_capacity(n + 1);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let read = reader.read_until(b'\n', &mut buf)?;
+        if read == 0 {
+            break;
+        }
+        pos += read as u64;
+        let mut line = &buf[..];
+        if line.last() == Some(&b'\n') {
+            line = &line[..line.len() - 1];
+            if line.last() == Some(&b'\r') {
+                line = &line[..line.len() - 1];
+            }
+        }
         if ring.len() == n {
             ring.pop_front();
         }
-        ring.push_back(line);
+        ring.push_back((String::from_utf8_lossy(line).into_owned(), pos));
     }
 
-    Ok((ring.into_iter().collect(), file_len))
+    Ok((ring.into_iter().collect(), pos))
 }
+
+/// Open a machine's log to read. It lives in the machine's data directory,
+/// which the machine's own user controls under per-VM uid isolation, so it
+/// is opened as [`crate::nofollow::open_read_file`] does: a link, FIFO or
+/// second name planted at its name is refused, never read through.
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    crate::nofollow::open_read_file(path)
+}
+
+/// How far from its end a log is scanned for its last lines (16 MiB).
+const MAX_TAIL_SCAN: u64 = 16 * BYTES_PER_MIB;
 
 /// Maximum bytes to read per poll cycle (64 KiB).
 /// Bounds memory usage per follower and prevents a single large write from
@@ -1221,28 +1564,37 @@ const MAX_READ_CHUNK: u64 = 64 * 1024;
 /// buffer is flushed as-is to prevent unbounded memory growth.
 const MAX_PARTIAL_LINE: usize = BYTES_PER_MIB as usize;
 
+/// What a read at an offset found.
+enum ReadAt {
+    /// Up to [`MAX_READ_CHUNK`] new bytes.
+    Data(Vec<u8>),
+    /// Nothing past the offset yet.
+    End,
+    /// The file is shorter than the offset: it was rotated.
+    PastEnd,
+}
+
 /// Read new content from a file starting at a given position.
 /// Reads at most `MAX_READ_CHUNK` bytes per call.
-fn read_from_position(path: &std::path::Path, pos: u64) -> std::io::Result<(String, u64)> {
+fn read_from_position(path: &std::path::Path, pos: u64) -> std::io::Result<ReadAt> {
     use std::io::Read as _;
 
-    let mut file = std::fs::File::open(path)?;
+    let mut file = open_log(path)?;
     let metadata = file.metadata()?;
     let file_len = metadata.len();
 
-    if pos >= file_len {
-        // No new content
-        return Ok((String::new(), pos));
+    if pos > file_len {
+        return Ok(ReadAt::PastEnd);
+    }
+    if pos == file_len {
+        return Ok(ReadAt::End);
     }
 
     file.seek(SeekFrom::Start(pos))?;
     let to_read = std::cmp::min(file_len - pos, MAX_READ_CHUNK) as usize;
     let mut buf = vec![0u8; to_read];
     file.read_exact(&mut buf)?;
-    let new_pos = pos + to_read as u64;
-
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    Ok((text, new_pos))
+    Ok(ReadAt::Data(buf))
 }
 
 #[cfg(all(test, unix))]
@@ -1260,6 +1612,28 @@ mod interactive_tests {
     #[derive(Default)]
     struct Guests {
         resizes: std::sync::Mutex<Vec<Arc<AtomicUsize>>>,
+        /// Sessions whose guest saw the host hang up or the command end.
+        ended: Arc<AtomicUsize>,
+    }
+
+    /// A guest that starts the command, sends five bytes of a frame and then
+    /// nothing more, until the host closes the connection.
+    fn stalling_guest(mut stream: UdsStream, ended: Arc<AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        std::thread::spawn(move || {
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).unwrap();
+            let mut request = vec![0u8; u32::from_be_bytes(header) as usize];
+            stream.read_exact(&mut request).unwrap();
+            let started =
+                smolvm_protocol::encode_message(&smolvm_protocol::AgentResponse::Started).unwrap();
+            stream.write_all(&started).unwrap();
+            stream.write_all(&100u32.to_be_bytes()).unwrap();
+            stream.write_all(b"{").unwrap();
+            let mut sink = [0u8; 4096];
+            while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+            ended.fetch_add(1, Ordering::SeqCst);
+        });
     }
 
     /// Parses the same query as [`exec_interactive`] and bridges to a stand-in
@@ -1270,16 +1644,26 @@ mod interactive_tests {
         Query(parameters): Query<Vec<(String, String)>>,
         ws: WebSocketUpgrade,
     ) -> Result<axum::response::Response, ApiError> {
+        let stall = parameters.iter().any(|(k, v)| k == "guest" && v == "stall");
         let command = interactive_command(q.cmd, parameters)?;
         let tty = q.tty.unwrap_or(true);
         let (client_stream, guest_stream) = UdsStream::pair().unwrap();
-        let guest = FakeGuest::spawn(guest_stream);
-        guests.resizes.lock().unwrap().push(guest.resizes.clone());
+        let ended = guests.ended.clone();
+        let guest = if stall {
+            stalling_guest(guest_stream, ended.clone());
+            None
+        } else {
+            let guest = FakeGuest::spawn(guest_stream);
+            guests.resizes.lock().unwrap().push(guest.resizes.clone());
+            Some(guest)
+        };
         Ok(ws.on_upgrade(move |socket| {
             bridge_interactive(socket, tty, (100, 40), move |input, out_tx| async move {
+                // As in `exec_interactive`.
+                let watcher = close_agent_on_disconnect(&out_tx, client_stream.try_clone().ok());
                 let code = tokio::task::spawn_blocking(move || {
                     let on_output = move |o| {
-                        let _ = out_tx.blocking_send(o);
+                        send_output(&out_tx, o);
                     };
                     AgentClient::from_stream(client_stream)
                         .vm_exec_interactive_io(command, Vec::new(), None, tty, input, on_output)
@@ -1287,7 +1671,11 @@ mod interactive_tests {
                 })
                 .await
                 .unwrap_or(-1);
-                let _ = tokio::task::spawn_blocking(move || guest.finish()).await;
+                watcher.abort();
+                if let Some(guest) = guest {
+                    let _ = tokio::task::spawn_blocking(move || guest.finish()).await;
+                    ended.fetch_add(1, Ordering::SeqCst);
+                }
                 code
             })
         }))
@@ -1509,6 +1897,91 @@ mod interactive_tests {
         assert_eq!(all.exit, Some(7));
     }
 
+    async fn wait_for_ended(guests: &Guests, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            if guests.ended.load(Ordering::SeqCst) > 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_while_the_output_queue_is_full_ends_the_session() {
+        // `yes` fills the socket to the client and then the output queue, so
+        // the session is blocked queueing output when the client goes. It
+        // used to stay blocked for good, with the command still running.
+        let (address, guests) = server().await;
+        let client = connect(&address, "cmd=yes&tty=false").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(client);
+        assert!(
+            wait_for_ended(&guests, Duration::from_secs(10)).await,
+            "the session outlived its client"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_while_the_guest_stalls_a_reply_ends_the_session() {
+        // The guest stops in the middle of a frame, which the session waits
+        // on; the client leaving must still end it, promptly.
+        let (address, guests) = server().await;
+        let client = connect(&address, "cmd=sleep&arg=600&tty=false&guest=stall").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let left = std::time::Instant::now();
+        drop(client);
+        assert!(
+            wait_for_ended(&guests, Duration::from_secs(5)).await,
+            "a stalled guest kept the session of a departed client alive"
+        );
+        assert!(left.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn output_is_queued_in_bounded_chunks() {
+        // A guest may send one frame of up to the protocol limit; the queue
+        // must hold it in chunks, so its capacity bounds bytes, not frames.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(OUTPUT_QUEUE_CHUNKS);
+        let big = pattern(3 * OUTPUT_CHUNK_BYTES + 5, 7);
+        let sender = std::thread::spawn({
+            let big = big.clone();
+            move || {
+                assert!(send_output(
+                    &tx,
+                    crate::agent::InteractiveOutput::Stderr(big)
+                ));
+                assert!(send_output(
+                    &tx,
+                    crate::agent::InteractiveOutput::Stdout(b"tail".to_vec())
+                ));
+            }
+        });
+        sender.join().unwrap();
+        let mut stderr = Vec::new();
+        let mut chunks = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                crate::agent::InteractiveOutput::Stderr(data) => {
+                    assert!(data.len() <= OUTPUT_CHUNK_BYTES);
+                    stderr.extend(data);
+                    chunks += 1;
+                }
+                crate::agent::InteractiveOutput::Stdout(data) => assert_eq!(data, b"tail"),
+            }
+        }
+        assert_eq!(chunks, 4);
+        assert_eq!(stderr, big);
+        // Closed queue: the sender learns the reader is gone.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        assert!(!send_output(
+            &tx,
+            crate::agent::InteractiveOutput::Stdout(vec![0; 10])
+        ));
+    }
+
     #[tokio::test]
     async fn on_a_terminal_output_stays_one_stream_and_the_size_is_sent() {
         let (address, guests) = server().await;
@@ -1570,6 +2043,48 @@ mod exec_stream_queue_tests {
 mod log_stream_tests {
     use super::*;
     use futures_util::StreamExt;
+
+    /// The log API never reads a machine's log through a link (to a root-only
+    /// file or another machine's), a FIFO or a second name.
+    #[cfg(unix)]
+    #[test]
+    fn logs_are_never_read_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, b"ROOT-ONLY\n").unwrap();
+        let log = dir.path().join("agent-console.log");
+        std::os::unix::fs::symlink(&secret, &log).unwrap();
+        assert!(read_last_n_lines_bounded(&log, 5).is_err());
+        assert!(read_from_position(&log, 0).is_err());
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(&log, b"one\ntwo\n").unwrap();
+        let (lines, end) = read_last_n_lines_bounded(&log, 1).unwrap();
+        assert_eq!(lines, vec![("two".to_string(), 8)]);
+        assert_eq!(end, 8);
+    }
+
+    /// A tail of a log longer than the scan window is its last lines, with
+    /// offsets into the whole file.
+    #[test]
+    fn a_long_logs_tail_is_read_from_its_end_with_true_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("workload.log");
+        let line = vec![b'x'; 1023];
+        let mut body = Vec::new();
+        while (body.len() as u64) < MAX_TAIL_SCAN + 4096 {
+            body.extend_from_slice(&line);
+            body.push(b'\n');
+        }
+        body.extend_from_slice(b"last\n");
+        std::fs::write(&log, &body).unwrap();
+        let (lines, end) = read_last_n_lines_bounded(&log, 2).unwrap();
+        assert_eq!(end, body.len() as u64);
+        assert_eq!(
+            lines.last().unwrap(),
+            &("last".to_string(), body.len() as u64)
+        );
+        assert_eq!(lines[0].1, body.len() as u64 - 5);
+    }
 
     #[tokio::test]
     async fn streamed_exec_keeps_split_utf8_intact_and_flushes_incomplete_output_before_exit() {
@@ -1692,11 +2207,14 @@ mod log_stream_tests {
 
         let writes = read_all(log_event_stream(
             path,
-            false,
-            None,
-            0,
+            LogRead {
+                follow: false,
+                tail: None,
+                start_pos: 0,
+                json_only: false,
+                with_ids: false,
+            },
             Vec::new(),
-            false,
             None,
         ))
         .await;
@@ -1721,16 +2239,88 @@ mod log_stream_tests {
 
         let writes = read_all(log_event_stream(
             path,
-            false,
-            Some(2),
-            end,
+            LogRead {
+                follow: false,
+                tail: Some(2),
+                start_pos: end,
+                json_only: false,
+                with_ids: false,
+            },
             initial,
-            false,
             None,
         ))
         .await;
 
         assert_eq!(writes.len(), 1);
         assert_eq!(lines_of(&writes), ["two", "three"]);
+    }
+
+    /// Splits an SSE body of `id` + `data` events into (id, line) pairs.
+    fn events_of(writes: &[axum::body::Bytes]) -> Vec<(u64, String)> {
+        let body: Vec<u8> = writes.iter().flat_map(|w| w.to_vec()).collect();
+        String::from_utf8(body)
+            .unwrap()
+            .split("\n\n")
+            .filter(|event| !event.is_empty() && event.contains('\n'))
+            .map(|event| {
+                let (id, data) = event.split_once('\n').unwrap();
+                (
+                    id.strip_prefix("id: ").unwrap().parse().unwrap(),
+                    data.strip_prefix("data: ").unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn resumed(
+        path: PathBuf,
+        from: u64,
+    ) -> impl tokio_stream::Stream<Item = Result<axum::body::Bytes, Infallible>> {
+        log_event_stream(
+            path,
+            LogRead {
+                follow: false,
+                tail: None,
+                start_pos: from,
+                json_only: false,
+                with_ids: true,
+            },
+            Vec::new(),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_read_resumed_from_an_event_id_continues_after_that_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("console.log");
+        std::fs::write(&path, "one\r\ntwo\n\nfour\n").unwrap();
+        let all = events_of(&read_all(resumed(path.clone(), 0)).await);
+        assert_eq!(
+            all,
+            [
+                (5, "one".to_string()),
+                (9, "two".to_string()),
+                (10, String::new()),
+                (15, "four".to_string())
+            ]
+        );
+        let rest = events_of(&read_all(resumed(path.clone(), 9)).await);
+        assert_eq!(rest, [(10, String::new()), (15, "four".to_string())]);
+        let (tail, end) = read_last_n_lines_bounded(&path, 2).unwrap();
+        assert_eq!(tail, [(String::new(), 10), ("four".to_string(), 15)]);
+        assert_eq!(end, 15);
+    }
+
+    #[tokio::test]
+    async fn a_read_resumed_past_a_rotation_finishes_the_copy_then_reads_the_live_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("console.log");
+        // Rotated by copy and truncate after "b": the copy holds a..c, the
+        // live log restarted with d.
+        std::fs::write(rotated_log_path(&path), "a\nb\nc\n").unwrap();
+        std::fs::write(&path, "d\n").unwrap();
+        let rest = events_of(&read_all(resumed(path.clone(), 4)).await);
+        assert_eq!(rest, [(6, "c".to_string()), (2, "d".to_string())]);
     }
 }

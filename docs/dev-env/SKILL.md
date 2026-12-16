@@ -5,11 +5,8 @@ description: Keeps a persistent smolvm machine with its dependencies already ins
 
 # A persistent dev machine
 
-Verified on **smolvm v1.29.0** on macOS arm64, 2026-10-15, and on **v1.18.2** on Linux aarch64, 2026-09-24; the Linux runs used
-the Smolfile with `memory = 1024`, for the host reason in "Platform arms". Done means a second `start` is fast, skips provisioning, and the packages installed in
+Verified on **smolvm v1.39.0** on macOS arm64 and on Linux aarch64, 2026-12-04, and on **v1.39.4** on Linux x86_64, 2026-12-05. Done means a second `start` is fast, skips provisioning, and the packages installed in
 the first session are still there.
-The Linux runs used the scripts of their date; this version's preflight and cleanup scripts ran
-on Linux aarch64 on v1.22.2 on 2026-10-03.
 
 The whole use case turns on one fact: **`init` runs once, not on every start**, as
 [`smolfile.md`](../smolfile.md) says, and as the docs site (smolmachines.com/docs) says under "When
@@ -27,7 +24,7 @@ scripts/preflight.sh
 
 Read-only. `restart_after_stop=verified` on macOS and Linux. The script covers macOS and Linux
 only; elsewhere it prints `unknown` and a note pointing at `references/windows.md`, where a stopped
-machine starts again on v1.14.6 and v1.22.2.
+machine starts again from v1.14.6 to v1.39.0.
 
 **2. Declare the machine.** `assets/dev.smolfile` is a working starting point, and the one
 `verify-persistence.sh` is written against: it asserts the `app` user and the `/app` workdir that
@@ -170,14 +167,19 @@ Full detail in `references/traps.md`. The ones that cost the most:
 - **Linux aarch64**: the scripts were run here on v1.18.2 with the Smolfile's memory at 1024 MiB,
   and once on v1.22.2 at 1024. At 2048 on v1.18.2 the restart failed with `agent did not become
   ready within 30 seconds`: on a small or busy host lower `memory` before suspecting smolvm, and
-  check the mount source first (the `install` packet's traps have the numbers).
-- **macOS arm64**: the scripts were run here on v1.29.0 as shipped, and every check passed.
-- **Linux x86_64**: verified on v1.14.2 on an NVIDIA A10 cloud host, not re-run since.
-- **Windows x86_64**: `references/windows.md`, **re-run on 2026-10-03 against v1.22.2** on
-  Windows 11 Home build 10.0.26200 UBR 9457. Create, three stops and three starts, with a marker read back after each start: **a
+  check the mount source first (the `install` packet's traps have the numbers). On v1.38.2 the
+  Smolfile as shipped passed every check.
+- **macOS arm64**: the scripts were run here on v1.39.0, v1.38.3, v1.38.2 and v1.34.0 as shipped, and every
+  check passed.
+- **Linux x86_64**: verified on v1.39.4 and v1.34.0, twice each, on an NVIDIA A10 cloud host, with the Smolfile as
+  shipped.
+- **Windows x86_64**: `references/windows.md`, **re-run on 2026-12-04 against v1.39.0** on
+  Windows 11 Home build 10.0.26300 UBR 9974, as on v1.38.3 the same day and v1.38.2 on 2026-12-02. Create, three stops and three starts, with a marker read back after each start: **a
   stopped machine starts again and its state survives**, as on v1.14.6, where on v1.14.2 it did
-  not. That page also carries the WHP device ceiling a Windows preflight needs through v1.22.2:
-  four `-v` mounts, three when a port is published.
+  not. That page also carries the WHP device ceiling a Windows preflight needed through v1.22.2,
+  four `-v` mounts and three when a port is published; v1.39.0 boots ten, or eight with two ports.
+  On v1.39.0 the idle machine no longer holds a host core (0.005 and 0.012 of a core, against about
+  one through v1.38.3).
 
 ## Eval prompts, and what they produced
 
@@ -201,6 +203,12 @@ workdir=ok (/app)
 result=persistent
 ```
 
+On v1.38.2, 2026-12-03, macOS arm64: step 3 gave `result=up` with `init_ran_as=root` and
+`exec_user=app`, and `verify-persistence.sh` printed the twelve lines above unchanged, among its
+start messages.
+
+On v1.38.3, 2026-12-04, twice: the same `result=up` and the same twelve lines.
+
 **2. "My bind mount is gone after I restarted the machine. It is right there in `init`."**
 
 `init` ran once. The second start reports it, on v1.22.2 as in eval 1:
@@ -211,6 +219,11 @@ Init already completed, skipping 3 command(s)
 
 There is no `machine start --init`, so the mount has to be re-applied by the command that needs
 it. `docker-in-machine` is the packet built entirely around this.
+
+On v1.38.2, 2026-12-03, macOS arm64, the same line, in `verify-persistence.sh` and again on a later
+`machine start`.
+
+On v1.38.3, 2026-12-04, twice, the same.
 
 **3. "`smolvm machine exec` just told me the container is not running, but the machine is
 running."**
@@ -233,6 +246,68 @@ failures_after_restart=0/20
 ```
 
 The changing hash is the tell: the workload container is being relaunched between execs.
+
+On v1.38.2, 2026-12-03, macOS arm64, the same 20 execs on a `python:3.12-alpine` machine created
+with no command, then again after a stop and start, twice from fresh `HOME`s: `failures=0/20` and
+`failures_after_restart=0/20` both times; the machine from `scripts/create-dev-machine.sh`, run
+once, was 0 of 20 fresh and after a restart. The long-lived workload stays the rule.
+
+On v1.38.3, 2026-12-04, twice from fresh `HOME`s: 0 of 20 fresh and 0 of 20 after a restart, with
+and without a workload command.
+
+## Re-verified on v1.39.4, Linux x86_64
+
+Run 2026-12-05 PT against v1.39.4 from the published release, checksum checked, on an
+**NVIDIA A10** cloud instance (Ubuntu 22.04.5 x86_64, 30 cores, 222 GiB), twice, each pass from a
+fresh isolated `HOME`, with this version's scripts.
+Both passes: the first `start` ran `init` once as root, the second skipped it with the packages
+still installed, `/tmp` was wiped, and `result=persistent`. Eval prompts, twice: `0/20` failures
+with and without a workload, before and after a restart.
+
+## Re-verified on v1.39.0, macOS arm64
+
+Run 2026-12-04 PT against v1.39.0 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`;
+macOS only. Every step, with the Smolfile as shipped:
+`result=up`, `init_ran_once=ok (yes)`, `package_version=ok (2.34.2)`, `tmp_file=ok (WIPED)` and
+`result=persistent`. Eval prompts 1 to 3, twice: 0 of 20 exec failures fresh and 0 of 20 after a
+restart, with and without a workload command, and the same twelve lines.
+
+## Re-verified on v1.39.0, Linux aarch64
+
+Run 2026-12-04 PT against v1.39.0 from the published release, checksum checked, on Lima
+`linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB, nested on a 16 GiB M4 Mac), twice, each pass from a
+fresh isolated `HOME`; Linux only. Every step, with the Smolfile as shipped, both passes: `result=up`, `init_ran_once=ok (yes)`,
+`package_version=ok (2.34.2)`, `tmp_file=ok (WIPED)` and `result=persistent`.
+
+## Re-verified on v1.38.3
+
+Run 2026-12-04 PT against v1.38.3 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`.
+On Linux this release ran once, before v1.39.0 replaced it; the Linux stamp is in the section above. Every step, with the Smolfile as
+shipped: `result=up`, `init_ran_once=ok (yes)`, `package_version=ok (2.34.2)`, `tmp_file=ok (WIPED)`
+and `result=persistent`.
+
+## Re-verified on v1.38.2
+
+Run 2026-12-02 PT against v1.38.2 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4, 16 GiB), twice, the second time from a fresh `HOME`,
+and once on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB). Every step on both hosts, with the
+Smolfile as shipped: `result=up`, `init_ran_once=ok (yes)`, `package_version=ok (2.34.2)`,
+`tmp_file=ok (WIPED)` and `result=persistent`.
+
+## Re-verified on v1.34.0
+
+Run 2026-11-09 PT against v1.34.0 from the published release, checksum checked, under a fresh
+isolated `HOME` on macOS 27.2 arm64 (Apple M4), twice, the second time from a fresh `HOME`, and once
+on Lima `linux-kvm` (Ubuntu 24.04 aarch64, 11 GiB). Every step on both hosts, with the Smolfile as
+shipped: `result=up`, `init_ran_once=ok (yes)`, `package_version=ok (2.34.2)`, `tmp_file=ok (WIPED)`
+and `result=persistent`.
+
+On Linux x86_64 (Ubuntu 22.04, KVM, an NVIDIA A10 cloud host with 30 cores and 222 GiB), twice on
+2026-11-09, each pass from a fresh `HOME`, every step with the Smolfile as shipped: `result=up`,
+`init_ran_once=ok (yes)`, `package_version=ok (2.34.2)`, `tmp_file=ok (WIPED)` and
+`result=persistent`.
 
 ## Re-verified on v1.29.0
 
@@ -262,10 +337,9 @@ verified on v1.18.2, at `memory = 1024`.
 
 ## What was not run
 
-- **Windows beyond the restart.** The v1.22.2 run covered create, three stops and starts, the
+- **Windows beyond the restart.** The v1.39.0 run covered create, three stops and starts, the
   marker and `init` running once; the WHP device ceiling was confirmed by the `install`
-  packet's Windows run on 2026-10-03.
-- **Linux x86_64.**
+  packet's Windows run on 2026-12-04.
 - **`init` after a checkpoint restore.** Nowhere, on any platform.
 - **The `USER` interaction still settling.** `init` runs as root on v1.22.2, and whether the
   image's own `USER` still governs it in some paths is open as

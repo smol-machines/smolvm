@@ -1,0 +1,654 @@
+//! Agent rootfs trees a machine is pinned to, kept by content digest.
+//!
+//! A checkpoint (and a pause) freezes processes that keep the agent rootfs they
+//! booted with mapped: busybox, musl, the agent's own files. The host serves
+//! that rootfs over virtio-fs, so a restore under a rootfs with other bytes at
+//! the same paths gives those processes pages from the wrong userland, and the
+//! first program the guest runs dies with a signal. Every machine therefore
+//! records the digest of the rootfs it booted with ([`VmRecord::agent_rootfs_digest`]),
+//! every checkpoint carries that digest and a copy of the tree, and a live
+//! restore boots the tree with that digest: the host's installed rootfs when it
+//! still matches, else a copy kept here, installed from the checkpoint by the
+//! first restore that needs it. A cold start always takes the installed rootfs,
+//! which is how a machine moves onto an upgraded one.
+//!
+//! Layout: `<cache_dir>/smolvm/agent-rootfs-store/<hex>/`, one tree per
+//! digest, written under a staging name and renamed into place once its digest
+//! has been checked.
+//!
+//! [`VmRecord::agent_rootfs_digest`]: crate::config::VmRecord::agent_rootfs_digest
+
+use crate::{Error, Result};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// The store at one root directory.
+pub struct Store {
+    root: PathBuf,
+}
+
+/// The host's store, `<cache_dir>/smolvm/agent-rootfs-store`.
+pub fn host() -> Store {
+    Store::at(
+        smolvm_paths::cache_dir()
+            .or_else(smolvm_paths::data_local_dir)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("smolvm")
+            .join("agent-rootfs-store"),
+    )
+}
+
+/// How long a tree installed or used in the store is kept even when no
+/// machine record names it yet.
+const PRUNE_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Remove the trees in the host store that no machine needs: none of the
+/// machines' records or pending restores names their digest and they are not
+/// the installed rootfs. A restored checkpoint carries its rootfs, so a tree
+/// removed here comes back if one is restored again. Best effort; nothing is
+/// removed when the machines cannot be listed.
+pub fn prune_unreferenced(db: &crate::db::SmolvmDb) {
+    // The host store serves the machines of the host's own database; one
+    // opened elsewhere (an embedder's or a test's) does not list them all.
+    if crate::db::SmolvmDb::default_path().ok().as_deref() != Some(db.path()) {
+        return;
+    }
+    let Ok(records) = db.list_vms() else {
+        return;
+    };
+    let mut referenced = HashSet::new();
+    for (name, record) in &records {
+        referenced.extend(record.agent_rootfs_digest.clone());
+        referenced.extend(crate::portable_checkpoint::pinned_rootfs_digest(
+            &super::vm_data_dir(name),
+        ));
+    }
+    host().prune(&referenced, installed_default_digest().as_deref());
+}
+
+/// The digest of the host's installed rootfs, `None` when it cannot be read.
+pub fn installed_default_digest() -> Option<String> {
+    let dir = super::AgentManager::default_rootfs_path().ok()?;
+    smolvm_pack::assets::cached_agent_rootfs_digest(&dir).ok()
+}
+
+/// The rootfs a machine pinned to `digest` boots: the host's installed one when
+/// its digest matches, else the host store's copy.
+pub fn resolve(digest: &str) -> Result<PathBuf> {
+    host().resolve_with(digest, &super::AgentManager::default_rootfs_path()?)
+}
+
+/// The rootfs a branch of a golden boots when the golden runs on `digest` and
+/// the installed rootfs differs: `booted`, the directory the golden's record
+/// says it booted from, checked against the digest (a fleet roll installs a
+/// new rootfs beside the old one and leaves running machines on theirs), else
+/// the store's copy. `None` when the host has neither.
+pub fn golden_rootfs(booted: Option<&Path>, digest: &str, store: &Store) -> Option<PathBuf> {
+    booted
+        .filter(|path| tree_has_digest(path, digest))
+        .map(Path::to_path_buf)
+        .or_else(|| store.installed(digest))
+}
+
+/// Whether the rootfs at `path` has `digest`. On macOS a machine started by
+/// smolvm 1.34.3 or older recorded the legacy digest, which counts symlink
+/// modes, so that one matches too; on Linux the two are always equal.
+fn tree_has_digest(path: &Path, digest: &str) -> bool {
+    if smolvm_pack::assets::cached_agent_rootfs_digest(path)
+        .ok()
+        .as_deref()
+        == Some(digest)
+    {
+        return true;
+    }
+    cfg!(target_os = "macos")
+        && smolvm_pack::assets::legacy_agent_rootfs_digest(path)
+            .ok()
+            .as_deref()
+            == Some(digest)
+}
+
+/// The hex part of a `sha256:<hex>` digest, refusing anything that could name
+/// a path outside the store.
+fn hex_of(digest: &str) -> Result<&str> {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(hex)
+    } else {
+        Err(Error::agent(
+            "agent rootfs store",
+            format!("'{digest}' is not a sha256 rootfs digest"),
+        ))
+    }
+}
+
+impl Store {
+    /// The store rooted at `root`.
+    pub fn at(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// The directory the trees live under.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Where the tree with `digest` lives, installed or not.
+    pub fn path_for(&self, digest: &str) -> Result<PathBuf> {
+        Ok(self.root.join(hex_of(digest)?))
+    }
+
+    /// The installed tree with `digest`, if the store has one.
+    pub fn installed(&self, digest: &str) -> Option<PathBuf> {
+        let dir = self.path_for(digest).ok()?;
+        let present = std::fs::symlink_metadata(dir.join("sbin/init")).is_ok();
+        if present {
+            // In use now: [`Store::prune`] leaves a recently used tree alone,
+            // so one a restore just picked is not removed before its machine
+            // records it.
+            let _ = std::fs::File::open(&dir)
+                .and_then(|tree| tree.set_modified(std::time::SystemTime::now()));
+        }
+        present.then_some(dir)
+    }
+
+    /// The rootfs a machine pinned to `digest` boots: `default` when its digest
+    /// matches, else this store's copy.
+    pub fn resolve_with(&self, digest: &str, default: &Path) -> Result<PathBuf> {
+        if tree_has_digest(default, digest) {
+            return Ok(default.to_path_buf());
+        }
+        self.installed(digest).ok_or_else(|| {
+            Error::agent(
+                "agent rootfs",
+                format!(
+                    "this machine's live state was captured with agent rootfs {digest}, which this \
+                     host no longer has (its installed rootfs differs and the store at {} holds no \
+                     copy); stop and start the machine to boot it cold on the installed rootfs, or \
+                     restore the checkpoint again, which installs the copy it carries",
+                    self.root.display()
+                ),
+            )
+        })
+    }
+
+    /// Keep a copy of the tree at `source` as the store's copy for `digest`,
+    /// if the store does not have one. The tree's digest is checked first, so
+    /// a checkpoint that carries one rootfs and names another installs nothing.
+    /// `source` is left as it is: it may be a shared extraction other restores
+    /// read.
+    pub fn install_from_dir(&self, digest: &str, source: &Path) -> Result<PathBuf> {
+        if let Some(installed) = self.installed(digest) {
+            return Ok(installed);
+        }
+        let actual = smolvm_pack::assets::agent_rootfs_digest(source)
+            .map_err(|e| Error::agent("read agent rootfs", e.to_string()))?;
+        if actual != digest {
+            return Err(Error::agent(
+                "agent rootfs store",
+                format!(
+                    "the rootfs at {} has digest {actual}, not {digest}",
+                    source.display()
+                ),
+            ));
+        }
+        let staging = self.staging_dir(digest, "copy")?;
+        let result = copy_tree(source, &staging).and_then(|()| self.publish(digest, &staging));
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        result
+    }
+
+    /// [`Self::install_from_dir`] from the `agent-rootfs.tar` a checkpoint
+    /// carries, which must unpack to a tree with `digest`.
+    pub fn install_from_tar(&self, digest: &str, tar: &Path) -> Result<PathBuf> {
+        if let Some(installed) = self.installed(digest) {
+            return Ok(installed);
+        }
+        // Compared while the tree is still this call's own staging copy: a
+        // published path may be a tree the store already held, which a
+        // mismatch must not remove.
+        let (actual, staged) = self.unpack_tar(tar)?;
+        if actual != digest {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(Error::agent(
+                "agent rootfs store",
+                format!(
+                    "the rootfs in {} has digest {actual}, not {digest}",
+                    tar.display()
+                ),
+            ));
+        }
+        self.publish_staged(&actual, staged)
+    }
+
+    /// Keep the tree the `agent-rootfs.tar` at `tar` unpacks to, under the
+    /// digest it turns out to have (a checkpoint from before the digest was
+    /// recorded). Returns that digest and the installed tree.
+    pub fn install_tar(&self, tar: &Path) -> Result<(String, PathBuf)> {
+        let (digest, staged) = self.unpack_tar(tar)?;
+        let path = self.publish_staged(&digest, staged)?;
+        Ok((digest, path))
+    }
+
+    /// The digest of the tree the `agent-rootfs.tar` at `tar` unpacks to,
+    /// installed in the store unless it is `skip` (the host's own rootfs, which
+    /// needs no copy). Nothing already in the store is ever removed.
+    pub fn install_tar_unless(&self, tar: &Path, skip: Option<&str>) -> Result<String> {
+        let (digest, staged) = self.unpack_tar(tar)?;
+        if skip == Some(digest.as_str()) {
+            let _ = std::fs::remove_dir_all(&staged);
+        } else {
+            self.publish_staged(&digest, staged)?;
+        }
+        Ok(digest)
+    }
+
+    /// Unpack `tar` into a staging tree of this call's own and hash it.
+    fn unpack_tar(&self, tar: &Path) -> Result<(String, PathBuf)> {
+        let unpacked = self.staging_dir("unknown", "unpack")?;
+        let result = (|| -> Result<String> {
+            std::fs::create_dir(&unpacked)?;
+            let mut archive = tar::Archive::new(std::fs::File::open(tar)?);
+            archive.set_preserve_permissions(true);
+            archive.set_overwrite(true);
+            archive
+                .unpack(&unpacked)
+                .map_err(|e| Error::agent("unpack agent rootfs", e.to_string()))?;
+            smolvm_pack::assets::agent_rootfs_digest(&unpacked)
+                .map_err(|e| Error::agent("read agent rootfs", e.to_string()))
+        })();
+        match result {
+            Ok(digest) => Ok((digest, unpacked)),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&unpacked);
+                Err(error)
+            }
+        }
+    }
+
+    /// Publish a staging tree, removing it if publishing fails.
+    fn publish_staged(&self, digest: &str, staged: PathBuf) -> Result<PathBuf> {
+        let result = self.publish(digest, &staged);
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&staged);
+        }
+        result
+    }
+
+    /// A free staging path under the store for a tree being installed. Each
+    /// call gets its own: installs run concurrently in one server, and one
+    /// clearing a path another is still unpacking into would let the second
+    /// tree's files land in the first after it was hashed.
+    fn staging_dir(&self, label: &str, what: &str) -> Result<PathBuf> {
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        std::fs::create_dir_all(&self.root)?;
+        let label = hex_of(label).map(|hex| &hex[..16]).unwrap_or(label);
+        let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let staging = self
+            .root
+            .join(format!(".{label}-{}-{sequence}.{what}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&staging);
+        Ok(staging)
+    }
+
+    /// Move the staged tree into place as the store's copy for `digest`.
+    fn publish(&self, digest: &str, staging: &Path) -> Result<PathBuf> {
+        let destination = self.path_for(digest)?;
+        match std::fs::rename(staging, &destination) {
+            Ok(()) => Ok(destination),
+            // another process installed the same digest meanwhile: theirs is as good
+            Err(_) if self.installed(digest).is_some() => {
+                let _ = std::fs::remove_dir_all(staging);
+                Ok(destination)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Remove every installed tree whose digest is not in `referenced` (the
+    /// digests machines are pinned to) and is not `keep` (the installed
+    /// rootfs's own). Best effort.
+    pub fn prune(&self, referenced: &HashSet<String>, keep: Option<&str>) {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                // a staging tree from a process that died: gone after a day
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(24 * 3600));
+                if stale {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+                continue;
+            }
+            let digest = format!("sha256:{name}");
+            if referenced.contains(&digest) || keep == Some(digest.as_str()) {
+                continue;
+            }
+            // installed or used within the hour: a restore may hold it before
+            // its machine's record names it
+            let recent = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_none_or(|age| age < PRUNE_GRACE);
+            if recent {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Copy a tree with its symlinks and permission bits.
+fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
+    copy_tree_in(source, destination, 0, &mut HashMap::new())
+}
+
+/// [`copy_tree`] at `depth`, with the first copy made of every multiply
+/// linked file by (device, inode): a later name for the same file becomes a
+/// hard link to that copy, so a tree with many names for one large file is
+/// stored once, as the extraction that produced it charged it.
+fn copy_tree_in(
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    copied: &mut HashMap<(u64, u64), PathBuf>,
+) -> Result<()> {
+    if depth > smolvm_pack::assets::MAX_ROOTFS_DEPTH {
+        return Err(Error::agent(
+            "agent rootfs store",
+            format!(
+                "the rootfs nests deeper than {} directories",
+                smolvm_pack::assets::MAX_ROOTFS_DEPTH
+            ),
+        ));
+    }
+    std::fs::create_dir_all(destination)?;
+    std::fs::set_permissions(destination, std::fs::metadata(source)?.permissions())?;
+    // Names only, so the directory is closed before descending: holding its
+    // entries across the recursion held one descriptor per level.
+    let names: Vec<std::ffi::OsString> = std::fs::read_dir(source)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    for name in names {
+        let from = source.join(&name);
+        let target = destination.join(&name);
+        let metadata = std::fs::symlink_metadata(&from)?;
+        let kind = metadata.file_type();
+        if kind.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(std::fs::read_link(&from)?, &target)?;
+            #[cfg(not(unix))]
+            std::fs::copy(&from, &target)?;
+        } else if kind.is_dir() {
+            copy_tree_in(&from, &target, depth + 1, copied)?;
+        } else {
+            #[cfg(unix)]
+            let key = {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.nlink() > 1).then(|| (metadata.dev(), metadata.ino()))
+            };
+            #[cfg(not(unix))]
+            let key: Option<(u64, u64)> = None;
+            match key.and_then(|key| copied.get(&key)) {
+                Some(first) => std::fs::hard_link(first, &target)?,
+                None => {
+                    std::fs::copy(&from, &target)?;
+                    if let Some(key) = key {
+                        copied.insert(key, target);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn rootfs(dir: &Path, agent: &[u8]) {
+        std::fs::create_dir_all(dir.join("sbin")).unwrap();
+        std::fs::create_dir_all(dir.join("usr/local/bin")).unwrap();
+        std::fs::write(dir.join("usr/local/bin/smolvm-agent"), agent).unwrap();
+        std::os::unix::fs::symlink("/usr/local/bin/smolvm-agent", dir.join("sbin/init")).unwrap();
+    }
+
+    #[test]
+    fn a_carried_rootfs_never_removes_a_tree_the_store_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::at(temp.path().join("store"));
+        let source = temp.path().join("rootfs");
+        rootfs(&source, b"agent v1");
+        let digest = smolvm_pack::assets::agent_rootfs_digest(&source).unwrap();
+        let held = store.install_from_dir(&digest, &source).unwrap();
+        let tar_path = temp.path().join("agent-rootfs.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+        builder.follow_symlinks(false);
+        builder.append_dir_all(".", &source).unwrap();
+        builder.finish().unwrap();
+
+        // the tar holds the tree the store has, and names another digest
+        let wrong = format!("sha256:{}", "0".repeat(64));
+        assert!(store.install_from_tar(&wrong, &tar_path).is_err());
+        assert_eq!(store.installed(&digest), Some(held.clone()));
+
+        // the host's own rootfs is the same tree: no copy, and the held one stays
+        assert_eq!(
+            store.install_tar_unless(&tar_path, Some(&digest)).unwrap(),
+            digest
+        );
+        assert_eq!(store.installed(&digest), Some(held));
+    }
+
+    #[test]
+    fn hard_links_stay_links_in_the_store() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::at(temp.path().join("store"));
+        let source = temp.path().join("rootfs");
+        rootfs(&source, b"agent v1");
+        std::fs::write(source.join("big"), vec![7u8; 4096]).unwrap();
+        for i in 0..8 {
+            std::fs::hard_link(source.join("big"), source.join(format!("0link{i}"))).unwrap();
+        }
+        let digest = smolvm_pack::assets::agent_rootfs_digest(&source).unwrap();
+        let held = store.install_from_dir(&digest, &source).unwrap();
+        let inode = std::fs::metadata(held.join("big")).unwrap().ino();
+        for i in 0..8 {
+            assert_eq!(
+                std::fs::metadata(held.join(format!("0link{i}")))
+                    .unwrap()
+                    .ino(),
+                inode
+            );
+        }
+        assert_eq!(std::fs::metadata(held.join("big")).unwrap().nlink(), 9);
+        assert_eq!(
+            smolvm_pack::assets::agent_rootfs_digest(&held).unwrap(),
+            digest
+        );
+    }
+
+    #[test]
+    fn a_rootfs_nested_past_the_limit_is_refused_and_cleaned_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::at(temp.path().join("store"));
+        let source = temp.path().join("rootfs");
+        rootfs(&source, b"agent v1");
+        let mut deep = source.clone();
+        for _ in 0..=smolvm_pack::assets::MAX_ROOTFS_DEPTH {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let tar_path = temp.path().join("agent-rootfs.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+        builder.follow_symlinks(false);
+        builder.append_dir_all(".", &source).unwrap();
+        builder.finish().unwrap();
+        let error = store.install_tar(&tar_path).unwrap_err().to_string();
+        assert!(error.contains("nests deeper"), "{error}");
+        // nothing staged is left behind to block the next install
+        let left: Vec<_> = std::fs::read_dir(temp.path().join("store"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(source.join("d")).unwrap();
+        let digest = smolvm_pack::assets::agent_rootfs_digest(&source).unwrap();
+        assert!(store.install_from_dir(&digest, &source).unwrap().is_dir());
+    }
+
+    #[test]
+    fn concurrent_installs_never_share_a_staging_tree() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let store = Store::at(temp.path().join("store"));
+        let first = store.staging_dir("unknown", "unpack").unwrap();
+        std::fs::create_dir(&first).unwrap();
+        std::fs::write(first.join("busybox"), b"first").unwrap();
+        let second = store.staging_dir("unknown", "unpack").unwrap();
+        assert_ne!(first, second);
+        // The second install leaves the first one's tree alone.
+        assert_eq!(std::fs::read(first.join("busybox")).unwrap(), b"first");
+    }
+
+    #[test]
+    fn a_tree_is_installed_once_under_its_digest_and_a_wrong_digest_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::at(temp.path().join("store"));
+        let source = temp.path().join("rootfs");
+        rootfs(&source, b"agent v1");
+        let digest = smolvm_pack::assets::agent_rootfs_digest(&source).unwrap();
+        assert!(store.installed(&digest).is_none());
+
+        let wrong = format!("sha256:{}", "0".repeat(64));
+        let err = store
+            .install_from_dir(&wrong, &source)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has digest"), "{err}");
+
+        // a default rootfs with the same content is preferred over the store
+        let default = temp.path().join("default");
+        rootfs(&default, b"agent v1");
+        assert_eq!(store.resolve_with(&digest, &default).unwrap(), default);
+        // one with other content leaves the pin unresolved until the store has a copy
+        std::fs::write(default.join("usr/local/bin/smolvm-agent"), b"agent v3").unwrap();
+        let err = store
+            .resolve_with(&digest, &default)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer has"), "{err}");
+
+        let installed_at = store.install_from_dir(&digest, &source).unwrap();
+        assert!(
+            std::fs::symlink_metadata(source.join("sbin/init")).is_ok(),
+            "the source is copied, not moved"
+        );
+        assert_eq!(store.installed(&digest), Some(installed_at.clone()));
+        assert_eq!(
+            smolvm_pack::assets::agent_rootfs_digest(&installed_at).unwrap(),
+            digest
+        );
+        assert_eq!(store.resolve_with(&digest, &default).unwrap(), installed_at);
+
+        // from the tar a checkpoint carries, for a second digest; and by the
+        // digest it turns out to have, for a checkpoint that recorded none
+        let other = temp.path().join("other");
+        rootfs(&other, b"agent v2");
+        let other_digest = smolvm_pack::assets::agent_rootfs_digest(&other).unwrap();
+        let tar_path = temp.path().join("agent-rootfs.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+        builder.follow_symlinks(false);
+        builder.append_dir_all("sbin", other.join("sbin")).unwrap();
+        builder.append_dir_all("usr", other.join("usr")).unwrap();
+        builder.finish().unwrap();
+        let err = store
+            .install_from_tar(&wrong, &tar_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has digest"), "{err}");
+        assert!(store.installed(&other_digest).is_none());
+        let from_tar = store.install_from_tar(&other_digest, &tar_path).unwrap();
+        assert_eq!(store.installed(&other_digest), Some(from_tar.clone()));
+        assert_eq!(
+            store.install_tar(&tar_path).unwrap(),
+            (other_digest.clone(), from_tar)
+        );
+        assert!(
+            std::fs::read_dir(store.root()).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.')),
+            "no staging directories remain"
+        );
+
+        // a tree installed or used within the grace stays even unreferenced
+        store.prune(&HashSet::from([digest.clone()]), None);
+        assert!(store.installed(&other_digest).is_some());
+        // pruning keeps the referenced tree and drops the other once it aged
+        let aged = std::time::SystemTime::now() - 2 * PRUNE_GRACE;
+        std::fs::File::open(store.path_for(&other_digest).unwrap())
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+        store.prune(&HashSet::from([digest.clone()]), None);
+        assert!(store.installed(&digest).is_some());
+        assert!(store.installed(&other_digest).is_none());
+    }
+
+    #[test]
+    fn a_branch_boots_the_directory_its_golden_booted_or_the_stores_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::at(temp.path().join("store"));
+        // the old rootfs a roll left beside the new one, which the golden booted
+        let old = temp.path().join("agent-rootfs-old");
+        rootfs(&old, b"agent v1");
+        let digest = smolvm_pack::assets::agent_rootfs_digest(&old).unwrap();
+        assert_eq!(
+            golden_rootfs(Some(&old), &digest, &store),
+            Some(old.clone())
+        );
+
+        // the directory it booted was replaced in place: its digest no longer
+        // matches, and nothing else has the digest
+        std::fs::write(old.join("usr/local/bin/smolvm-agent"), b"agent v2").unwrap();
+        assert_eq!(golden_rootfs(Some(&old), &digest, &store), None);
+
+        // a copy in the store serves instead, with or without a recorded path
+        let source = temp.path().join("source");
+        rootfs(&source, b"agent v1");
+        let kept = store.install_from_dir(&digest, &source).unwrap();
+        assert_eq!(
+            golden_rootfs(Some(&old), &digest, &store),
+            Some(kept.clone())
+        );
+        assert_eq!(golden_rootfs(None, &digest, &store), Some(kept));
+        assert_eq!(
+            golden_rootfs(None, &format!("sha256:{}", "9".repeat(64)), &store),
+            None
+        );
+    }
+
+    #[test]
+    fn a_digest_that_is_not_hex_names_no_path() {
+        let store = Store::at(PathBuf::from("/nonexistent"));
+        assert!(store.path_for("sha256:../../etc").is_err());
+        assert!(store.path_for("latest").is_err());
+        assert!(store
+            .path_for(&format!("sha256:{}", "a".repeat(64)))
+            .is_ok());
+    }
+}

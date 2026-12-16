@@ -3,7 +3,7 @@
 The flat pages here, listed under [Reference pages](#reference-pages), are the reference for each
 feature. A skill packet is a tested procedure for one task and links the
 reference page it builds on. Each folder below is one: a `README.md` with the facts and why they
-hold, and a `SKILL.md` an agent can follow, with its own `scripts/` and `references/`.
+hold, and a `SKILL.md` an agent can follow, most with their own `scripts/` and `references/`.
 Each packet's `SKILL.md` opens with the release and platforms it last ran on. No CI runs the packet scripts.
 
 `llms.txt` lists every packet's `SKILL.md` for agents that read the tree directly.
@@ -12,8 +12,9 @@ Each packet's `SKILL.md` opens with the release and platforms it last ran on. No
 
 Find the task, then run its packet's first step: a read-only check that ends in `result=ready`
 (`result=clean` for teardown) when this host can do the task. Call each script by its path in this
-directory, from a working directory of your own, since the scripts write to the current directory. Each first step ran as written on v1.29.0 on
-macOS arm64, where throwaway-machine's says `result=blocked`; its `SKILL.md` says why.
+directory, from a working directory of your own, since the scripts write to the current directory. Each first step ran as written on v1.39.0 on
+macOS arm64 and on Linux aarch64, and on v1.39.4 on Linux x86_64. On v1.38.2 on Linux teardown's said `result=dirty`,
+for a record its own run left (teardown's SKILL.md has it).
 
 | Task | Packet | First step |
 |---|---|---|
@@ -58,6 +59,8 @@ macOS arm64, where throwaway-machine's says `result=blocked`; its `SKILL.md` say
 | [gpu.md](gpu.md) | Vulkan through virtio-gpu, and CUDA API remoting |
 | [nested-virtualization.md](nested-virtualization.md) | running KVM, and so smolvm or QEMU, inside a machine |
 | [named-networks.md](named-networks.md) | machines that reach each other by IP on a shared named network |
+| [serial-devices.md](serial-devices.md) | a host serial device (USB-serial adapter, dev board) as `/dev/ttySMOL0` in a machine |
+| [docker-engine.md](docker-engine.md) | `smolvm engine`: the Docker Engine API, so the docker CLI, Compose, Testcontainers and Dev Containers run containers as machines |
 | [browser-display.md](browser-display.md) | a machine's display in the browser or a VNC client, with keyboard and pointer |
 | [hardware-video.md](hardware-video.md) | H.264 streaming of a machine's browser display |
 | [kubernetes.md](kubernetes.md) | pods as microVMs through a `RuntimeClass` |

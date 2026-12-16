@@ -78,6 +78,29 @@ jobs:
           sudo -u builder makepkg -df --noconfirm
           sudo -u builder env CARCH=aarch64 makepkg -df --noconfirm --ignorearch
 
+      - name: Verify upgrade repairs expanded templates without replacing them
+        shell: bash
+        run: |
+          set -euo pipefail
+          package=(/home/builder/build/smolvm-*-x86_64.pkg.tar.zst)
+          pacman -Udd --noconfirm "${package[@]}"
+          cd /usr/lib/smolvm
+          templates=(storage-template.ext4 overlay-template.ext4)
+          vm_user=(setpriv --reuid=2000000 --regid=2000000 --clear-groups)
+          for template in "${templates[@]}"; do
+            (umask 077; printf '%s' "$template" > "$template")
+            if "${vm_user[@]}" cat "$template"; then exit 1; fi
+          done
+          install -m 0600 /dev/null private.ext4
+          before=$(stat -c '%i' "${templates[@]}")
+          pacman -Udd --noconfirm "${package[@]}"
+          test "$(stat -c '%i' "${templates[@]}")" = "$before"
+          test "$(stat -c '%a' private.ext4)" = 600
+          for template in "${templates[@]}"; do
+            test "$(stat -c '%a' "$template")" = 644
+            test "$("${vm_user[@]}" cat "$template")" = "$template"
+          done
+
       - name: Assemble pacman repository
         run: |
           set -euo pipefail
@@ -188,7 +211,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_again.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
 
@@ -237,8 +260,23 @@ jobs:
         with:
           path: site
 
+      # Pages answers some deployments "Deployment failed, try again later"
+      # (two of three releases on 2026-12-05, each of which then deployed at
+      # once when asked again). Asked again here, with the artifact this job
+      # already uploaded: running the whole job again uploads a second
+      # artifact of the same name, and the deploy then refuses both.
       - name: Deploy GitHub Pages
         id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+
+      - name: Wait before asking Pages again
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+
+      - name: Deploy GitHub Pages (again)
+        id: deployment_again
+        if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@v4
 
   stage-legacy-snapshot:

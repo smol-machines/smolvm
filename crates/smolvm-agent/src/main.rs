@@ -39,6 +39,17 @@ fn ensure_storage_mounted() -> bool {
                 "INFO",
                 &format!("storage disk mounted (duration_ms={})", uptime_ms() - t0),
             );
+            // Per-exec crun files go to RAM, not to the disk just mounted.
+            #[cfg(target_os = "linux")]
+            if let Err(error) = crun::mount_run_dir_tmpfs() {
+                boot_log(
+                    "WARN",
+                    &format!(
+                        "no tmpfs on {}, its files stay on the storage disk: {error}",
+                        paths::CONTAINERS_RUN_DIR
+                    ),
+                );
+            }
             // Before anything reads /workspace: a pack made with
             // --include-workspace seeds it onto this (fresh) storage disk.
             storage::seed_workspace_from_pack();
@@ -85,20 +96,40 @@ fn boot_log(level: &str, msg: &str) {
         }
     }
 }
+mod app_ports;
 mod attach;
+mod auto_ports;
 mod branchpoint;
+#[cfg(target_os = "linux")]
+mod builtin_exec;
+mod container;
+#[cfg(target_os = "linux")]
+mod container_session;
+mod container_stats;
+#[cfg(target_os = "linux")]
+mod controlled_exec;
 mod credentials;
 mod cuda;
+mod directory_write;
 mod dirwatch;
 mod disk_trim;
 mod docker_bridge;
+mod file_metadata;
 mod forkpoint;
+mod interactive_control;
+#[cfg(all(test, target_os = "linux"))]
+mod interactive_control_tests;
 mod io_target;
+mod listener_watch;
+#[cfg(target_os = "linux")]
+mod memory_trim;
+mod mount_owner;
 mod network;
 mod nsfile;
 mod oci;
 mod paths;
 mod pod;
+mod pod_forward;
 mod port_forward;
 mod process;
 #[cfg(unix)]
@@ -107,9 +138,15 @@ mod publish_socket;
 mod relay;
 mod retry;
 mod rosetta;
+mod rosetta_tracer;
 mod s3mount;
+#[cfg(target_os = "linux")]
+mod sftp;
 mod ssh_agent;
 mod storage;
+#[cfg(target_os = "linux")]
+mod tcp_forward;
+mod terminal_modes;
 #[cfg(target_os = "linux")]
 mod timesync;
 mod vsock;
@@ -128,10 +165,9 @@ const REQUEST_BUFFER_SIZE: usize = 64 * 1024; // 64KB
 const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024; // 16MB
 
 /// Buffer size for streaming stdout/stderr in interactive mode.
-const IO_BUFFER_SIZE: usize = 4096;
-
-/// Default poll timeout in milliseconds for interactive I/O loop.
-const INTERACTIVE_POLL_TIMEOUT_MS: i32 = 100;
+/// Read larger ready chunks to amortize framing and socket writes; a short
+/// read is sent immediately, without waiting for the buffer to fill.
+const IO_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Timeout for network connectivity test operations.
 /// Used in diagnostics/troubleshooting functions.
@@ -151,12 +187,20 @@ pub(crate) const DEFAULT_NOFILE_LIMIT: u64 = 1_048_576;
 /// OpenSearch and some JVM and database workloads refuse to start below
 /// 262144 memory maps (default 65530). A watch or a map costs memory only once
 /// used, and a higher value already set is kept.
+///
+/// The system-wide open-file cap is lifted the way systemd lifts it on a
+/// hosted runner (the kernel's default scales with guest RAM, about 400k at
+/// 4 GiB), and the half-open SYN queue matches `somaxconn`, so a server in
+/// the guest accepting a burst of connections is bounded by its own listen
+/// backlog rather than by a small-RAM default of 256.
 #[cfg(target_os = "linux")]
 fn raise_kernel_limits() {
     for (path, wanted) in [
         ("/proc/sys/fs/inotify/max_user_watches", 655_360u64),
         ("/proc/sys/fs/inotify/max_user_instances", 1_280),
         ("/proc/sys/vm/max_map_count", 262_144),
+        ("/proc/sys/fs/file-max", i64::MAX as u64),
+        ("/proc/sys/net/ipv4/tcp_max_syn_backlog", 4_096),
     ] {
         let current = std::fs::read_to_string(path)
             .ok()
@@ -168,6 +212,39 @@ fn raise_kernel_limits() {
             boot_log("WARN", &format!("raise {path} to {wanted}: {error}"));
         }
     }
+}
+
+/// Apply the host's idle-poll ceiling (`SMOLVM_IDLE_POLL_US`) to the kernel's
+/// `/proc/smolvm-idle-poll-us`, so a vCPU polls briefly for a virtio-fs reply
+/// before parking in WFI. Absent means the kernel's default. A kernel without
+/// the knob or a value it refuses leaves the machine as it was.
+#[cfg(target_os = "linux")]
+fn apply_idle_poll() {
+    if let Some(value) = std::env::var_os(guest_env::IDLE_POLL_US) {
+        let value = value.to_string_lossy();
+        if let Err(error) = write_idle_poll(std::path::Path::new(IDLE_POLL_KNOB), &value) {
+            boot_log("WARN", &format!("set idle poll to {value} us: {error}"));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+const IDLE_POLL_KNOB: &str = "/proc/smolvm-idle-poll-us";
+
+/// Write a microsecond ceiling to the idle-poll knob; the kernel accepts a
+/// decimal count up to 10 ms, so anything else is refused here first.
+fn write_idle_poll(knob: &std::path::Path, value: &str) -> std::io::Result<()> {
+    let micros: u32 = value
+        .trim()
+        .parse()
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a number"))?;
+    if micros > 10_000 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "over the kernel's 10 ms ceiling",
+        ));
+    }
+    std::fs::write(knob, micros.to_string())
 }
 
 fn raise_nofile_limit() {
@@ -298,11 +375,25 @@ fn maybe_set_clock_from_host() {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if builtin_exec::requested() {
+        std::process::exit(builtin_exec::run_helper());
+    }
+    #[cfg(target_os = "linux")]
+    if controlled_exec::helper_requested() {
+        std::process::exit(controlled_exec::run_helper());
+    }
     if live_resources::filesystem_helper_requested() {
         std::process::exit(live_resources::run_filesystem_helper());
     }
     if process::container_init_requested() {
         std::process::exit(process::run_container_init());
+    }
+    if rosetta_tracer::requested() {
+        std::process::exit(rosetta_tracer::run());
+    }
+    if process::exec_as_requested() {
+        std::process::exit(process::run_exec_as());
     }
     if forkpoint::worker_ready_helper_requested() {
         std::process::exit(forkpoint::run_worker_ready_helper());
@@ -371,6 +462,8 @@ fn main() {
     delegate_root_cgroup_controllers();
     #[cfg(target_os = "linux")]
     raise_kernel_limits();
+    #[cfg(target_os = "linux")]
+    apply_idle_poll();
 
     // Create /dev/dri device nodes only when GPU is enabled. The setup
     // function polls up to 500ms for the virtio-gpu driver to finish probing —
@@ -533,6 +626,10 @@ fn main() {
         error!("failed to initialize disk volume");
         std::process::exit(1);
     }
+    if storage::volume_disks_failed() {
+        error!("failed to mount a volume");
+        std::process::exit(1);
+    }
     if !boot_mounts.is_empty() {
         info!(
             duration_ms = uptime_ms() - t0,
@@ -541,6 +638,10 @@ fn main() {
         );
     }
     attach::mount_devices_at_boot();
+    // A machine without an image runs its commands in this root, so the
+    // credential trust bundle its environment names is assembled here; an
+    // image machine gets its own when its container is created.
+    credentials::install_for_agent_root(boot_mounts);
 
     // Create /workspace symlink for bare VMs (no -v targeting /workspace).
     // Image-based VMs get /workspace via a bind mount in the container spec,
@@ -559,7 +660,9 @@ fn main() {
     {
         let workspace_link = std::path::Path::new("/workspace");
         let workspace_target = std::path::Path::new("/storage/workspace");
-        if !workspace_link.exists() {
+        // A machine created without a workspace keeps /workspace as the
+        // rootfs has it (see paths::workspace_disabled).
+        if !paths::workspace_disabled() && !workspace_link.exists() {
             let _ = std::os::unix::fs::symlink(workspace_target, workspace_link);
         }
     }
@@ -588,6 +691,11 @@ fn main() {
     // Forward ports published while the machine runs (no virtio-net).
     if port_forward::is_enabled() {
         port_forward::start();
+    }
+
+    // Report listening TCP ports so the host publishes them (`--auto-ports`).
+    if auto_ports::is_enabled() {
+        auto_ports::start();
     }
 
     // Start any user-published Unix-socket bridges (`--expose-socket` /
@@ -642,6 +750,10 @@ fn main() {
     // With the disks mounted, start reclaiming freed blocks back to the host
     // sparse files so disk footprint tracks live data (see disk_trim).
     disk_trim::spawn();
+    // Likewise give idle page cache back so host memory follows what the
+    // guest uses (see memory_trim).
+    #[cfg(target_os = "linux")]
+    memory_trim::spawn();
 
     // Start accepting connections (listener already bound)
     if let Err(e) = run_server_with_listener(listener) {
@@ -1276,7 +1388,8 @@ fn setup_persistent_rootfs() {
             // online growth below.
             // If resize fails (e.g. macOS-created template with incompatible features),
             // skip mount — mount_storage_disk() will handle mkfs fallback.
-            let growth = ext4_growth_of_device(STORAGE_DEVICE);
+            let fstype = managed_fstype(STORAGE_DEVICE);
+            let growth = growth_of_device(STORAGE_DEVICE, fstype);
             if matches!(growth, Ext4Growth::Offline | Ext4Growth::Unknown)
                 && !resize_ext4_if_needed(STORAGE_DEVICE, "storage")
             {
@@ -1289,8 +1402,8 @@ fn setup_persistent_rootfs() {
 
             let dev = cstr(STORAGE_DEVICE);
             let mnt = cstr(STORAGE_TEMP_MOUNT);
-            let ext4 = cstr("ext4");
-            // SAFETY: mount /dev/vda as ext4 at /mnt/storage with noatime
+            let ext4 = cstr(fstype);
+            // SAFETY: mount /dev/vda at /mnt/storage with noatime
             let mounted = unsafe {
                 libc::mount(
                     dev.as_ptr(),
@@ -1324,7 +1437,8 @@ fn setup_persistent_rootfs() {
     // Skip if filesystem already fills the device (subsequent boots), and
     // grow a disk the host grew after it was mounted once it is mounted.
     // If resize fails (macOS-created template), the mount+mkfs fallback below handles it.
-    let overlay_growth = ext4_growth_of_device(OVERLAY_DEVICE);
+    let overlay_fstype = managed_fstype(OVERLAY_DEVICE);
+    let overlay_growth = growth_of_device(OVERLAY_DEVICE, overlay_fstype);
     if matches!(overlay_growth, Ext4Growth::Offline | Ext4Growth::Unknown) {
         let _ = resize_ext4_if_needed(OVERLAY_DEVICE, "overlay");
     }
@@ -1332,8 +1446,8 @@ fn setup_persistent_rootfs() {
     // Try to mount overlay disk (should be pre-formatted ext4)
     let dev = cstr(OVERLAY_DEVICE);
     let mnt = cstr(OVERLAY_MOUNT);
-    let ext4 = cstr("ext4");
-    // SAFETY: mount /dev/vdb as ext4 at /mnt/overlay with noatime
+    let ext4 = cstr(overlay_fstype);
+    // SAFETY: mount /dev/vdb at /mnt/overlay with noatime
     let mounted = unsafe {
         libc::mount(
             dev.as_ptr(),
@@ -1890,13 +2004,14 @@ fn create_shared_workspace(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-/// Mount ext4 /dev/vda at /storage using direct syscall (avoids ~3-5ms fork+exec).
+/// Mount /dev/vda at /storage, as the filesystem it holds, using direct
+/// syscall (avoids ~3-5ms fork+exec).
 #[cfg(target_os = "linux")]
 fn try_mount_storage_ext4() -> bool {
     let dev = cstr("/dev/vda");
     let mnt = cstr("/storage");
-    let ext4 = cstr("ext4");
-    // SAFETY: mount /dev/vda as ext4 at /storage with noatime
+    let ext4 = cstr(managed_fstype("/dev/vda"));
+    // SAFETY: mount /dev/vda at /storage with noatime
     unsafe {
         libc::mount(
             dev.as_ptr(),
@@ -1947,7 +2062,8 @@ fn mount_storage_disk() -> bool {
     // A clean filesystem the host grew after it was mounted is grown once
     // mounted: resize2fs refuses it unmounted, and that refusal must never
     // lead to the format below.
-    let growth = ext4_growth_of_device(STORAGE_DEVICE);
+    let fstype = managed_fstype(STORAGE_DEVICE);
+    let growth = growth_of_device(STORAGE_DEVICE, fstype);
     let resized = match growth {
         Ext4Growth::Full | Ext4Growth::Online => true,
         Ext4Growth::Offline | Ext4Growth::Unknown => {
@@ -1961,6 +2077,14 @@ fn mount_storage_disk() -> bool {
         info!("storage disk mounted after resize");
         create_storage_dirs(STORAGE_MOUNT);
         return true;
+    }
+
+    // An xfs filesystem replays its own log when it is mounted. One that will
+    // not mount is left as it is: the ext4 tools below have nothing to offer
+    // it, and it is never formatted.
+    if fstype == "xfs" {
+        error!("CRITICAL: the storage disk holds an xfs filesystem that could not be mounted");
+        return false;
     }
 
     // --- Attempt 2: fsck + resize + mount ---
@@ -2049,11 +2173,66 @@ fn holds_ext4(device: &str) -> std::io::Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
+/// Whether a device holds an xfs filesystem: the superblock magic `XFSB` in
+/// its first four bytes. A device too short to hold one holds none.
+fn holds_xfs(device: &str) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+
+    let mut magic = [0u8; 4];
+    match std::fs::File::open(device)?.read_exact_at(&mut magic, 0) {
+        Ok(()) => Ok(&magic == b"XFSB"),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// The filesystem a managed disk is mounted as: xfs when it holds one (a disk
+/// on a mighty volume, formatted by the host), ext4 otherwise.
+fn managed_fstype(device: &str) -> &'static str {
+    match holds_xfs(device) {
+        Ok(true) => "xfs",
+        _ => "ext4",
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// How a managed disk's filesystem reaches the size of its device. An xfs
+/// filesystem is made at the size of its volume and is never grown here.
+fn growth_of_device(device: &str, fstype: &str) -> Ext4Growth {
+    if fstype == "xfs" {
+        Ext4Growth::Full
+    } else {
+        ext4_growth_of_device(device)
+    }
+}
+
+#[cfg(target_os = "linux")]
 /// Format a managed disk as ext4, but only a blank one (first boot). A disk
 /// that holds an ext4 filesystem holds the machine's data, so it is never
 /// formatted, whatever made it unmountable: it is left unmounted with an
 /// error instead. Returns whether the disk was formatted.
 fn format_blank_ext4(mkfs: &str, device: &str, options: &[&str], label: &str) -> bool {
+    match holds_xfs(device) {
+        Ok(false) => {}
+        Ok(true) => {
+            boot_log(
+                "ERROR",
+                &format!(
+                    "{label} disk holds an xfs filesystem that could not be mounted; \
+                     refusing to format it, leaving it unmounted with its data intact"
+                ),
+            );
+            return false;
+        }
+        Err(error) => {
+            boot_log(
+                "ERROR",
+                &format!("{label} disk could not be read ({error}); refusing to format it"),
+            );
+            return false;
+        }
+    }
     match holds_ext4(device) {
         Ok(false) => {}
         Ok(true) => {
@@ -2126,7 +2305,18 @@ static WORK_SLOTS: std::sync::LazyLock<ConnectionSemaphore> =
 /// Whether a request waits for a work slot. Liveness pings and shutdown never
 /// queue behind real work.
 fn needs_work_slot(request: &AgentRequest) -> bool {
-    !matches!(request, AgentRequest::Ping | AgentRequest::Shutdown { .. })
+    // A container's init holds its connection for the container's whole life,
+    // like a daemon, not like a unit of work.
+    !matches!(
+        request,
+        AgentRequest::Ping
+            | AgentRequest::InteractiveControl { .. }
+            | AgentRequest::Shutdown { .. }
+            | AgentRequest::ContainerStart(_)
+            | AgentRequest::ContainerSession { .. }
+            | AgentRequest::ContainerPortConnect { .. }
+            | AgentRequest::WatchListeners
+    )
 }
 
 /// A counting semaphore for bounding concurrent connection handlers.
@@ -2293,6 +2483,8 @@ fn handle_fsnotify(events: &[FsNotifyEvent]) -> AgentResponse {
 }
 
 fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::error::Error>> {
+    let mut wire = WireStream::new(stream);
+    let stream = &mut wire;
     let mut buf = vec![0u8; REQUEST_BUFFER_SIZE];
 
     // Per-connection streaming-upload session. `Option<WriteSession>`
@@ -2300,6 +2492,8 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
     // the session is replaced, or when a protocol violation (e.g.,
     // another request type arriving mid-stream) takes it.
     let mut write_session: Option<WriteSession> = None;
+    let mut files_session: Option<container::FilesSession> = None;
+    let mut directory_session: Option<directory_write::Session> = None;
 
     loop {
         // Read length header
@@ -2342,28 +2536,41 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
         // Parse request (Envelope wraps the request with an optional trace_id).
         // Falls back to bare AgentRequest for backward compatibility with old hosts.
         let (mut request, trace_id) =
-            match serde_json::from_slice::<Envelope<AgentRequest>>(&buf[..len]) {
-                Ok(env) => (env.body, env.trace_id),
-                Err(_) => match serde_json::from_slice::<AgentRequest>(&buf[..len]) {
-                    Ok(req) => (req, None),
-                    Err(e) => {
-                        warn!(error = %e, "invalid request");
-                        // Keep the "invalid request: " prefix stable: the host
-                        // recognizes "invalid request: unknown variant `…`" as
-                        // a protocol-version skew and rewrites it into an
-                        // update-the-agent message (client.rs
-                        // `describe_agent_error`).
-                        send_response(
-                            stream,
-                            &AgentResponse::error(
-                                format!("invalid request: {}", e),
-                                error_codes::INVALID_REQUEST,
-                            ),
-                        )?;
-                        continue;
+            match smolvm_protocol::binary_stream::decode_request(&buf[..len]) {
+                Ok(env) => {
+                    if env.binary_stream == Some(smolvm_protocol::binary_stream::VERSION) {
+                        stream.binary = true;
                     }
-                },
+                    (env.body, env.trace_id)
+                }
+                Err(e) => {
+                    send_response(
+                        stream,
+                        &AgentResponse::error(
+                            format!("invalid request: {e}"),
+                            error_codes::INVALID_REQUEST,
+                        ),
+                    )?;
+                    continue;
+                }
             };
+
+        if let Some(session) = files_session.take() {
+            let response = match request {
+                AgentRequest::ContainerEndFiles { overlay_id, id }
+                    if overlay_id == session.overlay_id && id == session.id =>
+                {
+                    session.finish()
+                }
+                _ => AgentResponse::error(
+                    "inspection connection requires its matching end request",
+                    error_codes::INVALID_REQUEST,
+                ),
+            };
+            drop(session);
+            send_response(stream, &response)?;
+            return Ok(());
+        }
 
         // Work around serde flatten + internally-tagged enum limitation:
         // fields with #[serde(default)] can be silently dropped during
@@ -2378,6 +2585,13 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
         let _guard = _span.enter();
 
         debug!(method = %request.log_summary(), "received request");
+
+        // A new operation aborts staged uploads, including requests handled by
+        // early streaming branches below. Only upload chunks retain a session.
+        if !matches!(request, AgentRequest::FileWriteChunk { .. }) {
+            write_session = None;
+            directory_session = None;
+        }
 
         // A fork clone resumes this already-initialized agent with fresh
         // virtiofs devices. Repair hidden/stale boot mounts before replying to
@@ -2445,6 +2659,11 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
         }
         | AgentRequest::Run { tty: true, .. } = &request
         {
+            // Admission may have waited behind other commands. Interactive
+            // work belongs to this connection and must not start after cancel.
+            if process::is_peer_closed(stream.as_raw_fd()) {
+                return Ok(());
+            }
             // Handle interactive session
             handle_interactive_run(stream, request)?;
             continue;
@@ -2460,10 +2679,48 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
         if let AgentRequest::VmExec {
             interactive: true, ..
         }
-        | AgentRequest::VmExec { tty: true, .. } = &request
+        | AgentRequest::VmExec { tty: true, .. }
+        | AgentRequest::VmExecControlled { .. } = &request
         {
+            if process::is_peer_closed(stream.as_raw_fd()) {
+                return Ok(());
+            }
             // Handle interactive VM exec session
             handle_interactive_vm_exec(stream, request)?;
+            continue;
+        }
+
+        if matches!(request, AgentRequest::WatchListeners) {
+            listener_watch::serve(stream)?;
+            return Ok(());
+        }
+
+        if let AgentRequest::ContainerPortConnect { overlay_id, port } = request {
+            app_ports::connect(stream, &overlay_id, port)?;
+            return Ok(());
+        }
+
+        if let AgentRequest::ContainerSession { control } = request {
+            #[cfg(target_os = "linux")]
+            container_session::serve(stream, control)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = control;
+                send_response(
+                    stream,
+                    &AgentResponse::error(
+                        "container sessions require Linux",
+                        error_codes::INVALID_REQUEST,
+                    ),
+                )?;
+            }
+            return Ok(());
+        }
+
+        // ContainerStart runs a container's command as its init and streams
+        // its I/O on this connection until it exits.
+        if let AgentRequest::ContainerStart(spec) = request {
+            container::handle_container_start(stream, *spec)?;
             continue;
         }
 
@@ -2473,6 +2730,13 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
         if let AgentRequest::PodStart { .. } = &request {
             pod::handle_pod_start(stream, request)?;
             continue;
+        }
+
+        // PodPortForward turns this connection into one relayed TCP
+        // connection; nothing else is read from it afterwards.
+        if let AgentRequest::PodPortForward { port } = request {
+            pod_forward::handle(stream, port)?;
+            return Ok(());
         }
 
         // Handle Pull with progress streaming
@@ -2507,6 +2771,20 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
             continue;
         }
 
+        if let AgentRequest::ContainerBeginFiles(spec) = request {
+            let response = match container::FilesSession::begin(*spec) {
+                Ok(session) => {
+                    let response =
+                        AgentResponse::ok_with_data(serde_json::json!({"id": session.id}));
+                    files_session = Some(session);
+                    response
+                }
+                Err(error) => error,
+            };
+            send_response(stream, &response)?;
+            continue;
+        }
+
         // Handle FileRead with chunked streaming (replaces the old
         // single-shot FileData path that capped files at ~16 MiB).
         if let AgentRequest::FileRead {
@@ -2524,6 +2802,11 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
         } = request
         {
             handle_streaming_archive_directory(stream, path, target.as_ref())?;
+            continue;
+        }
+
+        if let AgentRequest::ContainerDiff { ref overlay_id } = request {
+            handle_streaming_container_diff(stream, overlay_id)?;
             continue;
         }
 
@@ -2548,15 +2831,46 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
             target,
         } = request
         {
-            // Drop any leftover session now (Drop cleans its tmp file) before
-            // starting a new one. `take()` makes the drop explicit and keeps the
-            // value from looking like a dead store.
-            let _ = write_session.take();
             let (new_session, response) =
                 handle_file_write_begin(path, mode, uid, gid, total_size, target.as_ref());
             write_session = new_session;
             send_response(stream, &response)?;
             continue;
+        }
+        if let AgentRequest::DirectoryWriteBegin { path, target } = request {
+            let response = match directory_write::Session::begin(&path, target.as_ref()) {
+                Ok(session) => {
+                    directory_session = Some(session);
+                    AgentResponse::Ok { data: None }
+                }
+                Err(error) => error,
+            };
+            send_response(stream, &response)?;
+            continue;
+        }
+        if let AgentRequest::FileWriteChunk { ref data, done } = request {
+            if let Some(mut session) = directory_session.take() {
+                let result = session.write(data);
+                let response = match result {
+                    Err(error) => AgentResponse::error(error, error_codes::FILE_IO_FAILED),
+                    Ok(()) if done => {
+                        let client = stream.as_raw_fd();
+                        let result = with_keepalive(stream, FILE_FINALIZE_KEEPALIVE, || {
+                            session.finish(Some(client))
+                        });
+                        match result {
+                            Ok(()) => AgentResponse::Ok { data: None },
+                            Err(error) => AgentResponse::error(error, error_codes::FILE_IO_FAILED),
+                        }
+                    }
+                    Ok(()) => {
+                        directory_session = Some(session);
+                        AgentResponse::Ok { data: None }
+                    }
+                };
+                send_response(stream, &response)?;
+                continue;
+            }
         }
         if let AgentRequest::FileWriteChunk { data, done } = request {
             // The last chunk syncs the staged file and, for a running
@@ -2573,19 +2887,6 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
             write_session = new_session;
             send_response(stream, &response)?;
             continue;
-        }
-
-        // Any other request mid-session is a protocol error. Drop the
-        // session (Drop cleans the staging file) and proceed — the
-        // operator's new request is honored rather than failed; the
-        // alternative (error out) buys no safety since the drop
-        // already handled cleanup.
-        if write_session.is_some() {
-            debug!(
-                method = %request.log_summary(),
-                "dropping in-flight FileWrite session: non-chunk request arrived"
-            );
-            write_session = None;
         }
 
         // Handle regular request. Pass the stream's fd so long-running
@@ -2636,6 +2937,7 @@ fn handle_request(
         AgentRequest::Ping
         | AgentRequest::NetworkTest { .. }
         | AgentRequest::VmExec { .. }
+        | AgentRequest::InteractiveControl { .. }
         // Live growth only accepts an already-mounted disk. Never enter the
         // boot-time mount/format fallback as a side effect of this request.
         | AgentRequest::GrowFilesystem { .. }
@@ -2653,6 +2955,8 @@ fn handle_request(
             let mut capabilities = vec![
                 smolvm_protocol::forkpoint::TYPED_BRANCHPOINT_CAPABILITY.to_string(),
                 smolvm_protocol::WORKLOAD_TARGET_CAPABILITY.to_string(),
+                smolvm_protocol::CONTAINER_APP_PORTS_CAPABILITY.to_string(),
+                smolvm_protocol::container_session::CAPABILITY.to_string(),
                 smolvm_protocol::QUIESCED_SHUTDOWN_CAPABILITY.to_string(),
                 smolvm_protocol::PREPARE_FILE_ACCESS_CAPABILITY.to_string(),
                 smolvm_protocol::ONLINE_FILESYSTEM_GROWTH_CAPABILITY.to_string(),
@@ -2660,11 +2964,19 @@ fn handle_request(
                 smolvm_protocol::OFFLINE_CPU_SHRINK_CAPABILITY.to_string(),
                 smolvm_protocol::ONLINE_MEMORY_GROWTH_CAPABILITY.to_string(),
                 smolvm_protocol::GRACEFUL_WORKLOAD_STOP_CAPABILITY.to_string(),
+                smolvm_protocol::LIVE_CREDENTIAL_TRUST_CAPABILITY.to_string(),
+                smolvm_protocol::PUSHED_CREDENTIAL_TRUST_CAPABILITY.to_string(),
             ];
             #[cfg(target_os = "linux")]
             if workload::logs_enabled() {
                 capabilities.push(smolvm_protocol::WORKLOAD_LOGS_CAPABILITY.to_string());
             }
+            #[cfg(target_os = "linux")]
+            capabilities.push(smolvm_protocol::interactive_control::CAPABILITY.to_string());
+            #[cfg(target_os = "linux")]
+            capabilities.push(smolvm_protocol::interactive_control::TCP_CAPABILITY.to_string());
+            #[cfg(target_os = "linux")]
+            capabilities.push(smolvm_protocol::interactive_control::SFTP_CAPABILITY.to_string());
             if attach::available() {
                 capabilities.push(smolvm_protocol::ATTACH_MOUNT_CAPABILITY.to_string());
             }
@@ -2681,6 +2993,11 @@ fn handle_request(
             }
         }
 
+        AgentRequest::InteractiveControl { request } => interactive_control::handle(&request),
+        AgentRequest::VmExecControlled { .. } => AgentResponse::error(
+            "controlled VM exec requires an interactive connection",
+            error_codes::INVALID_REQUEST,
+        ),
         AgentRequest::FsNotify { events } => handle_fsnotify(&events),
 
         // Pull is handled separately in handle_streaming_pull for progress streaming
@@ -2724,6 +3041,12 @@ fn handle_request(
             expected_bytes,
         } => live_resources::grow_filesystem(disk, expected_bytes, client_fd),
         AgentRequest::MemoryStatus => handle_memory_status(),
+        AgentRequest::SetCredentialTrust { ca_pem } => {
+            credentials::push_ca(ca_pem.into_bytes());
+            refreshed_trust()
+        }
+        AgentRequest::RefreshCredentialTrust => refreshed_trust(),
+        AgentRequest::PressureStatus => handle_pressure_status(),
         AgentRequest::AttachMount {
             share,
             source,
@@ -2909,6 +3232,7 @@ fn handle_request(
             env,
             workdir,
             user,
+            workload_user,
             mounts,
             timeout_ms,
             interactive: false,
@@ -2930,6 +3254,7 @@ fn handle_request(
                     &env,
                     workdir.as_deref(),
                     user.as_deref(),
+                    workload_user.as_deref(),
                     &mounts,
                     persistent_overlay_id.as_deref(),
                     unprivileged,
@@ -2942,6 +3267,7 @@ fn handle_request(
                     &env,
                     workdir.as_deref(),
                     user.as_deref(),
+                    workload_user.as_deref(),
                     &mounts,
                     timeout_ms,
                     persistent_overlay_id.as_deref(),
@@ -2971,6 +3297,8 @@ fn handle_request(
             AgentResponse::error("export layer not handled here", error_codes::INTERNAL_ERROR)
         }
 
+        AgentRequest::StatPath { path, target } => file_metadata::handle(&path, target.as_ref()),
+
         AgentRequest::FileWrite {
             path,
             data,
@@ -2982,21 +3310,21 @@ fn handle_request(
 
         // Streaming uploads go through `handle_connection`'s
         // per-connection session state so they can't land here.
-        AgentRequest::FileWriteBegin { .. } | AgentRequest::FileWriteChunk { .. } => {
-            AgentResponse::error(
-                "streaming file write must be handled at connection level",
-                error_codes::INTERNAL_ERROR,
-            )
-        }
+        AgentRequest::FileWriteBegin { .. }
+        | AgentRequest::DirectoryWriteBegin { .. }
+        | AgentRequest::FileWriteChunk { .. } => AgentResponse::error(
+            "streaming file write must be handled at connection level",
+            error_codes::INTERNAL_ERROR,
+        ),
 
         // Streaming read goes through `handle_connection`'s explicit
         // dispatch so it can emit multiple responses per request.
-        AgentRequest::FileRead { .. } | AgentRequest::ArchiveDirectory { .. } => {
-            AgentResponse::error(
-                "streaming read must be handled at connection level",
-                error_codes::INTERNAL_ERROR,
-            )
-        }
+        AgentRequest::FileRead { .. }
+        | AgentRequest::ArchiveDirectory { .. }
+        | AgentRequest::ContainerDiff { .. } => AgentResponse::error(
+            "streaming read must be handled at connection level",
+            error_codes::INTERNAL_ERROR,
+        ),
 
         // Pod-container lifecycle (containerd shim v2 datapath, see pod.rs).
         AgentRequest::PodCreate {
@@ -3009,6 +3337,12 @@ fn handle_request(
         // PodStart streams on the connection; routed in handle_connection.
         AgentRequest::PodStart { .. } => AgentResponse::error(
             "pod start must be handled at connection level",
+            error_codes::INTERNAL_ERROR,
+        ),
+
+        // PodPortForward relays on the connection; routed in handle_connection.
+        AgentRequest::PodPortForward { .. } => AgentResponse::error(
+            "pod port-forward must be handled at connection level",
             error_codes::INTERNAL_ERROR,
         ),
 
@@ -3031,6 +3365,69 @@ fn handle_request(
         AgentRequest::PodStats { id } => pod::handle_pod_stats(&id),
 
         AgentRequest::PodDelete { id, exec_id } => pod::handle_pod_delete(&id, exec_id.as_deref()),
+
+        AgentRequest::ContainerStart(_) | AgentRequest::ContainerSession { .. } => {
+            AgentResponse::error(
+                "ContainerStart is a streaming request",
+                error_codes::INVALID_REQUEST,
+            )
+        }
+
+        AgentRequest::ContainerPrepareFiles {
+            image,
+            overlay_id,
+            image_source,
+        } => container::handle_prepare_files(&image, &overlay_id, image_source.as_ref()),
+        AgentRequest::ContainerBeginFiles(_) => AgentResponse::error(
+            "inspection requires a held connection",
+            error_codes::INVALID_REQUEST,
+        ),
+        AgentRequest::ContainerEndFiles { overlay_id, id } => {
+            container::handle_end_files(&overlay_id, &id)
+        }
+
+        AgentRequest::ContainerSignal {
+            overlay_id,
+            signal,
+            all,
+        } => container::handle_container_signal(&overlay_id, &signal, all),
+
+        AgentRequest::ContainerTop { overlay_id } => container::handle_container_top(&overlay_id),
+        AgentRequest::ContainerStats { overlay_id } => container_stats::handle(&overlay_id),
+        AgentRequest::WatchListeners => AgentResponse::error(
+            "listener watches require streaming dispatch",
+            error_codes::INVALID_REQUEST,
+        ),
+        AgentRequest::ContainerPorts { overlay_id } => app_ports::list(&overlay_id),
+        AgentRequest::ContainerPortConnect { .. } => AgentResponse::error(
+            "app connections require streaming dispatch",
+            error_codes::INVALID_REQUEST,
+        ),
+
+        AgentRequest::ContainerArchive {
+            image,
+            overlay_id,
+            archive,
+            destination,
+            image_source,
+        } => container::handle_container_archive(
+            &image,
+            &overlay_id,
+            &archive,
+            &destination,
+            image_source.as_ref(),
+        ),
+
+        AgentRequest::SetInterfaceAddresses { addresses } => {
+            container::handle_set_interface_addresses(&addresses)
+        }
+
+        AgentRequest::SetPrimaryAddress {
+            address,
+            gateway,
+            dns,
+            dns_options,
+        } => container::handle_set_primary_address(&address, &gateway, &dns, &dns_options),
     }
 }
 
@@ -3079,6 +3476,7 @@ fn apply_mode_best_effort(_path: &std::path::Path, _mode: u32) {}
 #[derive(Clone, Copy, Debug)]
 enum FilePathAccess {
     Read,
+    Metadata,
     Write,
 }
 
@@ -3194,6 +3592,31 @@ fn ensure_descendant_after_canonicalize(
                 return Err(invalid_guest_path_error(
                     original_path,
                     "resolved path escapes allowed root",
+                ));
+            }
+        }
+        FilePathAccess::Metadata => {
+            // Describe the final link without following it, including a dangling
+            // link. Its parent must still resolve within the selected root.
+            let parent = if path == root {
+                path
+            } else {
+                path.parent().unwrap_or(path)
+            };
+            let parent = parent.canonicalize().map_err(|e| {
+                AgentResponse::error(
+                    e.to_string(),
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        error_codes::NOT_FOUND
+                    } else {
+                        error_codes::FILE_IO_FAILED
+                    },
+                )
+            })?;
+            if !parent.starts_with(&root_canon) {
+                return Err(invalid_guest_path_error(
+                    original_path,
+                    "resolved parent escapes allowed root",
                 ));
             }
         }
@@ -3377,6 +3800,11 @@ fn install_file_atomic(
 /// An upload with no explicit owner is given to that user, so a non-root
 /// workload (an image with `USER`) can read and replace what was uploaded;
 /// root workloads and VM-level writes are left as written.
+///
+/// The workload's user is the bundle's [`oci::WORKLOAD_USER_ANNOTATION`]: the
+/// container's own `process.user` is the keep-alive init's, root. A bundle
+/// written before the annotation existed ran its init as the workload user, so
+/// `process.user` is the answer there.
 fn workload_owner(root: &io_target::IoRoot) -> (Option<u32>, Option<u32>) {
     let Some(merged) = root.overlay_merged_root() else {
         return (None, None);
@@ -3393,11 +3821,9 @@ fn workload_owner(root: &io_target::IoRoot) -> (Option<u32>, Option<u32>) {
     let Ok(spec) = serde_json::from_str::<serde_json::Value>(&text) else {
         return (None, None);
     };
-    let uid = spec["process"]["user"]["uid"].as_u64().map(|u| u as u32);
-    let gid = spec["process"]["user"]["gid"].as_u64().map(|g| g as u32);
-    match uid {
-        Some(0) | None => (None, None),
-        Some(uid) => (Some(uid), gid),
+    match oci::workload_user_of_config(&spec) {
+        Some((uid, gid)) if uid != 0 => (Some(uid), Some(gid)),
+        _ => (None, None),
     }
 }
 
@@ -3749,7 +4175,7 @@ const FILE_FINALIZE_KEEPALIVE: std::time::Duration = std::time::Duration::from_s
 /// sends a progress frame every `period` until it returns, so a slow step
 /// never leaves the host with a silent connection.
 fn with_keepalive<S: Write, T: Send>(
-    stream: &mut S,
+    stream: &mut WireStream<S>,
     period: std::time::Duration,
     work: impl FnOnce() -> T + Send,
 ) -> T {
@@ -3820,7 +4246,7 @@ fn handle_file_write_chunk(
 /// and returns the `io::Error` to the caller for producer-specific
 /// cleanup (e.g., killing a child process).
 fn send_data_chunks<R: Read>(
-    stream: &mut impl Write,
+    stream: &mut WireStream<impl Write>,
     reader: &mut R,
     chunk_size: usize,
     error_context: &str,
@@ -3840,7 +4266,7 @@ fn send_data_chunks<R: Read>(
 /// Send data chunks without the terminal frame so a producer can verify its
 /// final status before reporting a successful end-of-stream.
 fn send_data_chunks_body<R: Read>(
-    stream: &mut impl Write,
+    stream: &mut WireStream<impl Write>,
     reader: &mut R,
     chunk_size: usize,
     error_context: &str,
@@ -3887,7 +4313,7 @@ fn send_data_chunks_body<R: Read>(
 /// loop (not the generic `handle_request` match) so it can emit
 /// multiple responses per request.
 fn handle_streaming_file_read(
-    stream: &mut impl ReadWrite,
+    stream: &mut WireStream<impl ReadWrite>,
     path: &str,
     target: Option<&WorkloadTarget>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -4001,11 +4427,11 @@ fn handle_streaming_file_read(
 
 /// Stream a tar archive of a directory directly over vsock.
 ///
-/// This deliberately runs in the agent namespace: boot-time staged mounts are
-/// visible there even when an image workload is active, and no temporary
-/// archive needs to traverse virtiofs or occupy the guest disk.
+/// Use the selected workload namespace so its mounted folders are visible;
+/// bare machines retain the agent namespace and its boot-time staged mounts.
+/// Neither path writes a temporary archive to the guest disk.
 fn handle_streaming_archive_directory(
-    stream: &mut impl ReadWrite,
+    stream: &mut WireStream<impl ReadWrite>,
     path: &str,
     target: Option<&WorkloadTarget>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -4016,6 +4442,33 @@ fn handle_streaming_archive_directory(
             return Ok(());
         }
     };
+    if let nsfile::GuestNs::Container(namespace) = root.namespace() {
+        let mut archive = match namespace.archive(path) {
+            Ok(archive) => archive,
+            Err(message) => {
+                send_response(
+                    stream,
+                    &AgentResponse::error(message, error_codes::FILE_IO_FAILED),
+                )?;
+                return Ok(());
+            }
+        };
+        send_data_chunks_body(
+            stream,
+            &mut archive,
+            smolvm_protocol::LAYER_CHUNK_SIZE,
+            "failed to read container archive",
+            error_codes::FILE_IO_FAILED,
+        )?;
+        let response = match archive.finish() {
+            Ok(()) => AgentResponse::DataChunk {
+                data: Vec::new(),
+                done: true,
+            },
+            Err(message) => AgentResponse::error(message, error_codes::FILE_IO_FAILED),
+        };
+        return send_response(stream, &response);
+    }
     // Resolve through the same containment check single-file reads use, rather
     // than trusting the requested path. `normalize_guest_path` alone is lexical:
     // it rejects `..` but happily accepts a path whose final component is a
@@ -4099,9 +4552,58 @@ fn handle_streaming_archive_directory(
     }
 }
 
+/// Stream a container's changes as one image layer (`ContainerDiff`): the
+/// layer is written to a file on the storage disk first, since building it
+/// walks the whole upper directory, then sent in chunks.
+fn handle_streaming_container_diff(
+    stream: &mut WireStream<impl ReadWrite>,
+    overlay_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let built = container::build_container_diff(overlay_id);
+    let path = match built {
+        Ok(path) => path,
+        Err(message) => {
+            send_response(
+                stream,
+                &AgentResponse::error(message, error_codes::FILE_IO_FAILED),
+            )?;
+            return Ok(());
+        }
+    };
+    let file = std::fs::File::open(&path);
+    let _ = std::fs::remove_file(&path);
+    let mut file = match file {
+        Ok(file) => file,
+        Err(error) => {
+            send_response(
+                stream,
+                &AgentResponse::error(
+                    format!("open container diff: {error}"),
+                    error_codes::FILE_IO_FAILED,
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    send_data_chunks_body(
+        stream,
+        &mut file,
+        smolvm_protocol::LAYER_CHUNK_SIZE,
+        "failed to read container diff",
+        error_codes::FILE_IO_FAILED,
+    )?;
+    send_response(
+        stream,
+        &AgentResponse::DataChunk {
+            data: Vec::new(),
+            done: true,
+        },
+    )
+}
+
 /// Handle an interactive run session with streaming I/O.
 fn handle_interactive_run(
-    stream: &mut impl ReadWrite,
+    stream: &mut WireStream<impl ReadWrite>,
     request: AgentRequest,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ensure_storage_mounted();
@@ -4117,6 +4619,7 @@ fn handle_interactive_run(
         persistent_overlay_id,
         unprivileged,
         s3_volumes,
+        workload_user,
     ) = match request {
         AgentRequest::Run {
             image,
@@ -4130,6 +4633,7 @@ fn handle_interactive_run(
             persistent_overlay_id,
             unprivileged,
             s3_volumes,
+            workload_user,
             ..
         } => (
             image,
@@ -4143,6 +4647,7 @@ fn handle_interactive_run(
             persistent_overlay_id,
             unprivileged,
             s3_volumes,
+            workload_user,
         ),
         _ => {
             send_response(
@@ -4156,6 +4661,8 @@ fn handle_interactive_run(
     let is_persistent = persistent_overlay_id.is_some();
     let mounts = storage::merged_with_boot_mounts(&mounts);
     info!(image = %image, command = ?command, tty = tty, persistent = is_persistent, "starting interactive run");
+    let workload_user =
+        machine_workload_user(persistent_overlay_id.as_deref(), workload_user.as_deref());
 
     // Prepare the overlay and get the rootfs path
     let prepared = match &persistent_overlay_id {
@@ -4218,8 +4725,37 @@ fn handle_interactive_run(
             }
         };
 
+    // A command that is not there fails the request, with the text a
+    // container engine reports, rather than starting and exiting at once.
+    if let Some(program) = launch.command.first() {
+        let path = launch
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| {
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
+            });
+        #[cfg(target_os = "linux")]
+        if let Err(e) = container::check_executable(
+            std::path::Path::new(&prepared.rootfs_path),
+            program,
+            launch.workdir.as_deref(),
+            &path,
+        ) {
+            maybe_cleanup(&prepared.workload_id);
+            send_response(stream, &AgentResponse::error(e, error_codes::SPAWN_FAILED))?;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (program, path);
+    }
+
     // Spawn the command with crun
-    let (mut child, pty_master) = match spawn_interactive_command(
+    let spawned = match spawn_interactive_command(
+        &image,
+        workload_user.as_deref(),
         &prepared.rootfs_path,
         &launch,
         &mounts,
@@ -4239,26 +4775,12 @@ fn handle_interactive_run(
         }
     };
 
-    // Send Started response
-    send_response(stream, &AgentResponse::Started)?;
-
-    // Run the appropriate interactive I/O loop
-    let exit_code = match pty_master {
-        #[cfg(target_os = "linux")]
-        Some(pty) => match run_interactive_loop_pty(stream, &mut child, pty, timeout_ms) {
-            Ok(exit_code) => exit_code,
-            Err(e) => {
-                maybe_cleanup(&prepared.workload_id);
-                return Err(e);
-            }
-        },
-        _ => match run_interactive_loop(stream, &mut child, timeout_ms) {
-            Ok(exit_code) => exit_code,
-            Err(e) => {
-                maybe_cleanup(&prepared.workload_id);
-                return Err(e);
-            }
-        },
+    let exit_code = match run_streamed_exec(stream, spawned, timeout_ms) {
+        Ok(code) => code,
+        Err(error) => {
+            maybe_cleanup(&prepared.workload_id);
+            return Err(error);
+        }
     };
 
     // Send Exited response
@@ -4310,9 +4832,16 @@ impl ResolvedLaunch {
         user: Option<String>,
         s3_volumes: Vec<smolvm_protocol::S3Volume>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let info = storage::query_image(image)?.ok_or_else(|| -> Box<dyn std::error::Error> {
-            format!("image not found: {image}").into()
-        })?;
+        let info = match storage::query_image(image)? {
+            Some(info) => info,
+            // An image this machine's store does not hold, with the command
+            // given: a session joining a container started from an image
+            // shared into the machine (the Docker engine's containers in
+            // another container's machine), whose settings the caller already
+            // merged. Preparing its overlay still fails for anything else.
+            None if !command.is_empty() => smolvm_protocol::ImageInfo::default(),
+            None => return Err(format!("image not found: {image}").into()),
+        };
         let command = if command.is_empty() {
             let mut resolved = info.entrypoint;
             resolved.extend(info.cmd);
@@ -4352,6 +4881,27 @@ impl ResolvedLaunch {
     }
 }
 
+/// The user the agent's keep-alive init runs as: root, like PID 1 on any Linux
+/// machine. The image's `USER` is the workload's user, not the init's, and
+/// every exec names its own user (see [`oci::resolve_exec_user_spec`]), so
+/// nothing inherits this one.
+pub(crate) const KEEPALIVE_USER: &str = "0:0";
+
+impl ResolvedLaunch {
+    /// The launch for the keep-alive init that is PID 1 in front of this
+    /// workload: the same env and workdir, the init as its command, and root
+    /// ([`KEEPALIVE_USER`]) as its user whatever user the workload runs as.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn keepalive(&self) -> Self {
+        Self {
+            command: vec!["/run/smolvm/init".to_string(), "container-init".to_string()],
+            env: self.env.clone(),
+            workdir: self.workdir.clone(),
+            user: Some(KEEPALIVE_USER.to_string()),
+        }
+    }
+}
+
 /// Layer the request's env over an image's OCI `Env` (each `"KEY=VAL"`): the
 /// request wins on key conflicts, image entries fill in the rest — matching how
 /// a container runtime composes image + run-time environment.
@@ -4371,11 +4921,113 @@ fn merge_image_env(
     merged
 }
 
+/// The user whose id the keep-alive container's host-directory mounts are
+/// mapped to. The container is shared by every later exec and by the workload,
+/// so it follows the machine's workload user, not whoever happens to establish
+/// it first: an `init` command runs as root, an exec may name another user,
+/// and mounts are mapped once, when the container is created. The host names
+/// that user (`workload_user`); an older host does not, and then a root caller
+/// gives way to the image's `USER` (a root user is never mapped, so mounts bound
+/// for it would keep the host's ids for a non-root workload joining later).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keepalive_workload_user(
+    launch_user: Option<&str>,
+    workload_user: Option<&str>,
+    image_user: Option<&str>,
+) -> Option<String> {
+    if let Some(user) = workload_user {
+        return Some(user.to_string());
+    }
+    let is_root = |user: &str| matches!(user.split(':').next(), Some("0" | "root"));
+    match (launch_user, image_user) {
+        (Some(user), Some(image)) if is_root(user) && !is_root(image) => Some(image.to_string()),
+        (user, _) => user.map(str::to_string),
+    }
+}
+
+/// `launch` for the container that `image`'s keep-alive init is created with,
+/// its user chosen by [`keepalive_workload_user`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keepalive_launch(
+    image: &str,
+    launch: &ResolvedLaunch,
+    workload_user: Option<&str>,
+) -> ResolvedLaunch {
+    let image_user = storage::query_image(image)
+        .ok()
+        .flatten()
+        .and_then(|info| info.user);
+    ResolvedLaunch {
+        command: launch.command.clone(),
+        env: launch.env.clone(),
+        workdir: launch.workdir.clone(),
+        user: keepalive_workload_user(launch.user.as_deref(), workload_user, image_user.as_deref()),
+    }
+}
+
+/// The machine's workload user for persistent overlay `overlay_id`: `given`
+/// (named by the host) is recorded for requests that do not name it, such as
+/// file access; otherwise the one recorded earlier, if any.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn machine_workload_user(overlay_id: Option<&str>, given: Option<&str>) -> Option<String> {
+    let path = overlay_id.map(|id| paths::workload_user_path(&format!("persistent-{id}")));
+    match (given, path) {
+        (Some(user), Some(path)) => {
+            if let Err(e) = std::fs::write(&path, user) {
+                debug!(error = %e, path = %path.display(), "workload user not recorded");
+            }
+            Some(user.to_string())
+        }
+        (Some(user), None) => Some(user.to_string()),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .ok()
+            .map(|user| user.trim().to_string())
+            .filter(|user| !user.is_empty()),
+        (None, None) => None,
+    }
+}
+
+/// The OCI spec for a container whose workload is `launch`. With
+/// `container_init` the container's own process is the keep-alive init
+/// ([`ResolvedLaunch::keepalive`], root) and the workload is exec'd into it
+/// later; otherwise the workload is the container's process. Either way the
+/// workload's `uid:gid` is recorded in [`oci::WORKLOAD_USER_ANNOTATION`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn container_spec(
+    rootfs_path: &std::path::Path,
+    launch: &ResolvedLaunch,
+    tty: bool,
+    unprivileged: bool,
+    container_init: bool,
+) -> Result<oci::OciSpec, String> {
+    let workload = oci::resolve_process_identity(rootfs_path, launch.user.as_deref())?;
+    let keepalive;
+    let (process, identity) = if container_init {
+        keepalive = launch.keepalive();
+        let identity = oci::resolve_process_identity(rootfs_path, keepalive.user.as_deref())?;
+        (&keepalive, identity)
+    } else {
+        (launch, workload.clone())
+    };
+    let mut spec = oci::OciSpec::new(
+        &process.command,
+        &process.env,
+        process.workdir.as_deref().unwrap_or("/"),
+        tty,
+        &identity,
+        unprivileged,
+    );
+    spec.set_workload_user(&workload);
+    Ok(spec)
+}
+
 /// Write an OCI bundle (`config.json`) and return a freshly generated container ID.
 ///
 /// Shared by [`handle_run_detached`] and [`spawn_interactive_command`] to avoid
 /// duplicating the identity-resolve → spec-build → mount-wiring → write sequence.
-/// The only caller-controlled variation is `tty` (detached: always `false`).
+/// The caller-controlled variations are `tty` (detached: always `false`) and
+/// `container_init`, which puts the keep-alive init in front of `launch` (see
+/// [`container_spec`]).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn write_oci_bundle(
@@ -4387,16 +5039,31 @@ fn write_oci_bundle(
     unprivileged: bool,
     container_init: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let workdir_str = launch.workdir.as_deref().unwrap_or("/");
-    let identity = oci::resolve_process_identity(rootfs_path, launch.user.as_deref())?;
-    let mut spec = oci::OciSpec::new(
-        &launch.command,
-        &launch.env,
-        workdir_str,
+    let spec = build_oci_spec(
+        rootfs_path,
+        launch,
+        mounts,
         tty,
-        &identity,
         unprivileged,
-    );
+        container_init,
+    )?;
+    spec.write_to(bundle_path)
+        .map_err(|e| format!("failed to write OCI spec: {}", e))?;
+
+    Ok(oci::generate_container_id())
+}
+
+/// The OCI spec [`write_oci_bundle`] writes, for callers that add to it first.
+#[cfg(target_os = "linux")]
+fn build_oci_spec(
+    rootfs_path: &std::path::Path,
+    launch: &ResolvedLaunch,
+    mounts: &[(String, String, bool)],
+    tty: bool,
+    unprivileged: bool,
+    container_init: bool,
+) -> Result<oci::OciSpec, Box<dyn std::error::Error>> {
+    let mut spec = container_spec(rootfs_path, launch, tty, unprivileged, container_init)?;
 
     if tty {
         // Give the PTY a non-zero starting size. The host follows up with a
@@ -4432,10 +5099,7 @@ fn write_oci_bundle(
     cuda::inject_into_container(&mut spec, rootfs_path);
     vulkan::inject_into_container(&mut spec, rootfs_path);
     credentials::inject_into_container(&mut spec, rootfs_path, mounts);
-    spec.write_to(bundle_path)
-        .map_err(|e| format!("failed to write OCI spec: {}", e))?;
-
-    Ok(oci::generate_container_id())
+    Ok(spec)
 }
 
 /// Handle a detached run request: start a container in the background and
@@ -4449,7 +5113,7 @@ fn write_oci_bundle(
 /// persist across exec sessions, which requires a named overlay.
 #[cfg(target_os = "linux")]
 fn handle_run_detached(
-    stream: &mut impl ReadWrite,
+    stream: &mut WireStream<impl ReadWrite>,
     request: AgentRequest,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::path::Path;
@@ -4597,6 +5261,12 @@ fn handle_run_detached(
             }
         };
     info!(image = %image, command = ?launch.command, workdir = ?launch.workdir, user = ?launch.user, "resolved launch from request + image config");
+    // The workload's own start is the authority on its user (root when the
+    // image names none): a keep-alive established later maps mounts for it.
+    machine_workload_user(
+        Some(overlay_id.as_str()),
+        Some(launch.user.as_deref().unwrap_or("0")),
+    );
 
     if let Err(e) = storage::setup_mounts(&prepared.rootfs_path, &mounts) {
         send_response(
@@ -4639,22 +5309,12 @@ fn handle_run_detached(
     // tear down the PID namespace and SIGKILL every exec still running in the
     // machine. Init systems are the exception: they only work as PID 1.
     let workload_is_pid1 = workload_needs_pid1(&launch.command);
-    let container_launch = if workload_is_pid1 {
-        None
-    } else {
-        Some(ResolvedLaunch {
-            command: vec!["/run/smolvm/init".to_string(), "container-init".to_string()],
-            env: launch.env.clone(),
-            workdir: launch.workdir.clone(),
-            user: launch.user.clone(),
-        })
-    };
 
     // Detached containers always run non-interactively (tty: false).
     let container_id = match write_oci_bundle(
         rootfs_path,
         &bundle_path,
-        container_launch.as_ref().unwrap_or(&launch),
+        &launch,
         &mounts,
         false,
         unprivileged,
@@ -4698,7 +5358,7 @@ fn handle_run_detached(
     }
     let create_output = create.output();
     match create_output {
-        Ok(output) if output.status.success() => {}
+        Ok(output) if output.status.success() => crun::remove_create_log(&container_id),
         Ok(output) => {
             send_response(
                 stream,
@@ -4870,7 +5530,7 @@ fn exec_process_spec(
     terminal: bool,
 ) -> Result<Option<oci::OciProcess>, String> {
     let identity = oci::resolve_process_identity(rootfs, launch.user.as_deref())?;
-    if identity.user.additional_gids.is_empty() {
+    if !identity.user.has_supplementary_groups() {
         return Ok(None);
     }
     Ok(Some(oci::OciProcess {
@@ -4890,18 +5550,70 @@ fn exec_process_spec(
     }))
 }
 
-/// Write an exec's process spec where crun reads it. Callers remove the file
-/// once crun has consumed it; files older than ten minutes are swept on every
-/// write for the paths that cannot know when that was.
+/// Keeps the process spec readable by crun until the handler finishes with the child.
+pub(crate) struct ExecProcessFile(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+type InteractiveExec = (Child, Option<pty::PtyMaster>, Option<ExecProcessFile>);
+#[cfg(not(target_os = "linux"))]
+type InteractiveExec = (Child, Option<()>, Option<ExecProcessFile>);
+
+/// Own the process spec until the streamed child exits, including on disconnect.
+fn run_streamed_exec(
+    stream: &mut WireStream<impl ReadWrite>,
+    spawned: InteractiveExec,
+    timeout_ms: Option<u64>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let (mut child, pty, _process_file) = spawned;
+    let result = send_response(stream, &AgentResponse::Started).and_then(|()| match pty {
+        #[cfg(target_os = "linux")]
+        Some(master) => run_interactive_loop_pty(stream, &mut child, master, timeout_ms),
+        _ => run_interactive_loop(stream, &mut child, timeout_ms),
+    });
+    if result.is_err() && matches!(child.try_wait(), Ok(None)) {
+        terminate_interactive_child(&mut child, None);
+    }
+    result
+}
+
+impl std::ops::Deref for ExecProcessFile {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ExecProcessFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Write an exec's process spec where crun reads it. The returned guard removes
+/// the file. The sweep also clears stale specs left by interrupted agents.
 #[cfg(target_os = "linux")]
 fn write_exec_process_file(
     container_id: &str,
     spec: &oci::OciProcess,
-) -> Result<std::path::PathBuf, String> {
+) -> Result<ExecProcessFile, String> {
+    // A caller can bind a read-only directory at /tmp. Keep crun's private
+    // launch files with its runtime state, outside workload mount targets
+    // (and on the run directory's tmpfs, see `crun::mount_run_dir_tmpfs`).
+    let dir = std::path::Path::new(paths::CONTAINERS_RUN_DIR).join("exec-process");
+    write_exec_process_file_in(&dir, container_id, spec)
+}
+
+/// [`write_exec_process_file`] into `dir`.
+#[cfg(target_os = "linux")]
+fn write_exec_process_file_in(
+    dir: &std::path::Path,
+    container_id: &str,
+    spec: &oci::OciProcess,
+) -> Result<ExecProcessFile, String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = std::env::temp_dir().join("smolvm-exec-process");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    if let Ok(entries) = std::fs::read_dir(dir) {
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
         for entry in entries.flatten() {
             if entry
@@ -4917,8 +5629,19 @@ fn write_exec_process_file(
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("{container_id}-{}-{n}.json", std::process::id()));
     let json = serde_json::to_vec(spec).map_err(|e| format!("encode exec process: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(path)
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
+    // From here the guard owns the file: a write that fails (the tmpfs is
+    // full) removes the partial file instead of leaving it to the sweep.
+    let process_file = ExecProcessFile(path);
+    file.write_all(&json)
+        .map_err(|e| format!("write {}: {e}", process_file.display()))?;
+    Ok(process_file)
 }
 
 /// A running container's root as the agent sees it (`/proc/<init pid>/root`),
@@ -4937,7 +5660,7 @@ fn exec_process_file_for(
     container_id: &str,
     launch: &ResolvedLaunch,
     terminal: bool,
-) -> Result<Option<std::path::PathBuf>, String> {
+) -> Result<Option<ExecProcessFile>, String> {
     let Some(root) = running_container_root(container_id) else {
         return Ok(None);
     };
@@ -4995,7 +5718,7 @@ fn launch_workload(
             Some(&pid_file),
             Some(&log),
         )
-        .user(user.as_deref())
+        .user(Some(&user))
         .stdin_null(),
     };
     let status = match workload::output_pipe() {
@@ -5004,9 +5727,7 @@ fn launch_workload(
     }
     .status()
     .map_err(|e| format!("run crun: {e}"))?;
-    if let Some(pf) = &process_file {
-        let _ = std::fs::remove_file(pf);
-    }
+    drop(process_file);
     let reason = crun::take_log(&log);
     let pid = std::fs::read_to_string(&pid_file)
         .ok()
@@ -5148,7 +5869,7 @@ mod stop_on_exit_tests {
 /// `cargo check` on macOS compiles the dispatch in `handle_connection`.
 #[cfg(not(target_os = "linux"))]
 fn handle_run_detached(
-    stream: &mut impl ReadWrite,
+    stream: &mut WireStream<impl ReadWrite>,
     _request: AgentRequest,
 ) -> Result<(), Box<dyn std::error::Error>> {
     send_response(
@@ -5328,7 +6049,7 @@ fn spawn_exec_in_container(
     launch: &ResolvedLaunch,
     tty: bool,
     unprivileged: bool,
-) -> Result<(Child, Option<pty::PtyMaster>), Box<dyn std::error::Error>> {
+) -> Result<InteractiveExec, Box<dyn std::error::Error>> {
     use std::io::Read as _;
     use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
     use std::sync::atomic::Ordering;
@@ -5364,23 +6085,22 @@ fn spawn_exec_in_container(
                 }
                 let child = command.spawn()?;
                 drop(slave_fd);
-                return Ok((child, Some(pty_master)));
+                return Ok((child, Some(pty_master), None));
             }
             let child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
-            return Ok((child, None));
+            return Ok((child, None, None));
         }
     }
 
     // A user with supplementary groups needs a process file (crun's --user flag
     // is uid:gid only); everyone else takes the flag path unchanged.
-    let spec_for =
-        |terminal: bool| -> Result<Option<std::path::PathBuf>, Box<dyn std::error::Error>> {
-            Ok(exec_process_file_for(container_id, launch, terminal)?)
-        };
+    let spec_for = |terminal: bool| -> Result<Option<ExecProcessFile>, Box<dyn std::error::Error>> {
+        Ok(exec_process_file_for(container_id, launch, terminal)?)
+    };
 
     if tty {
         // Preferred: console socket (resizable). Mirrors the create path.
@@ -5403,9 +6123,8 @@ fn spawn_exec_in_container(
                 .spawn()?,
             };
             let received = console.recv_master(std::time::Duration::from_secs(3));
-            if let Some(pf) = &process_file {
-                let _ = std::fs::remove_file(pf);
-            }
+            // crun has read the process file once it hands over the console.
+            drop(process_file);
             match received {
                 Ok(pty_master) => {
                     let _ = pty_master.set_window_size(80, 24);
@@ -5415,7 +6134,7 @@ fn spawn_exec_in_container(
                             let _ = err.read_to_end(&mut sink);
                         });
                     }
-                    return Ok((child, Some(pty_master)));
+                    return Ok((child, Some(pty_master), None));
                 }
                 Err(e) => {
                     // A transient timeout (crun slow to hand back the console)
@@ -5455,10 +6174,11 @@ fn spawn_exec_in_container(
                 .spawn()?
         };
         drop(slave_fd);
-        Ok((child, Some(pty_master)))
+        Ok((child, Some(pty_master), None))
     } else {
-        let child = match spec_for(false)? {
-            Some(pf) => crun::CrunCommand::exec_with_process(container_id, &pf)
+        let process_file = spec_for(false)?;
+        let child = match &process_file {
+            Some(pf) => crun::CrunCommand::exec_with_process(container_id, pf)
                 .stdin_piped()
                 .capture_output()
                 .spawn()?,
@@ -5468,7 +6188,7 @@ fn spawn_exec_in_container(
                 .capture_output()
                 .spawn()?,
         };
-        Ok((child, None))
+        Ok((child, None, process_file))
     }
 }
 
@@ -5554,30 +6274,33 @@ fn restored_container_exec_command(
     let environment = crun::augmented_exec_env(&environment, container_id);
 
     // The uid:gid plus the user's supplementary groups from the container's own
-    // passwd/group (a `runner` in `docker` keeps `docker`; this path used to call
-    // setgroups(0) and drop every extra group). A rootfs whose passwd cannot be
-    // read falls back to the resolved uid:gid alone.
-    let (uid, gid, groups): (u32, u32, Vec<libc::gid_t>) =
+    // passwd/group (a `runner` in `docker` keeps `docker`). A rootfs whose
+    // passwd cannot be read falls back to the resolved uid:gid alone.
+    let (uid, gid, groups): (u32, u32, Vec<u32>) =
         match oci::resolve_process_identity(&root, launch.user.as_deref()) {
             Ok(identity) => (
                 identity.user.uid,
                 identity.user.gid,
-                identity
-                    .user
-                    .additional_gids
-                    .iter()
-                    .map(|g| *g as libc::gid_t)
-                    .collect(),
+                identity.user.additional_gids,
             ),
             Err(_) => {
-                let user = launch.user.as_deref().unwrap_or("0:0");
+                let user = launch.user.as_deref().unwrap_or(KEEPALIVE_USER);
                 let (uid, gid) = user
                     .split_once(':')
                     .ok_or_else(|| format!("resolved container user is not uid:gid: {user}"))?;
-                (uid.parse()?, gid.parse()?, Vec::new())
+                let gid = gid.parse()?;
+                (uid.parse()?, gid, vec![gid])
             }
         };
 
+    // nsenter enters the namespaces as root and runs this agent's own binary,
+    // passed as an inherited descriptor (it is not inside the container), to
+    // take on the user: `nsenter --setgid` would drop the groups set here.
+    let exe = std::fs::File::open("/proc/self/exe")?;
+    let exe_fd = {
+        use std::os::unix::io::AsRawFd as _;
+        exe.as_raw_fd()
+    };
     let mut command = Command::new("/usr/bin/nsenter");
     command
         .arg("--target")
@@ -5585,19 +6308,25 @@ fn restored_container_exec_command(
         .args(["--mount", "--uts", "--ipc", "--pid"])
         .arg(format!("--root={}", root.display()))
         .arg(format!("--wd={}", host_workdir.display()))
-        .arg(format!("--setgid={gid}"))
-        .arg(format!("--setuid={uid}"))
         .arg("--")
-        .args(&launch.command)
+        .args(process::exec_as_args(
+            &format!("/proc/self/fd/{exe_fd}"),
+            uid,
+            gid,
+            &groups,
+            &launch.command,
+        ))
         .env_clear()
         .envs(environment);
 
     use std::os::unix::process::CommandExt as _;
-    // SAFETY: setgroups is async-signal-safe and touches only child credentials;
-    // `groups` is moved into the closure and outlives the call.
+    // SAFETY: fcntl is async-signal-safe and only clears close-on-exec on the
+    // child's copy of `exe`, which the closure owns, so it stays open until
+    // the command is spawned.
     unsafe {
         command.pre_exec(move || {
-            if libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
+            use std::os::unix::io::AsRawFd as _;
+            if libc::fcntl(exe.as_raw_fd(), libc::F_SETFD, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -5725,8 +6454,9 @@ static CONSOLE_SOCKET_WORKS: std::sync::atomic::AtomicBool =
 /// Establish the long-lived "main" container for a persistent overlay and return
 /// its id. PID 1 is smolvm's image-independent keepalive and child reaper, so
 /// processes a later `crun exec` backgrounds inside it survive across exec calls
-/// for the machine's lifetime without accumulating orphan zombies. Env / workdir /
-/// user are inherited from the image so exec'd commands see the right environment.
+/// for the machine's lifetime without accumulating orphan zombies. Env and workdir
+/// are inherited from the image; PID 1 runs as root, and each exec into it names
+/// its user (the image's, or the request's) explicitly.
 /// Uses the same two-step `crun create` + `crun start` as [`handle_run_detached`]
 /// (`crun run --detach` hangs in the smolvm VM environment).
 #[cfg(target_os = "linux")]
@@ -5741,13 +6471,6 @@ fn ensure_main_container(
 ) -> Result<String, Box<dyn std::error::Error>> {
     use std::path::Path;
 
-    let keepalive = ResolvedLaunch {
-        command: vec!["/run/smolvm/init".to_string(), "container-init".to_string()],
-        env: base_launch.env.clone(),
-        workdir: base_launch.workdir.clone(),
-        user: base_launch.user.clone(),
-    };
-
     let rootfs_path = Path::new(rootfs);
     let bundle_path = rootfs_path
         .parent()
@@ -5760,7 +6483,7 @@ fn ensure_main_container(
     let container_id = write_oci_bundle(
         rootfs_path,
         &bundle_path,
-        &keepalive,
+        base_launch,
         mounts,
         false,
         unprivileged,
@@ -5775,6 +6498,7 @@ fn ensure_main_container(
         )
         .into());
     }
+    crun::remove_create_log(&container_id);
     // Mount remote volumes in the window between create and start: the
     // container's namespaces exist but its first instruction has not run, so
     // anything exec'd into it afterwards is guaranteed to see the bucket. This
@@ -5818,6 +6542,8 @@ fn ensure_main_container(
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn spawn_interactive_command(
+    image: &str,
+    workload_user: Option<&str>,
     rootfs: &str,
     launch: &ResolvedLaunch,
     mounts: &[(String, String, bool)],
@@ -5825,7 +6551,7 @@ fn spawn_interactive_command(
     persistent_overlay_id: Option<&str>,
     unprivileged: bool,
     s3_volumes: &[smolvm_protocol::S3Volume],
-) -> Result<(Child, Option<pty::PtyMaster>), Box<dyn std::error::Error>> {
+) -> Result<InteractiveExec, Box<dyn std::error::Error>> {
     use std::path::Path;
 
     if launch.command.is_empty() {
@@ -5843,7 +6569,10 @@ fn spawn_interactive_command(
         command: launch.command.clone(),
         env: exec_env,
         workdir: launch.workdir.clone(),
-        user: oci::resolve_exec_user_spec(Path::new(rootfs), launch.user.as_deref())?,
+        user: Some(oci::resolve_exec_user_spec(
+            Path::new(rootfs),
+            launch.user.as_deref(),
+        )?),
     };
     let launch = &launch_owned;
 
@@ -5867,7 +6596,7 @@ fn spawn_interactive_command(
             Some(overlay_id),
             mounts,
             unprivileged,
-            launch,
+            &keepalive_launch(image, launch, workload_user),
             s3_volumes,
         ) {
             Ok(cid) => return spawn_exec_in_container(&cid, launch, tty, unprivileged),
@@ -5889,7 +6618,14 @@ fn spawn_interactive_command(
     // workload's first instruction would race the mount. Establish the
     // container in two steps and exec the command into it instead.
     if !s3_volumes.is_empty() {
-        let cid = ensure_main_container(rootfs, None, mounts, unprivileged, launch, s3_volumes)?;
+        let cid = ensure_main_container(
+            rootfs,
+            None,
+            mounts,
+            unprivileged,
+            &keepalive_launch(image, launch, workload_user),
+            s3_volumes,
+        )?;
         return spawn_exec_in_container(&cid, launch, tty, unprivileged);
     }
 
@@ -5938,7 +6674,8 @@ fn spawn_interactive_command(
 
     // The single-container `Run` path keeps cgroups disabled (its VM is the
     // limit); per-container cgroups are a pod-only concern.
-    spawn_crun_run(&bundle_path, &container_id, tty, false)
+    let (child, pty) = spawn_crun_run(&bundle_path, &container_id, tty, false)?;
+    Ok((child, pty, None))
 }
 
 /// Launch a container with `crun run` and hand back the child plus the PTY
@@ -6045,6 +6782,8 @@ fn spawn_crun_run(
 /// Non-Linux stub for spawn_interactive_command.
 #[cfg(not(target_os = "linux"))]
 fn spawn_interactive_command(
+    _image: &str,
+    _workload_user: Option<&str>,
     rootfs: &str,
     launch: &ResolvedLaunch,
     mounts: &[(String, String, bool)],
@@ -6052,7 +6791,7 @@ fn spawn_interactive_command(
     _persistent_overlay_id: Option<&str>,
     unprivileged: bool,
     _s3_volumes: &[smolvm_protocol::S3Volume],
-) -> Result<(Child, Option<()>), Box<dyn std::error::Error>> {
+) -> Result<InteractiveExec, Box<dyn std::error::Error>> {
     use std::path::Path;
 
     let command: &[String] = &launch.command;
@@ -6103,7 +6842,7 @@ fn spawn_interactive_command(
         .capture_output()
         .spawn()?;
 
-    Ok((child, None))
+    Ok((child, None, None))
 }
 
 /// Run the interactive I/O loop using poll() for efficient I/O multiplexing.
@@ -6114,8 +6853,21 @@ fn spawn_interactive_command(
 /// The client went away: kill the command and everything it started. For an
 /// image container the command is a grandchild (under `crun exec`), so killing
 /// only the direct child would leave it running.
-fn kill_child_on_disconnect(child: &mut Child) -> i32 {
+fn terminate_interactive_child(
+    child: &mut Child,
+    control: Option<&interactive_control::Registration>,
+) {
+    if let Some(control) = control {
+        control.terminate();
+    }
     process::kill_child_tree(child);
+}
+
+fn kill_child_on_disconnect(
+    child: &mut Child,
+    control: Option<&interactive_control::Registration>,
+) -> i32 {
+    terminate_interactive_child(child, control);
     124
 }
 
@@ -6153,8 +6905,7 @@ impl InteractiveFrame {
                     self.body.resize(len, 0);
                     continue;
                 }
-                let request = serde_json::from_slice(&self.body)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                let request = smolvm_protocol::binary_stream::decode_request(&self.body)?.body;
                 *self = Self::default();
                 return Ok(Some(request));
             }
@@ -6187,10 +6938,53 @@ impl InteractiveFrame {
     }
 }
 
+// A half-close cancels interactive execution while leaving the response
+// channel open for Exited. Linux requires POLLRDHUP to observe it while
+// backpressure temporarily disables POLLIN.
+#[cfg(target_os = "linux")]
+const INTERACTIVE_READ_HANGUP: libc::c_short = libc::POLLRDHUP;
+#[cfg(not(target_os = "linux"))]
+const INTERACTIVE_READ_HANGUP: libc::c_short = 0;
+
 fn run_interactive_loop(
-    stream: &mut impl ReadWrite,
+    stream: &mut WireStream<impl ReadWrite>,
     child: &mut Child,
     timeout_ms: Option<u64>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    run_interactive_loop_controlled(stream, child, timeout_ms, None)
+}
+
+fn run_interactive_loop_controlled(
+    stream: &mut WireStream<impl ReadWrite>,
+    child: &mut Child,
+    timeout_ms: Option<u64>,
+    control: Option<&interactive_control::Registration>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let mut child_stdout = child.stdout.take();
+    let mut child_stderr = child.stderr.take();
+    let result = run_interactive_loop_io(
+        stream,
+        child,
+        timeout_ms,
+        &mut child_stdout,
+        &mut child_stderr,
+        control,
+    );
+    // A pipe still open after the session is held by a process the command
+    // left running in the background: keep it drained, so that process is not
+    // killed by SIGPIPE the next time it writes.
+    process::drain_in_background(child_stdout);
+    process::drain_in_background(child_stderr);
+    result
+}
+
+fn run_interactive_loop_io(
+    stream: &mut WireStream<impl ReadWrite>,
+    child: &mut Child,
+    timeout_ms: Option<u64>,
+    child_stdout: &mut Option<std::process::ChildStdout>,
+    child_stderr: &mut Option<std::process::ChildStderr>,
+    control: Option<&interactive_control::Registration>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     use std::io::Read as _;
     use std::time::{Duration, Instant};
@@ -6198,9 +6992,6 @@ fn run_interactive_loop(
     let start = Instant::now();
     let deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
 
-    // Get handles to child's stdio
-    let mut child_stdout = child.stdout.take();
-    let mut child_stderr = child.stderr.take();
     let mut child_stdin = child.stdin.take();
 
     // Never block the I/O loop writing into a child that may itself be
@@ -6215,12 +7006,12 @@ fn run_interactive_loop(
     let mut input_frame = InteractiveFrame::default();
 
     // Set non-blocking mode on stdout/stderr
-    if let Some(ref stdout) = child_stdout {
+    if let Some(ref stdout) = *child_stdout {
         if !set_nonblocking(stdout.as_raw_fd()) {
             warn!("failed to set stdout to non-blocking mode");
         }
     }
-    if let Some(ref stderr) = child_stderr {
+    if let Some(ref stderr) = *child_stderr {
         if !set_nonblocking(stderr.as_raw_fd()) {
             warn!("failed to set stderr to non-blocking mode");
         }
@@ -6238,8 +7029,8 @@ fn run_interactive_loop(
             // Drain any remaining output
             drain_remaining_output(
                 stream,
-                &mut child_stdout,
-                &mut child_stderr,
+                child_stdout,
+                child_stderr,
                 &mut stdout_buf,
                 &mut stderr_buf,
             )?;
@@ -6252,7 +7043,7 @@ fn run_interactive_loop(
                 warn!("interactive command timed out, killing process");
                 // The whole tree: in an image container the command is a
                 // grandchild. Also reaps the child, avoiding a zombie.
-                process::kill_child_tree(child);
+                terminate_interactive_child(child, control);
                 send_response(
                     stream,
                     &AgentResponse::Stderr {
@@ -6263,17 +7054,7 @@ fn run_interactive_loop(
             }
         }
 
-        // Calculate poll timeout: either remaining time until deadline, or 100ms default
-        let poll_timeout_ms = match deadline {
-            Some(dl) => {
-                let remaining = dl.saturating_duration_since(Instant::now());
-                // Cap at 100ms to periodically check child exit status
-                remaining
-                    .as_millis()
-                    .min(INTERACTIVE_POLL_TIMEOUT_MS as u128) as i32
-            }
-            None => INTERACTIVE_POLL_TIMEOUT_MS,
-        };
+        let poll_timeout_ms = exit_signal.poll_timeout_ms(deadline);
 
         // Build poll fds array for stdout, stderr, and vsock stream
         let stdout_fd = child_stdout.as_ref().map(|s| s.as_raw_fd()).unwrap_or(-1);
@@ -6295,11 +7076,12 @@ fn run_interactive_loop(
                 fd: stream_fd,
                 // Finish writing a pending frame before reading another one.
                 // This keeps guest memory bounded to a single stdin frame.
-                events: if pending_stdin.is_empty() {
-                    libc::POLLIN
-                } else {
-                    0
-                },
+                events: INTERACTIVE_READ_HANGUP
+                    | if pending_stdin.is_empty() {
+                        libc::POLLIN
+                    } else {
+                        0
+                    },
                 revents: 0,
             },
             libc::pollfd {
@@ -6333,11 +7115,12 @@ fn run_interactive_loop(
         // stdin frame waits for the child pipe. Without this check a client
         // disconnect can leave a child that never reads stdin running until
         // its timeout (or forever if there is no timeout).
-        if !pending_stdin.is_empty()
-            && poll_fds[2].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        if poll_fds[2].revents & INTERACTIVE_READ_HANGUP != 0
+            || (!pending_stdin.is_empty()
+                && poll_fds[2].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
         {
-            debug!("host disconnected with pending stdin");
-            return Ok(kill_child_on_disconnect(child));
+            debug!("host disconnected during interactive execution");
+            return Ok(kill_child_on_disconnect(child, control));
         }
 
         // Read available stdout. If send_response fails (host disconnected),
@@ -6348,7 +7131,7 @@ fn run_interactive_loop(
         // exits.
         let mut stdout_closed = false;
         if poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            if let Some(ref mut stdout) = child_stdout {
+            if let Some(ref mut stdout) = *child_stdout {
                 loop {
                     match stdout.read(&mut stdout_buf) {
                         Ok(0) => {
@@ -6365,7 +7148,7 @@ fn run_interactive_loop(
                             .is_err()
                             {
                                 debug!("host disconnected while sending stdout");
-                                return Ok(kill_child_on_disconnect(child));
+                                return Ok(kill_child_on_disconnect(child, control));
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -6379,7 +7162,7 @@ fn run_interactive_loop(
             }
         }
         if stdout_closed {
-            child_stdout = None;
+            *child_stdout = None;
         }
 
         // Read available stderr. Same disconnection handling as stdout.
@@ -6389,7 +7172,7 @@ fn run_interactive_loop(
         // exits.
         let mut stderr_closed = false;
         if poll_fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            if let Some(ref mut stderr) = child_stderr {
+            if let Some(ref mut stderr) = *child_stderr {
                 loop {
                     match stderr.read(&mut stderr_buf) {
                         Ok(0) => {
@@ -6406,7 +7189,7 @@ fn run_interactive_loop(
                             .is_err()
                             {
                                 debug!("host disconnected while sending stderr");
-                                return Ok(kill_child_on_disconnect(child));
+                                return Ok(kill_child_on_disconnect(child, control));
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -6420,7 +7203,7 @@ fn run_interactive_loop(
             }
         }
         if stderr_closed {
-            child_stderr = None;
+            *child_stderr = None;
         }
 
         // Read only bytes currently available; a partial frame must leave the
@@ -6431,12 +7214,12 @@ fn run_interactive_loop(
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                     // Keep the existing protocol-error behavior while also
                     // reaping the workload before returning the error.
-                    process::kill_child_tree(child);
+                    terminate_interactive_child(child, control);
                     return Err(error.into());
                 }
                 Err(error) => {
                     debug!(%error, "host disconnected during interactive exec");
-                    return Ok(kill_child_on_disconnect(child));
+                    return Ok(kill_child_on_disconnect(child, control));
                 }
             };
             match request {
@@ -6494,10 +7277,21 @@ fn run_interactive_loop(
 /// (PTY merges stdout and stderr) and supports terminal resize.
 #[cfg(unix)]
 fn run_interactive_loop_pty(
-    stream: &mut impl ReadWrite,
+    stream: &mut WireStream<impl ReadWrite>,
     child: &mut Child,
     pty_master: pty::PtyMaster,
     timeout_ms: Option<u64>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    run_interactive_loop_pty_controlled(stream, child, pty_master, timeout_ms, None)
+}
+
+#[cfg(unix)]
+fn run_interactive_loop_pty_controlled(
+    stream: &mut WireStream<impl ReadWrite>,
+    child: &mut Child,
+    pty_master: pty::PtyMaster,
+    timeout_ms: Option<u64>,
+    control: Option<&interactive_control::Registration>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     use std::time::{Duration, Instant};
 
@@ -6550,7 +7344,7 @@ fn run_interactive_loop_pty(
         if let (Some(deadline), Some(timeout_ms)) = (deadline, timeout_ms) {
             if Instant::now() >= deadline {
                 warn!("interactive PTY command timed out, killing process");
-                process::kill_child_tree(child);
+                terminate_interactive_child(child, control);
                 send_response(
                     stream,
                     &AgentResponse::Stdout {
@@ -6562,15 +7356,7 @@ fn run_interactive_loop_pty(
         }
 
         // Poll the PTY master fd for readable data.
-        let poll_timeout_ms = match deadline {
-            Some(dl) => {
-                let remaining = dl.saturating_duration_since(Instant::now());
-                remaining
-                    .as_millis()
-                    .min(INTERACTIVE_POLL_TIMEOUT_MS as u128) as i32
-            }
-            None => INTERACTIVE_POLL_TIMEOUT_MS,
-        };
+        let poll_timeout_ms = exit_signal.poll_timeout_ms(deadline);
 
         // Poll PTY master, vsock stream, and child exit signal.
         let stream_fd = stream.as_raw_fd();
@@ -6590,11 +7376,12 @@ fn run_interactive_loop_pty(
                 fd: stream_fd,
                 // Finish writing a pending frame before reading another one.
                 // This keeps guest memory bounded to a single stdin frame.
-                events: if pending_stdin.is_empty() {
-                    libc::POLLIN
-                } else {
-                    0
-                },
+                events: INTERACTIVE_READ_HANGUP
+                    | if pending_stdin.is_empty() {
+                        libc::POLLIN
+                    } else {
+                        0
+                    },
                 revents: 0,
             },
             libc::pollfd {
@@ -6617,11 +7404,12 @@ fn run_interactive_loop_pty(
         // POLLHUP/POLLERR are reported even when POLLIN is disabled while a
         // stdin frame waits for the PTY buffer. Without this check a client
         // disconnect can leave a child running until its timeout.
-        if !pending_stdin.is_empty()
-            && poll_fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        if poll_fds[1].revents & INTERACTIVE_READ_HANGUP != 0
+            || (!pending_stdin.is_empty()
+                && poll_fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
         {
-            debug!("host disconnected with pending PTY stdin");
-            return Ok(kill_child_on_disconnect(child));
+            debug!("host disconnected during interactive execution");
+            return Ok(kill_child_on_disconnect(child, control));
         }
 
         // Read available data from PTY master. If send_response fails
@@ -6641,7 +7429,7 @@ fn run_interactive_loop_pty(
                         .is_err()
                         {
                             debug!("host disconnected while sending PTY stdout");
-                            return Ok(kill_child_on_disconnect(child));
+                            return Ok(kill_child_on_disconnect(child, control));
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -6674,36 +7462,21 @@ fn run_interactive_loop_pty(
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                     // Keep the existing protocol-error behavior while also
                     // reaping the workload before returning the error.
-                    process::kill_child_tree(child);
+                    terminate_interactive_child(child, control);
                     return Err(error.into());
                 }
                 Err(error) => {
                     debug!(%error, "host disconnected during PTY interactive exec");
-                    return Ok(kill_child_on_disconnect(child));
+                    return Ok(kill_child_on_disconnect(child, control));
                 }
             };
 
             match request {
                 Some(AgentRequest::Stdin { data }) => {
                     if data.is_empty() {
-                        // Host stdin reached EOF. A PTY cannot have one
-                        // direction closed, so signal end-of-input to the
-                        // child by writing the EOF control character (VEOF,
-                        // Ctrl-D / 0x04). In canonical mode VEOF makes the
-                        // pending line available to the child's read()
-                        // immediately; a read() that finds an empty line
-                        // buffer returns 0, which is the EOF the child waits
-                        // for. Without it a stdin-reading child (cat, sh,
-                        // read) never terminates and the exec session hangs.
-                        //
-                        // Send it twice: if the host's final stdin chunk was
-                        // not newline-terminated, the first VEOF only flushes
-                        // that partial line (delivered as data, not EOF), so a
-                        // second VEOF — now at an empty line buffer — is what
-                        // produces the zero-length read. When the buffer is
-                        // already empty the first VEOF yields EOF and the
-                        // second is harmlessly consumed after the child exits.
-                        pending_stdin = vec![0x04, 0x04];
+                        // Honor the current VEOF (including application changes).
+                        // Raw or disabled-EOF terminals have no half-close byte.
+                        pending_stdin = pty_master.eof_input()?;
                         stdin_offset = 0;
                     } else {
                         pending_stdin = data;
@@ -6746,7 +7519,7 @@ fn run_interactive_loop_pty(
 
 /// Drain any remaining output from stdout/stderr after child exits.
 fn drain_remaining_output(
-    stream: &mut impl Write,
+    stream: &mut WireStream<impl Write>,
     child_stdout: &mut Option<std::process::ChildStdout>,
     child_stderr: &mut Option<std::process::ChildStderr>,
     stdout_buf: &mut [u8],
@@ -7073,12 +7846,15 @@ fn handle_run_background(
     env: &[(String, String)],
     workdir: Option<&str>,
     user: Option<&str>,
+    workload_user: Option<&str>,
     mounts: &[(String, String, bool)],
     persistent_overlay_id: Option<&str>,
     unprivileged: bool,
     s3_volumes: &[smolvm_protocol::S3Volume],
 ) -> AgentResponse {
     info!(image = %image, command = ?command, mounts = ?mounts, "running command in background");
+    let workload_user = machine_workload_user(persistent_overlay_id, workload_user);
+    let workload_user = workload_user.as_deref();
 
     let Some(overlay_id) = persistent_overlay_id else {
         return AgentResponse::error(
@@ -7106,6 +7882,7 @@ fn handle_run_background(
             env,
             workdir,
             user,
+            workload_user,
             mounts,
             unprivileged,
             s3_volumes,
@@ -7159,6 +7936,7 @@ fn run_background_in_keepalive(
     env: &[(String, String)],
     workdir: Option<&str>,
     user: Option<&str>,
+    workload_user: Option<&str>,
     mounts: &[(String, String, bool)],
     unprivileged: bool,
     s3_volumes: &[smolvm_protocol::S3Volume],
@@ -7184,7 +7962,7 @@ fn run_background_in_keepalive(
                 Some(overlay_id),
                 mounts,
                 unprivileged,
-                &launch,
+                &keepalive_launch(image, &launch, workload_user),
                 s3_volumes,
             )?;
             (cid, std::path::PathBuf::from(&prepared.rootfs_path))
@@ -7194,21 +7972,18 @@ fn run_background_in_keepalive(
     // `crun exec --user` needs a numeric uid[:gid]; resolve any username
     // against the container's /etc/passwd, same as the foreground path.
     oci::apply_process_env(&rootfs, launch.user.as_deref(), &mut launch.env);
-    launch.user = oci::resolve_exec_user_spec(&rootfs, launch.user.as_deref())
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    launch.user = Some(
+        oci::resolve_exec_user_spec(&rootfs, launch.user.as_deref())
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+    );
 
     // Capture the detached process's PID via a pid-file so the response
     // honors the run-background contract (the host client parses a PID from
     // stdout). Unique per launch to avoid collisions between concurrent
-    // background execs on the same machine.
-    let pid_file = std::path::PathBuf::from(format!(
-        "/tmp/smolvm-bg-{}-{}.pid",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    // background execs on the same machine, and removed on every return path.
+    // On the run directory's tmpfs: after the persistent-rootfs pivot the
+    // agent's /tmp is on the overlay disk.
+    let pid_file = crun::ExecPidFile::new()?;
     let pid = if !unprivileged {
         if let Some(mut command) = restored_container_exec_command(&cid, &launch)? {
             let child = command
@@ -7218,12 +7993,11 @@ fn run_background_in_keepalive(
                 .spawn()?;
             child.id()
         } else {
-            run_crun_background_exec(&cid, &launch, &pid_file)?
+            run_crun_background_exec(&cid, &launch, pid_file.path())?
         }
     } else {
-        run_crun_background_exec(&cid, &launch, &pid_file)?
+        run_crun_background_exec(&cid, &launch, pid_file.path())?
     };
-    let _ = std::fs::remove_file(&pid_file);
 
     Ok(AgentResponse::Completed {
         exit_code: 0,
@@ -7253,9 +8027,7 @@ fn run_crun_background_exec(
         .user(launch.user.as_deref()),
     };
     let status = command.stdin_null().discard_output().status()?;
-    if let Some(pf) = &process_file {
-        let _ = std::fs::remove_file(pf);
-    }
+    drop(process_file);
     if !status.success() {
         return Err(format!(
             "crun exec --detach failed (exit {})",
@@ -7277,6 +8049,14 @@ fn run_crun_background_exec(
 /// under MAX_FRAME_SIZE for base64 of the byte fields (~4/3) plus the JSON envelope.
 fn oversized_output_error(stdout: &[u8], stderr: &[u8]) -> Option<AgentResponse> {
     const BUDGET: usize = 20 * 1024 * 1024; // ~20 MiB raw → ~27 MiB base64, under the 32 MiB frame
+
+    // A stream past the per-stream cap was cut short: its reader stopped, so the
+    // child likely took a SIGPIPE and this output is only part of what it wrote.
+    if stdout.len() > crate::process::MAX_EXEC_OUTPUT
+        || stderr.len() > crate::process::MAX_EXEC_OUTPUT
+    {
+        return Some(truncated_output_error());
+    }
     let total = stdout.len() + stderr.len();
     if total > BUDGET {
         return Some(AgentResponse::error(
@@ -7289,6 +8069,19 @@ fn oversized_output_error(stdout: &[u8], stderr: &[u8]) -> Option<AgentResponse>
         ));
     }
     None
+}
+
+/// The error for output cut short at `process::MAX_EXEC_OUTPUT`.
+fn truncated_output_error() -> AgentResponse {
+    AgentResponse::error(
+        format!(
+            "command output exceeded {} bytes and was truncated. \
+             Write large output to a file in the machine and copy it out \
+             (`smolvm machine cp`), or stream it with `smolvm machine exec --stream`.",
+            crate::process::MAX_EXEC_OUTPUT
+        ),
+        error_codes::EXEC_FAILED,
+    )
 }
 
 /// Swap a `Completed` response whose captured output would overflow the wire
@@ -7345,6 +8138,7 @@ fn run_in_keepalive_container(
     env: &[(String, String)],
     workdir: Option<&str>,
     user: Option<&str>,
+    workload_user: Option<&str>,
     mounts: &[(String, String, bool)],
     unprivileged: bool,
     timeout_ms: Option<u64>,
@@ -7385,7 +8179,7 @@ fn run_in_keepalive_container(
                 overlay_id,
                 mounts,
                 unprivileged,
-                &launch,
+                &keepalive_launch(image, &launch, workload_user),
                 s3_volumes,
             )?;
             (
@@ -7404,8 +8198,10 @@ fn run_in_keepalive_container(
     // request user) is rejected with "invalid USERSPEC specified". Resolve it
     // against the container's /etc/passwd, matching the `crun run` path (#632).
     oci::apply_process_env(&rootfs, launch.user.as_deref(), &mut launch.env);
-    launch.user = oci::resolve_exec_user_spec(&rootfs, launch.user.as_deref())
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    launch.user = Some(
+        oci::resolve_exec_user_spec(&rootfs, launch.user.as_deref())
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+    );
 
     // Spawn the exec, wire stdin, then wait with the SAME timeout + client
     // liveness contract every other exec path uses. The keep-alive path
@@ -7413,7 +8209,9 @@ fn run_in_keepalive_container(
     // silently ignored `timeout_ms` — an `exec --timeout N` against an image
     // machine ran to completion regardless (found by QA 2026-07-19).
     let exec_pid_file = crun::ExecPidFile::new()?;
-    let (mut child, namespace_exec) = if !unprivileged {
+    // `_process_file` lives until the wait below has seen crun exit, then
+    // removes the exec's process file (when it has one).
+    let (mut child, _process_file, namespace_exec) = if !unprivileged {
         if let Some(mut command) = restored_container_exec_command(&cid, &launch)? {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             if stdin_data.is_some() {
@@ -7421,18 +8219,16 @@ fn run_in_keepalive_container(
             } else {
                 command.stdin(Stdio::null());
             }
-            (command.spawn()?, true)
+            (command.spawn()?, None, true)
         } else {
-            (
-                spawn_crun_foreground_exec(&cid, &launch, &exec_pid_file, stdin_data)?,
-                false,
-            )
+            let (child, process_file) =
+                spawn_crun_foreground_exec(&cid, &launch, &exec_pid_file, stdin_data)?;
+            (child, process_file, false)
         }
     } else {
-        (
-            spawn_crun_foreground_exec(&cid, &launch, &exec_pid_file, stdin_data)?,
-            false,
-        )
+        let (child, process_file) =
+            spawn_crun_foreground_exec(&cid, &launch, &exec_pid_file, stdin_data)?;
+        (child, process_file, false)
     };
     if namespace_exec {
         std::fs::write(exec_pid_file.path(), child.id().to_string())?;
@@ -7489,11 +8285,13 @@ fn spawn_crun_foreground_exec(
     launch: &ResolvedLaunch,
     exec_pid_file: &crun::ExecPidFile,
     stdin_data: Option<&str>,
-) -> Result<Child, Box<dyn std::error::Error>> {
+) -> Result<(Child, Option<ExecProcessFile>), Box<dyn std::error::Error>> {
     // A user with supplementary groups runs from a process file (crun's --user is
-    // uid:gid only); crun reads it at start and the next write sweeps it.
-    let mut builder = match exec_process_file_for(container_id, launch, false)? {
-        Some(pf) => crun::CrunCommand::exec_with_process(container_id, &pf),
+    // uid:gid only). crun reads it at start; the caller keeps the returned guard
+    // until the child exits, which removes it.
+    let process_file = exec_process_file_for(container_id, launch, false)?;
+    let mut builder = match &process_file {
+        Some(pf) => crun::CrunCommand::exec_with_process(container_id, pf),
         None => crun::CrunCommand::exec(
             container_id,
             &launch.env,
@@ -7510,7 +8308,7 @@ fn spawn_crun_foreground_exec(
     } else {
         builder.stdin_null()
     };
-    Ok(builder.spawn()?)
+    Ok((builder.spawn()?, process_file))
 }
 
 // Mirrors `storage::run_command`'s workload parameter list one-for-one; both
@@ -7522,6 +8320,7 @@ fn handle_run(
     env: &[(String, String)],
     workdir: Option<&str>,
     user: Option<&str>,
+    workload_user: Option<&str>,
     mounts: &[(String, String, bool)],
     timeout_ms: Option<u64>,
     persistent_overlay_id: Option<&str>,
@@ -7531,6 +8330,8 @@ fn handle_run(
     s3_volumes: &[smolvm_protocol::S3Volume],
 ) -> AgentResponse {
     info!(image = %image, command = ?command, mounts = ?mounts, timeout_ms = ?timeout_ms, persistent = persistent_overlay_id.is_some(), stdin = stdin_data.is_some(), "running command");
+    let workload_user = machine_workload_user(persistent_overlay_id, workload_user);
+    let workload_user = workload_user.as_deref();
 
     // Host-injected boot mounts (including the implicit CUDA ring) must be
     // present in ordinary non-interactive containers too. Interactive and
@@ -7581,6 +8382,7 @@ fn handle_run(
                 env,
                 workdir,
                 user,
+                workload_user,
                 mounts,
                 unprivileged,
                 timeout_ms,
@@ -7612,6 +8414,7 @@ fn handle_run(
         env,
         workdir,
         user,
+        workload_user,
         mounts,
         timeout_ms,
         persistent_overlay_id,
@@ -7630,7 +8433,7 @@ fn handle_run(
 
 /// Handle image pull request with progress streaming.
 fn handle_streaming_pull<S: Read + Write>(
-    stream: &mut S,
+    stream: &mut WireStream<S>,
     image: &str,
     cache_as: Option<&str>,
     oci_platform: Option<&str>,
@@ -7673,7 +8476,7 @@ const PULL_PROGRESS_HEARTBEAT: std::time::Duration = std::time::Duration::from_s
 /// host's frame timeout, so while the pull is quiet this thread (the stream's
 /// only writer) repeats the latest update every `heartbeat`.
 fn pull_with_heartbeat<S: Write, T: Send>(
-    stream: &mut S,
+    stream: &mut WireStream<S>,
     heartbeat: std::time::Duration,
     pull: impl FnOnce(&mut dyn FnMut(usize, usize, &str)) -> T + Send,
 ) -> Result<T, Box<dyn std::error::Error>> {
@@ -7772,7 +8575,8 @@ fn handle_prepare_file_access(image: &str, workload_id: &str) -> AgentResponse {
             vec!["/run/smolvm/init".to_string()], // Resolved only; never executed.
             Vec::new(),
             None,
-            None,
+            // The keep-alive is shared with the workload: map mounts for its user.
+            machine_workload_user(Some(workload_id), None),
             Vec::new(),
         )?;
         let prepared = storage::prepare_for_run_persistent(image, workload_id)?;
@@ -7827,7 +8631,7 @@ fn handle_flatten_layers(lowerdirs: &[String], output: &str) -> AgentResponse {
 /// image runs the helper out of space partway through. Streaming keeps the
 /// archive off the disk entirely, so only the source rootfs has to fit.
 fn handle_streaming_flatten_layers(
-    stream: &mut impl Write,
+    stream: &mut WireStream<impl Write>,
     lowerdirs: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     info!(
@@ -7924,7 +8728,7 @@ fn handle_format_storage() -> AgentResponse {
 /// chunks. No temp tar file is created — this allows exporting layers of any
 /// size without filling the storage disk.
 fn handle_streaming_export_layer(
-    stream: &mut impl Write,
+    stream: &mut WireStream<impl Write>,
     image_digest: &str,
     layer_index: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -8089,6 +8893,19 @@ fn handle_storage_status() -> AgentResponse {
 /// bytes. A field the running kernel does not publish stays zero rather than
 /// failing the request: `SwapTotal` is absent on a guest with no swap, and
 /// `MemAvailable` predates some very old kernels.
+/// Rebuild the credential trust bundles ([`credentials::refresh`]).
+fn refreshed_trust() -> AgentResponse {
+    match credentials::refresh() {
+        Ok(rebuilt) => AgentResponse::Ok {
+            data: Some(serde_json::json!({ "rebuilt": rebuilt })),
+        },
+        Err(e) => AgentResponse::error(
+            format!("rebuild credential trust: {e}"),
+            smolvm_protocol::error_codes::INTERNAL_ERROR,
+        ),
+    }
+}
+
 fn handle_memory_status() -> AgentResponse {
     AgentResponse::from_result(read_meminfo("/proc/meminfo"), error_codes::STATUS_FAILED)
 }
@@ -8131,6 +8948,85 @@ fn read_meminfo(path: &str) -> std::io::Result<smolvm_protocol::MemoryStatus> {
         status.available_bytes = status.free_bytes.saturating_add(status.cached_bytes);
     }
     Ok(status)
+}
+
+/// Report the guest's pressure stall information.
+///
+/// A kernel built without `CONFIG_PSI` has no `/proc/pressure`, and that is an
+/// error the caller should see rather than a status of zeros it would read as
+/// an idle machine.
+fn handle_pressure_status() -> AgentResponse {
+    AgentResponse::from_result(
+        read_pressure_dir("/proc/pressure"),
+        error_codes::STATUS_FAILED,
+    )
+}
+
+/// Read `cpu`, `memory` and `io` from a `/proc/pressure`-shaped directory.
+fn read_pressure_dir(dir: &str) -> std::io::Result<smolvm_protocol::PressureStatus> {
+    let read = |resource: &str| -> std::io::Result<smolvm_protocol::PressureStall> {
+        let text = std::fs::read_to_string(format!("{dir}/{resource}"))?;
+        parse_pressure(&text).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{dir}/{resource} is not in the pressure stall format"),
+            )
+        })
+    };
+    Ok(smolvm_protocol::PressureStatus {
+        cpu: read("cpu")?,
+        memory: read("memory")?,
+        io: read("io")?,
+    })
+}
+
+/// Parse one pressure file:
+///
+/// ```text
+/// some avg10=0.00 avg60=0.00 avg300=0.00 total=1143507836
+/// full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+/// ```
+///
+/// The `some` line is required. `full` is absent for CPU on kernels before
+/// 5.13 and stays zero then.
+fn parse_pressure(text: &str) -> Option<smolvm_protocol::PressureStall> {
+    let mut stall = smolvm_protocol::PressureStall::default();
+    let mut saw_some = false;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let kind = fields.next()?;
+        let mut avg10 = 0.0;
+        let mut avg60 = 0.0;
+        let mut avg300 = 0.0;
+        let mut total = 0;
+        for field in fields {
+            let (key, value) = field.split_once('=')?;
+            match key {
+                "avg10" => avg10 = value.parse().ok()?,
+                "avg60" => avg60 = value.parse().ok()?,
+                "avg300" => avg300 = value.parse().ok()?,
+                "total" => total = value.parse().ok()?,
+                _ => {}
+            }
+        }
+        match kind {
+            "some" => {
+                saw_some = true;
+                stall.some_avg10 = avg10;
+                stall.some_avg60 = avg60;
+                stall.some_avg300 = avg300;
+                stall.some_total_us = total;
+            }
+            "full" => {
+                stall.full_avg10 = avg10;
+                stall.full_avg60 = avg60;
+                stall.full_avg300 = avg300;
+                stall.full_total_us = total;
+            }
+            _ => return None,
+        }
+    }
+    saw_some.then_some(stall)
 }
 
 // ============================================================================
@@ -8245,6 +9141,60 @@ fn handle_vm_exec_background(
     }
 }
 
+/// Read `pipe` on its own thread, sending chunks as they arrive. Forwards ONE
+/// byte past the cap so the handler can tell "exactly at cap" from "overflowed"
+/// and return a clear error instead of a silently truncated result, then stops
+/// reading (the child takes a SIGPIPE). Bytes, not strings, so binary output
+/// (image bytes, tarballs, any non-UTF-8 data) is preserved through the protocol.
+///
+/// Once the handler has replied, the pipe is still read to EOF and discarded: a
+/// process the command left running in the background that writes to it later
+/// is not killed by SIGPIPE.
+fn spawn_exec_output_reader<R: Read + Send + 'static>(
+    name: &str,
+    mut pipe: R,
+) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let mut left = crate::process::MAX_EXEC_OUTPUT + 1;
+            let mut attached = true;
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(_) if !attached => {}
+                    Ok(n) => {
+                        let keep = n.min(left);
+                        left -= keep;
+                        if tx.send(chunk[..keep].to_vec()).is_err() {
+                            attached = false; // the handler already replied
+                        } else if left == 0 {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok()?;
+    Some(rx)
+}
+
+/// Collect a reader's chunks until EOF or `deadline`.
+fn collect_exec_output(
+    rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    deadline: std::time::Instant,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(rx) = rx {
+        process::drain_until_closed(&rx, &mut buf, deadline);
+    }
+    buf
+}
+
 fn handle_vm_exec(
     command: &[String],
     env: &[(String, String)],
@@ -8318,31 +9268,17 @@ fn handle_vm_exec(
     // long-term fix (streaming exec).
     const MAX_OUTPUT: usize = crate::process::MAX_EXEC_OUTPUT;
 
-    // Use read_to_end (not read_to_string) so binary output (image bytes,
-    // tarballs, any non-UTF-8 data) is preserved through the protocol.
-    // The protocol serializes Vec<u8> as base64 JSON string.
-    let stdout_handle = child.stdout.take().map(|out| {
-        std::thread::Builder::new()
-            .name("exec-stdout".into())
-            .spawn(move || {
-                // Read ONE byte past the cap so the handler can tell "exactly at
-                // cap" from "overflowed" and return a clear error instead of a
-                // silently truncated result (+ a SIGPIPE exit on the child).
-                let mut buf = Vec::new();
-                let _ = out.take(MAX_OUTPUT as u64 + 1).read_to_end(&mut buf);
-                buf
-            })
-    });
-
-    let stderr_handle = child.stderr.take().map(|err| {
-        std::thread::Builder::new()
-            .name("exec-stderr".into())
-            .spawn(move || {
-                let mut buf = Vec::new();
-                let _ = err.take(MAX_OUTPUT as u64 + 1).read_to_end(&mut buf);
-                buf
-            })
-    });
+    // Readers send chunks as they arrive instead of one buffer at EOF, so a
+    // timed-out or disconnected exec can reply with what it has: a child that
+    // left the process group (setsid) keeps the pipes open after killpg.
+    let stdout_rx = child
+        .stdout
+        .take()
+        .and_then(|out| spawn_exec_output_reader("exec-stdout", out));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .and_then(|err| spawn_exec_output_reader("exec-stderr", err));
 
     // Write stdin on a separate thread after stdout/stderr drains are live.
     // This keeps the timeout/disconnect loop below active even when the child
@@ -8367,6 +9303,7 @@ fn handle_vm_exec(
     let exit_signal = process::ExitSignal::open(&child);
 
     let mut timed_out_ms = None;
+    let mut killed = false;
     let exit_code = loop {
         match child.try_wait() {
             Ok(Some(status)) => break process::exit_code_from_status(&status),
@@ -8380,28 +9317,21 @@ fn handle_vm_exec(
                             pid = child.id(),
                             "client disconnected during VM exec, killing child group"
                         );
-                        // Kill the entire process group — `sh -c 'sleep 30'`
-                        // creates child processes that inherit the stdout pipe.
-                        // Killing just `sh` leaves `sleep` holding the pipe,
-                        // blocking the reader threads' EOF. killpg hits them all.
-                        #[cfg(target_os = "linux")]
-                        unsafe {
-                            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-                        }
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        // Kill the whole command: its group, its descendants
+                        // (one that called setsid left the group) and any
+                        // process still writing to its output (one that was
+                        // re-parented). `sh -c 'sleep 30'` leaves `sleep`
+                        // holding the stdout pipe if only `sh` dies.
+                        process::kill_child_group_tree(&mut child);
+                        killed = true;
                         break 129; // SIGHUP convention: killed by disconnect
                     }
                 }
                 if let Some(deadline) = deadline {
                     if std::time::Instant::now() >= deadline {
-                        warn!("VM exec command timed out, killing process group");
-                        #[cfg(target_os = "linux")]
-                        unsafe {
-                            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-                        }
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        warn!("VM exec command timed out, killing it");
+                        process::kill_child_group_tree(&mut child);
+                        killed = true;
                         timed_out_ms = timeout_ms;
                         break 124; // Standard timeout exit code
                     }
@@ -8422,16 +9352,18 @@ fn handle_vm_exec(
         }
     };
 
-    // Join reader threads — they return EOF because the child and all its
-    // descendants in the process group have been killed (pipes closed).
-    let stdout = stdout_handle
-        .and_then(|h| h.ok())
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let mut stderr = stderr_handle
-        .and_then(|h| h.ok())
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    // After a kill, every process that held the output is dead and the readers
+    // see EOF at once. After an exit, a process the command left running in the
+    // background can hold the output for as long as it lives: reply with what
+    // arrived in a bounded wait, as the image path does, and leave it running.
+    let output_deadline = std::time::Instant::now()
+        + if killed {
+            process::KILLED_OUTPUT_GRACE
+        } else {
+            process::READER_JOIN_TIMEOUT
+        };
+    let stdout = collect_exec_output(stdout_rx, output_deadline);
+    let mut stderr = collect_exec_output(stderr_rx, output_deadline);
 
     if let Some(Ok(handle)) = stdin_handle {
         if handle.is_finished() {
@@ -8450,13 +9382,7 @@ fn handle_vm_exec(
     // was truncated and the child likely took a SIGPIPE — return a clear error
     // instead of a silently-truncated success. Large output should stream.
     if stdout.len() > MAX_OUTPUT || stderr.len() > MAX_OUTPUT {
-        return AgentResponse::error(
-            format!(
-                "command output exceeded {MAX_OUTPUT} bytes and was truncated. \
-                 Use streaming exec (exec_stream / execStream) for large output."
-            ),
-            error_codes::EXEC_FAILED,
-        );
+        return truncated_output_error();
     }
     if let Some(timeout_ms) = timed_out_ms {
         stderr.extend_from_slice(format!("\ncommand timed out after {}ms", timeout_ms).as_bytes());
@@ -8470,10 +9396,10 @@ fn handle_vm_exec(
 
 /// Handle interactive VM-level exec with streaming I/O.
 fn handle_interactive_vm_exec(
-    stream: &mut impl ReadWrite,
+    stream: &mut WireStream<impl ReadWrite>,
     request: AgentRequest,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (command, env, workdir, timeout_ms, tty) = match request {
+    let (command, env, workdir, timeout_ms, tty, control, terminal) = match request {
         AgentRequest::VmExec {
             command,
             env,
@@ -8481,17 +9407,81 @@ fn handle_interactive_vm_exec(
             timeout_ms,
             tty,
             ..
-        } => (command, env, workdir, timeout_ms, tty),
+        } => (command, env, workdir, timeout_ms, tty, None, None),
+        AgentRequest::VmExecControlled { session } => {
+            if let Err(error) = session.validate_operation() {
+                send_response(
+                    stream,
+                    &AgentResponse::error(error, error_codes::INVALID_REQUEST),
+                )?;
+                return Ok(());
+            }
+            #[cfg(target_os = "linux")]
+            if matches!(session.target, Some(WorkloadTarget::Container { .. })) {
+                return controlled_exec::serve(stream, session);
+            }
+            if session.user.is_some()
+                || matches!(session.target, Some(WorkloadTarget::Container { .. }))
+            {
+                send_response(
+                    stream,
+                    &AgentResponse::error(
+                        "controlled target or user is unsupported on this guest",
+                        error_codes::INVALID_REQUEST,
+                    ),
+                )?;
+                return Ok(());
+            }
+            let registration = match interactive_control::Registration::reserve(&session.id) {
+                Ok(registration) => registration,
+                Err(error) => {
+                    send_response(
+                        stream,
+                        &AgentResponse::from_err(error, error_codes::INVALID_REQUEST),
+                    )?;
+                    return Ok(());
+                }
+            };
+            let command = match &session.builtin {
+                Some(builtin) => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        std::iter::once("/proc/self/exe".to_string())
+                            .chain(builtin_exec::command(builtin))
+                            .collect()
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = builtin;
+                        return Err("builtin operations require a Linux guest".into());
+                    }
+                }
+                None => session.command,
+            };
+            (
+                command,
+                session.env,
+                session.workdir,
+                session.timeout_ms,
+                session.terminal.is_some(),
+                Some(registration),
+                session.terminal,
+            )
+        }
         _ => {
             send_response(
                 stream,
-                &AgentResponse::error("expected VmExec request", error_codes::INVALID_REQUEST),
+                &AgentResponse::error("expected VM exec request", error_codes::INVALID_REQUEST),
             )?;
             return Ok(());
         }
     };
 
-    info!(command = ?command, tty = tty, "starting interactive VM exec");
+    info!(
+        tty,
+        controlled = control.is_some(),
+        "starting interactive VM exec"
+    );
 
     if command.is_empty() {
         send_response(
@@ -8501,42 +9491,68 @@ fn handle_interactive_vm_exec(
         return Ok(());
     }
 
-    // Spawn the command directly
-    let (mut child, pty_master) =
-        match spawn_direct_interactive_command(&command, &env, workdir.as_deref(), tty) {
-            Ok(result) => result,
-            Err(e) => {
-                send_response(
-                    stream,
-                    &AgentResponse::from_err(e, error_codes::SPAWN_FAILED),
-                )?;
-                return Ok(());
-            }
-        };
-
-    // Send Started response
-    send_response(stream, &AgentResponse::Started)?;
-
-    // Run the appropriate interactive I/O loop. Every Ok path inside the loops
-    // already reaps the child (try_wait auto-reaps on exit; timeout and host
-    // disconnect both kill+wait). The Err paths — a malformed/oversized inbound
-    // frame, a Stdin parse failure, a try_wait/drain error — do NOT, so reap
-    // here before propagating. The agent is PID 1 with no global waitpid(-1)
-    // reaper, so an unreaped interactive child would linger as a zombie holding
-    // its stdio/PTY fds. Mirrors the loop's own kill_child_on_disconnect.
-    let loop_result = match pty_master {
-        #[cfg(unix)]
-        Some(pty) => run_interactive_loop_pty(stream, &mut child, pty, timeout_ms),
-        _ => run_interactive_loop(stream, &mut child, timeout_ms),
+    let spawned = if control.is_some() {
+        spawn_direct_interactive_command_controlled(
+            &command,
+            &env,
+            workdir.as_deref(),
+            tty,
+            true,
+            terminal.as_ref(),
+        )
+    } else {
+        spawn_direct_interactive_command(&command, &env, workdir.as_deref(), tty)
     };
-    let exit_code = match loop_result {
-        Ok(code) => code,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
+    let (mut child, pty_master) = match spawned {
+        Ok(result) => result,
+        Err(error) => {
+            send_response(
+                stream,
+                &AgentResponse::from_err(error, error_codes::SPAWN_FAILED),
+            )?;
+            return Ok(());
         }
     };
+    if let Some(control) = &control {
+        #[cfg(unix)]
+        let terminal = pty_master.as_ref().map(|pty| pty.as_raw_fd());
+        #[cfg(not(unix))]
+        let terminal = None;
+        if let Err(error) = control.activate(&child, terminal) {
+            process::kill_child_tree(&mut child);
+            let _ = child.wait();
+            send_response(
+                stream,
+                &AgentResponse::from_err(error, error_codes::SPAWN_FAILED),
+            )?;
+            return Ok(());
+        }
+    }
+
+    // Started delivery is part of the owned session: a failed first write must
+    // reap the command just like a later data-stream failure.
+    let loop_result = (|| {
+        send_response(stream, &AgentResponse::Started)?;
+        match pty_master {
+            #[cfg(unix)]
+            Some(pty) => run_interactive_loop_pty(stream, &mut child, pty, timeout_ms),
+            _ => run_interactive_loop(stream, &mut child, timeout_ms),
+        }
+    })();
+    let exit_code = match loop_result {
+        Ok(code) => code,
+        Err(error) => {
+            // A loop may already have reaped the command before a final output
+            // write failed. Never use that released PID to scan descendants.
+            if matches!(child.try_wait(), Ok(None)) {
+                process::kill_child_tree(&mut child);
+            }
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    // Revoke before writing Exited, which may block on an unread connection.
+    drop(control);
 
     // Send Exited response
     send_response(
@@ -8561,7 +9577,19 @@ fn spawn_direct_interactive_command(
     workdir: Option<&str>,
     tty: bool,
 ) -> Result<(Child, Option<pty::PtyMaster>), Box<dyn std::error::Error>> {
-    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+    spawn_direct_interactive_command_controlled(command, env, workdir, tty, false, None)
+}
+
+#[cfg(unix)]
+fn spawn_direct_interactive_command_controlled(
+    command: &[String],
+    env: &[(String, String)],
+    workdir: Option<&str>,
+    tty: bool,
+    controlled: bool,
+    terminal: Option<&smolvm_protocol::interactive_control::Terminal>,
+) -> Result<(Child, Option<pty::PtyMaster>), Box<dyn std::error::Error>> {
+    use std::os::unix::io::AsRawFd as _;
     use std::os::unix::process::CommandExt;
 
     let mut cmd = Command::new(&command[0]);
@@ -8575,18 +9603,26 @@ fn spawn_direct_interactive_command(
     }
 
     if tty {
-        // Allocate a PTY pair with default 80x24 size (host will send Resize).
-        let (pty_master, slave_fd) = pty::open_pty(80, 24)?;
-        let slave_raw = slave_fd.as_raw_fd();
-
-        // Set up stdio from the slave fd. We dup because Stdio::from_raw_fd
-        // takes ownership and we need the fd for all three handles + pre_exec.
-        // SAFETY: slave_fd is a valid open fd from openpty.
-        unsafe {
-            cmd.stdin(Stdio::from_raw_fd(libc::dup(slave_raw)));
-            cmd.stdout(Stdio::from_raw_fd(libc::dup(slave_raw)));
-            cmd.stderr(Stdio::from_raw_fd(libc::dup(slave_raw)));
+        // Apply the initial dimensions and modes before the child can read them.
+        let (cols, rows) = terminal.map_or((80, 24), |t| (t.cols, t.rows));
+        if cols == 0 || rows == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "terminal dimensions must be nonzero",
+            )
+            .into());
         }
+        let (pty_master, slave_fd) = pty::open_pty(cols, rows)?;
+        let slave_raw = slave_fd.as_raw_fd();
+        if let Some(terminal) = terminal {
+            terminal_modes::apply(slave_raw, &terminal.modes)?;
+        }
+
+        // Owned clones report fd exhaustion instead of constructing Stdio
+        // from a failed dup() result. Keep the original for pre_exec.
+        cmd.stdin(Stdio::from(slave_fd.try_clone()?));
+        cmd.stdout(Stdio::from(slave_fd.try_clone()?));
+        cmd.stderr(Stdio::from(slave_fd.try_clone()?));
 
         // SAFETY: pre_exec closure calls only async-signal-safe functions.
         unsafe {
@@ -8600,6 +9636,9 @@ fn spawn_direct_interactive_command(
 
         Ok((child, Some(pty_master)))
     } else {
+        if controlled {
+            cmd.process_group(0);
+        }
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -8611,11 +9650,13 @@ fn spawn_direct_interactive_command(
 
 /// Stub for non-Unix platforms.
 #[cfg(not(unix))]
-fn spawn_direct_interactive_command(
+fn spawn_direct_interactive_command_controlled(
     command: &[String],
     env: &[(String, String)],
     workdir: Option<&str>,
     _tty: bool,
+    _controlled: bool,
+    _terminal: Option<&smolvm_protocol::interactive_control::Terminal>,
 ) -> Result<(Child, Option<()>), Box<dyn std::error::Error>> {
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]);
@@ -8637,10 +9678,19 @@ fn spawn_direct_interactive_command(
 
 /// Send a response to the client.
 fn send_response(
-    stream: &mut impl Write,
+    stream: &mut WireStream<impl Write>,
     response: &AgentResponse,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let json = serde_json::to_vec(response)?;
+    if stream.binary && smolvm_protocol::binary_stream::write_response(&mut stream.inner, response)?
+    {
+        stream.flush()?;
+        return Ok(());
+    }
+    let mut envelope = Envelope::new(response);
+    if stream.binary {
+        envelope.binary_stream = Some(smolvm_protocol::binary_stream::VERSION);
+    }
+    let json = serde_json::to_vec(&envelope)?;
     let len = json.len() as u32;
 
     stream.write_all(&len.to_be_bytes())?;
@@ -8651,9 +9701,122 @@ fn send_response(
     Ok(())
 }
 
+/// Negotiation belongs to this connection, never to a process or worker thread.
+struct WireStream<'a, T> {
+    inner: &'a mut T,
+    binary: bool,
+}
+
+impl<'a, T> WireStream<'a, T> {
+    fn new(inner: &'a mut T) -> Self {
+        Self {
+            inner,
+            binary: false,
+        }
+    }
+}
+impl<T: Read> Read for WireStream<'_, T> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(bytes)
+    }
+}
+impl<T: Write> Write for WireStream<'_, T> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+impl<T: AsRawFd> AsRawFd for WireStream<'_, T> {
+    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.inner.as_raw_fd()
+    }
+}
+
 /// Trait for read+write streams with raw fd access.
 trait ReadWrite: Read + Write + AsRawFd {}
 impl<T: Read + Write + AsRawFd> ReadWrite for T {}
+
+#[cfg(all(test, target_os = "linux"))]
+mod exec_process_file_tests {
+    use super::*;
+
+    fn spec() -> oci::OciProcess {
+        oci::OciProcess {
+            terminal: false,
+            console_size: None,
+            user: oci::OciUser {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![1, 2],
+            },
+            args: vec!["true".into()],
+            env: vec!["TERM=dumb".into()],
+            cwd: "/".into(),
+            capabilities: None,
+            rlimits: None,
+            no_new_privileges: false,
+        }
+    }
+
+    #[test]
+    fn process_file_is_removed_when_its_guard_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let process_file = write_exec_process_file_in(dir.path(), "c1", &spec()).unwrap();
+        let path = process_file.to_path_buf();
+        let written: oci::OciProcess =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written.user.additional_gids, vec![1, 2]);
+        drop(process_file);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn streamed_children_release_their_process_files_on_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..8 {
+            let file = write_exec_process_file_in(dir.path(), "c1", &spec()).unwrap();
+            // Read the spec in the child, after spawn, as crun does.
+            let child = std::process::Command::new("test")
+                .arg("-s")
+                .arg(&*file)
+                .spawn()
+                .unwrap();
+            let (mut agent, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let result = run_streamed_exec(
+                &mut WireStream::new(&mut agent),
+                (child, None, Some(file)),
+                Some(2000),
+            )
+            .unwrap();
+            assert_eq!(result, 0);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+    #[test]
+    fn disconnected_stream_releases_its_process_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_exec_process_file_in(dir.path(), "c1", &spec()).unwrap();
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (mut agent, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Shut down, not only dropped: a process another test spawns meanwhile
+        // holds a copy of the descriptor until it execs.
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(peer);
+        let result = run_streamed_exec(
+            &mut WireStream::new(&mut agent),
+            (child, None, Some(file)),
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
 
 /// Regression tests for the scoped background-child reaper.
 ///
@@ -8669,6 +9832,27 @@ impl<T: Read + Write + AsRawFd> ReadWrite for T {}
 /// is Linux-specific. `cargo test -p smolvm-agent --target
 /// aarch64-unknown-linux-musl` on a Linux runner.
 #[cfg(test)]
+mod idle_poll_tests {
+    use super::write_idle_poll;
+
+    #[test]
+    fn the_idle_poll_ceiling_is_written_as_a_bounded_decimal() {
+        let dir = std::env::temp_dir().join(format!("smolvm-idle-poll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let knob = dir.join("knob");
+        write_idle_poll(&knob, " 50\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&knob).unwrap(), "50");
+        write_idle_poll(&knob, "0").unwrap();
+        assert_eq!(std::fs::read_to_string(&knob).unwrap(), "0");
+        assert!(write_idle_poll(&knob, "10001").is_err());
+        assert!(write_idle_poll(&knob, "fifty").is_err());
+        assert!(write_idle_poll(&knob, "-1").is_err());
+        assert_eq!(std::fs::read_to_string(&knob).unwrap(), "0");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
 #[cfg(target_os = "linux")]
 mod work_slot_tests {
     use super::*;
@@ -8676,11 +9860,24 @@ mod work_slot_tests {
     use std::time::Duration;
 
     #[test]
-    fn only_pings_and_shutdown_skip_the_work_slots() {
+    fn control_and_long_lived_streams_do_not_consume_work_slots() {
         assert!(!needs_work_slot(&AgentRequest::Ping));
+        assert!(!needs_work_slot(&AgentRequest::InteractiveControl {
+            request: smolvm_protocol::interactive_control::Request {
+                id: "0123456789abcdef0123456789abcdef".into(),
+                action: smolvm_protocol::interactive_control::Action::Signal { signal: 15 },
+            },
+        }));
         assert!(!needs_work_slot(&AgentRequest::Shutdown {
             progress: false,
             stop_timeout_secs: None,
+        }));
+        assert!(!needs_work_slot(&AgentRequest::ContainerPortConnect {
+            overlay_id: "test-overlay".into(),
+            port: 8080,
+        }));
+        assert!(needs_work_slot(&AgentRequest::ContainerPorts {
+            overlay_id: "test-overlay".into(),
         }));
         assert!(needs_work_slot(&AgentRequest::ListImages));
     }
@@ -8708,7 +9905,8 @@ mod work_slot_tests {
             .unwrap();
 
         let before = thread_cpu();
-        let code = run_interactive_loop(&mut guest, &mut child, None).unwrap();
+        let code =
+            run_interactive_loop(&mut WireStream::new(&mut guest), &mut child, None).unwrap();
         let spent = thread_cpu() - before;
 
         assert_eq!(code, 0);
@@ -8721,7 +9919,7 @@ mod work_slot_tests {
     }
 
     #[test]
-    fn a_ping_is_answered_while_every_work_slot_is_taken() {
+    fn liveness_and_session_controls_answer_while_every_work_slot_is_taken() {
         let held: Vec<_> = (0..MAX_CONCURRENT_WORK)
             .map(|_| WORK_SLOTS.acquire())
             .collect();
@@ -8730,13 +9928,29 @@ mod work_slot_tests {
             let mut guest = guest;
             let _ = handle_connection(&mut guest);
         });
-        let frame = serde_json::to_vec(&AgentRequest::Ping).unwrap();
-        host.write_all(&(frame.len() as u32).to_be_bytes()).unwrap();
-        host.write_all(&frame).unwrap();
-        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut header = [0u8; 4];
-        host.read_exact(&mut header)
-            .expect("a ping must be answered even with every work slot taken");
+        host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        for request in [
+            AgentRequest::Ping,
+            AgentRequest::InteractiveControl {
+                request: smolvm_protocol::interactive_control::Request {
+                    id: "ffffffffffffffffffffffffffffffff".into(),
+                    action: smolvm_protocol::interactive_control::Action::Signal { signal: 15 },
+                },
+            },
+        ] {
+            let frame = smolvm_protocol::encode_message(&request).unwrap();
+            host.write_all(&frame).unwrap();
+            let mut header = [0u8; 4];
+            host.read_exact(&mut header)
+                .expect("liveness and control requests must bypass occupied work slots");
+            let mut bytes = vec![0; u32::from_be_bytes(header) as usize];
+            host.read_exact(&mut bytes).unwrap();
+            let response: AgentResponse = serde_json::from_slice(&bytes).unwrap();
+            assert!(matches!(
+                response,
+                AgentResponse::Pong { .. } | AgentResponse::Error { .. }
+            ));
+        }
         drop(held);
     }
 }
@@ -9030,12 +10244,70 @@ mod format_guard_tests {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    /// A disk's bytes with the two superblock fields a no-op `resize2fs`
+    /// rewrites blanked: the last write time and the superblock checksum.
+    /// resize2fs 1.47 stamps the write time whenever the clock has reached a
+    /// new second since the last write, so the raw bytes vary with timing.
+    fn without_write_time(mut bytes: Vec<u8>) -> Vec<u8> {
+        const WRITE_TIME: std::ops::Range<usize> = 1024 + 48..1024 + 52;
+        const CHECKSUM: std::ops::Range<usize> = 1024 + 1020..1024 + 1024;
+        bytes[WRITE_TIME].fill(0);
+        bytes[CHECKSUM].fill(0);
+        bytes
+    }
+
     fn failing_fsck(dir: &Path, code: i32) -> String {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(format!("fsck-exit-{code}"));
         std::fs::write(&path, format!("#!/bin/sh\nexit {code}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path.to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_disk_that_holds_xfs_is_mounted_as_xfs_and_never_formatted() {
+        use std::os::unix::fs::{FileExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let disk = blank(dir.path(), "storage.raw");
+        assert_eq!(
+            managed_fstype(&disk),
+            "ext4",
+            "a blank disk is ext4's to make"
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&disk)
+            .unwrap()
+            .write_all_at(b"XFSB", 0)
+            .unwrap();
+        assert!(holds_xfs(&disk).unwrap());
+        assert_eq!(managed_fstype(&disk), "xfs");
+        assert_eq!(growth_of_device(&disk, "xfs"), Ext4Growth::Full);
+
+        // A format that would leave a mark if it ran at all.
+        let ran = dir.path().join("mkfs-ran");
+        let mkfs = dir.path().join("mkfs");
+        std::fs::write(&mkfs, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+        std::fs::set_permissions(&mkfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = std::fs::read(&disk).unwrap();
+        assert!(!format_blank_ext4(
+            mkfs.to_str().unwrap(),
+            &disk,
+            &[],
+            "storage"
+        ));
+        let mounted = recover_storage_disk(
+            &disk,
+            "/nonexistent/fsck.ext4",
+            mkfs.to_str().unwrap(),
+            || false,
+        );
+        assert!(!mounted);
+        assert!(!ran.exists(), "the format was never run");
+        assert!(
+            std::fs::read(&disk).unwrap() == before,
+            "the disk is as it was"
+        );
     }
 
     #[test]
@@ -9076,13 +10348,13 @@ mod format_guard_tests {
             failing_fsck(dir.path(), 0),
         ] {
             let disk = with_data(dir.path(), "storage.raw", &mkfs, &debugfs);
-            let before = std::fs::read(&disk).unwrap();
+            let before = without_write_time(std::fs::read(&disk).unwrap());
             assert!(
                 !recover_storage_disk(&disk, &fsck, mkfs_path, || false),
                 "{fsck}"
             );
             assert!(
-                std::fs::read(&disk).unwrap() == before,
+                without_write_time(std::fs::read(&disk).unwrap()) == before,
                 "{fsck} changed the disk"
             );
             assert_eq!(read_keep(&debugfs, &disk), "machine data", "{fsck}");
@@ -9570,8 +10842,10 @@ mod tests {
                 )
                 .unwrap();
                 assert!(pty.is_none());
-                send_response(&mut agent, &AgentResponse::Started).unwrap();
-                let code = run_interactive_loop(&mut agent, &mut child, Some(500)).unwrap();
+                send_response(&mut WireStream::new(&mut agent), &AgentResponse::Started).unwrap();
+                let code =
+                    run_interactive_loop(&mut WireStream::new(&mut agent), &mut child, Some(500))
+                        .unwrap();
                 finished.send(code).unwrap();
             });
 
@@ -9610,7 +10884,7 @@ mod tests {
         .unwrap();
         assert!(pty.is_none());
         assert_eq!(
-            run_interactive_loop(&mut agent, &mut child, Some(100)).unwrap(),
+            run_interactive_loop(&mut WireStream::new(&mut agent), &mut child, Some(100)).unwrap(),
             124
         );
 
@@ -9643,7 +10917,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            run_interactive_loop_pty(&mut agent, &mut child, pty.unwrap(), Some(100)).unwrap(),
+            run_interactive_loop_pty(
+                &mut WireStream::new(&mut agent),
+                &mut child,
+                pty.unwrap(),
+                Some(100)
+            )
+            .unwrap(),
             124
         );
 
@@ -9662,6 +10942,12 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn streamed_cat_drains_stdout_while_writing_large_stdin() {
+        for binary in [false, true] {
+            streamed_cat_with_encoding(binary);
+        }
+    }
+
+    fn streamed_cat_with_encoding(binary: bool) {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;
 
@@ -9673,6 +10959,8 @@ mod tests {
             .set_write_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         let guest = std::thread::spawn(move || {
+            let mut agent = WireStream::new(&mut agent);
+            agent.binary = binary;
             let (mut child, pty) =
                 spawn_direct_interactive_command(&["cat".to_string()], &[], None, false).unwrap();
             assert!(pty.is_none());
@@ -9688,15 +10976,23 @@ mod tests {
             .unwrap();
         });
 
-        let input = vec![b'x'; 512 * 1024];
+        let input: Vec<u8> = (0..=255).cycle().take(512 * 1024).collect();
         let mut writer = client.try_clone().unwrap();
         let payload = input.clone();
         let sender = std::thread::spawn(move || {
+            let encode = |request: &AgentRequest| {
+                if binary {
+                    smolvm_protocol::binary_stream::encode_request(request, None)
+                        .unwrap()
+                        .unwrap()
+                } else {
+                    smolvm_protocol::encode_message(request).unwrap()
+                }
+            };
             for chunk in payload.chunks(32 * 1024) {
-                let frame = smolvm_protocol::encode_message(&AgentRequest::Stdin {
+                let frame = encode(&AgentRequest::Stdin {
                     data: chunk.to_vec(),
-                })
-                .unwrap();
+                });
                 if chunk.as_ptr() == payload.as_ptr() {
                     // Fragments across both the prefix and payload must be
                     // assembled without losing the command's streamed output.
@@ -9710,10 +11006,7 @@ mod tests {
                 }
             }
             writer
-                .write_all(
-                    &smolvm_protocol::encode_message(&AgentRequest::Stdin { data: Vec::new() })
-                        .unwrap(),
-                )
+                .write_all(&encode(&AgentRequest::Stdin { data: Vec::new() }))
                 .unwrap();
         });
 
@@ -9723,7 +11016,10 @@ mod tests {
             client.read_exact(&mut header).unwrap();
             let mut body = vec![0; u32::from_be_bytes(header) as usize];
             client.read_exact(&mut body).unwrap();
-            match serde_json::from_slice::<AgentResponse>(&body).unwrap() {
+            match smolvm_protocol::binary_stream::decode_response(&body)
+                .unwrap()
+                .0
+            {
                 AgentResponse::Started => {}
                 AgentResponse::Stdout { data } => stdout.extend(data),
                 AgentResponse::Exited { exit_code, .. } => {
@@ -9764,10 +11060,16 @@ mod tests {
             )
             .unwrap();
             let pty = pty.unwrap();
-            send_response(&mut agent, &AgentResponse::Started).unwrap();
-            let code = run_interactive_loop_pty(&mut agent, &mut child, pty, Some(5000)).unwrap();
+            send_response(&mut WireStream::new(&mut agent), &AgentResponse::Started).unwrap();
+            let code = run_interactive_loop_pty(
+                &mut WireStream::new(&mut agent),
+                &mut child,
+                pty,
+                Some(5000),
+            )
+            .unwrap();
             send_response(
-                &mut agent,
+                &mut WireStream::new(&mut agent),
                 &AgentResponse::Exited {
                     exit_code: code,
                     oom: false,
@@ -9875,10 +11177,14 @@ mod tests {
                     true,
                 )
                 .unwrap();
-                send_response(&mut agent, &AgentResponse::Started).unwrap();
-                let code =
-                    run_interactive_loop_pty(&mut agent, &mut child, pty.unwrap(), Some(100))
-                        .unwrap();
+                send_response(&mut WireStream::new(&mut agent), &AgentResponse::Started).unwrap();
+                let code = run_interactive_loop_pty(
+                    &mut WireStream::new(&mut agent),
+                    &mut child,
+                    pty.unwrap(),
+                    Some(100),
+                )
+                .unwrap();
                 tx.send(code).unwrap();
             });
 
@@ -9918,9 +11224,15 @@ mod tests {
             )
             .unwrap();
             let pty = pty.unwrap();
-            send_response(&mut agent, &AgentResponse::Started).unwrap();
+            send_response(&mut WireStream::new(&mut agent), &AgentResponse::Started).unwrap();
             let started = std::time::Instant::now();
-            let code = run_interactive_loop_pty(&mut agent, &mut child, pty, Some(2000)).unwrap();
+            let code = run_interactive_loop_pty(
+                &mut WireStream::new(&mut agent),
+                &mut child,
+                pty,
+                Some(2000),
+            )
+            .unwrap();
             (code, started.elapsed())
         });
 
@@ -9955,6 +11267,17 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn streamed_exec_reaps_child_on_disconnect_with_pending_stdin() {
+        check_disconnect_with_pending_stdin(false);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn streamed_exec_reaps_child_on_half_close_with_pending_stdin() {
+        check_disconnect_with_pending_stdin(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_disconnect_with_pending_stdin(half_close: bool) {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;
 
@@ -9971,9 +11294,11 @@ mod tests {
             )
             .unwrap();
             assert!(pty.is_none());
-            send_response(&mut agent, &AgentResponse::Started).unwrap();
+            send_response(&mut WireStream::new(&mut agent), &AgentResponse::Started).unwrap();
             let started = std::time::Instant::now();
-            let code = run_interactive_loop(&mut agent, &mut child, Some(2000)).unwrap();
+            let code =
+                run_interactive_loop(&mut WireStream::new(&mut agent), &mut child, Some(2000))
+                    .unwrap();
             (code, started.elapsed())
         });
 
@@ -9993,7 +11318,12 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        drop(client);
+        if half_close {
+            // Keep the response channel open so the host can confirm exit.
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+        } else {
+            client.shutdown(std::net::Shutdown::Both).unwrap();
+        }
 
         let (code, elapsed) = guest.join().unwrap();
         assert_eq!(code, 124);
@@ -10026,9 +11356,11 @@ mod tests {
             )
             .unwrap();
             assert!(pty.is_none());
-            send_response(&mut agent, &AgentResponse::Started).unwrap();
+            send_response(&mut WireStream::new(&mut agent), &AgentResponse::Started).unwrap();
             let started = std::time::Instant::now();
-            let code = run_interactive_loop(&mut agent, &mut child, Some(2000)).unwrap();
+            let code =
+                run_interactive_loop(&mut WireStream::new(&mut agent), &mut child, Some(2000))
+                    .unwrap();
             (code, started.elapsed())
         });
 
@@ -10059,6 +11391,165 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(1),
             "closed child stdin must not hide a host disconnect: {elapsed:?}"
+        );
+    }
+
+    /// Whether `pid` is gone (or a zombie) within two seconds.
+    #[cfg(target_os = "linux")]
+    fn exits_soon(pid: i32) -> bool {
+        for _ in 0..100 {
+            let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| {
+                    s.rsplit(')')
+                        .next()
+                        .map(|r| r.trim_start().starts_with('Z'))
+                })
+                .is_some_and(|zombie| !zombie);
+            if !alive {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A timed-out `sh -c <script>` (whose first line of stdout is a PID it
+    /// started) answers on time, and that PID is dead afterwards.
+    #[cfg(target_os = "linux")]
+    fn assert_timeout_kills_the_escapee(script: &str) {
+        let start = std::time::Instant::now();
+        let response = handle_vm_exec(
+            &["sh".to_string(), "-c".to_string(), script.to_string()],
+            &[],
+            None,
+            Some(1000),
+            None,
+            None,
+        );
+        let elapsed = start.elapsed();
+
+        let AgentResponse::Completed {
+            exit_code,
+            stdout,
+            stderr,
+        } = response
+        else {
+            panic!("expected completed response");
+        };
+        let escaped: i32 = String::from_utf8_lossy(&stdout)
+            .lines()
+            .next()
+            .and_then(|l| l.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no PID in stdout: {stdout:?}"));
+        let gone = exits_soon(escaped);
+        if !gone {
+            // SAFETY: plain signal delivery to the PID the escaped child printed.
+            unsafe { libc::kill(escaped, libc::SIGKILL) };
+        }
+
+        assert_eq!(exit_code, 124);
+        assert!(String::from_utf8_lossy(&stderr).contains("command timed out after 1000ms"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "a child holding stdout must not delay the timeout reply: {elapsed:?}"
+        );
+        assert!(gone, "{escaped} survived the timed-out command");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn vm_exec_timeout_kills_a_child_that_left_the_group() {
+        // setsid takes the child out of the command's group: killpg cannot
+        // reach it, and it holds stdout open past the timeout (#2046).
+        assert_timeout_kills_the_escapee("setsid sh -c 'echo $$; exec sleep 30' & wait");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn vm_exec_timeout_kills_a_reparented_child_that_still_holds_the_output() {
+        // The subshell exits at once, so the child is re-parented and is no
+        // longer a descendant of the command, but it still holds stdout.
+        assert_timeout_kills_the_escapee(
+            "(setsid sh -c 'echo $$; exec sleep 30' &); exec sleep 30",
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn vm_exec_that_exits_neither_waits_for_nor_kills_a_background_writer() {
+        // The background job holds stdout and writes to it again after the
+        // reply. The reply does not wait for it, and its later writes do not
+        // kill it with SIGPIPE: it gets as far as the marker.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("finished");
+        let script = format!(
+            "echo hi; (sleep 7; echo late; sleep 0.5; echo later; touch '{}') &",
+            marker.display()
+        );
+        let start = std::time::Instant::now();
+        let response = handle_vm_exec(
+            &["sh".to_string(), "-c".to_string(), script],
+            &[],
+            None,
+            None,
+            None,
+            None,
+        );
+        let elapsed = start.elapsed();
+        let AgentResponse::Completed {
+            exit_code, stdout, ..
+        } = response
+        else {
+            panic!("expected completed response");
+        };
+        assert_eq!(exit_code, 0);
+        assert_eq!(stdout, b"hi\n");
+        assert!(
+            elapsed < std::time::Duration::from_secs(7),
+            "the reply waited for the background job: {elapsed:?}"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            marker.exists(),
+            "the background job died writing to the drained pipe"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn streaming_exec_keeps_draining_a_background_writer_after_the_session() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("finished");
+        let script = format!(
+            "echo hi; (sleep 1; echo late; sleep 0.5; echo later; touch '{}') &",
+            marker.display()
+        );
+        let (mut agent, _client) = UnixStream::pair().unwrap();
+        let (mut child, pty) = spawn_direct_interactive_command(
+            &["sh".to_string(), "-c".to_string(), script],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(pty.is_none());
+        assert_eq!(
+            run_interactive_loop(&mut WireStream::new(&mut agent), &mut child, None).unwrap(),
+            0
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            marker.exists(),
+            "the background job died writing to its closed output"
         );
     }
 
@@ -10130,7 +11621,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let absent = tmp.path().join("absent");
         let (mut agent, mut client) = UnixStream::pair().unwrap();
-        handle_streaming_file_read(&mut agent, absent.to_str().unwrap(), None).unwrap();
+        handle_streaming_file_read(
+            &mut WireStream::new(&mut agent),
+            absent.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
         let mut header = [0u8; 4];
         client.read_exact(&mut header).unwrap();
         let mut frame = vec![0u8; u32::from_be_bytes(header) as usize];
@@ -10148,7 +11644,7 @@ mod tests {
         let mut sink: Vec<u8> = Vec::new();
         let mut empty: &[u8] = &[];
         send_data_chunks(
-            &mut sink,
+            &mut WireStream::new(&mut sink),
             &mut empty,
             4096,
             "test",
@@ -10177,7 +11673,7 @@ mod tests {
         let mut sink: Vec<u8> = Vec::new();
         let mut src = std::io::Cursor::new(payload.clone());
         send_data_chunks(
-            &mut sink,
+            &mut WireStream::new(&mut sink),
             &mut src,
             256,
             "test",
@@ -10216,7 +11712,7 @@ mod tests {
         let mut sink: Vec<u8> = Vec::new();
         let mut src = std::io::Cursor::new(payload.clone());
         send_data_chunks(
-            &mut sink,
+            &mut WireStream::new(&mut sink),
             &mut src,
             256,
             "test",
@@ -10291,6 +11787,35 @@ mod tests {
         };
         assert!(matches!(
             cap_exec_response(ok),
+            AgentResponse::Completed { exit_code: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn cap_exec_response_reports_output_past_the_stream_cap() {
+        let cap = crate::process::MAX_EXEC_OUTPUT;
+        for (stdout, stderr) in [(cap + 1, 0), (0, cap + 1)] {
+            let response = cap_exec_response(AgentResponse::Completed {
+                exit_code: 141,
+                stdout: vec![b'A'; stdout],
+                stderr: vec![b'A'; stderr],
+            });
+            let AgentResponse::Error { message, .. } = response else {
+                panic!("output past the cap must become an error");
+            };
+            assert!(message.contains("was truncated"), "{message}");
+        }
+    }
+
+    #[test]
+    fn cap_exec_response_keeps_output_of_exactly_the_stream_cap() {
+        let response = cap_exec_response(AgentResponse::Completed {
+            exit_code: 7,
+            stdout: vec![b'A'; crate::process::MAX_EXEC_OUTPUT],
+            stderr: Vec::new(),
+        });
+        assert!(matches!(
+            response,
             AgentResponse::Completed { exit_code: 7, .. }
         ));
     }
@@ -10801,6 +12326,68 @@ fn branchpoint_error(e: branchpoint::TypedError) -> AgentResponse {
 }
 
 #[cfg(test)]
+mod pressure_tests {
+    use super::{parse_pressure, read_pressure_dir};
+
+    #[test]
+    fn parses_some_and_full_lines() {
+        let stall = parse_pressure(
+            "some avg10=1.50 avg60=0.75 avg300=0.10 total=1143507836\n\
+             full avg10=0.20 avg60=0.05 avg300=0.00 total=3178945242\n",
+        )
+        .expect("parses");
+        assert_eq!(stall.some_avg10, 1.5);
+        assert_eq!(stall.some_avg60, 0.75);
+        assert_eq!(stall.some_avg300, 0.1);
+        assert_eq!(stall.some_total_us, 1_143_507_836);
+        assert_eq!(stall.full_avg10, 0.2);
+        assert_eq!(stall.full_total_us, 3_178_945_242);
+    }
+
+    /// CPU pressure on older kernels has no `full` line; that is still a
+    /// reading, with `full` at zero.
+    #[test]
+    fn a_some_line_alone_is_enough() {
+        let stall =
+            parse_pressure("some avg10=0.00 avg60=0.00 avg300=0.00 total=42\n").expect("parses");
+        assert_eq!(stall.some_total_us, 42);
+        assert_eq!(stall.full_total_us, 0);
+    }
+
+    #[test]
+    fn rejects_text_that_is_not_a_pressure_file() {
+        assert_eq!(parse_pressure(""), None);
+        assert_eq!(parse_pressure("full avg10=0.00 total=0\n"), None);
+        assert_eq!(parse_pressure("Name:   bash\n"), None);
+        assert_eq!(
+            parse_pressure("some avg10=x avg60=0 avg300=0 total=0\n"),
+            None
+        );
+    }
+
+    /// A kernel without PSI has no directory, and the request must fail
+    /// rather than report an idle machine.
+    #[test]
+    fn a_missing_directory_is_an_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("pressure");
+        assert!(read_pressure_dir(missing.to_str().unwrap()).is_err());
+
+        std::fs::create_dir(&missing).unwrap();
+        for name in ["cpu", "memory", "io"] {
+            std::fs::write(
+                missing.join(name),
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=7\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=3\n",
+            )
+            .unwrap();
+        }
+        let status = read_pressure_dir(missing.to_str().unwrap()).expect("reads");
+        assert_eq!(status.io.some_total_us, 7);
+        assert_eq!(status.memory.full_total_us, 3);
+    }
+}
+
+#[cfg(test)]
 mod meminfo_tests {
     use super::read_meminfo;
 
@@ -10910,13 +12497,14 @@ mod pull_heartbeat_tests {
     fn a_quiet_pull_keeps_sending_its_latest_progress() {
         let heartbeat = Duration::from_millis(40);
         let mut stream = Vec::new();
-        let result = pull_with_heartbeat(&mut stream, heartbeat, |progress| {
-            std::thread::sleep(heartbeat * 5);
-            progress(1, 2, "sha256:big");
-            std::thread::sleep(heartbeat * 5);
-            "pulled"
-        })
-        .unwrap();
+        let result =
+            pull_with_heartbeat(&mut WireStream::new(&mut stream), heartbeat, |progress| {
+                std::thread::sleep(heartbeat * 5);
+                progress(1, 2, "sha256:big");
+                std::thread::sleep(heartbeat * 5);
+                "pulled"
+            })
+            .unwrap();
         assert_eq!(result, "pulled");
         let frames = progress_frames(&stream);
         let before = frames
@@ -10935,10 +12523,14 @@ mod pull_heartbeat_tests {
     #[test]
     fn a_pull_that_finishes_at_once_sends_nothing_extra() {
         let mut stream = Vec::new();
-        let result = pull_with_heartbeat(&mut stream, Duration::from_secs(60), |progress| {
-            progress(1, 1, "sha256:small");
-            7
-        })
+        let result = pull_with_heartbeat(
+            &mut WireStream::new(&mut stream),
+            Duration::from_secs(60),
+            |progress| {
+                progress(1, 1, "sha256:small");
+                7
+            },
+        )
         .unwrap();
         assert_eq!(result, 7);
         assert_eq!(
@@ -10995,6 +12587,205 @@ mod workload_owner_tests {
     }
 }
 
+#[cfg(test)]
+mod workload_owner_annotation_tests {
+    use super::*;
+
+    fn root_with_spec(dir: &std::path::Path, spec: &str) -> io_target::IoRoot {
+        let merged = dir.join("merged");
+        std::fs::create_dir_all(&merged).unwrap();
+        std::fs::create_dir_all(dir.join("bundle")).unwrap();
+        std::fs::write(dir.join("bundle").join("config.json"), spec).unwrap();
+        io_target::IoRoot::Overlay {
+            workload_id: "persistent-test".into(),
+            merged,
+        }
+    }
+
+    #[test]
+    fn uploads_go_to_the_annotated_workload_user_not_the_root_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_with_spec(
+            dir.path(),
+            &format!(
+                r#"{{"process":{{"user":{{"uid":0,"gid":0}},"args":["/run/smolvm/init"]}},"annotations":{{"{}":"1001:123"}}}}"#,
+                oci::WORKLOAD_USER_ANNOTATION
+            ),
+        );
+        assert_eq!(workload_owner(&root), (Some(1001), Some(123)));
+    }
+
+    #[test]
+    fn an_annotated_root_workload_leaves_ownership_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_with_spec(
+            dir.path(),
+            &format!(
+                r#"{{"process":{{"user":{{"uid":0,"gid":0}},"args":["sh"]}},"annotations":{{"{}":"0:0"}}}}"#,
+                oci::WORKLOAD_USER_ANNOTATION
+            ),
+        );
+        assert_eq!(workload_owner(&root), (None, None));
+    }
+}
+
+/// The keep-alive init is root; the workload, and so every exec, is the
+/// image's (or the request's) user.
+#[cfg(test)]
+mod keepalive_user_tests {
+    use super::*;
+
+    #[test]
+    fn the_keepalive_mounts_map_to_the_workload_user_not_the_first_caller() {
+        // The host names the machine's workload user: it wins over the caller
+        // (an `init` command is root, an exec may name another user) and over
+        // the image's USER, which a configured user overrides.
+        assert_eq!(
+            keepalive_workload_user(Some("0"), Some("2000"), Some("10001")).as_deref(),
+            Some("2000")
+        );
+        assert_eq!(
+            keepalive_workload_user(Some("1000"), Some("2000"), None).as_deref(),
+            Some("2000")
+        );
+        assert_eq!(
+            keepalive_workload_user(Some("1000"), Some("0"), Some("10001")).as_deref(),
+            Some("0")
+        );
+        // An older host names none: a root caller gives way to the image's
+        // non-root USER, anyone else keeps their own user.
+        assert_eq!(
+            keepalive_workload_user(Some("0"), None, Some("10001:10001")).as_deref(),
+            Some("10001:10001")
+        );
+        assert_eq!(
+            keepalive_workload_user(Some("root:root"), None, Some("appuser")).as_deref(),
+            Some("appuser")
+        );
+        assert_eq!(
+            keepalive_workload_user(Some("1000"), None, Some("10001")).as_deref(),
+            Some("1000")
+        );
+        assert_eq!(
+            keepalive_workload_user(Some("0"), None, Some("0:0")).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            keepalive_workload_user(Some("0"), None, None).as_deref(),
+            Some("0")
+        );
+        assert_eq!(keepalive_workload_user(None, None, Some("10001")), None);
+    }
+
+    fn rootfs() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+        std::fs::write(
+            dir.path().join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/bash\nrunner:x:1001:1001::/home/runner:/bin/bash\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("etc/group"),
+            "root:x:0:\nrunner:x:1001:\ndocker:x:123:runner\nsudo:x:27:runner\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn launch(user: Option<&str>) -> ResolvedLaunch {
+        ResolvedLaunch {
+            command: vec!["./run.sh".into()],
+            env: vec![("RUNNER_ALLOW_RUNASROOT".into(), "0".into())],
+            workdir: Some("/home/runner".into()),
+            user: user.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_keepalive_launch_is_root_and_keeps_the_workload_env() {
+        let workload = launch(Some("runner"));
+        let init = workload.keepalive();
+        assert_eq!(init.user.as_deref(), Some(KEEPALIVE_USER));
+        assert_eq!(init.command, ["/run/smolvm/init", "container-init"]);
+        assert_eq!(init.env, workload.env);
+        assert_eq!(init.workdir, workload.workdir);
+        // the workload itself is untouched
+        assert_eq!(workload.user.as_deref(), Some("runner"));
+    }
+
+    #[test]
+    fn a_keepalive_container_runs_its_init_as_root_and_records_the_workload_user() {
+        let root = rootfs();
+        let spec =
+            container_spec(root.path(), &launch(Some("runner")), false, false, true).unwrap();
+        assert_eq!(spec.process.args, ["/run/smolvm/init", "container-init"]);
+        assert_eq!((spec.process.user.uid, spec.process.user.gid), (0, 0));
+        assert!(spec.process.env.iter().any(|e| e == "HOME=/root"));
+        assert_eq!(
+            spec.annotations
+                .get(oci::WORKLOAD_USER_ANNOTATION)
+                .map(String::as_str),
+            Some("1001:1001")
+        );
+    }
+
+    #[test]
+    fn a_workload_that_is_its_own_pid1_keeps_its_user_and_groups() {
+        let root = rootfs();
+        let spec =
+            container_spec(root.path(), &launch(Some("runner")), false, false, false).unwrap();
+        assert_eq!(spec.process.args, ["./run.sh"]);
+        assert_eq!((spec.process.user.uid, spec.process.user.gid), (1001, 1001));
+        assert_eq!(spec.process.user.additional_gids, vec![1001, 123, 27]);
+        assert!(spec.process.env.iter().any(|e| e == "HOME=/home/runner"));
+        assert_eq!(
+            spec.annotations
+                .get(oci::WORKLOAD_USER_ANNOTATION)
+                .map(String::as_str),
+            Some("1001:1001")
+        );
+    }
+
+    #[test]
+    fn an_image_without_a_user_is_root_everywhere() {
+        let root = rootfs();
+        for init in [true, false] {
+            let spec = container_spec(root.path(), &launch(None), false, false, init).unwrap();
+            assert_eq!((spec.process.user.uid, spec.process.user.gid), (0, 0));
+            assert_eq!(
+                spec.annotations
+                    .get(oci::WORKLOAD_USER_ANNOTATION)
+                    .map(String::as_str),
+                Some("0:0")
+            );
+        }
+        assert_eq!(
+            oci::resolve_exec_user_spec(root.path(), None).unwrap(),
+            "0:0"
+        );
+    }
+
+    #[test]
+    fn every_exec_names_its_user_whatever_the_container_runs_as() {
+        let root = rootfs();
+        // The image's USER, a request's numeric override and no user at all all
+        // resolve to an explicit uid:gid for `crun exec --user`.
+        for (user, expected) in [
+            (Some("runner"), "1001:1001"),
+            (Some("1001"), "1001:1001"),
+            (Some("root"), "0:0"),
+            (None, "0:0"),
+        ] {
+            assert_eq!(
+                oci::resolve_exec_user_spec(root.path(), user).unwrap(),
+                expected,
+                "{user:?}"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod exec_process_spec_tests {
     use super::{exec_process_spec, ResolvedLaunch};
@@ -11034,17 +12825,17 @@ mod exec_process_spec_tests {
             .unwrap()
             .expect("runner is in docker and sudo");
         assert_eq!((spec.user.uid, spec.user.gid), (1001, 1001));
-        assert_eq!(spec.user.additional_gids, vec![999, 27]);
+        assert_eq!(spec.user.additional_gids, vec![1001, 999, 27]);
         assert_eq!(spec.cwd, "/home/runner");
         assert!(!spec.terminal);
         let json = serde_json::to_string(&spec).unwrap();
-        assert!(json.contains("\"additionalGids\":[999,27]"), "{json}");
+        assert!(json.contains("\"additionalGids\":[1001,999,27]"), "{json}");
         assert!(json.contains("\"env\":[\"PATH=/usr/bin\"]"), "{json}");
         let by_name = exec_process_spec(root.path(), &launch(Some("runner")), &env, true)
             .unwrap()
             .unwrap();
         assert!(by_name.terminal);
-        assert_eq!(by_name.user.additional_gids, vec![999, 27]);
+        assert_eq!(by_name.user.additional_gids, vec![1001, 999, 27]);
     }
 
     #[test]

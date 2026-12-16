@@ -187,7 +187,16 @@ fn spawn_packed_boot_vm(
 /// Two-file mode: libs embedded in stub binary (SMOLLIBS footer).
 /// Single-file mode: libs extracted from Mach-O section to cache_dir/lib/.
 /// `smolvm pack run`: uses the host-installed libs.
-fn resolve_lib_dir(cache_dir: &Path, debug: bool) -> smolvm::Result<PathBuf> {
+/// `assets_from_executable`: the extracted assets came from the executable
+/// running now (a single-file or embedded packed binary), so the libraries
+/// among them are that program's own. Anything else (a `.smolmachine` handed
+/// to `smolvm pack run`, a sidecar beside a stub) is data: libraries in it are
+/// never loaded, or opening a pack would run its code on the host.
+fn resolve_lib_dir(
+    cache_dir: &Path,
+    debug: bool,
+    assets_from_executable: bool,
+) -> smolvm::Result<PathBuf> {
     // Explicit override (matches the non-packed launcher). Lets a dev run a
     // packed sidecar with a freshly-built smolvm binary pointed at a known-good
     // libkrun, instead of the libs embedded in the original stub.
@@ -216,7 +225,7 @@ fn resolve_lib_dir(cache_dir: &Path, debug: bool) -> smolvm::Result<PathBuf> {
 
     // Single-file mode: libs extracted from Mach-O section alongside other assets
     let cache_lib = cache_dir.join("lib");
-    if cache_lib.exists() {
+    if assets_from_executable && cache_lib.exists() {
         if debug {
             eprintln!("debug: using libs from cache: {}", cache_lib.display());
         }
@@ -238,6 +247,21 @@ fn resolve_lib_dir(cache_dir: &Path, debug: bool) -> smolvm::Result<PathBuf> {
         "find libraries",
         "libkrun/libkrunfw not found. The binary may be corrupted or the libraries are missing.",
     ))
+}
+
+/// A packed machine's mounts take no owner yet: refused rather than mounted
+/// owned by root.
+fn reject_mount_owners(mounts: &[smolvm::data::storage::HostMount]) -> smolvm::Result<()> {
+    match mounts.iter().find(|m| m.owner.is_some()) {
+        Some(m) => Err(smolvm::Error::config(
+            "mount",
+            format!(
+                "a packed machine's mount takes no owner (uid=/gid=): {}",
+                m.target.display()
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Convert parsed mounts to PackedMount format for the VM launcher.
@@ -401,8 +425,8 @@ pub struct PackRunCmd {
     pub local_bake: bool,
 
     /// Enable CUDA-over-vsock: run a host CUDA server and bridge the guest's
-    /// CUDA client to it. Also enabled automatically when the packed machine
-    /// was created with CUDA, or via `SMOLVM_CUDA=1`.
+    /// CUDA client to it. Also via `SMOLVM_CUDA=1`. A pack made with CUDA only
+    /// asks for it; the bridge opens when you pass this.
     #[arg(long)]
     pub cuda: bool,
 
@@ -441,7 +465,8 @@ pub struct ResolvedEgressPolicy {
     /// manifest fallback — a user-supplied `.smolmachine`'s manifest is the
     /// packaged intent.
     pub network_override: Option<bool>,
-    /// Outbound CIDR allow-list, with `--allow-host` names already resolved.
+    /// Outbound CIDR allow-list. The `--allow-host` names are not in it: the
+    /// boot resolves `dns_filter_hosts` itself (`resolve_pack_allow_list_hosts`).
     pub allowed_cidrs: Option<Vec<String>>,
     /// Hostnames the guest DNS filter permits resolving.
     pub dns_filter_hosts: Option<Vec<String>>,
@@ -454,16 +479,73 @@ pub struct ResolvedEgressPolicy {
 /// Outbound-network decision for a pack-run boot: a resolved policy's override
 /// is absolute (matching the direct `machine run` path, where ports and the
 /// artifact manifest never re-enable networking); otherwise the manifest and
-/// flags decide as before.
+/// flags decide. A published port is an inbound path, not a request for
+/// egress: the launcher serves it with outbound traffic denied.
 fn effective_network(
     egress: Option<&ResolvedEgressPolicy>,
     net_flag: bool,
     manifest_network: bool,
-    has_ports: bool,
 ) -> bool {
     match egress.and_then(|policy| policy.network_override) {
         Some(network) => network,
-        None => net_flag || manifest_network || has_ports,
+        None => net_flag || manifest_network,
+    }
+}
+
+/// Effective egress policy (`allowed_cidrs`, `dns_filter_hosts`, `egress_rules`)
+/// for a packed run: an explicit caller egress override replaces the manifest's
+/// corresponding fields; otherwise the manifest's validated egress is preserved.
+pub(crate) fn effective_pack_allow_list(
+    egress: Option<&ResolvedEgressPolicy>,
+    manifest: &smolvm_pack::PackManifest,
+) -> smolvm::Result<smolvm::pack_export::ValidatedManifestEgress> {
+    let manifest_egress = smolvm::pack_export::validated_manifest_egress(manifest)?;
+    let Some(policy) = egress else {
+        return Ok(manifest_egress);
+    };
+    if let Some(network) = policy.network_override {
+        if !network {
+            return Ok(smolvm::pack_export::ValidatedManifestEgress {
+                block_private: None,
+                allowed_cidrs: None,
+                dns_filter_hosts: None,
+                egress_rules: Vec::new(),
+            });
+        }
+        return Ok(smolvm::pack_export::ValidatedManifestEgress {
+            block_private: policy.block_private.clone(),
+            allowed_cidrs: policy.allowed_cidrs.clone(),
+            dns_filter_hosts: policy.dns_filter_hosts.clone(),
+            egress_rules: policy.egress_rules.clone(),
+        });
+    }
+    Ok(manifest_egress.with_cli_overrides(
+        policy.allowed_cidrs.clone(),
+        policy.dns_filter_hosts.clone(),
+        policy.block_private.clone(),
+        policy.egress_rules.clone(),
+    ))
+}
+
+fn resolve_pack_allow_list_hosts(
+    allowed_cidrs: &mut Option<Vec<String>>,
+    dns_filter_hosts: Option<&[String]>,
+) {
+    let Some(hosts) = dns_filter_hosts.filter(|h| !h.is_empty()) else {
+        return;
+    };
+    let existing = allowed_cidrs.get_or_insert_with(Vec::new);
+    for entry in hosts {
+        let Some(host) = smolvm_protocol::host_pattern::static_resolution_host(entry) else {
+            continue;
+        };
+        match crate::cli::parsers::resolve_host_to_cidrs(host) {
+            Ok(cidrs) => existing.extend(cidrs),
+            Err(e) => eprintln!(
+                "Warning: could not resolve '{}' for egress policy: {}",
+                host, e
+            ),
+        }
     }
 }
 
@@ -481,33 +563,49 @@ impl PackRunCmd {
         let footer = read_footer_from_sidecar(&sidecar_path)
             .map_err(|e| Error::agent("read footer", e.to_string()))?;
 
-        match verify_sidecar_checksum(&sidecar_path, &footer) {
-            Ok(true) => {
-                if self.debug {
-                    eprintln!("debug: sidecar checksum verified ({:08x})", footer.checksum);
+        // A cache extracted from this very file, unchanged since, was checked
+        // then; checking it again reads the whole pack on every launch.
+        let unchanged = !self.force_extract
+            && extract::get_cache_dir(footer.checksum)
+                .and_then(|dir| extract::extracted_unchanged(&dir, &sidecar_path))
+                .is_ok_and(|recorded| recorded.is_some());
+        if !unchanged {
+            match verify_sidecar_checksum(&sidecar_path, &footer) {
+                Ok(true) => {
+                    if self.debug {
+                        eprintln!("debug: sidecar checksum verified ({:08x})", footer.checksum);
+                    }
                 }
-            }
-            Ok(false) => {
-                return Err(Error::agent(
-                    "verify sidecar",
-                    format!(
-                        "checksum mismatch for {}: sidecar may be corrupt or tampered with.\n\
-                         Try re-packing the image with `smolvm pack`.",
-                        sidecar_path.display()
-                    ),
-                ));
-            }
-            Err(e) => {
-                return Err(Error::agent(
-                    "verify sidecar",
-                    format!("failed to verify checksum: {}", e),
-                ));
+                Ok(false) => {
+                    return Err(Error::agent(
+                        "verify sidecar",
+                        format!(
+                            "checksum mismatch for {}: sidecar may be corrupt or tampered with.\n\
+                             Try re-packing the image with `smolvm pack`.",
+                            sidecar_path.display()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Err(Error::agent(
+                        "verify sidecar",
+                        format!("failed to verify checksum: {}", e),
+                    ));
+                }
             }
         }
 
         // 3. Read manifest (safe now that checksum is verified)
         let manifest = read_manifest_from_sidecar(&sidecar_path)
             .map_err(|e| Error::agent("read manifest", e.to_string()))?;
+        // A pack of a machine with volumes names copies kept in a volume
+        // store; a run in place has no machine to give a clone of them to.
+        if !manifest.volumes.is_empty() && !self.info {
+            return Err(Error::config(
+                "pack run",
+                "this pack's machine mounts named volumes; make a machine from it (`smolvm machine create --name NAME --from FILE.smolmachine`) on a host set to its volume store",
+            ));
+        }
 
         // 4. Handle --info: show manifest and exit
         if self.info {
@@ -563,20 +661,68 @@ impl PackRunCmd {
             }
         }
         let ssh_agent_socket = resolve_ssh_agent_socket(self.ssh_agent)?;
+        let smolvm::pack_export::ValidatedManifestEgress {
+            block_private: effective_block_private,
+            allowed_cidrs: mut effective_allowed_cidrs,
+            dns_filter_hosts: effective_dns_filter_hosts,
+            egress_rules: effective_egress_rules,
+        } = effective_pack_allow_list(self.egress.as_ref(), &manifest)?;
+        let network_enabled = effective_network(
+            self.egress.as_ref(),
+            self.net,
+            manifest.network
+                || effective_block_private.is_some()
+                || effective_allowed_cidrs.is_some()
+                || effective_dns_filter_hosts.is_some()
+                || !effective_egress_rules.is_empty(),
+        );
+        if network_enabled {
+            resolve_pack_allow_list_hosts(
+                &mut effective_allowed_cidrs,
+                effective_dns_filter_hosts.as_deref(),
+            );
+        }
 
         // 6. Extract assets to cache (locked to prevent concurrent extraction races)
         let cache_dir = extract::get_cache_dir(footer.checksum)
             .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
+        // Before extracting: another pack's extraction may evict this entry
+        // until this run holds it.
+        let in_use = extract::mark_in_use(&cache_dir)
+            .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
 
-        extract::extract_sidecar_for_agent(
+        // The cache is named by the CRC-32 anyone can forge: only an extraction
+        // of this very sidecar is reused. With no extraction to compare against,
+        // the digest comes from extracting instead of a read of its own.
+        let (reusable, known_sha256) = if extract::is_extracted(&cache_dir) {
+            let (reusable, digest) = extract::extracted_from(&cache_dir, &sidecar_path, || {
+                extract::file_sha256(&sidecar_path)
+            })
+            .map_err(|e| Error::agent("identify sidecar", e.to_string()))?;
+            (reusable, Some(digest))
+        } else {
+            (false, None)
+        };
+        let fresh = self.force_extract || !reusable;
+        if fresh {
+            refuse_reextract_under_daemon(footer.checksum)?;
+        }
+        let observed_sha256 = extract::extract_sidecar_for_agent_hashed(
             &sidecar_path,
             &cache_dir,
             &footer,
-            self.force_extract,
+            fresh,
             self.debug,
             self.local_bake.then_some(smolvm::VERSION),
         )
         .map_err(|e| Error::agent("extract assets", e.to_string()))?;
+        let sidecar_sha256 = match known_sha256.or(observed_sha256) {
+            Some(digest) => digest,
+            None => extract::file_sha256(&sidecar_path)
+                .map_err(|e| Error::agent("identify sidecar", e.to_string()))?,
+        };
+        extract::record_extracted_from(&cache_dir, &sidecar_sha256, &sidecar_path)
+            .map_err(|e| Error::agent("record extracted sidecar", e.to_string()))?;
 
         // 7. Set up paths — use a unique runtime directory per invocation so
         //    concurrent runs of the same checksum don't conflict on
@@ -590,7 +736,7 @@ impl PackRunCmd {
         } else {
             cache_dir.join("agent-rootfs")
         };
-        let lib_dir = resolve_lib_dir(&cache_dir, self.debug)?;
+        let lib_dir = resolve_lib_dir(&cache_dir, self.debug, false)?;
         let layers_lease = extract::acquire_layers_lease(&cache_dir, self.debug)
             .map_err(|e| Error::agent("acquire layers lease", e.to_string()))?;
         let layers_dir = &layers_lease.path;
@@ -603,11 +749,16 @@ impl PackRunCmd {
         let storage_path = runtime_dir.path().join("storage.ext4");
         let vsock_path = runtime_dir.path().join("agent.sock");
 
-        // CUDA-over-vsock: enabled by the packed machine's manifest flag, the
-        // `--cuda` override, or `SMOLVM_CUDA=1`. When on, the parent runs a host
-        // CUDA server on `cuda_sock` and the launcher bridges the guest's vsock
-        // CUDA port to it (the guest's LD_PRELOADed shims connect out).
-        let cuda_enabled = manifest.cuda || self.cuda || self.auto_graph || env_flag("SMOLVM_CUDA");
+        // CUDA-over-vsock: enabled by `--cuda` (or `--auto-graph`) or
+        // `SMOLVM_CUDA=1`. When on, the parent runs a host CUDA server on
+        // `cuda_sock` and the launcher bridges the guest's vsock CUDA port to it
+        // (the guest's LD_PRELOADed shims connect out). The manifest's own flag
+        // is only a request: whoever wrote the pack does not decide that this
+        // host's CUDA service is reachable from its guest.
+        let cuda_enabled = self.cuda || self.auto_graph || env_flag("SMOLVM_CUDA");
+        if manifest.cuda && !cuda_enabled {
+            eprintln!("note: this pack asks for CUDA; pass --cuda to give it the host's GPU");
+        }
         let cuda_sock = runtime_dir.path().join("cuda.sock");
 
         // Compute auto-sized storage before creating the disk so both the
@@ -640,6 +791,7 @@ impl PackRunCmd {
         let (volume_specs, disk_volumes) =
             smolvm::data::storage::split_disk_volume_specs(&self.volume)?;
         let mounts = HostMount::parse_with_system_mounts(&volume_specs, self.allow_system_mounts)?;
+        reject_mount_owners(&mounts)?;
         smolvm::data::storage::ensure_disk_volumes_distinct(
             &disk_volumes,
             mounts.iter().filter_map(|m| m.target.to_str()),
@@ -648,21 +800,17 @@ impl PackRunCmd {
             .map_err(|e| Error::config("pack run ports", e))?;
         let port_mappings = ports.clone();
 
-        let resources = VmResources {
+        let mut resources = VmResources {
             cpus: self.cpus.unwrap_or(manifest.cpus),
             memory_mib: self.mem.unwrap_or(manifest.mem),
-            network: effective_network(
-                self.egress.as_ref(),
-                self.net,
-                manifest.network,
-                !ports.is_empty(),
-            ),
+            network: network_enabled,
             network_backend: self.net_backend,
             dns: self.dns,
             dns_options: self.dns_option.clone(),
             shm_size: None,
             network_name: None,
             guest_subnet: None,
+            switch: None,
             gpu: manifest.gpu,
             nested_virt: false,
             cuda: cuda_enabled,
@@ -673,27 +821,25 @@ impl PackRunCmd {
             disks: Vec::new(),
             cache_disk: None,
             disk_volumes: disk_volumes.clone(),
-            block_private: self
-                .egress
-                .as_ref()
-                .and_then(|policy| policy.block_private.clone()),
+            volume_mounts: Vec::new(),
+            block_private: effective_block_private,
             gpu_vram_mib: None,
             rosetta: false,
-            allowed_cidrs: self
-                .egress
-                .as_ref()
-                .and_then(|policy| policy.allowed_cidrs.clone()),
-            egress_rules: self
-                .egress
-                .as_ref()
-                .map(|policy| policy.egress_rules.clone())
-                .unwrap_or_default(),
+            no_workspace: false,
+            allowed_cidrs: effective_allowed_cidrs,
+            egress_rules: effective_egress_rules,
         };
+        // A packed machine that asked for the host GPU only gets it when the
+        // host's device nodes answer; see `host_gpu::resolve_for_boot`.
+        smolvm::agent::host_gpu::resolve_for_boot(
+            "packed machine",
+            &mut resources,
+            smolvm::agent::requested_display().is_some(),
+            false,
+        )?;
         validate_requested_network_backend(
             &resources,
-            self.egress
-                .as_ref()
-                .and_then(|policy| policy.dns_filter_hosts.as_deref()),
+            effective_dns_filter_hosts.as_deref(),
             ports.len(),
         )?;
 
@@ -728,10 +874,6 @@ impl PackRunCmd {
         // that already has threads, and a registry pull leaves this one with
         // Security.framework's (#1819). Windows has no fork.
         //
-        // Watched from the parent, which owns the run (#1192); `_boot-vm`
-        // watches its own mounts.
-        #[cfg(target_os = "linux")]
-        let watched_mounts = watched_packed_mounts(&packed_mounts);
         // The CLI as the forked VM child will see its parent (#1193).
         #[cfg(target_os = "linux")]
         let cli_pid = std::process::id() as smolvm::process::Pid;
@@ -739,10 +881,7 @@ impl PackRunCmd {
         let child_pid = {
             let vsock_path_clone = vsock_path.clone();
             let cuda_sock_clone = cuda_sock.clone();
-            let dns_filter_hosts = self
-                .egress
-                .as_ref()
-                .and_then(|policy| policy.dns_filter_hosts.clone());
+            let dns_filter_hosts = effective_dns_filter_hosts;
             smolvm::process::fork_session_leader(move || {
                 // A foreground run's VM ends with the CLI, however the CLI ends:
                 // Ctrl-C reaches only the CLI, since this child leads its own
@@ -782,6 +921,13 @@ impl PackRunCmd {
                 // steal keystrokes or corrupt terminal state.
                 detach_vm_child_stdio();
 
+                // Finish the initial snapshot and watch registration before the
+                // guest can read files; the child owns watches until its VM exits.
+                let _fsnotify_watcher = smolvm::agent::FsNotifyWatcher::start_tagged_after_fork(
+                    config.vsock_socket.to_path_buf(),
+                    watched_packed_mounts(config.mounts),
+                );
+
                 if let Err(e) = launch_agent_vm_dynamic(&krun, &config) {
                     let msg = format!("launch_agent_vm_dynamic failed: {}\n", e);
                     let _ = std::fs::write(&config.console_log, &msg);
@@ -791,9 +937,6 @@ impl PackRunCmd {
             })
             .map_err(|e| Error::agent("fork VM process", e.to_string()))?
         };
-        #[cfg(target_os = "linux")]
-        let _fsnotify_watcher =
-            smolvm::agent::FsNotifyWatcher::start_tagged(vsock_path.clone(), watched_mounts);
 
         #[cfg(not(target_os = "linux"))]
         let child_pid = {
@@ -811,8 +954,10 @@ impl PackRunCmd {
                 .unwrap_or_else(|| runtime_dir.path().join("overlay.raw"));
 
             let boot_config = smolvm::agent::boot_config::BootConfig {
+                startup_ticket: None,
                 rootfs_path: rootfs_path.clone(),
                 storage_disk_path: storage_path.clone(),
+                storage_device: None,
                 overlay_disk_path,
                 vsock_socket: vsock_path.clone(),
                 console_log: Some(console_log_path.clone()),
@@ -827,11 +972,9 @@ impl PackRunCmd {
                 ssh_agent_socket,
                 cuda: false,
                 expose_docker: false,
+                auto_ports: None,
                 published_sockets: Vec::new(),
-                dns_filter_hosts: self
-                    .egress
-                    .as_ref()
-                    .and_then(|policy| policy.dns_filter_hosts.clone()),
+                dns_filter_hosts: effective_dns_filter_hosts,
                 packed_layers_dir: Some(layers_dir.to_path_buf()),
                 packed_layers_dax_window: smolvm::agent::legacy_packed_layers_dax_window(),
                 pack_idmap_source: None,
@@ -931,6 +1074,7 @@ impl PackRunCmd {
         // std::process::exit skips destructors, so drop explicitly first.
         drop(child_guard);
         drop(layers_lease); // releases layers volume lease (detaches if last)
+        drop(in_use);
         std::process::exit(exit_code);
     }
 }
@@ -1814,16 +1958,31 @@ fn run_section_mode(
 ) -> smolvm::Result<()> {
     let cache_dir = extract::get_cache_dir(checksum)
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
+    let in_use = extract::mark_in_use(&cache_dir)
+        .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
 
-    let needs_extract = force_extract || !extract::is_extracted(&cache_dir);
+    let exe =
+        std::env::current_exe().map_err(|e| Error::agent("locate executable", e.to_string()))?;
+    // SAFETY: the section's bytes live for the whole process.
+    let (reusable, digest) = extract::extracted_from(&cache_dir, &exe, || {
+        Ok(extract::bytes_sha256(unsafe {
+            std::slice::from_raw_parts(assets_ptr, assets_size)
+        }))
+    })
+    .map_err(|e| Error::agent("identify packed assets", e.to_string()))?;
+    let needs_extract = force_extract || !reusable;
     if needs_extract {
+        refuse_reextract_under_daemon(checksum)?;
+        extract::clear_for_extraction(&cache_dir);
         unsafe {
             extract::extract_from_section(&cache_dir, assets_ptr, assets_size, debug)
                 .map_err(|e| Error::agent("extract section assets", e.to_string()))?;
         }
+        extract::record_extracted_from(&cache_dir, &digest, &exe)
+            .map_err(|e| Error::agent("record extracted assets", e.to_string()))?;
     }
 
-    run_from_cache(&cache_dir, &manifest, args, debug)
+    run_from_cache(&cache_dir, in_use, &manifest, args, debug)
 }
 
 /// Run from binary-appended assets.
@@ -1840,14 +1999,23 @@ fn run_embedded_mode(
 
     let cache_dir = extract::get_cache_dir(footer.checksum)
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
+    let in_use = extract::mark_in_use(&cache_dir)
+        .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
 
-    let needs_extract = force_extract || !extract::is_extracted(&cache_dir);
+    let (reusable, digest) =
+        extract::extracted_from(&cache_dir, &exe_path, || extract::file_sha256(&exe_path))
+            .map_err(|e| Error::agent("identify packed binary", e.to_string()))?;
+    let needs_extract = force_extract || !reusable;
     if needs_extract {
+        refuse_reextract_under_daemon(footer.checksum)?;
+        extract::clear_for_extraction(&cache_dir);
         extract::extract_from_binary(&exe_path, &cache_dir, &footer, debug)
             .map_err(|e| Error::agent("extract embedded assets", e.to_string()))?;
+        extract::record_extracted_from(&cache_dir, &digest, &exe_path)
+            .map_err(|e| Error::agent("record extracted assets", e.to_string()))?;
     }
 
-    run_from_cache(&cache_dir, &manifest, args, debug)
+    run_from_cache(&cache_dir, in_use, &manifest, args, debug)
 }
 
 /// Shared launch path for section and embedded modes.
@@ -1855,12 +2023,13 @@ fn run_embedded_mode(
 /// Assets are already extracted to `cache_dir`. Boot VM and run the command.
 fn run_from_cache(
     cache_dir: &Path,
+    in_use: extract::PackInUse,
     manifest: &smolvm_pack::PackManifest,
     args: PackedRunArgs,
     debug: bool,
 ) -> smolvm::Result<()> {
     let rootfs_path = cache_dir.join("agent-rootfs");
-    let lib_dir = resolve_lib_dir(cache_dir, debug)?;
+    let lib_dir = resolve_lib_dir(cache_dir, debug, true)?;
     let layers_lease = extract::acquire_layers_lease(cache_dir, debug)
         .map_err(|e| Error::agent("acquire layers lease", e.to_string()))?;
     let layers_dir = &layers_lease.path;
@@ -1900,6 +2069,7 @@ fn run_from_cache(
     let (volume_specs, disk_volumes) =
         smolvm::data::storage::split_disk_volume_specs(&args.volume)?;
     let mounts = HostMount::parse_with_system_mounts(&volume_specs, args.allow_system_mounts)?;
+    reject_mount_owners(&mounts)?;
     smolvm::data::storage::ensure_disk_volumes_distinct(
         &disk_volumes,
         mounts.iter().filter_map(|m| m.target.to_str()),
@@ -1907,16 +2077,35 @@ fn run_from_cache(
     let ports = PortMappingSpec::expand_all(&args.port)
         .map_err(|e| Error::config("packed run ports", e))?;
     let port_mappings = ports.clone();
-    let resources = VmResources {
+    let smolvm::pack_export::ValidatedManifestEgress {
+        block_private: effective_block_private,
+        allowed_cidrs: mut effective_allowed_cidrs,
+        dns_filter_hosts: effective_dns_filter_hosts,
+        egress_rules: effective_egress_rules,
+    } = effective_pack_allow_list(None, manifest)?;
+    let network_enabled = args.net
+        || manifest.network
+        || effective_block_private.is_some()
+        || effective_allowed_cidrs.is_some()
+        || effective_dns_filter_hosts.is_some()
+        || !effective_egress_rules.is_empty();
+    if network_enabled {
+        resolve_pack_allow_list_hosts(
+            &mut effective_allowed_cidrs,
+            effective_dns_filter_hosts.as_deref(),
+        );
+    }
+    let mut resources = VmResources {
         cpus: args.cpus.unwrap_or(manifest.cpus),
         memory_mib: args.mem.unwrap_or(manifest.mem),
-        network: args.net || manifest.network || !ports.is_empty(),
+        network: network_enabled,
         network_backend: args.net_backend,
         dns: args.dns,
         dns_options: args.dns_option.clone(),
         shm_size: None,
         network_name: None,
         guest_subnet: None,
+        switch: None,
         gpu: manifest.gpu,
         nested_virt: false,
         cuda: manifest.cuda,
@@ -1927,13 +2116,27 @@ fn run_from_cache(
         disks: Vec::new(),
         cache_disk: None,
         disk_volumes: disk_volumes.clone(),
-        block_private: None,
+        volume_mounts: Vec::new(),
+        block_private: effective_block_private,
         gpu_vram_mib: None,
         rosetta: false,
-        allowed_cidrs: None,
-        egress_rules: Vec::new(),
+        no_workspace: false,
+        allowed_cidrs: effective_allowed_cidrs,
+        egress_rules: effective_egress_rules,
     };
-    validate_requested_network_backend(&resources, None, ports.len())?;
+    // A packed machine that asked for the host GPU only gets it when the
+    // host's device nodes answer; see `host_gpu::resolve_for_boot`.
+    smolvm::agent::host_gpu::resolve_for_boot(
+        "packed machine",
+        &mut resources,
+        smolvm::agent::requested_display().is_some(),
+        false,
+    )?;
+    validate_requested_network_backend(
+        &resources,
+        effective_dns_filter_hosts.as_deref(),
+        ports.len(),
+    )?;
 
     let packed_mounts = mounts_to_packed(&mounts);
 
@@ -1943,58 +2146,59 @@ fn run_from_cache(
     let console_log_path = runtime_dir.path().join("console.log");
     let vsock_path_clone = vsock_path.clone();
     // As in a packed `run`: Linux forks, macOS and Windows boot in `_boot-vm`
-    // (#1819), the parent watches mounts (#1192) and the VM ends with the CLI
-    // (#1193).
-    #[cfg(target_os = "linux")]
-    let watched_mounts = watched_packed_mounts(&packed_mounts);
+    // (#1819); the child establishes its mount watches before guest launch
+    // and the VM ends with the CLI (#1193).
     #[cfg(target_os = "linux")]
     let cli_pid = std::process::id() as smolvm::process::Pid;
     #[cfg(target_os = "linux")]
-    let child_pid = smolvm::process::fork_session_leader(move || {
-        smolvm::process::exit_when_parent_is_not(cli_pid);
+    let child_pid = {
+        let dns_filter_hosts = effective_dns_filter_hosts;
+        smolvm::process::fork_session_leader(move || {
+            smolvm::process::exit_when_parent_is_not(cli_pid);
 
-        let krun = match unsafe { KrunFunctions::load(&lib_dir) } {
-            Ok(k) => k,
-            Err(e) => {
-                eprintln!("failed to load libkrun: {}", e);
-                smolvm::process::exit_child(1);
+            let krun = match unsafe { KrunFunctions::load(&lib_dir) } {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("failed to load libkrun: {}", e);
+                    smolvm::process::exit_child(1);
+                }
+            };
+
+            let config = PackedLaunchConfig {
+                rootfs_path: &rootfs_path,
+                storage_path: &storage_path,
+                vsock_socket: &vsock_path_clone,
+                layers_dir,
+                mounts: &packed_mounts,
+                port_mappings: &port_mappings,
+                resources,
+                overlay_path: overlay_runtime_path.as_deref(),
+                debug,
+                console_log: console_log_path,
+                // CUDA-over-vsock for the persistent/daemon packed paths is not
+                // wired yet; the `run` path starts the host server.
+                cuda_socket: None,
+                ssh_agent_socket: ssh_agent_socket.as_deref(),
+                dns_filter_hosts,
+            };
+
+            // Detach from parent's terminal so libkrun doesn't
+            // steal keystrokes or corrupt terminal state.
+            detach_vm_child_stdio();
+
+            let _fsnotify_watcher = smolvm::agent::FsNotifyWatcher::start_tagged_after_fork(
+                config.vsock_socket.to_path_buf(),
+                watched_packed_mounts(config.mounts),
+            );
+
+            if let Err(e) = launch_agent_vm_dynamic(&krun, &config) {
+                let msg = format!("launch_agent_vm_dynamic failed: {}\n", e);
+                let _ = std::fs::write(&config.console_log, &msg);
             }
-        };
-
-        let config = PackedLaunchConfig {
-            rootfs_path: &rootfs_path,
-            storage_path: &storage_path,
-            vsock_socket: &vsock_path_clone,
-            layers_dir,
-            mounts: &packed_mounts,
-            port_mappings: &port_mappings,
-            resources,
-            overlay_path: overlay_runtime_path.as_deref(),
-            debug,
-            console_log: console_log_path,
-            // CUDA-over-vsock for the persistent/daemon packed paths is not
-            // wired yet; the `run` path starts the host server.
-            cuda_socket: None,
-            ssh_agent_socket: ssh_agent_socket.as_deref(),
-            // Packed binaries carry no egress flags; policy comes only from a
-            // `machine run` hand-off.
-            dns_filter_hosts: None,
-        };
-
-        // Detach from parent's terminal so libkrun doesn't
-        // steal keystrokes or corrupt terminal state.
-        detach_vm_child_stdio();
-
-        if let Err(e) = launch_agent_vm_dynamic(&krun, &config) {
-            let msg = format!("launch_agent_vm_dynamic failed: {}\n", e);
-            let _ = std::fs::write(&config.console_log, &msg);
-        }
-        smolvm::process::exit_child(1);
-    })
-    .map_err(|e| Error::agent("fork VM process", e.to_string()))?;
-    #[cfg(target_os = "linux")]
-    let _fsnotify_watcher =
-        smolvm::agent::FsNotifyWatcher::start_tagged(vsock_path.clone(), watched_mounts);
+            smolvm::process::exit_child(1);
+        })
+        .map_err(|e| Error::agent("fork VM process", e.to_string()))?
+    };
 
     // Re-spawn this executable as `_boot-vm <config>`, mirroring the non-packed
     // launcher and the `--sidecar` path. BootConfig carries the same packed
@@ -2006,8 +2210,10 @@ fn run_from_cache(
             .clone()
             .unwrap_or_else(|| runtime_dir.path().join("overlay.raw"));
         let boot_config = smolvm::agent::boot_config::BootConfig {
+            startup_ticket: None,
             rootfs_path: rootfs_path.clone(),
             storage_disk_path: storage_path.clone(),
+            storage_device: None,
             overlay_disk_path,
             vsock_socket: vsock_path.clone(),
             console_log: Some(console_log_path.clone()),
@@ -2022,8 +2228,9 @@ fn run_from_cache(
             ssh_agent_socket,
             cuda: false,
             expose_docker: false,
+            auto_ports: None,
             published_sockets: Vec::new(),
-            dns_filter_hosts: None,
+            dns_filter_hosts: effective_dns_filter_hosts,
             packed_layers_dir: Some(layers_dir.to_path_buf()),
             packed_layers_dax_window: smolvm::agent::legacy_packed_layers_dax_window(),
             pack_idmap_source: None,
@@ -2093,6 +2300,7 @@ fn run_from_cache(
 
     drop(child_guard);
     drop(layers_lease);
+    drop(in_use);
     std::process::exit(exit_code);
 }
 
@@ -2194,14 +2402,61 @@ fn read_manifest_for_mode(mode: &PackedMode) -> smolvm::Result<smolvm_pack::Pack
     }
 }
 
+/// A re-extraction empties the cache dir, which a running daemon of the same
+/// checksum is using: refuse it then rather than pull its files away.
+fn refuse_reextract_under_daemon(checksum: u32) -> smolvm::Result<()> {
+    if is_daemon_running(checksum) {
+        return Err(Error::agent(
+            "extract assets",
+            "this pack's cache must be extracted again, and its daemon is running from it: \
+             stop the daemon first",
+        ));
+    }
+    Ok(())
+}
+
 /// Ensure assets are extracted to the cache directory for the given mode.
 fn ensure_extracted(mode: &PackedMode, force: bool, debug: bool) -> smolvm::Result<PathBuf> {
     let checksum = mode_checksum(mode);
     let cache_dir = extract::get_cache_dir(checksum)
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
 
-    let needs_extract = force || !extract::is_extracted(&cache_dir);
+    // The cache is named by the CRC-32 anyone can forge: only an extraction of
+    // this very artifact is reused.
+    let (source, reusable, digest) = match mode {
+        #[cfg(target_os = "macos")]
+        PackedMode::Section {
+            assets_ptr,
+            assets_size,
+            ..
+        } => {
+            let exe = std::env::current_exe()
+                .map_err(|e| Error::agent("locate executable", e.to_string()))?;
+            let (reusable, digest) = extract::extracted_from(&cache_dir, &exe, || {
+                Ok(extract::bytes_sha256(unsafe {
+                    std::slice::from_raw_parts(*assets_ptr, *assets_size)
+                }))
+            })
+            .map_err(|e| Error::agent("identify packed assets", e.to_string()))?;
+            (exe, reusable, digest)
+        }
+        PackedMode::Embedded { exe_path, .. } => {
+            let (reusable, digest) =
+                extract::extracted_from(&cache_dir, exe_path, || extract::file_sha256(exe_path))
+                    .map_err(|e| Error::agent("identify packed binary", e.to_string()))?;
+            (exe_path.clone(), reusable, digest)
+        }
+        PackedMode::Sidecar { sidecar_path, .. } => {
+            let (reusable, digest) = extract::extracted_from(&cache_dir, sidecar_path, || {
+                extract::file_sha256(sidecar_path)
+            })
+            .map_err(|e| Error::agent("identify sidecar", e.to_string()))?;
+            (sidecar_path.clone(), reusable, digest)
+        }
+    };
+    let needs_extract = force || !reusable;
     if needs_extract {
+        extract::clear_for_extraction(&cache_dir);
         match mode {
             #[cfg(target_os = "macos")]
             PackedMode::Section {
@@ -2223,10 +2478,18 @@ fn ensure_extracted(mode: &PackedMode, force: bool, debug: bool) -> smolvm::Resu
                 footer,
                 ..
             } => {
-                extract::extract_sidecar(sidecar_path, &cache_dir, footer, force, debug)
-                    .map_err(|e| Error::agent("extract sidecar assets", e.to_string()))?;
+                extract::extract_sidecar_into_pack_cache(
+                    sidecar_path,
+                    &cache_dir,
+                    footer,
+                    true,
+                    debug,
+                )
+                .map_err(|e| Error::agent("extract sidecar assets", e.to_string()))?;
             }
         }
+        extract::record_extracted_from(&cache_dir, &digest, &source)
+            .map_err(|e| Error::agent("record extracted assets", e.to_string()))?;
     }
 
     Ok(cache_dir)
@@ -2272,6 +2535,19 @@ fn daemon_start(
     let checksum = mode_checksum(mode);
     let manifest = read_manifest_for_mode(mode)?;
 
+    // Before extracting: a re-extraction empties the cache dir, which a running
+    // daemon is using.
+    if is_daemon_running(checksum) {
+        let (pid, _) = read_daemon_pid(checksum).unwrap();
+        println!("Daemon already running (PID: {})", pid);
+        return Ok(());
+    }
+
+    // Held from before extracting until the VM process's own lease replaces it.
+    let in_use = extract::get_cache_dir(checksum)
+        .and_then(|cache_dir| extract::mark_in_use(&cache_dir))
+        .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
+
     // Extract assets to cache
     let cache_dir = ensure_extracted(mode, force_extract, debug)?;
 
@@ -2279,13 +2555,6 @@ fn daemon_start(
     let daemon = cache_dir.join("daemon");
     std::fs::create_dir_all(&daemon)
         .map_err(|e| Error::agent("create daemon dir", e.to_string()))?;
-
-    // Check if already running
-    if is_daemon_running(checksum) {
-        let (pid, _) = read_daemon_pid(checksum).unwrap();
-        println!("Daemon already running (PID: {})", pid);
-        return Ok(());
-    }
     let ssh_agent_socket = resolve_ssh_agent_socket(args.ssh_agent)?;
 
     // Clean up stale PID/socket files from previous runs
@@ -2330,6 +2599,7 @@ fn daemon_start(
     let (volume_specs, disk_volumes) =
         smolvm::data::storage::split_disk_volume_specs(&args.volume)?;
     let mounts = HostMount::parse_with_system_mounts(&volume_specs, args.allow_system_mounts)?;
+    reject_mount_owners(&mounts)?;
     smolvm::data::storage::ensure_disk_volumes_distinct(
         &disk_volumes,
         mounts.iter().filter_map(|m| m.target.to_str()),
@@ -2337,16 +2607,35 @@ fn daemon_start(
     let ports = PortMappingSpec::expand_all(&args.port)
         .map_err(|e| Error::config("packed start ports", e))?;
     let port_mappings = ports.clone();
-    let resources = VmResources {
+    let smolvm::pack_export::ValidatedManifestEgress {
+        block_private: effective_block_private,
+        allowed_cidrs: mut effective_allowed_cidrs,
+        dns_filter_hosts: effective_dns_filter_hosts,
+        egress_rules: effective_egress_rules,
+    } = effective_pack_allow_list(None, &manifest)?;
+    let network_enabled = args.net
+        || manifest.network
+        || effective_block_private.is_some()
+        || effective_allowed_cidrs.is_some()
+        || effective_dns_filter_hosts.is_some()
+        || !effective_egress_rules.is_empty();
+    if network_enabled {
+        resolve_pack_allow_list_hosts(
+            &mut effective_allowed_cidrs,
+            effective_dns_filter_hosts.as_deref(),
+        );
+    }
+    let mut resources = VmResources {
         cpus: args.cpus.unwrap_or(manifest.cpus),
         memory_mib: args.mem.unwrap_or(manifest.mem),
-        network: args.net || manifest.network || !ports.is_empty(),
+        network: network_enabled,
         network_backend: args.net_backend,
         dns: args.dns,
         dns_options: args.dns_option.clone(),
         shm_size: None,
         network_name: None,
         guest_subnet: None,
+        switch: None,
         gpu: manifest.gpu,
         nested_virt: false,
         cuda: manifest.cuda,
@@ -2357,18 +2646,36 @@ fn daemon_start(
         disks: Vec::new(),
         cache_disk: None,
         disk_volumes: disk_volumes.clone(),
-        block_private: None,
+        volume_mounts: Vec::new(),
+        block_private: effective_block_private,
         gpu_vram_mib: None,
         rosetta: false,
-        allowed_cidrs: None,
-        egress_rules: Vec::new(),
+        no_workspace: false,
+        allowed_cidrs: effective_allowed_cidrs,
+        egress_rules: effective_egress_rules,
     };
-    validate_requested_network_backend(&resources, None, ports.len())?;
+    // A packed machine that asked for the host GPU only gets it when the
+    // host's device nodes answer; see `host_gpu::resolve_for_boot`.
+    smolvm::agent::host_gpu::resolve_for_boot(
+        "packed machine",
+        &mut resources,
+        smolvm::agent::requested_display().is_some(),
+        false,
+    )?;
+    validate_requested_network_backend(
+        &resources,
+        effective_dns_filter_hosts.as_deref(),
+        ports.len(),
+    )?;
 
     let packed_mounts = mounts_to_packed(&mounts);
 
     let rootfs_path = cache_dir.join("agent-rootfs");
-    let lib_dir = resolve_lib_dir(&cache_dir, debug)?;
+    let lib_dir = resolve_lib_dir(
+        &cache_dir,
+        debug,
+        !matches!(mode, PackedMode::Sidecar { .. }),
+    )?;
     // Use a temporary RAII lease to mount the volume for the launch config.
     // The persistent daemon lease is created after fork with the real child
     // PID. If fork fails, the RAII lease cleans up normally. If fork
@@ -2402,8 +2709,10 @@ fn daemon_start(
     let child_pid = {
         let _ = (&packed_mounts, &port_mappings, &vsock_path_clone);
         let boot_config = smolvm::agent::boot_config::BootConfig {
+            startup_ticket: None,
             rootfs_path: rootfs_path.clone(),
             storage_disk_path: storage_path.clone(),
+            storage_device: None,
             overlay_disk_path: overlay_daemon_path
                 .clone()
                 .unwrap_or_else(|| daemon.join("overlay.raw")),
@@ -2420,8 +2729,9 @@ fn daemon_start(
             ssh_agent_socket: ssh_agent_socket.clone(),
             cuda: false,
             expose_docker: false,
+            auto_ports: None,
             published_sockets: Vec::new(),
-            dns_filter_hosts: None,
+            dns_filter_hosts: effective_dns_filter_hosts,
             packed_layers_dir: Some(layers_dir.to_path_buf()),
             packed_layers_dax_window: smolvm::agent::legacy_packed_layers_dax_window(),
             pack_idmap_source: None,
@@ -2442,59 +2752,60 @@ fn daemon_start(
         )?
     };
     #[cfg(target_os = "linux")]
-    let child_pid = smolvm::process::fork_session_leader(move || {
-        let krun = match unsafe { KrunFunctions::load(&lib_dir) } {
-            Ok(k) => k,
-            Err(e) => {
-                eprintln!("failed to load libkrun: {}", e);
-                smolvm::process::exit_child(1);
+    let child_pid = {
+        let dns_filter_hosts = effective_dns_filter_hosts;
+        smolvm::process::fork_session_leader(move || {
+            let krun = match unsafe { KrunFunctions::load(&lib_dir) } {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("failed to load libkrun: {}", e);
+                    smolvm::process::exit_child(1);
+                }
+            };
+
+            let config = PackedLaunchConfig {
+                rootfs_path: &rootfs_path,
+                storage_path: &storage_path,
+                vsock_socket: &vsock_path_clone,
+                layers_dir: &layers_dir,
+                mounts: &packed_mounts,
+                port_mappings: &port_mappings,
+                resources,
+                overlay_path: overlay_daemon_path.as_deref(),
+                debug,
+                console_log: console_log_path,
+                // CUDA-over-vsock for the persistent/daemon packed paths is not
+                // wired yet; the `run` path starts the host server.
+                cuda_socket: None,
+                ssh_agent_socket: ssh_agent_socket.as_deref(),
+                dns_filter_hosts,
+            };
+
+            // Detach from parent's terminal before launching the VM.
+            // Without this, libkrun's threads inherit stdin and steal
+            // keystrokes from the user's shell.
+            detach_vm_child_stdio();
+
+            // The daemon outlives the CLI, so it watches its own mounts, with a
+            // watcher that works in a forked child on macOS (#1192).
+            let _fsnotify_watcher = smolvm::agent::FsNotifyWatcher::start_tagged_after_fork(
+                config.vsock_socket.to_path_buf(),
+                config
+                    .mounts
+                    .iter()
+                    .filter(|mount| !mount.staged)
+                    .map(|mount| (PathBuf::from(&mount.host_path), mount.tag.clone())),
+            );
+
+            if let Err(e) = launch_agent_vm_dynamic(&krun, &config) {
+                let msg = format!("launch_agent_vm_dynamic failed: {}\n", e);
+                let _ = std::fs::write(&config.console_log, &msg);
             }
-        };
 
-        let config = PackedLaunchConfig {
-            rootfs_path: &rootfs_path,
-            storage_path: &storage_path,
-            vsock_socket: &vsock_path_clone,
-            layers_dir: &layers_dir,
-            mounts: &packed_mounts,
-            port_mappings: &port_mappings,
-            resources,
-            overlay_path: overlay_daemon_path.as_deref(),
-            debug,
-            console_log: console_log_path,
-            // CUDA-over-vsock for the persistent/daemon packed paths is not
-            // wired yet; the `run` path starts the host server.
-            cuda_socket: None,
-            ssh_agent_socket: ssh_agent_socket.as_deref(),
-            // Packed binaries carry no egress flags; policy comes only from a
-            // `machine run` hand-off.
-            dns_filter_hosts: None,
-        };
-
-        // Detach from parent's terminal before launching the VM.
-        // Without this, libkrun's threads inherit stdin and steal
-        // keystrokes from the user's shell.
-        detach_vm_child_stdio();
-
-        // The daemon outlives the CLI, so it watches its own mounts, with a
-        // watcher that works in a forked child on macOS (#1192).
-        let _fsnotify_watcher = smolvm::agent::FsNotifyWatcher::start_tagged_after_fork(
-            config.vsock_socket.to_path_buf(),
-            config
-                .mounts
-                .iter()
-                .filter(|mount| !mount.staged)
-                .map(|mount| (PathBuf::from(&mount.host_path), mount.tag.clone())),
-        );
-
-        if let Err(e) = launch_agent_vm_dynamic(&krun, &config) {
-            let msg = format!("launch_agent_vm_dynamic failed: {}\n", e);
-            let _ = std::fs::write(&config.console_log, &msg);
-        }
-
-        smolvm::process::exit_child(1);
-    })
-    .map_err(|e| Error::agent("fork VM process", e.to_string()))?;
+            smolvm::process::exit_child(1);
+        })
+        .map_err(|e| Error::agent("fork VM process", e.to_string()))?
+    };
 
     // Capture child start time for PID identity verification
     let child_start_time = {
@@ -2526,6 +2837,9 @@ fn daemon_start(
     // volume would be detached between Drop and this call.
     extract::acquire_daemon_lease(&cache_dir, child_pid, debug)
         .map_err(|e| Error::agent("acquire daemon lease", e.to_string()))?;
+    extract::mark_daemon_in_use(&cache_dir, child_pid as u32)
+        .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
+    drop(in_use);
 
     if debug {
         eprintln!("debug: forked VM process with PID {}", child_pid);
@@ -2645,6 +2959,7 @@ fn daemon_stop(checksum: u32, debug: bool) -> smolvm::Result<()> {
     let cache_dir = extract::get_cache_dir(checksum)
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
     extract::release_daemon_lease(&cache_dir);
+    extract::clear_daemon_in_use(&cache_dir);
 
     println!("Daemon stopped");
     Ok(())
@@ -2692,6 +3007,24 @@ fn daemon_status(checksum: u32) -> smolvm::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `.smolmachine` is data: libraries extracted from it are never what
+    /// `smolvm pack run` loads, while a packed binary's own assets still are.
+    #[test]
+    fn a_sidecars_own_libraries_are_never_loaded() {
+        if std::env::var_os(smolvm::data::consts::ENV_SMOLVM_LIB_DIR).is_some() {
+            return;
+        }
+        let cache = tempfile::tempdir().unwrap();
+        let planted = cache.path().join("lib");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::write(planted.join("libkrun.so"), b"not ours").unwrap();
+        // The host's install, or no library at all: never the pack's.
+        if let Ok(dir) = resolve_lib_dir(cache.path(), false, false) {
+            assert_ne!(dir, planted);
+        }
+        assert_eq!(resolve_lib_dir(cache.path(), false, true).unwrap(), planted);
+    }
 
     /// Regression for #1315: CLI `--secret-env`/`--secret-file` refs must reach
     /// the workload env when a run is served through the pack-run path (e.g.
@@ -2753,7 +3086,7 @@ mod tests {
     fn resolved_policy_decides_network_instead_of_the_baked_manifest() {
         // The baked artifact's manifest records the bake VM's networking
         // (enabled, for the pull); the workload asked for none. The override
-        // must win, and ports must not re-enable it either.
+        // must win.
         let closed = ResolvedEgressPolicy {
             network_override: Some(false),
             allowed_cidrs: None,
@@ -2761,13 +3094,13 @@ mod tests {
             block_private: None,
             egress_rules: Vec::new(),
         };
-        assert!(!effective_network(Some(&closed), false, true, true));
+        assert!(!effective_network(Some(&closed), false, true));
 
         let open = ResolvedEgressPolicy {
             network_override: Some(true),
             ..Default::default()
         };
-        assert!(effective_network(Some(&open), false, false, false));
+        assert!(effective_network(Some(&open), false, false));
     }
 
     #[test]
@@ -2781,16 +3114,103 @@ mod tests {
             block_private: None,
             egress_rules: Vec::new(),
         };
-        assert!(effective_network(Some(&policy), false, true, false));
-        assert!(!effective_network(Some(&policy), false, false, false));
+        assert!(effective_network(Some(&policy), false, true));
+        assert!(!effective_network(Some(&policy), false, false));
     }
 
     #[test]
-    fn no_policy_preserves_the_flag_manifest_port_default() {
-        assert!(!effective_network(None, false, false, false));
-        assert!(effective_network(None, true, false, false));
-        assert!(effective_network(None, false, true, false));
-        assert!(effective_network(None, false, false, true));
+    fn no_policy_leaves_the_flag_and_manifest_to_decide() {
+        assert!(!effective_network(None, false, false));
+        assert!(effective_network(None, true, false));
+        assert!(effective_network(None, false, true));
+    }
+
+    #[test]
+    fn a_published_port_alone_gives_a_pack_no_egress() {
+        // `pack run -p` without --net on a pack built without networking:
+        // the port is served, and the launcher denies every outbound flow.
+        let resources = VmResources {
+            network: effective_network(None, false, false),
+            ..Default::default()
+        };
+        let plan = smolvm::network::plan_launch_network(&resources, None, 1);
+        assert_ne!(plan.backend, smolvm::network::EffectiveNetworkBackend::None);
+        assert!(!plan.outbound);
+    }
+
+    #[test]
+    fn effective_pack_allow_list_preserves_manifest_unless_overridden() {
+        let mut manifest = smolvm_pack::PackManifest::new(
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        manifest.allowed_cidrs = Some(vec!["1.1.1.1/32".to_string()]);
+        manifest.dns_filter_hosts = Some(vec!["pypi.org".to_string()]);
+        manifest.egress_rules = vec![smolvm_protocol::EgressRule {
+            transport: None,
+            cidr: Some("10.0.0.0/8".to_string()),
+            ports: None,
+            action: smolvm_protocol::RuleAction::Deny,
+        }];
+
+        // Direct `pack run` (`egress: None`) keeps the manifest's allow-list and rules.
+        assert_eq!(
+            effective_pack_allow_list(None, &manifest).unwrap(),
+            smolvm::pack_export::ValidatedManifestEgress {
+                block_private: None,
+                allowed_cidrs: Some(vec!["1.1.1.1/32".to_string()]),
+                dns_filter_hosts: Some(vec!["pypi.org".to_string()]),
+                egress_rules: manifest.egress_rules.clone(),
+            }
+        );
+
+        // `machine run` handoff with no egress flags (`ResolvedEgressPolicy::default()`)
+        // also keeps the manifest's allow-list and rules.
+        let empty = ResolvedEgressPolicy::default();
+        assert_eq!(
+            effective_pack_allow_list(Some(&empty), &manifest).unwrap(),
+            smolvm::pack_export::ValidatedManifestEgress {
+                block_private: None,
+                allowed_cidrs: Some(vec!["1.1.1.1/32".to_string()]),
+                dns_filter_hosts: Some(vec!["pypi.org".to_string()]),
+                egress_rules: manifest.egress_rules.clone(),
+            }
+        );
+
+        // Any explicit caller allow-list replaces the manifest's allow-list as a unit
+        // while keeping the manifest's deny rules unless overridden.
+        let override_hosts = ResolvedEgressPolicy {
+            dns_filter_hosts: Some(vec!["*.example.com".to_string()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_pack_allow_list(Some(&override_hosts), &manifest).unwrap(),
+            smolvm::pack_export::ValidatedManifestEgress {
+                block_private: None,
+                allowed_cidrs: None,
+                dns_filter_hosts: Some(vec!["*.example.com".to_string()]),
+                egress_rules: manifest.egress_rules.clone(),
+            }
+        );
+
+        // Explicitly disabling networking (`network_override: Some(false)`) clears
+        // the manifest's deny rules as well as its allow-list so they do not
+        // re-enable networking at launch.
+        let disabled = ResolvedEgressPolicy {
+            network_override: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_pack_allow_list(Some(&disabled), &manifest).unwrap(),
+            smolvm::pack_export::ValidatedManifestEgress {
+                block_private: None,
+                allowed_cidrs: None,
+                dns_filter_hosts: None,
+                egress_rules: Vec::new(),
+            }
+        );
     }
 
     #[test]

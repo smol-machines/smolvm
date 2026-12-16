@@ -41,7 +41,7 @@ setup_frozen_golden() {
     cleanup_fork
     "$SMOLVM" machine create --name "$GOLD" >/dev/null 2>&1 || return 1
     "$SMOLVM" machine start --name "$GOLD" --forkable >/dev/null 2>&1 || return 1
-    "$SMOLVM" machine fork --golden "$GOLD" --name "$C1" >/dev/null 2>&1 || return 1
+    "$SMOLVM" machine fork --golden "$GOLD" --name "$C1" --freeze-source >/dev/null 2>&1 || return 1
 }
 
 if ! setup_frozen_golden; then
@@ -77,7 +77,8 @@ test_stop_refuses() {
     local out exit_code=0
     out=$("$SMOLVM" machine stop --name "$GOLD" 2>&1) || exit_code=$?
     echo "stop output: $out (exit $exit_code)"
-    [[ $exit_code -ne 0 ]] && [[ "$out" == *"fork base"* ]]
+    [[ $exit_code -ne 0 ]] || return 1
+    test_golden_state_is_frozen
 }
 
 # BUG-142: start must refuse (not reap-then-error).
@@ -85,7 +86,8 @@ test_start_refuses() {
     local out exit_code=0
     out=$("$SMOLVM" machine start --name "$GOLD" 2>&1) || exit_code=$?
     echo "start output: $out (exit $exit_code)"
-    [[ $exit_code -ne 0 ]] && [[ "$out" == *"fork base"* ]]
+    [[ $exit_code -ne 0 ]] || return 1
+    test_golden_state_is_frozen
 }
 
 # BUG-142: after the refused stop/start, the golden is still a usable fork
@@ -95,7 +97,9 @@ test_golden_still_forkable() {
     local out exit_code=0
     out=$(run_with_timeout 30 "$SMOLVM" machine fork --golden "$GOLD" --name "$C2" 2>&1) || exit_code=$?
     echo "fork output: $out (exit $exit_code)"
-    [[ $exit_code -eq 0 ]] && [[ "$out" == *"Forked"* ]]
+    [[ $exit_code -eq 0 ]] || return 1
+    out=$(run_with_timeout 15 "$SMOLVM" machine exec --name "$C2" -- echo "new-clone-alive" 2>&1) || return 1
+    [[ "$out" == *"new-clone-alive"* ]]
 }
 
 # The original clone keeps running through all of the above.
@@ -106,23 +110,35 @@ test_original_clone_alive() {
     [[ "$out" == *"clone-alive"* ]]
 }
 
-# delete --force breaks the chain and reaps the golden's VMM (no orphan).
-test_force_delete_reaps_golden() {
+# --force skips confirmation; it must not delete a source its children still need.
+test_force_delete_refuses() {
+    local out exit_code=0
+    out=$("$SMOLVM" machine delete --name "$GOLD" -f 2>&1) || exit_code=$?
+    echo "delete output: $out (exit $exit_code)"
+    [[ $exit_code -ne 0 ]] || return 1
+    test_golden_state_is_frozen
+}
+
+# delete --cascade removes dependent children and reaps the golden's VMM (no orphan).
+test_cascade_delete_reaps_golden() {
     local pid
     pid=$("$SMOLVM" machine status --name "$GOLD" --json 2>/dev/null |
         sed -nE 's/.*"pid":[[:space:]]*([0-9]+).*/\1/p' | head -1)
     [[ -n "$pid" ]] || {
-        echo "FAIL: golden PID missing before force delete"; return 1; }
+        echo "FAIL: golden PID missing before cascade delete"; return 1; }
 
-    "$SMOLVM" machine delete --name "$GOLD" -f >/dev/null 2>&1 || return 1
+    "$SMOLVM" machine delete --name "$GOLD" --cascade >/dev/null 2>&1 || return 1
     if kill -0 "$pid" 2>/dev/null; then
-        echo "FAIL: golden process $pid still alive after force delete"
+        echo "FAIL: golden process $pid still alive after cascade delete"
         return 1
     fi
-    # Golden record is gone.
-    "$SMOLVM" machine ls --json 2>/dev/null | grep -q "\"name\":\"$GOLD\"" && {
-        echo "FAIL: golden record still present after force delete"; return 1; }
-    echo "golden record removed"
+    # Cascade removes both the source record and its dependent children.
+    "$SMOLVM" machine ls --json 2>/dev/null | python3 -c '
+import json, sys
+remaining = {machine["name"] for machine in json.load(sys.stdin)} & set(sys.argv[1:])
+assert not remaining, "records remain after cascade delete: " + str(remaining)
+' "$GOLD" "$C1" "$C2" || return 1
+    echo "golden and child records removed"
     return 0
 }
 
@@ -132,6 +148,7 @@ run_test "BUG-142: stop refuses on a fork base"         test_stop_refuses       
 run_test "BUG-142: start refuses on a fork base"        test_start_refuses               || true
 run_test "BUG-142: golden still forkable after refusal" test_golden_still_forkable       || true
 run_test "Original clone stays alive throughout"        test_original_clone_alive        || true
-run_test "delete --force reaps golden (no orphan)"      test_force_delete_reaps_golden   || true
+run_test "delete --force refuses on a fork base"        test_force_delete_refuses        || true
+run_test "delete --cascade reaps golden (no orphan)"    test_cascade_delete_reaps_golden || true
 
 print_summary "Fork-base Guard Tests"

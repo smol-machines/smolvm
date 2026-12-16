@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <sub><b>English</b> · <a href="docs/readme/README.zh-CN.md">中文</a> · <a href="docs/readme/README.ja.md">日本語</a> · <a href="docs/readme/README.ko.md">한국어</a></sub>
+  <sub><b>English</b> · <a href="docs/readme/README.zh-CN.md">中文</a> · <a href="docs/readme/README.ja.md">日本語</a> · <a href="docs/readme/README.ko.md">한국어</a> · <a href="docs/readme/README.ru.md">Русский</a> · <a href="docs/readme/README.es.md">Español</a> · <a href="docs/readme/README.de.md">Deutsch</a></sub>
 </p>
 
 smolvm
@@ -44,7 +44,7 @@ smolvm machine run --net -it --image alpine -- /bin/sh       # interactive shell
 Local
 -----
 
-Real VMs with their own kernel, free on your laptop or your own servers. They boot in under a second, and memory is elastic, so the host only commits what the guest uses. Machines persist across restarts, and any OCI image works, including ones you build locally.
+Real VMs with their own kernel, free on your laptop or your own servers. They boot in under a second, and on macOS and Linux memory is elastic, so the host only commits what the guest uses. Machines persist across restarts, and any OCI image works, including ones you build locally.
 
 ```bash
 smolvm machine create --net --name dev && smolvm machine start --name dev
@@ -55,6 +55,8 @@ docker save myapp | smolvm machine run --image - -- ./app    # local image, no r
 Mount an S3, R2 or MinIO bucket with `-v s3://bucket/prefix:/data`, see [volumes](docs/volumes.md).
 
 Declare a machine in a [Smolfile](docs/smolfile.md): image, resources, ports, mounts and network policy in one checked-in file.
+
+Start it with `--auto-ports` and every TCP port a process inside listens on appears on `127.0.0.1` at the same number while it listens, so dev servers, `docker compose` and Testcontainers inside the machine need no `-p`, see [publishing ports](docs/throwaway-machine/README.md#ports-that-appear-on-their-own---auto-ports).
 
 Embeddable
 ----------
@@ -127,13 +129,15 @@ Use `--allow-host-pattern '*.example.com'` to allow subdomains only; `--allow-ho
 its subdomains. `smolvm machine update` adds (`--allow-host`, `--allow-host-pattern`, `--allow-cidr`) and removes
 (`--remove-allow-host`, a host or pattern as it was added; `--remove-allow-cidr`) entries, also on a running machine
 started with an allow list: a grant applies to the next connection or lookup, and a removed host's learned addresses go with it.
+On a stopped machine, `--allow-private`, `--remove-allow-private` and `--reset-allow-private` change the private ranges
+reopened under `--block-private` (for example a database endpoint whose private address moved) without recreating it.
 
 How It Works
 ------------
 
 Each workload runs in a hardware-virtualized VM with its own guest kernel on [Hypervisor.framework](https://developer.apple.com/documentation/hypervisor) (macOS), KVM (Linux), or the [Windows Hypervisor Platform](https://learn.microsoft.com/en-us/virtualization/api/) (Windows). [libkrun](https://github.com/containers/libkrun) is the VMM and [libkrunfw](https://github.com/smol-machines/libkrunfw) supplies the guest kernel. Images use the [OCI](https://opencontainers.org/) format, so anything on Docker Hub, ghcr.io or another registry boots as a microVM, with no Docker daemon.
 
-Defaults: 4 vCPUs, 8 GiB RAM. Memory is elastic via virtio balloon and idle vCPUs sleep in the hypervisor, so over-provisioning costs almost nothing. Override with `--cpus` and `--mem`.
+Defaults: 4 vCPUs, and half the host's RAM up to 8 GiB. Idle vCPUs sleep in the hypervisor, and on macOS and Linux memory is elastic via virtio balloon, so over-provisioning costs almost nothing. On Windows a running machine reserves its full `--mem` against the commit limit (RAM plus page file) for as long as it runs, so budget that much commit for each one. The RAM it keeps resident drops once it sits idle, as idle reclaim hands much of it back within a few minutes. A machine started with `--branchable` backs its RAM with a file and reserves almost no commit. Override with `--cpus` and `--mem`.
 
 Comparison
 ----------
@@ -159,7 +163,7 @@ Platform Support
 | Linux aarch64 | aarch64 Linux | KVM (`/dev/kvm`) |
 | Windows x86_64 | x86_64 Linux | Windows Hypervisor Platform (WHP) enabled |
 
-Windows supports portable checkpoints, pause/resume, and branches with `--freeze-source`. GPU acceleration remains unavailable; see [known limitations](docs/limitations.md).
+Windows supports portable checkpoints, pause/resume, and branches with `--freeze-source`. Vulkan `--gpu` is unavailable there, and `--cuda` works; see [known limitations](docs/limitations.md).
 
 More
 ----
@@ -169,7 +173,7 @@ More
 * [Named networks](docs/named-networks.md): machines that reach each other by IP.
 * [Nested virtualization](docs/nested-virtualization.md): run KVM, smolvm or QEMU inside a machine.
 * [Browser display](docs/browser-display.md): a machine's desktop in the browser, with keyboard and mouse.
-* [Examples](examples/): python, node, docker-in-vm, local-llm, headless-browser, doom.
+* [Examples](examples/): python, node, local-llm, headless-browser, gpu-chrome, desktop, doom, openclaw, amp-orbs.
 * [Development](docs/DEVELOPMENT.md) · User docs at [smolmachines.com/docs](https://smolmachines.com/docs/), written in [smol-machines/docs](https://github.com/smol-machines/docs) (corrections welcome there; runtime bugs stay here).
 
 smolvm is the open-source runtime behind [smol machines](https://smolmachines.com), and is not affiliated with other projects named SmolVM.

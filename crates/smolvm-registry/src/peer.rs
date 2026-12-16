@@ -91,8 +91,16 @@ fn build_peer_client() -> std::result::Result<reqwest::Client, String> {
         .identity(identity)
         .connect_timeout(PEER_CONNECT_TIMEOUT)
         .read_timeout(PEER_READ_TIMEOUT)
+        .redirect(peer_redirects())
         .build()
         .map_err(|e| format!("build node->node mTLS client: {e}"))
+}
+
+/// A sibling serves a blob or refuses it; it has no reason to redirect. A
+/// redirect followed from here would let a peer point this node's GET at any
+/// address it can reach, its own loopback included, so none is followed.
+fn peer_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::none()
 }
 
 /// Read the file named by env var `name`. Errs (rather than panics) so a missing
@@ -116,13 +124,14 @@ pub(crate) async fn fetch_blob_from_peers(
     client: &reqwest::Client,
     peers: &[String],
     digest: &str,
+    expected_size: u64,
     output: Option<&Path>,
     cache: &BlobCache,
 ) -> Option<PullResult> {
     let partial_path = cache.blob_path_for(digest).with_extension("partial");
 
     for peer in peers {
-        match fetch_one(client, peer, digest, output, cache).await {
+        match fetch_one(client, peer, digest, expected_size, output, cache).await {
             Ok(result) => {
                 tracing::info!(peer = %peer, digest = %digest, "fetched layer blob from peer (P2P)");
                 return Some(result);
@@ -149,6 +158,7 @@ async fn fetch_one(
     client: &reqwest::Client,
     peer: &str,
     digest: &str,
+    expected_size: u64,
     output: Option<&Path>,
     cache: &BlobCache,
 ) -> Result<PullResult> {
@@ -161,13 +171,13 @@ async fn fetch_one(
     if !resp.status().is_success() {
         return Err(RegistryError::ApiError {
             status: resp.status().as_u16(),
-            body: resp.text().await.unwrap_or_default(),
+            body: crate::client::error_body(resp).await,
         });
     }
 
     // Identical verification + cache accounting to the registry path: the digest
     // is re-checked while streaming, so a lying peer can never poison the cache.
-    stream_verify_adopt(resp.bytes_stream(), digest, output, cache).await
+    stream_verify_adopt(resp.bytes_stream(), digest, expected_size, output, cache).await
 }
 
 #[cfg(test)]
@@ -202,6 +212,71 @@ mod tests {
 
     /// Peer hit → the blob is adopted into the cache and returned. The registry
     /// is never consulted (this helper takes no registry at all).
+    /// A peer sends no more than the blob's declared size: a longer body is
+    /// refused and nothing is adopted.
+    #[tokio::test]
+    async fn a_peer_body_longer_than_declared_is_refused() {
+        let (data, digest) = blob_and_digest();
+        let (_tmp, cache) = cache();
+        let peer = MockServer::start().await;
+        let mut longer = data.clone();
+        longer.extend_from_slice(&[0u8; 4096]);
+        mount_blob(&peer, &digest, 200, longer).await;
+
+        let client = reqwest::Client::new();
+        let result = fetch_blob_from_peers(
+            &client,
+            &[peer.uri()],
+            &digest,
+            data.len() as u64,
+            None,
+            &cache,
+        )
+        .await;
+        assert!(
+            result.is_none(),
+            "an over-long peer body must not be adopted"
+        );
+        assert!(cache.get(&digest).is_none());
+    }
+
+    /// A peer that answers with a redirect is not followed: the target is
+    /// never asked, and the fetch fails over to the next source.
+    #[tokio::test]
+    async fn a_peer_redirect_is_not_followed() {
+        let (data, digest) = blob_and_digest();
+        let (_tmp, cache) = cache();
+        let target = MockServer::start().await;
+        mount_blob(&target, &digest, 200, data.clone()).await;
+        let peer = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "location",
+                format!("{}/p2p/blob/{digest}", target.uri()).as_str(),
+            ))
+            .mount(&peer)
+            .await;
+
+        let client = reqwest::Client::builder()
+            .redirect(peer_redirects())
+            .build()
+            .unwrap();
+        let result = fetch_blob_from_peers(
+            &client,
+            &[peer.uri()],
+            &digest,
+            data.len() as u64,
+            None,
+            &cache,
+        )
+        .await;
+        assert!(
+            result.is_none(),
+            "a redirect must not be followed to a blob"
+        );
+        assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn peer_hit_adopts_blob() {
         let (data, digest) = blob_and_digest();
@@ -210,7 +285,7 @@ mod tests {
         mount_blob(&peer, &digest, 200, data.clone()).await;
 
         let client = reqwest::Client::new();
-        let result = fetch_blob_from_peers(&client, &[peer.uri()], &digest, None, &cache)
+        let result = fetch_blob_from_peers(&client, &[peer.uri()], &digest, 0, None, &cache)
             .await
             .expect("peer hit must yield a result");
 
@@ -237,7 +312,7 @@ mod tests {
 
         let client = reqwest::Client::new();
         let result =
-            fetch_blob_from_peers(&client, &[miss.uri(), hit.uri()], &digest, None, &cache)
+            fetch_blob_from_peers(&client, &[miss.uri(), hit.uri()], &digest, 0, None, &cache)
                 .await
                 .expect("second peer must satisfy the fetch");
         assert_eq!(result.size, data.len() as u64);
@@ -256,10 +331,16 @@ mod tests {
         mount_blob(&honest, &digest, 200, data.clone()).await;
 
         let client = reqwest::Client::new();
-        let result =
-            fetch_blob_from_peers(&client, &[liar.uri(), honest.uri()], &digest, None, &cache)
-                .await
-                .expect("honest peer must satisfy the fetch");
+        let result = fetch_blob_from_peers(
+            &client,
+            &[liar.uri(), honest.uri()],
+            &digest,
+            0,
+            None,
+            &cache,
+        )
+        .await
+        .expect("honest peer must satisfy the fetch");
         assert_eq!(result.size, data.len() as u64);
 
         // No leftover partial from the mismatching peer.
@@ -293,7 +374,7 @@ mod tests {
             .build()
             .unwrap();
         let result =
-            fetch_blob_from_peers(&client, &[slow.uri(), fast.uri()], &digest, None, &cache)
+            fetch_blob_from_peers(&client, &[slow.uri(), fast.uri()], &digest, 0, None, &cache)
                 .await
                 .expect("fast peer must satisfy the fetch after the slow one times out");
         assert_eq!(result.size, data.len() as u64);
@@ -313,7 +394,7 @@ mod tests {
 
         let client = reqwest::Client::new();
         let result =
-            fetch_blob_from_peers(&client, &[a.uri(), b.uri()], &digest, None, &cache).await;
+            fetch_blob_from_peers(&client, &[a.uri(), b.uri()], &digest, 0, None, &cache).await;
         assert!(result.is_none(), "all-peers-fail must return None");
         assert!(cache.get(&digest).is_none(), "cache must stay empty");
         let partial = cache.blob_path_for(&digest).with_extension("partial");
@@ -334,7 +415,7 @@ mod tests {
         let client = reqwest::Client::new();
         // Port 1 has nothing listening → connection refused.
         let dead = "http://127.0.0.1:1".to_string();
-        let result = fetch_blob_from_peers(&client, &[dead, hit.uri()], &digest, None, &cache)
+        let result = fetch_blob_from_peers(&client, &[dead, hit.uri()], &digest, 0, None, &cache)
             .await
             .expect("live peer must satisfy the fetch");
         assert_eq!(result.size, data.len() as u64);
