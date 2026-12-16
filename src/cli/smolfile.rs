@@ -65,6 +65,25 @@ fn parse_block_io(raw: &str) -> smolvm::Result<BlockIoEngine> {
     })
 }
 
+/// Read a Smolfile duration (`"10s"`, `"5m"`, `"2h"` or bare seconds). A set
+/// value that cannot be read is refused by its key rather than dropped, which
+/// would leave `machine monitor` on its default (`interval = "1m30s"` checked
+/// every 5 s).
+fn smolfile_duration(key: &str, raw: Option<&String>) -> smolvm::Result<Option<u64>> {
+    raw.map(|raw| {
+        parse_duration_secs(raw).ok_or_else(|| {
+            smolvm::Error::config(
+                "Smolfile",
+                format!(
+                    "{key} = \"{raw}\" is not a duration; write whole seconds, minutes or \
+                     hours such as \"30s\", \"5m\" or \"2h\""
+                ),
+            )
+        })
+    })
+    .transpose()
+}
+
 /// A CLI list that is empty, or holds only empty strings, contributes
 /// nothing. Trailing args and `--entrypoint` both go through here so an
 /// accidental `""` never becomes a one-element command the runtime tries to
@@ -468,21 +487,27 @@ pub fn build_create_spec(
         })
         .transpose()?;
     let restart_max_retries = sf_restart.as_ref().and_then(|r| r.max_retries);
-    let restart_max_backoff_secs = sf_restart
-        .as_ref()
-        .and_then(|r| r.max_backoff.as_ref())
-        .and_then(|s| parse_duration_secs(s));
+    let restart_max_backoff_secs = smolfile_duration(
+        "[restart] max_backoff",
+        sf_restart.as_ref().and_then(|r| r.max_backoff.as_ref()),
+    )?;
 
     // Health check from [health] section
     let health = sf_health.as_ref();
     let health_cmd = health
         .filter(|h| !h.exec.is_empty())
         .map(|h| h.exec.clone());
-    let duration = |value: Option<&String>| value.and_then(|s| parse_duration_secs(s));
-    let health_interval_secs = duration(health.and_then(|h| h.interval.as_ref()));
-    let health_timeout_secs = duration(health.and_then(|h| h.timeout.as_ref()));
+    let health_interval_secs = smolfile_duration(
+        "[health] interval",
+        health.and_then(|h| h.interval.as_ref()),
+    )?;
+    let health_timeout_secs =
+        smolfile_duration("[health] timeout", health.and_then(|h| h.timeout.as_ref()))?;
     let health_retries = health.and_then(|h| h.retries);
-    let health_startup_grace_secs = duration(health.and_then(|h| h.startup_grace.as_ref()));
+    let health_startup_grace_secs = smolfile_duration(
+        "[health] startup_grace",
+        health.and_then(|h| h.startup_grace.as_ref()),
+    )?;
 
     smolvm::workload::validate_stop_settings(sf_stop_signal.as_deref(), sf_stop_timeout)
         .map_err(|e| smolvm::Error::config("smolfile stop settings", e))?;
@@ -1122,6 +1147,43 @@ mod tests {
         // running the test binary directly failed here.
         let root = std::env::var("HOME").unwrap();
         assert_eq!(params.volume, vec![format!("{root}/dev:/dev")]);
+    }
+
+    /// `[health]` and `[restart]` durations are read in every accepted form,
+    /// and one that cannot be read is refused by its key instead of being
+    /// dropped for the monitor's default.
+    #[test]
+    fn smolfile_durations_are_read_or_refused_by_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Smolfile");
+        std::fs::write(
+            &path,
+            "[health]\nexec = [\"true\"]\ninterval = \"2m\"\ntimeout = \"3s\"\n\
+             startup_grace = \"1h\"\n[restart]\npolicy = \"always\"\nmax_backoff = \"45\"\n",
+        )
+        .unwrap();
+        let params = build_from_smolfile(path.clone()).unwrap();
+        assert_eq!(params.health_interval_secs, Some(120));
+        assert_eq!(params.health_timeout_secs, Some(3));
+        assert_eq!(params.health_startup_grace_secs, Some(3600));
+        assert_eq!(params.restart_max_backoff_secs, Some(45));
+
+        for (section, key, value) in [
+            ("health", "interval", "1m30s"),
+            ("health", "timeout", "500ms"),
+            ("health", "startup_grace", "ten seconds"),
+            ("restart", "max_backoff", "1.5m"),
+        ] {
+            std::fs::write(&path, format!("[{section}]\n{key} = \"{value}\"\n")).unwrap();
+            let Err(error) = build_from_smolfile(path.clone()) else {
+                panic!("{key} = \"{value}\" must be refused");
+            };
+            let error = error.to_string();
+            assert!(
+                error.contains(&format!("[{section}] {key} = \"{value}\"")),
+                "{error}"
+            );
+        }
     }
 
     /// Every launch setting a Smolfile can express must reach every carrier
