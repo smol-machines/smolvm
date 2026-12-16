@@ -3659,6 +3659,7 @@ where
                 .join(sanitize_image_name(cache_image) + ".json");
             let _ = std::fs::remove_file(&manifest_path);
             let _ = std::fs::remove_file(image_size_cache_path(root, cache_image));
+            let _ = std::fs::remove_file(image_ref_path(root, cache_image));
         }
     }
 
@@ -3709,11 +3710,7 @@ where
 
     let mut total_layers = layers.len();
 
-    // Save manifest
-    let manifest_path = root
-        .join(MANIFESTS_DIR)
-        .join(sanitize_image_name(cache_image) + ".json");
-    std::fs::write(&manifest_path, &manifest)?;
+    save_image_manifest(root, cache_image, &manifest)?;
 
     // Extract layers with progress updates.
     //
@@ -3813,7 +3810,7 @@ where
                 .filter_map(|l| l["digest"].as_str().map(String::from))
                 .collect();
             total_layers = layers.len();
-            std::fs::write(&manifest_path, &manifest)?;
+            save_image_manifest(root, cache_image, &manifest)?;
             pending.clear();
             seen_dirs.clear();
             for (i, layer_digest) in layers.iter().enumerate() {
@@ -4043,16 +4040,20 @@ fn query_packed_image(
 
 /// Query if an image exists locally.
 pub fn query_image(image: &str) -> Result<Option<ImageInfo>> {
+    query_image_in(Path::new(STORAGE_ROOT), image)
+}
+
+/// [`query_image`] against the image store at `root`.
+fn query_image_in(root: &Path, image: &str) -> Result<Option<ImageInfo>> {
     let image = normalize_image_ref(image);
     let image = image.as_str();
 
     // Query must not unpack an image: it has a short, single-response RPC
     // deadline. Unprepared local images go through the streaming pull path.
     if let Some(packed_dir) = get_packed_layers_dir() {
-        return query_packed_image(image, packed_dir, Path::new(STORAGE_ROOT));
+        return query_packed_image(image, packed_dir, root);
     }
 
-    let root = Path::new(STORAGE_ROOT);
     let manifest_path = root
         .join(MANIFESTS_DIR)
         .join(sanitize_image_name(image) + ".json");
@@ -4113,6 +4114,7 @@ pub fn query_image(image: &str) -> Result<Option<ImageInfo>> {
             warn!(layer = %layer_id, image = %image, "cached image has a missing or unverified layer, cleaning up and will re-pull");
             let _ = std::fs::remove_file(&manifest_path);
             let _ = std::fs::remove_file(image_size_cache_path(root, image));
+            let _ = std::fs::remove_file(image_ref_path(root, image));
             return Ok(None);
         }
     }
@@ -4158,7 +4160,11 @@ pub fn query_image(image: &str) -> Result<Option<ImageInfo>> {
 
 /// List all cached images.
 pub fn list_images() -> Result<Vec<ImageInfo>> {
-    let root = Path::new(STORAGE_ROOT);
+    list_images_in(Path::new(STORAGE_ROOT))
+}
+
+/// [`list_images`] of the image store at `root`.
+fn list_images_in(root: &Path) -> Result<Vec<ImageInfo>> {
     let manifests_dir = root.join(MANIFESTS_DIR);
 
     if !manifests_dir.exists() {
@@ -4172,14 +4178,13 @@ pub fn list_images() -> Result<Vec<ImageInfo>> {
         let path = entry.path();
 
         if path.extension().map(|e| e == "json").unwrap_or(false) {
-            // Extract image name from filename
             let name = path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .map(unsanitize_image_name)
+                .map(|stem| cached_image_ref(root, stem))
                 .unwrap_or_default();
 
-            if let Ok(Some(info)) = query_image(&name) {
+            if let Ok(Some(info)) = query_image_in(root, &name) {
                 images.push(info);
             }
         }
@@ -7289,6 +7294,36 @@ fn sanitize_image_name(image: &str) -> String {
     image.replace(['/', ':', '@'], "_")
 }
 
+/// Store the manifest of `image` (a canonical reference) at `root`, with the
+/// reference beside it: the manifest's file name cannot give it back, since
+/// [`sanitize_image_name`] writes `/`, `:`, `@` and `_` alike as `_`.
+fn save_image_manifest(root: &Path, image: &str, manifest: &str) -> Result<()> {
+    std::fs::create_dir_all(root.join(IMAGE_METADATA_DIR))?;
+    std::fs::write(image_ref_path(root, image), image)?;
+    let manifest_path = root
+        .join(MANIFESTS_DIR)
+        .join(sanitize_image_name(image) + ".json");
+    std::fs::write(&manifest_path, manifest)?;
+    Ok(())
+}
+
+/// Where the reference of the cached `image` is recorded.
+fn image_ref_path(root: &Path, image: &str) -> PathBuf {
+    root.join(IMAGE_METADATA_DIR)
+        .join(sanitize_image_name(image) + ".ref")
+}
+
+/// The reference the manifest named `stem` was stored for: the one recorded
+/// beside it, or for a manifest stored before references were recorded, the
+/// guess [`unsanitize_image_name`] makes.
+fn cached_image_ref(root: &Path, stem: &str) -> String {
+    std::fs::read_to_string(root.join(IMAGE_METADATA_DIR).join(format!("{stem}.ref")))
+        .ok()
+        .map(|recorded| recorded.trim().to_string())
+        .filter(|recorded| sanitize_image_name(recorded) == stem)
+        .unwrap_or_else(|| unsanitize_image_name(stem))
+}
+
 /// Reverse sanitization of a canonical image filename back to an image reference.
 ///
 /// Because we now always store under the canonical form the mapping is
@@ -8830,6 +8865,59 @@ mod tests {
             unsanitize_image_name(&format!("docker.io_library_alpine_sha256_{hex}")),
             format!("docker.io/library/alpine@sha256:{hex}")
         );
+    }
+
+    #[test]
+    fn cached_images_are_listed_under_the_reference_they_were_pulled_as() {
+        let store = tempfile::tempdir().unwrap();
+        let root = store.path();
+        let (config, layer) = ("c".repeat(64), "d".repeat(64));
+        for dir in [MANIFESTS_DIR, CONFIGS_DIR, LAYERS_DIR] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join(CONFIGS_DIR).join(format!("{config}.json")),
+            r#"{"architecture":"arm64","os":"linux","config":{}}"#,
+        )
+        .unwrap();
+        let layer_dir = root.join(LAYERS_DIR).join(&layer);
+        std::fs::create_dir(&layer_dir).unwrap();
+        std::fs::write(layer_ok_marker(&layer_dir), "").unwrap();
+        let manifest = format!(
+            r#"{{"config":{{"digest":"sha256:{config}"}},"layers":[{{"digest":"sha256:{layer}"}}]}}"#
+        );
+
+        // A registry with a port, and an underscore in a repository and in a
+        // tag: each turns into the `_` the file name uses for `/`, `:` and `@`.
+        let pulled = [
+            "localhost:5000/app:v1",
+            "docker.io/someone/my_app:latest",
+            "ghcr.io/owner/repo:v1_2",
+        ];
+        for image in pulled {
+            save_image_manifest(root, image, &manifest).unwrap();
+        }
+        // A manifest stored before the reference was recorded beside it.
+        std::fs::write(
+            root.join(MANIFESTS_DIR)
+                .join("docker.io_library_alpine_3.20.json"),
+            &manifest,
+        )
+        .unwrap();
+
+        let mut listed: Vec<String> = list_images_in(root)
+            .unwrap()
+            .into_iter()
+            .map(|image| image.reference)
+            .collect();
+        listed.sort();
+        let mut expected: Vec<String> = pulled
+            .iter()
+            .map(|image| image.to_string())
+            .chain(["docker.io/library/alpine:3.20".to_string()])
+            .collect();
+        expected.sort();
+        assert_eq!(listed, expected);
     }
 
     #[test]
