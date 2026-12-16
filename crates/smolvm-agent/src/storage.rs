@@ -4926,6 +4926,18 @@ fn refresh_overlay_resolver(root: &Path) -> Result<()> {
             info!(path = %path.display(), "resolv.conf is a symlink; leaving the image's resolver in place");
             Ok(())
         }
+        // The workload locked its resolver (`chattr +i`, a read-only bind): its
+        // own choice, like a symlink above. Failing here failed every exec of a
+        // machine that did that, every time (a customer's, every 5 min, 2026-12-16).
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EPERM | libc::EACCES | libc::EROFS)
+            ) =>
+        {
+            info!(path = %path.display(), error = %error, "resolv.conf is locked by the workload; leaving it in place");
+            Ok(())
+        }
         Err(error) => {
             warn!(path = %path.display(), error = %error, "persistent overlay resolver refresh failed");
             Err(StorageError::new(format!(
