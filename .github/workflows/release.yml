@@ -268,6 +268,10 @@ jobs:
     name: Build dist (${{ matrix.platform }})
     needs: [build-agent, build-rootfs]
     runs-on: ${{ matrix.runner }}
+    env:
+      # A step cannot read a secret in its own `if`, so the job says once
+      # whether a Developer ID certificate is configured.
+      DEVELOPER_ID_SIGNING: ${{ secrets.APPLE_CERTIFICATE_P12 != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -367,7 +371,7 @@ jobs:
       # Set secrets APPLE_CERTIFICATE_P12 (base64-encoded .p12) and
       # APPLE_CERTIFICATE_PASSWORD in your GitHub repo settings.
       - name: Import signing certificate (macOS)
-        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE_P12 != ''
+        if: runner.os == 'macOS' && env.DEVELOPER_ID_SIGNING == 'true'
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -423,24 +427,37 @@ jobs:
         env:
           LIB_DIR: ${{ matrix.lib_dir }}
           LINUX_GLIBC: ${{ runner.os == 'Linux' && '2.28' || '' }}
-          CODESIGN_IDENTITY: ${{ secrets.APPLE_CERTIFICATE_P12 != '' && secrets.CODESIGN_IDENTITY || '-' }}
+          CODESIGN_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_P12 != '' && secrets.CODESIGN_IDENTITY || '-' }}
 
-      # Notarize the macOS binary if Developer ID signing was used.
+      # Notarize the macOS binaries if Developer ID signing was used.
       # Requires secrets: APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD.
+      # Apple takes a zip, not a tarball, and records the ticket against each
+      # binary's signature, so the tarball built above needs no change.
       - name: Notarize (macOS)
-        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE_P12 != ''
+        if: runner.os == 'macOS' && env.DEVELOPER_ID_SIGNING == 'true'
         env:
-          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          TARBALL=$(ls dist/smolvm-*.tar.gz)
-          xcrun notarytool submit "$TARBALL" \
+          VERSION="$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)"
+          DIST="dist/smolvm-${VERSION}-${{ matrix.platform }}"
+          ditto -c -k --keepParent "$DIST" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
             --apple-id "$APPLE_ID" \
             --team-id "$APPLE_TEAM_ID" \
             --password "$APPLE_APP_PASSWORD" \
-            --wait
+            --wait --timeout 30m --output-format json > "$RUNNER_TEMP/notarize.json" || true
+          cat "$RUNNER_TEMP/notarize.json"
+          status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$RUNNER_TEMP/notarize.json")"
+          if [[ "$status" != "Accepted" ]]; then
+            id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$RUNNER_TEMP/notarize.json")"
+            [[ -n "$id" ]] && xcrun notarytool log "$id" --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" || true
+            echo "::error::Apple did not accept the notarization (status: ${status:-unknown})"
+            exit 1
+          fi
+          codesign --verify --strict -R=notarized --check-notarization "$DIST/smolvm-bin"
 
       - name: Verify bundled libraries match source
         run: |
@@ -459,7 +476,14 @@ jobs:
             if [[ -f "$src" ]]; then
               src_size=$(wc -c < "$src")
               dst_size=$(wc -c < "$lib")
-              if [[ "$src_size" != "$dst_size" ]]; then
+              # A Developer ID signature replaces the library's ad hoc one and
+              # only adds bytes, so a signed macOS library may be larger.
+              if [[ "$RUNNER_OS" == "macOS" && "$DEVELOPER_ID_SIGNING" == "true" ]]; then
+                if (( dst_size < src_size )); then
+                  echo "ERROR: $name is smaller than its source: source=$src_size bundled=$dst_size"
+                  exit 1
+                fi
+              elif [[ "$src_size" != "$dst_size" ]]; then
                 echo "ERROR: $name size mismatch: source=$src_size bundled=$dst_size"
                 exit 1
               fi
