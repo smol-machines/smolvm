@@ -316,7 +316,9 @@ pub async fn fetch_image_archive_for_platform(
     fetch_image_archive_with_download_notice(reference, auth, oci_platform, || {}).await
 }
 
-async fn fetch_image_archive_with_download_notice(
+/// Like [`fetch_image_archive_for_platform`], but notify the caller before
+/// downloading image blobs. A staged archive is reused without notice.
+pub async fn fetch_image_archive_with_download_notice(
     reference: &str,
     auth: &PullAuth,
     oci_platform: Option<&str>,

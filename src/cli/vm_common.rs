@@ -1832,6 +1832,11 @@ fn start_vm_named_with_db(
     Ok(())
 }
 
+/// Printed before a start or run downloads its image.
+pub fn print_image_download_notice() {
+    eprintln!("Downloading the image for this machine. This start can take longer than usual.");
+}
+
 /// The caller retains its guard through any fork finalization. A bare workload
 /// requests stop separately so stop can acquire the same lock after release.
 #[allow(clippy::too_many_arguments)]
@@ -1975,9 +1980,6 @@ fn start_vm_named_locked(
         })?;
     }
 
-    let print_image_download_notice = || {
-        eprintln!("Downloading the image for this machine. This start can take longer than usual.");
-    };
     // A machine with no network cannot pull its registry image in-guest; the
     // host fetches it instead. A restore resumes a guest that already has it.
     if !from_snapshot {
