@@ -312,6 +312,20 @@ impl EmbeddedRuntime {
             let _operation_lock = crate::agent::fork::lock_saved_execution(name)?;
             let mut record = control::get_record(&self.db, name)?;
             if let Some(operation) = operation {
+                // A running machine with no saved execution has no pause in
+                // progress: the lock above excludes one. A claim still pending
+                // for it is what a failed or interrupted capture left behind,
+                // and would refuse this pause and every one after it.
+                if record.state == RecordState::Running && record.paused_checkpoint.is_none() {
+                    let released = self.db.release_unfinished_pause_operations(name)?;
+                    if released > 0 {
+                        tracing::warn!(
+                            machine = name,
+                            released,
+                            "released a pause claim that an earlier failed pause left behind"
+                        );
+                    }
+                }
                 self.db.claim_pause_operation(
                     name,
                     operation,
@@ -430,6 +444,13 @@ impl EmbeddedRuntime {
                     let _ = crate::portable_checkpoint::remove_paused_resume(
                         &crate::agent::vm_data_dir(name),
                     );
+                    // Nothing of this pause is left to resume, so its claim
+                    // must not outlive it: the next pause starts afresh.
+                    if operation.is_some() {
+                        if let Err(release) = self.db.release_unfinished_pause_operations(name) {
+                            tracing::warn!(%release, "could not release the failed pause's claim");
+                        }
+                    }
                 }
                 return Err(error);
             }
@@ -2473,6 +2494,33 @@ mod tests {
             .unwrap()
             .paused_checkpoint
             .is_some());
+    }
+
+    // A claim that an earlier failed pause left on a running machine must not
+    // refuse the next pause: on 2026-12-17 one did, for thirty hours.
+    #[test]
+    fn a_pause_is_not_refused_by_the_claim_of_an_earlier_failed_one() {
+        let db = test_db();
+        let runtime = EmbeddedRuntime::with_db(db.clone());
+        runtime.create_machine(test_spec("wedged", true)).unwrap();
+        db.update_vm("wedged", |record| record.state = RecordState::Running)
+            .unwrap();
+        db.claim_pause_operation("wedged", "failed-earlier", true)
+            .unwrap();
+
+        // No VMM runs in this test, so the pause itself cannot succeed; what
+        // matters is that it is no longer refused as a second pause.
+        let error = runtime
+            .pause_machine_with_operation("wedged", "next-pause")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !error.contains("another pause operation is pending"),
+            "{error}"
+        );
+        assert!(!db
+            .pause_operation_is_active("wedged", "failed-earlier")
+            .unwrap());
     }
 
     // A command started through the embedded runtime sees what an exec through
