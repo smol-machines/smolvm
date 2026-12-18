@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
 
 use crate::agent::fork::ForkSourcePolicy;
-use crate::agent::{AgentClient, ExecEvent, RunConfig, WorkloadTarget};
+use crate::agent::{AgentClient, ExecEvent, InteractiveInput, RunConfig, WorkloadTarget};
 use crate::config::RecordState;
 use crate::db::SmolvmDb;
 use crate::embedded::control::{self, MachineSpec};
 use crate::embedded::exec::{ExecCancel, ExecOptions};
 use crate::embedded::handle::VmHandle;
+use crate::embedded::session::{ExecSession, ExecSessionOptions};
 use crate::{Error, Result};
 use smolvm_protocol::ImageInfo;
 
@@ -1508,19 +1509,15 @@ impl EmbeddedRuntime {
     /// otherwise), so only there is it filled in.
     fn with_machine_context(&self, name: &str, mut options: ExecOptions) -> Result<ExecOptions> {
         let record = control::get_record(&self.db, name)?;
-        // The machine's own env is the baseline, as for every other way a
-        // command starts in it; credential placeholders and then the caller's
-        // env layer on top.
-        let mut env = record.env.clone();
-        crate::util::layer_env(&mut env, control::credential_env(&record));
-        crate::util::layer_env(&mut env, std::mem::take(&mut options.env));
+        let (env, workdir, user) = layered_command_context(
+            &record,
+            std::mem::take(&mut options.env),
+            options.workdir.take(),
+            options.user.take(),
+        );
         options.env = env;
-        if options.workdir.is_none() {
-            options.workdir = record.workdir.clone();
-        }
-        if options.user.is_none() && record.image.is_some() {
-            options.user = record.user.clone();
-        }
+        options.workdir = workdir;
+        options.user = user;
         Ok(options)
     }
 
@@ -1779,6 +1776,230 @@ impl EmbeddedRuntime {
             Err(_) if cancel.is_cancelled() => Ok(()),
             other => other,
         }
+    }
+
+    /// Start an interactive exec session: a command that stays open while the
+    /// caller writes its stdin, resizes its terminal and reads its output —
+    /// a shell, a REPL, a test runner — over the machine's own agent
+    /// connection (see [`Self::exec_with_options`]).
+    ///
+    /// The returned [`ExecSession`] is shared by every clone, so one thread
+    /// can pump stdin while another drains output. Its output is bounded by
+    /// an 8 MiB window: a command that runs further ahead than its reader is
+    /// held back, exactly as behind a slow pipe reader, and nothing is
+    /// dropped. Returns once the command is running, so a command the
+    /// machine cannot start fails here rather than as a later event.
+    ///
+    /// An image machine runs the command inside its persistent container
+    /// overlay, as for a plain exec, with its env, workdir and user layered
+    /// under the options.
+    pub fn exec_session_open(
+        &self,
+        name: &str,
+        command: Vec<String>,
+        options: ExecSessionOptions,
+    ) -> Result<ExecSession> {
+        let op = self.inflight.begin(name, "exec")?;
+        let prepared = (|| -> Result<(super::session::SessionRunner, Vec<InteractiveInput>)> {
+            let options = self.session_context(name, options)?;
+            let target = self.machine_target(name)?;
+            let config = self.session_run_config(name, target, &command, &options)?;
+            let mut client = self.command_client(name)?;
+            let tty = options.tty;
+            // A TTY session opens with its terminal size, as the serve API's
+            // exec sessions do, so the command never observes the default.
+            let terminal = tty.then(|| {
+                let (cols, rows) = options.terminal_size();
+                InteractiveInput::Resize { cols, rows }
+            });
+            let timeout = options.timeout;
+            let env = options.env;
+            let workdir = options.workdir;
+            let run: super::session::SessionRunner = match config {
+                Some(config) => Box::new(move |input, on_started, on_output| {
+                    client.run_session_io(config, input, on_started, on_output)
+                }),
+                None => Box::new(move |input, on_started, on_output| {
+                    client.vm_exec_session_io(
+                        command, env, workdir, timeout, tty, input, on_started, on_output,
+                    )
+                }),
+            };
+            Ok((run, terminal.into_iter().collect()))
+        })();
+        let (run, initial) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return op.finish(Err(error)),
+        };
+        super::session::spawn_session(run, op, initial)
+    }
+
+    /// [`ExecSessionOptions`] completed from the machine, with the same
+    /// layering a plain exec gets: the machine's env under the credential
+    /// placeholders under the caller's, and the machine's workdir and user
+    /// unless the caller named one.
+    fn session_context(
+        &self,
+        name: &str,
+        mut options: ExecSessionOptions,
+    ) -> Result<ExecSessionOptions> {
+        let record = control::get_record(&self.db, name)?;
+        let (env, workdir, user) = layered_command_context(
+            &record,
+            std::mem::take(&mut options.env),
+            options.workdir.take(),
+            options.user.take(),
+        );
+        options.env = env;
+        options.workdir = workdir;
+        options.user = user;
+        Ok(options)
+    }
+
+    /// The [`RunConfig`] a session's command runs under on an image machine,
+    /// or `None` for a bare VM (which rejects a per-command user it cannot
+    /// honor). The session counterpart of [`Self::command_run_config`]: the
+    /// same target, mounts and overlay, plus the terminal.
+    fn session_run_config(
+        &self,
+        name: &str,
+        target: WorkloadTarget,
+        command: &[String],
+        options: &ExecSessionOptions,
+    ) -> Result<Option<RunConfig>> {
+        let WorkloadTarget::Container { image, overlay_id } = target else {
+            if options.user.is_some() {
+                return Err(Error::config(
+                    "exec user",
+                    "running a command as a specific user needs an image machine; \
+                     a bare VM runs every command as root",
+                ));
+            }
+            return Ok(None);
+        };
+        Ok(Some(
+            RunConfig::new(image, command.to_vec())
+                .with_env(options.env.clone())
+                .with_workdir(options.workdir.clone())
+                .with_timeout(options.timeout)
+                .with_user(options.user.clone())
+                .with_tty(options.tty)
+                .with_mounts(self.mount_bindings_for(name)?)
+                .with_s3_volumes(self.s3_volumes_for(name)?)
+                .with_persistent_overlay(Some(overlay_id))
+                // A keep-alive this command establishes is shared with the
+                // workload: map its mounts for the machine's configured user.
+                .with_workload_user(control::get_record(&self.db, name)?.user),
+        ))
+    }
+
+    /// The machine's workload log: the stdout and stderr its workload wrote,
+    /// kept across restarts, rotated by size, and readable while the machine
+    /// is stopped. `tail_lines` limits the reply to the last lines, reaching
+    /// into the rotated files; `None` returns the whole log, oldest rotated
+    /// file first. This is the log the CLI's `machine logs` shows.
+    pub fn workload_log(&self, name: &str, tail_lines: Option<usize>) -> Result<Vec<u8>> {
+        control::get_record(&self.db, name)?;
+        let log = crate::workload_log::workload_log_path(&crate::agent::vm_data_dir(name));
+        let read = |e: std::io::Error| Error::agent("read workload log", e.to_string());
+        match tail_lines {
+            Some(lines) => crate::workload_log::tail(&log, lines).map_err(read),
+            None => crate::workload_log::read_all(&log).map_err(read),
+        }
+    }
+
+    /// Path of the machine's workload log, for a caller that follows it
+    /// (see [`crate::workload_log::follow`]). The log file belongs to the
+    /// machine's directory and is never read through a link left at its name.
+    pub fn workload_log_path(&self, name: &str) -> Result<std::path::PathBuf> {
+        control::get_record(&self.db, name)?;
+        Ok(crate::workload_log::workload_log_path(
+            &crate::agent::vm_data_dir(name),
+        ))
+    }
+
+    /// The machine's guest console log: the boot process's own output, what
+    /// `machine start` prints when it fails. The boot truncates it at each
+    /// start, so it holds the current boot's output, and it appears when the
+    /// machine first starts. `tail_lines` limits the reply to the last lines;
+    /// `None` returns the tail the engine itself reads, capped at its last
+    /// 256 KiB. Empty for a machine that has not started.
+    pub fn console_log(&self, name: &str, tail_lines: Option<usize>) -> Result<Vec<u8>> {
+        control::get_record(&self.db, name)?;
+        let log = crate::agent::console_log_path(name);
+        let read = |e: std::io::Error| Error::agent("read console log", e.to_string());
+        match tail_lines {
+            Some(lines) => crate::workload_log::tail(&log, lines).map_err(read),
+            None => crate::nofollow::read_file_tail(&log, crate::agent::MAX_CONSOLE_LOG_READ)
+                .or_else(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                    _ => Err(read(e)),
+                }),
+        }
+    }
+
+    /// Replace the environment the machine's commands start with. Commands
+    /// started from now on get the new set; processes already running keep
+    /// theirs, as any process does. The machine may be running or stopped,
+    /// as for the CLI's `machine update --env`.
+    pub fn set_machine_env(&self, name: &str, env: Vec<(String, String)>) -> Result<()> {
+        // A name holding `=` would set a different variable than the one
+        // recorded, and no environment can carry a NUL.
+        if env
+            .iter()
+            .any(|(key, value)| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0'))
+        {
+            return Err(Error::config(
+                "set machine env",
+                "an environment variable name cannot be empty or hold '=', \
+                 and neither a name nor a value can hold a NUL byte",
+            ));
+        }
+        self.with_name_lock(name, || {
+            control::get_record(&self.db, name)?;
+            let saved = self.db.update_vm(name, |record| record.env = env.clone())?;
+            match saved {
+                Some(_) => Ok(()),
+                None => Err(Error::vm_not_found(name)),
+            }
+        })
+    }
+
+    /// Change the machine's labels: a `Some` value sets or replaces that key,
+    /// a `None` removes it. Labels never reach the guest, so the machine's
+    /// state does not matter. Keys not named keep their values, as for the
+    /// CLI's `machine update --label` and `--remove-label`, and as there an
+    /// empty key is refused.
+    pub fn set_machine_labels(
+        &self,
+        name: &str,
+        labels: std::collections::BTreeMap<String, Option<String>>,
+    ) -> Result<()> {
+        if labels.contains_key("") {
+            return Err(Error::config(
+                "set machine labels",
+                "a label key cannot be empty",
+            ));
+        }
+        self.with_name_lock(name, || {
+            control::get_record(&self.db, name)?;
+            let saved = self.db.update_vm(name, |record| {
+                for (key, value) in &labels {
+                    match value {
+                        Some(value) => {
+                            record.labels.insert(key.clone(), value.clone());
+                        }
+                        None => {
+                            record.labels.remove(key);
+                        }
+                    }
+                }
+            })?;
+            match saved {
+                Some(_) => Ok(()),
+                None => Err(Error::vm_not_found(name)),
+            }
+        })
     }
 
     /// Get the child PID if the machine is running.
@@ -2191,6 +2412,29 @@ fn lock_handle(handle: &SharedHandle) -> Result<MutexGuard<'_, VmHandle>> {
         .map_err(|e| Error::agent("runtime handle", e.to_string()))
 }
 
+/// A command's environment, working directory and user completed from the
+/// machine: its env under its credential placeholders under the caller's,
+/// and its workdir and user unless the caller named one. The user is the one
+/// the machine was made to run as; only an image machine has a per-command
+/// user, so only there is it filled in.
+fn layered_command_context(
+    record: &crate::config::VmRecord,
+    caller_env: Vec<(String, String)>,
+    caller_workdir: Option<String>,
+    caller_user: Option<String>,
+) -> (Vec<(String, String)>, Option<String>, Option<String>) {
+    let mut env = record.env.clone();
+    crate::util::layer_env(&mut env, control::credential_env(record));
+    crate::util::layer_env(&mut env, caller_env);
+    let workdir = caller_workdir.or_else(|| record.workdir.clone());
+    let user = match (caller_user, record.image.is_some()) {
+        (Some(user), _) => Some(user),
+        (None, true) => record.user.clone(),
+        (None, false) => None,
+    };
+    (env, workdir, user)
+}
+
 /// Return the process-local embedded runtime singleton.
 pub fn runtime() -> Result<Arc<EmbeddedRuntime>> {
     static RUNTIME: OnceLock<Arc<EmbeddedRuntime>> = OnceLock::new();
@@ -2521,6 +2765,127 @@ mod tests {
         assert!(!db
             .pause_operation_is_active("wedged", "failed-earlier")
             .unwrap());
+    }
+
+    // SetEnv replaces the machine's environment and the next exec sees it,
+    // as the CLI's `machine update --env` does.
+    #[test]
+    fn set_machine_env_replaces_what_commands_start_with() {
+        let db = test_db();
+        let runtime = EmbeddedRuntime::with_db(db.clone());
+        runtime.create_machine(test_spec("env", true)).unwrap();
+        runtime
+            .set_machine_env("env", vec![("A".into(), "1".into())])
+            .unwrap();
+        let options = runtime
+            .with_machine_context("env", ExecOptions::default())
+            .unwrap();
+        assert_eq!(options.env, vec![("A".to_string(), "1".to_string())]);
+
+        // A replacement, not a merge; an empty name is refused.
+        runtime
+            .set_machine_env("env", vec![("B".into(), "2".into())])
+            .unwrap();
+        let options = runtime
+            .with_machine_context("env", ExecOptions::default())
+            .unwrap();
+        assert_eq!(options.env, vec![("B".to_string(), "2".to_string())]);
+        for (key, value) in [("", "x"), ("A=B", "x"), ("A\0", "x"), ("A", "x\0y")] {
+            assert!(
+                runtime
+                    .set_machine_env("env", vec![(key.into(), value.into())])
+                    .is_err(),
+                "{key:?}={value:?} should be refused"
+            );
+        }
+        // A refused set leaves the environment as it was.
+        let options = runtime
+            .with_machine_context("env", ExecOptions::default())
+            .unwrap();
+        assert_eq!(options.env, vec![("B".to_string(), "2".to_string())]);
+        assert!(runtime.set_machine_env("absent", Vec::new()).is_err());
+    }
+
+    // SetLabels sets, replaces and removes, whatever the machine's state.
+    #[test]
+    fn set_machine_labels_sets_and_removes() {
+        let db = test_db();
+        let runtime = EmbeddedRuntime::with_db(db.clone());
+        runtime.create_machine(test_spec("labels", true)).unwrap();
+        let set = |entries: &[(&str, Option<&str>)]| {
+            entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.map(|value| value.to_string())))
+                .collect()
+        };
+        runtime
+            .set_machine_labels(
+                "labels",
+                set(&[("owner", Some("app")), ("role", Some("web"))]),
+            )
+            .unwrap();
+        let record = control::get_record(&runtime.db, "labels").unwrap();
+        assert_eq!(
+            record.labels,
+            std::collections::BTreeMap::from([
+                ("owner".to_string(), "app".to_string()),
+                ("role".to_string(), "web".to_string()),
+            ])
+        );
+
+        // One call removes a key and replaces another's value.
+        runtime
+            .set_machine_labels("labels", set(&[("role", None), ("owner", Some("cli"))]))
+            .unwrap();
+        let record = control::get_record(&runtime.db, "labels").unwrap();
+        assert_eq!(
+            record.labels,
+            std::collections::BTreeMap::from([("owner".to_string(), "cli".to_string())])
+        );
+        assert!(runtime
+            .set_machine_labels("absent", set(&[("x", Some("y"))]))
+            .is_err());
+        assert!(runtime
+            .set_machine_labels("labels", set(&[("", Some("y"))]))
+            .is_err());
+    }
+
+    // The workload and console logs are read from the machine's directory,
+    // never through a link left at the log's name.
+    #[cfg(unix)]
+    #[test]
+    fn machine_logs_are_read_without_following_links() {
+        let db = test_db();
+        let runtime = EmbeddedRuntime::with_db(db.clone());
+        runtime.create_machine(test_spec("logs", true)).unwrap();
+
+        // No log yet: an empty read, not an error.
+        assert!(runtime.workload_log("logs", None).unwrap().is_empty());
+        assert!(runtime.console_log("logs", None).unwrap().is_empty());
+
+        let dir = crate::agent::vm_data_dir("logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleaned = defer_remove(&dir);
+        std::fs::write(dir.join("secret"), b"ROOT-ONLY\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), dir.join("workload.log")).unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), dir.join("agent-console.log")).unwrap();
+        assert!(runtime.workload_log("logs", None).is_err());
+        assert!(runtime.workload_log("logs", Some(5)).is_err());
+        assert!(runtime.console_log("logs", None).is_err());
+        assert!(runtime.console_log("logs", Some(5)).is_err());
+    }
+
+    /// Remove `dir` when the guard this returns is dropped, so a test that
+    /// made the directory cleans up however it ends.
+    #[cfg(unix)]
+    fn defer_remove(dir: &std::path::Path) -> impl Drop {
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        Remove(dir.to_path_buf())
     }
 
     // A command started through the embedded runtime sees what an exec through
