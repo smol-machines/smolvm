@@ -619,3 +619,182 @@ fn completed_owner_rejects_nonadvancing_or_invalid_start_origins() {
         ));
     }
 }
+
+fn vm_exec(script: &str) -> Box<AgentRequest> {
+    Box::new(AgentRequest::VmExec {
+        command: vec!["sh".into(), "-c".into(), script.into()],
+        env: Vec::new(),
+        workdir: None,
+        timeout_ms: Some(20_000),
+        interactive: true,
+        tty: false,
+        background: false,
+        stdin_data: None,
+    })
+}
+
+/// A command the host started as an execution of the guest's keeps running
+/// when the host's connection closes, which is what a restart of the host's
+/// serve process does: a customer's command attached for 2.8 h was killed by a
+/// worker roll on 2026-12-10 because the command belonged to the connection.
+/// The host attaches again under the execution's key and gets the output it
+/// has not seen and the command's real exit, and the same start retried is the
+/// same execution, not a second run.
+#[test]
+fn a_command_execution_outlives_the_connection_that_started_it() {
+    let registry = Registry::default();
+    let marks = tempfile::tempdir().unwrap();
+    let runs = marks.path().join("runs");
+    let script = format!(
+        "echo run >> {}; printf 'ready\\n'; read -r line; printf 'got=%s\\n' \"$line\"; exit 7",
+        runs.display()
+    );
+    let session = registry
+        .start_exec(execution(), origin(), vm_exec(&script))
+        .unwrap();
+    let (mut client, handler, _) = attach(&session, resume());
+    let mut ready = Vec::new();
+    while ready.len() < 6 {
+        match event(&mut client) {
+            Event::Output { bytes, .. } => ready.extend(bytes),
+            other => panic!("unexpected readiness response: {other:?}"),
+        }
+    }
+    assert_eq!(ready, b"ready\n");
+    // The host goes away without acknowledging what it read.
+    detach(client, handler);
+    assert!(
+        session.state.lock().output.exit().is_none(),
+        "still running"
+    );
+    // The same start again, as a host that lost its answer retries it.
+    let again = registry
+        .start_exec(execution(), origin(), vm_exec(&script))
+        .unwrap();
+    assert!(Arc::ptr_eq(&session, &again));
+    // Found under its key, as an attach after a restart finds it.
+    let key = smolvm_protocol::container_session::exec_key(&execution());
+    let found = registry.find(&key, &execution()).unwrap();
+    let (mut client, handler, snapshot) = attach(&found, resume());
+    assert_eq!(snapshot.output_first, 1, "unacknowledged output is kept");
+    send(
+        &mut client,
+        Control::Input {
+            sequence: 1,
+            input: Input::Data {
+                bytes: b"hello\n".to_vec(),
+            },
+        },
+    );
+    let mut output = Vec::new();
+    let exit = loop {
+        match event(&mut client) {
+            Event::Output { bytes, .. } => output.extend(bytes),
+            Event::InputAck { .. } => {}
+            Event::Exited { exit } => break exit,
+            other => panic!("unexpected response: {other:?}"),
+        }
+    };
+    assert_eq!(output, b"ready\ngot=hello\n");
+    assert_eq!(exit.code, 7);
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n", "ran once");
+    drop(client);
+    let _ = handler.join();
+    // Another command under an identity that already ran is refused.
+    assert!(registry
+        .start_exec(execution(), origin(), vm_exec("true"))
+        .is_err());
+    registry.forget(&key, &execution()).unwrap();
+    assert!(registry.find(&key, &execution()).is_err());
+}
+
+/// What a command execution takes, and that its key is never an overlay's.
+#[test]
+fn a_command_execution_takes_only_a_streaming_command_and_its_own_key() {
+    let registry = Registry::default();
+    let refused = |request: AgentRequest| {
+        registry
+            .start_exec(execution(), origin(), Box::new(request))
+            .is_err()
+    };
+    let plain =
+        |interactive: bool, background: bool, stdin_data: Option<String>| AgentRequest::VmExec {
+            command: vec!["true".into()],
+            env: Vec::new(),
+            workdir: None,
+            timeout_ms: None,
+            interactive,
+            tty: false,
+            background,
+            stdin_data,
+        };
+    assert!(refused(plain(false, false, None)), "a buffered exec");
+    assert!(refused(plain(true, true, None)), "a background exec");
+    assert!(
+        refused(plain(true, false, Some("x".into()))),
+        "stdin up front"
+    );
+    assert!(refused(AgentRequest::Ping), "not a command");
+    assert!(registry.0.lock().is_empty(), "nothing was started");
+    // An origin as a container start's is checked.
+    let mut unset = origin();
+    unset.generation = 0;
+    assert!(registry
+        .start_exec(execution(), unset, vm_exec("true"))
+        .is_err());
+    // The limit counts command executions, and refuses rather than evicts.
+    let mut sessions = Vec::new();
+    for n in 0..MAX_EXEC_SESSIONS {
+        let id: ExecutionId = format!("{n:032x}").try_into().unwrap();
+        sessions.push((
+            id.clone(),
+            registry
+                .start_exec(id, origin(), vm_exec("read -r line"))
+                .unwrap(),
+        ));
+    }
+    let extra: ExecutionId = "f".repeat(32).try_into().unwrap();
+    assert!(registry
+        .start_exec(extra, origin(), vm_exec("true"))
+        .is_err());
+    // They take none of the containers' places: with every command execution
+    // held, a container start is refused only once the containers alone fill
+    // their limit, and says so.
+    let container = |overlay: &str| {
+        Box::new(smolvm_protocol::ContainerStartSpec {
+            overlay_id: overlay.into(),
+            ..Default::default()
+        })
+    };
+    let held = sessions[0].1.clone();
+    for n in 0..MAX_SESSIONS {
+        registry
+            .0
+            .lock()
+            .insert(format!("reserved-{n}"), held.clone());
+    }
+    assert_eq!(
+        command_executions(&registry.0.lock()),
+        MAX_EXEC_SESSIONS,
+        "containers are not counted as command executions"
+    );
+    let full = registry
+        .start(execution(), origin(), container("another"))
+        .err()
+        .expect("the containers' own limit is reached");
+    assert!(full.to_string().contains("container session limit"));
+    // A container may not take a command execution's key.
+    registry.0.lock().remove("reserved-0");
+    assert!(registry
+        .start(execution(), origin(), container("exec:abc"))
+        .is_err());
+    for n in 1..MAX_SESSIONS {
+        registry.0.lock().remove(&format!("reserved-{n}"));
+    }
+    for (id, session) in sessions {
+        session.state.lock().cancelled = true;
+        session.owner_wake.signal();
+        wait_for(|| session.state.lock().owner_done);
+        let _ = id;
+    }
+}

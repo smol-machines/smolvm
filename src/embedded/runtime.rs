@@ -26,6 +26,55 @@ pub struct RestoreOptions {
     pub keep_identity: bool,
 }
 
+/// Per-launch settings for [`EmbeddedRuntime::resume_machine_with`].
+/// Interceptor credentials stay in host memory and must be supplied again
+/// after a pause or server restart. A retry of an already running execution
+/// does not replace its interceptor.
+#[derive(Clone, Debug, Default)]
+pub struct ResumeOptions {
+    /// Let the resumed machine outlive this runtime handle.
+    pub detached: bool,
+    /// Resume only the pause identified by this retry key.
+    pub operation_id: Option<String>,
+    /// Host loopback interceptor for this launch only.
+    pub external_interceptor: Option<smolvm_protocol::InterceptEndpoint>,
+    /// Use the mediated protocol rather than the plain TCP interceptor.
+    pub mediated_egress: bool,
+}
+
+impl ResumeOptions {
+    pub(crate) fn validate_for_record(&self, record: &crate::config::VmRecord) -> Result<()> {
+        if record.external_interceptor_required && self.external_interceptor.is_none() {
+            return Err(Error::config(
+                "egress interceptor",
+                "this machine requires egressInterceptor.address and egressInterceptor.token on every start",
+            ));
+        }
+        let needs_mediation = record.mediated_egress_required
+            || record
+                .egress_rules
+                .iter()
+                .any(|rule| rule.action == smolvm_protocol::RuleAction::Redirect);
+        if (needs_mediation || self.mediated_egress)
+            && (!self.mediated_egress || self.external_interceptor.is_none())
+        {
+            return Err(Error::config(
+                "mediated egress",
+                "this machine has redirect egress rules or requires mediation, so every start needs egressInterceptor with mediated: true",
+            ));
+        }
+        if let Some(endpoint) = self.external_interceptor.as_ref() {
+            crate::agent::validate_external_interceptor(
+                endpoint,
+                &record.vm_resources(),
+                record.credential_policy.is_some(),
+                false,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Absolute resource targets for a running machine, never increments.
 /// CPU, RAM and disk growth currently require separate requests; both disks
 /// may grow in one request. Shrinking is rejected by the runtime.
@@ -263,6 +312,20 @@ impl EmbeddedRuntime {
             let _operation_lock = crate::agent::fork::lock_saved_execution(name)?;
             let mut record = control::get_record(&self.db, name)?;
             if let Some(operation) = operation {
+                // A running machine with no saved execution has no pause in
+                // progress: the lock above excludes one. A claim still pending
+                // for it is what a failed or interrupted capture left behind,
+                // and would refuse this pause and every one after it.
+                if record.state == RecordState::Running && record.paused_checkpoint.is_none() {
+                    let released = self.db.release_unfinished_pause_operations(name)?;
+                    if released > 0 {
+                        tracing::warn!(
+                            machine = name,
+                            released,
+                            "released a pause claim that an earlier failed pause left behind"
+                        );
+                    }
+                }
                 self.db.claim_pause_operation(
                     name,
                     operation,
@@ -381,6 +444,13 @@ impl EmbeddedRuntime {
                     let _ = crate::portable_checkpoint::remove_paused_resume(
                         &crate::agent::vm_data_dir(name),
                     );
+                    // Nothing of this pause is left to resume, so its claim
+                    // must not outlive it: the next pause starts afresh.
+                    if operation.is_some() {
+                        if let Err(release) = self.db.release_unfinished_pause_operations(name) {
+                            tracing::warn!(%release, "could not release the failed pause's claim");
+                        }
+                    }
                 }
                 return Err(error);
             }
@@ -396,12 +466,20 @@ impl EmbeddedRuntime {
 
     /// Restore the saved execution under the original machine name.
     pub fn resume_machine(&self, name: &str) -> Result<()> {
-        self.resume_machine_inner(name, false, None)
+        self.resume_machine_with(name, ResumeOptions::default())
+            .map(|_| ())
     }
 
     /// Resume execution without tying its lifetime to this runtime handle.
     pub fn resume_machine_detached(&self, name: &str) -> Result<()> {
-        self.resume_machine_inner(name, true, None)
+        self.resume_machine_with(
+            name,
+            ResumeOptions {
+                detached: true,
+                ..Default::default()
+            },
+        )
+        .map(|_| ())
     }
 
     /// Resume only the pause identified by this retry key.
@@ -410,15 +488,23 @@ impl EmbeddedRuntime {
         name: &str,
         operation: &str,
     ) -> Result<()> {
-        self.resume_machine_inner(name, true, Some(operation))
+        self.resume_machine_with(
+            name,
+            ResumeOptions {
+                detached: true,
+                operation_id: Some(operation.to_owned()),
+                ..Default::default()
+            },
+        )
+        .map(|_| ())
     }
 
-    fn resume_machine_inner(
-        &self,
-        name: &str,
-        detached: bool,
-        operation: Option<&str>,
-    ) -> Result<()> {
+    /// Resume with an explicit per-launch interceptor and optional retry key.
+    /// Invalid or missing bindings are refused before touching the saved
+    /// execution. A new VMM receives a fresh mediation identity, as on start.
+    /// Returns true when a new VMM was launched, false for a running retry or
+    /// recovery of the original VMM after an interrupted pause.
+    pub fn resume_machine_with(&self, name: &str, options: ResumeOptions) -> Result<bool> {
         // Recovery can send RESUME directly to an existing VMM, bypassing
         // ordinary boot admission. Fence that path before touching its state.
         let _admission = self.db.admit_workload_mutation(Some(name), &[])?;
@@ -426,10 +512,10 @@ impl EmbeddedRuntime {
             let _operation_lock = crate::agent::fork::lock_saved_execution(name)?;
             let _source = crate::agent::fork::lock_fork_source(name)?;
             let record = control::get_record(&self.db, name)?;
-            if let Some(operation) = operation {
+            if let Some(operation) = options.operation_id.as_deref() {
                 if !self.db.pause_operation_is_active(name, operation)? {
                     if self.db.pause_operation_was_consumed(name, operation)? && record.paused_checkpoint.is_none() && record.is_process_alive() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     return Err(Error::agent_conflict("resume machine", "this is not the machine's active pause operation"));
                 }
@@ -437,10 +523,11 @@ impl EmbeddedRuntime {
             if record.paused_checkpoint.is_none() {
                 if record.state == RecordState::Running && record.is_process_alive() {
                     self.db.finish_saved_execution(name, |_| {})?;
-                    return Ok(());
+                    return Ok(false);
                 }
                 return Err(Error::agent_conflict("resume machine", "machine is not paused; use start for a fresh boot"));
             }
+            options.validate_for_record(&record)?;
             if record.is_process_alive() {
                 let control_socket = crate::agent::fork::control_socket_path(name);
                 let status = crate::agent::fork::control_socket_cmd(&control_socket, "STATUS")?;
@@ -457,7 +544,7 @@ impl EmbeddedRuntime {
                         record.paused_checkpoint = None;
                         record.state = RecordState::Running;
                     })?;
-                    return Ok(());
+                    return Ok(false);
                 }
                 if status.trim() != "OK paused" {
                     return Err(Error::agent_conflict("resume machine", "source is still running; refusing to replace its execution"));
@@ -471,8 +558,8 @@ impl EmbeddedRuntime {
                 self.db.update_vm_durable(name, |record| image.apply(record))?
                     .ok_or_else(|| Error::vm_not_found(name))?;
             }
-            let started = control::resume_vm(&self.db, name, detached)?;
-            if detached {
+            let started = control::resume_vm(&self.db, name, &options)?;
+            if options.detached {
                 started.handle.detach();
             } else {
                 self.insert_handle(name, started.handle)?;
@@ -491,7 +578,7 @@ impl EmbeddedRuntime {
             if let Err(error) = crate::portable_checkpoint::remove_paused_resume(&vm_data) {
                 tracing::warn!(%error, "could not remove consumed pause's kept inputs");
             }
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -1410,8 +1497,15 @@ impl EmbeddedRuntime {
 
     /// `options` completed from the machine: its env, then its credential
     /// placeholders, then the caller's env, so a command sees the machine's
-    /// variables unless it sets them itself; and the machine's workdir unless
-    /// the caller gave one.
+    /// variables unless it sets them itself; and the machine's workdir and
+    /// user unless the caller gave one.
+    ///
+    /// The user is the one the machine was made to run as. `smolvm machine
+    /// exec` always fell back to it; a command through this runtime, and so
+    /// through every SDK, did not, and ran as root in a machine made with
+    /// `user = "1000:1000"`. Only an image machine has a per-command user (a
+    /// bare VM's agent runs every command as root, and refuses one that asks
+    /// otherwise), so only there is it filled in.
     fn with_machine_context(&self, name: &str, mut options: ExecOptions) -> Result<ExecOptions> {
         let record = control::get_record(&self.db, name)?;
         // The machine's own env is the baseline, as for every other way a
@@ -1423,6 +1517,9 @@ impl EmbeddedRuntime {
         options.env = env;
         if options.workdir.is_none() {
             options.workdir = record.workdir.clone();
+        }
+        if options.user.is_none() && record.image.is_some() {
+            options.user = record.user.clone();
         }
         Ok(options)
     }
@@ -1661,13 +1758,17 @@ impl EmbeddedRuntime {
                 on_event(event);
             }
         };
+        // The stdin is written while the output is read, then closed, so the
+        // command sees end of input; a cancel closes the connection under both.
+        let stdin = options.stdin.map(String::into_bytes);
         let result = match config {
-            Some(config) => client.run_streaming_with(config, on_event),
-            None => client.vm_exec_streaming_with(
+            Some(config) => client.run_streaming_with_stdin(config, stdin, on_event),
+            None => client.vm_exec_streaming_with_stdin(
                 command,
                 options.env,
                 options.workdir,
                 options.timeout,
+                stdin,
                 on_event,
             ),
         };
@@ -2113,6 +2214,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resume_rejects_invalid_interception_before_changing_saved_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("saved.smolcheckpoint");
+        std::fs::write(&artifact, b"saved execution sentinel").unwrap();
+        let db = test_db();
+        let name = format!("resume-required-{}", std::process::id());
+        let mut record = crate::config::VmRecord::new(name.clone(), 1, 512, vec![], vec![], true);
+        record.state = RecordState::Paused;
+        record.paused_checkpoint = Some(artifact.clone());
+        record.external_interceptor_required = true;
+        record.mediated_egress_required = true;
+        db.insert_vm(&name, &record).unwrap();
+        let before = serde_json::to_value(db.get_vm(&name).unwrap().unwrap()).unwrap();
+        let runtime = EmbeddedRuntime::with_db(db.clone());
+        let endpoint =
+            super::super::interceptor_endpoint("127.0.0.1:43123", &"a5".repeat(32)).unwrap();
+        for options in [
+            ResumeOptions::default(),
+            ResumeOptions {
+                external_interceptor: Some(endpoint),
+                ..Default::default()
+            },
+            ResumeOptions {
+                external_interceptor: Some(smolvm_protocol::InterceptEndpoint {
+                    addr: "192.0.2.1:43123".parse().unwrap(),
+                    ..endpoint
+                }),
+                mediated_egress: true,
+                ..Default::default()
+            },
+            ResumeOptions {
+                external_interceptor: Some(smolvm_protocol::InterceptEndpoint {
+                    token: [0; 32],
+                    ..endpoint
+                }),
+                mediated_egress: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                runtime.resume_machine_with(&name, options),
+                Err(Error::Config { .. })
+            ));
+            assert_eq!(
+                serde_json::to_value(db.get_vm(&name).unwrap().unwrap()).unwrap(),
+                before
+            );
+            assert_eq!(
+                std::fs::read(&artifact).unwrap(),
+                b"saved execution sentinel"
+            );
+        }
+        assert!(matches!(
+            runtime.resume_machine_detached(&name),
+            Err(Error::Config { .. })
+        ));
+    }
+
+    #[test]
     fn embedded_resize_validates_targets_before_machine_access() {
         let runtime = EmbeddedRuntime::with_db(test_db());
         for spec in [
@@ -2336,6 +2496,33 @@ mod tests {
             .is_some());
     }
 
+    // A claim that an earlier failed pause left on a running machine must not
+    // refuse the next pause: on 2026-12-17 one did, for thirty hours.
+    #[test]
+    fn a_pause_is_not_refused_by_the_claim_of_an_earlier_failed_one() {
+        let db = test_db();
+        let runtime = EmbeddedRuntime::with_db(db.clone());
+        runtime.create_machine(test_spec("wedged", true)).unwrap();
+        db.update_vm("wedged", |record| record.state = RecordState::Running)
+            .unwrap();
+        db.claim_pause_operation("wedged", "failed-earlier", true)
+            .unwrap();
+
+        // No VMM runs in this test, so the pause itself cannot succeed; what
+        // matters is that it is no longer refused as a second pause.
+        let error = runtime
+            .pause_machine_with_operation("wedged", "next-pause")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !error.contains("another pause operation is pending"),
+            "{error}"
+        );
+        assert!(!db
+            .pause_operation_is_active("wedged", "failed-earlier")
+            .unwrap());
+    }
+
     // A command started through the embedded runtime sees what an exec through
     // the CLI or the API sees: the machine's env and workdir, with the caller's
     // own settings winning.
@@ -2385,6 +2572,54 @@ mod tests {
             )
             .unwrap();
         assert_eq!(options.workdir.as_deref(), Some("/tmp"));
+    }
+
+    // A machine made to run as a user runs its commands as that user, as an
+    // exec through the CLI does, unless the caller names another: a command
+    // through an SDK ran as root in a machine made with `user = "1000:1000"`.
+    #[test]
+    fn an_exec_runs_as_the_machines_user_unless_the_caller_names_one() {
+        let db = test_db();
+        let runtime = EmbeddedRuntime::with_db(db.clone());
+        runtime.create_machine(test_spec("as-user", true)).unwrap();
+        db.update_vm_durable("as-user", |r| {
+            r.image = Some("alpine:3.20".into());
+            r.user = Some("1000:1000".into());
+        })
+        .unwrap();
+        let as_machine = runtime
+            .with_machine_context("as-user", ExecOptions::default())
+            .unwrap();
+        assert_eq!(as_machine.user.as_deref(), Some("1000:1000"));
+        let as_caller = runtime
+            .with_machine_context(
+                "as-user",
+                ExecOptions {
+                    user: Some("0".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(as_caller.user.as_deref(), Some("0"), "the caller's wins");
+
+        // no user recorded: nothing is made up
+        db.update_vm_durable("as-user", |r| r.user = None).unwrap();
+        let none = runtime
+            .with_machine_context("as-user", ExecOptions::default())
+            .unwrap();
+        assert_eq!(none.user, None);
+
+        // a bare VM has no per-command user: its commands are not turned into
+        // ones it refuses
+        db.update_vm_durable("as-user", |r| {
+            r.image = None;
+            r.user = Some("1000:1000".into());
+        })
+        .unwrap();
+        let bare = runtime
+            .with_machine_context("as-user", ExecOptions::default())
+            .unwrap();
+        assert_eq!(bare.user, None);
     }
 
     #[test]

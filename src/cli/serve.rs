@@ -393,39 +393,51 @@ impl ServeStartCmd {
             tracing::info!("per-VM systemd transient scopes enabled (lossless serve restart)");
             // VMs run in their own slice so they can never starve this API; on
             // big hosts a few CPUs are kept free of VMs altogether.
-            match smolvm::systemd_scope::configure_vm_slice() {
-                Ok(reserved) => tracing::info!(
-                    slice = smolvm::systemd_scope::VM_SLICE,
-                    reserved_cpus = reserved,
-                    "VM slice ready"
-                ),
-                Err(error) => {
-                    tracing::warn!(%error, "could not limit the VM slice's CPUs; VMs may use every CPU")
-                }
-            }
+            let cpus_limited = limit_vm_slice_cpus();
             // Host services keep a memory reserve no VM can take: an OOM then
             // kills a VM inside the slice instead of wedging the host.
-            match smolvm::systemd_scope::configure_vm_slice_memory() {
-                Ok(cap) if cap.limits.raised_to_current => tracing::warn!(
-                    slice = smolvm::systemd_scope::VM_SLICE,
-                    host_total_mib = cap.host_total_mib,
-                    reserved_mib = cap.reserved_mib,
-                    memory_high_bytes = cap.limits.high_bytes,
-                    memory_max_bytes = cap.limits.max_bytes,
-                    "VM slice memory cap raised to what running VMs already hold; the full reserve applies on a later serve start"
-                ),
-                Ok(cap) => tracing::info!(
-                    slice = smolvm::systemd_scope::VM_SLICE,
-                    host_total_mib = cap.host_total_mib,
-                    reserved_mib = cap.reserved_mib,
-                    memory_high_bytes = cap.limits.high_bytes,
-                    memory_max_bytes = cap.limits.max_bytes,
-                    "VM slice memory cap"
-                ),
-                Err(error) => tracing::warn!(
-                    %error,
-                    "could not cap the VM slice's memory; VMs may use all host memory"
-                ),
+            let memory_capped = cap_vm_slice_memory();
+            let note = |cpus, memory, retrying| {
+                smolvm::systemd_scope::note_vm_slice_limits(smolvm::systemd_scope::VmSliceLimits {
+                    cpus,
+                    memory,
+                    retrying,
+                })
+            };
+            note(
+                cpus_limited,
+                memory_capped,
+                !(cpus_limited && memory_capped),
+            );
+            if !(cpus_limited && memory_capped) {
+                // Asked while the host is still booting, systemd can take
+                // longer to answer than the call waits, and the slice then
+                // has no limit until the next serve start: what was not set
+                // is asked for again here until it is.
+                std::thread::spawn(move || {
+                    let (mut cpus_limited, mut memory_capped) = (cpus_limited, memory_capped);
+                    for attempt in 1..=SLICE_RETRIES {
+                        std::thread::sleep(SLICE_RETRY_EVERY);
+                        cpus_limited = cpus_limited || limit_vm_slice_cpus();
+                        memory_capped = memory_capped || cap_vm_slice_memory();
+                        note(
+                            cpus_limited,
+                            memory_capped,
+                            !(cpus_limited && memory_capped),
+                        );
+                        if cpus_limited && memory_capped {
+                            tracing::info!(attempt, "VM slice limits set after a retry");
+                            return;
+                        }
+                    }
+                    note(cpus_limited, memory_capped, false);
+                    tracing::error!(
+                        attempts = SLICE_RETRIES,
+                        cpus_limited,
+                        memory_capped,
+                        "the VM slice is missing a limit; VMs may use every CPU or all host memory until serve is restarted"
+                    );
+                });
             }
         } else if let Some(root) = smolvm::process::setup_cgroup_delegation_root() {
             tracing::info!(cgroup_root = %root.display(), "per-VM cgroup resource caps enabled");
@@ -673,7 +685,7 @@ impl ServeStartCmd {
             .map_err(|error| {
                 smolvm::error::Error::config(
                     "bind guest rollout ingress",
-                    format!("{guest_rollout_addr}: {error}"),
+                    guest_rollout_bind_error(guest_rollout_addr, &error),
                 )
             })?;
         let guest_rollout_app = smolvm::api::guest_rollout::create_router(state.clone());
@@ -1064,6 +1076,21 @@ impl ListenTarget {
     }
 }
 
+/// Every server binds the guest rollout port whatever `--listen` says, so a
+/// port in use most likely means another server; say to stop it, and name the
+/// flags a separate server needs instead.
+fn guest_rollout_bind_error(addr: SocketAddr, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        format!(
+            "{addr}: {error}; another `smolvm serve` (or another program) may hold this \
+             port: stop it first, or give a separate server its own --listen and \
+             --guest-rollout-port <PORT> (or SMOLVM_GUEST_ROLLOUT_HOST_PORT)"
+        )
+    } else {
+        format!("{addr}: {error}")
+    }
+}
+
 /// True for an address only this host can reach: 127.0.0.0/8, `::1`, and
 /// their IPv4-mapped IPv6 forms (`::ffff:127.0.0.1`).
 fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
@@ -1392,10 +1419,88 @@ async fn shutdown_signal_or_internal(shutdown: tokio::sync::watch::Receiver<bool
     }
 }
 
+/// How often, and how many times, a limit on the VM slice that could not be
+/// set at start is asked for again: half an hour in all.
+#[cfg(target_os = "linux")]
+const SLICE_RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(target_os = "linux")]
+const SLICE_RETRIES: u32 = 60;
+
+/// Keep the VM slice off the CPUs reserved for the host and say so in the
+/// log; `false` when it could not be set.
+#[cfg(target_os = "linux")]
+fn limit_vm_slice_cpus() -> bool {
+    match smolvm::systemd_scope::configure_vm_slice() {
+        Ok(reserved) => {
+            tracing::info!(
+                slice = smolvm::systemd_scope::VM_SLICE,
+                reserved_cpus = reserved,
+                "VM slice ready"
+            );
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not limit the VM slice's CPUs; VMs may use every CPU");
+            false
+        }
+    }
+}
+
+/// Cap the VM slice's memory and say in the log what it was set to; `false`
+/// when it could not be set.
+#[cfg(target_os = "linux")]
+fn cap_vm_slice_memory() -> bool {
+    match smolvm::systemd_scope::configure_vm_slice_memory() {
+        Ok(cap) if cap.limits.raised_to_current => tracing::warn!(
+            slice = smolvm::systemd_scope::VM_SLICE,
+            host_total_mib = cap.host_total_mib,
+            reserved_mib = cap.reserved_mib,
+            memory_high_bytes = cap.limits.high_bytes,
+            memory_max_bytes = cap.limits.max_bytes,
+            "VM slice memory cap raised to what running VMs already hold; the full reserve applies on a later serve start"
+        ),
+        Ok(cap) => tracing::info!(
+            slice = smolvm::systemd_scope::VM_SLICE,
+            host_total_mib = cap.host_total_mib,
+            reserved_mib = cap.reserved_mib,
+            memory_high_bytes = cap.limits.high_bytes,
+            memory_max_bytes = cap.limits.max_bytes,
+            "VM slice memory cap"
+        ),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "could not cap the VM slice's memory; VMs may use all host memory"
+            );
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::ListenTarget;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_taken_guest_rollout_port_names_the_flag_that_moves_it() {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 10081));
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        let message = super::guest_rollout_bind_error(addr, &in_use);
+        assert!(message.starts_with("127.0.0.1:10081: "), "{message}");
+        assert!(message.contains("stop it first"), "{message}");
+        assert!(message.contains("--listen"), "{message}");
+        assert!(message.contains("--guest-rollout-port"), "{message}");
+        assert!(
+            message.contains("SMOLVM_GUEST_ROLLOUT_HOST_PORT"),
+            "{message}"
+        );
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let message = super::guest_rollout_bind_error(addr, &denied);
+        assert_eq!(message, format!("127.0.0.1:10081: {denied}"));
+    }
 
     #[test]
     fn a_server_keeps_larger_checkpoint_caches_than_the_cli() {

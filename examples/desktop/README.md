@@ -7,10 +7,11 @@ compositor-specific screencopy protocol.
 ```sh
 SMOLVM_DISPLAY=1280x800 SMOLVM_VNC=127.0.0.1:5900 \
   smolvm machine run --net --gpu --cpus 4 --mem 6144 \
-    -v "$PWD:/in" --image archlinux:latest -- bash /in/run.sh
+    -v "$PWD:/in" --image archlinux:latest -- bash /in/omarchy.sh
 ```
 
-Then point any VNC client at `127.0.0.1:5900`.
+Then point any VNC client at `127.0.0.1:5900`. On an aarch64 host, such as an
+Apple silicon Mac, use `omarchy-aarch64.sh`; its header has the steps.
 
 ## The two environment variables
 
@@ -80,18 +81,6 @@ seatd itself starts fine either way, the failure surfaces much later and in the
 client, as libseat's misleading "Failed to open a session". This costs an hour
 if you have not seen it before.
 
-## Verifying it actually renders
-
-A listening socket proves a server and an RFB banner proves a handshake;
-neither proves a frame was ever presented. `rfb_probe.py` speaks the protocol,
-pulls two full framebuffer updates a few seconds apart, and reports whether the
-pixels are non-uniform (something was drawn) and whether they changed (it is
-live):
-
-```sh
-python3 rfb_probe.py 127.0.0.1 5900
-```
-
 ## Omarchy
 
 `omarchy.sh` runs the real thing: omarchy's package set (126 of its 148 base
@@ -99,12 +88,6 @@ packages resolve from the official Arch repos; the rest are AUR or
 Omarchy-published and are packaging work, not a smolvm limitation), omarchy's
 actual Hyprland Lua config, and its theme — verified live over VNC with a
 two-captures-differ check.
-
-```sh
-SMOLVM_DISPLAY=1280x800 SMOLVM_VNC=127.0.0.1:5900 \
-  smolvm machine run --net --gpu --cpus 4 --mem 6144 \
-    -v "$PWD:/in" --image archlinux:latest -- bash /in/omarchy.sh
-```
 
 Four things the script handles that cost real debugging time:
 
