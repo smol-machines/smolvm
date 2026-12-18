@@ -23,7 +23,6 @@ use crate::config::VmRecord;
 use crate::data::disk::DiskFormat;
 use crate::storage::{OVERLAY_DISK_FILENAME, STORAGE_DISK_FILENAME};
 use crate::Error;
-use sha2::{Digest, Sha256};
 use smolvm_pack::assets::AssetCollector;
 use smolvm_pack::format::{PackManifest, PackMode};
 use std::path::{Path, PathBuf};
@@ -1822,13 +1821,8 @@ fn flatten_and_export(
     let tmp_file = collector
         .layer_staging_path(&format!("sha256:{}", "0".repeat(64)))
         .with_file_name("flat-export.tmp");
-    let total = client
-        .flatten_layers_to_path(
-            &stack,
-            &tmp_file,
-            crate::agent::pack_export_max_total(),
-            |_| {},
-        )
+    let (total, digest) = client
+        .flatten_layers_to_path(&stack, &tmp_file, crate::agent::pack_export_max_total())
         .map_err(|e| Error::agent("export flattened layer", e.to_string()))?;
     if total == 0 {
         let _ = std::fs::remove_file(&tmp_file);
@@ -1838,23 +1832,6 @@ fn flatten_and_export(
         ));
     }
 
-    let mut hasher = Sha256::new();
-    {
-        use std::io::Read;
-        let mut f = std::fs::File::open(&tmp_file)
-            .map_err(|e| Error::agent("read flattened layer", e.to_string()))?;
-        let mut buf = vec![0u8; 4 * 1024 * 1024];
-        loop {
-            let n = f
-                .read(&mut buf)
-                .map_err(|e| Error::agent("hash flattened layer", e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-    }
-    let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
     let layer_file = collector.layer_staging_path(&digest);
     std::fs::rename(&tmp_file, &layer_file)
         .map_err(|e| Error::agent("write flattened layer", e.to_string()))?;
@@ -1901,12 +1878,11 @@ fn export_workspace_seed(
     let tmp_file = collector
         .layer_staging_path(&format!("sha256:{}", "0".repeat(64)))
         .with_file_name("workspace-seed.tmp");
-    let total = client
+    let (total, _) = client
         .flatten_layers_to_path(
             &[GUEST_WORKSPACE.to_string()],
             &tmp_file,
             crate::agent::pack_export_max_total(),
-            |_| {},
         )
         .map_err(|e| Error::agent("export workspace", e.to_string()))?;
     if total == 0 {
