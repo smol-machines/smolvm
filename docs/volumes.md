@@ -5,27 +5,29 @@ make the guest user own every file that records no owner of its own, so a host
 directory belongs to that user without a `chown`), a volume can be an S3 bucket
 or a staged copy of a host directory. Linux workers also support named disks.
 
-## Named disks on Linux workers
+## Keep files between machines
 
-On a trusted Linux worker with a running Mighty node, point SmolVM at its
-directory. Use a new SmolVM profile without a standalone volume store.
-Only the node needs the storage executable and bucket credentials.
+On Linux hosts with persistent storage enabled, use `-v NAME:PATH` to give an
+agent a disk. SmolVM creates it on first use. Here a second agent reads a
+file the first one left in `/work`.
 
 ```bash
-smolvm config volumes --dir /var/lib/mighty
-smolvm machine create --name agent --volume-namespace team -v project:/work
-smolvm machine start --name agent
+smolvm machine create --name writer -v agent-data:/work
+smolvm machine start --name writer
+smolvm machine exec --name writer -- sh -c 'echo hello > /work/message'
+smolvm machine stop --name writer
+
+smolvm machine create --name reader -v agent-data:/work
+smolvm machine start --name reader
+smolvm machine exec --name reader -- cat /work/message
+smolvm machine stop --name reader
 ```
 
-The [Mighty SDK](../crates/mighty-sdk) sends control requests over the local
-`ctl.sock`. Guest disk I/O goes directly to the device or NBD socket. Branches
-and restores use the node to clone snapshots. The node must support `clone`,
-`check-store` and `usage-by-namespace`. Upgrade workers before clients.
+Wait for the first machine to stop before attaching the same disk elsewhere.
+For parallel work, [branch the machine](branching.md) to give each agent its own copy.
 
-The control socket has node-wide privileges. Restrict it to trusted host
-processes, enforce tenant namespaces in the supervisor and never mount the
-socket in a guest. A host configured with `--store` can still start its own
-standalone engine if no daemon is running.
+If `agent-data` is a directory in your current folder, SmolVM mounts that
+directory. Choose a volume name that doesn't match a local directory.
 
 ## S3 buckets
 

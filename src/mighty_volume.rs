@@ -16,7 +16,8 @@
 
 use crate::error::{Error, Result};
 pub use crate::volume_spec::{check_target, split_specs, Filesystem, NamedMount};
-use mighty_sdk::{Client, Operation};
+pub use mighty_sdk::Left;
+use mighty_sdk::{Client, Served};
 use std::io::Write;
 #[cfg(test)]
 use std::io::{BufRead, BufReader};
@@ -50,17 +51,6 @@ pub const DEFAULT_DAEMON_DIR: &str = "/var/lib/mighty";
 
 /// The most bytes a volume's name may have.
 const VOLUME_NAME_MAX: usize = 128;
-
-/// How the daemon serves an attached volume.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Served {
-    /// A block device of the host's kernel (a daemon run with `--ublk`, which
-    /// needs root).
-    Device(PathBuf),
-    /// The daemon's socket for the volume. The machine's VMM is its client;
-    /// nothing of the host's kernel is involved, and nothing needs root.
-    Socket(PathBuf),
-}
 
 /// Which volume holds a machine's storage disk, and the daemon that serves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,30 +135,8 @@ impl StorageVolume {
         Ok(self)
     }
 
-    fn command(&self, operation: Operation<'_>) -> Result<String> {
+    fn client(&self) -> Client {
         Client::new(&self.daemon_dir)
-            .volume(&self.name, operation)
-            .map_err(|e| {
-                Error::agent(
-                    "storage volume",
-                    format!("volume daemon at {}: {e}", self.daemon_dir.display()),
-                )
-            })
-    }
-
-    /// Have the daemon make the volume, at `size`, if there is none of this
-    /// name yet. A daemon that predates the request is left to answer the
-    /// attach that follows.
-    /// Returns whether this call made it.
-    fn ensure(&self, size: &str) -> Result<bool> {
-        let reply = self.command(Operation::Ensure(size))?;
-        if reply.starts_with("ok") || reply.starts_with("error expected") {
-            return Ok(reply.starts_with("ok created"));
-        }
-        Err(Error::agent(
-            "storage volume",
-            format!("making volume '{}': {reply}", self.name),
-        ))
     }
 
     /// Have the daemon serve the volume and return its block device. A volume
@@ -180,7 +148,7 @@ impl StorageVolume {
             Served::Socket(_) => Err(Error::agent(
                 "storage volume",
                 format!(
-                    "volume '{}' is served over a socket, and a machine's own disks need a daemon that serves block devices (`mighty node --ublk`)",
+                    "this host cannot use volume '{}' as the machine disk. Choose a host that supports block devices.",
                     self.name
                 ),
             )),
@@ -189,28 +157,7 @@ impl StorageVolume {
 
     /// How the daemon is serving the volume now, from the daemon's own record.
     fn served(&self) -> Result<Served> {
-        let dir = self.daemon_dir.join(&self.name);
-        let socket = dir.join("nbd.sock");
-        if socket.exists() {
-            // A socket's path is at most about a hundred bytes, so for a long
-            // volume name the engine binds a short one and leaves a link to
-            // it here: the link's target is the path a client can connect to.
-            return Ok(Served::Socket(
-                std::fs::read_link(&socket).unwrap_or(socket),
-            ));
-        }
-        let record = dir.join("dev");
-        let device = std::fs::read_to_string(&record).map_err(|e| {
-            Error::agent(
-                "storage volume",
-                format!(
-                    "volume '{}' is not being served: no socket, and no device at {}: {e}",
-                    self.name,
-                    record.display()
-                ),
-            )
-        })?;
-        Ok(Served::Device(PathBuf::from(device.trim())))
+        Ok(self.client().endpoint(&self.name)?)
     }
 
     /// Have the daemon serve the volume, as a block device or over a socket,
@@ -221,36 +168,25 @@ impl StorageVolume {
         // it a filesystem.
         // SAFETY: geteuid has no preconditions and cannot fail.
         let uid = unsafe { libc::geteuid() };
-        let reply = self.command(Operation::Attach {
-            flags: &self.attach_flags,
-            uid,
-            only_if_detached,
-        })?;
-        if !reply.starts_with("ok") && !reply.contains("is already attached") {
-            let hint = if only_if_detached && !reply.contains("no such") {
-                "; if another host has this volume, stop the machine there, or if that host is gone start this machine with --take-volumes (what the other host had not sent is then lost)"
-            } else {
-                ""
-            };
-            return Err(Error::agent(
-                "storage volume",
-                format!("attaching volume '{}': {reply}{hint}", self.name),
-            ));
-        }
-        self.served()
+        self.client()
+            .attach(&self.name, &self.attach_flags, uid, only_if_detached)
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Error::agent("storage volume",format!("Volume '{}' is still held by another machine. Stop that machine first. Only use --take-volumes if it is gone and you accept losing unpublished changes.", self.name));
+                }
+                Error::agent(
+                    "storage volume",
+                    format!("attaching volume '{}': {err}", self.name),
+                )
+            })
     }
 
     /// Commit what the volume holds and release its device. Failure is
     /// reported, not fatal: the next attach picks the volume up either way.
     /// Returns where the volume was left, when the daemon says.
     pub fn detach(&self) -> Option<Left> {
-        match self.command(Operation::Detach) {
-            Ok(reply) if reply.contains("is not attached") => None,
-            Ok(reply) if reply.starts_with("error") => {
-                tracing::warn!(volume = %self.name, %reply, "storage volume was not detached");
-                None
-            }
-            Ok(reply) => Left::parse(&reply),
+        match self.client().detach(&self.name) {
+            Ok(left) => left,
             Err(error) => {
                 tracing::warn!(volume = %self.name, %error, "storage volume was not detached");
                 None
@@ -260,49 +196,7 @@ impl StorageVolume {
 
     /// Where the attached volume stands now.
     fn standing(&self) -> Result<Left> {
-        let reply = self.command(Operation::Stats)?;
-        Left::parse(&reply).ok_or_else(|| {
-            Error::agent(
-                "storage volume",
-                format!(
-                    "the volume engine does not say who has had volume '{}' (it predates paused machines with volumes); update `mighty`",
-                    self.name
-                ),
-            )
-        })
-    }
-}
-
-/// Where a volume stood when it was last seen: the commit it was at, and
-/// which attachment of it that was. Every attach, by any host, is the next
-/// attachment; a commit is made only of writes. A volume found at the same
-/// commit and at exactly the next attachment has been had by nobody since.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Left {
-    epoch: u64,
-    generation: u64,
-}
-
-impl Left {
-    fn parse(stats: &str) -> Option<Self> {
-        let value: serde_json::Value = serde_json::from_str(stats).ok()?;
-        Some(Self {
-            epoch: value.get("epoch")?.as_u64()?,
-            generation: value.get("generation")?.as_u64()?,
-        })
-    }
-
-    fn from_record(text: &str) -> Option<Self> {
-        let (epoch, generation) = text.trim().split_once(' ')?;
-        Some(Self {
-            epoch: epoch.parse().ok()?,
-            generation: generation.parse().ok()?,
-        })
-    }
-
-    /// Whether `now`, just attached, is this volume untouched since.
-    fn is_next(self, now: Self) -> bool {
-        now.epoch == self.epoch && now.generation == self.generation + 1
+        Ok(self.client().standing(&self.name)?)
     }
 }
 
@@ -606,14 +500,7 @@ pub fn delete_named(namespace: Option<&str>, name: &str) -> Result<()> {
     }
     let volume = StorageVolume::new(&stored, Some(&default_daemon_dir()), None)?;
     ensure_daemon(&volume.daemon_dir)?;
-    let reply = volume.command(Operation::Delete)?;
-    if reply.starts_with("ok") {
-        return Ok(());
-    }
-    Err(Error::agent(
-        "storage volume",
-        format!("deleting volume '{stored}': {reply}"),
-    ))
+    Ok(volume.client().delete(&stored)?)
 }
 
 /// The first of these paused machines (each with its data directory) that
@@ -893,7 +780,7 @@ pub fn storage_disk_device(vm_dir: &Path) -> Result<Option<PathBuf>> {
         Served::Socket(_) => Err(Error::agent(
             "storage volume",
             format!(
-                "volume '{}' is served over a socket, and a machine's own disk needs a daemon that serves block devices (`mighty node --ublk`)",
+                "this host cannot use volume '{}' as the machine disk. Choose a host that supports block devices.",
                 mount.volume.name
             ),
         )),
@@ -1085,13 +972,10 @@ fn prepare_mounts(vm_dir: &Path) -> Result<()> {
 
 fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
     {
-        // No size: the daemon's own default, which is a limit and not space taken.
-        let size = mount
+        mount
             .volume
-            .size_gib
-            .map(|gib| format!("{gib}G"))
-            .unwrap_or_default();
-        mount.volume.ensure(&size)?;
+            .client()
+            .ensure(&mount.volume.name, mount.volume.size_gib)?;
         // Taken from a host that is gone: what that host left in the
         // volume's log is played first, which is what the log is for. The
         // flag is for this one attach and is not kept.
@@ -1272,12 +1156,6 @@ pub fn usage_by_namespace() -> Result<Vec<NamespaceUsage>> {
         .map_err(|e| Error::agent("volume store", e.to_string()))
 }
 
-/// The name of the engine's metric for when its store was last collected.
-const COLLECTOR_AGE_METRIC: &str = "mighty_collector_last_run_age_seconds";
-
-/// How long a host's volume engine is given to answer for its metrics.
-const COLLECTOR_AGE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// What this host's volume engine says of itself when asked for its metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineReport {
@@ -1298,21 +1176,11 @@ pub struct EngineReport {
 /// store holds also see that the store is being kept, and that the engine
 /// that serves it here is up.
 pub fn engine_report() -> EngineReport {
-    let metrics = Client::new(default_daemon_dir())
-        .request("metrics", COLLECTOR_AGE_WAIT)
-        .ok();
+    let age = Client::new(default_daemon_dir()).collector_age();
     EngineReport {
-        answered: metrics.is_some(),
-        collector_age_seconds: metrics.as_deref().and_then(parse_collector_age),
+        answered: age.is_ok(),
+        collector_age_seconds: age.ok().flatten(),
     }
-}
-
-/// The collector's age from the engine's metrics, one `name value` to a line.
-fn parse_collector_age(metrics: &str) -> Option<u64> {
-    metrics.lines().find_map(|line| {
-        let (name, value) = line.trim().split_once(' ')?;
-        (name == COLLECTOR_AGE_METRIC).then(|| value.trim().parse().ok())?
-    })
 }
 
 /// [`check_store`] where an engine is installed; `None` where none is, and
@@ -1334,7 +1202,8 @@ pub fn check_store_if_engine(
 /// machine and for what it has yet to send to the store.
 pub fn ensure_daemon(dir: &Path) -> Result<()> {
     use std::os::unix::process::CommandExt;
-    let answers = || std::os::unix::net::UnixStream::connect(dir.join("ctl.sock")).is_ok();
+    let client = Client::new(dir);
+    let answers = || client.reachable();
     if answers() {
         return Ok(());
     }
@@ -1343,7 +1212,7 @@ pub fn ensure_daemon(dir: &Path) -> Result<()> {
     let store = settings.volumes.store.clone().ok_or_else(|| {
         Error::config(
             "volume store",
-            format!("no worker daemon reachable at {}. Start the worker or configure a standalone store with `smolvm config volumes --store`",dir.join("ctl.sock").display()),
+            "Persistent storage is unavailable on this host. Use a Linux host with named volumes enabled, or mount a local directory with `-v ./data:/work`.",
         )
     })?;
     let environment = store_environment(&store)?;
@@ -1459,7 +1328,7 @@ pub fn hand_device_to(vm_dir: &Path, uid: u32, gid: u32) -> Result<()> {
                 return Err(Error::agent(
                     "storage volume",
                     format!(
-                        "volume '{}' is served over a socket, which a machine run under its own uid cannot reach; serve volumes as block devices on this host (`mighty node --ublk`)",
+                        "the isolated machine cannot access volume '{}' on this host. Choose a host that supports block devices.",
                         mount.volume.name
                     ),
                 ))
@@ -1865,9 +1734,8 @@ pub fn delete_owned(vm_dir: &Path) {
         let Ok(volume) = StorageVolume::new(name, Some(&daemon_dir), None) else {
             continue;
         };
-        match volume.command(Operation::Delete) {
-            Ok(reply) if reply.starts_with("ok") => {}
-            Ok(reply) => tracing::warn!(volume = name, %reply, "a branch's volume was not deleted"),
+        match volume.client().delete(name) {
+            Ok(()) => {}
             Err(error) => {
                 tracing::warn!(volume = name, %error, "a branch's volume was not deleted")
             }
@@ -2106,39 +1974,6 @@ mod tests {
                 release_hold(dir, "db");
             }
         }
-    }
-
-    #[test]
-    fn a_daemon_that_does_not_answer_is_an_error_and_not_a_wait() {
-        let root = tempfile::tempdir().unwrap();
-        let listener =
-            std::os::unix::net::UnixListener::bind(root.path().join("ctl.sock")).unwrap();
-        let client = Client::new(root.path());
-        let began = std::time::Instant::now();
-        let refused = client
-            .volume_with_timeout(
-                "db",
-                Operation::Snapshot("s1"),
-                std::time::Duration::from_millis(200),
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(began.elapsed() < std::time::Duration::from_secs(5));
-        assert!(
-            refused.contains("did not answer `snapshot` for volume 'db'"),
-            "{refused}"
-        );
-        drop(listener);
-        // A machine is held paused for a snapshot, so that waits least.
-        let attach = Operation::Attach {
-            flags: &[],
-            uid: 0,
-            only_if_detached: true,
-        }
-        .timeout();
-        assert!(Operation::Snapshot("s").timeout() < attach);
-        assert!(attach < Operation::Detach.timeout());
-        assert_eq!(Operation::Stats.timeout().as_secs(), 60);
     }
 
     #[test]
@@ -2558,24 +2393,6 @@ mod tests {
         assert_eq!(origin, first);
         assert_eq!(clone_name(&first, child, &none).0, short);
         assert_ne!(clone_name(volume, child, &none).0, short);
-    }
-
-    #[test]
-    fn the_collectors_age_is_read_from_the_engines_metrics() {
-        let metrics = "mighty_volumes_attached 2\nmighty_collector_last_run_age_seconds 1260\nmighty_dirty_mb{volume=\"t1.db\"} 0";
-        assert_eq!(parse_collector_age(metrics), Some(1260));
-        // A store never collected, or an engine that predates the metric: no line.
-        assert_eq!(parse_collector_age("mighty_volumes_attached 0"), None);
-        assert_eq!(parse_collector_age(""), None);
-        // Not a number, or another metric that only starts with the name.
-        assert_eq!(
-            parse_collector_age("mighty_collector_last_run_age_seconds soon"),
-            None
-        );
-        assert_eq!(
-            parse_collector_age("mighty_collector_last_run_age_seconds_total 5"),
-            None
-        );
     }
 
     #[test]

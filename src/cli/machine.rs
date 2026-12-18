@@ -5856,9 +5856,8 @@ pub struct CreateCmd {
     #[arg(long = "storage-volume", value_name = "NAME")]
     pub storage_volume: Option<String>,
 
-    /// Directory of the volume daemon that serves the machine's volumes
-    /// (`-v NAME:/path`, `--storage-volume`).
-    #[arg(long = "volume-daemon", value_name = "DIR")]
+    /// Override the worker storage directory.
+    #[arg(long = "volume-daemon", value_name = "DIR", hide = true)]
     pub volume_daemon: Option<std::path::PathBuf>,
 
     /// The filesystem a volume is given when the machine's first start finds
@@ -5922,12 +5921,10 @@ pub struct CreateCmd {
     /// A container path alone (`-v /var/lib/docker`) is a directory on the
     /// machine's own disk instead of its overlay root, which nested container
     /// runtimes need; it persists across stop and start.
-    /// A name before the colon (`-v db:/data[:ro]`) is a named volume: a disk
-    /// kept in an object store by this host's volume daemon, made the first
-    /// time it is used, that outlives the machine and can be mounted on any
-    /// host that reaches the same store. One machine has it at a time. A
-    /// directory of that name here is still a directory; write `./db` to be
-    /// sure of one. Linux hosts only.
+    /// On Linux hosts with persistent storage enabled, `-v agent-data:/work`
+    /// creates or reuses a disk that outlives the machine. Stop the machine
+    /// before attaching the disk to another one. A local directory named
+    /// `agent-data` takes precedence.
     #[arg(
         short = 'v',
         long = "volume",

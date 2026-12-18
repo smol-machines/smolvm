@@ -45,7 +45,7 @@ pub struct VolumesCmd {
     pub store: Option<String>,
 
     /// The volume engine's directory on this host (unsent writes and cache),
-    /// on a real disk. For a worker running Mighty, set only --dir.
+    /// on a real disk. For host-managed storage, set only --dir.
     #[arg(long, value_name = "DIR")]
     pub dir: Option<std::path::PathBuf>,
 
@@ -208,7 +208,7 @@ impl VolumesCmd {
                 if settings.volumes.store.is_some() {
                     "mighty, beside smolvm or on the PATH"
                 } else {
-                    "worker daemon (ctl.sock)"
+                    "host-managed storage"
                 }
             )
         );

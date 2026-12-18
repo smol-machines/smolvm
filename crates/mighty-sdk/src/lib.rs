@@ -47,7 +47,7 @@ impl Client {
     /// Send one trusted control line. Do not retry a timed-out mutation:
     /// the worker may still finish it. Return the daemon's complete reply,
     /// including an explicit error response for caller-specific handling.
-    pub fn request(&self, line: &str, timeout: Duration) -> io::Result<String> {
+    fn request(&self, line: &str, timeout: Duration) -> io::Result<String> {
         if line.is_empty() || line.contains(['\r', '\n', '\0']) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -116,7 +116,7 @@ impl Client {
 /// Volume operations on the host. Only pass attach flags from trusted
 /// worker configuration. The engine may interpret them as host paths.
 #[derive(Debug, Clone, Copy)]
-pub enum Operation<'a> {
+enum Operation<'a> {
     Ensure(&'a str),
     Attach {
         flags: &'a [String],
@@ -130,7 +130,7 @@ pub enum Operation<'a> {
 }
 
 impl Operation<'_> {
-    pub fn timeout(self) -> Duration {
+    fn timeout(self) -> Duration {
         Duration::from_secs(match self {
             Self::Detach => 1800,
             Self::Attach { .. } => 600,
@@ -180,11 +180,11 @@ impl Operation<'_> {
 impl Client {
     /// Return the node reply verbatim so callers can distinguish e.g. an
     /// already attached disk from an attachment owned by another worker.
-    pub fn volume(&self, volume: &str, operation: Operation<'_>) -> io::Result<String> {
+    fn volume(&self, volume: &str, operation: Operation<'_>) -> io::Result<String> {
         self.volume_with_timeout(volume, operation, operation.timeout())
     }
 
-    pub fn volume_with_timeout(
+    fn volume_with_timeout(
         &self,
         volume: &str,
         operation: Operation<'_>,
@@ -210,10 +210,229 @@ impl Client {
         })
     }
 }
+/// How the daemon serves an attached volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Served {
+    /// A block device of the host's kernel (a daemon run with `--ublk`, which
+    /// needs root).
+    Device(PathBuf),
+    /// The daemon's socket for the volume. The machine's VMM is its client;
+    /// nothing of the host's kernel is involved, and nothing needs root.
+    Socket(PathBuf),
+}
+/// Where a volume stood when it was last seen: the commit it was at, and
+/// which attachment of it that was. Every attach, by any host, is the next
+/// attachment; a commit is made only of writes. A volume found at the same
+/// commit and at exactly the next attachment has been had by nobody since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Left {
+    pub epoch: u64,
+    pub generation: u64,
+}
+
+impl Left {
+    fn parse(stats: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(stats).ok()?;
+        Some(Self {
+            epoch: value.get("epoch")?.as_u64()?,
+            generation: value.get("generation")?.as_u64()?,
+        })
+    }
+
+    pub fn from_record(text: &str) -> Option<Self> {
+        let (epoch, generation) = text.trim().split_once(' ')?;
+        Some(Self {
+            epoch: epoch.parse().ok()?,
+            generation: generation.parse().ok()?,
+        })
+    }
+
+    /// Whether `now`, just attached, is this volume untouched since.
+    pub fn is_next(self, now: Self) -> bool {
+        now.epoch == self.epoch && Some(now.generation) == self.generation.checked_add(1)
+    }
+}
+/// The name of the engine's metric for when its store was last collected.
+const COLLECTOR_AGE_METRIC: &str = "mighty_collector_last_run_age_seconds";
+
+/// The collector's age from the engine's metrics, one `name value` to a line.
+fn parse_collector_age(metrics: &str) -> Option<u64> {
+    metrics.lines().find_map(|line| {
+        let (name, value) = line.trim().split_once(' ')?;
+        (name == COLLECTOR_AGE_METRIC).then(|| value.trim().parse().ok())?
+    })
+}
+
+impl Client {
+    pub fn reachable(&self) -> bool {
+        UnixStream::connect(&self.socket).is_ok()
+    }
+
+    pub fn collector_age(&self) -> io::Result<Option<u64>> {
+        let metrics = self.request("metrics", Duration::from_secs(10))?;
+        if metrics.starts_with("error ") {
+            return Err(io::Error::other(metrics));
+        }
+        Ok(parse_collector_age(&metrics))
+    }
+
+    /// Ensure a disk exists. An absent size uses the worker default.
+    pub fn ensure(&self, volume: &str, size_gib: Option<u64>) -> io::Result<()> {
+        let size = size_gib.map(|gib| format!("{gib}G")).unwrap_or_default();
+        Self::acknowledged(self.volume(volume, Operation::Ensure(&size))?)
+    }
+
+    pub fn delete(&self, volume: &str) -> io::Result<()> {
+        Self::acknowledged(self.volume(volume, Operation::Delete)?)
+    }
+
+    /// Resolve a running volume's device or NBD endpoint.
+    pub fn endpoint(&self, volume: &str) -> io::Result<Served> {
+        let dir = self.socket.with_file_name(name(volume)?);
+        let socket = dir.join("nbd.sock");
+        if socket.exists() {
+            // Long names use a symlink to a shorter socket path.
+            return Ok(Served::Socket(
+                std::fs::read_link(&socket).unwrap_or(socket),
+            ));
+        }
+        let path = std::fs::read_to_string(dir.join("dev"))?;
+        if path.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty device path",
+            ));
+        }
+        Ok(Served::Device(PathBuf::from(path.trim())))
+    }
+
+    /// The caller must hold the host's exclusive VM claim. Reuse the local
+    /// attachment after a VM restart, preserving the remote ownership check.
+    pub fn attach(
+        &self,
+        volume: &str,
+        flags: &[String],
+        uid: u32,
+        only_if_detached: bool,
+    ) -> io::Result<Served> {
+        let reply = self.volume(
+            volume,
+            Operation::Attach {
+                flags,
+                uid,
+                only_if_detached,
+            },
+        )?;
+        if only_if_detached
+            && (reply.contains("is attached on another machine")
+                || reply.contains("already attached or not cleanly detached"))
+        {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, reply));
+        }
+        if reply != format!("error {volume} is already attached") {
+            Self::acknowledged(reply)?;
+        }
+        self.endpoint(volume)
+    }
+
+    pub fn detach(&self, volume: &str) -> io::Result<Option<Left>> {
+        let reply = self.volume(volume, Operation::Detach)?;
+        if reply == format!("error {volume} is not attached") {
+            return Ok(None);
+        }
+        Self::position(&reply).map(Some)
+    }
+
+    pub fn standing(&self, volume: &str) -> io::Result<Left> {
+        Self::position(&self.volume(volume, Operation::Stats)?)
+    }
+
+    fn position(reply: &str) -> io::Result<Left> {
+        if reply.starts_with("error ") {
+            return Err(io::Error::other(reply.to_owned()));
+        }
+        Left::parse(reply).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing volume epoch or attachment generation",
+            )
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+    #[test]
+    fn a_daemon_that_does_not_answer_is_an_error_and_not_a_wait() {
+        let root = std::env::temp_dir().join(format!("mighty-timeout-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(root.join("ctl.sock")).unwrap();
+        let client = Client::new(&root);
+        let began = std::time::Instant::now();
+        let refused = client
+            .volume_with_timeout(
+                "db",
+                Operation::Snapshot("s1"),
+                std::time::Duration::from_millis(200),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        assert!(
+            refused.contains("did not answer `snapshot` for volume 'db'"),
+            "{refused}"
+        );
+        drop(listener);
+        std::fs::remove_file(client.socket).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        // A machine is held paused for a snapshot, so that waits least.
+        let attach = Operation::Attach {
+            flags: &[],
+            uid: 0,
+            only_if_detached: true,
+        }
+        .timeout();
+        assert!(Operation::Snapshot("s").timeout() < attach);
+        assert!(attach < Operation::Detach.timeout());
+        assert_eq!(Operation::Stats.timeout().as_secs(), 60);
+    }
+    #[test]
+    fn the_collectors_age_is_read_from_the_engines_metrics() {
+        let metrics = "mighty_volumes_attached 2\nmighty_collector_last_run_age_seconds 1260\nmighty_dirty_mb{volume=\"t1.db\"} 0";
+        assert_eq!(parse_collector_age(metrics), Some(1260));
+        // A store never collected, or an engine that predates the metric: no line.
+        assert_eq!(parse_collector_age("mighty_volumes_attached 0"), None);
+        assert_eq!(parse_collector_age(""), None);
+        // Not a number, or another metric that only starts with the name.
+        assert_eq!(
+            parse_collector_age("mighty_collector_last_run_age_seconds soon"),
+            None
+        );
+        assert_eq!(
+            parse_collector_age("mighty_collector_last_run_age_seconds_total 5"),
+            None
+        );
+    }
+
+    #[test]
+    fn resume_requires_an_unchanged_disk_and_the_next_attachment() {
+        let prior = Client::position(r#"{"epoch":5,"generation":7}"#).unwrap();
+        assert!(prior.is_next(Left {
+            epoch: 5,
+            generation: 8
+        }));
+        assert!(!prior.is_next(Left {
+            epoch: 6,
+            generation: 8
+        }));
+        assert!(!prior.is_next(Left {
+            epoch: 5,
+            generation: 9
+        }));
+        assert!(Client::position(r#"{"epoch":5}"#).is_err());
+        assert!(Client::position("error unavailable").is_err());
+    }
 
     #[test]
     fn default_size_and_fenced_attach() {

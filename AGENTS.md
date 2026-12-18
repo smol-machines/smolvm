@@ -456,17 +456,9 @@ A named volume is a disk whose data lives in an object store. A machine mounts
 it with `-v NAME:/path`; stop the machine and any other Linux host that reaches
 the same store can mount the volume next, with nothing copied first.
 
-Volumes are served by the `mighty` engine, a separate binary that smolvm starts
-when a machine needs it. It is not bundled with smolvm yet: build it and tell
-smolvm where it is. Linux hosts only; other hosts refuse `-v NAME:/path`.
+Linux hosts with persistent storage enabled can create a volume on first use.
 
 ```bash
-# Once per host: where volumes are kept, and the engine if it is not on PATH
-smolvm config volumes --store gs://my-volumes            # or s3://BUCKET?region=REGION
-smolvm config volumes --store /var/tmp/vols              # a directory, for one host
-smolvm config volumes --engine /usr/local/bin/mighty
-smolvm config volumes                                    # show the settings
-
 # A machine with a volume at /data (made at first start if it does not exist)
 smolvm machine create --name db --image postgres:16 -v pgdata:/data
 smolvm machine start --name db
