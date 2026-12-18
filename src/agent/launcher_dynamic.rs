@@ -484,6 +484,7 @@ pub fn launch_agent_vm_dynamic(
                     Some(exceptions) => policy.with_private_floor(exceptions),
                     None => Ok(policy),
                 })
+                .map(|policy| policy.with_sni_enforcement(config.resources.enforce_sni))
                 .map_err(|reason| format!("invalid egress rules: {reason}"))?
             } else {
                 // Networked only to serve published ports: inbound only,
