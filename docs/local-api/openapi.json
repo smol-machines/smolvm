@@ -1575,7 +1575,7 @@
         "tags": [
           "Machines"
         ],
-        "summary": "Branch a running source into many children, in the cloud API's shape. All\nor nothing: a child that fails deletes every child made before it.",
+        "summary": "Branch a running source into many children, in the cloud API's shape. All\nor nothing: when any child fails, every child that was made is deleted.",
         "operationId": "branch_machines_batch",
         "parameters": [
           {
