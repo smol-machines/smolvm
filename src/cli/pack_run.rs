@@ -1644,7 +1644,7 @@ struct PackedRunArgs {
     allow_system_mounts: bool,
 
     /// Expose port from container to host (single port or one-to-one range; append /udp for UDP)
-    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|HOST[-END]:GUEST[-END][/udp]")]
+    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|[ADDRESS:]HOST[-END]:GUEST[-END][/udp]")]
     port: Vec<PortMappingSpec>,
 
     /// Enable outbound network access
@@ -1729,7 +1729,7 @@ struct PackedStartArgs {
     allow_system_mounts: bool,
 
     /// Expose port from container to host (single port or one-to-one range; append /udp for UDP)
-    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|HOST[-END]:GUEST[-END][/udp]")]
+    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|[ADDRESS:]HOST[-END]:GUEST[-END][/udp]")]
     port: Vec<PortMappingSpec>,
 
     /// Enable outbound network access

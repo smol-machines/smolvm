@@ -777,8 +777,10 @@ pub struct RunCmd {
     #[arg(long, help_heading = "Container")]
     pub allow_system_mounts: bool,
 
-    /// Expose port from container to host (single port or one-to-one range, repeatable; append /udp for UDP)
-    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|HOST[-END]:GUEST[-END][/udp]", help_heading = "Network")]
+    /// Expose port from container to host (single port or one-to-one range, repeatable; append /udp for UDP).
+    /// Ports listen on the host's loopback; an address in front, as in
+    /// `192.168.1.10:8080:80` or `0.0.0.0:8080:80`, publishes on that host address.
+    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|[ADDRESS:]HOST[-END]:GUEST[-END][/udp]", help_heading = "Network")]
     pub port: Vec<PortMappingSpec>,
 
     /// Enable outbound network access
@@ -5939,7 +5941,7 @@ pub struct CreateCmd {
     pub allow_system_mounts: bool,
 
     /// Expose port from VM to host (single port or one-to-one range, repeatable; append /udp for UDP)
-    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|HOST[-END]:GUEST[-END][/udp]")]
+    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|[ADDRESS:]HOST[-END]:GUEST[-END][/udp]")]
     pub port: Vec<PortMappingSpec>,
 
     /// Enable outbound network access
@@ -7432,6 +7434,17 @@ impl ForkCmd {
                 ),
             ));
         }
+        // A pin is a pair of ports; the child's listen addresses are not
+        // set here, so an address would be dropped without a word.
+        if let Some(addressed) = ports.iter().find(|port| port.listen.is_some()) {
+            return Err(smolvm::Error::config(
+                "branch ports",
+                format!(
+                    "{} cannot be pinned: a branch pin is HOST:GUEST, without a listen address",
+                    addressed.label()
+                ),
+            ));
+        }
         let ports: Vec<(u16, u16)> = ports.into_iter().map(|port| port.to_tuple()).collect();
         // Parse per-fork secret refs (TrustedLocal — host env/absolute file);
         // they merge into the clone's secret_refs and resolve fresh per exec.
@@ -8162,7 +8175,7 @@ pub struct UpdateCmd {
     pub remove_volume: Vec<String>,
 
     /// Add port mapping or one-to-one range (append /udp for UDP)
-    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|HOST[-END]:GUEST[-END][/udp]")]
+    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|[ADDRESS:]HOST[-END]:GUEST[-END][/udp]")]
     pub port: Vec<PortMappingSpec>,
 
     /// Remove port mapping or one-to-one range
@@ -8715,7 +8728,7 @@ impl UpdateCmd {
         let mut final_ports: Vec<PortMapping> = record
             .port_mappings()
             .into_iter()
-            .filter(|existing| !remove_ports.contains(existing))
+            .filter(|existing| !remove_ports.iter().any(|rm| existing.is_removed_by(rm)))
             .collect();
         for p in &add_ports {
             if !final_ports.contains(p) {
@@ -8756,6 +8769,26 @@ impl UpdateCmd {
             return Err(smolvm::Error::config(
                 "update",
                 "published UDP ports cannot change on a running machine; stop it first",
+            ));
+        }
+        // The running network takes port pairs, not listen addresses, so a
+        // port that names one is neither added nor removed while it runs: it
+        // would be published on the default address, or leave its address
+        // behind in the record for the next port given that number.
+        let addressed = |ports: &[PortMapping]| {
+            let mut addressed: Vec<PortMapping> = ports
+                .iter()
+                .filter(|p| p.listen.is_some())
+                .copied()
+                .collect();
+            addressed.sort_by_key(|p| (p.host, p.guest));
+            addressed
+        };
+        if addressed(&all) != addressed(&record.port_mappings()) {
+            return Err(smolvm::Error::config(
+                "update",
+                "a published port that names a listen address cannot be added or removed \
+                 on a running machine; stop it first",
             ));
         }
         let next: Vec<(u16, u16)> = all
@@ -9065,7 +9098,7 @@ impl UpdateCmd {
             let mut ports = r.port_mappings();
             for rm in &remove_ports {
                 let before = ports.len();
-                ports.retain(|existing| existing != rm);
+                ports.retain(|existing| !existing.is_removed_by(rm));
                 if ports.len() < before {
                     changes.push(format!("  removed port: {}", rm.label()));
                 }
