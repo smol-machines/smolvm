@@ -796,6 +796,14 @@ pub struct VmRecord {
     #[serde(default)]
     pub docker_socket: bool,
 
+    /// Forward guest Wayland apps to the host compositor (`--waypipe`).
+    #[serde(default)]
+    pub waypipe: Option<crate::vm::waypipe::WaypipeMode>,
+
+    /// Bridge guest X11 apps to the host X server (`--x11`).
+    #[serde(default)]
+    pub x11: bool,
+
     /// Publish every TCP port the guest listens on at the same host port on
     /// loopback while it listens (`--auto-ports`). Applied only when the local
     /// CLI starts the machine, never by `smolvm serve`.
@@ -1185,6 +1193,8 @@ impl VmRecord {
             cuda_vram_limit_mib: None,
             cuda_preload_modules: false,
             docker_socket: false,
+            waypipe: None,
+            x11: false,
             auto_ports: None,
             dns_filter_hosts: None,
             credential_policy: None,
@@ -1307,6 +1317,8 @@ impl VmRecord {
             cuda_vram_limit_mib: None,
             cuda_preload_modules: false,
             docker_socket: false,
+            waypipe: None,
+            x11: false,
             auto_ports: None,
             dns_filter_hosts: None,
             credential_policy: None,

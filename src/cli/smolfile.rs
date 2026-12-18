@@ -56,6 +56,15 @@ fn parse_disk_durability(raw: &str) -> smolvm::Result<DiskDurability> {
     })
 }
 
+fn parse_waypipe(raw: &str) -> smolvm::Result<smolvm::vm::waypipe::WaypipeMode> {
+    <smolvm::vm::waypipe::WaypipeMode as clap::ValueEnum>::from_str(raw, false).map_err(|_| {
+        smolvm::Error::config(
+            "Smolfile",
+            format!("waypipe = \"{raw}\" is invalid; expected \"host\" or \"container\""),
+        )
+    })
+}
+
 fn parse_block_io(raw: &str) -> smolvm::Result<BlockIoEngine> {
     <BlockIoEngine as clap::ValueEnum>::from_str(raw, false).map_err(|_| {
         smolvm::Error::config(
@@ -281,6 +290,8 @@ pub fn build_create_spec(
         cuda: sf_cuda,
         auto_graph: sf_auto_graph,
         docker_socket: sf_docker_socket,
+        waypipe: sf_waypipe,
+        x11: sf_x11,
         auto_ports: sf_auto_ports,
         auto_ports_exclude: sf_auto_ports_exclude,
         storage: sf_storage,
@@ -583,6 +594,8 @@ pub fn build_create_spec(
             nested_virt: false,
             cuda,
             docker_socket: sf_docker_socket.unwrap_or(false),
+            waypipe: sf_waypipe.as_deref().map(parse_waypipe).transpose()?,
+            x11: sf_x11.unwrap_or(false),
             ssh_agent: sf_auth.as_ref().and_then(|a| a.ssh_agent).unwrap_or(false),
             forkable,
             cuda_fork_pool_size: fork.pool_size,
@@ -713,6 +726,8 @@ pub fn build_create_params(
         nested_virt,
         cuda,
         docker_socket,
+        waypipe,
+        x11,
         ssh_agent,
         forkable,
         cuda_fork_pool_size,
@@ -774,6 +789,8 @@ pub fn build_create_params(
         cuda_fork_pool_size,
         cuda_vram_limit_mib,
         docker_socket,
+        waypipe,
+        x11,
         auto_ports,
         gpu,
         gpu_vram_mib,
