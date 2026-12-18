@@ -15,6 +15,7 @@
 
 pub mod ca;
 pub mod intercept;
+mod mcp;
 pub mod policy;
 pub mod resolver;
 pub mod roots;
@@ -25,7 +26,7 @@ pub use ca::MachineCa;
 pub use intercept::{Interceptor, InterceptorConfig, InterceptorControl, PreparedBindings};
 pub use policy::{
     check_credential_value, generate_placeholders, CredentialBinding, CredentialPolicy,
-    InjectionLocation, PolicyError, MAX_CREDENTIAL_VALUE_BYTES,
+    InjectionLocation, McpScope, PolicyError, MAX_CREDENTIAL_VALUE_BYTES,
 };
 pub use resolver::{CredentialRequest, CredentialResolver, ResolveError, StaticResolver};
 pub use roots::{join_pem, usable_roots, validate_extra_roots, MAX_EXTRA_ROOTS_BYTES};
