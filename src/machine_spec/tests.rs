@@ -2368,3 +2368,220 @@ fn packed_private_network_restrictions_survive_import_and_cli_overrides() {
     )
     .is_err());
 }
+
+#[test]
+fn empty_allowed_hosts_denies_all_names_and_enforces_virtio_net() {
+    use crate::network::EffectiveNetworkBackend;
+
+    // Direct CreateSpec, API allowedHosts: [], and CLI --deny-all-hosts all
+    // resolve to network=true, dns_filter_hosts=Some([]), and VirtioNet.
+    let direct = fresh(
+        CreateSpec {
+            allowed_hosts: Some(Vec::new()),
+            ..Default::default()
+        },
+        Src::Image,
+    );
+    assert!(direct.network);
+    assert_eq!(direct.dns_filter_hosts, Some(Vec::new()));
+    assert_eq!(
+        direct.launch_network_plan().backend,
+        EffectiveNetworkBackend::VirtioNet
+    );
+
+    let request: crate::api::types::CreateMachineRequest =
+        serde_json::from_value(serde_json::json!({
+            "name": "m",
+            "allowedHosts": []
+        }))
+        .unwrap();
+    let api_spec =
+        crate::api::handlers::machines::create_spec_from_request(&request, None).unwrap();
+    let api_record = resolve_from(Src::Image, api_spec, Caller::Api).unwrap();
+    assert!(api_record.network);
+    assert_eq!(api_record.dns_filter_hosts, Some(Vec::new()));
+    assert_eq!(
+        api_record.launch_network_plan().backend,
+        EffectiveNetworkBackend::VirtioNet
+    );
+
+    let (cli_spec, cli_caller) = cli_spec(&["--deny-all-hosts".to_string()]).unwrap();
+    let cli_record = resolve_from(Src::Image, cli_spec, cli_caller).unwrap();
+    assert!(cli_record.network);
+    assert_eq!(cli_record.dns_filter_hosts, Some(Vec::new()));
+    assert_eq!(
+        cli_record.launch_network_plan().backend,
+        EffectiveNetworkBackend::VirtioNet
+    );
+
+    // Explicit TSI cannot enforce an empty host allow list.
+    let err = refusal(
+        CreateSpec {
+            allowed_hosts: Some(Vec::new()),
+            network_backend: Some(crate::network::NetworkBackend::Tsi),
+            ..Default::default()
+        },
+        Src::Image,
+    );
+    assert!(err.contains("virtio-net"), "{err}");
+
+    // Credential bindings cannot be combined with an empty host allow list.
+    let err = refusal(
+        CreateSpec {
+            allowed_hosts: Some(Vec::new()),
+            credentials: Some(policy("GH_TOKEN")),
+            ..Default::default()
+        },
+        Src::Image,
+    );
+    assert!(err.contains("allow_hosts"), "{err}");
+}
+
+fn cli_spec_with_stdin(args: &[String], stdin: &str) -> Result<(CreateSpec, Caller)> {
+    use clap::Parser;
+    let mut argv: Vec<String> = ["smolvm", "create", "--name", "m"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    argv.extend(args.iter().cloned());
+    let crate::cli::machine::MachineCmd::Create(cmd) = Harness::try_parse_from(argv)
+        .map_err(|e| Error::config("parse", e.to_string()))?
+        .command
+    else {
+        panic!("expected machine create");
+    };
+    let (_, spec, caller) = cmd.create_spec_with_stdin(stdin.as_bytes())?;
+    Ok((spec, caller))
+}
+
+#[test]
+fn overlay_empty_allowed_hosts_overrides_base_and_preserves_additive_hosts() {
+    // Explicit empty allowed_hosts on top replaces a non-empty base allow-list.
+    let base_with_host = CreateSpec {
+        allowed_hosts: Some(vec!["api.example.com".into()]),
+        ..Default::default()
+    };
+    let deny_top = CreateSpec {
+        allowed_hosts: Some(Vec::new()),
+        ..Default::default()
+    };
+    assert_eq!(
+        base_with_host.clone().overlay(deny_top).allowed_hosts,
+        Some(Vec::new())
+    );
+
+    // An empty base allow-list still accepts additive hostnames from top.
+    let base_deny = CreateSpec {
+        allowed_hosts: Some(Vec::new()),
+        ..Default::default()
+    };
+    let allow_top = CreateSpec {
+        allowed_hosts: Some(vec!["api.example.com".into()]),
+        ..Default::default()
+    };
+    assert_eq!(
+        base_deny.clone().overlay(allow_top.clone()).allowed_hosts,
+        Some(vec!["api.example.com".to_string()])
+    );
+    // Omitted top keeps the base allow-list unchanged (empty or non-empty).
+    assert_eq!(
+        base_deny.overlay(CreateSpec::default()).allowed_hosts,
+        Some(Vec::new())
+    );
+    assert_eq!(
+        base_with_host
+            .clone()
+            .overlay(CreateSpec::default())
+            .allowed_hosts,
+        Some(vec!["api.example.com".to_string()])
+    );
+    // Non-empty base + non-empty top still unions without duplicates.
+    let extra_top = CreateSpec {
+        allowed_hosts: Some(vec!["api.example.com".into(), "cdn.example.com".into()]),
+        ..Default::default()
+    };
+    assert_eq!(
+        base_with_host.overlay(extra_top).allowed_hosts,
+        Some(vec![
+            "api.example.com".to_string(),
+            "cdn.example.com".to_string()
+        ])
+    );
+
+    // CLI `--spec-stdin --deny-all-hosts` clears stdin's `allowed_hosts`.
+    let (spec, caller) = cli_spec_with_stdin(
+        &["--spec-stdin".into(), "--deny-all-hosts".into()],
+        r#"{"allowed_hosts":["api.example.com"]}"#,
+    )
+    .unwrap();
+    assert_eq!(caller, Caller::Embedded);
+    assert!(spec.net);
+    assert_eq!(spec.allowed_hosts, Some(Vec::new()));
+    let record = resolve_from(Src::Image, spec, caller).unwrap();
+    assert!(record.network);
+    assert_eq!(record.dns_filter_hosts, Some(Vec::new()));
+
+    // CLI `--spec-stdin` with `allowed_hosts: []` + `--allow-host` / `--allow-host-pattern`
+    // opens those entries on top of the empty stdin list.
+    let (spec, caller) = cli_spec_with_stdin(
+        &[
+            "--spec-stdin".into(),
+            "--allow-host".into(),
+            "198.51.100.7".into(),
+            "--allow-host-pattern".into(),
+            "api.example.com".into(),
+        ],
+        r#"{"allowed_hosts":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(caller, Caller::Embedded);
+    assert_eq!(
+        spec.allowed_hosts,
+        Some(vec![
+            "198.51.100.7".to_string(),
+            "=api.example.com".to_string()
+        ])
+    );
+
+    // Smolfile `[network] deny_all_hosts = true` overlaid onto a base spec clears
+    // base's `allowed_hosts`, and CLI `--deny-all-hosts` / `--allow-host-pattern`
+    // override a Smolfile's host list in both directions.
+    let tmp = tempfile::tempdir().unwrap();
+    let deny_smolfile = tmp.path().join("DenySmolfile");
+    std::fs::write(&deny_smolfile, "[network]\ndeny_all_hosts = true\n").unwrap();
+    let (sf_deny, _) = cli_spec(&["-s".into(), deny_smolfile.display().to_string()]).unwrap();
+    assert_eq!(
+        CreateSpec {
+            allowed_hosts: Some(vec!["api.example.com".into()]),
+            ..Default::default()
+        }
+        .overlay(sf_deny)
+        .allowed_hosts,
+        Some(Vec::new())
+    );
+    let (sf_deny_plus_allow, _) = cli_spec(&[
+        "-s".into(),
+        deny_smolfile.display().to_string(),
+        "--allow-host-pattern".into(),
+        "api.example.com".into(),
+    ])
+    .unwrap();
+    assert_eq!(
+        sf_deny_plus_allow.allowed_hosts,
+        Some(vec!["=api.example.com".to_string()])
+    );
+
+    let allow_smolfile = tmp.path().join("AllowSmolfile");
+    std::fs::write(
+        &allow_smolfile,
+        "[network]\nallow_hosts = [\"api.example.com\"]\n",
+    )
+    .unwrap();
+    let (sf_allow_plus_deny, _) = cli_spec(&[
+        "-s".into(),
+        allow_smolfile.display().to_string(),
+        "--deny-all-hosts".into(),
+    ])
+    .unwrap();
+    assert_eq!(sf_allow_plus_deny.allowed_hosts, Some(Vec::new()));
+}

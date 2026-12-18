@@ -2175,6 +2175,35 @@ mod tests {
             FrameAction::TcpSyn { .. }
         ));
     }
+
+    #[test]
+    fn deny_all_hosts_returns_nxdomain_for_external_names_and_answers_gateway() {
+        use crate::dns_cache::tests::query;
+        let gw = Ipv4Addr::new(100, 96, 0, 1);
+        let routing = DnsRouting {
+            upstream: Ipv4Addr::new(1, 1, 1, 1),
+            gateway: gw,
+            #[cfg(unix)]
+            switch: None,
+        };
+        let egress = EgressPolicy::new(None, Some(&[]));
+
+        let external = query(7, "leak.attacker.example", 1, false);
+        match classify_dns_query(&external, &egress, &routing) {
+            DnsDecision::Immediate(resp) => {
+                assert_eq!(u16::from(resp[3] & 0x0f), dns::DNS_RCODE_NXDOMAIN);
+            }
+            DnsDecision::Forward { .. } => panic!("external name must not be forwarded"),
+        }
+
+        let internal = query(8, "host.smolvm.internal", 1, false);
+        match classify_dns_query(&internal, &egress, &routing) {
+            DnsDecision::Immediate(resp) => {
+                assert_eq!(resp[3] & 0x0f, 0);
+            }
+            DnsDecision::Forward { .. } => panic!("gateway name must be answered inline"),
+        }
+    }
 }
 
 #[cfg(test)]
