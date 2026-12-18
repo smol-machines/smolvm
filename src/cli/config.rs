@@ -45,7 +45,7 @@ pub struct VolumesCmd {
     pub store: Option<String>,
 
     /// The volume engine's directory on this host (unsent writes and cache),
-    /// on a real disk.
+    /// on a real disk. For host-managed storage, set only --dir.
     #[arg(long, value_name = "DIR")]
     pub dir: Option<std::path::PathBuf>,
 
@@ -155,6 +155,16 @@ impl VolumesCmd {
                     "a key command needs a key directory to keep what it gives (--key-dir); nothing was changed",
                 ));
             }
+            #[cfg(unix)]
+            if settings.volumes.store.is_none() {
+                if let Some(dir) = settings.volumes.dir.as_deref() {
+                    if dir.join("ctl.sock").exists() {
+                        mighty_sdk::Client::new(dir).check_store().map_err(|err| {
+                            smolvm::Error::config("worker volume store", err.to_string())
+                        })?;
+                    }
+                }
+            }
             settings.save()?;
         }
         let shown = |value: Option<String>| value.unwrap_or_else(|| "(not set)".to_string());
@@ -193,7 +203,14 @@ impl VolumesCmd {
                     .as_ref()
                     .map(|p| p.display().to_string())
             )
-            .replace("(not set)", "mighty, beside smolvm or on the PATH")
+            .replace(
+                "(not set)",
+                if settings.volumes.store.is_some() {
+                    "mighty, beside smolvm or on the PATH"
+                } else {
+                    "host-managed storage"
+                }
+            )
         );
         println!(
             "  storage log: {}",
