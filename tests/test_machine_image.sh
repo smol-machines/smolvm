@@ -62,6 +62,36 @@ test_image_download_hint() (
     done
 )
 
+test_image_download_hint_on_run() (
+    local work hint='Downloading the image for this machine. This start can take longer than usual.'
+    work=$(mktemp -d /tmp/smolvm-image-hint.XXXXXX) || return 1
+    trap 'rm -rf "$work"' EXIT
+
+    # Seeds on: the first run builds the image's seed. Seeds off and no network:
+    # the host fetches the image. Either way the second run reuses it.
+    local seeds run
+    for seeds in 1 0; do
+        export SMOLVM_DATA_DIR="$work/data$seeds" SMOLVM_IMAGE_SEEDS=$seeds
+        for run in cold warm; do
+            run_with_timeout 120 bash -c 'exec "$@" 2>&3' _ \
+                "$SMOLVM" machine run --image alpine:latest -- true \
+                3>"$work/$run.err" >"$work/$run.out" || {
+                cat "$work/$run.out" "$work/$run.err"
+                return 1
+            }
+        done
+        [[ $(grep -Fxc "$hint" "$work/cold.err") == 1 ]] || {
+            echo "Expected one download hint on stderr during the cold run (seeds $seeds)"
+            cat "$work/cold.err"
+            return 1
+        }
+        if cat "$work/cold.out" "$work/warm.out" "$work/warm.err" | grep -Fq "$hint"; then
+            echo "Unexpected download hint on stdout or on the warm run (seeds $seeds)"
+            return 1
+        fi
+    done
+)
+
 test_create_with_image() {
     local vm_name="create-image-test-$$"
 
@@ -558,6 +588,7 @@ test_exec_does_not_write_disks() (
 
 run_test "Guest image download hint only on cold start" test_image_download_hint --net || true
 run_test "Host image download hint only on cold start" test_image_download_hint || true
+run_test "Image download hint only on cold run" test_image_download_hint_on_run || true
 run_test "Create with --image" test_create_with_image || true
 run_test "Mirrored pull keeps original image reference" test_mirrored_image_is_cached_under_original_reference || true
 run_test "cp: reads and writes the container filesystem exec uses" test_cp_matches_exec_on_image_machine || true

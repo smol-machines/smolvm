@@ -2426,6 +2426,7 @@ impl RunCmd {
                 seed_proxy.as_deref(),
                 seed_no_proxy.as_deref(),
                 self.trust_host_certs,
+                vm_common::print_image_download_notice,
             );
         });
         if let Some(signal) = interrupted {
@@ -2449,12 +2450,14 @@ impl RunCmd {
                         .enable_all()
                         .build()
                         .map_err(|e| Error::agent("fetch image", e.to_string()))?;
-                    let fetched =
-                        rt.block_on(smolvm::image_store::fetch_image_archive_for_platform(
+                    let fetched = rt.block_on(
+                        smolvm::image_store::fetch_image_archive_with_download_notice(
                             &reference,
                             &smolvm::registry::PullAuth::FromConfig,
                             platform,
-                        ))?;
+                            vm_common::print_image_download_notice,
+                        ),
+                    )?;
                     packed_layers_dir =
                         smolvm::data::image_source::packed_layers_dir_for_ref(&fetched.local);
                     host_fetched = Some((reference, fetched.digest));
