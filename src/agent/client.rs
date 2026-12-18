@@ -168,6 +168,25 @@ impl InteractiveInputSender {
         Ok(())
     }
 
+    /// Queue one input event if the channel has room, without waiting. A
+    /// full channel hands the event back as `Ok(Some(input))`, so a caller
+    /// that waits for room can stop waiting when it has reason to, which a
+    /// thread parked in [`Self::blocking_send`] cannot.
+    pub fn try_send(
+        &self,
+        input: InteractiveInput,
+    ) -> std::result::Result<Option<InteractiveInput>, InputClosed> {
+        use tokio::sync::mpsc::error::TrySendError;
+        match self.tx.try_send(input) {
+            Ok(()) => {
+                self.wake_the_loop();
+                Ok(None)
+            }
+            Err(TrySendError::Full(input)) => Ok(Some(input)),
+            Err(TrySendError::Closed(_)) => Err(InputClosed),
+        }
+    }
+
     // A full wake buffer already holds a pending wake-up, so a failed write
     // loses nothing.
     fn wake_the_loop(&self) {
@@ -213,6 +232,11 @@ impl InteractiveInputReceiver {
         {
             true
         }
+    }
+
+    /// Whether every sender is gone, so no further input can arrive.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.rx.is_closed()
     }
 
     pub(crate) fn try_recv(
@@ -3289,7 +3313,7 @@ impl AgentClient {
             &mut self.stream,
             &data,
             input.wake_fd(),
-            || input.rx.is_closed(),
+            || input.is_closed(),
             MAX_FRAME_SIZE as usize,
         )?
         else {
@@ -3314,7 +3338,7 @@ impl AgentClient {
             // Dropping every sender means the remote peer disconnected, even
             // if stdin is queued. Waiting to dequeue Disconnected can hang
             // forever when the guest command is not reading its input.
-            if input.rx.is_closed() {
+            if input.is_closed() {
                 return Ok(DISCONNECT_EXIT_CODE);
             }
             if let Some(e) = writer.take_error() {
@@ -3343,7 +3367,7 @@ impl AgentClient {
 
             // The sender may have closed while poll was asleep. Cancellation
             // must also take precedence over reading another output frame.
-            if input.rx.is_closed() {
+            if input.is_closed() {
                 return Ok(DISCONNECT_EXIT_CODE);
             }
 

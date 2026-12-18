@@ -41,6 +41,10 @@ const OUTPUT_WINDOW_BYTES: usize = 8 * 1024 * 1024;
 /// API's exec sessions.
 const SESSION_INPUT_EVENTS: usize = 64;
 
+/// Longest a writer waits between looks for room in a full input channel,
+/// and so the longest a kill takes to release it.
+const INPUT_ROOM_POLL: Duration = Duration::from_millis(20);
+
 /// A session's command, driven by whoever opened it: the input receiver goes
 /// to the runner, `on_started` runs once the agent has spawned the command,
 /// and each chunk of output reaches `on_output`. Returns when the command
@@ -135,8 +139,14 @@ impl Drop for SessionShared {
 impl ExecSession {
     /// Forward `data` to the command's stdin. Blocks while the command has
     /// not taken earlier input — the session's backpressure — and fails once
-    /// the session has ended or been killed.
+    /// the session has ended or been killed, or its stdin was closed.
     pub fn write_stdin(&self, data: Vec<u8>) -> Result<()> {
+        if self.shared.stdin_closed.load(Ordering::SeqCst) {
+            return Err(Error::agent_conflict(
+                "session stdin",
+                "the session's stdin was closed",
+            ));
+        }
         self.send_input(InteractiveInput::Stdin(data))
     }
 
@@ -164,7 +174,8 @@ impl ExecSession {
     /// Kill the command and end the session. Output already produced stays
     /// readable until the queue runs dry; the terminal exit event does not
     /// arrive. Idempotent, and safe while another thread is blocked writing
-    /// stdin: that write finishes or fails, then the session is gone.
+    /// stdin to a command that is not taking it: that write fails, then the
+    /// session is gone.
     pub fn kill(&self) {
         self.shared.killed.store(true, Ordering::SeqCst);
         let input = self
@@ -196,13 +207,7 @@ impl ExecSession {
         self.shared.killed.load(Ordering::SeqCst)
     }
 
-    fn send_input(&self, input: InteractiveInput) -> Result<()> {
-        if self.is_killed() {
-            return Err(Error::agent_conflict(
-                "session stdin",
-                "the session was killed",
-            ));
-        }
+    fn send_input(&self, mut input: InteractiveInput) -> Result<()> {
         // A clone, so a kill from another thread never waits on this send.
         let sender = {
             let input = self
@@ -218,9 +223,32 @@ impl ExecSession {
                 "the session has ended",
             ));
         };
-        sender
-            .blocking_send(input)
-            .map_err(|_| Error::agent_conflict("session stdin", "the session has ended"))
+        // Wait for room in steps, not parked in the channel: a kill has to
+        // release this thread even when the command never takes its input.
+        // Parked, this thread's own sender would keep the channel open, the
+        // session's connection would never see it close, and the kill would
+        // end neither the write nor the command.
+        let mut wait = Duration::from_micros(200);
+        loop {
+            if self.is_killed() {
+                return Err(Error::agent_conflict(
+                    "session stdin",
+                    "the session was killed",
+                ));
+            }
+            match sender.try_send(input) {
+                Ok(None) => return Ok(()),
+                Ok(Some(back)) => input = back,
+                Err(_) => {
+                    return Err(Error::agent_conflict(
+                        "session stdin",
+                        "the session has ended",
+                    ))
+                }
+            }
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(INPUT_ROOM_POLL);
+        }
     }
 }
 
@@ -420,7 +448,8 @@ fn event_bytes(event: &ExecEvent) -> usize {
     }
 }
 
-#[cfg(test)]
+// The fake guest agent these tests run against is Unix-only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::agent::test_guest::FakeGuest;
@@ -555,6 +584,57 @@ mod tests {
         // The command is dead, so the session ends without an exit event.
         assert_eq!(drain(&session), Vec::new());
         assert!(session.next_event().is_none());
+        guest.finish();
+    }
+
+    /// A writer blocked on a command that never takes its input is released
+    /// by a kill, and the session's runner then sees its input side close.
+    #[test]
+    fn kill_releases_a_writer_the_command_never_reads_from() {
+        let (ended_tx, ended_rx) = mpsc::channel();
+        // A runner that starts and then never takes an input event, as a
+        // connection backed up behind a command that ignores stdin does.
+        let run: SessionRunner = Box::new(move |input, on_started, _on_output| {
+            on_started();
+            while !input.is_closed() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = ended_tx.send(());
+            Ok(0)
+        });
+        let session = spawn_session(run, test_operation("stuck"), Vec::new()).unwrap();
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let writer = {
+            let session = session.clone();
+            std::thread::spawn(move || {
+                // One more event than the channel holds: the last one waits.
+                for _ in 0..SESSION_INPUT_EVENTS {
+                    session.write_stdin(vec![0; 16]).unwrap();
+                }
+                let _ = blocked_tx.send(());
+                session.write_stdin(vec![0; 16])
+            })
+        };
+        blocked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!writer.is_finished(), "the channel should be full");
+        session.kill();
+        assert!(
+            ended_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "the kill never closed the session's input"
+        );
+        assert!(writer.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_write_after_stdin_is_closed_fails() {
+        let (session, guest) = session(vec!["cat".into()]);
+        session.write_stdin(b"kept".to_vec()).unwrap();
+        session.close_stdin().unwrap();
+        assert!(session.write_stdin(b"late".to_vec()).is_err());
+        let events = drain(&session);
+        assert_eq!(stdout_of(&events), b"kept");
+        assert_eq!(exit_of(&events), Some(0));
         guest.finish();
     }
 

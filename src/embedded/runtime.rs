@@ -1943,10 +1943,16 @@ impl EmbeddedRuntime {
     /// theirs, as any process does. The machine may be running or stopped,
     /// as for the CLI's `machine update --env`.
     pub fn set_machine_env(&self, name: &str, env: Vec<(String, String)>) -> Result<()> {
-        if env.iter().any(|(key, _)| key.is_empty()) {
+        // A name holding `=` would set a different variable than the one
+        // recorded, and no environment can carry a NUL.
+        if env
+            .iter()
+            .any(|(key, value)| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0'))
+        {
             return Err(Error::config(
                 "set machine env",
-                "an environment variable name cannot be empty",
+                "an environment variable name cannot be empty or hold '=', \
+                 and neither a name nor a value can hold a NUL byte",
             ));
         }
         self.with_name_lock(name, || {
@@ -1961,13 +1967,20 @@ impl EmbeddedRuntime {
 
     /// Change the machine's labels: a `Some` value sets or replaces that key,
     /// a `None` removes it. Labels never reach the guest, so the machine's
-    /// state does not matter. As for the CLI's `machine update --label` and
-    /// `--remove-label`, a key removed and set in one call ends up set.
+    /// state does not matter. Keys not named keep their values, as for the
+    /// CLI's `machine update --label` and `--remove-label`, and as there an
+    /// empty key is refused.
     pub fn set_machine_labels(
         &self,
         name: &str,
         labels: std::collections::BTreeMap<String, Option<String>>,
     ) -> Result<()> {
+        if labels.contains_key("") {
+            return Err(Error::config(
+                "set machine labels",
+                "a label key cannot be empty",
+            ));
+        }
         self.with_name_lock(name, || {
             control::get_record(&self.db, name)?;
             let saved = self.db.update_vm(name, |record| {
@@ -2777,9 +2790,19 @@ mod tests {
             .with_machine_context("env", ExecOptions::default())
             .unwrap();
         assert_eq!(options.env, vec![("B".to_string(), "2".to_string())]);
-        assert!(runtime
-            .set_machine_env("env", vec![("".into(), "x".into())])
-            .is_err());
+        for (key, value) in [("", "x"), ("A=B", "x"), ("A\0", "x"), ("A", "x\0y")] {
+            assert!(
+                runtime
+                    .set_machine_env("env", vec![(key.into(), value.into())])
+                    .is_err(),
+                "{key:?}={value:?} should be refused"
+            );
+        }
+        // A refused set leaves the environment as it was.
+        let options = runtime
+            .with_machine_context("env", ExecOptions::default())
+            .unwrap();
+        assert_eq!(options.env, vec![("B".to_string(), "2".to_string())]);
         assert!(runtime.set_machine_env("absent", Vec::new()).is_err());
     }
 
@@ -2810,7 +2833,7 @@ mod tests {
             ])
         );
 
-        // A key removed and set in one call ends up set; keys not named stay.
+        // One call removes a key and replaces another's value.
         runtime
             .set_machine_labels("labels", set(&[("role", None), ("owner", Some("cli"))]))
             .unwrap();
@@ -2821,6 +2844,9 @@ mod tests {
         );
         assert!(runtime
             .set_machine_labels("absent", set(&[("x", Some("y"))]))
+            .is_err());
+        assert!(runtime
+            .set_machine_labels("labels", set(&[("", Some("y"))]))
             .is_err());
     }
 
