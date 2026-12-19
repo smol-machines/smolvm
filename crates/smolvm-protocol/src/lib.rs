@@ -166,6 +166,10 @@ const LINUX_SIGNALS: &[(&str, i32)] = &[
     ("IO", 29),
     ("PWR", 30),
     ("SYS", 31),
+    // Aliases Linux and Docker accept for the numbers above.
+    ("IOT", 6),
+    ("CLD", 17),
+    ("POLL", 29),
 ];
 
 /// First real-time signal as glibc numbers it, which is what images'
@@ -174,7 +178,8 @@ const LINUX_SIGRTMIN: i32 = 34;
 const LINUX_SIGRTMAX: i32 = 64;
 
 /// The Linux number of a stop signal written as a name (`SIGTERM`, `TERM`,
-/// any case), a real-time offset (`SIGRTMIN+3`), or a number (`15`).
+/// any case), a real-time offset (`SIGRTMIN+3`, `SIGRTMAX-2`), or a number
+/// (`15`).
 pub fn parse_stop_signal(signal: &str) -> Option<i32> {
     let signal = signal.trim();
     if let Ok(number) = signal.parse::<i32>() {
@@ -183,18 +188,30 @@ pub fn parse_stop_signal(signal: &str) -> Option<i32> {
     let upper = signal.to_ascii_uppercase();
     let name = upper.strip_prefix("SIG").unwrap_or(&upper);
     if let Some(offset) = name.strip_prefix("RTMIN") {
-        let offset = match offset.strip_prefix('+') {
-            Some(n) => n.parse::<i32>().ok()?,
-            None if offset.is_empty() => 0,
-            None => return None,
-        };
-        let number = LINUX_SIGRTMIN.checked_add(offset)?;
+        let number = LINUX_SIGRTMIN.checked_add(rt_offset(offset, '+')?)?;
         return (number <= LINUX_SIGRTMAX).then_some(number);
+    }
+    if let Some(offset) = name.strip_prefix("RTMAX") {
+        let number = LINUX_SIGRTMAX.checked_sub(rt_offset(offset, '-')?)?;
+        return (number >= LINUX_SIGRTMIN).then_some(number);
     }
     LINUX_SIGNALS
         .iter()
         .find(|(known, _)| *known == name)
         .map(|(_, number)| *number)
+}
+
+/// The offset after `RTMIN` or `RTMAX`: nothing (0), or `sign` and decimal
+/// digits only, so `RTMIN+-1` or `RTMIN++3` is not taken as a number.
+fn rt_offset(offset: &str, sign: char) -> Option<i32> {
+    if offset.is_empty() {
+        return Some(0);
+    }
+    let digits = offset.strip_prefix(sign)?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// virtiofs tag under which the host exposes the Rosetta 2 Linux runtime to the
@@ -407,6 +424,12 @@ mod shutdown_compat_tests {
             ("SIGKILL", 9),
             ("SIGRTMIN", 34),
             ("SIGRTMIN+3", 37),
+            ("SIGRTMAX", 64),
+            ("SIGRTMAX-2", 62),
+            ("rtmax-30", 34),
+            ("SIGIOT", 6),
+            ("SIGCLD", 17),
+            ("SIGPOLL", 29),
             (" SIGHUP ", 1),
         ] {
             assert_eq!(parse_stop_signal(spelling), Some(number), "{spelling}");
@@ -420,6 +443,12 @@ mod shutdown_compat_tests {
             "SIGRTMIN+31",
             "SIGRTMIN3",
             "RTMIN+x",
+            "SIGRTMIN+-1",
+            "SIGRTMIN++3",
+            "SIGRTMIN+",
+            "SIGRTMAX-31",
+            "SIGRTMAX+1",
+            "SIGRTMAX--1",
         ] {
             assert_eq!(parse_stop_signal(bad), None, "{bad}");
         }
