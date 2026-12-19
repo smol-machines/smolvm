@@ -306,7 +306,10 @@ async fn start_session(
                 crate::agent::RunConfig::new(image, req.command.clone())
                     .with_env(env)
                     .with_workdir(workdir)
-                    .with_user(req.user.clone())
+                    .with_user(crate::api::handlers::machine_command_user(
+                        req.user.clone(),
+                        machine_rec.as_ref(),
+                    ))
                     .with_mounts(mounts_config)
                     .with_timeout(timeout)
                     .with_tty(req.tty)
