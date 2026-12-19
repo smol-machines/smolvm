@@ -4987,6 +4987,17 @@ fn write_overlay_resolver(root: &Path) -> std::io::Result<bool> {
             libc::AT_SYMLINK_NOFOLLOW,
         )
     } == 0;
+    let contents = overlay_resolv_conf_contents();
+    // Every exec refreshes the resolver, and it is almost always already what
+    // it should be: rewriting it then only truncated the file a workload reads
+    // on each lookup (musl does), which could catch it empty mid-write.
+    if found
+        && st.st_mode & libc::S_IFMT == libc::S_IFREG
+        && st.st_size as usize == contents.len()
+        && resolver_holds(&etc, contents.as_bytes())
+    {
+        return Ok(true);
+    }
     if found && st.st_mode & libc::S_IFMT == libc::S_IFLNK {
         if link_resolves_in_root(&root_dir, c"etc/resolv.conf") {
             return Ok(false);
@@ -5015,8 +5026,32 @@ fn write_overlay_resolver(root: &Path) -> std::io::Result<bool> {
     }
     // SAFETY: `fd` was just opened here and is owned from now on.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    file.write_all(overlay_resolv_conf_contents().as_bytes())?;
+    file.write_all(contents.as_bytes())?;
     Ok(true)
+}
+
+/// Whether `etc/resolv.conf` is a file holding exactly `contents`, read
+/// without following a link.
+fn resolver_holds(etc: &std::fs::File, contents: &[u8]) -> bool {
+    use std::io::Read;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    // SAFETY: `etc` is open and the name is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            etc.as_raw_fd(),
+            c"resolv.conf".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: `fd` was just opened here and is owned from now on.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut held = Vec::with_capacity(contents.len() + 1);
+    file.take(contents.len() as u64 + 1)
+        .read_to_end(&mut held)
+        .is_ok_and(|_| held == contents)
 }
 
 /// Whether `path` names an existing file when its links are resolved with
@@ -9184,6 +9219,30 @@ mod tests {
             assert!(!root.join("run").exists(), "{name}");
         }
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "agent's own\n");
+    }
+
+    /// Every exec refreshes the resolver: one that already holds what it
+    /// should is not written again, so a workload never reads it truncated.
+    #[test]
+    fn a_resolver_that_already_holds_its_contents_is_not_rewritten() {
+        let _guard = env_lock().lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("etc")).unwrap();
+        let resolver = tmp.path().join("etc/resolv.conf");
+        std::fs::write(&resolver, overlay_resolv_conf_contents()).unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&resolver)
+            .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        drop(file);
+        refresh_overlay_resolver(tmp.path()).unwrap();
+        let modified = std::fs::metadata(&resolver).unwrap().modified().unwrap();
+        assert_eq!(modified, std::time::UNIX_EPOCH);
+        assert_eq!(
+            std::fs::read_to_string(&resolver).unwrap(),
+            overlay_resolv_conf_contents()
+        );
     }
 
     #[test]
