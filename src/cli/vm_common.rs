@@ -3720,6 +3720,17 @@ pub fn machine_status_json(name: &str, record: &VmRecord) -> serde_json::Value {
     if let Some(cidrs) = &record.allowed_cidrs {
         fields.insert("allowed_cidrs".into(), serde_json::json!(cidrs));
     }
+    // Present only when set: every start must bind an egress interceptor
+    // (`machine update --no-egress-interceptor` drops the requirement).
+    if record.external_interceptor_required {
+        fields.insert(
+            "egress_interceptor_required".into(),
+            serde_json::json!(true),
+        );
+    }
+    if record.mediated_egress_required {
+        fields.insert("mediated_egress_required".into(), serde_json::json!(true));
+    }
     // The private-range block and its exceptions, present only when set.
     if let Some(exceptions) = &record.block_private {
         fields.insert("block_private".into(), serde_json::json!(exceptions));
@@ -3905,6 +3916,14 @@ pub fn list_vms(verbose: bool, json: bool, quiet: bool) -> smolvm::Result<()> {
                 }
                 if record.network {
                     println!("  Network: enabled");
+                }
+                if record.external_interceptor_required {
+                    let mediated = if record.mediated_egress_required {
+                        " (mediated)"
+                    } else {
+                        ""
+                    };
+                    println!("  Egress interceptor: required{mediated}");
                 }
                 if record.gpu.unwrap_or(false) {
                     match record.gpu_vram_mib {

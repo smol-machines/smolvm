@@ -167,6 +167,8 @@ fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
         mediation_machine_id: pid
             .filter(|_| record.mediated_egress_required)
             .and_then(|_| crate::agent::read_mediation_machine_id(name)),
+        egress_interceptor_required: record.external_interceptor_required,
+        mediated_egress_required: record.mediated_egress_required,
         // Live consumed CPU-seconds for the VMM child, sampled from the host
         // (user+system CPU time). Resets on restart — the control plane treats it
         // as a monotonic-with-resets counter and accumulates the durable total.
@@ -8118,13 +8120,26 @@ pub async fn update_machine_egress(
         allow_udp: parse_udp(&req.allow_udp)?,
         remove_allow_udp: parse_udp(&req.remove_allow_udp)?,
     };
-    let next = record
+    let mut next = record
         .updated_egress(&update)
         .map_err(|error| match error {
             crate::Error::Config { .. } => ApiError::BadRequest(error.to_string()),
             other => ApiError::from(other),
-        })?
-        .ok_or_else(|| ApiError::BadRequest("request contains no egress changes".into()))?;
+        })?;
+    if req.no_egress_interceptor {
+        // A running machine keeps the binding it launched with.
+        if running {
+            return Err(ApiError::Conflict(format!(
+                "machine '{name}' must be stopped before its egress interceptor requirement is removed"
+            )));
+        }
+        let mut dropped = next.clone().unwrap_or_else(|| record.clone());
+        if dropped.drop_interceptor_requirement() != (false, false) {
+            next = Some(dropped);
+        }
+    }
+    let next =
+        next.ok_or_else(|| ApiError::BadRequest("request contains no egress changes".into()))?;
     commit_egress_change(&state, &name, &record, next, running, None).await
 }
 
@@ -8214,6 +8229,11 @@ async fn commit_egress_change(
                 r.allowed_cidrs = next.allowed_cidrs.clone();
                 r.dns_filter_hosts = next.dns_filter_hosts.clone();
                 r.egress_rules = next.egress_rules.clone();
+                // Only ever dropped here (`noEgressInterceptor`): a start binds it.
+                if !next.external_interceptor_required {
+                    r.external_interceptor_required = false;
+                    r.mediated_egress_required = false;
+                }
             })
             .await
     };
@@ -10611,6 +10631,49 @@ mod tests {
             .unwrap()
             .extra_ca_roots
             .is_none());
+    }
+
+    /// A machine made with an egress interceptor says so, and the API can drop
+    /// the requirement as `machine update --no-egress-interceptor` does.
+    #[tokio::test]
+    async fn update_egress_drops_the_interceptor_requirement_of_a_stopped_machine() {
+        let (_dir, state) = setup_test_state();
+        let mut record = VmRecord::new("intercepted".into(), 1, 512, vec![], vec![], true);
+        record.external_interceptor_required = true;
+        record.mediated_egress_required = true;
+        let redirect: smolvm_protocol::EgressRule = serde_json::from_value(serde_json::json!({
+            "transport": "tcp",
+            "cidr": "1.1.1.1/32",
+            "action": "redirect"
+        }))
+        .unwrap();
+        let allow = crate::smolfile::parse_allow_udp("192.0.2.0/24:3478").unwrap();
+        record.egress_rules = vec![redirect, allow.clone()];
+        state.db().insert_vm("intercepted", &record).unwrap();
+        let info = record_to_info("intercepted", &record);
+        assert!(info.egress_interceptor_required);
+        assert!(info.mediated_egress_required);
+
+        let drop = || {
+            update_machine_egress(
+                State(state.clone()),
+                Path("intercepted".into()),
+                Json(
+                    serde_json::from_value(serde_json::json!({"noEgressInterceptor": true}))
+                        .unwrap(),
+                ),
+            )
+        };
+        let info = drop().await.unwrap();
+        assert!(!info.egress_interceptor_required);
+        assert!(!info.mediated_egress_required);
+        assert_eq!(info.egress_rules, vec![allow.clone()]);
+        let saved = state.db().get_vm("intercepted").unwrap().unwrap();
+        assert!(!saved.external_interceptor_required);
+        assert!(!saved.mediated_egress_required);
+        assert_eq!(saved.egress_rules, vec![allow]);
+        // Nothing is left to drop.
+        assert!(matches!(drop().await.unwrap_err(), ApiError::BadRequest(_)));
     }
 
     #[tokio::test]

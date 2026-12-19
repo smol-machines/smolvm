@@ -7117,6 +7117,8 @@
           "forkable",
           "branchpointHeld",
           "forkpointHeld",
+          "egressInterceptorRequired",
+          "mediatedEgressRequired",
           "createdAt",
           "labels"
         ],
@@ -7288,6 +7290,10 @@
               }
             ]
           },
+          "egressInterceptorRequired": {
+            "type": "boolean",
+            "description": "Every start must bind an egress interceptor\n(`egressInterceptor.address` and `.token`), and a resume without one is\nrefused. Cleared by `noEgressInterceptor` on `POST .../egress`."
+          },
           "egressRules": {
             "type": "array",
             "items": {
@@ -7334,6 +7340,10 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "mediatedEgressRequired": {
+            "type": "boolean",
+            "description": "Every start must bind the interceptor over the versioned mediated\nprotocol; a legacy binding is refused."
           },
           "mediationMachineId": {
             "type": [
@@ -9569,6 +9579,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "noEgressInterceptor": {
+            "type": "boolean",
+            "description": "Stop requiring an egress interceptor on every start, and remove the\nredirect rules that sent traffic to one. The machine must be stopped.\nMirrors `--no-egress-interceptor` on `machine update`."
           },
           "outboundLocalhostOnly": {
             "type": "boolean",

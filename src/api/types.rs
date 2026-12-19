@@ -535,6 +535,11 @@ pub struct UpdateEgressRequest {
     #[allow(missing_docs)]
     #[serde(default)]
     pub remove_allow_udp: Vec<String>,
+    /// Stop requiring an egress interceptor on every start, and remove the
+    /// redirect rules that sent traffic to one. The machine must be stopped.
+    /// Mirrors `--no-egress-interceptor` on `machine update`.
+    #[serde(default)]
+    pub no_egress_interceptor: bool,
 }
 
 /// Environment variable.
@@ -1770,6 +1775,13 @@ pub struct MachineInfo {
     /// front. Present only while a mediated-egress machine is running.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mediation_machine_id: Option<String>,
+    /// Every start must bind an egress interceptor
+    /// (`egressInterceptor.address` and `.token`), and a resume without one is
+    /// refused. Cleared by `noEgressInterceptor` on `POST .../egress`.
+    pub egress_interceptor_required: bool,
+    /// Every start must bind the interceptor over the versioned mediated
+    /// protocol; a legacy binding is refused.
+    pub mediated_egress_required: bool,
     /// Consumed CPU-seconds (user+system) of the machine's CURRENT VMM process,
     /// sampled live from the host. Resets to 0 on a VM restart — it's a stateless
     /// snapshot; the control plane accumulates a durable total from it. Omitted
