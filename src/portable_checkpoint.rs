@@ -6216,19 +6216,23 @@ impl LayerPins {
         })
     }
 
-    /// Pin `source` as the layer at `archive_path` when another machine owns
-    /// it. `false` means the caller packs it as before.
+    /// Pin another machine's layer or a service-owned immutable restore base.
+    /// `false` means the caller packs it as before.
     fn pin(
         &mut self,
         source: &Path,
         admitted: &crate::disk_grants::Admitted,
+        layer: &std::fs::File,
         archive_path: &str,
         next_target: Option<&str>,
     ) -> Result<bool> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        // The machine's own layers are its to change; another's are immutable.
+        // A restore may put a link to an immutable base inside the VM
+        // directory. Check the admitted descriptor, never a filename pattern.
         match source.canonicalize() {
             Ok(source) if !source.starts_with(&self.vm_data) => {}
+            #[cfg(target_os = "linux")]
+            Ok(_) if next_target.is_none() && crate::process::is_checkpoint_backing(layer) => {}
             _ => return Ok(false),
         }
         // Created on the first attempt, not the first success: a layer that cannot
@@ -6250,6 +6254,13 @@ impl LayerPins {
         refuse_unadmitted_link(&self.dir.join(&pin), admitted)?;
         let metadata = std::fs::metadata(self.dir.join(&pin))
             .map_err(|error| Error::agent("pin paused layers", error.to_string()))?;
+        let original = layer.metadata()?;
+        if (original.dev(), original.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err(Error::agent(
+                "pin paused layers",
+                "backing changed while pinning",
+            ));
+        }
         self.layers.push(PinnedLayer {
             archive_path: archive_path.to_string(),
             pin,
@@ -6300,6 +6311,7 @@ impl LayerPins {
         &mut self,
         _: &Path,
         _: &crate::disk_grants::Admitted,
+        _: &std::fs::File,
         _: &str,
         _: Option<&str>,
     ) -> Result<bool> {
@@ -6760,9 +6772,13 @@ fn stage_disk_chains_with_links(
                 None => None,
             };
             let pinned = match pins.as_deref_mut() {
-                Some(pins) if index > 0 => {
-                    pins.pin(&source, &admitted, &artifact_path, next_target.as_deref())?
-                }
+                Some(pins) if index > 0 => pins.pin(
+                    &source,
+                    &admitted,
+                    &layer,
+                    &artifact_path,
+                    next_target.as_deref(),
+                )?,
                 _ => false,
             };
             let linked = match (linked_heads.as_deref_mut(), next_target.as_deref()) {
@@ -10011,6 +10027,7 @@ mod tests {
             .pin(
                 &unlinkable,
                 &crate::disk_grants::Admitted::unchecked(),
+                &std::fs::File::open(&unlinkable).unwrap(),
                 "disks/storage/1",
                 None
             )
@@ -10019,6 +10036,7 @@ mod tests {
             .pin(
                 &layer,
                 &crate::disk_grants::Admitted::unchecked(),
+                &std::fs::File::open(&layer).unwrap(),
                 "disks/overlay/1",
                 None
             )
@@ -12020,6 +12038,7 @@ mod tests {
             .pin(
                 &vm.join("own.raw"),
                 &crate::disk_grants::Admitted::unchecked(),
+                &std::fs::File::open(vm.join("own.raw")).unwrap(),
                 "checkpoint/disks/storage/1",
                 None
             )
@@ -12030,6 +12049,40 @@ mod tests {
             paused_layers_owner(&paused_layers_dir(&vm).unwrap()),
             Some("vm")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_pause_only_pins_marked_service_backings() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let vm = root.path().join("vm");
+        std::fs::create_dir(&vm).unwrap();
+        let path = vm.join("base.raw");
+        std::fs::write(&path, b"verified").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let admitted = crate::disk_grants::Admitted::unchecked();
+        let mut pins = LayerPins::new(&vm).unwrap();
+        let asset = "checkpoint/disks/storage/1";
+        file.set_permissions(std::fs::Permissions::from_mode(0o444))
+            .unwrap();
+        assert!(!pins.pin(&path, &admitted, &file, asset, None).unwrap());
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        if !crate::process::mark_checkpoint_backing(&file).unwrap() {
+            return;
+        }
+        assert!(!pins.pin(&path, &admitted, &file, asset, None).unwrap());
+        file.set_permissions(std::fs::Permissions::from_mode(0o444))
+            .unwrap();
+        let pinned = pins.pin(&path, &admitted, &file, asset, None).unwrap();
+        assert_eq!(pinned, crate::process::vm_uid_drop_active());
+        if pinned {
+            std::fs::remove_file(path).unwrap();
+            let output = root.path().join("restored");
+            install_pinned_layer_from(&pins.dir, &pins.layers[0], &output).unwrap();
+            assert_eq!(std::fs::read(output.join(asset)).unwrap(), b"verified");
+        }
     }
 
     #[cfg(target_os = "linux")]

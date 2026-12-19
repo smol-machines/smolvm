@@ -2357,6 +2357,32 @@ pub fn chown_tree(path: &std::path::Path, uid: u32, gid: u32) -> std::io::Result
 #[cfg(target_os = "linux")]
 const CHECKPOINT_BACKING_XATTR: &[u8] = b"user.smolvm.immutable-checkpoint-backing\0";
 
+/// Only a backing the privileged launcher keeps outside VMM ownership may
+/// be reused by a pause. A read-only mode alone does not establish that.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_checkpoint_backing(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !vm_uid_drop_active() || !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o7777 != 0o444
+    {
+        return false;
+    }
+    let mut marker = [0u8; 1];
+    // SAFETY: the descriptor, terminated name and output buffer live through the call.
+    let length = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            CHECKPOINT_BACKING_XATTR.as_ptr().cast(),
+            marker.as_mut_ptr().cast(),
+            marker.len(),
+        )
+    };
+    length == 1 && marker == *b"1"
+}
+
 /// Tag only verified, service-owned backing files. Unsupported filesystems
 /// retain the private-copy path rather than relying on a permission convention.
 #[cfg(target_os = "linux")]
