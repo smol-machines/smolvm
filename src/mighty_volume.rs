@@ -222,6 +222,36 @@ pub fn forget_pause_lost(vm_dir: &Path) {
     let _ = std::fs::remove_file(pause_lost_file(vm_dir));
 }
 
+// A durable RAM image alone is insufficient. An unsuccessful detach leaves
+// no epoch and generation to compare at the next attach. Check every disk
+// before touching the first one, including on an idempotent pause retry.
+fn paused_mounts(vm_dir: &Path, operation: &str) -> Result<Vec<(Mount, Left)>> {
+    let mut result = Vec::new();
+    for mount in recorded_mounts(vm_dir)? {
+        let name = &mount.volume.name;
+        let left = match std::fs::read_to_string(left_file(vm_dir, name)) {
+            Ok(text) => Left::from_record(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let Some(left) = left else {
+            std::fs::write(pause_lost_file(vm_dir), name.as_bytes())?;
+            return Err(Error::agent_conflict(
+                operation.to_string(),
+                format!(
+                    "machine stopped without a valid detach record for volume '{name}'. Saved memory cannot be resumed safely. Check the volume and close any remaining users before using `machine stop` to discard the pause and starting again"
+                ),
+            ));
+        };
+        result.push((mount, left));
+    }
+    Ok(result)
+}
+
+pub(crate) fn verify_pause(vm_dir: &Path) -> Result<()> {
+    paused_mounts(vm_dir, "pause machine").map(|_| ())
+}
+
 /// Attach the volumes of a machine that is about to be resumed, and refuse
 /// unless each is exactly as the machine left it at its pause: the machine's
 /// saved memory holds its filesystems' own account of those disks, and over
@@ -229,12 +259,9 @@ pub fn forget_pause_lost(vm_dir: &Path) {
 /// back. A volume another host has attached in the meantime, even to read, is
 /// taken to have changed.
 pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
-    for mount in recorded_mounts(vm_dir)? {
+    for (mount, left) in paused_mounts(vm_dir, "resume machine")? {
         let name = &mount.volume.name;
         ensure_daemon(&mount.volume.daemon_dir)?;
-        let left = std::fs::read_to_string(left_file(vm_dir, name))
-            .ok()
-            .and_then(|text| Left::from_record(&text));
         hold(vm_dir, name)?;
         let attached = mount
             .volume
@@ -247,7 +274,7 @@ pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
                 return Err(error);
             }
         };
-        if !left.is_some_and(|left| left.is_next(now)) {
+        if !left.is_next(now) {
             mount.volume.detach();
             release_hold(vm_dir, name);
             let _ = std::fs::write(pause_lost_file(vm_dir), name.as_bytes());
@@ -1816,6 +1843,35 @@ mod artifact_namespace_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_requires_every_detach_record_before_any_attach() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("vms").join("demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        verify_pause(&dir).unwrap();
+        let mut mounts = mounted(&StorageVolume::new("one", Some(root.path()), None).unwrap());
+        let mut second = mounts[0].clone();
+        second.volume.name = "two".to_owned();
+        second.target = "/other".to_owned();
+        mounts.push(second);
+        record_mounts(&dir, &mounts).unwrap();
+        std::fs::write(left_file(&dir, "one"), "10 4").unwrap();
+        for invalid in [None, Some("broken")] {
+            if let Some(text) = invalid {
+                std::fs::write(left_file(&dir, "two"), text).unwrap();
+            }
+            assert!(verify_pause(&dir).is_err());
+            assert!(pause_lost(&dir));
+            let error = attach_as_left(&dir).unwrap_err().to_string();
+            assert!(error.contains("volume 'two'"), "{error}");
+            assert!(!holds(&dir, "one"));
+            forget_pause_lost(&dir);
+        }
+        std::fs::write(left_file(&dir, "two"), "20 7").unwrap();
+        verify_pause(&dir).unwrap();
+        assert!(!pause_lost(&dir));
+    }
 
     #[test]
     fn a_store_setting_becomes_what_the_engine_is_told() {
