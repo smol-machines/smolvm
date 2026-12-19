@@ -378,6 +378,8 @@ impl EmbeddedRuntime {
                     Error::agent("pause machine", "paused machine has no checkpoint")
                 })?;
                 crate::portable_checkpoint::verified_sidecar_footer(path)?;
+                #[cfg(unix)]
+                crate::mighty_volume::verify_pause(&crate::agent::vm_data_dir(name))?;
                 return Ok(());
             }
             if record.paused_checkpoint.is_some() {
@@ -460,6 +462,8 @@ impl EmbeddedRuntime {
                 record.pid = None;
                 record.pid_start_time = None;
             })?;
+            #[cfg(unix)]
+            crate::mighty_volume::verify_pause(&crate::agent::vm_data_dir(name))?;
             Ok(())
         })
     }
