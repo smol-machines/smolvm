@@ -1171,6 +1171,13 @@ pub fn parse_bind_addr(raw: &str) -> Option<String> {
         // to expose on every interface because a number was set.
         return Some(format!("127.0.0.1:{port}"));
     }
+    // A bare IPv6 address has colons but no port, so it needs brackets too.
+    if raw.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(format!("[{raw}]:5900"));
+    }
+    if raw.starts_with('[') && raw.ends_with(']') {
+        return Some(format!("{raw}:5900"));
+    }
     if raw.contains(':') {
         return Some(raw.to_string());
     }
@@ -1241,6 +1248,17 @@ mod tests {
     #[test]
     fn bare_host_gets_the_default_port() {
         assert_eq!(parse_bind_addr("0.0.0.0").as_deref(), Some("0.0.0.0:5900"));
+    }
+
+    #[test]
+    fn bare_ipv6_host_gets_brackets_and_the_default_port() {
+        assert_eq!(parse_bind_addr("::1").as_deref(), Some("[::1]:5900"));
+        assert_eq!(parse_bind_addr("[::1]").as_deref(), Some("[::1]:5900"));
+        assert_eq!(
+            parse_bind_addr("2001:db8::1").as_deref(),
+            Some("[2001:db8::1]:5900")
+        );
+        assert_eq!(parse_bind_addr("[::1]:5901").as_deref(), Some("[::1]:5901"));
     }
 
     #[test]
