@@ -6351,6 +6351,48 @@ pub(crate) enum PausedExport {
     Build(PausedExportBuild),
 }
 
+impl PausedExport {
+    /// Caller holds the saved-execution and fork-source locks until all inputs are pinned.
+    pub(crate) fn prepare(record: &VmRecord) -> Result<Self> {
+        if record.state != RecordState::Paused || record.is_process_alive() {
+            return Err(Error::agent_conflict(
+                "download paused checkpoint",
+                "machine must be paused",
+            ));
+        }
+        let path = record.paused_checkpoint.as_deref().ok_or_else(|| {
+            Error::agent_conflict(
+                "download paused checkpoint",
+                "machine has no saved execution",
+            )
+        })?;
+        verified_sidecar_footer(path)?;
+        // A download leaves the host, so it carries the layers a pause pinned.
+        // Only linking its inputs needs the locks: building it can take as long
+        // as the pause did, and a resume waiting on them waited that long too.
+        prepare_paused_export(&crate::agent::vm_data_dir(&record.name), path)
+    }
+
+    /// Publish only a complete file, without overwriting an existing checkpoint.
+    pub(crate) fn write_to(self, output: &Path) -> Result<()> {
+        let parent = output
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let stage = tempfile::tempdir_in(parent)?;
+        let path = stage.path().join("export.smolcheckpoint");
+        match self {
+            Self::Ready(mut source) => {
+                let mut dest = create_private_file(&path)?;
+                std::io::copy(&mut source, &mut dest)?;
+            }
+            Self::Build(build) => build.pack_to(&path)?,
+        }
+        std::fs::hard_link(path, output)?;
+        Ok(())
+    }
+}
+
 /// A complete artifact's inputs, linked where nothing else touches them: the
 /// pause artifact and its pinned layers. Building from these needs none of the
 /// machine's locks, so a resume does not wait out the extract and repack.
@@ -6447,6 +6489,13 @@ pub(crate) fn prepare_paused_export(vm_data: &Path, artifact: &Path) -> Result<P
 impl PausedExportBuild {
     /// Build the complete artifact, open and already unlinked.
     pub(crate) fn build(self) -> Result<std::fs::File> {
+        let output = self.work.path().join("complete.smolcheckpoint");
+        self.pack_to(&output)?;
+        // The open file outlives the work directory.
+        Ok(std::fs::File::open(output)?)
+    }
+
+    fn pack_to(&self, output: &Path) -> Result<()> {
         let footer = ensure_checkpoint_layout(&self.artifact)?;
         let mut manifest = smolvm_pack::packer::read_manifest_from_sidecar(&self.artifact)
             .map_err(|error| Error::agent("read paused checkpoint", error.to_string()))?;
@@ -6481,16 +6530,14 @@ impl PausedExportBuild {
             }
             checkpoint.memory_kept_beside = false;
         }
-        let output = self.work.path().join("complete.smolcheckpoint");
         let collector = AssetCollector::new(staging)
             .map_err(|error| Error::agent("collect checkpoint assets", error.to_string()))?;
         Packer::new(manifest)
             .with_asset_collector(collector)
             .with_direct_artifact_io()
-            .pack_artifact(&output)
+            .pack_artifact(output)
             .map_err(|error| Error::agent("pack checkpoint", error.to_string()))?;
-        // The open file outlives the work directory.
-        Ok(std::fs::File::open(&output)?)
+        Ok(())
     }
 }
 
@@ -12051,6 +12098,79 @@ mod tests {
             b"archive"
         );
         assert!(kept_resume_inputs(vm, &artifact, &checkpoint).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exporting_a_local_pause_packs_ram_and_preserves_the_resume_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let vm = dir.path().join("machine");
+        std::fs::create_dir(&vm).unwrap();
+        let pause = vm.join("pause.smolcheckpoint");
+        let (assets, mut checkpoint) = installable_checkpoint();
+        checkpoint.memory_kept_beside = true;
+        let memory = assets.path().join(&checkpoint.memory.path);
+        let bytes = std::fs::read(&memory).unwrap();
+        std::fs::remove_file(memory).unwrap();
+        let mut manifest = smolvm_pack::format::PackManifest::new(
+            "vm://bare".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            checkpoint.host_platform.clone(),
+        );
+        manifest.checkpoint = Some(checkpoint.clone());
+        Packer::new(manifest)
+            .with_asset_collector(AssetCollector::new(assets.path().to_path_buf()).unwrap())
+            .pack_artifact(&pause)
+            .unwrap();
+
+        assert!(prepare_paused_export(&vm, &pause).is_err());
+        let (kept, mut image) = KeptResume::begin(&vm).unwrap();
+        image.write_all(&bytes).unwrap();
+        drop(image);
+        kept.finish(true, &assets.path().join(ASSET_DIR), &pause);
+        wait_for_kept_resume_publication();
+
+        let output = dir.path().join("move.smolcheckpoint");
+        prepare_paused_export(&vm, &pause)
+            .unwrap()
+            .write_to(&output)
+            .unwrap();
+        assert!(kept_resume_inputs(&vm, &pause, &checkpoint).is_some());
+        remove_paused_resume(&vm).unwrap();
+        std::fs::remove_file(pause).unwrap();
+
+        let exported = smolvm_pack::packer::read_manifest_from_sidecar(&output).unwrap();
+        assert!(!exported.checkpoint.unwrap().memory_kept_beside);
+        let extracted = dir.path().join("other-host");
+        let footer = verified_sidecar_footer(&output).unwrap();
+        smolvm_pack::extract::extract_checkpoint_sidecar(
+            &output,
+            &extracted,
+            &footer,
+            &[],
+            &[PathBuf::from(&checkpoint.memory.path)],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(extracted.join(checkpoint.memory.path)).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn exporting_a_complete_pause_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pause = dir.path().join("pause");
+        let output = dir.path().join("export");
+        std::fs::write(&pause, b"original").unwrap();
+        let export = || PausedExport::Ready(std::fs::File::open(&pause).unwrap()).write_to(&output);
+        export().unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"original");
+        std::fs::write(&output, b"other").unwrap();
+        assert!(export().is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"other");
+        assert_eq!(std::fs::read(&pause).unwrap(), b"original");
     }
 
     #[cfg(unix)]
