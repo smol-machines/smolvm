@@ -919,9 +919,151 @@ pub fn expand_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> Result<()> {
     disk_utils::expand_sparse_disk::<D>(path, new_size_gb)
 }
 
+/// Clone a stopped machine's storage and overlay disks into `dest_dir` so the
+/// new machine starts with an independent copy-on-write copy of the source's
+/// filesystem and image layers.
+///
+/// Raw disks are cloned via [`disk_utils::clone_or_copy_file`] (APFS
+/// `clonefile` on macOS, `FICLONE` reflink on Linux, sparse copy fallback).
+/// Qcow2 disks are flattened into standalone sparse raw disks so the child
+/// does not depend on the source machine or its backing chain after creation.
+/// If `storage_gb` or `overlay_gb` asks for a larger virtual disk than the
+/// cloned image, the cloned disk is extended so the guest grows ext4 on boot.
+pub fn clone_machine_disks(
+    source_dir: &Path,
+    dest_dir: &Path,
+    storage_gb: Option<u64>,
+    overlay_gb: Option<u64>,
+) -> Result<()> {
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| Error::storage("create machine data dir", e.to_string()))?;
+
+    let mut cloned_any = false;
+    for (raw_filename, requested_gb) in [
+        (STORAGE_DISK_FILENAME, storage_gb),
+        (OVERLAY_DISK_FILENAME, overlay_gb),
+    ] {
+        let (src_path, format) = crate::agent::resolve_disk_image(source_dir, raw_filename);
+        if std::fs::symlink_metadata(&src_path).is_err() {
+            continue;
+        }
+        cloned_any = true;
+        let dest_raw = dest_dir.join(raw_filename);
+        // Remove any stale qcow2 at the destination so resolve_disk_image
+        // picks the standalone raw disk we publish below.
+        let _ = std::fs::remove_file(dest_raw.with_extension("qcow2"));
+        match format {
+            crate::data::disk::DiskFormat::Raw => {
+                disk_utils::clone_or_copy_file(&src_path, &dest_raw)?;
+            }
+            crate::data::disk::DiskFormat::Qcow2 => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                crate::agent::fork::flatten_to_raw(&src_path, &dest_raw)?;
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                return Err(Error::storage(
+                    "clone machine disks",
+                    format!(
+                        "cannot clone qcow2 disk {} on this platform",
+                        src_path.display()
+                    ),
+                ));
+            }
+        }
+        if let Some(gb) = requested_gb {
+            let target_bytes = gb
+                .checked_mul(BYTES_PER_GIB)
+                .ok_or_else(|| Error::storage("resize cloned disk", "disk size overflow"))?;
+            let current_bytes = std::fs::metadata(&dest_raw)
+                .map_err(|e| Error::storage("stat cloned disk", e.to_string()))?
+                .len();
+            if target_bytes > current_bytes {
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&dest_raw)
+                    .map_err(|e| Error::storage("open cloned disk", e.to_string()))?;
+                file.set_len(target_bytes)
+                    .map_err(|e| Error::storage("extend cloned disk", e.to_string()))?;
+            }
+        }
+        // Mark the cloned disk as already formatted so the host does not
+        // reformat it on first boot; the guest still runs resize2fs if grown.
+        let marker = dest_raw.with_extension("formatted");
+        let _ = std::fs::remove_file(&marker);
+        std::fs::write(&marker, b"1")
+            .map_err(|e| Error::storage("write cloned disk marker", e.to_string()))?;
+    }
+
+    if !cloned_any {
+        return Err(Error::config(
+            "create machine",
+            format!(
+                "source machine has no disks in {} (start it once before cloning)",
+                source_dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_machine_disks_clones_raw_disks_extends_size_and_stays_independent() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("base");
+        let dst = temp.path().join("child");
+        std::fs::create_dir_all(&src).unwrap();
+
+        let src_storage = src.join(STORAGE_DISK_FILENAME);
+        let src_overlay = src.join(OVERLAY_DISK_FILENAME);
+        std::fs::write(&src_storage, b"base-storage-payload").unwrap();
+        std::fs::write(&src_overlay, b"base-overlay-payload").unwrap();
+
+        clone_machine_disks(&src, &dst, Some(1), None).unwrap();
+
+        let dst_storage = dst.join(STORAGE_DISK_FILENAME);
+        let dst_overlay = dst.join(OVERLAY_DISK_FILENAME);
+        assert!(dst_storage.with_extension("formatted").is_file());
+        assert!(dst_overlay.with_extension("formatted").is_file());
+        assert_eq!(
+            std::fs::metadata(&dst_storage).unwrap().len(),
+            BYTES_PER_GIB
+        );
+        assert_eq!(
+            std::fs::read(&dst_overlay).unwrap(),
+            b"base-overlay-payload"
+        );
+
+        // Deleting or mutating the source must leave the child's disks intact.
+        std::fs::remove_dir_all(&src).unwrap();
+        let mut head = [0u8; 20];
+        use std::io::Read as _;
+        std::fs::File::open(&dst_storage)
+            .unwrap()
+            .read_exact(&mut head)
+            .unwrap();
+        assert_eq!(&head, b"base-storage-payload");
+        assert_eq!(
+            std::fs::read(&dst_overlay).unwrap(),
+            b"base-overlay-payload"
+        );
+    }
+
+    #[test]
+    fn clone_machine_disks_rejects_source_with_no_disks() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("empty-base");
+        let dst = temp.path().join("child");
+        std::fs::create_dir_all(&src).unwrap();
+
+        let err = clone_machine_disks(&src, &dst, None, None).unwrap_err();
+        assert!(
+            err.to_string().contains("has no disks"),
+            "unexpected error: {err}"
+        );
+    }
 
     /// Seeding a machine's disks into a directory its VMM may own: a link at
     /// the disk's or its marker's name is replaced, never written through.
