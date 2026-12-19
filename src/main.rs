@@ -62,6 +62,12 @@ enum Commands {
     #[cfg(unix)]
     Engine(cli::engine::EngineCmd),
 
+    /// Manage named volumes (`-v NAME:/path`): what the store keeps, and
+    /// deleting one
+    #[cfg(unix)]
+    #[command(subcommand)]
+    Volume(cli::volume::VolumeCmd),
+
     /// Print a shell completion script to stdout
     #[command(after_help = cli::completion::AFTER_HELP)]
     Completion {
@@ -296,6 +302,8 @@ fn run_cli() {
         Commands::Config(cmd) => cmd.run(),
         #[cfg(unix)]
         Commands::Engine(cmd) => cmd.run(),
+        #[cfg(unix)]
+        Commands::Volume(cmd) => cmd.run(),
         Commands::Completion { shell } => {
             let mut cmd = cli::completion::without_hidden(&Cli::command());
             cli::completion::print(shell, &mut cmd).map_err(smolvm::Error::Io)
