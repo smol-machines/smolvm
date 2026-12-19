@@ -673,7 +673,11 @@ impl ApiState {
                 credentials: record.credential_policy.clone(),
                 network_backend: record.network_backend,
                 guest_subnet: record.guest_subnet.clone(),
-                disk_volumes: record.disk_volumes.clone(),
+                disk_volumes: record
+                    .disk_volumes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
             };
 
             // Create AgentManager and try to reconnect
@@ -1930,7 +1934,12 @@ pub fn resource_spec_to_vm_resources(spec: &ResourceSpec, network: bool) -> VmRe
         disk_durability: spec.disk_durability.unwrap_or_default(),
         disks: Vec::new(),
         cache_disk: None,
-        disk_volumes: spec.disk_volumes.clone(),
+        // Stored specs were validated when the machine was created.
+        disk_volumes: spec
+            .disk_volumes
+            .iter()
+            .filter_map(|v| smolvm_protocol::disk_volume::DiskVolume::parse(v).ok())
+            .collect(),
         volume_mounts: Vec::new(),
         block_private: None,
         allowed_cidrs: spec.allowed_cidrs.clone(),
@@ -1979,7 +1988,7 @@ pub fn vm_resources_to_spec(res: VmResources) -> ResourceSpec {
         credentials: None,
         network_backend: res.network_backend,
         guest_subnet: res.guest_subnet,
-        disk_volumes: res.disk_volumes,
+        disk_volumes: res.disk_volumes.iter().map(ToString::to_string).collect(),
     }
 }
 
@@ -2318,7 +2327,12 @@ mod tests {
             ..spec
         };
         let res = resource_spec_to_vm_resources(&spec, true);
-        assert_eq!(res.disk_volumes, ["/var/lib/docker"]);
+        assert_eq!(
+            res.disk_volumes,
+            [smolvm_protocol::disk_volume::DiskVolume::new(
+                "/var/lib/docker".into()
+            )]
+        );
         assert_eq!(vm_resources_to_spec(res).disk_volumes, ["/var/lib/docker"]);
     }
 

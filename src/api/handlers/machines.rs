@@ -136,7 +136,11 @@ fn record_to_info(name: &str, record: &VmRecord) -> MachineInfo {
         // when unset.
         storage_gb: Some(record.storage_gb.unwrap_or(DEFAULT_STORAGE_SIZE_GIB)),
         overlay_gb: Some(record.overlay_gb.unwrap_or(DEFAULT_OVERLAY_SIZE_GIB)),
-        disk_volumes: record.disk_volumes.clone(),
+        disk_volumes: record
+            .disk_volumes
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         block_io: record.block_io,
         disk_durability: record.disk_durability,
         cache_disk: record

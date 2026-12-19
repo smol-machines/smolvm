@@ -1382,12 +1382,12 @@ fn cases() -> Vec<Case> {
         .checkpoint(Refused("remote volumes")),
         case!(
             disk_volumes,
-            |s, _| s.disk_volumes = vec!["/var/lib/docker".into()],
-            |r| r.disk_volumes == ["/var/lib/docker"]
+            |s, _| s.disk_volumes = vec![smolvm_protocol::disk_volume::DiskVolume::new("/var/lib/docker".into())],
+            |r| r.disk_volumes == [smolvm_protocol::disk_volume::DiskVolume::new("/var/lib/docker".into())]
         )
         .cli(&["-v", "/var/lib/docker"])
         .api(|_| json(serde_json::json!({"diskVolumes": ["/var/lib/docker"]})))
-        .embedded(|e, _| e.spec.resources.disk_volumes = vec!["/var/lib/docker".into()])
+        .embedded(|e, _| e.spec.resources.disk_volumes = vec![smolvm_protocol::disk_volume::DiskVolume::new("/var/lib/docker".into())])
         .checkpoint(Refused("disk volumes")),
         // Network.
         case!(net, |s, _| s.net = true, |r| r.network)

@@ -2,8 +2,9 @@
 
 Besides host directories (`-v HOST:GUEST[:ro][:uid=N[,gid=N]]`, where `uid=`/`gid=`
 make the guest user own every file that records no owner of its own, so a host
-directory belongs to that user without a `chown`), a volume can be an S3 bucket
-or a staged copy of a host directory. Linux workers also support named disks.
+directory belongs to that user without a `chown`), a volume can be an S3 bucket,
+a staged copy of a host directory, or a directory on the machine's own disk.
+Linux workers also support named disks.
 
 ## Keep files between machines
 
@@ -28,6 +29,32 @@ For parallel work, [branch the machine](branching.md) to give each agent its own
 
 If `agent-data` is a directory in your current folder, SmolVM mounts that
 directory. Choose a volume name that doesn't match a local directory.
+
+## Disk volumes
+
+`-v GUEST` with no host side, as in `-v /var/lib/docker`, is a directory on the
+machine's storage disk instead of its overlay root. It persists across stop and
+start. A new one takes the owner and mode the image has at that path, or the
+owner of the nearest directory above it; a new top-level path is `root:root`
+`0755`.
+
+To choose the owner and mode yourself, add them after the path, as
+`machine cp --uid --gid --mode` does for a file:
+
+```sh
+smolvm machine create --name app --image alpine -v /data:uid=1000,gid=1000,mode=750
+```
+
+Any of `uid`, `gid` and `mode` (octal) can be given, in any order. The agent
+applies them to the volume's directory, not its contents, when the volume is
+created and again whenever they change, so a `chown` or `chmod` inside the
+machine survives a restart, as it does for a volume without them. The ones
+left out come from the image as above. `machine update --name app -v
+/data:uid=1001` replaces them on a stopped machine and applies them on its next
+start, and `-v /data` alone stops setting them.
+
+`mode=` only applies to disk volumes. A host directory takes `uid=` and `gid=`
+as described above, and refuses `mode=`.
 
 ## S3 buckets
 
