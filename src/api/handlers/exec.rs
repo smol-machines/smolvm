@@ -49,6 +49,13 @@ pub(crate) async fn require_running(
         if !record.is_process_alive() {
             return Ok(false);
         }
+        // A frozen fork base is alive but paused and never answers: each probe
+        // below would wait out its timeout, then report it as not running.
+        if crate::agent::state_probe::is_frozen_fork_base(&name, &record) {
+            return Err(ApiError::Conflict(format!(
+                "machine '{name}' is a frozen fork base and cannot run commands"
+            )));
+        }
         let manager = crate::agent::AgentManager::for_existing_vm_record(&record)?;
         {
             let mut current = entry.lock();

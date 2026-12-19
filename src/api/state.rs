@@ -1565,6 +1565,13 @@ pub async fn ensure_machine_running(
             }
             return Ok(false);
         }
+        // A frozen fork base is up but paused for good: "retry" would never help.
+        if crate::agent::state_probe::is_frozen_fork_base(&record.name, &record) {
+            return Err(crate::Error::agent_conflict(
+                "start machine",
+                "machine is a frozen fork base and cannot run commands",
+            ));
+        }
         // Up but not answering (busy, or still restoring): fail this request
         // rather than stop the VM and boot it fresh.
         if record.is_process_alive() || entry.manager.is_process_alive() {
