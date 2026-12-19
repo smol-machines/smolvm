@@ -135,7 +135,9 @@ pub(crate) fn parse_time_filter(value: &str) -> Option<std::time::SystemTime> {
         return None;
     }
     if let Ok(secs) = value.parse::<f64>() {
-        return Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(secs.max(0.0)));
+        return std::time::Duration::try_from_secs_f64(secs.max(0.0))
+            .ok()
+            .and_then(|d| std::time::UNIX_EPOCH.checked_add(d));
     }
     if let Ok(t) = humantime::parse_rfc3339_weak(value) {
         return Some(t);
@@ -446,5 +448,14 @@ mod tests {
         );
         assert!(parse_time_filter("5m").is_some());
         assert!(parse_time_filter("2026-01-02T03:04:05Z").is_some());
+    }
+
+    #[test]
+    fn time_filter_out_of_range_numbers_do_not_panic() {
+        for v in ["inf", "infinity", "1e30", "1e19"] {
+            assert_eq!(parse_time_filter(v), None, "{v}");
+        }
+        assert_eq!(parse_time_filter("nan"), Some(std::time::UNIX_EPOCH));
+        assert!(parse_time_filter("1.5").is_some());
     }
 }
