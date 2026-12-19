@@ -615,7 +615,9 @@ pub struct CreateExecSessionRequest {
     /// Working directory (`workdir` is accepted too).
     #[serde(default, rename = "cwd", alias = "workdir")]
     pub workdir: Option<String>,
-    /// Run as this user (image machines).
+    /// Run as this user: a name from the image or a numeric `uid[:gid]`.
+    /// Without one, the command runs as the machine's user, else the image's
+    /// USER. Only meaningful for image machines.
     #[serde(default)]
     pub user: Option<String>,
     /// Kill the command after this many seconds (exit code 124;
