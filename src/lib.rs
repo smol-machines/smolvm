@@ -118,6 +118,8 @@ pub mod lazy_ram_broker;
 pub mod log_rotation;
 /// One machine description, resolved the same way by every creation path.
 pub mod machine_spec;
+#[cfg(target_os = "macos")]
+pub mod macos_sandbox;
 #[cfg(unix)]
 pub mod mighty_volume;
 pub mod network;
