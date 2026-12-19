@@ -6479,23 +6479,7 @@ pub async fn paused_checkpoint(
             .db()
             .get_vm(&name)?
             .ok_or_else(|| SmolvmError::vm_not_found(&name))?;
-        if record.state != RecordState::Paused || record.is_process_alive() {
-            return Err(SmolvmError::agent_conflict(
-                "download paused checkpoint",
-                "machine must be paused",
-            ));
-        }
-        let path = record.paused_checkpoint.ok_or_else(|| {
-            SmolvmError::agent_conflict(
-                "download paused checkpoint",
-                "machine has no saved execution",
-            )
-        })?;
-        crate::portable_checkpoint::verified_sidecar_footer(&path)?;
-        // A download leaves the host, so it carries the layers a pause pinned.
-        // Only linking its inputs needs the locks: building it can take as long
-        // as the pause did, and a resume waiting on them waited that long too.
-        crate::portable_checkpoint::prepare_paused_export(&crate::agent::vm_data_dir(&name), &path)
+        crate::portable_checkpoint::PausedExport::prepare(&record)
     })
     .await?
     .map_err(ApiError::from)?;

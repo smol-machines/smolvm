@@ -6304,7 +6304,15 @@ impl CreateCmd {
     /// Create the machine this command describes and return its record,
     /// without reporting it. Front ends that wrap `machine create` (the `smol`
     /// CLI) call this so every option takes the one path.
-    pub fn create(mut self) -> smolvm::Result<smolvm::VmRecord> {
+    pub fn create(self) -> smolvm::Result<smolvm::VmRecord> {
+        self.create_with_disk_sizes(&std::collections::HashMap::new())
+    }
+
+    /// Apply the account's disk sizes when first provisioning named volumes.
+    pub fn create_with_disk_sizes(
+        mut self,
+        _sizes: &std::collections::HashMap<String, u64>,
+    ) -> smolvm::Result<smolvm::VmRecord> {
         let host = crate::cli::host_network::HostNetwork::resolve(
             self.use_host_proxy,
             self.trust_host_certs,
@@ -6407,6 +6415,7 @@ impl CreateCmd {
         let volume_mounts = named_volumes
             .into_iter()
             .map(|(volume, target, read_only)| {
+                let size = _sizes.get(&volume).copied();
                 let (volume, namespace_key) =
                     smolvm::mighty_volume::in_namespace(self.volume_namespace.as_deref(), &volume)?;
                 let volume = smolvm::mighty_volume::StorageVolume::new(
@@ -6416,7 +6425,7 @@ impl CreateCmd {
                             .as_deref()
                             .unwrap_or(&smolvm::mighty_volume::default_daemon_dir()),
                     ),
-                    None,
+                    size,
                 )?
                 .with_attach_flags(
                     // A key named outright is the one used.

@@ -289,6 +289,18 @@ impl EmbeddedRuntime {
         self.pause_machine_inner(name, None)
     }
 
+    /// Export a paused machine for another host, including RAM and disk layers
+    /// kept outside the local pause file. Leaves the local resume point intact.
+    pub fn export_paused_checkpoint(&self, name: &str, output: &std::path::Path) -> Result<()> {
+        let export = self.with_name_lock(name, || {
+            let _operation = crate::agent::fork::lock_saved_execution(name)?;
+            let _source = crate::agent::fork::lock_fork_source(name)?;
+            let record = control::get_record(&self.db, name)?;
+            crate::portable_checkpoint::PausedExport::prepare(&record)
+        })?;
+        export.write_to(output)
+    }
+
     /// Retry a durable pause without ever pausing a later resumed execution.
     pub fn pause_machine_with_operation(&self, name: &str, operation: &str) -> Result<()> {
         if operation.is_empty()
