@@ -76,6 +76,26 @@ impl ApiError {
         }
     }
 
+    /// The error's stable code, as its HTTP response carries it.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Unauthorized(_) => "UNAUTHORIZED",
+            Self::Forbidden(_) => "FORBIDDEN",
+            Self::NotFound(_) => "NOT_FOUND",
+            Self::Conflict(_) => "CONFLICT",
+            Self::PortConflict(_) => "PORT_IN_USE",
+            Self::ExecExited(_) => "EXEC_EXITED",
+            Self::CloneIdentityRejuvenationFailed(_) => "CLONE_IDENTITY_REJUVENATION_FAILED",
+            Self::BadRequest(_) => "BAD_REQUEST",
+            Self::Unprocessable(_) => "UNPROCESSABLE",
+            Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
+            Self::Timeout => "TIMEOUT",
+            Self::Unavailable(_) => "UNAVAILABLE",
+            Self::Internal(_) => "INTERNAL_ERROR",
+            Self::ResizeRejected { .. } => "RESIZE_REJECTED",
+        }
+    }
+
     /// Convert any displayable error to an internal API error.
     pub fn internal(err: impl Display) -> Self {
         Self::Internal(err.to_string())
@@ -245,6 +265,44 @@ impl From<tokio::task::JoinError> for ApiError {
 mod tests {
     use super::*;
     use axum::http::StatusCode;
+
+    /// What a WebSocket frame or a batch item reports as an error's code is
+    /// what its HTTP response carries.
+    #[tokio::test]
+    async fn an_errors_code_is_the_one_its_response_carries() {
+        let errors = [
+            ApiError::Unauthorized("m".into()),
+            ApiError::Forbidden("m".into()),
+            ApiError::NotFound("m".into()),
+            ApiError::Conflict("m".into()),
+            ApiError::PortConflict("m".into()),
+            ApiError::ExecExited("m".into()),
+            ApiError::CloneIdentityRejuvenationFailed("m".into()),
+            ApiError::BadRequest("m".into()),
+            ApiError::Unprocessable("m".into()),
+            ApiError::PayloadTooLarge("m".into()),
+            ApiError::Timeout,
+            ApiError::Unavailable("m".into()),
+            ApiError::Internal("m".into()),
+            ApiError::ResizeRejected {
+                operation_id: "op".into(),
+                runtime: crate::agent::live_resize::RuntimeIdentity {
+                    pid: 1,
+                    start_time: 1,
+                    boot_id: None,
+                },
+                message: "m".into(),
+            },
+        ];
+        for error in errors {
+            let code = error.code();
+            let body = axum::body::to_bytes(error.into_response().into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], code);
+        }
+    }
 
     #[test]
     fn an_archive_that_is_not_a_container_image_is_the_callers_error() {

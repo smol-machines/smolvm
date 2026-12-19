@@ -15,7 +15,8 @@
 //! - text `{"type":"lost","from","to"}` when the reader asked for output no
 //!   longer held;
 //! - text `{"type":"stdin","applied":N}` after each stdin frame, and
-//!   `{"type":"error","message"}` for a frame that could not be applied;
+//!   `{"type":"error","code","message"}` for a frame that could not be applied,
+//!   with the HTTP stdin route's code (`EXEC_EXITED` once the command ended);
 //! - text `{"type":"exit","exitCode","error"}` last, then a normal close.
 //!
 //! Client to server:
@@ -592,6 +593,14 @@ fn stdin_error(e: StdinError) -> ApiError {
     }
 }
 
+/// The attach socket's frame for stdin it could not apply, with the code the
+/// HTTP stdin route answers (`EXEC_EXITED` for input sent after the command
+/// ended), so a client can tell that race from a real failure either way.
+fn stdin_error_frame(e: StdinError) -> serde_json::Value {
+    let error = stdin_error(e);
+    serde_json::json!({"type": "error", "code": error.code(), "message": error.message()})
+}
+
 /// Resize an exec session's terminal.
 #[utoipa::path(
     post,
@@ -798,10 +807,7 @@ async fn attach(socket: WebSocket, session: Arc<ExecSession>, after: u64) {
                             Ok(applied) | Err(StdinError::Gap { applied }) => {
                                 serde_json::json!({"type": "stdin", "applied": applied})
                             }
-                            Err(e) => serde_json::json!({
-                                "type": "error",
-                                "message": format!("{:?}", stdin_error(e)),
-                            }),
+                            Err(e) => stdin_error_frame(e),
                         };
                         if out_tx.send(text(reply)).await.is_err() {
                             return;
@@ -828,10 +834,7 @@ async fn attach(socket: WebSocket, session: Arc<ExecSession>, after: u64) {
                                     Ok(applied) | Err(StdinError::Gap { applied }) => {
                                         serde_json::json!({"type": "stdin", "applied": applied})
                                     }
-                                    Err(e) => serde_json::json!({
-                                        "type": "error",
-                                        "message": format!("{:?}", stdin_error(e)),
-                                    }),
+                                    Err(e) => stdin_error_frame(e),
                                 };
                                 if out_tx.send(text(reply)).await.is_err() {
                                     return;
@@ -1010,6 +1013,27 @@ mod tests {
 
     /// A WebSocket attach dropped mid-session and resumed from the client's
     /// offset: every byte once, stdin resent across the switch applied once.
+    /// Stdin the attach socket could not apply is reported with the code the
+    /// HTTP stdin route gives, not as a Rust debug string.
+    #[test]
+    fn an_attach_reports_stdin_after_the_exit_with_its_code() {
+        let frame = stdin_error_frame(StdinError::Exited {
+            applied: 3,
+            code: Some(0),
+        });
+        assert_eq!(frame["type"], "error");
+        assert_eq!(frame["code"], "EXEC_EXITED");
+        let message = frame["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("the command has exited (exit code 0)"),
+            "{message}"
+        );
+        assert_eq!(
+            stdin_error_frame(StdinError::Closed { applied: 1 })["code"],
+            "CONFLICT"
+        );
+    }
+
     #[tokio::test]
     async fn an_attach_resumed_after_a_drop_loses_and_repeats_nothing() {
         use axum::extract::ws::WebSocketUpgrade;
