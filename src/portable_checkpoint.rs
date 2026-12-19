@@ -2876,6 +2876,7 @@ fn capture_with_completion(
         pins.as_mut(),
         stored.is_some().then_some(&mut linked_heads),
         cache_disk.as_ref().map(|(base, _)| base.as_path()),
+        stop_after_capture && stored.is_none() && !retain,
     )?;
     // Its volumes too, at this same boundary: a snapshot of each, which waits
     // for what the volume has not yet sent to its store. A pause takes none:
@@ -6666,7 +6667,7 @@ fn stage_disk_chains(
     checkpoint_dir: &Path,
     pins: Option<&mut LayerPins>,
 ) -> Result<(Vec<CheckpointDisk>, DeferredBackings)> {
-    stage_disk_chains_with_links(vm_data, checkpoint_dir, pins, None, None)
+    stage_disk_chains_with_links(vm_data, checkpoint_dir, pins, None, None, false)
 }
 
 /// Stage immutable qcow2 backing layers by hard link for stored captures;
@@ -6681,6 +6682,7 @@ fn stage_disk_chains_with_links(
     mut pins: Option<&mut LayerPins>,
     mut linked_heads: Option<&mut std::collections::HashMap<String, Vec<u8>>>,
     cache_base: Option<&Path>,
+    held_through_pack: bool,
 ) -> Result<(Vec<CheckpointDisk>, DeferredBackings)> {
     let mut disks = Vec::new();
     let mut deferred = DeferredBackings::default();
@@ -6779,7 +6781,13 @@ fn stage_disk_chains_with_links(
                 "pinned"
             } else if linked {
                 "linked"
-            } else if cfg!(target_os = "linux") && index > 0 && format == "qcow2" {
+            } else if cfg!(target_os = "linux")
+                && ((index > 0 && format == "qcow2")
+                    || (held_through_pack && index == 0 && format == "raw"))
+            {
+                // A local pause holds the VMM until the archive is durable.
+                // Read its raw top from the admitted descriptor once. Live
+                // captures and retained trees need a separate frozen copy.
                 let file = layer
                     .try_clone()
                     .map_err(|error| Error::agent("stage checkpoint disk", error.to_string()))?;
@@ -6925,8 +6933,8 @@ struct DeferredBacking {
     next_target: Option<String>,
 }
 
-/// The qcow2 backing layers [`stage_disk_chains`] left to stage after the
-/// source resumes.
+/// Layers read through admitted descriptors. Writable raw tops are only
+/// eligible when the source stays paused for the entire pack.
 #[derive(Default)]
 #[must_use]
 struct DeferredBackings(Vec<DeferredBacking>);
@@ -7568,6 +7576,29 @@ fn copy_verified(
         }
         Err(error) => Err(Error::agent("link checkpoint payload", error.to_string())),
     }
+}
+
+// Copying a read-only extraction across filesystems preserves its mode.
+// Only the new private disk may be made writable, never a shared backing.
+#[cfg(target_os = "linux")]
+fn writable_checkpoint_copy(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::agent(
+            "install checkpoint disk",
+            "expected a private disk copy",
+        ));
+    }
+    if meta.mode() & 0o7777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 fn copy_verified_sparse(source: &Path, destination: &Path, asset: &CheckpointAsset) -> Result<()> {
@@ -8276,6 +8307,7 @@ fn install_with_input(
                             staged_names.push(base_name);
                             tracing::info!(asset = %file.asset.path, elapsed_ms = started.elapsed().as_millis(), method = "cow_top", "checkpoint disk installed");
                         } else {
+                            writable_checkpoint_copy(&staged_base)?;
                             std::fs::rename(&staged_base, &staged).map_err(|error| {
                                 Error::agent("stage checkpoint disk", error.to_string())
                             })?;
@@ -8318,6 +8350,7 @@ fn install_with_input(
                             }
                             // Not shared with the cache, so it's a private copy
                             // already: use it as the writable top.
+                            writable_checkpoint_copy(&staged_layer)?;
                             std::fs::rename(&staged_layer, &staged).map_err(|error| {
                                 Error::agent("stage checkpoint disk", error.to_string())
                             })?;
@@ -8335,6 +8368,8 @@ fn install_with_input(
                         // The active top layer is writable after resume and must
                         // never alias the immutable extraction cache.
                         copy_verified_sparse(&source, &staged, &file.asset)?;
+                        #[cfg(target_os = "linux")]
+                        writable_checkpoint_copy(&staged)?;
                     } else {
                         // Backings remain immutable. Linking them avoids scanning
                         // tens of GiB of sparse holes during every import.
@@ -11081,6 +11116,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn writable_checkpoint_copy_never_changes_shared_backings() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let link = dir.path().join("link");
+        let top = dir.path().join("top");
+        std::fs::write(&base, b"original").unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::hard_link(&base, &link).unwrap();
+        assert!(writable_checkpoint_copy(&link).is_err());
+        std::fs::copy(&base, &top).unwrap();
+        writable_checkpoint_copy(&top).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&top), 0o600);
+        assert_eq!(mode(&base), 0o444);
+        std::fs::write(&top, b"changed").unwrap();
+        assert_eq!(std::fs::read(&base).unwrap(), b"original");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn installed_disk_backings_have_independent_ownership() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
@@ -11427,6 +11483,47 @@ mod tests {
             "qcow2",
         );
         bytes
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pause_packs_sparse_raw_tops_from_the_admitted_files() {
+        use std::os::unix::fs::FileExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vm = dir.path().join("vm");
+        std::fs::create_dir(&vm).unwrap();
+        let staging = dir.path().join("staging");
+        let checkpoint = staging.join("checkpoint");
+        let end = 4 << 20;
+        for role in ["storage", "overlay"] {
+            let file = std::fs::File::create(vm.join(format!("{role}.raw"))).unwrap();
+            file.write_all_at(role.as_bytes(), 0).unwrap();
+            file.write_all_at(b"tail", end).unwrap();
+        }
+        let (disks, deferred) =
+            stage_disk_chains_with_links(&vm, &checkpoint, None, None, None, true).unwrap();
+        assert_eq!(disks.len(), 2);
+        assert_eq!(deferred.0.len(), 2);
+        for disk in &disks {
+            assert!(!staging.join(&disk.files[0].asset.path).exists());
+            // A replacement at the original path must never enter the archive.
+            let path = vm.join(&disk.files[0].target);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(path, b"replacement").unwrap();
+        }
+        let mut collector = AssetCollector::new(staging).unwrap();
+        deferred.pack_from_source(&mut collector).unwrap();
+        let archive = dir.path().join("assets.tar.zst");
+        collector.compress(&archive, false).unwrap();
+        let out = dir.path().join("out");
+        smolvm_pack::assets::decompress_assets_from_file(&archive, &out).unwrap();
+        for disk in disks {
+            let bytes = std::fs::read(out.join(&disk.files[0].asset.path)).unwrap();
+            assert_eq!(&bytes[..7], disk.role.as_bytes());
+            assert!(bytes[7..end as usize].iter().all(|b| *b == 0));
+            assert_eq!(&bytes[end as usize..], b"tail");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -13204,6 +13301,7 @@ mod tests {
                 None,
                 None,
                 Some(&base.canonicalize().unwrap()),
+                false,
             )
             .unwrap();
             let roles: Vec<_> = disks.iter().map(|disk| disk.role.as_str()).collect();
@@ -13274,6 +13372,7 @@ mod tests {
             None,
             None,
             Some(&other.canonicalize().unwrap()),
+            false,
         ) else {
             panic!("a cache layer over another base was captured");
         };
