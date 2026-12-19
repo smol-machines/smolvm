@@ -64,6 +64,7 @@ pub struct StorageVolume {
     /// small plan gets a small disk and an ordinary "no space left" when it
     /// is full. Unset, the disk's large default is used.
     pub size_gib: Option<u64>,
+    handoff: Option<(u64, u64)>,
     /// Flags for the daemon's attach of this volume: its data key and rate
     /// caps. Set from this host's command line only, never by an API caller
     /// (a key file is a path on this host).
@@ -92,6 +93,7 @@ impl StorageVolume {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_DIR)),
             size_gib: size_gib.filter(|gib| *gib > 0),
+            handoff: None,
             attach_flags: Vec::new(),
             filesystem: Filesystem::default(),
         })
@@ -133,6 +135,12 @@ impl StorageVolume {
             }
         }
         Ok(self)
+    }
+
+    /// Verify the source daemon supports fenced handoff before pausing.
+    pub fn check_handoff(&self) -> Result<()> {
+        self.client().attached_identity(&self.name)?;
+        Ok(())
     }
 
     fn client(&self) -> Client {
@@ -838,7 +846,7 @@ pub fn record_mounts(vm_dir: &Path, mounts: &[Mount]) -> Result<()> {
         .iter()
         .map(|m| {
             format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}{}\n",
                 m.volume.name,
                 m.volume.daemon_dir.display(),
                 m.volume
@@ -848,11 +856,23 @@ pub fn record_mounts(vm_dir: &Path, mounts: &[Mount]) -> Result<()> {
                 m.volume.attach_flags.join(" "),
                 m.volume.filesystem.name(),
                 m.target,
-                if m.read_only { "ro" } else { "rw" }
+                if m.read_only { "ro" } else { "rw" },
+                m.volume
+                    .handoff
+                    .map(|(id, g)| format!("\t{id}\t{g}"))
+                    .unwrap_or_default()
             )
         })
         .collect();
-    std::fs::write(ensure_records_dir(vm_dir)?.join(MOUNTS_FILE), text)?;
+    // Consuming a handoff rewrites an existing record. Never expose a torn
+    // record as a machine with fewer disks.
+    let dir = ensure_records_dir(vm_dir)?;
+    let mut pending = tempfile::NamedTempFile::new_in(&dir)?;
+    pending.write_all(text.as_bytes())?;
+    pending.as_file().sync_all()?;
+    pending
+        .persist(dir.join(MOUNTS_FILE))
+        .map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -866,6 +886,20 @@ pub fn recorded_mounts(vm_dir: &Path) -> Result<Vec<Mount>> {
     text.lines()
         .map(|line| {
             let fields: Vec<&str> = line.split('\t').collect();
+            let (fields, handoff) = match fields.as_slice() {
+                [base @ .., id, g] if base.len() == 7 => {
+                    let bad =
+                        || Error::agent("storage volume", "invalid disk identity".to_string());
+                    (
+                        base,
+                        Some((
+                            id.parse().map_err(|_| bad())?,
+                            g.parse().map_err(|_| bad())?,
+                        )),
+                    )
+                }
+                base => (base, None),
+            };
             let [name, dir, size, flags, filesystem, target, mode] = fields[..] else {
                 return Err(Error::agent(
                     "storage volume",
@@ -874,6 +908,7 @@ pub fn recorded_mounts(vm_dir: &Path) -> Result<Vec<Mount>> {
             };
             let mut volume = StorageVolume::new(name, Some(Path::new(dir)), size.parse().ok())?
                 .with_filesystem(filesystem.parse()?);
+            volume.handoff = handoff;
             volume.attach_flags = flags.split_whitespace().map(str::to_string).collect();
             Ok(Mount {
                 volume,
@@ -955,41 +990,61 @@ fn prepare_mounts(vm_dir: &Path) -> Result<()> {
     // Asked for once, for the start that follows (`machine start
     // --take-volumes`), and not kept: the next start is careful again.
     let take = std::fs::remove_file(records_dir(vm_dir).join(TAKE_FILE)).is_ok();
-    for mount in recorded_mounts(vm_dir)? {
+    let mut mounts = recorded_mounts(vm_dir)?;
+    for mount in &mounts {
         // Before the volume is taken: a machine that cannot reach a daemon
         // has taken nothing, and has nothing to give back when it is deleted.
         ensure_daemon(&mount.volume.daemon_dir)?;
         hold(vm_dir, &mount.volume.name)?;
-        if let Err(error) = prepare_mount(vm_dir, &mount, take) {
+        if let Err(error) = prepare_mount(vm_dir, mount, take) {
             // It has not been attached for this machine, so the machine does
             // not have it.
             release_hold(vm_dir, &mount.volume.name);
             return Err(error);
         }
     }
+    if mounts.iter().any(|m| m.volume.handoff.is_some()) {
+        for mount in &mut mounts {
+            mount.volume.handoff = None;
+        }
+        record_mounts(vm_dir, &mounts)?;
+    }
     Ok(())
 }
 
 fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
     {
-        mount
-            .volume
-            .client()
-            .ensure(&mount.volume.name, mount.volume.size_gib)?;
-        // Taken from a host that is gone: what that host left in the
-        // volume's log is played first, which is what the log is for. The
-        // flag is for this one attach and is not kept.
-        let attached = match mount.volume.log().filter(|_| take) {
-            Some(log) => {
-                let mut taking = mount.volume.clone();
-                taking
-                    .attach_flags
-                    .extend(["--recover-from".to_string(), log.to_string()]);
-                taking.attach_served(false)?
+        let attached = if let Some(expected) = mount.volume.handoff {
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            mount.volume.client().attach_moved(
+                &mount.volume.name,
+                &mount.volume.attach_flags,
+                uid,
+                expected,
+            )?
+        } else {
+            mount
+                .volume
+                .client()
+                .ensure(&mount.volume.name, mount.volume.size_gib)?;
+            // Taken from a host that is gone: what that host left in the
+            // volume's log is played first, which is what the log is for. The
+            // flag is for this one attach and is not kept.
+            match mount.volume.log().filter(|_| take) {
+                Some(log) => {
+                    let mut taking = mount.volume.clone();
+                    taking
+                        .attach_flags
+                        .extend(["--recover-from".to_string(), log.to_string()]);
+                    taking.attach_served(false)?
+                }
+                None => mount.volume.attach_served(!take)?,
             }
-            None => mount.volume.attach_served(!take)?,
         };
         match attached {
+            // A moved disk already contains the guest's live filesystem.
+            Served::Device(_) if mount.volume.handoff.is_some() => {}
             Served::Device(device) => {
                 if mount.is_storage_disk() {
                     fill_storage_disk_if_blank(vm_dir, &device, mount.volume.filesystem)?;
@@ -1546,6 +1601,7 @@ pub fn snapshot_for_checkpoint(
             read_only: mount.read_only,
             filesystem: mount.volume.filesystem.name().to_string(),
             moves: false,
+            handoff: None,
         });
     }
     Ok(volumes)
@@ -1558,17 +1614,26 @@ pub fn snapshot_for_checkpoint(
 /// the volume is taken there as a stopped machine's would be: refused while
 /// anything still has it.
 pub fn of_paused(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVolume>> {
-    Ok(recorded_mounts(vm_dir)?
+    recorded_mounts(vm_dir)?
         .into_iter()
-        .map(|mount| smolvm_pack::format::CheckpointVolume {
-            name: mount.volume.name.clone(),
-            snapshot: String::new(),
-            target: mount.target,
-            read_only: mount.read_only,
-            filesystem: mount.volume.filesystem.name().to_string(),
-            moves: true,
+        .map(|mount| {
+            Ok(smolvm_pack::format::CheckpointVolume {
+                name: mount.volume.name.clone(),
+                snapshot: String::new(),
+                target: mount.target,
+                read_only: mount.read_only,
+                filesystem: mount.volume.filesystem.name().to_string(),
+                moves: true,
+                // Local resume uses its own detach record, including on
+                // daemons that predate inspect. Off-host restore requires this.
+                handoff: mount
+                    .volume
+                    .client()
+                    .attached_identity(&mount.volume.name)
+                    .ok(),
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Give the machine restored into `vm_dir` a clone of each volume its
@@ -1618,6 +1683,13 @@ pub fn clone_for_restore(
                 "an artifact names both volumes to take and volumes to clone".to_string(),
             ));
         }
+        if moved.iter().any(|m| m.volume.handoff.is_none()) {
+            return Err(Error::agent(
+                "restore checkpoint",
+                "the paused checkpoint is missing its disk identity; export a new checkpoint"
+                    .to_string(),
+            ));
+        }
         return record_mounts(vm_dir, &moved);
     }
     let sources = volumes
@@ -1649,11 +1721,12 @@ fn named_by_artifact(
     volume: &smolvm_pack::format::CheckpointVolume,
     daemon_dir: &Path,
 ) -> Result<Mount> {
-    let named = StorageVolume::new(&volume.name, Some(daemon_dir), None)?.with_attach_flags(
+    let mut named = StorageVolume::new(&volume.name, Some(daemon_dir), None)?.with_attach_flags(
         key_of_stored(&volume.name).as_deref(),
         None,
         None,
     )?;
+    named.handoff = volume.handoff;
     if volume.target == STORAGE_DISK {
         // No size: the volume exists, and keeps the size it has.
         return as_storage_disk(named, 0);
@@ -1706,6 +1779,7 @@ fn copy_for_pack(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVol
             read_only: mount.read_only,
             filesystem: mount.volume.filesystem.name().to_string(),
             moves: false,
+            handoff: None,
         });
     }
     Ok(volumes)
@@ -1876,8 +1950,10 @@ mod tests {
             read_only: false,
             filesystem: "xfs".to_string(),
             moves: true,
+            handoff: None,
         };
         assert!(clone_for_restore(&dir, "a", &[named(forged)]).is_err());
+        assert!(clone_for_restore(&dir, "a", &[named("/work")]).is_err());
         assert!(recorded_mounts(&dir).unwrap().is_empty());
         for bad in ["../x", "a/b", "a b", ".hidden"] {
             let mut volume = named("/data");
@@ -1985,6 +2061,7 @@ mod tests {
             read_only: false,
             filesystem: "xfs".to_string(),
             moves: true,
+            handoff: None,
         };
         let daemon = Path::new("/var/lib/mighty");
         let storage = named_by_artifact(&named(STORAGE_DISK), daemon).unwrap();

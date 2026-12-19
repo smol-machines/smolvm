@@ -6422,6 +6422,13 @@ pub(crate) fn prepare_paused_export(vm_data: &Path, artifact: &Path) -> Result<P
     // An artifact whose manifest cannot be read here is handed on as it is,
     // as before: building the export reads it again and says why.
     let manifest = smolvm_pack::packer::read_manifest_from_sidecar(artifact).ok();
+    if manifest
+        .as_ref()
+        .and_then(|m| m.checkpoint.as_ref())
+        .is_some_and(|cp| cp.volumes.iter().any(|v| v.moves && v.handoff.is_none()))
+    {
+        return Err(Error::agent("export paused checkpoint","the pause has no verified disk identity; check the volume daemon and capture a new pause"));
+    }
     let kept_source = match manifest.as_ref().and_then(|m| m.checkpoint.as_ref()) {
         Some(checkpoint) if checkpoint.memory_kept_beside => Some(
             kept_resume_inputs(vm_data, artifact, checkpoint)
