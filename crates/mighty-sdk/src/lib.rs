@@ -99,6 +99,34 @@ impl Client {
         self.ack(&format!("clone {from} {}", name(dest)?), 60)
     }
 
+    /// Clone one snapshot into explicit names. Only an older daemon's
+    /// command list returns `Ok(false)`, allowing individual requests.
+    /// Never retry on an error, which can include an uncertain outcome.
+    pub fn clone_batch(
+        &self,
+        source: &str,
+        snapshot: &str,
+        targets: &[String],
+    ) -> io::Result<bool> {
+        if !(1..=32).contains(&targets.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected 1 to 32 clone targets",
+            ));
+        }
+        let mut line = format!("clone-batch {}@{}", name(source)?, name(snapshot)?);
+        for target in targets {
+            line.push(' ');
+            line.push_str(name(target)?);
+        }
+        let reply = self.request(&line, Duration::from_secs(60))?;
+        if reply.starts_with("error expected clone|usage-by-namespace|check-store|") {
+            return Ok(false);
+        }
+        Self::acknowledged(reply)?;
+        Ok(true)
+    }
+
     pub fn snapshot(&self, volume: &str, snapshot: &str) -> io::Result<()> {
         let reply = self.volume(volume, Operation::Snapshot(snapshot))?;
         Self::acknowledged(reply)
@@ -477,6 +505,12 @@ mod tests {
         let socket = UnixListener::bind(&client.socket).unwrap();
         let server = std::thread::spawn(move || {
             for (request, answer) in [
+                ("clone-batch team.db@base team.a team.b", "ok\n"),
+                (
+                    "clone-batch team.db@base team.a team.b",
+                    "error expected clone|usage-by-namespace|check-store|inspect\n",
+                ),
+                ("clone-batch team.db@base team.a team.b", "ok"),
                 ("clone team.db@base team.copy", "ok"),
                 ("usage-by-namespace", "[]"),
                 ("usage-by-namespace", "error expected attach|detach\n"),
@@ -489,6 +523,10 @@ mod tests {
                 peer.write_all(answer.as_bytes()).unwrap();
             }
         });
+        let batch = || client.clone_batch("team.db", "base", &["team.a".into(), "team.b".into()]);
+        assert!(batch().unwrap());
+        assert!(!batch().unwrap());
+        assert_eq!(batch().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         assert!(client
             .clone_volume("team.db", Some("base"), "team.copy")
             .is_err());
