@@ -1743,6 +1743,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     // blocking krun_start_enter, so accept on a background thread.
                     // The accepted runtime owns its worker threads and parks here
                     // until libkrun closes the stream (VM exit) for a clean teardown.
+                    let ports_control_dir = vsock_socket.parent().map(Path::to_path_buf);
                     let spawn = std::thread::Builder::new()
                         .name("smolvm-net-accept".into())
                         .spawn(move || match listener.accept() {
@@ -1764,6 +1765,12 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                                         crate::agent::manager::spawn_egress_flows_flush(
                                             path,
                                             runtime.flow_summary_slot(),
+                                        );
+                                    }
+                                    if let Some(dir) = &ports_control_dir {
+                                        crate::network::launch::serve_ports_control(
+                                            runtime.published_ports(),
+                                            dir,
                                         );
                                     }
                                     runtime.block_until_shutdown();
