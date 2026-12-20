@@ -33,6 +33,8 @@ pub(crate) struct FetchPlan {
     pub streams: usize,
     /// Tries per part before the download fails.
     pub part_attempts: u32,
+    /// The wait before a part's second try; it doubles for each try after.
+    pub retry_base: Duration,
 }
 
 impl Default for FetchPlan {
@@ -43,7 +45,11 @@ impl Default for FetchPlan {
             // From a GCE worker to object storage, 32 x 16 MiB parts ran at
             // about 2 GB/s against 120 MB/s for one stream.
             streams: 32,
-            part_attempts: 3,
+            // One failed part fails the whole download, and the next try starts
+            // over: a 138 GB base is about 8,600 parts, so a few seconds of
+            // throttling must not use up a part's tries.
+            part_attempts: 6,
+            retry_base: Duration::from_millis(250),
         }
     }
 }
@@ -491,16 +497,40 @@ async fn fetch_part(
                 .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
                 .send()
                 .await
-                .map_err(|e| e.without_url().to_string())?;
-            if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                return Err(format!("range request returned {}", response.status()));
+                .map_err(|e| PartError::retry(e.without_url().to_string()))?;
+            let status = response.status();
+            if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                let message = format!("range request returned {status}");
+                // Throttling and server errors pass; any other answer (an
+                // expired signed URL, a missing object) is the same next time.
+                return Err(
+                    if status.is_server_error()
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    {
+                        PartError {
+                            message,
+                            retry: true,
+                            after: retry_after(response.headers()),
+                        }
+                    } else {
+                        PartError {
+                            message,
+                            retry: false,
+                            after: None,
+                        }
+                    },
+                );
             }
             let body = response
                 .bytes()
                 .await
-                .map_err(|e| e.without_url().to_string())?;
+                .map_err(|e| PartError::retry(e.without_url().to_string()))?;
             if body.len() as u64 != want {
-                return Err(format!("range returned {} of {want} bytes", body.len()));
+                return Err(PartError::retry(format!(
+                    "range returned {} of {want} bytes",
+                    body.len()
+                )));
             }
             Ok(body)
         }
@@ -514,9 +544,12 @@ async fn fetch_part(
                     .map_err(|e| ApiError::internal(format!("write {what}: {e}")));
             }
             Err(error) => {
-                last_error = error;
+                last_error = error.message;
+                if !error.retry {
+                    break;
+                }
                 if attempt < plan.part_attempts {
-                    tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+                    tokio::time::sleep(retry_delay(plan.retry_base, attempt, error.after)).await;
                 }
             }
         }
@@ -524,6 +557,50 @@ async fn fetch_part(
     Err(ApiError::internal(format!(
         "fetch {what} bytes {start}-{end}: {last_error}"
     )))
+}
+
+/// Why a part's try failed, and whether another try could succeed.
+struct PartError {
+    message: String,
+    retry: bool,
+    /// The wait the server asked for (`Retry-After`).
+    after: Option<Duration>,
+}
+
+impl PartError {
+    fn retry(message: String) -> Self {
+        Self {
+            message,
+            retry: true,
+            after: None,
+        }
+    }
+}
+
+/// A `Retry-After` given in seconds. The date form is not used by object
+/// stores and is ignored.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+/// The wait after a part's try `attempt` failed: what the server asked for, up
+/// to 30 s, else `base` doubled for each earlier try up to 8 s, jittered so
+/// parts throttled together do not all come back at once.
+fn retry_delay(base: Duration, attempt: u32, after: Option<Duration>) -> Duration {
+    if let Some(after) = after {
+        return after.min(Duration::from_secs(30));
+    }
+    let doubled = base
+        .saturating_mul(1 << attempt.saturating_sub(1).min(16))
+        .min(Duration::from_secs(8));
+    doubled.mul_f64(rand::random_range(0.5..=1.0))
 }
 
 /// Write `bytes` at `offset` without a shared cursor, so parts can be written
@@ -570,6 +647,16 @@ mod tests {
         body: Vec<u8>,
         ranges: bool,
         faults: Vec<(usize, u32)>,
+    ) -> (reqwest::Url, Arc<AtomicU64>) {
+        serve_failing_with(body, ranges, faults, "500 Internal Server Error").await
+    }
+
+    /// [`serve_failing`], answering a faulted part with `status`.
+    async fn serve_failing_with(
+        body: Vec<u8>,
+        ranges: bool,
+        faults: Vec<(usize, u32)>,
+        status: &'static str,
     ) -> (reqwest::Url, Arc<AtomicU64>) {
         let faults = Arc::new(Mutex::new(
             faults
@@ -618,9 +705,10 @@ mod tests {
                             })
                     });
                     let response = match range {
-                        _ if faulted => {
-                            b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec()
-                        }
+                        _ if faulted => format!(
+                            "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        )
+                        .into_bytes(),
                         Some((a, b)) if ranges => {
                             let b = b.min(body.len() - 1);
                             let mut r = format!(
@@ -662,6 +750,7 @@ mod tests {
         part_bytes: 1000,
         streams: 4,
         part_attempts: 2,
+        retry_base: Duration::from_millis(1),
     };
 
     #[tokio::test]
@@ -772,6 +861,81 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), data);
         // The probe, eleven parts and the two that were asked for twice.
         assert_eq!(served.load(Ordering::Relaxed), 14);
+    }
+
+    /// A part refused for a while, as object storage throttling does, arrives
+    /// once the server lets it: tries back off instead of running out.
+    #[tokio::test]
+    async fn a_part_refused_for_a_while_still_arrives() {
+        let data = body(10_500);
+        let (url, _) = serve_failing(data.clone(), true, vec![(4000, 4)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.partial");
+        let plan = FetchPlan {
+            part_attempts: 6,
+            ..SMALL_PLAN
+        };
+        let digest = download(&reqwest::Client::new(), &url, &path, 1 << 20, plan)
+            .await
+            .unwrap();
+        assert_eq!(digest, sha(&data));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
+    /// A refusal that will be the same next time (an expired signed URL) fails
+    /// the part at once instead of spending its tries.
+    #[tokio::test]
+    async fn a_forbidden_part_is_not_tried_again() {
+        let (url, served) =
+            serve_failing_with(body(10_500), true, vec![(4000, u32::MAX)], "403 Forbidden").await;
+        let dir = tempfile::tempdir().unwrap();
+        let plan = FetchPlan {
+            part_attempts: 6,
+            streams: 1,
+            ..SMALL_PLAN
+        };
+        let failed = download(
+            &reqwest::Client::new(),
+            &url,
+            &dir.path().join("base.partial"),
+            1 << 20,
+            plan,
+        )
+        .await;
+        assert!(matches!(failed, Err(ApiError::Internal(_))), "{failed:?}");
+        // The probe, parts 0 to 3 once each, and part 4 once.
+        assert_eq!(served.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn a_retry_waits_what_the_server_asks_or_backs_off_with_jitter() {
+        let base = Duration::from_millis(250);
+        for _ in 0..100 {
+            let first = retry_delay(base, 1, None);
+            assert!(first >= base / 2 && first <= base, "{first:?}");
+            let late = retry_delay(base, 12, None);
+            assert!(
+                late >= Duration::from_secs(4) && late <= Duration::from_secs(8),
+                "{late:?}"
+            );
+        }
+        assert_eq!(
+            retry_delay(base, 1, Some(Duration::from_secs(3))),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            retry_delay(base, 1, Some(Duration::from_secs(600))),
+            Duration::from_secs(30)
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_after(&headers), None);
+        headers.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(7)));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(retry_after(&headers), None);
     }
 
     /// A part that never arrives fails the download, and the hash stops with
