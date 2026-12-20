@@ -81,6 +81,45 @@ const CHUNK_RETRY_PAUSE: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const CHUNK_RETRY_PAUSE: Duration = Duration::from_millis(5);
 
+/// The pauses before a request that never connected is sent again: it is sent
+/// three times in all, the last about a second after the first.
+#[cfg(not(test))]
+const CONNECT_RETRY_PAUSES: [Duration; 2] =
+    [Duration::from_millis(200), Duration::from_millis(800)];
+#[cfg(test)]
+const CONNECT_RETRY_PAUSES: [Duration; 2] =
+    [Duration::from_millis(150), Duration::from_millis(300)];
+
+/// Send `req`, and send it again when it never reached the server: its name did
+/// not resolve, or no connection was made (`reqwest::Error::is_connect`).
+///
+/// Nothing of the request was sent in that case, so a second try is safe
+/// whatever the method. A host whose resolver answered "temporary failure in
+/// name resolution" for a moment failed every machine created in that moment,
+/// 28 of them on two busy nodes in one night, each as a 500 on its first
+/// request to the registry (2026-12-16). A request whose body cannot be sent
+/// twice is sent once, and any other failure is returned as it came: a request
+/// that timed out or was cut off may have been acted on.
+async fn send_connecting(req: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    let mut again = req.try_clone();
+    let mut current = req;
+    for pause in CONNECT_RETRY_PAUSES {
+        match current.send().await {
+            Err(error) if error.is_connect() => {
+                let Some(next) = again else {
+                    return Err(error);
+                };
+                tracing::warn!(error = %crate::format_error_chain(&error), "registry request did not connect; sending it again");
+                tokio::time::sleep(pause).await;
+                again = next.try_clone();
+                current = next;
+            }
+            other => return other,
+        }
+    }
+    current.send().await
+}
+
 /// Use the host's installed roots alongside the bundled public roots. When a
 /// caller explicitly supplies the same bundle used by `--trust-host-certs`,
 /// add its certificates to both registry and auth-service requests as well.
@@ -1574,7 +1613,7 @@ impl RegistryClient {
         };
 
         // Step 2: send.
-        let resp = initial_req.send().await?;
+        let resp = send_connecting(initial_req).await?;
         if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(resp);
         }
@@ -1602,7 +1641,7 @@ impl RegistryClient {
                       ensure credentials are warm before streaming uploads"
                 .into(),
         })?;
-        let resp = first_retry.bearer_auth(token).send().await?;
+        let resp = send_connecting(first_retry.bearer_auth(token)).await?;
         if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(resp);
         }
@@ -1612,7 +1651,7 @@ impl RegistryClient {
         let second_retry = second_retry.ok_or_else(|| RegistryError::Authentication {
             message: "registry challenged a non-replayable request on second attempt".into(),
         })?;
-        Ok(second_retry.bearer_auth(token).send().await?)
+        Ok(send_connecting(second_retry.bearer_auth(token)).await?)
     }
 
     /// Send a non-replayable request (e.g., a streaming PUT body) with full auth retry support.
@@ -1759,7 +1798,7 @@ impl RegistryClient {
         let req = self.http.get(url.clone());
         let resp = if let Some(identity_token) = &self.identity_token {
             // smolmachines path: upstream JWT exchanged with the token service.
-            req.bearer_auth(identity_token).send().await?
+            send_connecting(req.bearer_auth(identity_token)).await?
         } else if let Some((username, password)) = &self.basic_credentials {
             // Standard Docker/OCI path: Basic credentials sent to the registry's
             // own auth service.
@@ -1779,10 +1818,10 @@ impl RegistryClient {
                 });
             }
             validate_realm_host(self.registry_host(), &url)?;
-            req.basic_auth(username, Some(password)).send().await?
+            send_connecting(req.basic_auth(username, Some(password))).await?
         } else {
             // Anonymous token request — works for public repositories.
-            req.send().await?
+            send_connecting(req).await?
         };
 
         if !resp.status().is_success() {
@@ -2536,6 +2575,68 @@ mod http_tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// An address nothing listens on: bound, read, and let go.
+    fn unused_address() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    /// A request that could not connect is sent again, and answered once
+    /// something is there to answer it: the moment a name does not resolve or a
+    /// connection is refused is over well within the pauses.
+    #[tokio::test]
+    async fn a_request_that_did_not_connect_is_sent_again() {
+        let address = unused_address();
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let listener = std::net::TcpListener::bind(address).unwrap();
+            let server = MockServer::builder().listener(listener).start().await;
+            Mock::given(method("GET"))
+                .and(path("/v2/"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            server
+        });
+        let response = send_connecting(reqwest::Client::new().get(format!("http://{address}/v2/")))
+            .await
+            .expect("the second or third try connects");
+        assert_eq!(response.status(), 200);
+        let server = late.await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// With nothing ever there, the request is tried three times and the
+    /// failure to connect is what comes back.
+    #[tokio::test]
+    async fn a_request_that_never_connects_fails_as_one() {
+        let address = unused_address();
+        let started = Instant::now();
+        let error = send_connecting(reqwest::Client::new().get(format!("http://{address}/v2/")))
+            .await
+            .unwrap_err();
+        assert!(error.is_connect(), "{error:?}");
+        let waited: Duration = CONNECT_RETRY_PAUSES.iter().sum();
+        assert!(started.elapsed() >= waited, "tried again after each pause");
+    }
+
+    /// An answer is an answer: a request the server received is never sent
+    /// twice, whatever it said.
+    #[tokio::test]
+    async fn a_request_that_was_answered_is_not_sent_again() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let response = send_connecting(reqwest::Client::new().get(format!("{}/v2/", server.uri())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
 
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
