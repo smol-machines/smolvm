@@ -2499,6 +2499,7 @@ fn ensure_extracted(mode: &PackedMode, force: bool, debug: bool) -> smolvm::Resu
     };
     let needs_extract = force || !reusable;
     if needs_extract {
+        refuse_reextract_under_daemon(checksum)?;
         extract::clear_for_extraction(&cache_dir)
             .map_err(|e| Error::agent("clear pack cache", e.to_string()))?;
         match mode {

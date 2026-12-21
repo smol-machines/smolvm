@@ -3835,6 +3835,17 @@ fn sketch_similarity(a: &[String], b: &[String]) -> f64 {
 /// Keeps the `keep` most recently used entries; the trees themselves are not
 /// touched.
 pub fn remember_base(library: &Path, directory: &Path, tree: &Path, keep: usize) -> io::Result<()> {
+    remember_base_with_token(library, directory, tree, keep, None)
+}
+
+/// Publish the generation identifier atomically with this copy of the index.
+pub fn remember_base_with_token(
+    library: &Path,
+    directory: &Path,
+    tree: &Path,
+    keep: usize,
+    token: Option<&str>,
+) -> io::Result<()> {
     let index = read_index(directory)?;
     fs::create_dir_all(library)?;
     let name = digest(tree.as_os_str().as_encoded_bytes());
@@ -3843,6 +3854,9 @@ pub fn remember_base(library: &Path, directory: &Path, tree: &Path, keep: usize)
         .prefix(".base-")
         .tempdir_in(library)?;
     fs::copy(directory.join(INDEX), staging.path().join(INDEX))?;
+    if let Some(token) = token {
+        fs::write(staging.path().join("tree-generation"), token)?;
+    }
     fs::write(
         staging.path().join(BASE_SKETCH),
         sketch_of(&index).join("\n"),
