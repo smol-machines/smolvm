@@ -689,7 +689,7 @@ pub fn hand_over_binding_change(
     change: &BindingChange,
     trusted: Option<&str>,
     trust: impl FnOnce(&str) -> Result<()>,
-    bind: impl FnOnce(&CredentialPolicy, &BTreeMap<String, String>) -> Result<()>,
+    mut bind: impl FnMut(&CredentialPolicy, &BTreeMap<String, String>) -> Result<()>,
 ) -> Result<HandedOver> {
     let cas = &change.cas;
     let held = trusted_cas(cas, trusted);
@@ -708,6 +708,31 @@ pub fn hand_over_binding_change(
     }
     let before = signs_for(&change.before);
     let bundle = bundle_of(cas, |index, _| held[index] || after[index] || before[index]);
+    // A guest that delays installation of a new CA must never delay
+    // revocation of an existing host grant. Keep unchanged bindings live.
+    if change
+        .before
+        .credentials
+        .iter()
+        .any(|old| change.policy.binding(&old.name) != Some(old))
+    {
+        let retained = CredentialPolicy {
+            credentials: change
+                .before
+                .credentials
+                .iter()
+                .filter(|old| change.policy.binding(&old.name) == Some(*old))
+                .cloned()
+                .collect(),
+        };
+        let placeholders = change
+            .placeholders
+            .iter()
+            .filter(|(name, _)| retained.binding(name).is_some())
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        bind(&retained, &placeholders)?;
+    }
     match trust(&bundle) {
         Ok(()) => {
             bind(&change.policy, &change.placeholders)?;
@@ -1143,8 +1168,9 @@ pub fn set_bindings_in(
             Ok(())
         })?
         .ok_or_else(|| Error::vm_not_found(name))?;
-    let running = crate::agent::state_probe::resolve_state(name, &saved)
-        == crate::config::RecordState::Running;
+    // The host interceptor keeps serving even when the guest cannot
+    // answer a ping. Its lifetime follows the verified machine process.
+    let running = saved.process_can_run();
     // whether its interceptor runs, not whether the record has bindings now: removing a machine's last binding leaves
     // the interceptor serving, and adding one back must reach it
     let interceptor =
@@ -1674,24 +1700,26 @@ fn serve_live_values(
                 // Ends the connections spliced to hosts the new bindings cover first, or refuses with nothing
                 // changed: sources, held values and the bindings stay as they are.
                 let prepared = change.control.prepare(&next.policy)?;
-                replace_live_bindings(
-                    &current,
-                    &next.policy,
-                    &request.sources,
-                    &mut change.sources.write().unwrap_or_else(|e| e.into_inner()),
-                    &mut live.lock().unwrap_or_else(|e| e.into_inner()),
-                );
                 let names: Vec<String> = next
                     .policy
                     .credentials
                     .iter()
                     .map(|b| b.name.clone())
                     .collect();
-                *current = next.policy.clone();
-                prepared.commit(
-                    next.policy,
+                prepared.commit_with(
+                    next.policy.clone(),
                     next.placeholders,
                     load_extra_cas(&change.ca_dir, &change.ca_owner),
+                    || {
+                        replace_live_bindings(
+                            &current,
+                            &next.policy,
+                            &request.sources,
+                            &mut change.sources.write().unwrap_or_else(|e| e.into_inner()),
+                            &mut live.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
+                        *current = next.policy.clone();
+                    },
                 );
                 tracing::info!(bindings = ?names, "credential bindings replaced");
             }
@@ -2302,9 +2330,10 @@ mod tests {
         let (result, calls, bound) = hand_over(&change, Some(&primary), true);
         let handed = result.unwrap();
         let signer = ca_permitting(dir.path(), "uploads.github.com");
-        assert_eq!(calls.len(), 2);
-        assert!(calls[0].starts_with("trust ") && calls[0].contains(signer.trim()));
-        assert_eq!(calls[1], "bind", "the interceptor takes the bindings after");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], "bind");
+        assert!(calls[1].starts_with("trust ") && calls[1].contains(signer.trim()));
+        assert_eq!(calls[2], "bind", "the interceptor takes the bindings after");
         assert_eq!(bound, Some(wide.clone()));
         let trusted = handed.trusted.expect("the new trust is recorded");
         assert!(trusted.contains(signer.trim()) && trusted.contains(primary.trim()));
@@ -2375,7 +2404,8 @@ mod tests {
                 deferred: vec!["oa".to_string()],
             }
         );
-        assert!(calls[0].starts_with("trust ") && calls[1] == "bind");
+        assert_eq!(calls[0], "bind", "revocation precedes guest contact");
+        assert!(calls[1].starts_with("trust ") && calls[2] == "bind");
         let bound: Vec<String> = bound
             .unwrap()
             .credentials

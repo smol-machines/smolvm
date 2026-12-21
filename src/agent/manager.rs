@@ -4605,16 +4605,23 @@ impl AgentManager {
         // A machine restored from a checkpoint whose guest had the mount keeps
         // it, empty when no roots were named again, so the guest resumes with
         // the devices it was captured with.
-        let (extra_ca_roots, keep_roots_mount) = match features.extra_ca_roots.take() {
-            Some(pem) => (Some(pem), false),
-            None => match self.name() {
-                Some(name) => crate::db::SmolvmDb::open()?
-                    .get_vm(name)?
-                    .map(|record| (record.extra_ca_roots, record.extra_ca_roots_mount))
-                    .unwrap_or_default(),
-                None => (None, false),
-            },
-        };
+        let (extra_ca_roots, keep_roots_mount, operator_roots) =
+            match features.extra_ca_roots.take() {
+                Some(pem) => (Some(pem), false, true),
+                None => match self.name() {
+                    Some(name) => crate::db::SmolvmDb::open()?
+                        .get_vm(name)?
+                        .map(|record| {
+                            (
+                                record.extra_ca_roots,
+                                record.extra_ca_roots_mount,
+                                record.operator_ca_roots,
+                            )
+                        })
+                        .unwrap_or_default(),
+                    None => (None, false, false),
+                },
+            };
         if let Some(dir) = data_dir.as_deref() {
             if let Some(mount) = crate::credentials::stage_extra_roots(
                 dir,
@@ -4625,7 +4632,7 @@ impl AgentManager {
             }
         }
         if let Some(launch) = features.credentials.as_mut() {
-            launch.upstream_roots_pem = extra_ca_roots;
+            launch.upstream_roots_pem = if operator_roots { extra_ca_roots } else { None };
         }
         // Whether the per-VM uid drop is active for this boot. The idmapped pack
         // bind mount needs CAP_SYS_ADMIN (root) — the same precondition as the

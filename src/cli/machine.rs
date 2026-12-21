@@ -9275,7 +9275,9 @@ impl UpdateCmd {
                     roots.matches("BEGIN CERTIFICATE").count()
                 ));
                 r.extra_ca_roots = Some(roots.clone());
+                r.operator_ca_roots = true;
             } else if self.remove_extra_ca_roots && r.extra_ca_roots.take().is_some() {
+                r.operator_ca_roots = false;
                 changes.push("  extra CA roots: removed".to_string());
             }
 

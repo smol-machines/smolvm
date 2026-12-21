@@ -815,11 +815,15 @@ pub struct VmRecord {
 
     /// Extra CA roots (PEM certificates, validated and re-encoded at create or
     /// update) the machine trusts beside the public ones: appended to the
-    /// guest's CA bundle and trusted by its credential interceptor for
-    /// upstream connections. Stored whole, so a start never reads the file
+    /// guest's CA bundle. Stored whole, so a start never reads the file
     /// they came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_ca_roots: Option<String>,
+
+    /// Only roots configured locally by the operator extend the interceptor's
+    /// trust. Older records without provenance keep their guest bundle only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub operator_ca_roots: bool,
 
     /// Boot with the extra CA roots mount even while the machine has no roots:
     /// it was restored from a checkpoint whose guest had the mount, and a
@@ -1189,6 +1193,7 @@ impl VmRecord {
             dns_filter_hosts: None,
             credential_policy: None,
             extra_ca_roots: None,
+            operator_ca_roots: false,
             extra_ca_roots_mount: false,
             external_interceptor_required: false,
             mediated_egress_required: false,
@@ -1311,6 +1316,7 @@ impl VmRecord {
             dns_filter_hosts: None,
             credential_policy: None,
             extra_ca_roots: None,
+            operator_ca_roots: false,
             extra_ca_roots_mount: false,
             external_interceptor_required: false,
             mediated_egress_required: false,
