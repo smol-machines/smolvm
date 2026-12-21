@@ -1303,6 +1303,7 @@ fn safe_unpack_skipping<R: Read>(
         let mut entry = entry_result?;
         let entry_type = entry.header().entry_type();
         let entry_path = entry.path()?.to_path_buf();
+        validate_archive_member(&entry_path)?;
         if skip
             .iter()
             .any(|skip| normalize_path(&entry_path).starts_with(skip))
@@ -2252,11 +2253,12 @@ fn record_extracted_from_at(
 
 /// Empty `cache_dir` before extracting a different artifact into it, so nothing
 /// another artifact left there survives the extraction.
-pub fn clear_for_extraction(cache_dir: &Path) {
-    if cache_dir.exists() {
+pub fn clear_for_extraction(cache_dir: &Path) -> std::io::Result<()> {
+    if cache_dir.try_exists()? {
         force_detach_layers_volume(cache_dir);
-        let _ = fs::remove_dir_all(cache_dir);
+        fs::remove_dir_all(cache_dir)?;
     }
+    Ok(())
 }
 
 /// SHA-256 of a whole file, lowercase hex.
@@ -3007,9 +3009,8 @@ fn extract_sidecar_capped(
 
     // If force-extracting over an existing cache, detach any mounted
     // case-sensitive volume first, then remove for a clean slate.
-    if force && cache_dir.exists() {
-        force_detach_layers_volume(cache_dir);
-        let _ = fs::remove_dir_all(cache_dir);
+    if force {
+        clear_for_extraction(cache_dir)?;
     }
 
     // The unsynced marker is durable before any RAM is written, so a crash
@@ -7194,8 +7195,35 @@ pub fn create_or_copy_storage_disk(
     create_storage_disk(storage_path, size)
 }
 
+// Check member names before normalization, whiteouts or filesystem operations.
+// Link targets have their own guest-root resolution rules.
+fn validate_archive_member(path: &Path) -> std::io::Result<()> {
+    use std::path::Component;
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid archive member path",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn member_names_are_checked_before_normalization() {
+        for name in ["", "/absolute", "../parent", "a/../b"] {
+            assert!(validate_archive_member(Path::new(name)).is_err());
+        }
+        for name in [".", "./layers/one", "dir/subdir/file"] {
+            validate_archive_member(Path::new(name)).unwrap();
+        }
+    }
+
     #[test]
     fn workspace_seed_is_available_in_the_separate_mounted_layers_directory() {
         let cache = tempfile::tempdir().unwrap();
@@ -9478,7 +9506,7 @@ mod tests {
         assert!(reuse(&copy));
         assert_eq!(hashed.get(), 1);
         fs::write(cache.join("planted"), b"x").unwrap();
-        clear_for_extraction(&cache);
+        clear_for_extraction(&cache).unwrap();
         assert!(!cache.exists(), "nothing the other artifact left survives");
     }
 

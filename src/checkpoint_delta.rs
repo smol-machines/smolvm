@@ -188,6 +188,34 @@ fn held_checkpoint(store: &Path, id: &str) -> Result<Option<PathBuf>> {
 /// File inside a materialized tree holding the token its record repeats.
 const MATERIALIZED_TOKEN: &str = ".smolvm-materialized";
 
+/// Treat the in-tree marker as a hint. The node's publication record must
+/// identify this exact extraction, including the host-generated token.
+#[cfg(unix)]
+pub(crate) fn verified_tree_source(store: &Path, tree: &Path) -> Option<PathBuf> {
+    let marker = crate::nofollow::read(tree, &[crate::lazy_disk::TREE_SOURCE], 4096).ok()?;
+    let source = PathBuf::from(std::str::from_utf8(&marker).ok()?);
+    let name = source.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".checkpoint")?;
+    let published = published_dir(store);
+    if source.as_os_str() != published.join(name).as_os_str()
+        || !std::fs::symlink_metadata(&source).ok()?.is_dir()
+    {
+        return None;
+    }
+    // Local captures may be named after their machine instead of the id.
+    let id = if store::is_checkpoint_id(stem) {
+        stem.to_owned()
+    } else {
+        store::read_manifest(&source).ok()?.checkpoint?.lineage?.id
+    };
+    let bound = materialized_tree(store, &id)?;
+    if bound.as_os_str() != tree.as_os_str() {
+        return None;
+    }
+    let record = store::find_lineage(store, &id).ok()??;
+    (record.id == id && Path::new(&record.path).as_os_str() == source.as_os_str()).then_some(source)
+}
+
 /// The materialized tree recorded for checkpoint `id`, if it is still the
 /// tree the record was written for. The tree lives at a path keyed by a
 /// CRC32 that a file can choose, and is evicted and re-extracted there by
@@ -201,12 +229,8 @@ fn materialized_tree(store: &Path, id: &str) -> Option<PathBuf> {
     if token.is_empty() || !smolvm_pack::extract::is_extracted(&tree) {
         return None;
     }
-    let marker = tree.join(MATERIALIZED_TOKEN);
-    let metadata = std::fs::symlink_metadata(&marker).ok()?;
-    if !metadata.is_file() || metadata.len() > 64 {
-        return None;
-    }
-    (std::fs::read_to_string(&marker).ok()?.trim() == token).then_some(tree)
+    let marker = crate::nofollow::read(&tree, &[MATERIALIZED_TOKEN], 64).ok()?;
+    (marker == token.as_bytes()).then_some(tree)
 }
 
 /// Write a fresh token into the tree at `partial`, replacing any file of that
@@ -909,8 +933,10 @@ pub fn prepare_restore_with_digest(
         .map_err(|e| Error::agent("read checkpoint footer", e.to_string()))?;
     let shared_root = crate::agent::shared_pack_cache_root();
     let shared = smolvm_pack::extract::shared_pack_dir(&shared_root, footer.checksum);
-    if let Some(prepared) = already_prepared(artifact, &shared)? {
-        return Ok(prepared);
+    // A chunked tree becomes visible just before its host binding is
+    // published. Wait for the publisher's lock before handing it to readers.
+    if let Some(None) = already_prepared(artifact, &shared)? {
+        return Ok(None);
     }
     std::fs::create_dir_all(&shared_root).map_err(io("create shared extraction root"))?;
     // Overlapping restores of one checkpoint share the partial directory
@@ -1024,12 +1050,17 @@ pub fn prepare_restore_with_digest(
     })?;
     #[cfg(unix)]
     {
-        let recorded = std::fs::write(
-            partial.join(crate::lazy_disk::TREE_SOURCE),
+        let recorded = crate::nofollow::replace_file(
+            &partial.join(crate::lazy_disk::TREE_SOURCE),
             imported.directory.as_os_str().as_encoded_bytes(),
+            0o600,
         )
         .and_then(|()| match lazy {
-            true => std::fs::write(partial.join(crate::lazy_disk::TREE_WITHOUT_DISKS), b"1\n"),
+            true => crate::nofollow::replace_file(
+                &partial.join(crate::lazy_disk::TREE_WITHOUT_DISKS),
+                b"1\n",
+                0o600,
+            ),
             false => Ok(()),
         });
         if let Err(error) = recorded {
@@ -1106,9 +1137,14 @@ pub fn prepare_restore_with_digest(
     }
     if let Some(record) = materialized_record(&store, &imported.id) {
         if let Some(parent) = record.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(io("create materialization records"))?;
         }
-        let _ = std::fs::write(&record, format!("{}\n{token}\n", shared.to_string_lossy()));
+        crate::nofollow::replace_file(
+            &record,
+            format!("{}\n{token}\n", shared.to_string_lossy()).as_bytes(),
+            0o600,
+        )
+        .map_err(io("record materialized checkpoint tree"))?;
     }
     if let Err(error) = store::remember_base(
         &restore_bases(&store),
@@ -1267,6 +1303,43 @@ mod tests {
             error.to_string().contains("different checkpoint"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lazy_source_needs_a_host_record_for_this_tree_and_generation() {
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("store");
+        let source = published_dir(&store).join(format!("{ID}.checkpoint"));
+        let tree = root.path().join("tree");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        smolvm_pack::extract::mark_extracted(&tree).unwrap();
+        let marker = tree.join(crate::lazy_disk::TREE_SOURCE);
+        std::fs::write(&marker, source.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(verified_tree_source(&store, &tree), None);
+        let token = write_materialized_token(&tree).unwrap();
+        std::fs::create_dir_all(store.join("materialized")).unwrap();
+        std::fs::write(
+            materialized_record(&store, ID).unwrap(),
+            format!("{}\n{token}\n", tree.display()),
+        )
+        .unwrap();
+        store::record_lineage(
+            &store,
+            &store::LineageRecord {
+                id: ID.into(),
+                parent: None,
+                machine: "test".into(),
+                created_at: String::new(),
+                path: source.display().to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(verified_tree_source(&store, &tree), Some(source));
+        write_materialized_token(&tree).unwrap();
+        assert_eq!(verified_tree_source(&store, &tree), None);
     }
 
     #[test]

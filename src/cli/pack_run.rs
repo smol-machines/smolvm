@@ -613,6 +613,8 @@ impl PackRunCmd {
             return Ok(());
         }
 
+        check_pack_launch(smolvm::process::vm_uid_drop_active())?;
+
         // 4b. Legacy-format heads-up. Packs built before the format was reset lack
         //     a recorded `smolvm_version` (it deserializes empty via the compat
         //     default). They read fine — `--info` and extraction work — but their
@@ -705,7 +707,7 @@ impl PackRunCmd {
         };
         let fresh = self.force_extract || !reusable;
         if fresh {
-            refuse_reextract_under_daemon(footer.checksum)?;
+            refuse_reextract_under_daemon(PackCache::Sidecar(footer.checksum))?;
         }
         let observed_sha256 = extract::extract_sidecar_for_agent_hashed(
             &sidecar_path,
@@ -1828,6 +1830,15 @@ pub fn run_as_packed_binary(mode: PackedMode) -> ! {
     }
 }
 
+// The standalone launcher has no managed machine identity or uid lease.
+fn check_pack_launch(isolation_required: bool) -> smolvm::Result<()> {
+    if isolation_required {
+        return Err(Error::config("launch packed VM",
+            "Run the pack as an unprivileged user or use smolvm machine create --name NAME --from FILE followed by smolvm machine start --name NAME for per-VM isolation."));
+    }
+    Ok(())
+}
+
 fn pack_run_inner(mode: PackedMode, cli: PackedCli) -> smolvm::Result<()> {
     let debug = cli.debug;
     let force_extract = cli.force_extract;
@@ -1835,16 +1846,19 @@ fn pack_run_inner(mode: PackedMode, cli: PackedCli) -> smolvm::Result<()> {
         .command
         .unwrap_or(PackedCmd::Run(PackedRunArgs::default()));
 
+    if matches!(command, PackedCmd::Run(_) | PackedCmd::Start(_)) {
+        check_pack_launch(smolvm::process::vm_uid_drop_active())?;
+    }
     match command {
         PackedCmd::Run(args) => run_ephemeral(mode, args, debug, force_extract),
         PackedCmd::Start(args) => daemon_start(&mode, args, debug, force_extract),
         PackedCmd::Exec(args) => {
-            let checksum = mode_checksum(&mode);
+            let checksum = PackCache::for_mode(&mode);
             let manifest = read_manifest_for_mode(&mode)?;
             daemon_exec(checksum, args, debug, &manifest)
         }
         PackedCmd::Shell => {
-            let checksum = mode_checksum(&mode);
+            let checksum = PackCache::for_mode(&mode);
             let manifest = read_manifest_for_mode(&mode)?;
             daemon_exec(
                 checksum,
@@ -1859,17 +1873,16 @@ fn pack_run_inner(mode: PackedMode, cli: PackedCli) -> smolvm::Result<()> {
             )
         }
         PackedCmd::Stop => {
-            let checksum = mode_checksum(&mode);
+            let checksum = PackCache::for_mode(&mode);
             daemon_stop(checksum, debug)
         }
         PackedCmd::Status => {
-            let checksum = mode_checksum(&mode);
+            let checksum = PackCache::for_mode(&mode);
             daemon_status(checksum)
         }
         PackedCmd::Info => {
-            let checksum = mode_checksum(&mode);
             let manifest = read_manifest_for_mode(&mode)?;
-            print_manifest_info(&manifest, checksum);
+            print_manifest_info(&manifest, mode_checksum(&mode));
             Ok(())
         }
     }
@@ -1956,7 +1969,8 @@ fn run_section_mode(
     debug: bool,
     force_extract: bool,
 ) -> smolvm::Result<()> {
-    let cache_dir = extract::get_cache_dir(checksum)
+    let cache_dir = PackCache::Executable(checksum)
+        .dir()
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
     let in_use = extract::mark_in_use(&cache_dir)
         .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
@@ -1972,8 +1986,9 @@ fn run_section_mode(
     .map_err(|e| Error::agent("identify packed assets", e.to_string()))?;
     let needs_extract = force_extract || !reusable;
     if needs_extract {
-        refuse_reextract_under_daemon(checksum)?;
-        extract::clear_for_extraction(&cache_dir);
+        refuse_reextract_under_daemon(PackCache::Executable(checksum))?;
+        extract::clear_for_extraction(&cache_dir)
+            .map_err(|e| Error::agent("clear pack cache", e.to_string()))?;
         unsafe {
             extract::extract_from_section(&cache_dir, assets_ptr, assets_size, debug)
                 .map_err(|e| Error::agent("extract section assets", e.to_string()))?;
@@ -1997,7 +2012,8 @@ fn run_embedded_mode(
     let manifest = smolvm_pack::read_manifest(&exe_path)
         .map_err(|e| Error::agent("read manifest", e.to_string()))?;
 
-    let cache_dir = extract::get_cache_dir(footer.checksum)
+    let cache_dir = PackCache::Executable(footer.checksum)
+        .dir()
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
     let in_use = extract::mark_in_use(&cache_dir)
         .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
@@ -2007,8 +2023,9 @@ fn run_embedded_mode(
             .map_err(|e| Error::agent("identify packed binary", e.to_string()))?;
     let needs_extract = force_extract || !reusable;
     if needs_extract {
-        refuse_reextract_under_daemon(footer.checksum)?;
-        extract::clear_for_extraction(&cache_dir);
+        refuse_reextract_under_daemon(PackCache::Executable(footer.checksum))?;
+        extract::clear_for_extraction(&cache_dir)
+            .map_err(|e| Error::agent("clear pack cache", e.to_string()))?;
         extract::extract_from_binary(&exe_path, &cache_dir, &footer, debug)
             .map_err(|e| Error::agent("extract embedded assets", e.to_string()))?;
         extract::record_extracted_from(&cache_dir, &digest, &exe_path)
@@ -2350,11 +2367,36 @@ fn mode_checksum(mode: &PackedMode) -> u32 {
     }
 }
 
-/// Get the daemon state directory for a given checksum.
-///
-/// Returns `~/.cache/smolvm-pack/{checksum:08x}/daemon/`.
-fn daemon_dir(checksum: u32) -> smolvm::Result<PathBuf> {
-    let cache_dir = extract::get_cache_dir(checksum)
+// Assets from an executable may supply native libraries. Never reuse a
+// downloaded sidecar's directory, even when both have the same footer CRC.
+#[derive(Clone, Copy)]
+enum PackCache {
+    Sidecar(u32),
+    Executable(u32),
+}
+
+impl PackCache {
+    fn for_mode(mode: &PackedMode) -> Self {
+        match mode {
+            PackedMode::Sidecar { .. } => Self::Sidecar(mode_checksum(mode)),
+            _ => Self::Executable(mode_checksum(mode)),
+        }
+    }
+
+    fn dir(self) -> std::io::Result<PathBuf> {
+        match self {
+            Self::Sidecar(key) => extract::get_cache_dir(key),
+            Self::Executable(key) => {
+                let path = extract::get_cache_dir(key)?;
+                Ok(path.with_file_name(format!("exe-{key:08x}")))
+            }
+        }
+    }
+}
+
+fn daemon_dir(checksum: PackCache) -> smolvm::Result<PathBuf> {
+    let cache_dir = checksum
+        .dir()
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
     Ok(cache_dir.join("daemon"))
 }
@@ -2363,7 +2405,7 @@ fn daemon_dir(checksum: u32) -> smolvm::Result<PathBuf> {
 ///
 /// The PID file format is: `{pid}\n{start_time}`.
 /// Returns `None` if the file doesn't exist or is malformed.
-fn read_daemon_pid(checksum: u32) -> Option<(smolvm::process::Pid, Option<u64>)> {
+fn read_daemon_pid(checksum: PackCache) -> Option<(smolvm::process::Pid, Option<u64>)> {
     let dir = daemon_dir(checksum).ok()?;
     let pid_path = dir.join("agent.pid");
     let contents = std::fs::read_to_string(&pid_path).ok()?;
@@ -2375,7 +2417,7 @@ fn read_daemon_pid(checksum: u32) -> Option<(smolvm::process::Pid, Option<u64>)>
 
 /// Write PID and start time to the daemon PID file.
 fn write_daemon_pid(
-    checksum: u32,
+    checksum: PackCache,
     pid: smolvm::process::Pid,
     start_time: Option<u64>,
 ) -> smolvm::Result<()> {
@@ -2404,7 +2446,7 @@ fn read_manifest_for_mode(mode: &PackedMode) -> smolvm::Result<smolvm_pack::Pack
 
 /// A re-extraction empties the cache dir, which a running daemon of the same
 /// checksum is using: refuse it then rather than pull its files away.
-fn refuse_reextract_under_daemon(checksum: u32) -> smolvm::Result<()> {
+fn refuse_reextract_under_daemon(checksum: PackCache) -> smolvm::Result<()> {
     if is_daemon_running(checksum) {
         return Err(Error::agent(
             "extract assets",
@@ -2417,8 +2459,9 @@ fn refuse_reextract_under_daemon(checksum: u32) -> smolvm::Result<()> {
 
 /// Ensure assets are extracted to the cache directory for the given mode.
 fn ensure_extracted(mode: &PackedMode, force: bool, debug: bool) -> smolvm::Result<PathBuf> {
-    let checksum = mode_checksum(mode);
-    let cache_dir = extract::get_cache_dir(checksum)
+    let checksum = PackCache::for_mode(mode);
+    let cache_dir = checksum
+        .dir()
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
 
     // The cache is named by the CRC-32 anyone can forge: only an extraction of
@@ -2456,7 +2499,8 @@ fn ensure_extracted(mode: &PackedMode, force: bool, debug: bool) -> smolvm::Resu
     };
     let needs_extract = force || !reusable;
     if needs_extract {
-        extract::clear_for_extraction(&cache_dir);
+        extract::clear_for_extraction(&cache_dir)
+            .map_err(|e| Error::agent("clear pack cache", e.to_string()))?;
         match mode {
             #[cfg(target_os = "macos")]
             PackedMode::Section {
@@ -2496,7 +2540,7 @@ fn ensure_extracted(mode: &PackedMode, force: bool, debug: bool) -> smolvm::Resu
 }
 
 /// Check if the daemon is currently running and connectable.
-fn is_daemon_running(checksum: u32) -> bool {
+fn is_daemon_running(checksum: PackCache) -> bool {
     let Some((pid, start_time)) = read_daemon_pid(checksum) else {
         return false;
     };
@@ -2532,8 +2576,18 @@ fn daemon_start(
     debug: bool,
     force_extract: bool,
 ) -> smolvm::Result<()> {
-    let checksum = mode_checksum(mode);
+    let checksum = PackCache::for_mode(mode);
     let manifest = read_manifest_for_mode(mode)?;
+    if let PackCache::Executable(key) = checksum {
+        let prior = daemon_dir(PackCache::Sidecar(key))?.join("storage.ext4");
+        if prior
+            .try_exists()
+            .map_err(|e| Error::agent("check prior daemon storage", e.to_string()))?
+            && !daemon_dir(checksum)?.join("storage.ext4").exists()
+        {
+            return Err(Error::config("start packed daemon", format!("Existing daemon disk at {}. Stop the old daemon and back up its disk before starting with a separate executable cache.", prior.display())));
+        }
+    }
 
     // Before extracting: a re-extraction empties the cache dir, which a running
     // daemon is using.
@@ -2544,7 +2598,8 @@ fn daemon_start(
     }
 
     // Held from before extracting until the VM process's own lease replaces it.
-    let in_use = extract::get_cache_dir(checksum)
+    let in_use = checksum
+        .dir()
         .and_then(|cache_dir| extract::mark_in_use(&cache_dir))
         .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
 
@@ -2855,7 +2910,7 @@ fn daemon_start(
 
 /// Execute a command in the running daemon VM.
 fn daemon_exec(
-    checksum: u32,
+    checksum: PackCache,
     args: PackedExecArgs,
     debug: bool,
     manifest: &smolvm_pack::PackManifest,
@@ -2905,7 +2960,7 @@ fn daemon_exec(
 }
 
 /// Stop the daemon VM.
-fn daemon_stop(checksum: u32, debug: bool) -> smolvm::Result<()> {
+fn daemon_stop(checksum: PackCache, debug: bool) -> smolvm::Result<()> {
     let Some((pid, start_time)) = read_daemon_pid(checksum) else {
         println!("Daemon not running");
         return Ok(());
@@ -2956,7 +3011,8 @@ fn daemon_stop(checksum: u32, debug: bool) -> smolvm::Result<()> {
 
     // Release the persistent daemon lease. Detaches the case-sensitive
     // volume if no other leases remain.
-    let cache_dir = extract::get_cache_dir(checksum)
+    let cache_dir = checksum
+        .dir()
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
     extract::release_daemon_lease(&cache_dir);
     extract::clear_daemon_in_use(&cache_dir);
@@ -2966,7 +3022,7 @@ fn daemon_stop(checksum: u32, debug: bool) -> smolvm::Result<()> {
 }
 
 /// Check daemon status.
-fn daemon_status(checksum: u32) -> smolvm::Result<()> {
+fn daemon_status(checksum: PackCache) -> smolvm::Result<()> {
     let Some((pid, start_time)) = read_daemon_pid(checksum) else {
         println!("Status: not running");
         return Ok(());
@@ -3006,6 +3062,26 @@ fn daemon_status(checksum: u32) -> smolvm::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn isolated_launch_requires_a_managed_machine() {
+        assert!(super::check_pack_launch(false).is_ok());
+        assert!(super::check_pack_launch(true)
+            .unwrap_err()
+            .to_string()
+            .contains("machine create"));
+    }
+
+    #[test]
+    fn downloaded_packs_and_executables_never_share_a_cache() {
+        let sidecar = super::PackCache::Sidecar(1);
+        let binary = super::PackCache::Executable(1);
+        assert_ne!(sidecar.dir().unwrap(), binary.dir().unwrap());
+        assert_ne!(
+            super::daemon_dir(sidecar).unwrap(),
+            super::daemon_dir(binary).unwrap()
+        );
+    }
+
     use super::*;
 
     /// A `.smolmachine` is data: libraries extracted from it are never what
