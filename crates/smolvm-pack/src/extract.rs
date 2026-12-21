@@ -2255,6 +2255,18 @@ fn record_extracted_from_at(
 /// another artifact left there survives the extraction.
 pub fn clear_for_extraction(cache_dir: &Path) -> std::io::Result<()> {
     if cache_dir.try_exists()? {
+        // Stopping the daemon deliberately keeps its writable disks. A
+        // cache miss (even a forced one) must never act as a data reset.
+        let daemon = cache_dir.join("daemon");
+        for disk in ["storage.ext4", "overlay.raw"] {
+            let path = daemon.join(disk);
+            if path.try_exists()? {
+                return Err(std::io::Error::other(format!(
+                    "cannot replace this extraction while it holds a persistent disk at {}. Back up and move the daemon directory first.",
+                    path.display()
+                )));
+            }
+        }
         force_detach_layers_volume(cache_dir);
         fs::remove_dir_all(cache_dir)?;
     }
@@ -2776,10 +2788,7 @@ pub fn extract_sidecar_for_machine(
                 eprintln!(
                     "note: could not reuse the unpacked pack ({e}); unpacking this machine's own copy"
                 );
-                if cache_dir.exists() {
-                    force_detach_layers_volume(cache_dir);
-                    fs::remove_dir_all(cache_dir)?;
-                }
+                clear_for_extraction(cache_dir)?;
             }
         }
     }
@@ -2795,7 +2804,9 @@ fn extract_via_template(
     footer: &PackFooter,
     root: &Path,
 ) -> std::io::Result<()> {
-    let template = shared_pack_dir(root, footer.checksum);
+    // A private machine clone inherits the whole template. Use a full
+    // identity here too, even when the CLI extraction cache is bypassed.
+    let template = root.join(file_sha256(sidecar_path)?);
     // Takes the template's lock, extracts only if it is not already complete,
     // and evicts other templates past the cap without touching this one.
     extract_sidecar_into_pack_cache(sidecar_path, &template, footer, false, false)?;
@@ -2809,10 +2820,7 @@ fn extract_via_template(
     force_detach_layers_volume(&template);
     // Marks the template as recently used for the oldest-first eviction.
     File::open(&template)?.set_modified(std::time::SystemTime::now())?;
-    if cache_dir.exists() {
-        force_detach_layers_volume(cache_dir);
-        fs::remove_dir_all(cache_dir)?;
-    }
+    clear_for_extraction(cache_dir)?;
     if let Some(parent) = cache_dir.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -9456,6 +9464,39 @@ mod tests {
         invalidate_extraction(&dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_tree_must_be_gone_before_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("entry");
+        let dir = cache.join("readonly");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old"), b"old").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Privileged callers may succeed even with read-only directories.
+        let result = clear_for_extraction(&cache);
+        if dir.exists() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(result.is_err() || !cache.exists());
+    }
+
+    #[test]
+    fn replacing_a_cache_keeps_stopped_daemon_disks() {
+        for disk in ["storage.ext4", "overlay.raw"] {
+            let temp = tempfile::tempdir().unwrap();
+            let cache = temp.path().join("entry");
+            let daemon = cache.join("daemon");
+            fs::create_dir_all(&daemon).unwrap();
+            fs::write(daemon.join(disk), b"saved").unwrap();
+            assert!(clear_for_extraction(&cache).is_err());
+            assert_eq!(fs::read(daemon.join(disk)).unwrap(), b"saved");
+            fs::remove_file(daemon.join(disk)).unwrap();
+            clear_for_extraction(&cache).unwrap();
+        }
+    }
+
     #[test]
     fn test_is_extracted_partial() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -11076,7 +11117,7 @@ mod tests {
             manifest_size: 0,
             checksum: 0x5eed,
         };
-        let template = shared_pack_dir(&vms.join(PACK_TEMPLATES_DIR), footer.checksum);
+        let template = vms.join(PACK_TEMPLATES_DIR).join(bytes_sha256(b""));
         fs::create_dir_all(template.join("layers").join("l1")).unwrap();
         fs::write(template.join(EXTRACTION_MARKER), "").unwrap();
         fs::write(
