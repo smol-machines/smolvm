@@ -1073,6 +1073,9 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
             // A moved disk already contains the guest's live filesystem.
             Served::Device(_) if mount.volume.handoff.is_some() => {}
             Served::Device(device) => {
+                // Reading and writing the device waits on the daemon as a
+                // request to it does, so it is counted as one.
+                let _in_flight = mighty_sdk::in_flight()?;
                 if mount.is_storage_disk() {
                     fill_storage_disk_if_blank(vm_dir, &device, mount.volume.filesystem)?;
                 } else if !mount.read_only {
