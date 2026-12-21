@@ -815,6 +815,31 @@ impl ApiState {
     /// transaction with the oldest one: those that wait for the same forkpoint
     /// and leave the source the same way.
     /// Returns an empty batch when nothing is queued.
+    /// Whether every request the next batch for `source` was announced with
+    /// is queued: true when the batch's requests (those [`take_branch_batch`]
+    /// would take) number at least the largest `siblings` any of them names,
+    /// capped at [`MAX_ANNOUNCED_SIBLINGS`], and when none names one.
+    ///
+    /// [`take_branch_batch`]: Self::take_branch_batch
+    pub(crate) fn branch_batch_gathered(&self, source: &str) -> bool {
+        let queues = self.branch_queues.lock();
+        let Some(first) = queues.get(source).and_then(|queue| queue.first()) else {
+            return true;
+        };
+        let key = |req: &crate::api::types::ForkRequest| {
+            (req.wait_ready, req.ready_timeout_secs, req.freeze_source)
+        };
+        let first_key = key(&first.req);
+        let batch = queues[source]
+            .iter()
+            .filter(|queued| key(&queued.req) == first_key);
+        let (mut queued, mut announced) = (0usize, 0u32);
+        for request in batch {
+            queued += 1;
+            announced = announced.max(request.req.siblings.unwrap_or(0));
+        }
+        queued >= announced.min(MAX_ANNOUNCED_SIBLINGS) as usize
+    }
     pub(crate) fn take_branch_batch(&self, source: &str) -> Vec<QueuedBranch> {
         let mut queues = self.branch_queues.lock();
         let Some(queue) = queues.get_mut(source) else {
@@ -1510,6 +1535,9 @@ pub fn build_launch_features(
 }
 
 /// A branch request waiting for its source, and where to send its answer.
+/// The most requests a batch waits to gather, whatever its requests announce.
+pub(crate) const MAX_ANNOUNCED_SIBLINGS: u32 = 64;
+
 pub(crate) struct QueuedBranch {
     pub(crate) req: crate::api::types::ForkRequest,
     pub(crate) reply: tokio::sync::oneshot::Sender<Result<MachineInfo, ApiError>>,
@@ -2225,6 +2253,48 @@ mod tests {
         assert!(state.take_branch_batch("src").is_empty());
         assert!(!state.branch_queues.lock().contains_key("src"));
         assert_eq!(names(state.take_branch_batch("other")), ["d"]);
+    }
+
+    /// A batch announced as so many requests is gathered once that many of
+    /// its own kind are queued; a request that announces nothing never waits.
+    #[test]
+    fn an_announced_batch_is_gathered_once_all_of_it_is_queued() {
+        let (_dir, state) = temp_api_state();
+        let mut replies = Vec::new();
+        let mut queue = |name: &str, freeze_source: bool, siblings: Option<u32>| {
+            let mut body = serde_json::json!({ "name": name, "freezeSource": freeze_source });
+            if let Some(siblings) = siblings {
+                body["siblings"] = siblings.into();
+            }
+            let req: crate::api::types::ForkRequest = serde_json::from_value(body).unwrap();
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            replies.push(receiver);
+            state.queue_branch("src", QueuedBranch { req, reply });
+        };
+        // Nothing queued, and a lone request that announces nothing: no wait.
+        assert!(state.branch_batch_gathered("src"));
+        queue("lone", false, None);
+        assert!(state.branch_batch_gathered("src"));
+        assert_eq!(state.take_branch_batch("src").len(), 1);
+        // Three announced: not gathered at one or two, gathered at three.
+        queue("a", false, Some(3));
+        assert!(!state.branch_batch_gathered("src"));
+        queue("b", false, Some(3));
+        // A request of another kind is not of this batch and does not count.
+        queue("other", true, Some(3));
+        assert!(!state.branch_batch_gathered("src"));
+        queue("c", false, Some(3));
+        assert!(state.branch_batch_gathered("src"));
+        assert_eq!(state.take_branch_batch("src").len(), 3);
+        // What is left is the request of the other kind, which announced three.
+        assert!(!state.branch_batch_gathered("src"));
+        // More announced than a batch may wait for: the cap is what is waited for.
+        for i in 0..MAX_ANNOUNCED_SIBLINGS - 2 {
+            queue(&format!("big-{i}"), true, Some(1000));
+        }
+        assert!(!state.branch_batch_gathered("src"));
+        queue("big-last", true, Some(1000));
+        assert!(state.branch_batch_gathered("src"));
     }
 
     #[test]
