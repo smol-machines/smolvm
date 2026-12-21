@@ -451,7 +451,7 @@ fn pack_has_image_layers(sidecar: &Path) -> bool {
         .unwrap_or(true)
 }
 
-fn shared_layers_populated(layers: &Path) -> bool {
+pub(crate) fn shared_layers_populated(layers: &Path) -> bool {
     std::fs::read_dir(layers)
         .map(|rd| rd.flatten().any(|e| e.path().is_dir()))
         .unwrap_or(false)
