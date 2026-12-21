@@ -1034,6 +1034,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
         .as_ref()
         .is_some_and(|policy| !policy.is_empty());
     let credentials = credentials.filter(|policy| !policy.is_empty());
+    let guest_subnet_requested = guest_subnet.is_some();
     let explicit_command = entrypoint.is_some() || cmd.is_some();
     // Any option that only makes sense with a network turns it on.
     let implied_net = has_credentials
@@ -1156,7 +1157,12 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             if manifest.assets.layers.is_empty() {
                 refuse_artifact_local_dir(pack.image.as_deref())?;
             }
-            let packed_egress = crate::pack_export::validated_manifest_egress(manifest)?;
+            let mut packed_egress = crate::pack_export::validated_manifest_egress(manifest)?;
+            if allowed_cidrs.is_some() || allowed_hosts.is_some() || block_private.is_some() {
+                packed_egress
+                    .egress_rules
+                    .retain(|r| r.action == smolvm_protocol::RuleAction::Deny);
+            }
             let packed_egress = if caller == Caller::Cli {
                 packed_egress.with_cli_overrides(
                     allowed_cidrs,
@@ -1389,6 +1395,12 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 dns_options,
                 crate::portable_checkpoint::restored_dns_options(checkpoint)?,
             )?;
+            if captured_net.network_name.is_some() && network_name.is_none() {
+                return Err(fixed(
+                    "the named network",
+                    "joining a network requires an explicit matching network name",
+                ));
+            }
             let network_name = same(
                 "the named network",
                 NETWORK,
@@ -1415,7 +1427,8 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             // because only the user writes one. A checkpoint's own entries are
             // its author's, so one that reaches the host is refused; the user
             // can restore with an egress policy of their own instead.
-            if allowed_cidrs.is_none() {
+            let replaces_list = allowed_cidrs.is_some() || allowed_hosts.is_some();
+            if !replaces_list {
                 if let Some(cidr) = captured_net
                     .allowed_cidrs
                     .iter()
@@ -1425,17 +1438,30 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                     return Err(captured_reach(cidr));
                 }
             }
-            if allowed_hosts.is_none() {
-                if let Some(host) = captured_net
+            let (allowed_cidrs, allowed_hosts) = if replaces_list {
+                (allowed_cidrs, allowed_hosts)
+            } else {
+                let hosts = captured_net
                     .dns_filter_hosts
-                    .iter()
-                    .flatten()
-                    .find(|host| names_the_host(host))
-                {
-                    return Err(captured_reach(host));
-                }
-            }
-            if egress_rules.is_empty() {
+                    .as_ref()
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .map(|entry| {
+                                let normalized =
+                                    crate::pack_export::validate_packed_host_entry(entry)
+                                        .map_err(|e| Error::config("checkpoint allowed host", e))?;
+                                if names_the_host(&normalized) {
+                                    return Err(captured_reach(entry));
+                                }
+                                Ok(normalized)
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?;
+                (captured_net.allowed_cidrs.clone(), hosts)
+            };
+            if !replaces_policy {
                 if let Some(rule) = captured_net.egress_rules.iter().find(|rule| {
                     rule.action == smolvm_protocol::RuleAction::Allow
                         && reaches_the_host(rule.cidr.as_deref())
@@ -1445,11 +1471,16 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                     ));
                 }
             }
-            let allowed_cidrs = allowed_cidrs.or_else(|| captured_net.allowed_cidrs.clone());
-            let allowed_hosts = allowed_hosts.or_else(|| captured_net.dns_filter_hosts.clone());
             let block_private = block_private.or_else(|| captured_net.block_private.clone());
             let egress_rules = if egress_rules.is_empty() {
-                captured_net.egress_rules.clone()
+                captured_net
+                    .egress_rules
+                    .iter()
+                    .filter(|rule| {
+                        !replaces_policy || rule.action != smolvm_protocol::RuleAction::Allow
+                    })
+                    .cloned()
+                    .collect()
             } else {
                 egress_rules
             };
@@ -1675,7 +1706,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                  instead of turning networking off, or recreate the machine",
             ));
         }
-        if !policy.network && after.outbound {
+        if !policy.network && (after.outbound || guest_subnet_requested) {
             return Err(Error::config(
                 "egress policy",
                 "inherited network settings require outbound networking; use a deny-all \
@@ -2037,7 +2068,10 @@ fn refuse_artifact_local_dir(image: Option<&str>) -> Result<()> {
 /// Addresses that are the host itself, not the network: host loopback and
 /// link-local (where cloud metadata answers), in both families and spelled as
 /// IPv4-mapped IPv6.
-const HOST_RANGES: [&str; 7] = [
+const HOST_RANGES: [&str; 10] = [
+    "0.0.0.0/32",
+    "::/128",
+    "::ffff:0.0.0.0/128",
     "127.0.0.0/8",
     "::1/128",
     "::ffff:127.0.0.0/104",
@@ -2049,7 +2083,7 @@ const HOST_RANGES: [&str; 7] = [
 
 /// Whether an allow entry for `cidr` (`None` allows every address) covers any
 /// part of the host. An entry that does not parse is taken to.
-fn reaches_the_host(cidr: Option<&str>) -> bool {
+pub(crate) fn reaches_the_host(cidr: Option<&str>) -> bool {
     let Some(cidr) = cidr else {
         return true;
     };
@@ -2067,8 +2101,11 @@ fn reaches_the_host(cidr: Option<&str>) -> bool {
 }
 
 /// Whether an allowed hostname names the host itself.
-fn names_the_host(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+pub(crate) fn names_the_host(host: &str) -> bool {
+    let host = host
+        .trim_start_matches('=')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     host == "localhost"
         || host.ends_with(".localhost")
         || (host.parse::<std::net::IpAddr>().is_ok() && reaches_the_host(Some(&host)))

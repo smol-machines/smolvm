@@ -8287,6 +8287,11 @@ pub async fn set_machine_network(
             let mut next = record.clone();
             next.replace_egress(false, Vec::new(), Vec::new())
                 .map_err(bad)?;
+            if next.launch_network_plan().outbound {
+                return Err(ApiError::BadRequest(
+                    "remove network memberships and private network policy before blocking networking".into(),
+                ));
+            }
             next
         }
         MachineNetwork::Open => record
@@ -8994,6 +8999,11 @@ pub(crate) fn create_spec_from_request(
         remote_volumes,
         disk_volumes,
         net: network.enabled(),
+        egress: matches!(
+            network,
+            crate::api::types::NetworkSetting::Policy(MachineNetwork::Blocked)
+        )
+        .then(crate::data::network::EgressPolicy::default),
         network_backend: *network_backend,
         guest_subnet: guest_subnet.clone(),
         ports: ports.iter().map(PortMapping::from).collect(),
@@ -9679,6 +9689,32 @@ mod tests {
             ),
             ApiError::Internal(_)
         ));
+    }
+
+    #[test]
+    fn blocked_create_overrides_a_networked_pack() {
+        let req: CreateMachineRequest = serde_json::from_value(serde_json::json!({
+            "name": "blocked", "network": {"mode": "blocked"}
+        }))
+        .unwrap();
+        let spec = create_spec_from_request(&req, None).unwrap();
+        let mut pack = smolvm_pack::PackManifest::new(
+            "alpine".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        pack.network = true;
+        pack.allowed_cidrs = Some(vec!["192.0.2.0/24".into()]);
+        let record = crate::machine_spec::resolve(
+            crate::machine_spec::SpecSource::Pack(&pack),
+            spec,
+            crate::machine_spec::Caller::Api,
+        )
+        .unwrap()
+        .to_record("blocked")
+        .unwrap();
+        assert!(!record.outbound_without_credentials());
     }
 
     #[test]

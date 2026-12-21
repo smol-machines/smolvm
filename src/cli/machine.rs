@@ -3055,10 +3055,9 @@ mod tests {
             &[],
         ));
 
-        // Outbound enabled via launch plan (e.g. --net or --guest-subnet) with no policy:
-        // the guest can pull directly.
+        // --guest-subnet sets params.net at creation, so the guest pulls directly.
         let mut resources = smolvm::agent::VmResources {
-            network: false,
+            network: true,
             guest_subnet: Some("10.42.0.0/24".to_string()),
             ..Default::default()
         };
@@ -3071,6 +3070,18 @@ mod tests {
             None,
             None,
             &[],
+        ));
+
+        // Blocking an existing machine keeps its link, with the host fetching.
+        resources.network = false;
+        let blocked = smolvm::network::plan_launch_network_with(&resources, None, 0, false);
+        assert!(!blocked.outbound);
+        assert!(super::run_egress_needs_host_fetch(
+            "alpine",
+            blocked.outbound,
+            None,
+            None,
+            &[]
         ));
 
         // Inbound-only ports without --net leave outbound false, so host fetches.

@@ -29,7 +29,13 @@ static SNAPSHOT: RwLock<Option<Snapshot>> = RwLock::new(None);
 /// Whether `ip` is one of this host's own interface addresses.
 pub(crate) fn host_owns(ip: IpAddr) -> bool {
     let ip = canonical(ip);
-    current().contains(&ip)
+    owned_or_unknown(ip, &current())
+}
+
+// A failed interface enumeration produces an empty snapshot. Keep the
+// private floor closed until the next refresh, even for public host IPs.
+fn owned_or_unknown(ip: IpAddr, addrs: &[IpAddr]) -> bool {
+    (cfg!(unix) && addrs.is_empty()) || addrs.contains(&ip)
 }
 
 /// An IPv4-mapped IPv6 address reaches the same host as its IPv4 form.
@@ -120,6 +126,13 @@ pub(crate) fn interface_addresses() -> Vec<IpAddr> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_failure_is_temporary_and_closed() {
+        let ip = "192.0.2.1".parse().unwrap();
+        assert!(owned_or_unknown(ip, &[]));
+        assert!(!owned_or_unknown(ip, &["127.0.0.1".parse().unwrap()]));
+    }
 
     #[test]
     fn the_host_owns_its_loopback_and_not_a_documentation_address() {

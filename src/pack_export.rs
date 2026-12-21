@@ -365,7 +365,10 @@ impl ValidatedManifestEgress {
             .filter(|rule| rule.action == smolvm_protocol::RuleAction::Deny)
             .cloned()
             .collect();
-        egress_rules.extend(self.egress_rules);
+        egress_rules.extend(self.egress_rules.into_iter().filter(|r| {
+            !(replaces_allow_list || block_private.is_some())
+                || r.action == smolvm_protocol::RuleAction::Deny
+        }));
         egress_rules.extend(
             rules
                 .into_iter()
@@ -446,6 +449,25 @@ pub fn validated_manifest_egress(
             })
         })
         .collect::<crate::Result<Vec<_>>>()?;
+    if allowed_cidrs
+        .iter()
+        .flatten()
+        .chain(block_private.iter().flatten())
+        .any(|cidr| crate::machine_spec::reaches_the_host(Some(cidr)))
+        || dns_filter_hosts
+            .iter()
+            .flatten()
+            .any(|host| crate::machine_spec::names_the_host(host))
+        || egress_rules.iter().any(|rule| {
+            rule.action == smolvm_protocol::RuleAction::Allow
+                && crate::machine_spec::reaches_the_host(rule.cidr.as_deref())
+        })
+    {
+        return Err(crate::Error::config(
+            "packed network",
+            "a pack cannot grant access to this host",
+        ));
+    }
     Ok(ValidatedManifestEgress {
         block_private,
         allowed_cidrs,
@@ -454,7 +476,7 @@ pub fn validated_manifest_egress(
     })
 }
 
-fn validate_packed_host_entry(entry: &str) -> std::result::Result<String, String> {
+pub(crate) fn validate_packed_host_entry(entry: &str) -> std::result::Result<String, String> {
     match entry.strip_prefix('=') {
         Some(exact) if !exact.starts_with("*.") => {
             smolvm_protocol::host_pattern::encode_strict(exact)
