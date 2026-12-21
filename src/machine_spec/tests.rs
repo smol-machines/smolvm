@@ -681,6 +681,84 @@ fn network_membership_requires_an_explicit_choice() {
 }
 
 #[test]
+fn network_contract_checkpoint_resolver_requires_consent() {
+    let mut manifest = checkpoint_manifest();
+    let resolver = std::net::Ipv4Addr::new(192, 0, 2, 53);
+    manifest
+        .checkpoint
+        .as_mut()
+        .unwrap()
+        .network
+        .as_mut()
+        .unwrap()
+        .dns = Some(resolver.to_string());
+    for caller in [Caller::Cli, Caller::Api, Caller::Embedded] {
+        assert!(resolve(
+            SpecSource::from_manifest(&manifest),
+            CreateSpec::default(),
+            caller
+        )
+        .is_err());
+        let mismatch = CreateSpec {
+            dns: Some([192, 0, 2, 54].into()),
+            ..Default::default()
+        };
+        assert!(resolve(SpecSource::from_manifest(&manifest), mismatch, caller).is_err());
+    }
+    let spec = CreateSpec {
+        dns: Some(resolver),
+        ..Default::default()
+    };
+    let record = resolve(SpecSource::from_manifest(&manifest), spec, Caller::Cli)
+        .unwrap()
+        .to_record("dns")
+        .unwrap();
+    assert_eq!(record.dns, Some(resolver));
+}
+
+#[test]
+fn network_contract_caller_list_keeps_private_block_without_exceptions() {
+    for mut manifest in [checkpoint_manifest(), pack_manifest()] {
+        let ranges = Some(vec!["192.168.1.0/24".to_string()]);
+        if let Some(checkpoint) = manifest.checkpoint.as_mut() {
+            checkpoint.network.as_mut().unwrap().block_private = ranges;
+        } else {
+            manifest.block_private = ranges;
+        }
+        for caller in [Caller::Cli, Caller::Api, Caller::Embedded] {
+            let spec = CreateSpec {
+                allowed_hosts: Some(vec!["=only.test".into()]),
+                ..Default::default()
+            };
+            let record = resolve(SpecSource::from_manifest(&manifest), spec, caller)
+                .unwrap()
+                .to_record("restricted")
+                .unwrap();
+            assert_eq!(record.block_private, Some(vec![]));
+            let requested = Some(vec!["10.1.0.0/16".to_string()]);
+            let spec = CreateSpec {
+                block_private: requested.clone(),
+                ..Default::default()
+            };
+            let record = resolve(SpecSource::from_manifest(&manifest), spec, caller)
+                .unwrap()
+                .to_record("explicit")
+                .unwrap();
+            assert_eq!(record.block_private, requested);
+            let spec = CreateSpec {
+                egress: Some(crate::data::network::EgressPolicy::hosts(["only.test"])),
+                ..Default::default()
+            };
+            let record = resolve(SpecSource::from_manifest(&manifest), spec, caller)
+                .unwrap()
+                .to_record("restricted")
+                .unwrap();
+            assert_eq!(record.block_private, Some(vec![]));
+        }
+    }
+}
+
+#[test]
 fn a_caller_allow_list_excludes_artifact_grants() {
     for mut manifest in [checkpoint_manifest(), pack_manifest()] {
         let rule = EgressRule {
@@ -714,7 +792,8 @@ fn a_caller_allow_list_excludes_artifact_grants() {
 
 #[test]
 fn a_checkpoint_policy_that_reaches_the_host_is_refused() {
-    let reaching: [fn(&mut CheckpointNetwork); 8] = [
+    let reaching: [fn(&mut CheckpointNetwork); 9] = [
+        |n| n.block_private = Some(vec!["127.0.0.0/8".into()]),
         |n| n.dns_filter_hosts = Some(vec!["=localhost".into()]),
         |n| n.dns_filter_hosts = Some(vec!["bad/entry".into()]),
         |n| n.allowed_cidrs = Some(vec!["0.0.0.0/32".into()]),
@@ -2393,7 +2472,7 @@ fn packed_private_network_restrictions_survive_import_and_cli_overrides() {
         .with_cli_overrides(None, None, None, extra_rules.clone());
     assert_eq!(packed.allowed_cidrs, manifest.allowed_cidrs);
     assert_eq!(packed.dns_filter_hosts, manifest.dns_filter_hosts);
-    assert_eq!(packed.block_private, manifest.block_private);
+    assert_eq!(packed.block_private, Some(vec![]));
     assert_eq!(packed.egress_rules.len(), 2);
     assert_eq!(
         packed.egress_rules[0].cidr.as_deref(),

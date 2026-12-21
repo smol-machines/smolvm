@@ -8287,11 +8287,6 @@ pub async fn set_machine_network(
             let mut next = record.clone();
             next.replace_egress(false, Vec::new(), Vec::new())
                 .map_err(bad)?;
-            if next.launch_network_plan().outbound {
-                return Err(ApiError::BadRequest(
-                    "remove network memberships and private network policy before blocking networking".into(),
-                ));
-            }
             next
         }
         MachineNetwork::Open => record
@@ -10235,6 +10230,37 @@ mod tests {
         let req = SetPortsRequest { ports: vec![] };
         let result = set_machine_ports(State(state), Path("nope".into()), Json(req)).await;
         assert!(matches!(result.unwrap_err(), ApiError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn network_contract_api_and_embedded_reject_conflicting_blocks_atomically() {
+        let (_dir, state) = setup_test_state();
+        for name in ["named", "private"] {
+            let mut record = VmRecord::new(name.into(), 1, 512, vec![], vec![], true);
+            if name == "named" {
+                record.network_name = Some("team".into());
+            } else {
+                record.block_private = Some(vec![]);
+            }
+            state.db().insert_vm(name, &record).unwrap();
+            let result = set_machine_network(
+                State(state.clone()),
+                Path(name.into()),
+                Json(MachineNetwork::Blocked),
+            )
+            .await;
+            assert!(matches!(result, Err(ApiError::BadRequest(_))));
+            assert!(crate::embedded::control::set_egress_policy(
+                state.db(),
+                name,
+                &Default::default()
+            )
+            .is_err());
+            let saved = state.db().get_vm(name).unwrap().unwrap();
+            assert!(saved.network);
+            assert_eq!(record.network_name, saved.network_name);
+            assert_eq!(record.block_private, saved.block_private);
+        }
     }
 
     #[tokio::test]
