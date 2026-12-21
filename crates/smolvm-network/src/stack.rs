@@ -1650,6 +1650,10 @@ fn classify_guest_frame(
             if let Ok(ipv4) = Ipv4Packet::new_checked(ethernet.payload()) {
                 if let Some(index) = crate::fabric::fabric_index(ipv4.dst_addr()) {
                     if index != own_index && index != 0 {
+                        let [a, b] = crate::fabric::FABRIC_OCTETS;
+                        if ipv4.src_addr().octets() != [a, b, own_index, 2] {
+                            return FrameAction::Drop;
+                        }
                         return FrameAction::Fabric { index };
                     }
                 }
@@ -1923,9 +1927,14 @@ mod tests {
     #[test]
     fn fabric_member_forwards_other_subnets_but_not_its_own() {
         let gw = IpAddr::V4(Ipv4Addr::new(100, 96, 3, 1));
-        // Another member's guest: forwarded to its subnet regardless of port.
+        let mut frame = tcp_syn_frame([100, 96, 5, 2], 443);
         assert_eq!(
-            classify_guest_frame(&tcp_syn_frame([100, 96, 5, 2], 443), &[gw], Some(3)),
+            classify_guest_frame(&frame, &[gw], Some(3)),
+            FrameAction::Drop
+        );
+        frame[26..30].copy_from_slice(&[100, 96, 3, 2]);
+        assert_eq!(
+            classify_guest_frame(&frame, &[gw], Some(3)),
             FrameAction::Fabric { index: 5 }
         );
         // Own subnet stays local (the gateway relay path).

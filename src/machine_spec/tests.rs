@@ -662,8 +662,62 @@ fn an_artifact_cannot_name_a_host_directory_as_its_image() {
 // host (loopback, link-local metadata, or every address) is refused, unless the
 // restore brings an egress policy of its own.
 #[test]
+fn network_membership_requires_an_explicit_choice() {
+    let mut manifest = checkpoint_manifest();
+    manifest
+        .checkpoint
+        .as_mut()
+        .unwrap()
+        .network
+        .as_mut()
+        .unwrap()
+        .network_name = Some("private".into());
+    assert!(resolve(
+        SpecSource::from_manifest(&manifest),
+        CreateSpec::default(),
+        Caller::Api
+    )
+    .is_err());
+}
+
+#[test]
+fn a_caller_allow_list_excludes_artifact_grants() {
+    for mut manifest in [checkpoint_manifest(), pack_manifest()] {
+        let rule = EgressRule {
+            transport: None,
+            cidr: Some("192.0.2.5/32".into()),
+            ports: None,
+            action: smolvm_protocol::RuleAction::Allow,
+        };
+        if let Some(checkpoint) = manifest.checkpoint.as_mut() {
+            let network = checkpoint.network.as_mut().unwrap();
+            network.allowed_cidrs = Some(vec!["192.0.2.2/32".into()]);
+            network.egress_rules = vec![rule];
+        } else {
+            manifest.egress_rules = vec![rule];
+        }
+        let spec = CreateSpec {
+            allowed_hosts: Some(vec!["=only.test".into()]),
+            ..Default::default()
+        };
+        let record = resolve(SpecSource::from_manifest(&manifest), spec, Caller::Api)
+            .unwrap()
+            .to_record("filtered")
+            .unwrap();
+        assert!(record.egress_rules.is_empty());
+        assert!(record.allowed_cidrs.is_none());
+    }
+    let mut pack = pack_manifest();
+    pack.allowed_cidrs = Some(vec!["127.0.0.0/8".into()]);
+    assert!(crate::pack_export::validated_manifest_egress(&pack).is_err());
+}
+
+#[test]
 fn a_checkpoint_policy_that_reaches_the_host_is_refused() {
-    let reaching: [fn(&mut CheckpointNetwork); 5] = [
+    let reaching: [fn(&mut CheckpointNetwork); 8] = [
+        |n| n.dns_filter_hosts = Some(vec!["=localhost".into()]),
+        |n| n.dns_filter_hosts = Some(vec!["bad/entry".into()]),
+        |n| n.allowed_cidrs = Some(vec!["0.0.0.0/32".into()]),
         |n| n.allowed_cidrs = Some(vec!["127.0.0.0/8".into()]),
         |n| n.allowed_cidrs = Some(vec!["0.0.0.0/0".into()]),
         |n| n.dns_filter_hosts = Some(vec!["localhost".into()]),
