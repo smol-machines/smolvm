@@ -568,6 +568,16 @@ fn mark_file_sparse(file: &std::fs::File) -> std::io::Result<()> {
 /// `std::fs::copy()` copies all bytes including zero regions. The sparse copy
 /// path skips holes, reducing copy time from ~400ms to ~5ms.
 pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
+    clone_or_copy_inner(src, dst, None)
+}
+
+/// Keep an already validated template open across both the native clone and
+/// its sparse fallback. The supplied path is only for diagnostics on Unix.
+pub(crate) fn clone_or_copy_pinned(src: &Path, file: &std::fs::File, dst: &Path) -> Result<()> {
+    clone_or_copy_inner(src, dst, Some(file))
+}
+
+fn clone_or_copy_inner(src: &Path, dst: &Path, pinned: Option<&std::fs::File>) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;
@@ -589,7 +599,13 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
         let staging_c = CString::new(staging.to_string_lossy().as_bytes())
             .map_err(|e| Error::storage("clonefile dst path", e.to_string()))?;
 
-        let ret = unsafe { libc::clonefile(src_c.as_ptr(), staging_c.as_ptr(), 0) };
+        let ret = if let Some(file) = pinned {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the file and terminated destination path live through the call.
+            unsafe { libc::fclonefileat(file.as_raw_fd(), libc::AT_FDCWD, staging_c.as_ptr(), 0) }
+        } else {
+            unsafe { libc::clonefile(src_c.as_ptr(), staging_c.as_ptr(), 0) }
+        };
         if ret == 0 {
             if let Err(error) = std::fs::rename(&staging, dst) {
                 let _ = std::fs::remove_file(&staging);
@@ -625,7 +641,10 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
             let _ = std::fs::remove_file(dst);
         }
         let reflink = (|| -> std::io::Result<()> {
-            let source = open_copy_source(src)?;
+            let source = match pinned {
+                Some(file) => file.try_clone()?,
+                None => open_copy_source(src)?,
+            };
             let destination = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -656,8 +675,13 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
     {
         // Do not retry an I/O failure as a dense copy: that can hide a damaged
         // source or turn a nearly empty VM disk into gigabytes of allocations.
-        let bytes =
-            sparse_copy(src, dst).map_err(|e| Error::storage("copy sparse file", e.to_string()))?;
+        let bytes = match pinned {
+            Some(file) => file
+                .try_clone()
+                .and_then(|file| sparse_copy_open(file, dst)),
+            None => sparse_copy(src, dst),
+        }
+        .map_err(|e| Error::storage("copy sparse file", e.to_string()))?;
         tracing::debug!(src = %src.display(), dst = %dst.display(), bytes_copied = bytes, "sparse copy succeeded");
         Ok(())
     }
@@ -667,7 +691,7 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
         // std::fs::copy materialises holes on NTFS, so a large-virtual sparse
         // template (e.g. a 10 GiB overlay with ~50 MB of real data) balloons to
         // its full logical size. Copy sparsely instead, mirroring the Linux path.
-        match sparse_copy_windows(src, dst) {
+        match sparse_copy_windows(src, dst, pinned) {
             Ok(bytes) => {
                 tracing::debug!(
                     src = %src.display(), dst = %dst.display(),
@@ -683,7 +707,22 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        std::fs::copy(src, dst).map_err(|e| Error::storage("copy file", e.to_string()))?;
+        if let Some(mut file) = pinned {
+            use std::io::Seek;
+            let mut copy = || -> std::io::Result<()> {
+                file.rewind()?;
+                match std::fs::remove_file(dst) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+                let mut target = std::fs::File::create_new(dst)?;
+                std::io::copy(&mut file, &mut target)?;
+                Ok(())
+            };
+            copy().map_err(|e| Error::storage("copy template", e.to_string()))?;
+        } else {
+            std::fs::copy(src, dst).map_err(|e| Error::storage("copy file", e.to_string()))?;
+        }
         Ok(())
     }
 }
@@ -695,7 +734,11 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
 /// `FSCTL_QUERY_ALLOCATED_RANGES` reports exactly the regions NTFS has backed, so
 /// a 20 GiB image holding a few MB copies a few MB.
 #[cfg(windows)]
-fn sparse_copy_windows(src: &Path, dst: &Path) -> std::io::Result<u64> {
+fn sparse_copy_windows(
+    src: &Path,
+    dst: &Path,
+    pinned: Option<&std::fs::File>,
+) -> std::io::Result<u64> {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -711,7 +754,10 @@ fn sparse_copy_windows(src: &Path, dst: &Path) -> std::io::Result<u64> {
         length: i64,
     }
 
-    let mut src_file = std::fs::File::open(src)?;
+    let mut src_file = match pinned {
+        Some(file) => file.try_clone()?,
+        None => std::fs::File::open(src)?,
+    };
     let src_len = src_file.metadata()?.len();
     if dst.exists() {
         std::fs::remove_file(dst)?;
@@ -818,9 +864,12 @@ fn open_copy_source(src: &Path) -> std::io::Result<std::fs::File> {
 /// Copy data extents without materializing holes, including across APFS volumes.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sparse_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
-    use std::os::unix::{fs::MetadataExt, io::AsRawFd};
+    sparse_copy_open(open_copy_source(src)?, dst)
+}
 
-    let mut source = open_copy_source(src)?;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sparse_copy_open(mut source: std::fs::File, dst: &Path) -> std::io::Result<u64> {
+    use std::os::unix::{fs::MetadataExt, io::AsRawFd};
     let metadata = source.metadata()?;
     if !metadata.is_file() || metadata.len() > i64::MAX as u64 {
         return Err(std::io::Error::new(

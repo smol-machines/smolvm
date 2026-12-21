@@ -7931,6 +7931,7 @@ async fn fetch_cache_base(
                 "cache base sha256 is {actual}, expected {expected}"
             )));
         }
+        crate::data::disk::validate_cache_base(&partial.0).map_err(ApiError::BadRequest)?;
         match std::fs::hard_link(&partial.0, &target) {
             // Verified as it arrived, so a checkpoint of a machine on it need
             // not hash it again.
@@ -8014,6 +8015,7 @@ impl StagedBase {
     /// base that appeared meanwhile, and record its digest. Returns its size.
     fn install(self, dir: &std::path::Path, base: &str, digest: &str) -> Result<u64, ApiError> {
         let target = dir.join(base);
+        crate::data::disk::validate_cache_base(&self.0).map_err(ApiError::BadRequest)?;
         std::fs::hard_link(&self.0, &target).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 ApiError::Conflict(format!(
@@ -9716,6 +9718,21 @@ mod tests {
         drop(StagedBase(partial.clone()));
         assert!(!partial.exists());
         assert!(!dir.path().join("b-v1.qcow2").exists());
+    }
+
+    #[test]
+    fn a_staged_base_is_validated_before_its_name_is_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join(".pending");
+        let mut header = [0u8; 80];
+        header[..4].copy_from_slice(b"QFI\xfb");
+        header[4..8].copy_from_slice(&3u32.to_be_bytes());
+        header[8..16].copy_from_slice(&80u64.to_be_bytes());
+        std::fs::write(&partial, header).unwrap();
+        let result = StagedBase(partial.clone()).install(dir.path(), "base", "digest");
+        assert!(matches!(result, Err(ApiError::BadRequest(_))));
+        assert!(!dir.path().join("base").exists());
+        assert!(!partial.exists());
     }
 
     #[test]
