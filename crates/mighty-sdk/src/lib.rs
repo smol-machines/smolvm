@@ -61,7 +61,8 @@ fn admit(counter: &'static AtomicUsize, most: usize) -> io::Result<InFlight> {
 
 /// Whether `error` is the refusal [`in_flight`] gives when the daemon is behind.
 pub fn is_behind(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::WouldBlock && error.to_string().contains("volume daemon is behind")
+    error.kind() == io::ErrorKind::WouldBlock
+        && error.to_string().contains("volume daemon is behind")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
