@@ -44,7 +44,7 @@ pub enum RequestKind {
 #[derive(Debug, Default)]
 pub struct InFlight {
     next_id: AtomicU64,
-    live: parking_lot::Mutex<BTreeMap<u64, (Instant, RequestKind)>>,
+    live: parking_lot::Mutex<BTreeMap<u64, (Instant, RequestKind, Option<String>)>>,
 }
 
 /// Keeps one request counted until it is dropped.
@@ -79,13 +79,26 @@ pub struct InFlightSnapshot {
     /// restart kills them), so they count in `in_flight` and `execs` too,
     /// though no request may be open for them.
     pub exec_sessions: usize,
+    /// The machines a command is running in, each named once, in order. A roll
+    /// cannot tell from a count whose commands a restart would end: one host
+    /// serves many accounts, and its operator's own steady commands kept every
+    /// count above zero, so a roll either waited for ever or restarted over
+    /// whatever was running (five commands of unknown owners, 2026-12-21). With
+    /// the names it can wait for the ones that are not its own.
+    pub exec_machines: Vec<String>,
 }
 
 impl InFlight {
     /// Count a request from now until the returned guard is dropped.
     pub fn begin(self: &Arc<Self>, kind: RequestKind) -> InFlightGuard {
+        self.begin_in(kind, None)
+    }
+
+    /// Count a request from now until the returned guard is dropped, naming
+    /// the machine it runs a command in.
+    pub fn begin_in(self: &Arc<Self>, kind: RequestKind, machine: Option<String>) -> InFlightGuard {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.live.lock().insert(id, (Instant::now(), kind));
+        self.live.lock().insert(id, (Instant::now(), kind, machine));
         InFlightGuard {
             tracker: Arc::clone(self),
             id,
@@ -102,15 +115,19 @@ impl InFlight {
             open_streams: 0,
             oldest_ms: 0,
             exec_sessions: 0,
+            exec_machines: Vec::new(),
         };
         let mut oldest: Option<Instant> = None;
-        for (started, kind) in live.values() {
+        for (started, kind, machine) in live.values() {
             match kind {
                 RequestKind::OpenStream => {
                     snapshot.open_streams += 1;
                     continue;
                 }
-                RequestKind::Exec => snapshot.execs += 1,
+                RequestKind::Exec => {
+                    snapshot.execs += 1;
+                    snapshot.exec_machines.extend(machine.clone());
+                }
                 RequestKind::Request => {}
             }
             snapshot.in_flight += 1;
@@ -121,8 +138,17 @@ impl InFlight {
         if let Some(started) = oldest {
             snapshot.oldest_ms = now.saturating_duration_since(started).as_millis() as u64;
         }
+        snapshot.exec_machines.sort();
+        snapshot.exec_machines.dedup();
         snapshot
     }
+}
+
+/// The machine a command request runs in: the name in its path.
+pub fn exec_machine(uri: &Uri) -> Option<String> {
+    let rest = uri.path().strip_prefix("/api/v1/machines/")?;
+    let (name, _) = rest.split_once('/')?;
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// The tracker for this process's main API router.
@@ -161,7 +187,11 @@ fn query_flag(query: Option<&str>, name: &str) -> bool {
 
 /// Middleware that counts each request until its response body has been sent.
 pub async fn track(State(tracker): State<Arc<InFlight>>, request: Request, next: Next) -> Response {
-    let guard = tracker.begin(classify(request.uri(), request.headers()));
+    let kind = classify(request.uri(), request.headers());
+    let machine = (kind == RequestKind::Exec)
+        .then(|| exec_machine(request.uri()))
+        .flatten();
+    let guard = tracker.begin_in(kind, machine);
     let response = next.run(request).await;
     response.map(|body| {
         Body::new(GuardedBody {
@@ -208,6 +238,14 @@ impl InFlightSnapshot {
         }
         self
     }
+
+    /// Name the machines running exec sessions run in.
+    pub fn with_exec_session_machines(mut self, machines: Vec<String>) -> Self {
+        self.exec_machines.extend(machines);
+        self.exec_machines.sort();
+        self.exec_machines.dedup();
+        self
+    }
 }
 
 /// `GET /inflight` on the loopback door: what a restart now would cut off.
@@ -217,7 +255,8 @@ pub async fn inflight_status(
     Json(
         global()
             .snapshot()
-            .with_exec_sessions(&state.exec_sessions().running_ages_ms()),
+            .with_exec_sessions(&state.exec_sessions().running_ages_ms())
+            .with_exec_session_machines(state.exec_sessions().running_machines()),
     )
 }
 
@@ -280,6 +319,49 @@ mod tests {
         assert_eq!(s.oldest_ms, 90_000);
     }
 
+    /// A roll reads whose commands a restart would end: each machine with a
+    /// command running is named once, a request's and a session's alike.
+    #[test]
+    fn the_machines_a_command_runs_in_are_named_once_each() {
+        let tracker = Arc::new(InFlight::default());
+        let uri = |path: &str| path.parse::<Uri>().unwrap();
+        assert_eq!(
+            exec_machine(&uri("/api/v1/machines/machine-b/exec")).as_deref(),
+            Some("machine-b")
+        );
+        assert_eq!(
+            exec_machine(&uri("/api/v1/machines/machine-b/exec/stream?x=1")).as_deref(),
+            Some("machine-b")
+        );
+        assert_eq!(exec_machine(&uri("/api/v1/machines")), None);
+        assert_eq!(exec_machine(&uri("/health")), None);
+        let _b1 = tracker.begin_in(RequestKind::Exec, Some("machine-b".into()));
+        let _b2 = tracker.begin_in(RequestKind::Exec, Some("machine-b".into()));
+        let _a = tracker.begin_in(RequestKind::Exec, Some("machine-a".into()));
+        // Not a command: its machine is not one a restart would cut a command in.
+        let _start = tracker.begin_in(RequestKind::Request, Some("machine-z".into()));
+        let s = tracker.snapshot();
+        assert_eq!(s.execs, 3);
+        assert_eq!(
+            s.exec_machines,
+            vec!["machine-a".to_string(), "machine-b".to_string()]
+        );
+        let s = s.with_exec_session_machines(vec!["machine-c".into(), "machine-a".into()]);
+        assert_eq!(
+            s.exec_machines,
+            vec![
+                "machine-a".to_string(),
+                "machine-b".to_string(),
+                "machine-c".to_string()
+            ]
+        );
+        drop(_a);
+        assert_eq!(
+            tracker.snapshot().exec_machines,
+            vec!["machine-b".to_string()]
+        );
+    }
+
     #[test]
     fn snapshot_counts_kinds_and_ages_the_oldest() {
         let tracker = Arc::new(InFlight::default());
@@ -291,6 +373,7 @@ mod tests {
                 open_streams: 0,
                 oldest_ms: 0,
                 exec_sessions: 0,
+                exec_machines: Vec::new(),
             }
         );
         let stream = tracker.begin(RequestKind::OpenStream);

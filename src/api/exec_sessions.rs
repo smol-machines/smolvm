@@ -1000,6 +1000,17 @@ impl ExecSessions {
             .collect()
     }
 
+    /// The machine of each session whose command runs (or is starting).
+    pub fn running_machines(&self) -> Vec<String> {
+        self.inner
+            .sessions
+            .lock()
+            .values()
+            .filter(|s| s.state() != SessionState::Exited)
+            .map(|s| s.machine.clone())
+            .collect()
+    }
+
     /// Counts by state, for metrics: (running, exited).
     pub fn counts(&self) -> (usize, usize) {
         let sessions = self.inner.sessions.lock();
