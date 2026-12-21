@@ -324,6 +324,38 @@ pub async fn fetch_image_archive_with_download_notice(
     oci_platform: Option<&str>,
     on_download: fn(),
 ) -> Result<FetchedImage> {
+    fetch_archive(reference, auth, oci_platform, on_download, false).await
+}
+
+#[cfg(unix)]
+pub(crate) async fn fetch_engine_archive(reference: &str, auth: &PullAuth) -> Result<FetchedImage> {
+    fetch_archive(reference, auth, None, || {}, true).await
+}
+
+pub(crate) fn verify_image_layers(
+    config: &serde_json::Value,
+    layers: &[std::path::PathBuf],
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid image layer DiffIDs");
+    let ids = config["rootfs"]["diff_ids"]
+        .as_array()
+        .filter(|ids| ids.len() == layers.len())
+        .ok_or_else(invalid)?;
+    for (file, id) in layers.iter().zip(ids) {
+        let input = std::io::BufReader::new(std::fs::File::open(file)?);
+        smolvm_oci_layer::verify_layer(input, id.as_str().ok_or_else(invalid)?, None)?;
+    }
+    Ok(())
+}
+
+async fn fetch_archive(
+    reference: &str,
+    auth: &PullAuth,
+    oci_platform: Option<&str>,
+    on_download: fn(),
+    verify: bool,
+) -> Result<FetchedImage> {
     let (client, repo, manifest_bytes) = resolve_manifest(reference, auth, oci_platform)
         .await
         .map_err(|error| match &error {
@@ -348,6 +380,13 @@ pub async fn fetch_image_archive_with_download_notice(
         &repo,
         &digest,
     );
+    // Engine image IDs identify the config. Older staged archives did
+    // not prove that their layers match it.
+    let key = if verify {
+        hex::encode(Sha256::digest(format!("diffids-v1:{key}")))
+    } else {
+        key
+    };
     if let Some(local) = crate::data::image_source::fetched_archive(&key) {
         return Ok(FetchedImage { local, digest });
     }
@@ -391,6 +430,18 @@ pub async fn fetch_image_archive_with_download_notice(
     let fetch_started = std::time::SystemTime::now();
     let local = tokio::task::spawn_blocking(move || -> Result<String> {
         let archive = dir.join("image.tar");
+        if verify {
+            let bytes = std::fs::read(dir.join(blob_file(&config)))
+                .map_err(|e| Error::agent("read image config", e.to_string()))?;
+            let json = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::agent("parse image config", e.to_string()))?;
+            let paths = layers
+                .iter()
+                .map(|blob| dir.join(blob_file(blob)))
+                .collect::<Vec<_>>();
+            verify_image_layers(&json, &paths)
+                .map_err(|e| Error::agent("verify image layers", e.to_string()))?;
+        }
         write_save_archive(&dir, &archive, &config, &layers)?;
         match crate::data::image_source::resolve(crate::data::image_source::ImageSource::Archive(
             crate::data::image_source::ArchiveInput::File(archive),
@@ -734,6 +785,21 @@ fn declared_total(manifest: &OciManifest) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_config_binds_layer_order_and_count() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir().unwrap();
+        let files = [root.path().join("a"), root.path().join("b")];
+        for (file, bytes) in files.iter().zip(["one", "two"]) {
+            std::fs::write(file, bytes).unwrap();
+        }
+        let ids = ["one", "two"].map(|v| format!("sha256:{:x}", Sha256::digest(v)));
+        let config = serde_json::json!({"rootfs":{"diff_ids":ids}});
+        super::verify_image_layers(&config, &files).unwrap();
+        assert!(super::verify_image_layers(&config, &files[..1]).is_err());
+        std::fs::write(&files[0], "two").unwrap();
+        assert!(super::verify_image_layers(&config, &files).is_err());
+    }
     /// An archive already cached keeps its time when another fetch resolves
     /// to it; only one staged now is given the canonical time.
     #[test]

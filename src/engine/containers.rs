@@ -111,6 +111,8 @@ pub(crate) struct MountRecord {
     /// For a bind of one file: its name below the shared directory.
     #[serde(default)]
     pub subpath: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_file: bool,
     /// Bind or volume mode string, as given (`ro`, `z`, ...).
     #[serde(default)]
     pub mode: String,
@@ -632,7 +634,8 @@ pub(crate) async fn create(
     } else {
         None
     };
-    let (mounts, shares, sockets) = resolve_mounts(engine, &req, &image, &id)?;
+    let mut file_shares = FileShares::default();
+    let (mounts, shares, sockets) = resolve_mounts(engine, &req, &image, &id, &mut file_shares)?;
     if guest && !sockets.is_empty() {
         return Err(ApiError::bad_request(
             "a container that shares another container's network cannot mount a Unix socket",
@@ -774,6 +777,10 @@ pub(crate) async fn create(
     .map_err(|e| ApiError::internal(format!("create machine for container: {e}")))?;
 
     engine.store.save_container(&record)?;
+    for share in file_shares.dirs.drain(..) {
+        // Container removal owns cleanup after the record is durable.
+        let _ = share.keep();
+    }
     let container = Container::from_record(record);
     engine
         .containers
@@ -921,6 +928,7 @@ fn resolve_mounts(
     req: &CreateRequest,
     image: &ImageRecord,
     id: &str,
+    file_shares: &mut FileShares,
 ) -> ApiResult<(
     Vec<MountRecord>,
     Vec<crate::data::storage::HostMount>,
@@ -1137,11 +1145,8 @@ fn resolve_mounts(
             ..default_mount()
         });
     }
-    let _ = id;
-
-    // Turn binds and volumes into machine shares. A bind of a host socket
-    // becomes a socket bridge (the Docker socket included); a bind of one
-    // file shares its directory and binds the file from it.
+    // Socket binds use the socket bridge. Each regular file gets a private
+    // export containing just its inode, including for shared guests.
     let engine_socket = engine.config.socket.clone();
     let mut shares: Vec<crate::data::storage::HostMount> = Vec::new();
     let mut sockets = Vec::new();
@@ -1168,14 +1173,14 @@ fn resolve_mounts(
         } else if host_path.is_dir() {
             (host_path, None)
         } else {
-            let parent = host_path
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("/"));
-            let file = host_path
-                .file_name()
-                .map(|f| f.to_string_lossy().into_owned());
-            (parent, file)
+            let share = file_shares.prepare(&engine.store.container_dir(id), &host_path)
+                .map_err(|e| ApiError::bad_request(format!(
+                    "cannot bind {} in isolation: {e}. File binds require a regular file on the engine filesystem.",
+                    host_path.display()
+                )))?;
+            let dir = share.path().to_path_buf();
+            m.isolated_file = true;
+            (dir, Some("file".to_owned()))
         };
         let dir = dir.canonicalize().unwrap_or(dir);
         let target = if subpath.is_none() {
@@ -1208,6 +1213,53 @@ fn resolve_mounts(
     Ok((mounts, shares, sockets))
 }
 
+#[derive(Default)]
+struct FileShares {
+    container: Option<PathBuf>,
+    dirs: Vec<tempfile::TempDir>,
+}
+
+impl Drop for FileShares {
+    fn drop(&mut self) {
+        self.dirs.clear();
+        if let Some(path) = &self.container {
+            // Transfer preflight treats an empty record as a damaged container.
+            // Only remove the directory we created, and only while empty.
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+}
+
+impl FileShares {
+    fn prepare(
+        &mut self,
+        container: &std::path::Path,
+        path: &std::path::Path,
+    ) -> std::io::Result<&tempfile::TempDir> {
+        use std::os::unix::fs::MetadataExt;
+        let source = path.canonicalize()?;
+        let before = source.symlink_metadata()?;
+        if !before.is_file() {
+            return Err(std::io::Error::other("expected a regular file"));
+        }
+        if self.container.is_none() {
+            std::fs::create_dir(container)?;
+            self.container = Some(container.to_owned());
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("bind-")
+            .tempdir_in(container)?;
+        let target = dir.path().join("file");
+        std::fs::hard_link(source, &target)?;
+        let after = target.symlink_metadata()?;
+        if !after.is_file() || (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return Err(std::io::Error::other("file changed while preparing bind"));
+        }
+        self.dirs.push(dir);
+        Ok(self.dirs.last().unwrap())
+    }
+}
+
 /// A mount destination without a trailing slash, so `/data/` and `/data`
 /// are the same path.
 fn normalize_destination(dest: &str) -> String {
@@ -1227,6 +1279,7 @@ fn default_mount() -> MountRecord {
         read_only: false,
         share: None,
         subpath: None,
+        isolated_file: false,
         mode: String::new(),
         options: Vec::new(),
         copy_up: false,
@@ -1429,6 +1482,15 @@ async fn start_locked(engine: &Arc<Engine>, c: &Arc<Container>) -> ApiResult<boo
     // A machine still shutting down after the last exit must finish first.
     let _vm = c.vm.clone().lock_owned().await;
     let record = c.record();
+    if record
+        .mounts
+        .iter()
+        .any(|mount| mount.kind == "bind" && mount.subpath.is_some() && !mount.isolated_file)
+    {
+        return Err(ApiError::conflict(
+            "recreate this container to isolate its single-file bind mounts",
+        ));
+    }
     if exit_cleanup::pending(&record) {
         return Err(ApiError::conflict(
             "container exit cleanup requires recovery",
@@ -3386,6 +3448,26 @@ pub(crate) fn matches(engine: &Engine, c: &Container, filters: &Filters) -> bool
 mod tests {
     use super::*;
 
+    #[test]
+    fn file_bind_shares_one_live_inode_and_cleans_up_on_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("config");
+        std::fs::write(&file, b"initial").unwrap();
+        std::fs::write(temp.path().join("sibling"), b"other").unwrap();
+        let mut shares = FileShares::default();
+        let dir = shares
+            .prepare(&temp.path().join("container"), &file)
+            .unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        std::fs::write(dir.path().join("file"), b"updated").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"updated");
+        let share = dir.path().to_owned();
+        drop(shares);
+        assert!(!share.exists());
+        assert!(!temp.path().join("container").exists());
+        assert!(file.is_file());
+    }
+
     #[tokio::test]
     async fn orphaned_shared_container_remains_removable_without_an_active_transfer() {
         let root = tempfile::tempdir().unwrap();
@@ -3594,6 +3676,7 @@ mod tests {
                     read_only: true,
                     share: None,
                     subpath: None,
+                    isolated_file: false,
                     mode: "ro".into(),
                     options: vec![],
                     copy_up: false,
