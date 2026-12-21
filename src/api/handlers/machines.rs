@@ -5248,6 +5248,26 @@ fn coalescable_branch(req: &ForkRequest) -> bool {
     !req.hold
 }
 
+/// How long the first request of an announced batch waits for the others.
+const SIBLING_GATHER_LIMIT: Duration = Duration::from_millis(250);
+
+/// Wait, up to [`SIBLING_GATHER_LIMIT`], until every request the next batch
+/// for `golden` was announced with is queued (`ForkRequest::siblings`).
+///
+/// A caller that sends a batch as separate requests sends them within
+/// milliseconds of each other, and the first to arrive takes the source at
+/// once: without this it was served alone, with a checkpoint of its own, while
+/// the rest waited for it and then took a second one. A batch of 40 measured
+/// on 2026-12-21 was served as 1, 31, 5 and 3, and the first child alone cost
+/// the other 39 about a second. A request that announces nothing waits for
+/// nothing, and a sibling that never comes costs the limit once.
+async fn gather_announced_siblings(state: &Arc<ApiState>, golden: &str) {
+    let deadline = tokio::time::Instant::now() + SIBLING_GATHER_LIMIT;
+    while !state.branch_batch_gathered(golden) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 /// Take the source as a single branch does, then serve every compatible
 /// request queued for it, including those queued while it was busy (#1453).
 /// The source stays locked through preparation, boot and any rollback, as for
@@ -5258,6 +5278,7 @@ async fn serve_queued_branches(state: Arc<ApiState>, golden: String) {
     let _golden_guard = golden_lifecycle.lock().await;
     let source_lock = acquire_fork_source_lock(golden.clone()).await;
     loop {
+        gather_announced_siblings(&state, &golden).await;
         let batch = state.take_branch_batch(&golden);
         if batch.is_empty() {
             return;
