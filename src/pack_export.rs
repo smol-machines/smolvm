@@ -350,25 +350,35 @@ pub struct ValidatedManifestEgress {
 }
 
 impl ValidatedManifestEgress {
+    /// Preserve deny rules and the private-range block when the caller
+    /// sets policy. Only the caller can grant exceptions in that case.
+    pub(crate) fn remove_inherited_grants(&mut self) {
+        if let Some(ranges) = &mut self.block_private {
+            ranges.clear();
+        }
+        self.egress_rules
+            .retain(|rule| rule.action == smolvm_protocol::RuleAction::Deny);
+    }
+
     /// Layer CLI policy over an artifact: replace an explicit allow list as a
     /// unit, retain inherited restrictions, and put new denies before allows.
     pub fn with_cli_overrides(
-        self,
+        mut self,
         allowed_cidrs: Option<Vec<String>>,
         dns_filter_hosts: Option<Vec<String>>,
         block_private: Option<Vec<String>>,
         rules: Vec<smolvm_protocol::EgressRule>,
     ) -> Self {
         let replaces_allow_list = allowed_cidrs.is_some() || dns_filter_hosts.is_some();
+        if replaces_allow_list || block_private.is_some() || !rules.is_empty() {
+            self.remove_inherited_grants();
+        }
         let mut egress_rules: Vec<_> = rules
             .iter()
             .filter(|rule| rule.action == smolvm_protocol::RuleAction::Deny)
             .cloned()
             .collect();
-        egress_rules.extend(self.egress_rules.into_iter().filter(|r| {
-            !(replaces_allow_list || block_private.is_some())
-                || r.action == smolvm_protocol::RuleAction::Deny
-        }));
+        egress_rules.extend(self.egress_rules);
         egress_rules.extend(
             rules
                 .into_iter()

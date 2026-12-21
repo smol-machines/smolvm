@@ -1039,6 +1039,12 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
         .is_some_and(|policy| !policy.is_empty());
     let credentials = credentials.filter(|policy| !policy.is_empty());
     let guest_subnet_requested = guest_subnet.is_some();
+    // The bundled SDK supplies a complete policy separately from CLI flags.
+    let replaces_policy = allowed_cidrs.is_some()
+        || allowed_hosts.is_some()
+        || block_private.is_some()
+        || !egress_rules.is_empty();
+    let overrides_grants = egress.is_some() || replaces_policy;
     let explicit_command = entrypoint.is_some() || cmd.is_some();
     // Any option that only makes sense with a network turns it on.
     let implied_net = has_credentials
@@ -1162,10 +1168,9 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 refuse_artifact_local_dir(pack.image.as_deref())?;
             }
             let mut packed_egress = crate::pack_export::validated_manifest_egress(manifest)?;
-            if allowed_cidrs.is_some() || allowed_hosts.is_some() || block_private.is_some() {
-                packed_egress
-                    .egress_rules
-                    .retain(|r| r.action == smolvm_protocol::RuleAction::Deny);
+            // CLI flags are merged by with_cli_overrides below.
+            if egress.is_some() || (caller != Caller::Cli && replaces_policy) {
+                packed_egress.remove_inherited_grants();
             }
             let packed_egress = if caller == Caller::Cli {
                 packed_egress.with_cli_overrides(
@@ -1375,10 +1380,6 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             let ssh_agent = same_flag("SSH agent forwarding", ssh_agent, false)?;
 
             // Network. An egress policy asks for networking too.
-            let replaces_policy = allowed_cidrs.is_some()
-                || allowed_hosts.is_some()
-                || block_private.is_some()
-                || !egress_rules.is_empty();
             let net = same_flag("networking", net || replaces_policy, captured_net.enabled)?;
             let network_backend = same(
                 "the network backend",
@@ -1392,6 +1393,12 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 .map(str::parse::<std::net::Ipv4Addr>)
                 .transpose()
                 .map_err(|error| Error::config("restore checkpoint DNS", error.to_string()))?;
+            if captured_dns.is_some() && dns.is_none() {
+                return Err(fixed(
+                    "the DNS resolver",
+                    "using a checkpoint DNS resolver requires an explicit matching resolver",
+                ));
+            }
             let dns = same("the DNS resolver", NETWORK, dns.map(Some), captured_dns)?;
             let dns_options = same_list(
                 "DNS options",
@@ -1465,7 +1472,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                     .transpose()?;
                 (captured_net.allowed_cidrs.clone(), hosts)
             };
-            if !replaces_policy {
+            if !overrides_grants {
                 if let Some(rule) = captured_net.egress_rules.iter().find(|rule| {
                     rule.action == smolvm_protocol::RuleAction::Allow
                         && reaches_the_host(rule.cidr.as_deref())
@@ -1474,14 +1481,30 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                         rule.cidr.as_deref().unwrap_or("every address"),
                     ));
                 }
+                if let Some(cidr) = captured_net
+                    .block_private
+                    .iter()
+                    .flatten()
+                    .find(|cidr| reaches_the_host(Some(cidr)))
+                {
+                    return Err(captured_reach(cidr));
+                }
             }
-            let block_private = block_private.or_else(|| captured_net.block_private.clone());
+            let block_private = block_private.or_else(|| {
+                captured_net.block_private.as_ref().map(|ranges| {
+                    if overrides_grants {
+                        Vec::new()
+                    } else {
+                        ranges.clone()
+                    }
+                })
+            });
             let egress_rules = if egress_rules.is_empty() {
                 captured_net
                     .egress_rules
                     .iter()
                     .filter(|rule| {
-                        !replaces_policy || rule.action != smolvm_protocol::RuleAction::Allow
+                        !overrides_grants || rule.action != smolvm_protocol::RuleAction::Allow
                     })
                     .cloned()
                     .collect()
