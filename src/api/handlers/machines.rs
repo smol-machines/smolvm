@@ -8380,9 +8380,8 @@ pub async fn set_machine_env(
     Ok(Json(machine_info(&name, &updated).await?))
 }
 
-/// Replace a stopped machine's extra CA roots, as `machine update
-/// --extra-ca-roots` does: they are added to its guest CA bundle and trusted by
-/// its credential interceptor from its next start. `null` removes them. A
+/// Replace a stopped machine's guest CA roots. Only the local operator can
+/// add trust roots to the credential interceptor. `null` removes the guest roots. A
 /// paused machine resumes with the trust it was paused with, so it is refused.
 #[utoipa::path(
     put,
@@ -8429,7 +8428,10 @@ pub async fn set_machine_extra_ca_roots(
         }
     }
     let updated = state
-        .update_vm(&name, move |r| r.extra_ca_roots = roots)
+        .update_vm(&name, move |r| {
+            r.extra_ca_roots = roots;
+            r.operator_ca_roots = false;
+        })
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("machine '{}' disappeared during update", name))
@@ -10489,10 +10491,15 @@ mod tests {
         let key = rcgen::KeyPair::generate().unwrap();
         let pem = params.self_signed(&key).unwrap().pem();
 
+        state
+            .db()
+            .update_vm("roots-vm", |r| r.operator_ca_roots = true)
+            .unwrap();
         let _ = set(serde_json::json!({ "extraCaRoots": pem }))
             .await
             .unwrap();
         let saved = state.db().get_vm("roots-vm").unwrap().unwrap();
+        assert!(!saved.operator_ca_roots);
         assert_eq!(
             saved.extra_ca_roots,
             Some(smolvm_credentials::validate_extra_roots(&pem).unwrap())

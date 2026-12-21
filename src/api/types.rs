@@ -1354,9 +1354,9 @@ pub struct CreateMachineRequest {
     /// Extra CA roots the machine trusts beside the public ones, as PEM
     /// certificates (the content, never a path on the server; at most 2 MiB).
     /// They are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,
-    /// which `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and
-    /// trusted by the machine's credential interceptor for upstream
-    /// connections. Anything but certificates, such as a private key, is
+    /// which `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name).
+    /// They do not extend the credential interceptor's upstream trust.
+    /// Anything but certificates, such as a private key, is
     /// refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_ca_roots: Option<String>,

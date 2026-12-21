@@ -1793,6 +1793,7 @@ impl ResolvedSpec {
         record.set_port_mappings(&self.ports);
         record.credential_policy = self.credentials.clone();
         record.extra_ca_roots = self.extra_ca_roots.clone();
+        record.operator_ca_roots = self.caller == Caller::Cli && self.extra_ca_roots.is_some();
         record
     }
 
@@ -1982,6 +1983,7 @@ impl ResolvedSpec {
             auto_ports,
             dns_filter_hosts: allowed_hosts,
             credential_policy: credentials,
+            operator_ca_roots: self.caller == Caller::Cli && extra_ca_roots.is_some(),
             extra_ca_roots,
             extra_ca_roots_mount: restored.extra_ca_roots_mount,
             external_interceptor_required: restored.external_interceptor_required
