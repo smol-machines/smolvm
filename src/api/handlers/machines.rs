@@ -9704,31 +9704,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_launch_error_keeps_others_internal() {
-        // An unrelated AddrInUse (no virtio context) must NOT be treated as a
-        // published-port conflict — reallocating a port wouldn't help.
-        assert!(matches!(
-            classify_launch_error("bind vsock: Address already in use".to_string()),
-            ApiError::Internal(_)
-        ));
-        // A generic boot failure stays a 500.
-        assert!(matches!(
-            classify_launch_error("failed to start machine: kernel panic".to_string()),
-            ApiError::Internal(_)
-        ));
-    }
-
-    #[test]
-    fn a_staged_base_that_is_never_installed_leaves_nothing_behind() {
-        let dir = tempfile::tempdir().unwrap();
-        let partial = dir.path().join(".b-v1.qcow2.1.2.partial");
-        std::fs::write(&partial, b"base").unwrap();
-        drop(StagedBase(partial.clone()));
-        assert!(!partial.exists());
-        assert!(!dir.path().join("b-v1.qcow2").exists());
-    }
-
-    #[test]
     fn blocked_create_overrides_a_networked_pack() {
         let req: CreateMachineRequest = serde_json::from_value(serde_json::json!({
             "name": "blocked", "network": {"mode": "blocked"}
@@ -9752,6 +9727,31 @@ mod tests {
         .to_record("blocked")
         .unwrap();
         assert!(!record.outbound_without_credentials());
+    }
+
+    #[test]
+    fn classify_launch_error_keeps_others_internal() {
+        // An unrelated AddrInUse (no virtio context) must NOT be treated as a
+        // published-port conflict — reallocating a port wouldn't help.
+        assert!(matches!(
+            classify_launch_error("bind vsock: Address already in use".to_string()),
+            ApiError::Internal(_)
+        ));
+        // A generic boot failure stays a 500.
+        assert!(matches!(
+            classify_launch_error("failed to start machine: kernel panic".to_string()),
+            ApiError::Internal(_)
+        ));
+    }
+
+    #[test]
+    fn a_staged_base_that_is_never_installed_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join(".b-v1.qcow2.1.2.partial");
+        std::fs::write(&partial, b"base").unwrap();
+        drop(StagedBase(partial.clone()));
+        assert!(!partial.exists());
+        assert!(!dir.path().join("b-v1.qcow2").exists());
     }
 
     #[test]
