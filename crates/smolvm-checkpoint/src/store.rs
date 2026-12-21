@@ -1051,13 +1051,14 @@ pub fn record_lineage(store: &Path, record: &LineageRecord) -> io::Result<()> {
     let dir = store.join(LINEAGE_DIR);
     fs::create_dir_all(&dir)?;
     let final_path = dir.join(format!("{}.json", record.id));
-    let temp = dir.join(format!(".{}.json.tmp", record.id));
-    {
-        let mut file = File::create(&temp)?;
-        file.write_all(&serde_json::to_vec(record)?)?;
-        file.sync_all()?;
-    }
-    fs::rename(&temp, &final_path)?;
+    // Overlapping imports of one base may publish the same id. Each needs
+    // its own inode so another writer cannot rename a file still being written.
+    let mut temp = tempfile::Builder::new()
+        .prefix(".lineage-")
+        .tempfile_in(&dir)?;
+    temp.write_all(&serde_json::to_vec(record)?)?;
+    temp.as_file().sync_all()?;
+    temp.persist(&final_path).map_err(|error| error.error)?;
     File::open(&dir)?.sync_all()?;
     Ok(())
 }
@@ -3887,6 +3888,40 @@ fn copy_range(
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
+    #[test]
+    fn concurrent_imports_publish_complete_lineage_records() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path();
+        let record = super::LineageRecord {
+            id: "a".repeat(32),
+            parent: None,
+            machine: "base".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            path: store.join("base.checkpoint").display().to_string(),
+        };
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..8 {
+                        super::record_lineage(store, &record).unwrap();
+                        assert_eq!(
+                            super::find_lineage(store, &record.id).unwrap().as_ref(),
+                            Some(&record)
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            std::fs::read_dir(store.join(super::LINEAGE_DIR))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn exact_cache_reuses_alternating_checkpoints_and_bounds_retention() {
         let root = tempfile::tempdir().unwrap();
