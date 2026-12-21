@@ -844,6 +844,13 @@ fn pump_loop(
         open_fifo_writer(&stdio.stderr)
     };
     let mut stdin = open_fifo_stdin(&stdio.stdin);
+    // The agent pipes a non-tty process's stdin; with no fifo to forward from,
+    // close it at once, as runc hands such a process /dev/null.
+    if stdin.is_none() && !stdio.terminal {
+        client
+            .send_raw(&AgentRequest::Stdin { data: Vec::new() })
+            .map_err(|e| format!("send stdin EOF: {e}"))?;
+    }
 
     // Poll-cadence read timeout for the frame loop; the guard restores the
     // default on drop (moot — the connection is dropped with the pump).
@@ -2292,6 +2299,11 @@ mod stdin_pump_tests {
                 input.len()
             );
         }
+    }
+
+    #[test]
+    fn a_process_without_stdin_reads_eof_at_once() {
+        assert_eq!(input_seen_by_agent(None), Some(Vec::new()));
     }
 }
 
