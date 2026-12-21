@@ -169,6 +169,7 @@ async fn fetch_parts(
     let file = Arc::new(file);
     let started = std::time::Instant::now();
     let landed = Arc::new(Landed::new(total.div_ceil(plan.part_bytes)));
+    let _guard = DownloadGuard(&landed);
     let hasher = {
         let (file, landed) = (file.clone(), landed.clone());
         tokio::task::spawn_blocking(move || hash_behind(&file, total, plan.part_bytes, &landed))
@@ -207,6 +208,16 @@ async fn fetch_parts(
 struct Landed {
     state: Mutex<LandedState>,
     changed: Condvar,
+}
+
+// The async downloader owns this guard. A blocking reader holds another
+// Arc, so dropping the last Arc cannot be relied on to wake that reader.
+struct DownloadGuard<'a>(&'a Landed);
+
+impl Drop for DownloadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
 }
 
 struct LandedState {
@@ -376,6 +387,7 @@ pub(crate) async fn fetch_parts_reading_behind(
     each: impl FnMut(&[u8]) + Send + 'static,
 ) -> Result<(), ApiError> {
     let landed = Arc::new(Landed::new(total.div_ceil(plan.part_bytes)));
+    let _guard = DownloadGuard(&landed);
     let read = {
         let (file, landed) = (file.clone(), landed.clone());
         tokio::task::spawn_blocking(move || {
@@ -704,6 +716,27 @@ mod tests {
             }
         }
         assert_eq!(hasher.await.unwrap().unwrap(), Some(sha(&data)));
+    }
+
+    #[tokio::test]
+    async fn cancelled_download_releases_blocking_reader() {
+        let (accepted, started) = tokio::sync::oneshot::channel();
+        let landed = Arc::new(Landed::new(1));
+        let observer = landed.clone();
+        let owner = tokio::spawn(async move {
+            let _guard = DownloadGuard(&landed);
+            let reader = landed.clone();
+            let worker = tokio::task::spawn_blocking(move || reader.wait_past(0));
+            accepted.send(worker).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let reader = started.await.unwrap();
+        owner.abort();
+        assert!(owner.await.unwrap_err().is_cancelled());
+        let result = tokio::time::timeout(Duration::from_secs(3), reader).await;
+        // Let the runtime shut down even if this regresses.
+        observer.abandon();
+        assert_eq!(result.unwrap().unwrap(), None);
     }
 
     /// A part that fails and is fetched again is hashed once, from the bytes
