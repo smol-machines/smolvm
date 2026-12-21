@@ -51,6 +51,7 @@ use crate::remote_volume::RemoteVolume;
 use crate::secrets::SecretRef;
 use crate::{Error, Result};
 use smolvm_pack::format::{PackManifest, PackMode, PortableCheckpointManifest};
+use smolvm_protocol::disk_volume::DiskVolume;
 use smolvm_protocol::EgressRule;
 
 /// Everything a caller can ask of a new machine, whatever its root
@@ -128,8 +129,9 @@ pub struct CreateSpec {
     pub mounts: Vec<HostMount>,
     /// S3-compatible volumes mounted inside the guest.
     pub remote_volumes: Vec<RemoteVolume>,
-    /// Guest paths backed by the machine's storage disk.
-    pub disk_volumes: Vec<String>,
+    /// Guest paths backed by the machine's storage disk, with any owner and
+    /// mode given for them.
+    pub disk_volumes: Vec<DiskVolume>,
 
     // Network ----------------------------------------------------------------
     /// Outbound networking. Also turned on by any option that needs it.
@@ -548,7 +550,7 @@ pub struct ResolvedSpec {
     /// Remote volumes.
     pub remote_volumes: Vec<RemoteVolume>,
     /// Storage-disk volumes.
-    pub disk_volumes: Vec<String>,
+    pub disk_volumes: Vec<DiskVolume>,
     /// Outbound networking.
     pub net: bool,
     /// Network backend.
