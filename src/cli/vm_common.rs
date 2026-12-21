@@ -476,7 +476,7 @@ pub(crate) fn resolve_image_runtime_defaults(
 
     if let Some(image_info) = image_info {
         for spec in &image_info.env {
-            if let Some((key, value)) = smolvm::util::parse_env_spec(spec) {
+            if let Some((key, value)) = smolvm::util::artifact_env_entry(spec) {
                 apply_env_override(&mut resolved_env, key, value);
             }
         }
