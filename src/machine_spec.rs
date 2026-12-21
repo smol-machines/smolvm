@@ -786,7 +786,11 @@ impl PackDefaults {
             image: (manifest.mode != PackMode::Vm).then(|| manifest.image.clone()),
             entrypoint: manifest.entrypoint.clone(),
             cmd: manifest.cmd.clone(),
-            env: crate::util::parse_env_list(&manifest.env),
+            env: manifest
+                .env
+                .iter()
+                .filter_map(|e| crate::util::artifact_env_entry(e))
+                .collect(),
             workdir: manifest.workdir.clone(),
             user: manifest.user.clone(),
             secret_refs: manifest.secret_refs.clone(),

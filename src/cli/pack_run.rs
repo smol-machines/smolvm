@@ -1379,7 +1379,7 @@ fn build_env(
     let mut env: Vec<(String, String)> = manifest
         .env
         .iter()
-        .filter_map(|e| parse_env_spec(e))
+        .filter_map(|e| smolvm::util::artifact_env_entry(e))
         .collect();
 
     // A .smolmachine is a portable artifact that may have been authored on

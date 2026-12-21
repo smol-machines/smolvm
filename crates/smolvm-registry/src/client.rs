@@ -380,6 +380,12 @@ impl RegistryClient {
         }
     }
 
+    // Blob redirects can end at a CDN. Only the configured registry can
+    // request a new token, including when an upload body is replayed.
+    fn challenge_origin(&self, url: &reqwest::Url) -> bool {
+        reqwest::Url::parse(&self.base_url).is_ok_and(|base| base.origin() == url.origin())
+    }
+
     /// Return the base URL this client is configured for.
     pub fn base_url(&self) -> &str {
         &self.base_url
@@ -1614,7 +1620,8 @@ impl RegistryClient {
 
         // Step 2: send.
         let resp = send_connecting(initial_req).await?;
-        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED || !self.challenge_origin(resp.url())
+        {
             return Ok(resp);
         }
 
@@ -1642,7 +1649,8 @@ impl RegistryClient {
                 .into(),
         })?;
         let resp = send_connecting(first_retry.bearer_auth(token)).await?;
-        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED || !self.challenge_origin(resp.url())
+        {
             return Ok(resp);
         }
 
@@ -1698,7 +1706,8 @@ impl RegistryClient {
 
         // Step 2: send with a fresh body from the factory.
         let resp = initial.body(make_body()?).send().await?;
-        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED || !self.challenge_origin(resp.url())
+        {
             return Ok(resp);
         }
 
@@ -1720,7 +1729,8 @@ impl RegistryClient {
         // Step 3: token for the scope this request actually needs, fresh body.
         let token = self.get_token(&challenge, false).await?;
         let resp = retry1.bearer_auth(token).body(make_body()?).send().await?;
-        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED || !self.challenge_origin(resp.url())
+        {
             return Ok(resp);
         }
 
@@ -2371,6 +2381,19 @@ mod tests {
             .with_basic_credentials("user".to_string(), "pass".to_string());
         assert!(c.identity_token().is_none());
         assert_eq!(c.basic_credentials(), Some(("user", "pass")));
+    }
+
+    #[test]
+    fn authentication_is_bound_to_the_registry_origin() {
+        let client = RegistryClient::new("https://registry.example".into());
+        assert!(client.challenge_origin(&url("https://registry.example:443/v2/")));
+        for other in [
+            "https://cdn.example/",
+            "http://registry.example/",
+            "https://registry.example:9443/",
+        ] {
+            assert!(!client.challenge_origin(&url(other)));
+        }
     }
 
     #[test]
