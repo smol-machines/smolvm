@@ -88,3 +88,43 @@ fn volume_usage_and_rm_ask_the_hosts_engine() {
         requests.lock().unwrap()
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn damaged_pause_record_never_sends_a_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let engine = temp.path().join("e");
+    let requests = fake_engine(&engine);
+    smolvm(
+        &state,
+        &["config", "volumes", "--dir", engine.to_str().unwrap()],
+    );
+    let db =
+        smolvm::db::SmolvmDb::open_at(&state.join(".local/share/smolvm/server/smolvm.db")).unwrap();
+    let mut record = smolvm::VmRecord::new("paused".into(), 1, 512, vec![], vec![], false);
+    record.state = smolvm::RecordState::Paused;
+    db.insert_vm("paused", &record).unwrap();
+    let dir = state
+        .join(".cache/smolvm/disk-volumes")
+        .join(smolvm::agent::vm_dir_hash("paused"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mounts"), "damaged").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_smolvm"))
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["volume", "rm", "data"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot verify volumes of paused machine"),
+        "{stderr}"
+    );
+    assert!(!requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.starts_with("delete ")));
+}
