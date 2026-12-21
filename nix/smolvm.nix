@@ -17,23 +17,23 @@
   gnutar,
   coreutils,
 }: let
-  version = "1.44.0";
+  version = "1.44.1";
 
   releases = {
     x86_64-linux = {
       asset = "smolvm-${version}-linux-x86_64.tar.gz";
       root = "smolvm-${version}-linux-x86_64";
-      hash = "sha256-kDQwAEYcouKb/Tm3UNVzGEnYbK8egtF6ud5F8AwkI8g=";
+      hash = "sha256-yp6tKj3kfmK6ZsskIjLgL2Nre6C+p/Jd5+LbFYRuDbA=";
     };
     aarch64-linux = {
       asset = "smolvm-${version}-linux-arm64.tar.gz";
       root = "smolvm-${version}-linux-arm64";
-      hash = "sha256-laQJkmchDPdivZsHjqIR36UxplM0LRgvxc7NEC1idpc=";
+      hash = "sha256-YLk+q89sEAodGtqBMAeVtok/zkfykkOilgc0e4WXt+o=";
     };
     aarch64-darwin = {
       asset = "smolvm-${version}-darwin-arm64.tar.gz";
       root = "smolvm-${version}-darwin-arm64";
-      hash = "sha256-G55bHze2bpOQWl0E+26ZORdQr+8rtHqlYadPp2SoT3A=";
+      hash = "sha256-dIGqVadYqBiQ3JnuHh6HrkGUMcbLj5uzJgos5L/+lHk=";
     };
   };
 
