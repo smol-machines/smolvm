@@ -312,6 +312,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "description": "User to run as (image machines): a name or `uid[:gid]`; the machine's user when absent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -5007,7 +5016,7 @@
               "string",
               "null"
             ],
-            "description": "Run as this user (image machines)."
+            "description": "Run as this user: a name from the image or a numeric `uid[:gid]`.\nWithout one, the command runs as the machine's user, else the image's\nUSER. Only meaningful for image machines."
           },
           "waitSeconds": {
             "type": [
@@ -6786,6 +6795,16 @@
           "shareWeights": {
             "type": "boolean",
             "description": "Share the golden's loaded CUDA weights with this clone instead of\ncopying them (one base copy in VRAM across sibling clones). Correct when\nthe base stays frozen (LoRA/QLoRA fine-tuning, inference)."
+          },
+          "siblings": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many branch requests for this source the caller is sending at\nonce, this one included. Requests for one source that are queued\ntogether share one checkpoint of it; a caller that sends a batch as\nseparate requests says so here, and the first to arrive waits a moment\nfor the others instead of taking a checkpoint for itself alone.",
+            "example": 8,
+            "minimum": 0
           },
           "waitReady": {
             "type": "boolean",

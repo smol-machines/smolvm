@@ -714,6 +714,11 @@ impl ReceiveHasher {
         }
     }
 
+    /// A sender for queueing bytes from a blocking thread, beside `update`.
+    fn feed(&self) -> Option<tokio::sync::mpsc::Sender<axum::body::Bytes>> {
+        self.sender.clone()
+    }
+
     /// Hashes of everything queued, or `None` if hashing stopped early.
     async fn finish(mut self) -> Option<smolvm_pack::extract::ReceivedArtifactHashes> {
         let complete = self.sender.take().is_some();
@@ -2447,6 +2452,7 @@ pub async fn restore_portable_checkpoint(
         std::fs::metadata(&artifact).map(|m| m.len()).unwrap_or(0)
     } else {
         let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&artifact)
@@ -2476,8 +2482,8 @@ pub async fn restore_portable_checkpoint(
             // multi-GB checkpoint kept the restore waiting a minute or more
             // before it began. A large one that answers ranged requests comes
             // over parallel parts instead (the cache-base downloader, about
-            // 2 GB/s), then is read back once, in order, through the same
-            // hasher, so it is verified exactly as a streamed one is.
+            // 2 GB/s), read in order through the same hasher as its parts
+            // land, so it is verified exactly as a streamed one is.
             let plan = crate::api::cache_base_fetch::FetchPlan::default();
             let ranged = crate::api::cache_base_fetch::ranged_size(&client, &url)
                 .await?
@@ -2496,39 +2502,23 @@ pub async fn restore_portable_checkpoint(
                     })?
                     .into_std()
                     .await;
-                crate::api::cache_base_fetch::fetch_parts_into(
+                let feed = hasher.feed();
+                crate::api::cache_base_fetch::fetch_parts_reading_behind(
                     &client,
                     &url,
                     Arc::new(parts),
                     total,
                     plan,
                     "checkpoint",
-                    false,
+                    move |bytes| {
+                        if let Some(sender) = &feed {
+                            // A stopped hasher only means verifying by reading.
+                            let _ = sender.blocking_send(axum::body::Bytes::copy_from_slice(bytes));
+                        }
+                    },
                 )
                 .await?;
-                let mut written = tokio::fs::File::open(&artifact).await.map_err(|error| {
-                    ApiError::internal(format!("read checkpoint back: {error}"))
-                })?;
-                let mut buffer = vec![0_u8; 8 << 20];
-                loop {
-                    let count = written.read(&mut buffer).await.map_err(|error| {
-                        ApiError::internal(format!("read checkpoint back: {error}"))
-                    })?;
-                    if count == 0 {
-                        break;
-                    }
-                    received = received.checked_add(count as u64).ok_or_else(|| {
-                        ApiError::BadRequest("checkpoint upload size overflow".to_string())
-                    })?;
-                    hasher
-                        .update(axum::body::Bytes::copy_from_slice(&buffer[..count]))
-                        .await;
-                }
-                if received != total {
-                    return Err(ApiError::internal(format!(
-                        "checkpoint read back {received} of {total} bytes"
-                    )));
-                }
+                received = total;
             }
             let response = match ranged {
                 Some(_) => None,
@@ -5249,6 +5239,26 @@ fn coalescable_branch(req: &ForkRequest) -> bool {
     !req.hold
 }
 
+/// How long the first request of an announced batch waits for the others.
+const SIBLING_GATHER_LIMIT: Duration = Duration::from_millis(250);
+
+/// Wait, up to [`SIBLING_GATHER_LIMIT`], until every request the next batch
+/// for `golden` was announced with is queued (`ForkRequest::siblings`).
+///
+/// A caller that sends a batch as separate requests sends them within
+/// milliseconds of each other, and the first to arrive takes the source at
+/// once: without this it was served alone, with a checkpoint of its own, while
+/// the rest waited for it and then took a second one. A batch of 40 measured
+/// on 2026-12-21 was served as 1, 31, 5 and 3, and the first child alone cost
+/// the other 39 about a second. A request that announces nothing waits for
+/// nothing, and a sibling that never comes costs the limit once.
+async fn gather_announced_siblings(state: &Arc<ApiState>, golden: &str) {
+    let deadline = tokio::time::Instant::now() + SIBLING_GATHER_LIMIT;
+    while !state.branch_batch_gathered(golden) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 /// Take the source as a single branch does, then serve every compatible
 /// request queued for it, including those queued while it was busy (#1453).
 /// The source stays locked through preparation, boot and any rollback, as for
@@ -5259,6 +5269,7 @@ async fn serve_queued_branches(state: Arc<ApiState>, golden: String) {
     let _golden_guard = golden_lifecycle.lock().await;
     let source_lock = acquire_fork_source_lock(golden.clone()).await;
     loop {
+        gather_announced_siblings(&state, &golden).await;
         let batch = state.take_branch_batch(&golden);
         if batch.is_empty() {
             return;

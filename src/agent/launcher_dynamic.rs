@@ -575,12 +575,21 @@ pub fn launch_agent_vm_dynamic(
                 // libkrun connects to the path while the VM boots inside the
                 // blocking krun_start_enter, so accept on a background thread; the
                 // runtime parks there until libkrun closes the stream (VM exit).
+                let ports_control_dir = config.vsock_socket.parent().map(Path::to_path_buf);
                 let spawn = std::thread::Builder::new()
                     .name("smolvm-net-accept".into())
                     .spawn(move || match listener.accept() {
                         Ok((sock, _)) => {
                             match start_virtio_network(sock, guest_network, published_ports, egress, None) {
-                                Ok(runtime) => runtime.block_until_shutdown(),
+                                Ok(runtime) => {
+                                    if let Some(dir) = &ports_control_dir {
+                                        crate::network::launch::serve_ports_control(
+                                            runtime.published_ports(),
+                                            dir,
+                                        );
+                                    }
+                                    runtime.block_until_shutdown()
+                                }
                                 Err(err) => {
                                     tracing::error!(error = %err, "virtio-net runtime failed to start")
                                 }

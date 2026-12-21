@@ -426,8 +426,20 @@ fn forkable_in_running_config(path: &Path) -> Option<bool> {
         .map(|config| config.forkable)
 }
 
-/// Most of a guest console log read into an error message: its tail.
-const MAX_CONSOLE_LOG_READ: u64 = 256 * 1024;
+/// Most of a guest console log read at once: its tail. The engine's own
+/// failure reporting reads this much, and so does the embedded runtime's
+/// console accessor.
+pub const MAX_CONSOLE_LOG_READ: u64 = 256 * 1024;
+
+/// File name of the guest console log in a machine's data directory.
+pub(crate) const CONSOLE_LOG_FILE: &str = "agent-console.log";
+
+/// Path of the guest console log for the machine named `name`. The boot
+/// process truncates it at each start, so it holds the current boot's output;
+/// it appears when the machine first starts.
+pub fn console_log_path(name: &str) -> PathBuf {
+    vm_data_dir(name).join(CONSOLE_LOG_FILE)
+}
 
 /// Largest running configuration read back: mounts, ports and resources.
 const MAX_RUNNING_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
@@ -2478,7 +2490,7 @@ impl AgentManager {
         let vsock_socket = smolvm_runtime.join("agent.sock");
         let pid_file = smolvm_runtime.join("agent.pid");
         let config_file = smolvm_runtime.join("agent.config.json");
-        let console_log = Some(smolvm_runtime.join("agent-console.log"));
+        let console_log = Some(smolvm_runtime.join(CONSOLE_LOG_FILE));
         let startup_error_log: PathBuf = smolvm_runtime.join("agent-startup-error.log");
         #[cfg(unix)]
         let vm_lock = smolvm_runtime.join("vm.lock");

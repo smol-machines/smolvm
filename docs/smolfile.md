@@ -57,6 +57,7 @@ overlay = 4                           # overlay disk GiB (default: 10)
 # Mounts, ports and provisioning ([dev] lists below replace these when set)
 volumes = ["$HOME/src:/app"]          # host paths expand $VAR/${VAR} ($$ is a literal $); a guest path alone is a directory on the machine's disk
 ports = ["8080:8080", "27015:27015/udp"]  # host:guest forwarding; /udp for UDP
+# ports = ["192.168.1.10:8080:8080"]     # an address in front publishes on that host address, not loopback (0.0.0.0 for every interface)
 init = ["pip install -r requirements.txt"]  # run once as root, on the machine's first start
 
 # Network policy: egress filtering by hostname and/or CIDR

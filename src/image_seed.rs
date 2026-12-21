@@ -192,6 +192,7 @@ pub fn seed_first_start_with_download_notice(
 
 /// Log why a start goes on without a seed. An interrupted build is no fallback:
 /// the CLI ends the command (see [`interruptible`]), so nothing pulls.
+#[cfg(unix)]
 fn report_no_seed(name: &str, error: &crate::Error) {
     if seed_interrupted() {
         tracing::debug!(machine = name, %error, "image seed build interrupted");
@@ -215,11 +216,39 @@ pub fn seed_ephemeral_run(
     proxy: Option<&str>,
     no_proxy: Option<&str>,
 ) -> bool {
-    seed_ephemeral_run_with_trust(name, image, storage_gb, digest_ttl, proxy, no_proxy, false)
+    seed_ephemeral_run_with_trust(
+        name,
+        image,
+        storage_gb,
+        digest_ttl,
+        proxy,
+        no_proxy,
+        false,
+        || {},
+    )
 }
 
-/// Seed an ephemeral run whose workload also trusts the host's certificates.
+/// Image seeding is not built for this platform: nothing is seeded and the
+/// notice is never given, as [`seed_ephemeral_run`] does nothing here.
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+pub fn seed_ephemeral_run_with_trust(
+    _: &str,
+    _: Option<&str>,
+    _: Option<u64>,
+    _: Option<u64>,
+    _: Option<&str>,
+    _: Option<&str>,
+    _: bool,
+    _: fn(),
+) -> bool {
+    false
+}
+
+/// Seed an ephemeral run whose workload also trusts the host's certificates,
+/// and notify the caller before a registry image needs a new seed.
 /// Returns `true` when a seeded storage disk was placed for `name`.
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub fn seed_ephemeral_run_with_trust(
     name: &str,
@@ -229,6 +258,7 @@ pub fn seed_ephemeral_run_with_trust(
     proxy: Option<&str>,
     no_proxy: Option<&str>,
     trust_host_certs: bool,
+    on_download: fn(),
 ) -> bool {
     let Some(image) = seedable_image(name, image, storage_gb) else {
         return false;
@@ -236,7 +266,7 @@ pub fn seed_ephemeral_run_with_trust(
     let seeded = builder_exe()
         .map_err(|e| crate::Error::config("image seed", e.to_string()))
         .and_then(|exe| {
-            seed_storage_with_trust(
+            imp::seed_storage_with_download_notice(
                 &exe,
                 name,
                 &image,
@@ -246,6 +276,7 @@ pub fn seed_ephemeral_run_with_trust(
                 proxy,
                 no_proxy,
                 trust_host_certs,
+                on_download,
             )
         });
     match seeded {
@@ -261,12 +292,6 @@ pub fn seed_ephemeral_run_with_trust(
 #[cfg(unix)]
 fn seed_interrupted() -> bool {
     imp::interrupt_signal().is_some()
-}
-
-/// Seeds need a Unix host; elsewhere no seed build can be interrupted.
-#[cfg(not(unix))]
-fn seed_interrupted() -> bool {
-    false
 }
 
 /// Seeds need a Unix host; elsewhere `seed` runs with no signal handling.

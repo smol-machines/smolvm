@@ -3941,6 +3941,27 @@ pub(crate) fn prepare_forks_reusing(
         }
     }
 
+    let preparation_error = |error: Error| {
+        if snapshot_reused || golden_was_paused {
+            return error;
+        }
+        let state = if fork_continue_snapshot(&snapshot_dir) {
+            "continues running"
+        } else {
+            "remains frozen"
+        };
+        Error::agent("fork", format!(
+            "{error}; source '{golden}' {state} at its retained checkpoint so the fork can be retried safely"
+        ))
+    };
+    #[cfg(unix)]
+    let targets: Vec<_> = specs
+        .iter()
+        .map(|spec| (vm_data_dir(spec.clone), spec.clone))
+        .collect();
+    #[cfg(unix)]
+    let cloned_volumes =
+        crate::mighty_volume::clone_for_branches(&gdir, &targets).map_err(preparation_error)?;
     let mut prepared = Vec::with_capacity(specs.len());
     // Keep the reservations here as well as in each returned clone: a failed
     // preparation drops its own guard before removing partial files/records.
@@ -3961,23 +3982,15 @@ pub(crate) fn prepare_forks_reusing(
                     let _ = db.remove_vm(&clone.clone_record.name);
                     let _ = std::fs::remove_dir_all(vm_data_dir(&clone.clone_record.name));
                 }
-                return Err(if snapshot_reused || golden_was_paused {
-                    error
-                } else if fork_continue_snapshot(&snapshot_dir) {
-                    Error::agent(
-                        "fork",
-                        format!(
-                            "{error}; source '{golden}' continues running with its retained checkpoint so the fork can be retried safely"
-                        ),
-                    )
-                } else {
-                    Error::agent(
-                        "fork",
-                        format!(
-                            "{error}; source '{golden}' remains frozen at its retained checkpoint so the fork can be retried safely"
-                        ),
-                    )
-                });
+                #[cfg(unix)]
+                if cloned_volumes {
+                    // Includes targets whose local preparation never started.
+                    for (dir, _) in &targets {
+                        crate::mighty_volume::delete_owned(dir);
+                        crate::mighty_volume::forget(dir);
+                    }
+                }
+                return Err(preparation_error(error));
             }
         }
     }
@@ -4141,9 +4154,6 @@ fn prepare_clone_from_snapshot(
         }
         std::fs::create_dir_all(&clone_dir)
             .map_err(|e| Error::agent("create clone dir", e.to_string()))?;
-        // A clone of each of the source's volumes, as the capture left them.
-        #[cfg(unix)]
-        crate::mighty_volume::clone_for_branch(golden_dir, &clone_dir, clone)?;
 
         let golden_layers = crate::agent::machine_layers_cache_dir(golden);
         #[cfg(target_os = "linux")]
@@ -4273,14 +4283,6 @@ fn prepare_clone_from_snapshot(
 
     if result.is_err() {
         let _ = db.remove_vm(clone);
-        // The volumes cloned for it, and its record of them, which is kept
-        // outside its directory: left, the clones stayed in the store and
-        // the next branch of this name was refused their names.
-        #[cfg(unix)]
-        {
-            crate::mighty_volume::delete_owned(&clone_dir);
-            crate::mighty_volume::forget(&clone_dir);
-        }
         let _ = std::fs::remove_dir_all(&clone_dir);
     }
     result

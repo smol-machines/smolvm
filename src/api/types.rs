@@ -615,7 +615,9 @@ pub struct CreateExecSessionRequest {
     /// Working directory (`workdir` is accepted too).
     #[serde(default, rename = "cwd", alias = "workdir")]
     pub workdir: Option<String>,
-    /// Run as this user (image machines).
+    /// Run as this user: a name from the image or a numeric `uid[:gid]`.
+    /// Without one, the command runs as the machine's user, else the image's
+    /// USER. Only meaningful for image machines.
     #[serde(default)]
     pub user: Option<String>,
     /// Kill the command after this many seconds (exit code 124;
@@ -2294,6 +2296,14 @@ pub struct ForkRequest {
     /// Labels set on the child over the ones inherited from the source.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<String, String>,
+    /// How many branch requests for this source the caller is sending at
+    /// once, this one included. Requests for one source that are queued
+    /// together share one checkpoint of it; a caller that sends a batch as
+    /// separate requests says so here, and the first to arrive waits a moment
+    /// for the others instead of taking a checkpoint for itself alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = 8)]
+    pub siblings: Option<u32>,
 }
 
 /// Preferred public name for [`ForkRequest`].
