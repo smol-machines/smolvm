@@ -802,13 +802,18 @@ impl ApiState {
             .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))
     }
 
-    /// Queue a branch request for `source`, to be answered through its reply.
-    pub(crate) fn queue_branch(&self, source: &str, branch: QueuedBranch) {
+    #[cfg(test)]
+    fn queue_branch(&self, source: &str, branch: QueuedBranch) {
+        self.queue_branches(source, vec![branch]);
+    }
+
+    /// Publish siblings under one lock so a running drainer cannot split them.
+    pub(crate) fn queue_branches(&self, source: &str, branches: Vec<QueuedBranch>) {
         self.branch_queues
             .lock()
             .entry(source.to_string())
             .or_default()
-            .push(branch);
+            .extend(branches);
     }
 
     /// Take the queued branch requests for `source` that can share one

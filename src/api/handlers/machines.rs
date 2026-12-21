@@ -5188,9 +5188,49 @@ async fn batch_branch(
     // All of them queued at once, so they share one checkpoint of the source
     // and boot together. Waiting on each child before asking for the next
     // made every child a batch of one.
-    let mut clones = Vec::with_capacity(children.len());
+    // Own the entire transaction, including rollback, after admission.
+    with_owned_operation(move |reply| async move {
+        if reply.is_closed() {
+            return;
+        }
+        let outcomes = branch_queued(state.clone(), source, children).await;
+        let result = finish_batch(outcomes, |made| {
+            let state = state.clone();
+            async move {
+                delete_machine_transaction(
+                    state,
+                    made,
+                    DeleteQuery {
+                        force: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|_| ())
+            }
+        })
+        .await;
+        let _ = reply.send(result.map(|clones| {
+            (
+                axum::http::StatusCode::CREATED,
+                Json(ForkBatchResponse { clones }),
+            )
+        }));
+    })
+    .await
+}
+
+async fn finish_batch<F, Fut>(
+    outcomes: Vec<Result<MachineInfo, ApiError>>,
+    mut remove: F,
+) -> Result<Vec<MachineInfo>, ApiError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), ApiError>>,
+{
+    let mut clones = Vec::with_capacity(outcomes.len());
     let mut failed = None;
-    for outcome in branch_queued(state.clone(), source.clone(), children).await {
+    for outcome in outcomes {
         match outcome {
             Ok(info) => clones.push(info),
             Err(error) => {
@@ -5199,23 +5239,22 @@ async fn batch_branch(
         }
     }
     if let Some(error) = failed {
-        for made in &clones {
-            let _ = delete_machine_transaction(
-                state.clone(),
-                made.name.clone(),
-                DeleteQuery {
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .await;
+        let mut remaining = Vec::new();
+        for made in clones {
+            if let Err(cleanup) = remove(made.name.clone()).await {
+                tracing::error!(child = %made.name, ?cleanup, "branch batch rollback failed");
+                remaining.push(made.name);
+            }
+        }
+        if !remaining.is_empty() {
+            return Err(ApiError::internal(format!(
+                "branch batch failed and rollback could not remove {}",
+                remaining.join(", ")
+            )));
         }
         return Err(error);
     }
-    Ok((
-        axum::http::StatusCode::CREATED,
-        Json(ForkBatchResponse { clones }),
-    ))
+    Ok(clones)
 }
 
 /// Internal fork entry point shared by the HTTP handler and pool reconciler.
@@ -5257,14 +5296,14 @@ async fn branch_queued(
     requests: Vec<ForkRequest>,
 ) -> Vec<Result<MachineInfo, ApiError>> {
     debug_assert!(requests.iter().all(coalescable_branch));
-    let replies: Vec<_> = requests
+    let (queued, replies): (Vec<_>, Vec<_>) = requests
         .into_iter()
         .map(|req| {
             let (reply, result) = tokio::sync::oneshot::channel();
-            state.queue_branch(&golden, crate::api::state::QueuedBranch { req, reply });
-            result
+            (crate::api::state::QueuedBranch { req, reply }, result)
         })
-        .collect();
+        .unzip();
+    state.queue_branches(&golden, queued);
     tokio::spawn(serve_queued_branches(state, golden));
     let mut results = Vec::with_capacity(replies.len());
     for result in replies {
@@ -9635,6 +9674,45 @@ mod tests {
                 depth
             );
         }
+    }
+
+    #[tokio::test]
+    async fn disconnected_batch_rolls_back_all_successful_children_after_a_failure() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, gate) = tokio::sync::oneshot::channel();
+        let (completed, done) = tokio::sync::oneshot::channel();
+        let request = tokio::spawn(with_owned_operation(move |reply| async move {
+            started.send(()).unwrap();
+            gate.await.unwrap();
+            let child = |name: &str| {
+                let record = VmRecord::new(name.into(), 2, 1024, vec![], vec![], false);
+                Ok(record_to_info(name, &record))
+            };
+            let mut removed = vec![];
+            let result = finish_batch(
+                vec![child("a"), Err(ApiError::internal("boot")), child("c")],
+                |name| {
+                    let failed = name == "a";
+                    removed.push(name);
+                    std::future::ready(if failed {
+                        Err(ApiError::internal("cleanup"))
+                    } else {
+                        Ok(())
+                    })
+                },
+            )
+            .await;
+            assert!(
+                matches!(&result, Err(ApiError::Internal(message)) if message.contains("rollback"))
+            );
+            completed.send(removed).unwrap();
+            let _ = reply.send(result);
+        }));
+        ready.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        finish.send(()).unwrap();
+        assert_eq!(done.await.unwrap(), ["a", "c"]);
     }
 
     #[test]
