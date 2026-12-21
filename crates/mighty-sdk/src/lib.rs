@@ -87,6 +87,80 @@ impl Client {
         }
     }
 
+    /// Capture only the attachment this daemon is currently serving.
+    pub fn attached_identity(&self, volume: &str) -> io::Result<(u64, u64)> {
+        let (id, generation, _, local) = self.inspect(volume)?;
+        if local == 0 || local != generation {
+            return Err(io::Error::other(
+                "the source disk is no longer attached here",
+            ));
+        }
+        Ok((id, generation))
+    }
+
+    fn inspect(&self, volume: &str) -> io::Result<(u64, u64, u64, u64)> {
+        let reply = self.request(
+            &format!("inspect {}", name(volume)?),
+            Duration::from_secs(30),
+        )?;
+        let invalid = || io::Error::other("cannot verify the disk in this volume store");
+        if reply.starts_with("error expected ") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "upgrade the Mighty daemon on this host before moving a disk",
+            ));
+        }
+        let fields: Vec<_> = reply.split_ascii_whitespace().collect();
+        let ["ok", id, owner, clean, local, _] = fields.as_slice() else {
+            return Err(invalid());
+        };
+        Ok((
+            u64::from_str_radix(id, 16).map_err(|_| invalid())?,
+            owner.parse().map_err(|_| invalid())?,
+            clean.parse().map_err(|_| invalid())?,
+            local.parse().map_err(|_| invalid())?,
+        ))
+    }
+
+    /// A migration must never reuse a live attachment, create a missing disk,
+    /// or open a different disk that happens to have the same name.
+    pub fn attach_moved(
+        &self,
+        volume: &str,
+        flags: &[String],
+        uid: u32,
+        expected: (u64, u64),
+    ) -> io::Result<Served> {
+        let (id, generation, clean, local) = self.inspect(volume)?;
+        let changed = || {
+            io::Error::other("the disk has changed or has not been released since the checkpoint")
+        };
+        if expected != (id, generation) || clean != generation || local != 0 {
+            return Err(changed());
+        }
+        let next = generation.checked_add(1).ok_or_else(changed)?;
+        let reply = self.volume(
+            volume,
+            Operation::Attach {
+                flags,
+                uid,
+                only_if_detached: true,
+            },
+        )?;
+        Self::acknowledged(reply)?;
+        // Recheck after taking ownership to catch a race with another host.
+        let opened = self.attached_identity(volume).and_then(|actual| {
+            if actual != (id, next) {
+                return Err(changed());
+            }
+            self.endpoint(volume)
+        });
+        if opened.is_err() {
+            let _ = self.detach(volume);
+        }
+        opened
+    }
+
     pub fn check_store(&self) -> io::Result<()> {
         self.ack("check-store", 120)
     }
@@ -441,6 +515,48 @@ mod tests {
             parse_collector_age("mighty_collector_last_run_age_seconds_total 5"),
             None
         );
+    }
+
+    #[test]
+    fn moved_disk_requires_same_identity_and_a_clean_uninterrupted_handoff() {
+        let root = std::env::temp_dir().join(format!("mighty-handoff-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let client = Client::new(&root);
+        let listener = UnixListener::bind(root.join("ctl.sock")).unwrap();
+        std::fs::create_dir(root.join("db")).unwrap();
+        std::fs::write(root.join("db/dev"), "/dev/test").unwrap();
+        let worker = std::thread::spawn(move || {
+            for (command, reply) in [
+                ("inspect db", "ok a 1 0 1 -"),
+                ("inspect db", "error missing"),
+                ("inspect db", "ok b 1 1 0 -"),
+                ("inspect db", "ok a 2 2 0 -"),
+                ("inspect db", "ok a 1 0 0 -"),
+                ("inspect db", "ok a 1 1 0 -"),
+                ("attach db --if-detached", "ok"),
+                ("inspect db", "ok a 3 1 3 -"),
+                ("detach db", "ok"),
+                ("inspect db", "ok a 1 1 0 -"),
+                ("attach db --if-detached", "ok"),
+                ("inspect db", "ok a 2 1 2 -"),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let line = BufReader::new(&socket).lines().next().unwrap().unwrap();
+                assert_eq!(line, command);
+                writeln!(socket, "{reply}").unwrap();
+            }
+        });
+        let captured = client.attached_identity("db").unwrap();
+        assert_eq!(captured, (10, 1));
+        for _ in 0..5 {
+            assert!(client.attach_moved("db", &[], 0, captured).is_err());
+        }
+        assert!(matches!(
+            client.attach_moved("db", &[], 0, captured).unwrap(),
+            Served::Device(_)
+        ));
+        worker.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
