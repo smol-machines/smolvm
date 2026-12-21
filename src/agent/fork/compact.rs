@@ -507,7 +507,7 @@ fn flatten_standalone(top: &Path, out: &Path, copied: &dyn Fn()) -> Result<()> {
     flatten_standalone_file(top, out, copied).map(drop)
 }
 
-/// [`flatten_standalone`], returning `out` open read-write.
+/// Flatten the chain and return the output open for reading and writing.
 fn flatten_standalone_file(top: &Path, out: &Path, copied: &dyn Fn()) -> Result<std::fs::File> {
     flatten_data(top, out, copied, chain_data(top)?)
 }
