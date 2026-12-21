@@ -13,9 +13,9 @@ use crate::oci::{generate_container_id, OciSpec};
 use crate::paths::{self, STORAGE_ROOT};
 use crate::process::{WaitResult, TIMEOUT_EXIT_CODE};
 use sha2::{Digest, Sha256};
+use smolvm_oci_layer::decompress_layer_reader;
 #[cfg(test)]
 use smolvm_oci_layer::extract_oci_layer;
-use smolvm_oci_layer::{decompress_layer_reader, extract_oci_layer_with_size};
 use smolvm_protocol::guest_env;
 use smolvm_protocol::{
     image_repo, normalize_image_ref, ImageInfo, OverlayInfo, RegistryAuth, StorageStatus,
@@ -3218,6 +3218,7 @@ fn fetch_and_extract_layer_with_retry(
     no_proxy: Option<&str>,
     index: usize,
     total_layers: usize,
+    expected: &str,
 ) -> Result<u64> {
     use crate::retry::{
         is_permanent_error, is_transient_network_error, retry_with_backoff, RetryConfig,
@@ -3237,6 +3238,7 @@ fn fetch_and_extract_layer_with_retry(
                 no_proxy,
                 index,
                 total_layers,
+                expected,
             )
         },
         |e| {
@@ -3258,6 +3260,7 @@ fn fetch_and_extract_layer(
     no_proxy: Option<&str>,
     index: usize,
     total_layers: usize,
+    expected: &str,
 ) -> Result<u64> {
     // Clean up an incomplete or unverified layer directory: empty, or left
     // by an interrupted/unflushed earlier extraction (no completion marker).
@@ -3318,7 +3321,7 @@ fn fetch_and_extract_layer(
         .take()
         .ok_or_else(|| StorageError::new("failed to capture crane stdout".to_string()))?;
 
-    let extract_result = extract_oci_layer_with_size(crane_stdout, layer_dir);
+    let extract_result = smolvm_oci_layer::verify_layer(crane_stdout, expected, Some(layer_dir));
 
     let crane_status = crane
         .wait()
@@ -3531,6 +3534,7 @@ fn extract_layer_from_file(
     blob: &Path,
     index: usize,
     total_layers: usize,
+    expected: &str,
 ) -> Result<u64> {
     if layer_dir.exists() {
         warn!(layer = %layer_id, "removing incomplete or unverified layer directory");
@@ -3549,7 +3553,7 @@ fn extract_layer_from_file(
 
     std::fs::create_dir_all(layer_dir)?;
     let reader = std::fs::File::open(blob)?;
-    match extract_oci_layer_with_size(reader, layer_dir) {
+    match smolvm_oci_layer::verify_layer(reader, expected, Some(layer_dir)) {
         Ok(size) => {
             let _ = std::fs::remove_file(blob);
             Ok(size)
@@ -3710,8 +3714,6 @@ where
 
     let mut total_layers = layers.len();
 
-    save_image_manifest(root, cache_image, &manifest)?;
-
     // Extract layers with progress updates.
     //
     // Each layer is fetched from the registry and unpacked into its OWN
@@ -3724,7 +3726,7 @@ where
     //
     // Layers extracted by THIS pull; their completion markers are written only
     // after the writeback barrier below confirms the data reached the disk.
-    let mut newly_extracted: Vec<(PathBuf, u64)> = Vec::new();
+    let mut newly_extracted: Vec<(usize, PathBuf, u64)> = Vec::new();
 
     // Decide what actually needs fetching before spawning anything: duplicate
     // digests within one manifest, and layers a previous pull already
@@ -3810,7 +3812,6 @@ where
                 .filter_map(|l| l["digest"].as_str().map(String::from))
                 .collect();
             total_layers = layers.len();
-            save_image_manifest(root, cache_image, &manifest)?;
             pending.clear();
             seen_dirs.clear();
             for (i, layer_digest) in layers.iter().enumerate() {
@@ -3832,18 +3833,29 @@ where
     // call (the only remaining per-request fetch on the warm path).
     let config = match &layout_guard {
         Some(layout) => std::fs::read_to_string(oci_layout_blob(&layout.0, &config_digest))?,
-        None => crane_config(image, oci_platform, auth, proxy, no_proxy)?,
+        None => run_crane(
+            "blob",
+            &format!("{}@{}", image_repo(image), config_digest),
+            oci_platform,
+            auth,
+            proxy,
+            no_proxy,
+        )?,
     };
     let config_id = config_digest
         .strip_prefix("sha256:")
         .unwrap_or(&config_digest);
     let config_path = root.join(CONFIGS_DIR).join(format!("{}.json", config_id));
-    std::fs::write(&config_path, &config)?;
+    if format!("sha256:{:x}", Sha256::digest(config.as_bytes())) != config_digest {
+        return Err(StorageError::new("config digest mismatch"));
+    }
 
     // Parse config for metadata
     let config_json: serde_json::Value =
         serde_json::from_str(&config).map_err(|e| StorageError::parse_error("config", e))?;
 
+    let ids = verified_diff_ids(root, &layers, &config_json)?;
+    let ids = &ids;
     if !pending.is_empty() {
         // One crane fetch + decompress per worker; more than a handful of
         // concurrent streams only competes for the same link and page cache.
@@ -3876,6 +3888,7 @@ where
                             &oci_layout_blob(&layout.0, &layer_digest),
                             i,
                             total_layers,
+                            ids[i],
                         ),
                         None => fetch_and_extract_layer_with_retry(
                             image,
@@ -3888,6 +3901,7 @@ where
                             no_proxy,
                             i,
                             total_layers,
+                            ids[i],
                         ),
                     }
                     .map(|size| (i, layer_id, layer_dir, size));
@@ -3905,8 +3919,8 @@ where
             let mut first_error: Option<StorageError> = None;
             for received in rx {
                 match received {
-                    Ok((_, layer_id, layer_dir, size)) => {
-                        newly_extracted.push((layer_dir, size));
+                    Ok((i, layer_id, layer_dir, size)) => {
+                        newly_extracted.push((i, layer_dir, size));
                         done += 1;
                         progress(done, total_layers, &layer_id);
                     }
@@ -3937,7 +3951,7 @@ where
     //    (a host out of disk surfaces exactly this way) — only an error-reporting
     //    sync catches it, and a pull must FAIL then, not report done.
     if let Err(sync_error) = sync_layer_writeback(root) {
-        for (dir, _) in &newly_extracted {
+        for (_, dir, _) in &newly_extracted {
             let _ = std::fs::remove_dir_all(dir);
             let _ = std::fs::remove_file(layer_ok_marker(dir));
             let _ = std::fs::remove_file(layer_size_marker(dir));
@@ -3946,12 +3960,15 @@ where
     }
 
     // Markers last: a layer without one is re-pulled, never trusted.
-    for (dir, logical_bytes) in &newly_extracted {
-        std::fs::write(layer_ok_marker(dir), "ok")
+    for (i, dir, logical_bytes) in &newly_extracted {
+        std::fs::write(layer_ok_marker(dir), ids[*i])
             .map_err(|e| StorageError::new(format!("write layer completion marker: {}", e)))?;
         std::fs::write(layer_size_marker(dir), logical_bytes.to_string())
             .map_err(|e| StorageError::new(format!("write layer size marker: {}", e)))?;
     }
+
+    std::fs::write(&config_path, &config)?;
+    save_image_manifest(root, cache_image, &manifest)?;
 
     // Directory traversal is expensive for multi-gigabyte images and image
     // metadata is consulted on every persistent exec. Compute the physical
@@ -7325,15 +7342,44 @@ fn crane_manifest(
     run_crane("manifest", image, oci_platform, auth, proxy, no_proxy)
 }
 
-/// Run crane config command.
-fn crane_config(
-    image: &str,
-    oci_platform: Option<&str>,
-    auth: Option<&RegistryAuth>,
-    proxy: Option<&str>,
-    no_proxy: Option<&str>,
-) -> Result<String> {
-    run_crane("config", image, oci_platform, auth, proxy, no_proxy)
+// A compressed blob may occur repeatedly or already be on disk. Every
+// occurrence must name the same verified uncompressed stream.
+fn verified_diff_ids<'a>(
+    root: &Path,
+    layers: &[String],
+    config: &'a serde_json::Value,
+) -> Result<Vec<&'a str>> {
+    let invalid = || StorageError::new("invalid image layer DiffIDs");
+    let ids = config["rootfs"]["diff_ids"]
+        .as_array()
+        .filter(|ids| ids.len() == layers.len())
+        .ok_or_else(invalid)?;
+    let mut seen = std::collections::HashMap::new();
+    layers
+        .iter()
+        .zip(ids)
+        .map(|(blob, id)| {
+            let id = id
+                .as_str()
+                .filter(|d| {
+                    d.strip_prefix("sha256:")
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
+                .ok_or_else(invalid)?;
+            if seen.insert(blob, id).is_some_and(|old| old != id) {
+                return Err(invalid());
+            }
+            let dir = root
+                .join(LAYERS_DIR)
+                .join(blob.trim_start_matches("sha256:"));
+            if is_layer_cached(&dir) && std::fs::read_to_string(layer_ok_marker(&dir))? != id {
+                return Err(StorageError::new(
+                    "cached layer DiffID mismatch or missing verification. Rebuild the image cache",
+                ));
+            }
+            Ok(id)
+        })
+        .collect()
 }
 
 /// Sanitize image name for use as filename.
@@ -7503,6 +7549,26 @@ fn dir_size(path: &Path) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_and_cached_layers_require_consistent_diff_ids() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let blob = "a".repeat(64);
+        let layers = vec![format!("sha256:{blob}"); 2];
+        let id = format!("sha256:{}", "b".repeat(64));
+        let config = serde_json::json!({"rootfs":{"diff_ids":[id,id]}});
+        assert!(verified_diff_ids(tmp.path(), &layers, &config).is_ok());
+        assert!(verified_diff_ids(tmp.path(), &layers[..1], &config).is_err());
+        let mixed = serde_json::json!({"rootfs":{"diff_ids":[id,layers[0]]}});
+        assert!(verified_diff_ids(tmp.path(), &layers, &mixed).is_err());
+        let dir = tmp.path().join(LAYERS_DIR).join(&blob);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(layer_ok_marker(&dir), &id).unwrap();
+        assert!(verified_diff_ids(tmp.path(), &layers, &config).is_ok());
+        std::fs::write(layer_ok_marker(&dir), "ok").unwrap();
+        assert!(verified_diff_ids(tmp.path(), &layers, &config).is_err());
+    }
+
     #[test]
     fn a_boot_mount_path_is_read_in_one_spelling() {
         for (given, plain) in [
