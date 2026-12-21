@@ -1433,6 +1433,30 @@ fn owned_file(vm_dir: &Path) -> PathBuf {
     records_dir(vm_dir).join("owned")
 }
 
+/// The most machines with volumes this host stops or deletes at once. Each
+/// holds one of the host's shared blocking threads until the volume daemon has
+/// released its volumes, and a daemon that has stalled releases none: 600
+/// deletes at once with the daemon stopped took every thread, and the host
+/// answered nothing for a machine that had no volume until the daemon came
+/// back. The ones past the bound wait here, holding no thread.
+pub const MAX_RELEASING: usize = 64;
+
+static RELEASING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_RELEASING);
+
+/// Whether the machine in `vm_dir` has a volume to release.
+fn has_volumes(vm_dir: &Path) -> bool {
+    records_dir(vm_dir).join(MOUNTS_FILE).exists() || owned_file(vm_dir).exists()
+}
+
+/// A turn to stop or delete the machine in `vm_dir`, held until dropped. A
+/// machine with no volume has nothing to wait for and gets `None`.
+pub async fn releasing(vm_dir: &Path) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    if !has_volumes(vm_dir) {
+        return None;
+    }
+    RELEASING.acquire().await.ok()
+}
+
 /// Where a machine's record of what its clones were first cloned from is kept.
 fn origins_file(vm_dir: &Path) -> PathBuf {
     records_dir(vm_dir).join("origins")
@@ -1847,6 +1871,87 @@ fn copy_for_pack(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVol
     Ok(volumes)
 }
 
+/// How often a branch volume left attached is tried again, and for how long.
+const FINISH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+const FINISH_WITHIN: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// Branch volumes whose machine is deleted but whose device could not be
+/// released then, and whether a thread is finishing them.
+struct LeftAttached {
+    volumes: Vec<(String, PathBuf, std::time::Instant)>,
+    finishing: bool,
+}
+
+static LEFT_ATTACHED: std::sync::Mutex<LeftAttached> = std::sync::Mutex::new(LeftAttached {
+    volumes: Vec::new(),
+    finishing: false,
+});
+
+/// Whether the daemon refused to delete a volume because its device is still
+/// attached.
+fn still_attached(error: &std::io::Error) -> bool {
+    error.to_string().ends_with("is attached")
+}
+
+/// Release and delete a deleted branch's volume once its device is let go.
+/// The daemon refuses to release a device that is open, and a machine's
+/// process that was blocked on its disk when it was killed keeps the device
+/// open until the kernel lets the process go: 63 of 600 branches deleted while
+/// the daemon was stalled left their device attached, with nothing to release
+/// it later. Nothing else can attach a branch's own volume, so trying again
+/// takes it from no one.
+fn finish_later(name: String, daemon_dir: PathBuf) {
+    let mut left = LEFT_ATTACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    left.volumes
+        .push((name, daemon_dir, std::time::Instant::now()));
+    if !left.finishing {
+        left.finishing = std::thread::Builder::new()
+            .name("volume-finish".into())
+            .spawn(finish_left_attached)
+            .is_ok();
+    }
+}
+
+/// Try each volume left attached until none is left, then end.
+fn finish_left_attached() {
+    loop {
+        std::thread::sleep(FINISH_EVERY);
+        let waiting = {
+            let mut left = LEFT_ATTACHED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if left.volumes.is_empty() {
+                left.finishing = false;
+                return;
+            }
+            std::mem::take(&mut left.volumes)
+        };
+        let mut again = Vec::new();
+        for (name, daemon_dir, since) in waiting {
+            let Ok(volume) = StorageVolume::new(&name, Some(&daemon_dir), None) else {
+                continue;
+            };
+            let _ = volume.client().detach(&name);
+            match volume.client().delete(&name) {
+                Ok(()) => {
+                    tracing::info!(volume = %name, "a deleted branch's volume was released and deleted")
+                }
+                Err(error) if since.elapsed() > FINISH_WITHIN => {
+                    tracing::error!(volume = %name, %error, "a deleted branch's volume is still attached and is given up on");
+                }
+                Err(_) => again.push((name, daemon_dir, since)),
+            }
+        }
+        LEFT_ATTACHED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .volumes
+            .extend(again);
+    }
+}
+
 /// The machine is being deleted: delete the volumes that were cloned for it.
 /// They are released by now. Best-effort: a volume left behind costs what it
 /// alone holds, and the collector removes what nothing names.
@@ -1872,6 +1977,10 @@ pub fn delete_owned(vm_dir: &Path) {
         };
         match volume.client().delete(name) {
             Ok(()) => {}
+            Err(error) if still_attached(&error) => {
+                tracing::warn!(volume = name, %error, "a branch's volume is still attached; it is released and deleted when its device is let go");
+                finish_later(name.to_string(), daemon_dir);
+            }
             Err(error) => {
                 tracing::warn!(volume = name, %error, "a branch's volume was not deleted")
             }
@@ -2687,5 +2796,27 @@ mod tests {
         for bad in ["", "../x", "a/b", ".hidden", "a b"] {
             assert!(StorageVolume::new(bad, None, None).is_err(), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_machine_with_volumes_waits_for_a_turn_to_be_released() {
+        let root = tempfile::tempdir().unwrap();
+        let vm_dir = root.path().join("vms").join("machine");
+        assert!(releasing(&vm_dir).await.is_none());
+        let owned = owned_file(&vm_dir);
+        assert!(owned.starts_with(root.path()));
+        std::fs::create_dir_all(owned.parent().unwrap()).unwrap();
+        std::fs::write(&owned, "ns.vol\n").unwrap();
+        assert!(releasing(&vm_dir).await.is_some());
+    }
+
+    #[test]
+    fn only_a_delete_refused_for_an_attached_device_is_tried_again_later() {
+        assert!(still_attached(&std::io::Error::other(
+            "error t1.vol.f3 is attached"
+        )));
+        assert!(!still_attached(&std::io::Error::other(
+            "error t1.vol.f3 has snapshots"
+        )));
     }
 }

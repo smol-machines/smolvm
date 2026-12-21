@@ -6558,6 +6558,8 @@ async fn stop_machine_transaction(
     name: String,
     query: crate::api::types::StopQuery,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    #[cfg(unix)]
+    let _releasing = crate::mighty_volume::releasing(&crate::agent::vm_data_dir(&name)).await;
     let _admission = state.db().admit_machine_mutation(&name)?;
     let stop_timeout = query.timeout;
     crate::workload::validate_stop_settings(None, stop_timeout).map_err(ApiError::BadRequest)?;
@@ -6976,6 +6978,8 @@ async fn delete_one_transaction(
     name: String,
     force: bool,
 ) -> Result<DeleteResponse, ApiError> {
+    #[cfg(unix)]
+    let _releasing = crate::mighty_volume::releasing(&crate::agent::vm_data_dir(&name)).await;
     let _admission = state.db().admit_machine_deletion(&name)?;
     // Hold the per-machine lifecycle lock across the whole delete so the layers
     // volume detach (before the data-dir removal) cannot race a concurrent
