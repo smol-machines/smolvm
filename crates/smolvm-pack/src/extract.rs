@@ -2788,10 +2788,7 @@ pub fn extract_sidecar_for_machine(
                 eprintln!(
                     "note: could not reuse the unpacked pack ({e}); unpacking this machine's own copy"
                 );
-                if cache_dir.exists() {
-                    force_detach_layers_volume(cache_dir);
-                    fs::remove_dir_all(cache_dir)?;
-                }
+                clear_for_extraction(cache_dir)?;
             }
         }
     }
@@ -2823,10 +2820,7 @@ fn extract_via_template(
     force_detach_layers_volume(&template);
     // Marks the template as recently used for the oldest-first eviction.
     File::open(&template)?.set_modified(std::time::SystemTime::now())?;
-    if cache_dir.exists() {
-        force_detach_layers_volume(cache_dir);
-        fs::remove_dir_all(cache_dir)?;
-    }
+    clear_for_extraction(cache_dir)?;
     if let Some(parent) = cache_dir.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -9468,6 +9462,24 @@ mod tests {
         assert!(!is_extracted(&dir));
         assert!(dir.join("checkpoint/disks").is_dir());
         invalidate_extraction(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_tree_must_be_gone_before_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("entry");
+        let dir = cache.join("readonly");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old"), b"old").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Privileged callers may succeed even with read-only directories.
+        let result = clear_for_extraction(&cache);
+        if dir.exists() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(result.is_err() || !cache.exists());
     }
 
     #[test]
