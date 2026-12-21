@@ -718,25 +718,43 @@ mod tests {
         assert_eq!(hasher.await.unwrap().unwrap(), Some(sha(&data)));
     }
 
-    #[tokio::test]
-    async fn cancelled_download_releases_blocking_reader() {
-        let (accepted, started) = tokio::sync::oneshot::channel();
-        let landed = Arc::new(Landed::new(1));
-        let observer = landed.clone();
-        let owner = tokio::spawn(async move {
-            let _guard = DownloadGuard(&landed);
-            let reader = landed.clone();
-            let worker = tokio::task::spawn_blocking(move || reader.wait_past(0));
-            accepted.send(worker).unwrap();
-            std::future::pending::<()>().await;
+    #[test]
+    fn cancelled_download_releases_blocking_reader() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let released = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url =
+                reqwest::Url::parse(&format!("http://{}/base", listener.local_addr().unwrap()))
+                    .unwrap();
+            let file = Arc::new(tempfile::tempfile().unwrap());
+            let (feed, mut receiver) = tokio::sync::mpsc::channel::<()>(1);
+            let reader = tokio::spawn(async move {
+                fetch_parts_reading_behind(
+                    &reqwest::Client::new(),
+                    &url,
+                    file,
+                    1000,
+                    SMALL_PLAN,
+                    "checkpoint",
+                    move |_| {
+                        let _ = feed.try_send(());
+                    },
+                )
+                .await
+            });
+            // Hold the request open without sending any bytes. Aborting the
+            // download must drop the reader's sender, letting the hasher exit.
+            let (_socket, _) = listener.accept().await.unwrap();
+            reader.abort();
+            assert!(reader.await.unwrap_err().is_cancelled());
+            tokio::time::timeout(Duration::from_secs(3), receiver.recv()).await
         });
-        let reader = started.await.unwrap();
-        owner.abort();
-        assert!(owner.await.unwrap_err().is_cancelled());
-        let result = tokio::time::timeout(Duration::from_secs(3), reader).await;
-        // Let the runtime shut down even if this regresses.
-        observer.abandon();
-        assert_eq!(result.unwrap().unwrap(), None);
+        // A regression must fail the test rather than hang runtime shutdown.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        assert_eq!(released.unwrap(), None);
     }
 
     /// A part that fails and is fetched again is hashed once, from the bytes
