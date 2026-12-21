@@ -502,13 +502,43 @@ fn raw_data_ranges(path: &Path, size: u64, into: &mut Vec<(u64, u64)>) -> Result
 /// `out` holds its final bytes on return but is not yet durable: the caller
 /// syncs it before relying on it surviving a crash. A publish reads the file
 /// back for its hash and upload while that sync runs, rather than after it.
-pub(crate) fn flatten_standalone(top: &Path, out: &Path, copied: &dyn Fn()) -> Result<()> {
+#[cfg(test)]
+fn flatten_standalone(top: &Path, out: &Path, copied: &dyn Fn()) -> Result<()> {
     flatten_standalone_file(top, out, copied).map(drop)
 }
 
 /// [`flatten_standalone`], returning `out` open read-write.
 fn flatten_standalone_file(top: &Path, out: &Path, copied: &dyn Fn()) -> Result<std::fs::File> {
-    let ChainData { view, size, ranges } = chain_data(top)?;
+    flatten_data(top, out, copied, chain_data(top)?)
+}
+
+/// Count whole clusters above the parent while collecting the flatten ranges.
+/// Missing parent information must never prevent publishing the image.
+pub(crate) fn flatten_cache(
+    top: &Path,
+    base: &Path,
+    out: &Path,
+    copied: &dyn Fn(),
+) -> Result<Option<(u64, usize)>> {
+    let (data, boundary) = chain_data_over(top, Some(base))?;
+    let written = boundary.map(|count| {
+        let bytes = data.ranges[..count]
+            .iter()
+            .map(|(start, end)| end - start)
+            .sum();
+        (bytes, count)
+    });
+    flatten_data(top, out, copied, data)?;
+    Ok(written)
+}
+
+fn flatten_data(
+    top: &Path,
+    out: &Path,
+    copied: &dyn Fn(),
+    data: ChainData,
+) -> Result<std::fs::File> {
+    let ChainData { view, size, ranges } = data;
     let file = create_image(out, size, None)?;
     drop(view);
     let result = (|| {
@@ -536,52 +566,6 @@ fn flatten_standalone_file(top: &Path, out: &Path, copied: &dyn Fn()) -> Result<
         let _ = std::fs::remove_file(out);
     }
     result.map(|()| file)
-}
-
-/// The guest ranges the layers of `top` above `base` define, merged and in
-/// order: what a machine wrote over the base it started from, an explicit zero
-/// or a discard included, since those hide the base's data as much as new data
-/// does. Empty when `top` is `base` itself (a machine that never started).
-///
-/// A cache disk's next version is its base plus these ranges, so their total
-/// is what a node that already holds the base would have to be sent, where
-/// today it is sent the whole flattened image. The ranges are whole clusters
-/// (64 KiB), and a cluster rewritten with what it already held counts, so
-/// their total is an upper bound on the change, not its exact size.
-///
-/// The base is told by which file it is, not by its path: a layer's header
-/// names its backing as the path was spelled when the layer was made, and a
-/// fetched or published base is a hard link put in place under its own name.
-pub(crate) fn defined_above(top: &Path, base: &Path) -> Result<Vec<(u64, u64)>> {
-    use std::os::unix::fs::MetadataExt;
-    let identity = |path: &Path| {
-        std::fs::metadata(path)
-            .map(|meta| (meta.dev(), meta.ino()))
-            .map_err(|e| compact_err(&format!("stat {}", path.display()), e))
-    };
-    let base_identity = identity(base)?;
-    let layers = chain_formats(top, None)?;
-    let size = open_readonly(top, true)?.size();
-    let mut ranges = Vec::new();
-    for (layer, format) in &layers {
-        if identity(layer)? == base_identity {
-            return Ok(coalesce(ranges));
-        }
-        match format {
-            DiskFormat::Qcow2 => defined_ranges(layer, size, &mut ranges)?,
-            // A raw layer ends a chain, so one above the base means the base
-            // is not in this chain at all.
-            DiskFormat::Raw => break,
-        }
-    }
-    Err(compact_err(
-        "layers above the base",
-        format!(
-            "{} is not in the chain of {}",
-            base.display(),
-            top.display()
-        ),
-    ))
 }
 
 /// Read `ranges` of `top`'s chain in [`COPY_CHUNK`] chunks with
@@ -665,17 +649,31 @@ struct ChainData {
 }
 
 fn chain_data(top: &Path) -> Result<ChainData> {
+    Ok(chain_data_over(top, None)?.0)
+}
+
+// Match the parent by inode because cache versions can be hard links.
+// Coalesce the prefix in place before adding the parent's own ranges.
+fn chain_data_over(top: &Path, base: Option<&Path>) -> Result<(ChainData, Option<usize>)> {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    let parent = base.and_then(identity);
+    let mut boundary = None;
     let layers = chain_formats(top, None)?;
     let view = open_readonly(top, true)?;
     let size = view.size();
     let mut ranges = Vec::new();
     for (layer, format) in &layers {
+        if boundary.is_none() && parent.is_some() && identity(layer) == parent {
+            ranges = coalesce(ranges);
+            boundary = Some(ranges.len());
+        }
         match format {
             DiskFormat::Qcow2 => defined_ranges(layer, size, &mut ranges)?,
             DiskFormat::Raw => raw_data_ranges(layer, size, &mut ranges)?,
         }
     }
-    Ok(ChainData { view, size, ranges })
+    Ok((ChainData { view, size, ranges }, boundary))
 }
 
 /// Write `out` as a sparse raw image that reads exactly as `top` does. Only
@@ -2033,6 +2031,11 @@ mod tests {
     /// from the base and these ranges.
     #[test]
     fn the_ranges_above_a_base_include_zeroed_clusters_and_every_layer() {
+        fn defined_above(top: &Path, base: &Path) -> Option<Vec<(u64, u64)>> {
+            let (mut data, count) = chain_data_over(top, Some(base)).unwrap();
+            data.ranges.truncate(count?);
+            Some(data.ranges)
+        }
         let dir = tempfile::tempdir().unwrap();
         // A self-contained base, as a published cache disk version is.
         let base = dir.path().join("base.qcow2");
@@ -2083,7 +2086,17 @@ mod tests {
         // A base that is not under the layer is an error, not an empty answer.
         let other = dir.path().join("other.qcow2");
         drop(create_image(&other, SIZE, None).unwrap());
-        assert!(defined_above(&second, &other).is_err());
+        assert!(defined_above(&second, &other).is_none());
+        let out = dir.path().join("published.qcow2");
+        assert_eq!(
+            flatten_cache(&second, &base, &out, &|| {}).unwrap(),
+            Some((3 * CLUSTER, 2))
+        );
+        let fallback = dir.path().join("fallback.qcow2");
+        assert_eq!(
+            flatten_cache(&second, &other, &fallback, &|| {}).unwrap(),
+            None
+        );
     }
 
     #[test]

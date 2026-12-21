@@ -7575,11 +7575,7 @@ pub async fn publish_cache_disk(
             } else {
                 cache.base.clone()
             };
-            let written = Written::over(&top, &cache.base);
-            Ok((
-                flatten_staged(&top, &flatten_dir, &base, &flattening)?,
-                written,
-            ))
+            flatten_staged(&top, &cache.base, &flatten_dir, &base, &flattening)
         })
         .await
         .map_err(|e| ApiError::internal(format!("task error: {e}")))??;
@@ -8015,80 +8011,51 @@ impl Drop for StagedBase {
     }
 }
 
-/// What a machine wrote over the cache base it started from, for the publish's
-/// log line: the base's file name, and the bytes and ranges its layers define
-/// over it. Each version is published and fetched as a whole image, 100 to
-/// 150 GB for one customer every few minutes, while consecutive versions grew
-/// by about 5 GB (2026-12-11); this says what a node that holds the parent
-/// would need sent instead: an upper bound, in whole 64 KiB clusters, a
-/// cluster rewritten with the same contents included. `None` where it could
-/// not be read, which is logged and never fails a publish.
+/// Upper bound in whole clusters, including explicit zeros and rewrites.
 struct Written {
     parent: String,
     bytes: Option<u64>,
     ranges: Option<usize>,
 }
 
-impl Written {
-    fn over(top: &std::path::Path, base: &std::path::Path) -> Self {
-        let parent = base
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let ranges = match crate::agent::fork::defined_above(top, base) {
-            Ok(ranges) => Some(ranges),
-            Err(error) => {
-                // Said, so a publish whose line carries no figure explains itself.
-                tracing::warn!(
-                    top = %top.display(),
-                    base = %base.display(),
-                    %error,
-                    "could not read what the machine wrote over its cache base"
-                );
-                None
-            }
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let ranges: Option<Vec<(u64, u64)>> = {
-            let _ = top;
-            None
-        };
-        Self {
-            parent,
-            bytes: ranges
-                .as_ref()
-                .map(|ranges| ranges.iter().map(|(start, end)| end - start).sum()),
-            ranges: ranges.map(|ranges| ranges.len()),
-        }
-    }
-}
-
 /// Flatten `top` into a hidden partial file in `dir`, named for `base`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn flatten_staged(
     top: &std::path::Path,
+    parent: &std::path::Path,
     dir: &std::path::Path,
     base: &str,
     progress: &crate::api::progress::Progress,
-) -> Result<StagedBase, ApiError> {
+) -> Result<(StagedBase, Written), ApiError> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     let staged = StagedBase(dir.join(format!(".{base}.{}.{stamp}.partial", std::process::id())));
-    crate::agent::fork::flatten_standalone(top, staged.path(), &|| progress.touch())
+    let stats = crate::agent::fork::flatten_cache(top, parent, staged.path(), &|| progress.touch())
         .map_err(ApiError::from)?;
-    Ok(staged)
+    Ok((
+        staged,
+        Written {
+            parent: parent
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            bytes: stats.map(|s| s.0),
+            ranges: stats.map(|s| s.1),
+        },
+    ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn flatten_staged(
     _top: &std::path::Path,
+    _parent: &std::path::Path,
     _dir: &std::path::Path,
     _base: &str,
     _progress: &crate::api::progress::Progress,
-) -> Result<StagedBase, ApiError> {
+) -> Result<(StagedBase, Written), ApiError> {
     Err(ApiError::BadRequest(
         "cache disks are not supported on this host".into(),
     ))
