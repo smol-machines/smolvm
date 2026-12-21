@@ -5073,6 +5073,18 @@ fn batch_child_names(
     source: &str,
     taken: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>, ApiError> {
+    // Bound generated names before allocating them. Explicit names override count.
+    let count = if req.names.is_empty() {
+        req.count as usize
+    } else {
+        req.names.len()
+    };
+    if count > crate::api::types::MAX_BRANCH_BATCH as usize {
+        return Err(ApiError::Unprocessable(format!(
+            "batch branch size {count} exceeds the maximum of {}",
+            crate::api::types::MAX_BRANCH_BATCH
+        )));
+    }
     let names: Vec<String> = if !req.names.is_empty() {
         req.names.clone()
     } else {
@@ -5088,13 +5100,6 @@ fn batch_child_names(
             .take(req.count as usize)
             .collect()
     };
-    if names.len() as u32 > crate::api::types::MAX_BRANCH_BATCH {
-        return Err(ApiError::Unprocessable(format!(
-            "batch branch size {} exceeds the maximum of {}",
-            names.len(),
-            crate::api::types::MAX_BRANCH_BATCH
-        )));
-    }
     let mut seen = std::collections::HashSet::new();
     for name in &names {
         if !seen.insert(name.as_str()) {
@@ -10336,6 +10341,7 @@ mod tests {
         for bad in [
             serde_json::json!({}),
             serde_json::json!({"count": 65}),
+            serde_json::json!({"count": u32::MAX}),
             serde_json::json!({"names": ["a", "a"]}),
         ] {
             assert!(
