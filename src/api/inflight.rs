@@ -44,7 +44,16 @@ pub enum RequestKind {
 #[derive(Debug, Default)]
 pub struct InFlight {
     next_id: AtomicU64,
-    live: parking_lot::Mutex<BTreeMap<u64, (Instant, RequestKind, Option<String>)>>,
+    live: parking_lot::Mutex<BTreeMap<u64, Live>>,
+}
+
+/// One request being served.
+#[derive(Debug)]
+struct Live {
+    started: Instant,
+    kind: RequestKind,
+    /// The machine it runs a command in, for a command.
+    machine: Option<String>,
 }
 
 /// Keeps one request counted until it is dropped.
@@ -98,7 +107,14 @@ impl InFlight {
     /// the machine it runs a command in.
     pub fn begin_in(self: &Arc<Self>, kind: RequestKind, machine: Option<String>) -> InFlightGuard {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.live.lock().insert(id, (Instant::now(), kind, machine));
+        self.live.lock().insert(
+            id,
+            Live {
+                started: Instant::now(),
+                kind,
+                machine,
+            },
+        );
         InFlightGuard {
             tracker: Arc::clone(self),
             id,
@@ -118,7 +134,12 @@ impl InFlight {
             exec_machines: Vec::new(),
         };
         let mut oldest: Option<Instant> = None;
-        for (started, kind, machine) in live.values() {
+        for Live {
+            started,
+            kind,
+            machine,
+        } in live.values()
+        {
             match kind {
                 RequestKind::OpenStream => {
                     snapshot.open_streams += 1;
