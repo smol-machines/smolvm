@@ -490,13 +490,11 @@ fn record_import_source(store: &Path, id: &str, artifact: &Path) -> Option<PathB
     let artifact = std::path::absolute(artifact).ok()?;
     let identity = source_identity(&std::fs::metadata(&artifact).ok()?);
     let record = import_source(store, id);
-    let tmp = record.with_extension("import-source.tmp");
     std::fs::create_dir_all(store.join("staging")).ok()?;
     let mut body = identity.into_bytes();
     body.push(b'\n');
     body.extend_from_slice(artifact.as_os_str().as_encoded_bytes());
-    std::fs::write(&tmp, body).ok()?;
-    std::fs::rename(&tmp, &record).ok()?;
+    crate::nofollow::replace_file(&record, &body, 0o600).ok()?;
     Some(record)
 }
 
