@@ -247,8 +247,7 @@ pub fn materialize_memory(
 
 /// The stored checkpoint shared extraction `tree` was materialized from.
 pub fn tree_source(tree: &Path) -> Option<PathBuf> {
-    let source = std::fs::read_to_string(tree.join(TREE_SOURCE)).ok()?;
-    Some(PathBuf::from(source.trim_end()))
+    crate::checkpoint_delta::verified_tree_source(&crate::checkpoint_delta::node_store(), tree)
 }
 
 /// Which stored checkpoint a machine's lazy disks read, kept root-only.

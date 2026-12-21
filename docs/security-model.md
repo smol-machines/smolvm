@@ -3,6 +3,7 @@
 smolvm strengthens the guest/host boundary by giving each workload a separate VM and guest kernel. It is not, by itself, a hardened multi-user control plane:
 
 * The `smolvm` CLI and VMM processes run with the permissions of the invoking host user. That user account, the host OS, the hypervisor backend, libkrun, and smolvm are in the trusted computing base.
+* Run standalone packs as an unprivileged user. On Linux with per-VM UID isolation enabled, root can inspect a pack but must launch it as a managed machine. Use `smolvm machine create --name app --from app.smolmachine` followed by `smolvm machine start --name app`. Only run packed executables you trust. They contain native host code.
 * Host directories passed with `--volume` are intentionally exposed to the guest with the requested access. Do not mount secrets or sensitive paths into an untrusted workload.
 * Protected host configuration and log trees remain blocked by default. A trusted local workload may explicitly expose `/etc` or `/var/log` read-only below `/host` with `--allow-system-mounts` (for example, `-v /etc:/host/etc:ro`). Writable system mounts, other protected trees, and HTTP API requests remain blocked.
 * `--ssh-agent` does not copy private key material into the guest, but it grants the guest the ability to list the host agent's keys and request signatures while the VM is running. The host forwards only those two requests; adding or removing keys, locking the agent, and extensions are refused before they reach it, so nothing the guest does through the agent outlives the VM.

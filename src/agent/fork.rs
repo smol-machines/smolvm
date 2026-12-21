@@ -81,6 +81,30 @@ fn pin_machine_subdir(
     }
 }
 
+/// A held index cannot be redirected by renaming it. Its children must
+/// also stay put during privileged preparation. Older starts handed the
+/// index itself to the VMM along with its generation directories.
+#[cfg(target_os = "linux")]
+fn protect_generation_index(
+    index: &crate::nofollow::PinnedDir,
+    vm_uid: u32,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = index.open()?;
+    let owner = dir.metadata()?.uid();
+    let service = unsafe { libc::geteuid() };
+    if owner != service {
+        if owner != vm_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unexpected disk generation index owner",
+            ));
+        }
+        std::os::unix::fs::fchown(&dir, Some(service), None)?;
+    }
+    dir.set_permissions(std::fs::Permissions::from_mode(0o711))
+}
+
 /// Remove a snapshot or disk generation `<machine>/<root>/<id>` (a path as
 /// smolvm names it, never a held one) with everything in it, no link on the
 /// way or inside followed: a machine's `s` swapped for a link to another
@@ -1564,6 +1588,11 @@ fn prepare_running_disk_generation(
     // link to a host directory between root's create, rename and chown.
     let disk_root = pin_machine_subdir(gdir, "d", true)
         .map_err(|error| Error::agent("create disk generation root", error.to_string()))?;
+    #[cfg(target_os = "linux")]
+    if let Some((uid, _)) = vm_ids {
+        protect_generation_index(&disk_root, uid)
+            .map_err(|error| Error::agent("secure disk generation index", error.to_string()))?;
+    }
     let generation_disk_dir = disk_root.join(generation_name);
     std::fs::create_dir(&generation_disk_dir)
         .map_err(|error| Error::agent("create disk generation", error.to_string()))?;
@@ -5727,6 +5756,46 @@ tmpfs /tmp tmpfs rw 0 0
 
     /// The modes are set on the directories themselves: an index swapped
     /// for a link to a host directory is refused, never chmodded through.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root to verify generation index ownership"]
+    fn generation_index_reclaims_only_the_current_machines_directory() {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let machine = tempfile::tempdir().unwrap();
+        let index = pin_machine_subdir(machine.path(), "d", true).unwrap();
+        let dir = index.open().unwrap();
+        std::os::unix::fs::fchown(&dir, Some(2_000_000), None).unwrap();
+        assert!(protect_generation_index(&index, 2_000_001).is_err());
+        assert_eq!(dir.metadata().unwrap().uid(), 2_000_000);
+        protect_generation_index(&index, 2_000_000).unwrap();
+        let metadata = dir.metadata().unwrap();
+        assert_eq!(metadata.uid(), 0);
+        assert_eq!(metadata.mode() & 0o777, 0o711);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_index_is_secured_through_its_handle() {
+        use std::os::unix::fs::PermissionsExt;
+        let machine = tempfile::tempdir().unwrap();
+        let root = pin_machine_subdir(machine.path(), "d", true).unwrap();
+        let moved = machine.path().join("previous");
+        std::fs::rename(machine.path().join("d"), &moved).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let original = other.path().metadata().unwrap().permissions().mode();
+        std::os::unix::fs::symlink(other.path(), machine.path().join("d")).unwrap();
+        protect_generation_index(&root, 2000000).unwrap();
+        assert_eq!(
+            moved.metadata().unwrap().permissions().mode() & 0o777,
+            0o711
+        );
+        assert_eq!(
+            other.path().metadata().unwrap().permissions().mode(),
+            original
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn snapshot_permissions_never_follow_a_linked_index_or_generation() {

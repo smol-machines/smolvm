@@ -76,7 +76,10 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 fn safe_relative(path: &str) -> bool {
-    !path.is_empty()
+    // The index uses byte strings as keys. Each name must have just one
+    // spelling on disk, even when the host normalizes separators and dots.
+    !path.contains(['\\', '\0'])
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
         && Path::new(path)
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
@@ -3024,6 +3027,7 @@ fn unpack_streamed_into(
     fs::create_dir_all(&objects)?;
     let mut archive = tar::Archive::new(zstd::stream::Decoder::new(payload)?);
     let mut with_index = Some(with_index);
+    let mut indexes = HashSet::new();
     let mut ready = Some(ready);
     // Objects the early files still wait for, once the index is known.
     let mut waiting: Option<HashSet<String>> = None;
@@ -3079,6 +3083,11 @@ fn unpack_streamed_into(
             .is_some_and(valid_generation_id);
         if name != INDEX && !generation_index {
             return Err(invalid(format!("unexpected checkpoint entry {name}")));
+        }
+        // The first index may already be serving lazy readers. A resumed
+        // import has a fresh set, but each stream can publish each index once.
+        if !indexes.insert(name.clone()) {
+            return Err(invalid("duplicate checkpoint index"));
         }
         if entry.size() > 256 * 1024 * 1024 {
             return Err(invalid("checkpoint index too large"));
@@ -3565,6 +3574,124 @@ pub fn materialize_over_except(
     Ok(stats)
 }
 
+/// Keep the parent pinned across creation, publication and cleanup. Imported
+/// paths are relative, but an existing directory in the tree may be a link.
+#[cfg(unix)]
+fn publish_missing(
+    output: &Path,
+    relative: &str,
+    write: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<bool> {
+    use rustix::fs::{
+        mkdirat, open, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags,
+    };
+    use rustix::io::Errno;
+    if !safe_relative(relative) {
+        return Err(invalid("invalid asset path"));
+    }
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+    let mut dir = open(output, flags, Mode::empty())?;
+    let mut parts = Path::new(relative).iter();
+    let name = parts
+        .next_back()
+        .ok_or_else(|| invalid("missing asset name"))?;
+    for component in parts {
+        dir = match openat(&dir, component, flags, Mode::empty()) {
+            Err(Errno::NOENT) => {
+                match mkdirat(&dir, component, Mode::RWXU) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                openat(&dir, component, flags, Mode::empty())?
+            }
+            other => other?,
+        };
+    }
+    match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => return Ok(false),
+        Ok(_) => return Err(invalid("unexpected checkpoint asset type")),
+        Err(Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    static PARTIALS: AtomicU64 = AtomicU64::new(0);
+    let temp = format!(
+        ".asset-{}-{}",
+        std::process::id(),
+        PARTIALS.fetch_add(1, Ordering::Relaxed)
+    );
+    let file = File::from(openat(
+        &dir,
+        temp.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let result = write(&file).and_then(|()| Ok(renameat(&dir, temp.as_str(), &dir, name)?));
+    if result.is_err() {
+        let _ = unlinkat(&dir, temp.as_str(), AtFlags::empty());
+    }
+    result.map(|()| true)
+}
+
+#[cfg(not(unix))]
+fn publish_missing(
+    output: &Path,
+    relative: &str,
+    write: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<bool> {
+    if !safe_relative(relative) {
+        return Err(invalid("invalid asset path"));
+    }
+    let mut parent = output.to_owned();
+    let mut parts = Path::new(relative).iter();
+    let name = parts
+        .next_back()
+        .ok_or_else(|| invalid("missing asset name"))?;
+    for component in std::iter::once(std::ffi::OsStr::new("")).chain(parts) {
+        parent.push(component);
+        match fs::create_dir(&parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let meta = fs::symlink_metadata(&parent)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(invalid("unexpected reparse point"));
+            }
+        }
+        if !meta.is_dir() {
+            return Err(invalid("invalid asset parent"));
+        }
+    }
+    let destination = parent.join(name);
+    match fs::symlink_metadata(&destination) {
+        Ok(meta) if meta.is_file() => return Ok(false),
+        Ok(_) => return Err(invalid("unexpected checkpoint asset type")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let temp = tempfile::NamedTempFile::new_in(parent)?;
+    write(temp.as_file())?;
+    temp.persist(destination).map_err(|e| e.error)?;
+    Ok(true)
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn missing_assets_use_only_real_directories() {
+    let tree = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(other.path(), tree.path().join("linked")).unwrap();
+    assert!(publish_missing(tree.path(), "linked/data", |_| panic!("unexpected write")).is_err());
+    assert!(other.path().read_dir().unwrap().next().is_none());
+    assert!(publish_missing(tree.path(), "deep/tree/data", |_| Ok(())).unwrap());
+    assert!(
+        !publish_missing(tree.path(), "deep/tree/data", |_| panic!("overwrote asset")).unwrap()
+    );
+}
+
 /// Write into the materialization `output` each file of the stored
 /// checkpoint at `directory` that `select` names and `output` lacks: the
 /// files [`materialize_over_except`] left out. Each appears whole or not at
@@ -3579,32 +3706,7 @@ pub fn materialize_missing(
     let threads = worker_threads();
     let mut written = 0;
     for entry in index.files.iter().filter(|entry| select(&entry.path)) {
-        let destination = output.join(&entry.path);
-        if fs::symlink_metadata(&destination).is_ok() {
-            continue;
-        }
-        let parent = destination
-            .parent()
-            .ok_or_else(|| invalid("missing asset parent"))?;
-        fs::create_dir_all(parent)?;
-        // Unique per call: two installs in one process may complete one tree.
-        static PARTIALS: AtomicU64 = AtomicU64::new(0);
-        let partial = parent.join(format!(
-            ".{}.partial-{}-{}",
-            destination
-                .file_name()
-                .ok_or_else(|| invalid("missing asset name"))?
-                .to_string_lossy(),
-            std::process::id(),
-            PARTIALS.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_file(&partial);
-        let result = (|| -> io::Result<()> {
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&partial)?;
+        if publish_missing(output, &entry.path, |file| {
             file.set_len(entry.size)?;
             let jobs = entry.chunks.iter().enumerate().filter_map(|(index, hash)| {
                 let offset = index as u64 * CHUNK_SIZE as u64;
@@ -3613,7 +3715,7 @@ pub fn materialize_missing(
             for_each_parallel(threads, jobs, |(offset, hash)| {
                 let count = (entry.size - offset).min(CHUNK_SIZE as u64) as usize;
                 write_at(
-                    &file,
+                    file,
                     offset,
                     &read_object(&objects.join(hash), hash, count)?,
                 )
@@ -3624,13 +3726,10 @@ pub fn materialize_missing(
                 file.set_permissions(fs::Permissions::from_mode(entry.mode))?;
             }
             file.sync_all()?;
-            fs::rename(&partial, &destination)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&partial);
+            Ok(())
+        })? {
+            written += 1;
         }
-        result?;
-        written += 1;
     }
     Ok(written)
 }
@@ -5237,6 +5336,34 @@ mod tests {
         }
         // Nothing to resume once complete.
         assert!(resume_streamed(&payload[..], &target).is_err());
+    }
+
+    #[test]
+    fn checkpoint_paths_have_one_spelling() {
+        for bad in ["", "file/", "dir//file", "dir/./file", "dir\\file"] {
+            assert!(!safe_relative(bad));
+        }
+        assert!(safe_relative("checkpoint/disks/storage/data"));
+    }
+
+    #[test]
+    fn a_stream_cannot_publish_the_same_index_twice() {
+        let root = tempfile::tempdir().unwrap();
+        let (stored, _) = exported_checkpoint(root.path());
+        let mut archive = tar::Builder::new(Vec::new());
+        for _ in 0..2 {
+            archive
+                .append_path_with_name(stored.join(INDEX), INDEX)
+                .unwrap();
+        }
+        let bytes = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 1).unwrap();
+        let target = root.path().join("destination");
+        let error =
+            unpack_streamed(bytes.as_slice(), &target, &|_| true, |_| Ok(()), || {}).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate checkpoint index"),
+            "{error}"
+        );
     }
 
     #[test]
