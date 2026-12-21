@@ -37,6 +37,10 @@ use crate::disk_utils::{
 /// with them.
 const SCRATCH_DIRS: &[&str] = &["_restore-base", "checkpoint-unpack"];
 
+/// Written in the new root once a full pass ran with the legacy root gone.
+/// Later processes then skip the pass, its lock and its walk.
+const MIGRATED_MARKER: &str = ".legacy-migrated";
+
 /// Move every stopped machine from `legacy` to `root` and make its disk
 /// chain follow it. Best effort throughout: a machine that cannot
 /// be moved (running, or a copy failed) is left in place for
@@ -47,6 +51,11 @@ pub(crate) fn migrate_legacy_vm_root(legacy: &Path, root: &Path, seed_root: &Pat
     // On Windows the cache and local data dirs are the same place, so there
     // is nothing to move and nothing below runs.
     if legacy == root {
+        return;
+    }
+    // A legacy root that exists again (an older smolvm ran since) gets the
+    // full pass whatever the marker says.
+    if root.join(MIGRATED_MARKER).exists() && !legacy.exists() {
         return;
     }
     if fs::create_dir_all(root).is_err() {
@@ -113,6 +122,11 @@ pub(crate) fn migrate_legacy_vm_root(legacy: &Path, root: &Path, seed_root: &Pat
             fix_backing_paths(&dir, legacy, root, seed_root);
             fix_shared_pack_pointer(&dir, legacy, root);
         }
+    }
+    // Only after every fixup: a kill before this line leaves no marker, so the
+    // next process runs the fixups again. A machine left in legacy keeps it unset.
+    if !legacy.exists() {
+        let _ = fs::write(root.join(MIGRATED_MARKER), b"");
     }
 }
 
@@ -703,6 +717,29 @@ mod tests {
             backing_of(&root.join("bbbb/storage.qcow2")),
             root.join("aaaa/storage.raw")
         );
+    }
+
+    #[test]
+    fn a_finished_migration_skips_the_pass_until_its_marker_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("cache/vms");
+        let root = tmp.path().join("data/vms");
+        let seeds = tmp.path().join("cache/image-seeds");
+        fs::create_dir_all(root.join("aaaa")).unwrap();
+        fs::create_dir_all(root.join("bbbb")).unwrap();
+        fs::write(root.join("aaaa/storage.raw"), b"base").unwrap();
+        let disk = root.join("bbbb/storage.qcow2");
+        let stale = legacy.join("aaaa/storage.raw");
+        qcow2_with_backing(&disk, stale.to_str().unwrap());
+        fs::write(root.join(MIGRATED_MARKER), b"").unwrap();
+
+        migrate_legacy_vm_root(&legacy, &root, &seeds);
+        assert_eq!(backing_of(&disk), stale, "the marker skips the walk");
+
+        fs::remove_file(root.join(MIGRATED_MARKER)).unwrap();
+        migrate_legacy_vm_root(&legacy, &root, &seeds);
+        assert_eq!(backing_of(&disk), root.join("aaaa/storage.raw"));
+        assert!(root.join(MIGRATED_MARKER).exists());
     }
 
     #[test]
