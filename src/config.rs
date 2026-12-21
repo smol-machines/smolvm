@@ -1738,7 +1738,8 @@ impl VmRecord {
         let resumes_saved_memory =
             self.paused_checkpoint.is_some() || self.checkpoint_head.is_some();
         let before = self.launch_network_plan().backend;
-        let after = next.launch_network_plan().backend;
+        let plan = next.launch_network_plan();
+        let after = plan.backend;
         // An allow list (deny-all included) is enforced by virtio-net's
         // host-side stack only; on TSI it would be silently unenforced. A
         // machine pinned to TSI (explicitly, or by a checkpoint it resumes)
@@ -1770,6 +1771,12 @@ impl VmRecord {
                      rather than turning the network off), or recreate the machine",
                     self.name
                 ),
+            ));
+        }
+        if !network && plan.outbound {
+            return Err(crate::Error::config(
+                "egress policy",
+                "these settings require outbound networking; remove network memberships and private network policy before blocking networking",
             ));
         }
         *self = next;
@@ -3315,6 +3322,23 @@ mod tests {
 
     fn networked(name: &str) -> VmRecord {
         VmRecord::new(name.into(), 1, 512, vec![], vec![], true)
+    }
+
+    #[test]
+    fn network_contract_block_checks_the_launch_plan() {
+        let mut named = networked("named");
+        named.network_name = Some("team".into());
+        let mut private = networked("private");
+        private.block_private = Some(vec![]);
+        let blocked = network::EgressPolicy::default();
+        for mut record in [named, private] {
+            assert!(record.apply_egress_policy(&blocked).is_err());
+            assert!(record.network);
+        }
+        let mut subnet = networked("subnet");
+        subnet.guest_subnet = Some("10.200.0.0/30".into());
+        subnet.apply_egress_policy(&blocked).unwrap();
+        assert!(!subnet.launch_network_plan().outbound);
     }
 
     #[test]
