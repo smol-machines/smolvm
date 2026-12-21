@@ -648,7 +648,7 @@ mod imp {
     /// resolution its own credentials performed. `FromConfig` is one
     /// fingerprint, so a `docker login` change inside the window is not
     /// noticed, same as any other credential change while the TTL runs.
-    fn digest_cache_path(image: &str, auth: &PullAuth) -> PathBuf {
+    pub(super) fn digest_cache_path(image: &str, auth: &PullAuth) -> PathBuf {
         let mut hash = Sha256::new();
         hash.update(image.as_bytes());
         hash.update([0]);
@@ -1174,9 +1174,9 @@ mod imp {
                     .map_err(|e| Error::config("image seed", e.to_string()))?;
                 let digest = match crate::data::image_source::local_archive_hash(image) {
                     Some(hash) => hash.to_string(),
-                    None => {
-                        rt.block_on(crate::image_store::authorized_reference_digest(image, auth))?
-                    }
+                    None => resolved_digest(image, auth, digest_ttl, || {
+                        rt.block_on(crate::image_store::authorized_reference_digest(image, auth))
+                    })?,
                 };
                 if let Ok(recorded) = std::fs::read_to_string(seed_digest_marker(&dir)) {
                     return Ok(recorded.trim() == digest);
@@ -2638,5 +2638,47 @@ mod tests {
         assert_eq!(fresh_cached_digest(body, "alpine", 300, 900), None);
         // Garbage reads as a miss, not an error.
         assert_eq!(fresh_cached_digest(b"not json", "alpine", 300, 1060), None);
+    }
+
+    /// A seed linked into the machine is reauthorized from a fresh cached
+    /// digest, as a seed in the cache is: the registry is not asked, so an
+    /// unreachable one cannot discard the overlay at start.
+    #[test]
+    fn a_machine_local_seed_revalidates_from_a_fresh_cached_digest() {
+        use crate::registry::PullAuth;
+        let name = format!("seed-local-revalidate-test-{}", std::process::id());
+        // No registry answers for this name.
+        let image = "registry.invalid/team/app:1";
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let dir = crate::agent::vm_data_dir(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = "storage.base.0123456789abcdef.qcow2";
+        std::fs::write(dir.join(link), b"seed").unwrap();
+        let mut overlay = vec![0u8; 512 + link.len()];
+        overlay[..4].copy_from_slice(b"QFI\xfb");
+        overlay[8..16].copy_from_slice(&512u64.to_be_bytes());
+        overlay[16..20].copy_from_slice(&(link.len() as u32).to_be_bytes());
+        overlay[512..].copy_from_slice(link.as_bytes());
+        let storage = dir
+            .join(crate::storage::STORAGE_DISK_FILENAME)
+            .with_extension("qcow2");
+        std::fs::write(&storage, overlay).unwrap();
+        std::fs::write(dir.join("storage.seed-digest"), &digest).unwrap();
+        let cache = digest_cache_path(image, &PullAuth::Anonymous);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let entry =
+            serde_json::json!({ "image": image, "digest": digest, "resolved_at_unix": now });
+        std::fs::write(&cache, entry.to_string()).unwrap();
+
+        let kept = revalidate_seed(&name, image, &PullAuth::Anonymous, Some(300));
+        let overlay_kept = storage.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&cache);
+        assert!(matches!(kept, Ok(true)), "{kept:?}");
+        assert!(overlay_kept);
     }
 }
