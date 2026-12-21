@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -38,7 +39,9 @@ impl Drop for InFlight {
 }
 
 /// Count one more piece of volume work, or refuse it when [`MAX_IN_FLIGHT`]
-/// are under way. Held by every request to the daemon; a caller that then
+/// are under way. Held by every request to the daemon that takes something
+/// (the ones that give something back wait instead, see
+/// [`MAX_GIVING_BACK`]); a caller that then
 /// reads or writes a volume's device itself (formatting it, filling it) holds
 /// one for that too, since the device answers only as fast as the daemon does.
 pub fn in_flight() -> io::Result<InFlight> {
@@ -57,6 +60,51 @@ fn admit(counter: &'static AtomicUsize, most: usize) -> io::Result<InFlight> {
         ));
     }
     Ok(InFlight(counter))
+}
+
+/// The most requests that give something back (a detach, a delete) this
+/// process has with the daemon at once. They are never refused: the caller is
+/// tearing a machine down and has no later moment to ask again, so a refused
+/// detach is a device left attached for good (460 of 700 machines deleted at
+/// once left theirs). The ones past the bound wait their turn instead.
+pub const MAX_GIVING_BACK: usize = 64;
+
+struct Turns {
+    taken: Mutex<usize>,
+    freed: Condvar,
+}
+
+static GIVING_BACK: Turns = Turns {
+    taken: Mutex::new(0),
+    freed: Condvar::new(),
+};
+
+/// One request's turn with the daemon, held until dropped.
+struct Turn(&'static Turns);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *self.0.taken.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// Wait until fewer than `most` turns are taken, and take one.
+fn turn(turns: &'static Turns, most: usize) -> Turn {
+    let mut taken = turns.taken.lock().unwrap_or_else(PoisonError::into_inner);
+    while *taken >= most {
+        taken = turns
+            .freed
+            .wait(taken)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    *taken += 1;
+    Turn(turns)
+}
+
+/// Whether the control line gives something back to the daemon.
+fn gives_back(line: &str) -> bool {
+    matches!(line.split(' ').next(), Some("detach" | "delete"))
 }
 
 /// Whether `error` is the refusal [`in_flight`] gives when the daemon is behind.
@@ -107,7 +155,11 @@ impl Client {
                 "expected one command",
             ));
         }
-        let _in_flight = in_flight()?;
+        let (_turn, _in_flight) = if gives_back(line) {
+            (Some(turn(&GIVING_BACK, MAX_GIVING_BACK)), None)
+        } else {
+            (None, Some(in_flight()?))
+        };
         let mut stream = UnixStream::connect(&self.socket)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
@@ -348,6 +400,9 @@ impl Client {
     ) -> io::Result<String> {
         let line = operation.encode(volume)?;
         self.request(&line, limit).map_err(|e| {
+            if is_behind(&e) {
+                return e;
+            }
             if matches!(
                 e.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
@@ -537,6 +592,27 @@ mod tests {
     }
 
     /// Another error that would block is not taken for the daemon being behind.
+    #[test]
+    fn a_request_that_gives_back_waits_its_turn_and_is_not_refused() {
+        static TURNS: Turns = Turns {
+            taken: Mutex::new(0),
+            freed: Condvar::new(),
+        };
+        let first = turn(&TURNS, 1);
+        let second = std::thread::spawn(|| drop(turn(&TURNS, 1)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !second.is_finished(),
+            "the second took a turn that was held"
+        );
+        drop(first);
+        second.join().unwrap();
+        assert_eq!(*TURNS.taken.lock().unwrap(), 0);
+
+        assert!(gives_back("detach db") && gives_back("delete db"));
+        assert!(!gives_back("attach db --owner 0") && !gives_back("ensure db 20G"));
+    }
+
     #[test]
     fn only_the_bounds_refusal_reads_as_the_daemon_being_behind() {
         let other = std::io::Error::new(std::io::ErrorKind::WouldBlock, "socket would block");
