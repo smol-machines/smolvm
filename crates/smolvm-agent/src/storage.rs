@@ -7403,8 +7403,10 @@ fn crane_manifest(
     run_crane("manifest", image, oci_platform, auth, proxy, no_proxy)
 }
 
-// Older stores mark a cached layer `ok`, not its DiffID. Verify its blob
-// once, leaving the extracted tree alone, and record the DiffID.
+// Older stores mark a cached layer `ok`, not its DiffID, and a marker whose
+// bytes were not flushed before the VM died is empty. Either was created only
+// after the layer reached the disk, so verify its blob once, leaving the
+// extracted tree alone, and record the DiffID.
 fn upgrade_ok_markers(
     root: &Path,
     layers: &[String],
@@ -7419,7 +7421,11 @@ fn upgrade_ok_markers(
         let dir = root
             .join(LAYERS_DIR)
             .join(blob.trim_start_matches("sha256:"));
-        if is_layer_cached(&dir) && std::fs::read_to_string(layer_ok_marker(&dir))? == "ok" {
+        if !is_layer_cached(&dir) {
+            continue;
+        }
+        let marker = std::fs::read_to_string(layer_ok_marker(&dir))?;
+        if marker == "ok" || marker.is_empty() {
             verify_blob(blob, id)?;
             std::fs::write(layer_ok_marker(&dir), id)
                 .map_err(|e| StorageError::new(format!("write layer completion marker: {}", e)))?;
@@ -7676,7 +7682,7 @@ mod tests {
         // A blob that does not match the config fails the pull and keeps `ok`.
         std::fs::write(layer_ok_marker(&dir), "ok").unwrap();
         let wrong = format!("sha256:{}", "b".repeat(64));
-        let other = serde_json::json!({"rootfs":{"diff_ids":[wrong]}});
+        let other = serde_json::json!({"rootfs":{"diff_ids":[&wrong]}});
         assert!(upgrade_ok_markers(tmp.path(), &layers, &other, verify).is_err());
         assert_eq!(read(layer_ok_marker(&dir)), "ok");
         assert!(verified_diff_ids(tmp.path(), &layers, &other).is_err());
@@ -7686,6 +7692,17 @@ mod tests {
         assert_eq!(read(layer_ok_marker(&dir)), id);
         assert_eq!(read(dir.join("file")), "extracted");
         assert!(verified_diff_ids(tmp.path(), &layers, &config).is_ok());
+
+        // A VM that died before its marker's bytes were flushed leaves it empty.
+        std::fs::write(layer_ok_marker(&dir), "").unwrap();
+        upgrade_ok_markers(tmp.path(), &layers, &config, verify).unwrap();
+        assert_eq!(read(layer_ok_marker(&dir)), id);
+
+        // A marker naming another DiffID is not upgraded, and is still refused.
+        std::fs::write(layer_ok_marker(&dir), &wrong).unwrap();
+        upgrade_ok_markers(tmp.path(), &layers, &config, |_, _| panic!("fetched")).unwrap();
+        assert_eq!(read(layer_ok_marker(&dir)), wrong);
+        assert!(verified_diff_ids(tmp.path(), &layers, &config).is_err());
     }
 
     #[test]
