@@ -341,6 +341,8 @@ pub fn seed_manifest_from_vm(manifest: &mut PackManifest, vm: &VmRecord, assets:
 pub struct ValidatedManifestEgress {
     /// Private-range exceptions; `Some([])` blocks every private range.
     pub block_private: Option<Vec<String>>,
+    /// `--enforce-sni`, over the names in `dns_filter_hosts`.
+    pub enforce_sni: bool,
     /// Outbound CIDR allow-list carried with the pack.
     pub allowed_cidrs: Option<Vec<String>>,
     /// Hostnames and patterns permitted by the guest DNS filter.
@@ -350,16 +352,30 @@ pub struct ValidatedManifestEgress {
 }
 
 impl ValidatedManifestEgress {
+    /// Preserve deny rules and the private-range block when the caller
+    /// sets policy. Only the caller can grant exceptions in that case.
+    pub(crate) fn remove_inherited_grants(&mut self) {
+        if let Some(ranges) = &mut self.block_private {
+            ranges.clear();
+        }
+        self.egress_rules
+            .retain(|rule| rule.action == smolvm_protocol::RuleAction::Deny);
+    }
+
     /// Layer CLI policy over an artifact: replace an explicit allow list as a
     /// unit, retain inherited restrictions, and put new denies before allows.
     pub fn with_cli_overrides(
-        self,
+        mut self,
         allowed_cidrs: Option<Vec<String>>,
         dns_filter_hosts: Option<Vec<String>>,
         block_private: Option<Vec<String>>,
+        enforce_sni: bool,
         rules: Vec<smolvm_protocol::EgressRule>,
     ) -> Self {
         let replaces_allow_list = allowed_cidrs.is_some() || dns_filter_hosts.is_some();
+        if replaces_allow_list || block_private.is_some() || !rules.is_empty() {
+            self.remove_inherited_grants();
+        }
         let mut egress_rules: Vec<_> = rules
             .iter()
             .filter(|rule| rule.action == smolvm_protocol::RuleAction::Deny)
@@ -383,6 +399,7 @@ impl ValidatedManifestEgress {
                 self.dns_filter_hosts
             },
             block_private: block_private.or(self.block_private),
+            enforce_sni: enforce_sni || self.enforce_sni,
             egress_rules,
         }
     }
@@ -446,15 +463,35 @@ pub fn validated_manifest_egress(
             })
         })
         .collect::<crate::Result<Vec<_>>>()?;
+    if allowed_cidrs
+        .iter()
+        .flatten()
+        .chain(block_private.iter().flatten())
+        .any(|cidr| crate::machine_spec::reaches_the_host(Some(cidr)))
+        || dns_filter_hosts
+            .iter()
+            .flatten()
+            .any(|host| crate::machine_spec::names_the_host(host))
+        || egress_rules.iter().any(|rule| {
+            rule.action == smolvm_protocol::RuleAction::Allow
+                && crate::machine_spec::reaches_the_host(rule.cidr.as_deref())
+        })
+    {
+        return Err(crate::Error::config(
+            "packed network",
+            "a pack cannot grant access to this host",
+        ));
+    }
     Ok(ValidatedManifestEgress {
         block_private,
+        enforce_sni: false,
         allowed_cidrs,
         dns_filter_hosts,
         egress_rules,
     })
 }
 
-fn validate_packed_host_entry(entry: &str) -> std::result::Result<String, String> {
+pub(crate) fn validate_packed_host_entry(entry: &str) -> std::result::Result<String, String> {
     match entry.strip_prefix('=') {
         Some(exact) if !exact.starts_with("*.") => {
             smolvm_protocol::host_pattern::encode_strict(exact)
@@ -738,6 +775,7 @@ impl ExportVm {
                 disk_volumes: Vec::new(),
                 volume_mounts: Vec::new(),
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: None,
                 egress_rules: Vec::new(),
                 network_name: None,
@@ -2004,6 +2042,7 @@ fn flatten_qcow2_to_raw(qcow2_path: &Path, dest_raw: &Path) -> crate::Result<()>
             disk_volumes: Vec::new(),
             volume_mounts: Vec::new(),
             block_private: None,
+            enforce_sni: false,
             allowed_cidrs: None,
             egress_rules: Vec::new(),
             network_name: None,
@@ -2294,6 +2333,7 @@ mod from_vm_manifest_tests {
             validated_manifest_egress(&m).unwrap(),
             ValidatedManifestEgress {
                 block_private: rec.block_private,
+                enforce_sni: false,
                 allowed_cidrs: rec.allowed_cidrs,
                 dns_filter_hosts: rec.dns_filter_hosts,
                 egress_rules: rec.egress_rules,

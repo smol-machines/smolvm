@@ -196,7 +196,8 @@ where
         let Some(template) = template else {
             continue;
         };
-        let source = resolve_template_in_cache(cache_dir, template)?;
+        let file = open_template_in_cache(cache_dir, template)?;
+        let source = disk_utils::descriptor_path(&file, &cache_dir.join(template));
         let source_size = std::fs::metadata(&source)
             .map_err(|error| {
                 std::io::Error::new(
@@ -422,14 +423,8 @@ fn seed_one_disk(
         return Ok(());
     };
 
-    let src = resolve_template_in_cache(cache_dir, rel)?;
-    if !src.exists() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("VM-mode template not found: {}", src.display()),
-        ));
-    }
-    crate::disk_utils::clone_or_copy_file(&src, dest)
+    let file = open_template_in_cache(cache_dir, rel)?;
+    crate::disk_utils::clone_or_copy_pinned(&cache_dir.join(rel), &file, dest)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     // Grow back to the logical/requested size (set_len extends sparsely; the guest
@@ -470,7 +465,7 @@ fn create_disk_file(dest: &Path) -> std::io::Result<std::fs::File> {
 /// Resolve a pack template's relative path within `cache_dir`, rejecting anything
 /// that isn't a plain in-tree path (no `..`, absolute, or other escaping component)
 /// so a hostile pack manifest can't redirect the copy outside the cache.
-fn resolve_template_in_cache(cache_dir: &Path, rel: &str) -> std::io::Result<PathBuf> {
+fn open_template_in_cache(cache_dir: &Path, rel: &str) -> std::io::Result<std::fs::File> {
     let rel_path = Path::new(rel);
     let safe = !rel.is_empty()
         && rel_path
@@ -482,7 +477,17 @@ fn resolve_template_in_cache(cache_dir: &Path, rel: &str) -> std::io::Result<Pat
             format!("invalid VM-mode template path: {rel:?}"),
         ));
     }
-    Ok(cache_dir.join(rel_path))
+    let parts: Vec<_> = rel_path
+        .iter()
+        .map(|part| part.to_str().expect("UTF-8 template"))
+        .collect();
+    let (name, parents) = parts.split_last().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let parent = crate::nofollow::pin_dir(cache_dir, parents, false)?;
+    let file = parent.open_file(name, false)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular VM template"));
+    }
+    Ok(file)
 }
 
 /// Disk format version info (stored at `/.smolvm/version.json` in ext4 disk).
@@ -922,6 +927,26 @@ pub fn expand_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn template_copy_uses_the_checked_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let sub = cache.join("templates");
+        std::fs::create_dir_all(&sub).unwrap();
+        let source = sub.join("disk");
+        std::fs::write(&source, b"template").unwrap();
+        let pinned = open_template_in_cache(&cache, "templates/disk").unwrap();
+        std::fs::rename(&sub, dir.path().join("old")).unwrap();
+        std::os::unix::fs::symlink("../old", &sub).unwrap();
+        assert!(open_template_in_cache(&cache, "templates/disk").is_err());
+        std::os::unix::fs::symlink("../old/disk", cache.join("link")).unwrap();
+        assert!(open_template_in_cache(&cache, "link").is_err());
+        let dst = dir.path().join("copy");
+        disk_utils::clone_or_copy_pinned(&source, &pinned, &dst).unwrap();
+        assert_eq!(std::fs::read(dst).unwrap(), b"template");
+    }
 
     /// Seeding a machine's disks into a directory its VMM may own: a link at
     /// the disk's or its marker's name is replaced, never written through.

@@ -6491,23 +6491,7 @@ pub async fn paused_checkpoint(
             .db()
             .get_vm(&name)?
             .ok_or_else(|| SmolvmError::vm_not_found(&name))?;
-        if record.state != RecordState::Paused || record.is_process_alive() {
-            return Err(SmolvmError::agent_conflict(
-                "download paused checkpoint",
-                "machine must be paused",
-            ));
-        }
-        let path = record.paused_checkpoint.ok_or_else(|| {
-            SmolvmError::agent_conflict(
-                "download paused checkpoint",
-                "machine has no saved execution",
-            )
-        })?;
-        crate::portable_checkpoint::verified_sidecar_footer(&path)?;
-        // A download leaves the host, so it carries the layers a pause pinned.
-        // Only linking its inputs needs the locks: building it can take as long
-        // as the pause did, and a resume waiting on them waited that long too.
-        crate::portable_checkpoint::prepare_paused_export(&crate::agent::vm_data_dir(&name), &path)
+        crate::portable_checkpoint::PausedExport::prepare(&record)
     })
     .await?
     .map_err(ApiError::from)?;
@@ -6575,6 +6559,8 @@ async fn stop_machine_transaction(
     name: String,
     query: crate::api::types::StopQuery,
 ) -> Result<Json<MachineInfo>, ApiError> {
+    #[cfg(unix)]
+    let _releasing = crate::mighty_volume::releasing(&crate::agent::vm_data_dir(&name)).await;
     let _admission = state.db().admit_machine_mutation(&name)?;
     let stop_timeout = query.timeout;
     crate::workload::validate_stop_settings(None, stop_timeout).map_err(ApiError::BadRequest)?;
@@ -6993,6 +6979,8 @@ async fn delete_one_transaction(
     name: String,
     force: bool,
 ) -> Result<DeleteResponse, ApiError> {
+    #[cfg(unix)]
+    let _releasing = crate::mighty_volume::releasing(&crate::agent::vm_data_dir(&name)).await;
     let _admission = state.db().admit_machine_deletion(&name)?;
     // Hold the per-machine lifecycle lock across the whole delete so the layers
     // volume detach (before the data-dir removal) cannot race a concurrent
@@ -7932,6 +7920,7 @@ async fn fetch_cache_base(
                 "cache base sha256 is {actual}, expected {expected}"
             )));
         }
+        crate::data::disk::validate_cache_base(&partial.0).map_err(ApiError::BadRequest)?;
         match std::fs::hard_link(&partial.0, &target) {
             // Verified as it arrived, so a checkpoint of a machine on it need
             // not hash it again.
@@ -8015,6 +8004,7 @@ impl StagedBase {
     /// base that appeared meanwhile, and record its digest. Returns its size.
     fn install(self, dir: &std::path::Path, base: &str, digest: &str) -> Result<u64, ApiError> {
         let target = dir.join(base);
+        crate::data::disk::validate_cache_base(&self.0).map_err(ApiError::BadRequest)?;
         std::fs::hard_link(&self.0, &target).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 ApiError::Conflict(format!(
@@ -8395,9 +8385,8 @@ pub async fn set_machine_env(
     Ok(Json(machine_info(&name, &updated).await?))
 }
 
-/// Replace a stopped machine's extra CA roots, as `machine update
-/// --extra-ca-roots` does: they are added to its guest CA bundle and trusted by
-/// its credential interceptor from its next start. `null` removes them. A
+/// Replace a stopped machine's guest CA roots. Only the local operator can
+/// add trust roots to the credential interceptor. `null` removes the guest roots. A
 /// paused machine resumes with the trust it was paused with, so it is refused.
 #[utoipa::path(
     put,
@@ -8444,7 +8433,10 @@ pub async fn set_machine_extra_ca_roots(
         }
     }
     let updated = state
-        .update_vm(&name, move |r| r.extra_ca_roots = roots)
+        .update_vm(&name, move |r| {
+            r.extra_ca_roots = roots;
+            r.operator_ca_roots = false;
+        })
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!("machine '{}' disappeared during update", name))
@@ -9007,6 +8999,11 @@ pub(crate) fn create_spec_from_request(
         remote_volumes,
         disk_volumes,
         net: network.enabled(),
+        egress: matches!(
+            network,
+            crate::api::types::NetworkSetting::Policy(MachineNetwork::Blocked)
+        )
+        .then(crate::data::network::EgressPolicy::default),
         network_backend: *network_backend,
         guest_subnet: guest_subnet.clone(),
         ports: ports.iter().map(PortMapping::from).collect(),
@@ -9695,6 +9692,32 @@ mod tests {
     }
 
     #[test]
+    fn blocked_create_overrides_a_networked_pack() {
+        let req: CreateMachineRequest = serde_json::from_value(serde_json::json!({
+            "name": "blocked", "network": {"mode": "blocked"}
+        }))
+        .unwrap();
+        let spec = create_spec_from_request(&req, None).unwrap();
+        let mut pack = smolvm_pack::PackManifest::new(
+            "alpine".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        pack.network = true;
+        pack.allowed_cidrs = Some(vec!["192.0.2.0/24".into()]);
+        let record = crate::machine_spec::resolve(
+            crate::machine_spec::SpecSource::Pack(&pack),
+            spec,
+            crate::machine_spec::Caller::Api,
+        )
+        .unwrap()
+        .to_record("blocked")
+        .unwrap();
+        assert!(!record.outbound_without_credentials());
+    }
+
+    #[test]
     fn classify_launch_error_keeps_others_internal() {
         // An unrelated AddrInUse (no virtio context) must NOT be treated as a
         // published-port conflict — reallocating a port wouldn't help.
@@ -9717,6 +9740,21 @@ mod tests {
         drop(StagedBase(partial.clone()));
         assert!(!partial.exists());
         assert!(!dir.path().join("b-v1.qcow2").exists());
+    }
+
+    #[test]
+    fn a_staged_base_is_validated_before_its_name_is_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join(".pending");
+        let mut header = [0u8; 80];
+        header[..4].copy_from_slice(b"QFI\xfb");
+        header[4..8].copy_from_slice(&3u32.to_be_bytes());
+        header[8..16].copy_from_slice(&80u64.to_be_bytes());
+        std::fs::write(&partial, header).unwrap();
+        let result = StagedBase(partial.clone()).install(dir.path(), "base", "digest");
+        assert!(matches!(result, Err(ApiError::BadRequest(_))));
+        assert!(!dir.path().join("base").exists());
+        assert!(!partial.exists());
     }
 
     #[test]
@@ -10200,6 +10238,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn network_contract_api_and_embedded_reject_conflicting_blocks_atomically() {
+        let (_dir, state) = setup_test_state();
+        for name in ["named", "private"] {
+            let mut record = VmRecord::new(name.into(), 1, 512, vec![], vec![], true);
+            if name == "named" {
+                record.network_name = Some("team".into());
+            } else {
+                record.block_private = Some(vec![]);
+            }
+            state.db().insert_vm(name, &record).unwrap();
+            let result = set_machine_network(
+                State(state.clone()),
+                Path(name.into()),
+                Json(MachineNetwork::Blocked),
+            )
+            .await;
+            assert!(matches!(result, Err(ApiError::BadRequest(_))));
+            assert!(crate::embedded::control::set_egress_policy(
+                state.db(),
+                name,
+                &Default::default()
+            )
+            .is_err());
+            let saved = state.db().get_vm(name).unwrap().unwrap();
+            assert!(saved.network);
+            assert_eq!(record.network_name, saved.network_name);
+            assert_eq!(record.block_private, saved.block_private);
+        }
+    }
+
+    #[tokio::test]
     async fn network_is_replaced_in_the_cloud_api_shape_on_a_stopped_machine() {
         let (_dir, state) = setup_test_state();
         create_test_vm(state.db(), "net-vm", Some(20), Some(5));
@@ -10489,10 +10558,15 @@ mod tests {
         let key = rcgen::KeyPair::generate().unwrap();
         let pem = params.self_signed(&key).unwrap().pem();
 
+        state
+            .db()
+            .update_vm("roots-vm", |r| r.operator_ca_roots = true)
+            .unwrap();
         let _ = set(serde_json::json!({ "extraCaRoots": pem }))
             .await
             .unwrap();
         let saved = state.db().get_vm("roots-vm").unwrap().unwrap();
+        assert!(!saved.operator_ca_roots);
         assert_eq!(
             saved.extra_ca_roots,
             Some(smolvm_credentials::validate_extra_roots(&pem).unwrap())

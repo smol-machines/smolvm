@@ -692,7 +692,7 @@ pub struct RunCmd {
             // The one-shot pack runner has no way to apply these, so they are
             // refused by name rather than dropped; `machine create --from`
             // takes every one of them.
-            "block_private", "allow_private", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
+            "block_private", "allow_private", "enforce_sni", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
         help_heading = "Machine source"
     )]
     pub from: Option<PathBuf>,
@@ -907,6 +907,15 @@ pub struct RunCmd {
     /// registry (implies --block-private). Can be used multiple times.
     #[arg(long = "allow-private", value_name = "CIDR", value_parser = parse_cidr, help_heading = "Network")]
     pub allow_private: Vec<String>,
+
+    /// Also check the name a connection asks for against the --allow-host
+    /// list, not only its address: the TLS SNI (or HTTP Host header) must name
+    /// an allowed host. Without it, an allowed host's address admits every
+    /// other site served from it, such as on a shared CDN. Note that a
+    /// connection that names no host (SSH, a ClientHello with no SNI) is
+    /// refused. Requires --allow-host or --allow-host-pattern.
+    #[arg(long, help_heading = "Network")]
+    pub enforce_sni: bool,
 
     /// Let the guest reach services on the HOST's own loopback (127.0.0.1 / ::1),
     /// through its gateway or host.docker.internal. This is the default for a
@@ -1769,6 +1778,7 @@ impl RunCmd {
         params.nested_virt = params.nested_virt || self.nested_virt;
         params.rosetta = params.rosetta || self.rosetta;
         params.no_workspace = params.no_workspace || self.no_workspace;
+        params.enforce_sni = params.enforce_sni || self.enforce_sni;
         params.oci_platform = self.oci_platform.clone();
         params.guest_subnet = self.guest_subnet.clone();
         if self.guest_subnet.is_some() {
@@ -1799,6 +1809,11 @@ impl RunCmd {
             (Some(from_smolfile), None) => Some(from_smolfile),
             (None, some) => some,
         };
+        smolvm::machine_spec::check_sni_enforceable(
+            params.enforce_sni,
+            params.dns_filter_hosts.as_deref(),
+            "machine run",
+        )?;
         merge_cli_credentials(&mut params, &self.credential)?;
         // Checked now: an ephemeral machine boots before its spec is resolved.
         params.extra_ca_roots = crate::cli::host_network::join_extra_ca_roots([
@@ -2035,6 +2050,7 @@ impl RunCmd {
                         allowed_cidrs: params.allowed_cidrs.clone(),
                         dns_filter_hosts: params.dns_filter_hosts.clone(),
                         block_private: params.block_private.clone(),
+                        enforce_sni: params.enforce_sni,
                         egress_rules: params.egress_rules.clone(),
                     }),
                     secret_refs: params.secret_refs.clone(),
@@ -2200,6 +2216,7 @@ impl RunCmd {
                     allowed_cidrs: params.allowed_cidrs.clone(),
                     dns_filter_hosts: params.dns_filter_hosts.clone(),
                     block_private: params.block_private.clone(),
+                    enforce_sni: params.enforce_sni,
                     egress_rules: params.egress_rules.clone(),
                 }),
                 secret_refs: params.secret_refs.clone(),
@@ -2339,6 +2356,7 @@ impl RunCmd {
             disk_volumes: disk_volumes.clone(),
             volume_mounts: Vec::new(),
             block_private: params.block_private.clone(),
+            enforce_sni: params.enforce_sni,
         };
         // This launch also allows what the `--allow-host` names resolve to now,
         // as `machine start` does for a stored machine. A detached run's record
@@ -3052,10 +3070,9 @@ mod tests {
             &[],
         ));
 
-        // Outbound enabled via launch plan (e.g. --net or --guest-subnet) with no policy:
-        // the guest can pull directly.
+        // --guest-subnet sets params.net at creation, so the guest pulls directly.
         let mut resources = smolvm::agent::VmResources {
-            network: false,
+            network: true,
             guest_subnet: Some("10.42.0.0/24".to_string()),
             ..Default::default()
         };
@@ -3068,6 +3085,18 @@ mod tests {
             None,
             None,
             &[],
+        ));
+
+        // Blocking an existing machine keeps its link, with the host fetching.
+        resources.network = false;
+        let blocked = smolvm::network::plan_launch_network_with(&resources, None, 0, false);
+        assert!(!blocked.outbound);
+        assert!(super::run_egress_needs_host_fetch(
+            "alpine",
+            blocked.outbound,
+            None,
+            None,
+            &[]
         ));
 
         // Inbound-only ports without --net leave outbound false, so host fetches.
@@ -6064,6 +6093,15 @@ pub struct CreateCmd {
     #[arg(long = "allow-private", value_name = "CIDR", value_parser = parse_cidr)]
     pub allow_private: Vec<String>,
 
+    /// Also check the name a connection asks for against the --allow-host
+    /// list, not only its address: the TLS SNI (or HTTP Host header) must name
+    /// an allowed host. Without it, an allowed host's address admits every
+    /// other site served from it, such as on a shared CDN. Note that a
+    /// connection that names no host (SSH, a ClientHello with no SNI) is
+    /// refused. Requires --allow-host or --allow-host-pattern.
+    #[arg(long)]
+    pub enforce_sni: bool,
+
     /// Enable GPU acceleration (Vulkan via virtio-gpu)
     #[arg(long)]
     pub gpu: bool,
@@ -6306,7 +6344,15 @@ impl CreateCmd {
     /// Create the machine this command describes and return its record,
     /// without reporting it. Front ends that wrap `machine create` (the `smol`
     /// CLI) call this so every option takes the one path.
-    pub fn create(mut self) -> smolvm::Result<smolvm::VmRecord> {
+    pub fn create(self) -> smolvm::Result<smolvm::VmRecord> {
+        self.create_with_disk_sizes(&std::collections::HashMap::new())
+    }
+
+    /// Apply the account's disk sizes when first provisioning named volumes.
+    pub fn create_with_disk_sizes(
+        mut self,
+        _sizes: &std::collections::HashMap<String, u64>,
+    ) -> smolvm::Result<smolvm::VmRecord> {
         let host = crate::cli::host_network::HostNetwork::resolve(
             self.use_host_proxy,
             self.trust_host_certs,
@@ -6409,6 +6455,7 @@ impl CreateCmd {
         let volume_mounts = named_volumes
             .into_iter()
             .map(|(volume, target, read_only)| {
+                let size = _sizes.get(&volume).copied();
                 let (volume, namespace_key) =
                     smolvm::mighty_volume::in_namespace(self.volume_namespace.as_deref(), &volume)?;
                 let volume = smolvm::mighty_volume::StorageVolume::new(
@@ -6418,7 +6465,7 @@ impl CreateCmd {
                             .as_deref()
                             .unwrap_or(&smolvm::mighty_volume::default_daemon_dir()),
                     ),
-                    None,
+                    size,
                 )?
                 .with_attach_flags(
                     // A key named outright is the one used.
@@ -6572,6 +6619,7 @@ impl CreateCmd {
             outbound_localhost_only,
             block_private,
             allow_private,
+            enforce_sni,
             gpu,
             nested_virt,
             gpu_vram_mib,
@@ -6682,6 +6730,7 @@ impl CreateCmd {
             cli.net = true;
         }
         cli.nested_virt |= *nested_virt;
+        cli.enforce_sni |= *enforce_sni;
         if guest_subnet.is_some() {
             cli.guest_subnet = guest_subnet.clone();
         }
@@ -9272,7 +9321,9 @@ impl UpdateCmd {
                     roots.matches("BEGIN CERTIFICATE").count()
                 ));
                 r.extra_ca_roots = Some(roots.clone());
+                r.operator_ca_roots = true;
             } else if self.remove_extra_ca_roots && r.extra_ca_roots.take().is_some() {
+                r.operator_ca_roots = false;
                 changes.push("  extra CA roots: removed".to_string());
             }
 

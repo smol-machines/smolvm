@@ -2588,6 +2588,9 @@ fn capture_with_completion(
         .vms
         .get(name)
         .expect("validated checkpoint source must remain in its loaded config");
+    // Resolve the pack under the source lock, before freezing the guest or
+    // recording a pause. A missing input must leave execution untouched.
+    let packed_layers = checkpoint_packed_layers(name, vm)?;
     // The capture reads the disk files, so lazily restored ones are filled
     // first, while the guest still runs.
     #[cfg(unix)]
@@ -3154,7 +3157,6 @@ fn capture_with_completion(
     manifest.entrypoint = vm.entrypoint.clone();
     manifest.cpus = vm.cpus;
     manifest.mem = vm.mem;
-    let packed_layers = checkpoint_packed_layers(name, vm)?;
     let host_image = checkpoint_host_image(vm, &snapshot_dir)?;
     let credential_ca = checkpoint_credential_ca(name, vm, &snapshot_dir)?;
     let host_mounts = if options.host_mounts {
@@ -4645,6 +4647,26 @@ fn serve_checkpoint_host_image(
     })
 }
 
+// A registry blob can age out while its extracted layers are still mounted.
+// Only use a completed shared extraction tied to the exact digest the machine
+// booted from. A registry tag alone could now identify a different pack.
+fn evicted_registry_pack(
+    sidecar: &Path,
+    shared: &Path,
+    registry_ref: Option<&str>,
+) -> Option<(String, u32)> {
+    registry_ref.filter(|s| !s.is_empty())?;
+    let digest = smolvm_pack::extract::read_shared_artifact_sha256(shared).ok()?;
+    if sidecar.file_name()?.to_str()? != format!("sha256_{digest}")
+        || !smolvm_pack::extract::is_extracted(shared)
+        || !crate::agent::shared_layers_populated(&shared.join("layers"))
+    {
+        return None;
+    }
+    let checksum = u32::from_str_radix(shared.file_name()?.to_str()?, 16).ok()?;
+    Some((digest, checksum))
+}
+
 /// Identify the pack a machine mounts its image layers from, if any, so a
 /// restore can attach the same layers again.
 fn checkpoint_packed_layers(name: &str, vm: &VmRecord) -> Result<Option<CheckpointPackedLayers>> {
@@ -4655,38 +4677,45 @@ fn checkpoint_packed_layers(name: &str, vm: &VmRecord) -> Result<Option<Checkpoi
         return Ok(None);
     };
     let sidecar = Path::new(sidecar);
-    let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar)
-        .map_err(|error| Error::agent("read pack footer", error.to_string()))?;
-    // The shared store records the artifact digest when it extracts a pack;
-    // hash the sidecar only when that record is unavailable.
-    let recorded =
-        crate::agent::read_shared_pack_pointer(&crate::agent::machine_layers_cache_dir(name))
-            .and_then(|shared| smolvm_pack::extract::read_shared_artifact_sha256(&shared).ok());
-    let artifact_sha256 = match recorded {
-        Some(digest) => digest,
-        None => sha256_file(sidecar)?,
+    let shared =
+        crate::agent::read_shared_pack_pointer(&crate::agent::machine_layers_cache_dir(name));
+    let (artifact_sha256, footer_checksum) = if sidecar.try_exists()? {
+        let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar)
+            .map_err(|error| Error::agent("read pack footer", error.to_string()))?;
+        let recorded = shared
+            .as_ref()
+            .and_then(|shared| smolvm_pack::extract::read_shared_artifact_sha256(shared).ok());
+        let artifact_sha256 = match recorded {
+            Some(digest) => digest,
+            None => sha256_file(sidecar)?,
+        };
+        let digest = format!(
+            "sha256:{}",
+            artifact_sha256
+                .trim_start_matches("sha256:")
+                .to_ascii_lowercase()
+        );
+        let cache = smolvm_registry::BlobCache::open_default()
+            .map_err(|error| Error::agent("open pack cache", error.to_string()))?;
+        if cache.get(&digest).is_none() {
+            cache
+                .put_file_verified(&digest, sidecar)
+                .map_err(|error| Error::agent("cache checkpoint pack", error.to_string()))?;
+        }
+        (artifact_sha256, footer.checksum)
+    } else {
+        shared.as_deref().and_then(|path| evicted_registry_pack(sidecar, path, vm.source_registry_ref.as_deref()))
+            .ok_or_else(|| Error::agent_conflict("checkpoint machine",
+                "the source pack is missing and its identity cannot be recovered from the mounted layers. Restore the original pack and retry"))?
     };
-    let digest = format!(
-        "sha256:{}",
-        artifact_sha256
-            .trim_start_matches("sha256:")
-            .to_ascii_lowercase()
-    );
-    let cache = smolvm_registry::BlobCache::open_default()
-        .map_err(|error| Error::agent("open pack cache", error.to_string()))?;
-    if cache.get(&digest).is_none() {
-        cache
-            .put_file_verified(&digest, sidecar)
-            .map_err(|error| Error::agent("cache checkpoint pack", error.to_string()))?;
-    }
     // The window this machine's running guest booted with, when recorded for
     // its current VMM; otherwise restores use the legacy window.
     let dax_window_bytes = vm.pid.zip(vm.pid_start_time).and_then(|(pid, start)| {
         crate::agent::virtiofs::running_window(&crate::agent::vm_data_dir(name), pid as u32, start)
     });
     Ok(Some(CheckpointPackedLayers {
-        artifact_sha256: digest.trim_start_matches("sha256:").to_string(),
-        footer_checksum: footer.checksum,
+        artifact_sha256,
+        footer_checksum,
         registry_ref: vm.source_registry_ref.clone(),
         dax_window_bytes,
     }))
@@ -6365,6 +6394,48 @@ pub(crate) enum PausedExport {
     Build(PausedExportBuild),
 }
 
+impl PausedExport {
+    /// Caller holds the saved-execution and fork-source locks until all inputs are pinned.
+    pub(crate) fn prepare(record: &VmRecord) -> Result<Self> {
+        if record.state != RecordState::Paused || record.is_process_alive() {
+            return Err(Error::agent_conflict(
+                "download paused checkpoint",
+                "machine must be paused",
+            ));
+        }
+        let path = record.paused_checkpoint.as_deref().ok_or_else(|| {
+            Error::agent_conflict(
+                "download paused checkpoint",
+                "machine has no saved execution",
+            )
+        })?;
+        verified_sidecar_footer(path)?;
+        // A download leaves the host, so it carries the layers a pause pinned.
+        // Only linking its inputs needs the locks: building it can take as long
+        // as the pause did, and a resume waiting on them waited that long too.
+        prepare_paused_export(&crate::agent::vm_data_dir(&record.name), path)
+    }
+
+    /// Publish only a complete file, without overwriting an existing checkpoint.
+    pub(crate) fn write_to(self, output: &Path) -> Result<()> {
+        let parent = output
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let stage = tempfile::tempdir_in(parent)?;
+        let path = stage.path().join("export.smolcheckpoint");
+        match self {
+            Self::Ready(mut source) => {
+                let mut dest = create_private_file(&path)?;
+                std::io::copy(&mut source, &mut dest)?;
+            }
+            Self::Build(build) => build.pack_to(&path)?,
+        }
+        std::fs::hard_link(path, output)?;
+        Ok(())
+    }
+}
+
 /// A complete artifact's inputs, linked where nothing else touches them: the
 /// pause artifact and its pinned layers. Building from these needs none of the
 /// machine's locks, so a resume does not wait out the extract and repack.
@@ -6394,6 +6465,13 @@ pub(crate) fn prepare_paused_export(vm_data: &Path, artifact: &Path) -> Result<P
     // An artifact whose manifest cannot be read here is handed on as it is,
     // as before: building the export reads it again and says why.
     let manifest = smolvm_pack::packer::read_manifest_from_sidecar(artifact).ok();
+    if manifest
+        .as_ref()
+        .and_then(|m| m.checkpoint.as_ref())
+        .is_some_and(|cp| cp.volumes.iter().any(|v| v.moves && v.handoff.is_none()))
+    {
+        return Err(Error::agent("export paused checkpoint","the pause has no verified disk identity; check the volume daemon and capture a new pause"));
+    }
     let kept_source = match manifest.as_ref().and_then(|m| m.checkpoint.as_ref()) {
         Some(checkpoint) if checkpoint.memory_kept_beside => Some(
             kept_resume_inputs(vm_data, artifact, checkpoint)
@@ -6461,6 +6539,13 @@ pub(crate) fn prepare_paused_export(vm_data: &Path, artifact: &Path) -> Result<P
 impl PausedExportBuild {
     /// Build the complete artifact, open and already unlinked.
     pub(crate) fn build(self) -> Result<std::fs::File> {
+        let output = self.work.path().join("complete.smolcheckpoint");
+        self.pack_to(&output)?;
+        // The open file outlives the work directory.
+        Ok(std::fs::File::open(output)?)
+    }
+
+    fn pack_to(&self, output: &Path) -> Result<()> {
         let footer = ensure_checkpoint_layout(&self.artifact)?;
         let mut manifest = smolvm_pack::packer::read_manifest_from_sidecar(&self.artifact)
             .map_err(|error| Error::agent("read paused checkpoint", error.to_string()))?;
@@ -6495,16 +6580,14 @@ impl PausedExportBuild {
             }
             checkpoint.memory_kept_beside = false;
         }
-        let output = self.work.path().join("complete.smolcheckpoint");
         let collector = AssetCollector::new(staging)
             .map_err(|error| Error::agent("collect checkpoint assets", error.to_string()))?;
         Packer::new(manifest)
             .with_asset_collector(collector)
             .with_direct_artifact_io()
-            .pack_artifact(&output)
+            .pack_artifact(output)
             .map_err(|error| Error::agent("pack checkpoint", error.to_string()))?;
-        // The open file outlives the work directory.
-        Ok(std::fs::File::open(&output)?)
+        Ok(())
     }
 }
 
@@ -12171,6 +12254,79 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn exporting_a_local_pause_packs_ram_and_preserves_the_resume_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let vm = dir.path().join("machine");
+        std::fs::create_dir(&vm).unwrap();
+        let pause = vm.join("pause.smolcheckpoint");
+        let (assets, mut checkpoint) = installable_checkpoint();
+        checkpoint.memory_kept_beside = true;
+        let memory = assets.path().join(&checkpoint.memory.path);
+        let bytes = std::fs::read(&memory).unwrap();
+        std::fs::remove_file(memory).unwrap();
+        let mut manifest = smolvm_pack::format::PackManifest::new(
+            "vm://bare".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            checkpoint.host_platform.clone(),
+        );
+        manifest.checkpoint = Some(checkpoint.clone());
+        Packer::new(manifest)
+            .with_asset_collector(AssetCollector::new(assets.path().to_path_buf()).unwrap())
+            .pack_artifact(&pause)
+            .unwrap();
+
+        assert!(prepare_paused_export(&vm, &pause).is_err());
+        let (kept, mut image) = KeptResume::begin(&vm).unwrap();
+        image.write_all(&bytes).unwrap();
+        drop(image);
+        kept.finish(true, &assets.path().join(ASSET_DIR), &pause);
+        wait_for_kept_resume_publication();
+
+        let output = dir.path().join("move.smolcheckpoint");
+        prepare_paused_export(&vm, &pause)
+            .unwrap()
+            .write_to(&output)
+            .unwrap();
+        assert!(kept_resume_inputs(&vm, &pause, &checkpoint).is_some());
+        remove_paused_resume(&vm).unwrap();
+        std::fs::remove_file(pause).unwrap();
+
+        let exported = smolvm_pack::packer::read_manifest_from_sidecar(&output).unwrap();
+        assert!(!exported.checkpoint.unwrap().memory_kept_beside);
+        let extracted = dir.path().join("other-host");
+        let footer = verified_sidecar_footer(&output).unwrap();
+        smolvm_pack::extract::extract_checkpoint_sidecar(
+            &output,
+            &extracted,
+            &footer,
+            &[],
+            &[PathBuf::from(&checkpoint.memory.path)],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(extracted.join(checkpoint.memory.path)).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn exporting_a_complete_pause_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pause = dir.path().join("pause");
+        let output = dir.path().join("export");
+        std::fs::write(&pause, b"original").unwrap();
+        let export = || PausedExport::Ready(std::fs::File::open(&pause).unwrap()).write_to(&output);
+        export().unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"original");
+        std::fs::write(&output, b"other").unwrap();
+        assert!(export().is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"other");
+        assert_eq!(std::fs::read(&pause).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn kept_resume_inputs_serve_only_their_own_artifact() {
         let dir = tempfile::tempdir().unwrap();
         let vm = &dir.path().join("0123abcd");
@@ -12999,6 +13155,33 @@ mod tests {
         // this host's archive.
         let workload = checkpoint_workload(&record.name, &record).unwrap();
         assert_eq!(workload.image, "python:3.12-slim-bookworm@sha256:feedface");
+    }
+
+    #[test]
+    fn evicted_pack_needs_an_exact_extraction_and_registry_source() {
+        use smolvm_pack::extract;
+        let root = tempfile::tempdir().unwrap();
+        let shared = extract::shared_pack_dir(root.path(), 0x1234);
+        let digest = "a".repeat(64);
+        let missing = root.path().join(format!("sha256_{digest}"));
+        let source = Some("registry.example/team/app:latest");
+        std::fs::create_dir_all(shared.join("layers")).unwrap();
+        std::fs::write(extract::shared_artifact_sha256_path(&shared), &digest).unwrap();
+        assert!(evicted_registry_pack(&missing, &shared, source).is_none());
+        extract::mark_extracted(&shared).unwrap();
+        assert!(evicted_registry_pack(&missing, &shared, source).is_none());
+        std::fs::create_dir(shared.join("layers/base")).unwrap();
+        assert_eq!(
+            evicted_registry_pack(&missing, &shared, source),
+            Some((digest, 0x1234))
+        );
+        assert!(evicted_registry_pack(&missing, &shared, None).is_none());
+        std::fs::write(
+            extract::shared_artifact_sha256_path(&shared),
+            "b".repeat(64),
+        )
+        .unwrap();
+        assert!(evicted_registry_pack(&missing, &shared, source).is_none());
     }
 
     #[test]

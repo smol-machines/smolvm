@@ -98,6 +98,13 @@ pub fn parse_env_spec(spec: &str) -> Option<(String, String)> {
     }
 }
 
+/// Image and pack defaults may set literal values only. A bare name
+/// carries no value and never asks for the caller's environment.
+pub fn artifact_env_entry(spec: &str) -> Option<(String, String)> {
+    let (key, value) = spec.split_once('=')?;
+    (!key.is_empty()).then(|| (key.to_owned(), value.to_owned()))
+}
+
 /// Parse `KEY=VALUE` entries that arrived in an API request.
 ///
 /// Unlike [`parse_env_list`], every entry must name its value: a bare `KEY`
@@ -526,6 +533,16 @@ mod tests {
     /// API env entries must carry their value: a bare name must never pull the
     /// server's own variable into a caller's machine, and a malformed entry is
     /// refused rather than dropped.
+    #[test]
+    fn artifact_defaults_are_literal() {
+        assert_eq!(artifact_env_entry("PATH"), None);
+        assert_eq!(
+            artifact_env_entry("A=b=c"),
+            Some(("A".into(), "b=c".into()))
+        );
+        assert_eq!(artifact_env_entry("A="), Some(("A".into(), String::new())));
+    }
+
     #[test]
     fn request_env_needs_explicit_values_and_never_reads_the_server_env() {
         std::env::set_var("SMOLVM_TEST_SERVER_ONLY", "server-secret");

@@ -302,6 +302,8 @@ pub(crate) fn register(
 ) -> ApiResult<ImageRecord> {
     let config: serde_json::Value = serde_json::from_slice(&image.config)
         .map_err(|e| ApiError::bad_request(format!("image config: {e}")))?;
+    crate::image_store::verify_image_layers(&config, &image.layers)
+        .map_err(|e| ApiError::bad_request(format!("verify image layers: {e}")))?;
     let archive = work.join(format!("{}.tar", image.id().trim_start_matches("sha256:")));
     write_archive(&archive, &[(image.clone(), tags.to_vec())])
         .map_err(io_error("write the image archive"))?;
@@ -1218,7 +1220,7 @@ pub(crate) async fn fetch_on_host(
     pull_ref: &str,
     auth: &crate::registry::PullAuth,
 ) -> ApiResult<String> {
-    crate::image_store::fetch_image_archive(pull_ref, auth)
+    crate::image_store::fetch_engine_archive(pull_ref, auth)
         .await
         .map(|f| f.local)
         .map_err(|e| ApiError::internal(format!("fetch {pull_ref}: {e}")))

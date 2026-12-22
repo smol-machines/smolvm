@@ -2353,7 +2353,7 @@
         "tags": [
           "Machines"
         ],
-        "summary": "Replace a stopped machine's extra CA roots, as `machine update\n--extra-ca-roots` does: they are added to its guest CA bundle and trusted by\nits credential interceptor from its next start. `null` removes them. A\npaused machine resumes with the trust it was paused with, so it is refused.",
+        "summary": "Replace a stopped machine's guest CA roots. Only the local operator can\nadd trust roots to the credential interceptor. `null` removes the guest roots. A\npaused machine resumes with the trust it was paused with, so it is refused.",
         "operationId": "set_machine_extra_ca_roots",
         "parameters": [
           {
@@ -5252,7 +5252,7 @@
               "string",
               "null"
             ],
-            "description": "Extra CA roots the machine trusts beside the public ones, as PEM\ncertificates (the content, never a path on the server; at most 2 MiB).\nThey are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,\nwhich `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and\ntrusted by the machine's credential interceptor for upstream\nconnections. Anything but certificates, such as a private key, is\nrefused."
+            "description": "Extra CA roots the machine trusts beside the public ones, as PEM\ncertificates (the content, never a path on the server; at most 2 MiB).\nThey are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,\nwhich `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name).\nThey do not extend the credential interceptor's upstream trust.\nAnything but certificates, such as a private key, is\nrefused."
           },
           "from": {
             "type": [
@@ -8507,6 +8507,10 @@
               "type": "object"
             },
             "description": "Ordered transport, CIDR and port rules applied before legacy egress policy."
+          },
+          "enforceSni": {
+            "type": "boolean",
+            "description": "Also hold a connection to the names in `allowed_hosts`, not only to\ntheir addresses: the TLS SNI (or HTTP `Host`) of each connection must\nname an allowed host. Without it an allowed host's address admits every\nother site served from it, such as on a shared CDN. Fails closed: a\nconnection that names no host is refused. Needs `allowed_hosts`."
           },
           "gpu": {
             "type": [

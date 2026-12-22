@@ -610,6 +610,9 @@ pub struct CheckpointVolume {
     /// host of the same store) goes on with that same volume.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moves: bool,
+    /// Store identity and attachment generation held at pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<(u64, u64)>,
 }
 
 /// Compatibility and payload metadata for a portable live checkpoint.

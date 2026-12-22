@@ -451,10 +451,19 @@ fn pack_has_image_layers(sidecar: &Path) -> bool {
         .unwrap_or(true)
 }
 
-fn shared_layers_populated(layers: &Path) -> bool {
+pub(crate) fn shared_layers_populated(layers: &Path) -> bool {
     std::fs::read_dir(layers)
         .map(|rd| rd.flatten().any(|e| e.path().is_dir()))
         .unwrap_or(false)
+}
+
+fn check_private_pack_mountpoint(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(Error::agent("start machine", "invalid pack mountpoint")),
+        Err(e) => Err(Error::agent("inspect pack mountpoint", e.to_string())),
+    }
 }
 
 impl LaunchFeatures {
@@ -531,6 +540,9 @@ impl LaunchFeatures {
         // `agent-rootfs/` as an image layer alongside `layers/`, surfacing the
         // pack's internals (`<digest>/`, `<digest>.tar`, `layer-order`) at the
         // container `/` and running the agent rootfs instead of the real image.
+        if crate::process::vm_uid_drop_active() {
+            check_private_pack_mountpoint(layers_cache_dir)?;
+        }
         if let Some(shared) = super::read_shared_pack_pointer(layers_cache_dir) {
             let layers = shared.join("layers");
             // Self-heal: the shared entry's dir survived but its `layers/` holds
@@ -611,6 +623,28 @@ impl LaunchFeatures {
             }
             let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar)
                 .map_err(|e| Error::agent("read sidecar footer", e.to_string()))?;
+            // On a privileged Linux node the machine uid controls this
+            // directory. Rebuild only in the node's shared store and use the
+            // existing private idmapped mount for the guest.
+            #[cfg(target_os = "linux")]
+            if crate::process::vm_uid_drop_active() {
+                let lease = crate::artifact_cache::materialize_shared_pack_lease(
+                    sidecar,
+                    &footer,
+                    layers_cache_dir,
+                    false,
+                )
+                .map_err(|e| Error::agent("restore shared pack", e.to_string()))?;
+                if has_image_layers {
+                    let layers = lease.shared_dir.join("layers");
+                    if !shared_layers_populated(&layers) {
+                        return Err(Error::agent("restore shared pack", "missing packed layers"));
+                    }
+                    self.packed_layers_dir = Some(layers_cache_dir.to_path_buf());
+                    self.pack_idmap_source = Some(layers);
+                }
+                return Ok(self);
+            }
             smolvm_pack::extract::extract_sidecar(
                 sidecar,
                 layers_cache_dir,
@@ -621,7 +655,7 @@ impl LaunchFeatures {
             .map_err(|e| Error::agent("extract sidecar", e.to_string()))?;
         }
 
-        if has_image_layers {
+        if has_image_layers && !crate::process::vm_uid_drop_active() {
             repair_layer_owners_before_launch(layers_cache_dir);
         }
         if !has_image_layers {
@@ -1513,6 +1547,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                         Some(exceptions) => policy.with_private_floor(exceptions),
                         None => Ok(policy),
                     })
+                    .map(|policy| policy.with_sni_enforcement(resources.enforce_sni))
                     .map_err(|reason| Error::agent("egress rules", reason))?
                 } else {
                     // Networked only to serve published ports: inbound only,
@@ -3635,6 +3670,17 @@ fn repair_layer_owners_before_launch(cache_dir: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn private_pack_mountpoint_must_be_a_real_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        assert!(super::check_private_pack_mountpoint(&pack).is_ok());
+        std::os::unix::fs::symlink(dir.path(), &pack).unwrap();
+        assert!(super::check_private_pack_mountpoint(&pack).is_err());
+        assert!(super::check_private_pack_mountpoint(dir.path()).is_ok());
+    }
+
     /// A new overlay is made in a private directory and renamed over its
     /// name: a link the machine left there is replaced, never written through.
     #[cfg(unix)]

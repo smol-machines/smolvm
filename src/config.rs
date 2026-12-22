@@ -516,6 +516,11 @@ pub struct VmRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_private: Option<Vec<String>>,
 
+    /// Enforce the allow-host list by TLS SNI and HTTP `Host` as well as by
+    /// address (`--enforce-sni`). See `VmResources::enforce_sni`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce_sni: bool,
+
     /// Volume mounts (host_path, guest_path, read_only).
     #[serde(default)]
     pub mounts: Vec<(String, String, bool)>,
@@ -815,11 +820,15 @@ pub struct VmRecord {
 
     /// Extra CA roots (PEM certificates, validated and re-encoded at create or
     /// update) the machine trusts beside the public ones: appended to the
-    /// guest's CA bundle and trusted by its credential interceptor for
-    /// upstream connections. Stored whole, so a start never reads the file
+    /// guest's CA bundle. Stored whole, so a start never reads the file
     /// they came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_ca_roots: Option<String>,
+
+    /// Only roots configured locally by the operator extend the interceptor's
+    /// trust. Older records without provenance keep their guest bundle only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub operator_ca_roots: bool,
 
     /// Boot with the extra CA roots mount even while the machine has no roots:
     /// it was restored from a checkpoint whose guest had the mount, and a
@@ -1127,6 +1136,7 @@ impl VmRecord {
             cache_disk: None,
             disk_volumes: Vec::new(),
             block_private: None,
+            enforce_sni: false,
             mounts,
             staged_mounts: Vec::new(),
             recorded_ownership: false,
@@ -1189,6 +1199,7 @@ impl VmRecord {
             dns_filter_hosts: None,
             credential_policy: None,
             extra_ca_roots: None,
+            operator_ca_roots: false,
             extra_ca_roots_mount: false,
             external_interceptor_required: false,
             mediated_egress_required: false,
@@ -1249,6 +1260,7 @@ impl VmRecord {
             cache_disk: None,
             disk_volumes: Vec::new(),
             block_private: None,
+            enforce_sni: false,
             mounts,
             staged_mounts: Vec::new(),
             recorded_ownership: false,
@@ -1311,6 +1323,7 @@ impl VmRecord {
             dns_filter_hosts: None,
             credential_policy: None,
             extra_ca_roots: None,
+            operator_ca_roots: false,
             extra_ca_roots_mount: false,
             external_interceptor_required: false,
             mediated_egress_required: false,
@@ -1732,7 +1745,8 @@ impl VmRecord {
         let resumes_saved_memory =
             self.paused_checkpoint.is_some() || self.checkpoint_head.is_some();
         let before = self.launch_network_plan().backend;
-        let after = next.launch_network_plan().backend;
+        let plan = next.launch_network_plan();
+        let after = plan.backend;
         // An allow list (deny-all included) is enforced by virtio-net's
         // host-side stack only; on TSI it would be silently unenforced. A
         // machine pinned to TSI (explicitly, or by a checkpoint it resumes)
@@ -1764,6 +1778,12 @@ impl VmRecord {
                      rather than turning the network off), or recreate the machine",
                     self.name
                 ),
+            ));
+        }
+        if !network && plan.outbound {
+            return Err(crate::Error::config(
+                "egress policy",
+                "these settings require outbound networking; remove network memberships and private network policy before blocking networking",
             ));
         }
         *self = next;
@@ -2057,6 +2077,7 @@ impl VmRecord {
             disk_volumes: self.disk_volumes.clone(),
             volume_mounts: Vec::new(),
             block_private: self.block_private.clone(),
+            enforce_sni: self.enforce_sni,
             allowed_cidrs: self.allowed_cidrs.clone(),
             egress_rules: self.egress_rules.clone(),
             dns: self.dns,
@@ -3309,6 +3330,23 @@ mod tests {
 
     fn networked(name: &str) -> VmRecord {
         VmRecord::new(name.into(), 1, 512, vec![], vec![], true)
+    }
+
+    #[test]
+    fn network_contract_block_checks_the_launch_plan() {
+        let mut named = networked("named");
+        named.network_name = Some("team".into());
+        let mut private = networked("private");
+        private.block_private = Some(vec![]);
+        let blocked = network::EgressPolicy::default();
+        for mut record in [named, private] {
+            assert!(record.apply_egress_policy(&blocked).is_err());
+            assert!(record.network);
+        }
+        let mut subnet = networked("subnet");
+        subnet.guest_subnet = Some("10.200.0.0/30".into());
+        subnet.apply_egress_policy(&blocked).unwrap();
+        assert!(!subnet.launch_network_plan().outbound);
     }
 
     #[test]

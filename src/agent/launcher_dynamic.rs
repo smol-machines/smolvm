@@ -124,27 +124,16 @@ pub fn launch_agent_vm_dynamic(
     // Raise file descriptor limits
     raise_fd_limits();
 
-    // Set library path so libkrun can find libkrunfw. Only consumed by the
-    // macos/linux env-var blocks below, so unused on other targets (Windows).
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux")),
-        allow(unused_variables)
-    )]
-    let lib_dir = config
-        .rootfs_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("lib");
+    // Late lookups must use the runtime already selected by the loader.
+    // The guest rootfs can come from an unrelated downloaded sidecar.
     #[cfg(target_os = "macos")]
-    {
-        let lib_path = lib_dir.to_string_lossy();
-        unsafe { std::env::set_var("DYLD_LIBRARY_PATH", lib_path.as_ref()) };
-    }
+    unsafe {
+        std::env::set_var("DYLD_LIBRARY_PATH", krun.library_dir())
+    };
     #[cfg(target_os = "linux")]
-    {
-        let lib_path = lib_dir.to_string_lossy();
-        unsafe { std::env::set_var("LD_LIBRARY_PATH", lib_path.as_ref()) };
-    }
+    unsafe {
+        std::env::set_var("LD_LIBRARY_PATH", krun.library_dir())
+    };
 
     // SAFETY: Each FFI call below is individually wrapped in unsafe.
     // All CString/pointer construction is safe Rust outside the unsafe blocks.
@@ -484,6 +473,7 @@ pub fn launch_agent_vm_dynamic(
                     Some(exceptions) => policy.with_private_floor(exceptions),
                     None => Ok(policy),
                 })
+                .map(|policy| policy.with_sni_enforcement(config.resources.enforce_sni))
                 .map_err(|reason| format!("invalid egress rules: {reason}"))?
             } else {
                 // Networked only to serve published ports: inbound only,

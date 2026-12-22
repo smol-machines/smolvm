@@ -490,7 +490,8 @@ impl Default for UdpSocketTable {
 
 /// Whether the gateway should relay a guest UDP datagram to this destination.
 /// DNS (:53) is excluded — it has its own intercept-and-filter path. Egress
-/// policy applies exactly as for TCP (static CIDRs + DNS-learned IPs).
+/// policy applies exactly as for TCP (static CIDRs + DNS-learned IPs), and
+/// name enforcement refuses what no egress rule admits.
 pub fn should_relay_udp(destination: SocketAddr, egress: &EgressPolicy) -> bool {
     destination.port() != 53
         && egress.allows_flow(
@@ -498,6 +499,7 @@ pub fn should_relay_udp(destination: SocketAddr, egress: &EgressPolicy) -> bool 
             destination.ip(),
             Some(destination.port()),
         )
+        && !egress.refuses_udp_unnamed(destination)
 }
 
 fn endpoint_to_socket_addr(endpoint: smoltcp::wire::IpEndpoint) -> SocketAddr {

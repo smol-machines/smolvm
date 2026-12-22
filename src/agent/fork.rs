@@ -81,6 +81,30 @@ fn pin_machine_subdir(
     }
 }
 
+/// A held index cannot be redirected by renaming it. Its children must
+/// also stay put during privileged preparation. Older starts handed the
+/// index itself to the VMM along with its generation directories.
+#[cfg(target_os = "linux")]
+fn protect_generation_index(
+    index: &crate::nofollow::PinnedDir,
+    vm_uid: u32,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = index.open()?;
+    let owner = dir.metadata()?.uid();
+    let service = unsafe { libc::geteuid() };
+    if owner != service {
+        if owner != vm_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unexpected disk generation index owner",
+            ));
+        }
+        std::os::unix::fs::fchown(&dir, Some(service), None)?;
+    }
+    dir.set_permissions(std::fs::Permissions::from_mode(0o711))
+}
+
 /// Remove a snapshot or disk generation `<machine>/<root>/<id>` (a path as
 /// smolvm names it, never a held one) with everything in it, no link on the
 /// way or inside followed: a machine's `s` swapped for a link to another
@@ -1564,6 +1588,11 @@ fn prepare_running_disk_generation(
     // link to a host directory between root's create, rename and chown.
     let disk_root = pin_machine_subdir(gdir, "d", true)
         .map_err(|error| Error::agent("create disk generation root", error.to_string()))?;
+    #[cfg(target_os = "linux")]
+    if let Some((uid, _)) = vm_ids {
+        protect_generation_index(&disk_root, uid)
+            .map_err(|error| Error::agent("secure disk generation index", error.to_string()))?;
+    }
     let generation_disk_dir = disk_root.join(generation_name);
     std::fs::create_dir(&generation_disk_dir)
         .map_err(|error| Error::agent("create disk generation", error.to_string()))?;
@@ -1584,10 +1613,13 @@ fn prepare_running_disk_generation(
         let active = gdir.join(Path::new(raw).with_extension("qcow2"));
         let base = if format == DiskFormat::Qcow2 {
             let generation_base = generation_disk_dir.join(format!("{id}.base.qcow2"));
-            if let Err(error) = stage_relocated_qcow2_backings(&base, &generation_base, owner) {
-                rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
-                return Err(error);
-            }
+            let pinned = match stage_relocated_qcow2_backings(&base, &generation_base, owner) {
+                Ok(file) => file,
+                Err(error) => {
+                    rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
+                    return Err(error);
+                }
+            };
             if let Err(error) = std::fs::rename(&base, &generation_base) {
                 rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
                 return Err(Error::agent(
@@ -1600,6 +1632,10 @@ fn prepare_running_disk_generation(
                 ));
             }
             rotations.push((generation_base.clone(), base));
+            if let Err(error) = verify_rotated_layer(&pinned, &generation_base) {
+                rollback_prepared_disk_generation(&overlays, &rotations, &generation_disk_dir);
+                return Err(error);
+            }
             generation_base
         } else {
             base
@@ -2087,6 +2123,24 @@ fn refuse_linked_disk(disk: &Path) -> Result<()> {
     }
 }
 
+/// Compare the installed name to the still-open source before publishing it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_rotated_layer(file: &File, dest: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let inspect = |e: std::io::Error| Error::agent("check rotated disk", e.to_string());
+    let original = file.metadata().map_err(inspect)?;
+    let installed = dest.symlink_metadata().map_err(inspect)?;
+    if !installed.is_file()
+        || (installed.dev(), installed.ino()) != (original.dev(), original.ino())
+    {
+        return Err(Error::agent(
+            "check rotated disk",
+            "disk changed during rotation",
+        ));
+    }
+    Ok(())
+}
+
 /// Open a disk layer to read its header: never through a link at its name,
 /// never blocking on a FIFO, only a regular file.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2125,11 +2179,14 @@ pub(super) fn stage_relocated_qcow2_backings(
     source_top: &Path,
     relocated_top: &Path,
     owner: Option<u32>,
-) -> Result<()> {
+) -> Result<File> {
     use std::os::unix::fs::MetadataExt;
     use std::path::Component;
 
+    let top =
+        open_disk_header(source_top).map_err(|e| Error::agent("pin fork disk", e.to_string()))?;
     let admitted = crate::disk_grants::admit_chain(source_top, owner, "branch relocation")?;
+    admitted.check(&top, source_top)?;
     let mut source = source_top.canonicalize().map_err(|error| {
         Error::agent(
             "stage fork disk backing",
@@ -2146,12 +2203,12 @@ pub(super) fn stage_relocated_qcow2_backings(
             ));
         }
         let Some(backing) = qcow2_backing_name(&source)? else {
-            return Ok(());
+            return Ok(top);
         };
         let backing_is_raw =
             qcow2_backing_format(&source)? == Some(crate::data::disk::DiskFormat::Raw);
         if backing.is_absolute() {
-            return Ok(());
+            return Ok(top);
         }
         if !backing
             .components()
@@ -2184,6 +2241,32 @@ pub(super) fn stage_relocated_qcow2_backings(
         if let Some(parent) = relocated_next.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| Error::agent("stage fork disk backing", error.to_string()))?;
+        }
+        let pinned = admitted.open(&source_next)?;
+        // Generation ownership is handed to the VM. Preserve hard links for
+        // its own files and tagged immutable checkpoint layers only.
+        #[cfg(target_os = "linux")]
+        {
+            let meta = pinned
+                .metadata()
+                .map_err(|e| Error::agent("inspect backing", e.to_string()))?;
+            if owner.is_some_and(|uid| uid != 0 && uid != meta.uid())
+                && !crate::process::is_checkpoint_backing(&pinned)
+            {
+                if relocated_next.symlink_metadata().is_ok() {
+                    return Err(Error::agent(
+                        "stage fork disk backing",
+                        "backing name in use",
+                    ));
+                }
+                crate::disk_utils::clone_or_copy_pinned(&source_next, &pinned, &relocated_next)?;
+                if backing_is_raw {
+                    return Ok(top);
+                }
+                source = source_next;
+                relocated = relocated_next;
+                continue;
+            }
         }
         let linked = match std::fs::hard_link(&source_next, &relocated_next) {
             Ok(()) => true,
@@ -2220,7 +2303,7 @@ pub(super) fn stage_relocated_qcow2_backings(
         };
         // The name was resolved apart from the walk, and the VMM may have
         // swapped it since: only a file the walk admitted may stay linked.
-        if let Err(error) = admitted.check_path(&relocated_next) {
+        if let Err(error) = verify_rotated_layer(&pinned, &relocated_next) {
             if linked {
                 let _ = std::fs::remove_file(&relocated_next);
             }
@@ -2228,7 +2311,7 @@ pub(super) fn stage_relocated_qcow2_backings(
         }
         // A raw backing is linked like any other, but never read as qcow2.
         if backing_is_raw {
-            return Ok(());
+            return Ok(top);
         }
         source = source_next;
         relocated = relocated_next;
@@ -5729,6 +5812,46 @@ tmpfs /tmp tmpfs rw 0 0
     /// for a link to a host directory is refused, never chmodded through.
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires root to verify generation index ownership"]
+    fn generation_index_reclaims_only_the_current_machines_directory() {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let machine = tempfile::tempdir().unwrap();
+        let index = pin_machine_subdir(machine.path(), "d", true).unwrap();
+        let dir = index.open().unwrap();
+        std::os::unix::fs::fchown(&dir, Some(2_000_000), None).unwrap();
+        assert!(protect_generation_index(&index, 2_000_001).is_err());
+        assert_eq!(dir.metadata().unwrap().uid(), 2_000_000);
+        protect_generation_index(&index, 2_000_000).unwrap();
+        let metadata = dir.metadata().unwrap();
+        assert_eq!(metadata.uid(), 0);
+        assert_eq!(metadata.mode() & 0o777, 0o711);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_index_is_secured_through_its_handle() {
+        use std::os::unix::fs::PermissionsExt;
+        let machine = tempfile::tempdir().unwrap();
+        let root = pin_machine_subdir(machine.path(), "d", true).unwrap();
+        let moved = machine.path().join("previous");
+        std::fs::rename(machine.path().join("d"), &moved).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let original = other.path().metadata().unwrap().permissions().mode();
+        std::os::unix::fs::symlink(other.path(), machine.path().join("d")).unwrap();
+        protect_generation_index(&root, 2000000).unwrap();
+        assert_eq!(
+            moved.metadata().unwrap().permissions().mode() & 0o777,
+            0o711
+        );
+        assert_eq!(
+            other.path().metadata().unwrap().permissions().mode(),
+            original
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn snapshot_permissions_never_follow_a_linked_index_or_generation() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
@@ -6130,6 +6253,30 @@ tmpfs /tmp tmpfs rw 0 0
             .unwrap_err()
             .to_string()
             .contains("cycle"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relocating_for_another_owner_keeps_shared_layers_private() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let raw = temp.path().join("0");
+        std::fs::write(&raw, [0u8; 512]).unwrap();
+        let top = temp.path().join("storage.qcow2");
+        write_test_qcow2(&top, Some("0"));
+        let dest = temp.path().join("gen/disk");
+        let meta = raw.metadata().unwrap();
+        let file = stage_relocated_qcow2_backings(&top, &dest, Some(meta.uid() + 1)).unwrap();
+        let private = temp.path().join("gen/0");
+        assert_ne!(meta.ino(), private.metadata().unwrap().ino());
+        assert_eq!(
+            std::fs::read(&raw).unwrap(),
+            std::fs::read(private).unwrap()
+        );
+        std::fs::write(&dest, []).unwrap();
+        assert!(verify_rotated_layer(&file, &dest).is_err());
+        std::fs::rename(top, &dest).unwrap();
+        verify_rotated_layer(&file, &dest).unwrap();
     }
 
     #[cfg(target_os = "linux")]

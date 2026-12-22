@@ -215,6 +215,13 @@ pub struct ResourceSpec {
     /// them by name. Combine with `allowed_cidrs` to also permit fixed ranges.
     #[serde(default)]
     pub allowed_hosts: Option<Vec<String>>,
+    /// Also hold a connection to the names in `allowed_hosts`, not only to
+    /// their addresses: the TLS SNI (or HTTP `Host`) of each connection must
+    /// name an allowed host. Without it an allowed host's address admits every
+    /// other site served from it, such as on a shared CDN. Fails closed: a
+    /// connection that names no host is refused. Needs `allowed_hosts`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce_sni: bool,
     /// Credential bindings substituted by the host: the workload receives a
     /// placeholder in each `environment_variable` and the real value is
     /// injected only on HTTPS requests to that binding's `allowed_hosts`.
@@ -1354,9 +1361,9 @@ pub struct CreateMachineRequest {
     /// Extra CA roots the machine trusts beside the public ones, as PEM
     /// certificates (the content, never a path on the server; at most 2 MiB).
     /// They are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,
-    /// which `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and
-    /// trusted by the machine's credential interceptor for upstream
-    /// connections. Anything but certificates, such as a private key, is
+    /// which `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name).
+    /// They do not extend the credential interceptor's upstream trust.
+    /// Anything but certificates, such as a private key, is
     /// refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_ca_roots: Option<String>,

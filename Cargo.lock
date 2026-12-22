@@ -4281,6 +4281,7 @@ dependencies = [
  "hex",
  "libc",
  "ring",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4390,6 +4391,7 @@ version = "1.40.12"
 dependencies = [
  "flate2",
  "libc",
+ "sha2 0.10.9",
  "smolvm-tar",
  "tempfile",
  "tracing",
