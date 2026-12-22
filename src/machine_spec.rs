@@ -423,6 +423,14 @@ pub enum Caller {
 }
 
 impl Caller {
+    /// Whether extra CA roots this caller gives a new machine extend the host's
+    /// trust: the credential interceptor's, not just the guest's. A remote API
+    /// client's roots stay in the guest. A restore, which resolves as embedded
+    /// for every caller, trusts the CLI's only.
+    fn sets_host_trust(self) -> bool {
+        matches!(self, Caller::Cli | Caller::Embedded)
+    }
+
     fn secret_scope(self) -> crate::secrets::ResolutionScope {
         match self {
             Caller::Cli | Caller::Embedded => crate::secrets::ResolutionScope::TrustedLocal,
@@ -1891,7 +1899,7 @@ impl ResolvedSpec {
         record.set_port_mappings(&self.ports);
         record.credential_policy = self.credentials.clone();
         record.extra_ca_roots = self.extra_ca_roots.clone();
-        record.operator_ca_roots = self.caller == Caller::Cli && self.extra_ca_roots.is_some();
+        record.operator_ca_roots = self.caller.sets_host_trust() && self.extra_ca_roots.is_some();
         record
     }
 
@@ -2083,7 +2091,14 @@ impl ResolvedSpec {
             auto_ports,
             dns_filter_hosts: allowed_hosts,
             credential_policy: credentials,
-            operator_ca_roots: self.caller == Caller::Cli && extra_ca_roots.is_some(),
+            // A restore resolves as embedded whoever asked for it, an API client
+            // too, so only the CLI's roots extend the interceptor there.
+            operator_ca_roots: extra_ca_roots.is_some()
+                && if is_restore {
+                    self.caller == Caller::Cli
+                } else {
+                    self.caller.sets_host_trust()
+                },
             extra_ca_roots,
             extra_ca_roots_mount: restored.extra_ca_roots_mount,
             external_interceptor_required: restored.external_interceptor_required

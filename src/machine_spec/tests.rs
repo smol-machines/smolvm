@@ -1972,7 +1972,7 @@ fn extra_ca_roots_are_validated_for_every_caller() {
             .to_string();
         assert!(error.contains("private key"), "{caller:?}: {error}");
         let record = resolve_with(&format!("comment\n{good}")).unwrap();
-        assert_eq!(record.operator_ca_roots, caller == Caller::Cli);
+        assert_eq!(record.operator_ca_roots, caller != Caller::Api);
         let stored = record.extra_ca_roots.unwrap();
         assert!(stored.starts_with("-----BEGIN CERTIFICATE-----"));
         assert!(!stored.contains("comment"));

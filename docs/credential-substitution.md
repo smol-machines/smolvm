@@ -260,7 +260,9 @@ They are trusted for that machine alone, in two places:
   the guest trust them as well. A machine with neither credentials nor extra
   roots gets no bundle and no variables, so images keep their own defaults.
 - **The interceptor**, for the hosts it forwards to, beside the public roots
-  and the host's store. A certificate it refuses fails the request with
+  and the host's store. Only roots set on this host (the CLI, a Smolfile, the
+  embedded SDK) reach the interceptor; roots set over the API, or named on a
+  checkpoint restore, reach the guest alone. A certificate it refuses fails the request with
   `502 smolvm credentials: upstream request failed: the upstream certificate
   was refused (…)`, and the same cause in the machine's log.
 

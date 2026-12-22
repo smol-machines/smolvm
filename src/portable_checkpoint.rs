@@ -13845,6 +13845,37 @@ mod tests {
         assert!(restored_record("bad-mediated", &manifest, &checkpoint).is_err());
     }
 
+    /// A restore resolves as embedded for every caller, an API client too, so
+    /// roots named on a restore reach the guest only, never the interceptor.
+    #[test]
+    fn roots_named_on_a_restore_do_not_extend_the_interceptors_trust() {
+        let mut checkpoint = minimal_checkpoint_manifest();
+        // Captured with the roots mount, so roots may be named again.
+        checkpoint.settings.extra_ca_roots_mount = true;
+        let manifest = smolvm_pack::format::PackManifest::new(
+            "vm://roots".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let pem = params.self_signed(&key).unwrap().pem();
+        let restored = restored_record_with(
+            "roots-restored",
+            &manifest,
+            &checkpoint,
+            crate::machine_spec::CreateSpec {
+                extra_ca_roots: Some(pem),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(restored.extra_ca_roots.is_some());
+        assert!(!restored.operator_ca_roots);
+    }
+
     #[test]
     fn unreleased_checkpoint_versions_are_rejected() {
         let mut metadata = minimal_checkpoint_manifest();
