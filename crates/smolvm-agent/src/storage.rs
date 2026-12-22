@@ -3280,7 +3280,37 @@ fn fetch_and_extract_layer(
     );
 
     std::fs::create_dir_all(layer_dir)?;
+    let result = stream_layer_blob(
+        image,
+        layer_digest,
+        oci_platform,
+        auth,
+        proxy,
+        no_proxy,
+        expected,
+        Some(layer_dir),
+    );
+    if result.is_err() {
+        if let Err(e) = std::fs::remove_dir_all(layer_dir) {
+            warn!(layer = %layer_id, error = %e, "failed to clean up layer directory after extraction failure");
+        }
+    }
+    result
+}
 
+/// Stream one layer blob from the registry through
+/// [`smolvm_oci_layer::verify_layer`], unpacking it into `dest` when given.
+#[allow(clippy::too_many_arguments)]
+fn stream_layer_blob(
+    image: &str,
+    layer_digest: &str,
+    oci_platform: Option<&str>,
+    auth: Option<&RegistryAuth>,
+    proxy: Option<&str>,
+    no_proxy: Option<&str>,
+    expected: &str,
+    dest: Option<&Path>,
+) -> Result<u64> {
     // Set up auth if provided (temp_dir must stay alive until command completes)
     let temp_dir = setup_docker_auth(image, auth)?;
 
@@ -3294,7 +3324,7 @@ fn fetch_and_extract_layer(
     // Capture crane stderr to a file (not a pipe — a file can't deadlock on a
     // full buffer) so the real fetch failure (DNS, TLS, 4xx, redirect) is
     // surfaced instead of a bare "crane blob failed".
-    let crane_stderr_path = layer_dir.join(".crane-stderr");
+    let crane_stderr_path = dest.unwrap_or(temp_dir.path()).join(".crane-stderr");
     match std::fs::File::create(&crane_stderr_path) {
         Ok(f) => {
             crane_cmd.stderr(Stdio::from(f));
@@ -3321,7 +3351,7 @@ fn fetch_and_extract_layer(
         .take()
         .ok_or_else(|| StorageError::new("failed to capture crane stdout".to_string()))?;
 
-    let extract_result = smolvm_oci_layer::verify_layer(crane_stdout, expected, Some(layer_dir));
+    let extract_result = smolvm_oci_layer::verify_layer(crane_stdout, expected, dest);
 
     let crane_status = crane
         .wait()
@@ -3355,9 +3385,6 @@ fn fetch_and_extract_layer(
     };
 
     if let Some(message) = layer_failure {
-        if let Err(e) = std::fs::remove_dir_all(layer_dir) {
-            warn!(layer = %layer_id, error = %e, "failed to clean up layer directory after extraction failure");
-        }
         return Err(StorageError::new(message));
     }
 
@@ -3854,6 +3881,40 @@ where
     let config_json: serde_json::Value =
         serde_json::from_str(&config).map_err(|e| StorageError::parse_error("config", e))?;
 
+    upgrade_ok_markers(root, &layers, &config_json, |blob, id| {
+        match &layout_guard {
+            Some(layout) => {
+                let reader = std::fs::File::open(oci_layout_blob(&layout.0, blob))?;
+                smolvm_oci_layer::verify_layer(reader, id, None)?;
+            }
+            None => {
+                use crate::retry::{
+                    is_permanent_error, is_transient_network_error, retry_with_backoff, RetryConfig,
+                };
+                retry_with_backoff(
+                    RetryConfig::for_network(),
+                    &format!("verify layer {blob}"),
+                    || {
+                        stream_layer_blob(
+                            image,
+                            blob,
+                            oci_platform,
+                            auth,
+                            proxy,
+                            no_proxy,
+                            id,
+                            None,
+                        )
+                    },
+                    |e| {
+                        let error_msg = e.to_string();
+                        !is_permanent_error(&error_msg) && is_transient_network_error(&error_msg)
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    })?;
     let ids = verified_diff_ids(root, &layers, &config_json)?;
     let ids = &ids;
     if !pending.is_empty() {
@@ -7342,6 +7403,37 @@ fn crane_manifest(
     run_crane("manifest", image, oci_platform, auth, proxy, no_proxy)
 }
 
+// Older stores mark a cached layer `ok`, not its DiffID, and a marker whose
+// bytes were not flushed before the VM died is empty. Either was created only
+// after the layer reached the disk, so verify its blob once, leaving the
+// extracted tree alone, and record the DiffID.
+fn upgrade_ok_markers(
+    root: &Path,
+    layers: &[String],
+    config: &serde_json::Value,
+    verify_blob: impl Fn(&str, &str) -> Result<()>,
+) -> Result<()> {
+    let Some(ids) = config["rootfs"]["diff_ids"].as_array() else {
+        return Ok(());
+    };
+    for (blob, id) in layers.iter().zip(ids) {
+        let Some(id) = id.as_str() else { continue };
+        let dir = root
+            .join(LAYERS_DIR)
+            .join(blob.trim_start_matches("sha256:"));
+        if !is_layer_cached(&dir) {
+            continue;
+        }
+        let marker = std::fs::read_to_string(layer_ok_marker(&dir))?;
+        if marker == "ok" || marker.is_empty() {
+            verify_blob(blob, id)?;
+            std::fs::write(layer_ok_marker(&dir), id)
+                .map_err(|e| StorageError::new(format!("write layer completion marker: {}", e)))?;
+        }
+    }
+    Ok(())
+}
+
 // A compressed blob may occur repeatedly or already be on disk. Every
 // occurrence must name the same verified uncompressed stream.
 fn verified_diff_ids<'a>(
@@ -7566,6 +7658,50 @@ mod tests {
         std::fs::write(layer_ok_marker(&dir), &id).unwrap();
         assert!(verified_diff_ids(tmp.path(), &layers, &config).is_ok());
         std::fs::write(layer_ok_marker(&dir), "ok").unwrap();
+        assert!(verified_diff_ids(tmp.path(), &layers, &config).is_err());
+    }
+
+    #[test]
+    fn layers_marked_ok_by_older_stores_keep_their_tree_once_the_blob_verifies() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut blob_bytes = Vec::new();
+        tar::Builder::new(&mut blob_bytes).finish().unwrap();
+        let id = format!("sha256:{:x}", Sha256::digest(&blob_bytes));
+        let blob = "a".repeat(64);
+        let layers = vec![format!("sha256:{blob}")];
+        let dir = tmp.path().join(LAYERS_DIR).join(&blob);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), "extracted").unwrap();
+        let verify = |_: &str, id: &str| {
+            smolvm_oci_layer::verify_layer(&blob_bytes[..], id, None)?;
+            Ok(())
+        };
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+
+        // A blob that does not match the config fails the pull and keeps `ok`.
+        std::fs::write(layer_ok_marker(&dir), "ok").unwrap();
+        let wrong = format!("sha256:{}", "b".repeat(64));
+        let other = serde_json::json!({"rootfs":{"diff_ids":[&wrong]}});
+        assert!(upgrade_ok_markers(tmp.path(), &layers, &other, verify).is_err());
+        assert_eq!(read(layer_ok_marker(&dir)), "ok");
+        assert!(verified_diff_ids(tmp.path(), &layers, &other).is_err());
+
+        let config = serde_json::json!({"rootfs":{"diff_ids":[id]}});
+        upgrade_ok_markers(tmp.path(), &layers, &config, verify).unwrap();
+        assert_eq!(read(layer_ok_marker(&dir)), id);
+        assert_eq!(read(dir.join("file")), "extracted");
+        assert!(verified_diff_ids(tmp.path(), &layers, &config).is_ok());
+
+        // A VM that died before its marker's bytes were flushed leaves it empty.
+        std::fs::write(layer_ok_marker(&dir), "").unwrap();
+        upgrade_ok_markers(tmp.path(), &layers, &config, verify).unwrap();
+        assert_eq!(read(layer_ok_marker(&dir)), id);
+
+        // A marker naming another DiffID is not upgraded, and is still refused.
+        std::fs::write(layer_ok_marker(&dir), &wrong).unwrap();
+        upgrade_ok_markers(tmp.path(), &layers, &config, |_, _| panic!("fetched")).unwrap();
+        assert_eq!(read(layer_ok_marker(&dir)), wrong);
         assert!(verified_diff_ids(tmp.path(), &layers, &config).is_err());
     }
 
