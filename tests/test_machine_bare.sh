@@ -350,7 +350,7 @@ test_refused_delete_leaves_machine_running() {
 # start hint of a stopped machine, and `machine start` refuses a paused one.
 test_paused_machine_points_exec_and_cp_at_resume() {
     local vm_name="paused-hint-$$"
-    local exec_output cp_output
+    local exec_output cp_output json_output
     local exec_rc=0 cp_rc=0
 
     $SMOLVM machine delete --name "$vm_name" -f 2>/dev/null || true
@@ -361,6 +361,7 @@ test_paused_machine_points_exec_and_cp_at_resume() {
 
     exec_output=$($SMOLVM machine exec --name "$vm_name" -- true 2>&1) || exec_rc=$?
     cp_output=$($SMOLVM machine cp /etc/hostname "$vm_name":/tmp/x 2>&1) || cp_rc=$?
+    json_output=$($SMOLVM --error-format json machine exec --name "$vm_name" -- true 2>&1) || true
 
     $SMOLVM machine delete --name "$vm_name" -f 2>/dev/null || true
 
@@ -370,6 +371,10 @@ test_paused_machine_points_exec_and_cp_at_resume() {
     }
     [[ $cp_rc -ne 0 && "$cp_output" == *"machine resume --name $vm_name"* && "$cp_output" != *"machine start"* ]] || {
         echo "cp to a paused machine should name resume, got (rc=$cp_rc): $cp_output"
+        return 1
+    }
+    [[ "$json_output" == *'"code":"CONFLICT"'* ]] || {
+        echo "exec on a paused machine should report CONFLICT, got: $json_output"
         return 1
     }
     ensure_data_dir_deleted "$vm_name"

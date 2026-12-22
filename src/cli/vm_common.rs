@@ -64,7 +64,7 @@ pub fn vm_label(name: &Option<String>) -> String {
 /// command to name is resume.
 fn paused_machine_error(label: &str, record: &VmRecord) -> Option<smolvm::Error> {
     record.paused_checkpoint.as_ref()?;
-    Some(smolvm::Error::agent(
+    Some(smolvm::Error::agent_conflict(
         "connect",
         format!(
             "machine '{label}' is paused. Resume it with 'smolvm machine resume --name {label}'; if a resume is already in progress, retry once it finishes."
@@ -83,9 +83,10 @@ mod paused_machine_error_tests {
         assert!(paused_machine_error("worker", &record).is_none());
 
         record.paused_checkpoint = Some("saved.smolcheckpoint".into());
-        let message = paused_machine_error("worker", &record)
-            .expect("a paused machine gets its own error")
-            .to_string();
+        let error =
+            paused_machine_error("worker", &record).expect("a paused machine gets its own error");
+        assert_eq!(error.code(), "CONFLICT");
+        let message = error.to_string();
         assert!(
             message.contains("smolvm machine resume --name worker"),
             "{message}"
