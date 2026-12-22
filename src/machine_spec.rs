@@ -159,6 +159,9 @@ pub struct CreateSpec {
     pub allowed_hosts: Option<Vec<String>>,
     /// Block private destinations, with these exceptions.
     pub block_private: Option<Vec<String>>,
+    /// Refuse connections whose TLS SNI or HTTP `Host` is not an allowed host,
+    /// not only those to an address that is not allowed (`--enforce-sni`).
+    pub enforce_sni: bool,
     /// Ordered L4 egress rules.
     pub egress_rules: Vec<EgressRule>,
     /// Credential bindings.
@@ -291,6 +294,7 @@ impl CreateSpec {
             allowed_cidrs,
             allowed_hosts,
             block_private,
+            enforce_sni,
             egress_rules,
             credentials,
             credentials_supplied_only,
@@ -366,6 +370,7 @@ impl CreateSpec {
             allowed_cidrs: opt_list(self.allowed_cidrs, allowed_cidrs),
             allowed_hosts: opt_list(self.allowed_hosts, allowed_hosts),
             block_private: opt_list(self.block_private, block_private),
+            enforce_sni: enforce_sni || self.enforce_sni,
             egress_rules: replace(self.egress_rules, egress_rules),
             credentials: match (self.credentials, credentials) {
                 (Some(mut base), Some(top)) => {
@@ -573,6 +578,8 @@ pub struct ResolvedSpec {
     pub allowed_hosts: Option<Vec<String>>,
     /// Private-range block and exceptions.
     pub block_private: Option<Vec<String>>,
+    /// Hold connections to the allowed names by SNI and `Host`.
+    pub enforce_sni: bool,
     /// Egress rules.
     pub egress_rules: Vec<EgressRule>,
     /// Credential bindings.
@@ -851,6 +858,24 @@ fn validate_oci_platform(platform: &str) -> std::result::Result<(), String> {
     }
 }
 
+/// Refuse `--enforce-sni` without an allow-host list: it would enforce
+/// nothing, leaving the machine less restricted than its owner believes.
+/// `context` names the operation in the error.
+pub fn check_sni_enforceable(
+    enforce_sni: bool,
+    allowed_hosts: Option<&[String]>,
+    context: &'static str,
+) -> Result<()> {
+    if enforce_sni && allowed_hosts.is_none_or(<[String]>::is_empty) {
+        return Err(Error::config(
+            context,
+            "--enforce-sni needs an allow list of names to enforce: add --allow-host or \
+             --allow-host-pattern (Smolfile: [network] allow_hosts)",
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve `spec` for a machine made from `source` by `caller`.
 ///
 /// This is pure: it reads nothing but its arguments (a checkpoint's host
@@ -904,6 +929,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
         allowed_cidrs,
         allowed_hosts,
         block_private,
+        enforce_sni,
         egress_rules,
         credentials,
         credentials_supplied_only,
@@ -1129,6 +1155,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 allowed_cidrs,
                 allowed_hosts,
                 block_private,
+                enforce_sni,
                 egress_rules,
                 credentials,
                 credentials_supplied_only,
@@ -1177,6 +1204,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                     allowed_cidrs,
                     allowed_hosts,
                     block_private,
+                    enforce_sni,
                     egress_rules,
                 )
             } else {
@@ -1193,6 +1221,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                         packed_egress.dns_filter_hosts
                     },
                     block_private: block_private.or(packed_egress.block_private),
+                    enforce_sni: enforce_sni || packed_egress.enforce_sni,
                     egress_rules: if egress_rules.is_empty() {
                         packed_egress.egress_rules
                     } else {
@@ -1204,6 +1233,8 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 allowed_cidrs,
                 dns_filter_hosts: allowed_hosts,
                 block_private,
+                // The pack's own setting and the caller's, already combined.
+                enforce_sni,
                 egress_rules,
             } = packed_egress;
             let (entrypoint, cmd) = if explicit_command {
@@ -1264,6 +1295,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 allowed_cidrs,
                 allowed_hosts,
                 block_private,
+                enforce_sni,
                 egress_rules,
                 credentials,
                 credentials_supplied_only,
@@ -1669,6 +1701,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 allowed_cidrs,
                 allowed_hosts,
                 block_private,
+                enforce_sni,
                 egress_rules,
                 credentials,
                 // Bindings a checkpoint brings read this host's environment
@@ -1747,6 +1780,11 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
     }
 
     // Checks on the resolved machine.
+    check_sni_enforceable(
+        resolved.enforce_sni,
+        resolved.allowed_hosts.as_deref(),
+        "create machine",
+    )?;
     if resolved.cuda_fork_pool_size.is_some() && !resolved.cuda {
         return Err(Error::config(
             "create machine",
@@ -1812,6 +1850,7 @@ impl ResolvedSpec {
             disk_volumes: self.disk_volumes.clone(),
             volume_mounts: Vec::new(),
             block_private: self.block_private.clone(),
+            enforce_sni: self.enforce_sni,
             allowed_cidrs: self.allowed_cidrs.clone(),
             egress_rules: self.egress_rules.clone(),
             dns: self.dns,
@@ -1843,6 +1882,7 @@ impl ResolvedSpec {
         record.allowed_cidrs = self.allowed_cidrs.clone();
         record.egress_rules = self.egress_rules.clone();
         record.block_private = self.block_private.clone();
+        record.enforce_sni = self.enforce_sni;
         record.dns_filter_hosts = self.allowed_hosts.clone();
         record.network_name = self.network_name.clone();
         record.guest_subnet = self.guest_subnet.clone();
@@ -1918,6 +1958,7 @@ impl ResolvedSpec {
             allowed_cidrs,
             allowed_hosts,
             block_private,
+            enforce_sni,
             egress_rules,
             credentials,
             // Read through `credentials_supplied_by_api` below.
@@ -1977,6 +2018,7 @@ impl ResolvedSpec {
             cache_disk,
             disk_volumes,
             block_private,
+            enforce_sni,
             mounts,
             staged_mounts,
             recorded_ownership: recorded_ownership_mounts,

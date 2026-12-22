@@ -220,6 +220,11 @@ pub struct VmResources {
     /// CIDR (`--allow-private`) re-opens its range. Cloud metadata stays closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_private: Option<Vec<String>>,
+    /// Hold a connection to the names `--allow-host` lists, not only to their
+    /// addresses (`--enforce-sni`): its TLS SNI or HTTP `Host` must name an
+    /// allowed host. See `EgressPolicy::with_sni_enforcement`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce_sni: bool,
     /// Allowed egress CIDR ranges. None = unrestricted, Some([]) = deny all.
     #[serde(default)]
     pub allowed_cidrs: Option<Vec<String>>,
@@ -340,6 +345,7 @@ impl Default for VmResources {
             volume_mounts: Vec::new(),
             disk_volumes: Vec::new(),
             block_private: None,
+            enforce_sni: false,
             allowed_cidrs: None,
             egress_rules: Vec::new(),
             dns: None,
