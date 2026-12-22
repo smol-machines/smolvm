@@ -41,6 +41,13 @@ const SCRATCH_DIRS: &[&str] = &["_restore-base", "checkpoint-unpack"];
 /// Later processes then skip the pass, its lock and its walk.
 const MIGRATED_MARKER: &str = ".legacy-migrated";
 
+/// What the file left in place of the legacy root says.
+const MOVED_NOTICE: &str = "\
+smolvm keeps its machines in the data directory now, not in this cache.
+This file stops an older smolvm, which would start those machines on blank
+disks and delete them without their data. Upgrade smolvm to use them.
+";
+
 /// Move every stopped machine from `legacy` to `root` and make its disk
 /// chain follow it. Best effort throughout: a machine that cannot
 /// be moved (running, or a copy failed) is left in place for
@@ -53,9 +60,10 @@ pub(crate) fn migrate_legacy_vm_root(legacy: &Path, root: &Path, seed_root: &Pat
     if legacy == root {
         return;
     }
-    // A legacy root that exists again (an older smolvm ran since) gets the
-    // full pass whatever the marker says.
-    if root.join(MIGRATED_MARKER).exists() && !legacy.exists() {
+    // A legacy root that exists again (a purge took the notice and an older
+    // smolvm ran since) gets the full pass whatever the marker says.
+    if root.join(MIGRATED_MARKER).exists() && !legacy.is_dir() {
+        leave_moved_notice(legacy);
         return;
     }
     if fs::create_dir_all(root).is_err() {
@@ -125,8 +133,23 @@ pub(crate) fn migrate_legacy_vm_root(legacy: &Path, root: &Path, seed_root: &Pat
     }
     // Only after every fixup: a kill before this line leaves no marker, so the
     // next process runs the fixups again. A machine left in legacy keeps it unset.
-    if !legacy.exists() {
+    if !legacy.is_dir() {
         let _ = fs::write(root.join(MIGRATED_MARKER), b"");
+        leave_moved_notice(legacy);
+    }
+}
+
+/// Put a file where the legacy root was. An older smolvm shares the database
+/// but computes every machine's directory under that path, and with a file
+/// there its start and delete fail before they touch anything. A cache purge
+/// removes the file, and the next process puts it back.
+fn leave_moved_notice(legacy: &Path) {
+    use std::io::Write;
+    if let Some(cache) = legacy.parent() {
+        let _ = fs::create_dir_all(cache);
+    }
+    if let Ok(mut file) = fs::File::create_new(legacy) {
+        let _ = file.write_all(MOVED_NOTICE.as_bytes());
     }
 }
 
@@ -162,7 +185,9 @@ pub(crate) fn ensure_machine_migrated(
         let new_dir = root.join(dir_name);
         fix_backing_paths(&new_dir, legacy, root, seed_root);
         fix_shared_pack_pointer(&new_dir, legacy, root);
-        let _ = fs::remove_dir(legacy);
+        if fs::remove_dir(legacy).is_ok() {
+            leave_moved_notice(legacy);
+        }
     }
 }
 
@@ -577,6 +602,7 @@ mod tests {
     #[test]
     fn disk_grants_follow_the_machines_to_the_new_root() {
         use crate::disk_grants::{admit_chain, enforce_on_this_thread, grants_root_beside};
+        use std::os::fd::AsRawFd;
         // As root every file is one root wrote, which a walk trusts.
         let me = unsafe { libc::geteuid() };
         if me == 0 {
@@ -602,8 +628,12 @@ mod tests {
         };
 
         record("aaaa");
+        // A machine still running keeps the legacy root a directory, so an
+        // older process can still write a machine and its record there.
+        fs::create_dir_all(legacy.join("cccc")).unwrap();
+        let lock = fs::File::create(legacy.join("cccc/vm.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
         migrate_legacy_vm_root(&legacy, &root, &seeds);
-        // An older process still running writes a record where it always has.
         record("bbbb");
         migrate_legacy_vm_root(&legacy, &root, &seeds);
 
@@ -638,7 +668,7 @@ mod tests {
             backing_of(&root.join("bbbb/storage.qcow2")),
             root.join("aaaa/d/3/storage.base.qcow2")
         );
-        assert!(!legacy.exists());
+        assert!(!legacy.is_dir());
     }
 
     #[test]
@@ -781,7 +811,7 @@ mod tests {
         ensure_machine_migrated(&legacy, &root, &seeds, "eeee");
 
         assert!(root.join("eeee/overlay.raw").exists());
-        assert!(!legacy.exists());
+        assert!(!legacy.is_dir());
         // Idempotent for a machine already in place.
         ensure_machine_migrated(&legacy, &root, &seeds, "eeee");
         assert!(root.join("eeee/overlay.raw").exists());
@@ -862,7 +892,7 @@ mod tests {
 
         assert!(root.join("ffff/overlay.raw").exists());
         assert!(!root.join("_restore-base").exists());
-        assert!(!legacy.exists(), "free lock dotfiles are swept too");
+        assert!(!legacy.is_dir(), "free lock dotfiles are swept too");
     }
 
     #[test]
@@ -882,6 +912,37 @@ mod tests {
         let backing = backing_of(&root.join("cccc/overlay.qcow2"));
         assert_eq!(backing, root.join("_cow-bases/abc/overlay-4096"));
         assert_eq!(fs::read(backing).unwrap(), b"base");
+    }
+
+    /// An older smolvm looks for a moved machine under the legacy root: it must
+    /// fail there, not make a blank directory or take the machine for gone.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_version_cannot_use_the_legacy_root_after_the_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let legacy = cache.join("vms");
+        let root = tmp.path().join("data/vms");
+        let seeds = tmp.path().join("seeds");
+        let machine = legacy.join("aaaa");
+        let refused = |when: &str| {
+            assert!(fs::create_dir_all(&machine).is_err(), "start, {when}");
+            let delete = fs::symlink_metadata(&machine).unwrap_err();
+            assert_ne!(delete.kind(), std::io::ErrorKind::NotFound, "{when}");
+        };
+
+        fs::create_dir_all(&machine).unwrap();
+        fs::write(machine.join("storage.raw"), b"disk").unwrap();
+        ensure_machine_migrated(&legacy, &root, &seeds, "aaaa");
+        refused("after its own move");
+
+        migrate_legacy_vm_root(&legacy, &root, &seeds);
+        refused("after the bulk pass");
+
+        fs::remove_dir_all(&cache).unwrap();
+        migrate_legacy_vm_root(&legacy, &root, &seeds);
+        refused("after a cache purge");
+        assert_eq!(fs::read(root.join("aaaa/storage.raw")).unwrap(), b"disk");
     }
 
     #[test]
