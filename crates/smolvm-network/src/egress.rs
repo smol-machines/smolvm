@@ -353,7 +353,10 @@ fn floor_mode() -> FloorMode {
 /// the clouds' IPv6 metadata endpoints — the one destination floored in every
 /// mode except `Off`, including via an IPv4-mapped IPv6 address so it can't be
 /// smuggled past.
-fn is_link_local(ip: IpAddr) -> bool {
+fn is_metadata_or_link_local(ip: IpAddr) -> bool {
+    if is_cloud_metadata_endpoint(ip) {
+        return true;
+    }
     match ip {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => {
@@ -371,8 +374,8 @@ fn is_link_local(ip: IpAddr) -> bool {
 /// `169.254.20.10`). Covers `169.254.169.0/24` (IMDS on AWS, GCP, Azure,
 /// OpenStack, Oracle and the rest, plus AWS's resolver and time service),
 /// `169.254.170.0/24` (ECS task and EKS Pod Identity credentials), Alibaba's
-/// `100.100.100.200`, [`CLOUD_METADATA_V6`] and the IPv4-mapped forms. Every
-/// address here is also floored by [`is_link_local`] except Alibaba's.
+/// `100.100.100.200`, [`CLOUD_METADATA_V6`] and the IPv4-mapped forms. These
+/// are also included in the general metadata floor.
 pub fn is_cloud_metadata_endpoint(ip: IpAddr) -> bool {
     fn v4(v4: Ipv4Addr) -> bool {
         matches!(v4.octets(), [169, 254, 169 | 170, _] | [100, 100, 100, 200])
@@ -430,8 +433,8 @@ fn is_reserved_v4(v4: Ipv4Addr) -> bool {
 fn is_floored(ip: IpAddr, mode: FloorMode) -> bool {
     match mode {
         FloorMode::Off => false,
-        FloorMode::MetadataOnly => is_link_local(ip),
-        FloorMode::MetadataAndLoopback => is_link_local(ip) || is_host_loopback(ip),
+        FloorMode::MetadataOnly => is_metadata_or_link_local(ip),
+        FloorMode::MetadataAndLoopback => is_metadata_or_link_local(ip) || is_host_loopback(ip),
         FloorMode::Strict => is_reserved(ip),
         // `--block-private` also keeps the host's own addresses closed: a
         // public IPv6 address on its LAN interface or a tunnel's global
@@ -788,10 +791,20 @@ impl EgressPolicy {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4),
             IpAddr::V4(_) => None,
         };
+        // Unspecified destinations can resolve to the host. Match loopback
+        // denies as well, without widening an allow rule.
+        let local = match mapped.unwrap_or(ip) {
+            IpAddr::V4(v4) if v4.is_unspecified() => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            IpAddr::V6(v6) if v6.is_unspecified() => Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            _ => None,
+        };
         let matches = |rule: &&CompiledRule| {
             rule.transport.is_none_or(|value| value == transport)
                 && rule.cidr.is_none_or(|cidr| {
-                    cidr.contains(ip) || mapped.is_some_and(|v4| cidr.contains(v4))
+                    cidr.contains(ip)
+                        || mapped.is_some_and(|v4| cidr.contains(v4))
+                        || (rule.action == RuleAction::Deny
+                            && local.is_some_and(|addr| cidr.contains(addr)))
                 })
                 && rule.ports.is_none_or(|ports| {
                     port.is_some_and(|port| (ports.start..=ports.end).contains(&port))
@@ -805,7 +818,7 @@ impl EgressPolicy {
         }
         if self.floor == FloorMode::Private {
             let reopened = first.action == RuleAction::Allow
-                && !is_link_local(ip)
+                && !is_metadata_or_link_local(ip)
                 && (first.reopens_private
                     || first.transport != Some(FlowTransport::Udp)
                     || rules
@@ -892,7 +905,10 @@ impl EgressPolicy {
     /// would reopen it. False for cloud metadata and on the strict floor,
     /// which no exception reopens.
     pub fn private_floor_blocks(&self, ip: IpAddr) -> bool {
-        if self.floor != FloorMode::Private || !is_floored(ip, self.floor) || is_link_local(ip) {
+        if self.floor != FloorMode::Private
+            || !is_floored(ip, self.floor)
+            || is_metadata_or_link_local(ip)
+        {
             return false;
         }
         let mapped = match ip {
@@ -1401,10 +1417,7 @@ mod tests {
         ] {
             let ip: IpAddr = address.parse().unwrap();
             assert!(is_cloud_metadata_endpoint(ip), "{address}");
-            // Every one but Alibaba's is inside the backends' wider floor.
-            if !address.ends_with("100.100.100.200") {
-                assert!(is_floored(ip, FloorMode::MetadataOnly), "{address}");
-            }
+            assert!(is_floored(ip, FloorMode::MetadataOnly), "{address}");
         }
         // Link-local pod infrastructure (Calico gateway, NodeLocal DNSCache).
         for address in ["169.254.1.1", "169.254.20.10", "10.0.0.1", "fd00:ec2::253"] {
@@ -1716,6 +1729,18 @@ mod tests {
         header[2..4].copy_from_slice(&port.to_be_bytes());
         header[13] = flags;
         header
+    }
+
+    #[test]
+    fn loopback_denies_include_unspecified_destinations() {
+        let policy = EgressPolicy::unrestricted()
+            .with_rules(&[deny_cidr("127.0.0.0/8"), deny_cidr("::1/128")])
+            .unwrap();
+        for address in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            for protocol in [FlowTransport::Tcp, FlowTransport::Udp] {
+                assert!(!policy.allows_flow(protocol, address.parse().unwrap(), Some(80)));
+            }
+        }
     }
 
     #[test]

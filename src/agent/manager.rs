@@ -413,8 +413,20 @@ fn forkable_in_running_config(path: &Path) -> Option<bool> {
         .map(|config| config.forkable)
 }
 
-/// Most of a guest console log read into an error message: its tail.
-const MAX_CONSOLE_LOG_READ: u64 = 256 * 1024;
+/// Most of a guest console log read at once: its tail. The engine's own
+/// failure reporting reads this much, and so does the embedded runtime's
+/// console accessor.
+pub const MAX_CONSOLE_LOG_READ: u64 = 256 * 1024;
+
+/// File name of the guest console log in a machine's data directory.
+pub(crate) const CONSOLE_LOG_FILE: &str = "agent-console.log";
+
+/// Path of the guest console log for the machine named `name`. The boot
+/// process truncates it at each start, so it holds the current boot's output;
+/// it appears when the machine first starts.
+pub fn console_log_path(name: &str) -> PathBuf {
+    vm_data_dir(name).join(CONSOLE_LOG_FILE)
+}
 
 /// Largest running configuration read back: mounts, ports and resources.
 const MAX_RUNNING_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
@@ -2379,7 +2391,7 @@ impl AgentManager {
         let vsock_socket = smolvm_runtime.join("agent.sock");
         let pid_file = smolvm_runtime.join("agent.pid");
         let config_file = smolvm_runtime.join("agent.config.json");
-        let console_log = Some(smolvm_runtime.join("agent-console.log"));
+        let console_log = Some(smolvm_runtime.join(CONSOLE_LOG_FILE));
         let startup_error_log: PathBuf = smolvm_runtime.join("agent-startup-error.log");
         #[cfg(unix)]
         let vm_lock = smolvm_runtime.join("vm.lock");
@@ -4209,17 +4221,40 @@ impl AgentManager {
         // the isolated VMM then only needs permission to connect to its socket.
         // Forkable CUDA cannot safely fall back in-process because restored
         // clones must reconnect to the golden's daemon-owned device state.
+        // A CUDA machine's domain: its golden's for a fork clone, its own
+        // otherwise. The boot dials that domain's daemon and no other.
+        #[cfg(unix)]
+        let cuda_domain = if (features.cuda || resources.cuda)
+            && std::env::var_os("SMOLVM_CUDA_DAEMON").is_none()
+        {
+            match self.name() {
+                Some(name) => Some(
+                    crate::cuda_daemon::assign_machine_domain(
+                        &vm_data_dir(name),
+                        features.snapshot_dir.as_deref(),
+                    )
+                    .map_err(|error| Error::agent("assign CUDA domain", error.to_string()))?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
         #[cfg(unix)]
         {
             let shared_setting = std::env::var("SMOLVM_CUDA_SHARED").ok();
             let external_daemon = std::env::var_os("SMOLVM_CUDA_DAEMON").is_some();
             let fork_context = features.forkable || features.snapshot_dir.is_some();
+            // A sandboxed (`enforce`) boot cannot exec, so its CUDA daemon is
+            // started here, while this process may still create it.
+            let sandboxed = std::env::var("SMOLVM_SECCOMP").as_deref() == Ok("enforce");
             if needs_managed_cuda_daemon(
                 features.cuda || resources.cuda,
                 fork_context,
                 shared_setting.as_deref(),
                 external_daemon,
-            ) {
+            ) || ((features.cuda || resources.cuda) && sandboxed && !external_daemon)
+            {
                 let daemon_executable = match crate::embedded::bundle::boot_binary() {
                     Some(path) => path,
                     None => crate::process::self_exe_for_spawn()
@@ -4228,6 +4263,7 @@ impl AgentManager {
                 crate::cuda_daemon::ensure_running_with_executable(
                     &daemon_executable,
                     fork_context,
+                    crate::cuda_daemon::socket_path_for(cuda_domain.as_deref()),
                 )
                 .map_err(|error| Error::agent("start shared CUDA daemon", error.to_string()))?;
             }
@@ -4483,6 +4519,10 @@ impl AgentManager {
             if cuda_clone {
                 v.push(("SMOLVM_CUDA_CLONE_PTRACEABLE", "1".to_string()));
             }
+            #[cfg(unix)]
+            if let Some(domain) = &cuda_domain {
+                v.push((crate::cuda_daemon::CUDA_DOMAIN_ENV, domain.clone()));
+            }
             // Shared CUDA daemon: forward an explicit operator setting as-is.
             // SHARED=1 => smolvm spawns/manages the daemon; DAEMON=X => external.
             let mut shared_set = false;
@@ -4565,16 +4605,23 @@ impl AgentManager {
         // A machine restored from a checkpoint whose guest had the mount keeps
         // it, empty when no roots were named again, so the guest resumes with
         // the devices it was captured with.
-        let (extra_ca_roots, keep_roots_mount) = match features.extra_ca_roots.take() {
-            Some(pem) => (Some(pem), false),
-            None => match self.name() {
-                Some(name) => crate::db::SmolvmDb::open()?
-                    .get_vm(name)?
-                    .map(|record| (record.extra_ca_roots, record.extra_ca_roots_mount))
-                    .unwrap_or_default(),
-                None => (None, false),
-            },
-        };
+        let (extra_ca_roots, keep_roots_mount, operator_roots) =
+            match features.extra_ca_roots.take() {
+                Some(pem) => (Some(pem), false, true),
+                None => match self.name() {
+                    Some(name) => crate::db::SmolvmDb::open()?
+                        .get_vm(name)?
+                        .map(|record| {
+                            (
+                                record.extra_ca_roots,
+                                record.extra_ca_roots_mount,
+                                record.operator_ca_roots,
+                            )
+                        })
+                        .unwrap_or_default(),
+                    None => (None, false, false),
+                },
+            };
         if let Some(dir) = data_dir.as_deref() {
             if let Some(mount) = crate::credentials::stage_extra_roots(
                 dir,
@@ -4585,7 +4632,7 @@ impl AgentManager {
             }
         }
         if let Some(launch) = features.credentials.as_mut() {
-            launch.upstream_roots_pem = extra_ca_roots;
+            launch.upstream_roots_pem = if operator_roots { extra_ca_roots } else { None };
         }
         // Whether the per-VM uid drop is active for this boot. The idmapped pack
         // bind mount needs CAP_SYS_ADMIN (root) — the same precondition as the

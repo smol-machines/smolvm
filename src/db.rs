@@ -918,6 +918,24 @@ impl SmolvmDb {
         })
     }
 
+    /// Forget the pauses of `name` that were claimed and never finished. A claim
+    /// is written before the capture so that a retry of the same pause can never
+    /// run twice; it is retired when the machine resumes or is deleted. A capture
+    /// that fails and leaves the machine running has nothing to resume, so nothing
+    /// would ever retire its claim, and every later pause was refused with
+    /// "another pause operation is pending" for as long as the machine lived.
+    /// The caller holds the machine's saved-execution lock and has seen that no
+    /// saved execution exists. Returns how many claims were forgotten.
+    pub(crate) fn release_unfinished_pause_operations(&self, name: &str) -> Result<usize> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM vm_pause_operations WHERE name = ?1 AND consumed = 0",
+                params![name],
+            )
+            .db_err("release unfinished pause intents")
+        })
+    }
+
     fn update_vm_with_durability<F>(
         &self,
         name: &str,
@@ -2425,6 +2443,43 @@ mod tests {
         let path = dir.path().join("test.db");
         let db = SmolvmDb::open_at(&path).unwrap();
         (dir, db)
+    }
+
+    /// A pause that failed and left the machine running has nothing to resume, so
+    /// its claim is released and the next pause is not refused. On 2026-12-17 a
+    /// customer's machine could not be paused for thirty hours: one capture had
+    /// failed, and every later pause was told another one was pending.
+    #[test]
+    fn an_unfinished_pause_claim_can_be_released_so_the_next_pause_is_not_refused() {
+        let (_dir, db) = temp_db();
+        let record = VmRecord::new("saved".into(), 1, 512, vec![], vec![], false);
+        db.insert_vm("saved", &record).unwrap();
+        db.claim_pause_operation("saved", "failed-pause", true)
+            .unwrap();
+        assert!(db
+            .claim_pause_operation("saved", "next-pause", true)
+            .is_err());
+
+        assert_eq!(db.release_unfinished_pause_operations("saved").unwrap(), 1);
+        assert!(!db
+            .pause_operation_is_active("saved", "failed-pause")
+            .unwrap());
+        db.claim_pause_operation("saved", "next-pause", true)
+            .unwrap();
+
+        // The same pause may be tried again after its claim was released.
+        assert_eq!(db.release_unfinished_pause_operations("saved").unwrap(), 1);
+        db.claim_pause_operation("saved", "failed-pause", true)
+            .unwrap();
+
+        // A pause that was resumed stays retired: releasing touches only claims
+        // that never finished.
+        db.finish_saved_execution("saved", |r| r.state = RecordState::Running)
+            .unwrap();
+        assert_eq!(db.release_unfinished_pause_operations("saved").unwrap(), 0);
+        assert!(db
+            .claim_pause_operation("saved", "failed-pause", true)
+            .is_err());
     }
 
     #[test]

@@ -124,27 +124,16 @@ pub fn launch_agent_vm_dynamic(
     // Raise file descriptor limits
     raise_fd_limits();
 
-    // Set library path so libkrun can find libkrunfw. Only consumed by the
-    // macos/linux env-var blocks below, so unused on other targets (Windows).
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux")),
-        allow(unused_variables)
-    )]
-    let lib_dir = config
-        .rootfs_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("lib");
+    // Late lookups must use the runtime already selected by the loader.
+    // The guest rootfs can come from an unrelated downloaded sidecar.
     #[cfg(target_os = "macos")]
-    {
-        let lib_path = lib_dir.to_string_lossy();
-        unsafe { std::env::set_var("DYLD_LIBRARY_PATH", lib_path.as_ref()) };
-    }
+    unsafe {
+        std::env::set_var("DYLD_LIBRARY_PATH", krun.library_dir())
+    };
     #[cfg(target_os = "linux")]
-    {
-        let lib_path = lib_dir.to_string_lossy();
-        unsafe { std::env::set_var("LD_LIBRARY_PATH", lib_path.as_ref()) };
-    }
+    unsafe {
+        std::env::set_var("LD_LIBRARY_PATH", krun.library_dir())
+    };
 
     // SAFETY: Each FFI call below is individually wrapped in unsafe.
     // All CString/pointer construction is safe Rust outside the unsafe blocks.
@@ -465,6 +454,8 @@ pub fn launch_agent_vm_dynamic(
             .unwrap_or(guest_network.upstream_dns);
             guest_network.upstream_resolvers =
                 crate::data::network::dns_forwarder_upstreams(config.resources.dns);
+            guest_network.upstream_lookup =
+                crate::data::network::forwarder_lookup(config.resources.dns);
             let mut guest_mac = guest_network.guest_mac;
             let port_mappings: Vec<VirtioPortMapping> = config
                 .port_mappings
@@ -574,12 +565,21 @@ pub fn launch_agent_vm_dynamic(
                 // libkrun connects to the path while the VM boots inside the
                 // blocking krun_start_enter, so accept on a background thread; the
                 // runtime parks there until libkrun closes the stream (VM exit).
+                let ports_control_dir = config.vsock_socket.parent().map(Path::to_path_buf);
                 let spawn = std::thread::Builder::new()
                     .name("smolvm-net-accept".into())
                     .spawn(move || match listener.accept() {
                         Ok((sock, _)) => {
                             match start_virtio_network(sock, guest_network, published_ports, egress, None) {
-                                Ok(runtime) => runtime.block_until_shutdown(),
+                                Ok(runtime) => {
+                                    if let Some(dir) = &ports_control_dir {
+                                        crate::network::launch::serve_ports_control(
+                                            runtime.published_ports(),
+                                            dir,
+                                        );
+                                    }
+                                    runtime.block_until_shutdown()
+                                }
                                 Err(err) => {
                                     tracing::error!(error = %err, "virtio-net runtime failed to start")
                                 }

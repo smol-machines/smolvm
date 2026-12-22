@@ -86,6 +86,20 @@ pub fn builder_exe() -> std::io::Result<std::path::PathBuf> {
     }
 }
 
+/// Image seeding is not built for this platform: nothing is seeded and the
+/// notice is never given, as [`seed_first_start`] does nothing here.
+#[cfg(not(unix))]
+pub fn seed_first_start_with_download_notice(
+    _: &str,
+    _: &crate::config::VmRecord,
+    _: bool,
+    _: Option<u64>,
+    _: Option<&str>,
+    _: Option<&str>,
+    _: fn(),
+) {
+}
+
 /// Give a fresh registry-image machine a seeded storage disk before its first
 /// start. Best-effort: without a seed the guest pulls as before.
 pub fn seed_first_start(
@@ -95,6 +109,29 @@ pub fn seed_first_start(
     digest_ttl: Option<u64>,
     proxy: Option<&str>,
     no_proxy: Option<&str>,
+) {
+    seed_first_start_with_download_notice(
+        name,
+        record,
+        from_snapshot,
+        digest_ttl,
+        proxy,
+        no_proxy,
+        || {},
+    );
+}
+
+/// Like [`seed_first_start`], but notify the caller before a registry image
+/// needs a new seed. Reusing a seed or preparing a local archive is silent.
+#[cfg(unix)]
+pub fn seed_first_start_with_download_notice(
+    name: &str,
+    record: &crate::config::VmRecord,
+    from_snapshot: bool,
+    digest_ttl: Option<u64>,
+    proxy: Option<&str>,
+    no_proxy: Option<&str>,
+    on_download: fn(),
 ) {
     let Some(image) = wants_seed(name, record, from_snapshot) else {
         return;
@@ -107,7 +144,7 @@ pub fn seed_first_start(
     let seeded = builder_exe()
         .map_err(|e| crate::Error::config("image seed", e.to_string()))
         .and_then(|exe| {
-            seed_storage_with_trust(
+            imp::seed_storage_with_download_notice(
                 &exe,
                 name,
                 &image,
@@ -117,6 +154,7 @@ pub fn seed_first_start(
                 proxy,
                 no_proxy,
                 trust_host_certs,
+                on_download,
             )
         });
     if let Err(error) = seeded {
@@ -126,6 +164,7 @@ pub fn seed_first_start(
 
 /// Log why a start goes on without a seed. An interrupted build is no fallback:
 /// the CLI ends the command (see [`interruptible`]), so nothing pulls.
+#[cfg(unix)]
 fn report_no_seed(name: &str, error: &crate::Error) {
     if seed_interrupted() {
         tracing::debug!(machine = name, %error, "image seed build interrupted");
@@ -149,11 +188,39 @@ pub fn seed_ephemeral_run(
     proxy: Option<&str>,
     no_proxy: Option<&str>,
 ) -> bool {
-    seed_ephemeral_run_with_trust(name, image, storage_gb, digest_ttl, proxy, no_proxy, false)
+    seed_ephemeral_run_with_trust(
+        name,
+        image,
+        storage_gb,
+        digest_ttl,
+        proxy,
+        no_proxy,
+        false,
+        || {},
+    )
 }
 
-/// Seed an ephemeral run whose workload also trusts the host's certificates.
+/// Image seeding is not built for this platform: nothing is seeded and the
+/// notice is never given, as [`seed_ephemeral_run`] does nothing here.
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+pub fn seed_ephemeral_run_with_trust(
+    _: &str,
+    _: Option<&str>,
+    _: Option<u64>,
+    _: Option<u64>,
+    _: Option<&str>,
+    _: Option<&str>,
+    _: bool,
+    _: fn(),
+) -> bool {
+    false
+}
+
+/// Seed an ephemeral run whose workload also trusts the host's certificates,
+/// and notify the caller before a registry image needs a new seed.
 /// Returns `true` when a seeded storage disk was placed for `name`.
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub fn seed_ephemeral_run_with_trust(
     name: &str,
@@ -163,6 +230,7 @@ pub fn seed_ephemeral_run_with_trust(
     proxy: Option<&str>,
     no_proxy: Option<&str>,
     trust_host_certs: bool,
+    on_download: fn(),
 ) -> bool {
     let Some(image) = seedable_image(name, image, storage_gb) else {
         return false;
@@ -170,7 +238,7 @@ pub fn seed_ephemeral_run_with_trust(
     let seeded = builder_exe()
         .map_err(|e| crate::Error::config("image seed", e.to_string()))
         .and_then(|exe| {
-            seed_storage_with_trust(
+            imp::seed_storage_with_download_notice(
                 &exe,
                 name,
                 &image,
@@ -180,6 +248,7 @@ pub fn seed_ephemeral_run_with_trust(
                 proxy,
                 no_proxy,
                 trust_host_certs,
+                on_download,
             )
         });
     match seeded {
@@ -195,12 +264,6 @@ pub fn seed_ephemeral_run_with_trust(
 #[cfg(unix)]
 fn seed_interrupted() -> bool {
     imp::interrupt_signal().is_some()
-}
-
-/// Seeds need a Unix host; elsewhere no seed build can be interrupted.
-#[cfg(not(unix))]
-fn seed_interrupted() -> bool {
-    false
 }
 
 /// Seeds need a Unix host; elsewhere `seed` runs with no signal handling.
@@ -294,7 +357,7 @@ mod imp {
 
     /// Bumped when the guest's storage layout changes in a way an old seed would not
     /// satisfy.
-    const SEED_FORMAT: &str = "image-seed-v3";
+    const SEED_FORMAT: &str = "image-seed-v4";
 
     /// Name prefix of the throwaway machines that build seeds.
     pub const SEED_MACHINE_PREFIX: &str = "image-seed-";
@@ -706,6 +769,33 @@ mod imp {
         no_proxy: Option<&str>,
         trust_host_certs: bool,
     ) -> Result<bool> {
+        seed_storage_with_download_notice(
+            exe,
+            name,
+            image,
+            auth,
+            storage_gb,
+            digest_ttl,
+            proxy,
+            no_proxy,
+            trust_host_certs,
+            || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seed_storage_with_download_notice(
+        exe: &Path,
+        name: &str,
+        image: &str,
+        auth: &PullAuth,
+        storage_gb: Option<u64>,
+        digest_ttl: Option<u64>,
+        proxy: Option<&str>,
+        no_proxy: Option<&str>,
+        trust_host_certs: bool,
+        on_download: fn(),
+    ) -> Result<bool> {
         let EnsuredSeed {
             root,
             key_dir,
@@ -720,6 +810,7 @@ mod imp {
             no_proxy,
             trust_host_certs,
             small_seed_gb(storage_gb),
+            on_download,
         )?;
         let Some((seed, format)) = seed_disk(&key_dir) else {
             return Err(Error::config(
@@ -753,7 +844,7 @@ mod imp {
             key_dir,
             cache,
             built,
-        } = ensure_seed(exe, image, auth, digest_ttl, None, None, false, None)?;
+        } = ensure_seed(exe, image, auth, digest_ttl, None, None, false, None, || {})?;
         // Prune takes the cache's exclusive lock: let go of the shared one.
         drop(cache);
         note_recent_image(&root, image);
@@ -795,6 +886,7 @@ mod imp {
         no_proxy: Option<&str>,
         trust_host_certs: bool,
         small_gb: Option<u64>,
+        on_download: fn(),
     ) -> Result<EnsuredSeed> {
         let template = storage_template();
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -826,6 +918,9 @@ mod imp {
             // file would let new callers lock a different inode for this key.
             let _build = Lock::exclusive(&root.join(format!("{key}.lock")))?;
             if seed_disk(&key_dir).is_none() {
+                if archive_hash.is_none() {
+                    on_download();
+                }
                 build_seed(
                     exe,
                     image,
@@ -998,6 +1093,7 @@ mod imp {
                 None,
                 false,
                 None,
+                || {},
             ) {
                 Ok(EnsuredSeed { built, .. }) => tracing::info!(
                     %image,

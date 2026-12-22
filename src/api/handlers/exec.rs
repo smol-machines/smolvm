@@ -25,13 +25,61 @@ use crate::data::storage::HostMount;
 use tokio::sync::Semaphore;
 
 /// Refuse, rather than boot, a machine that is not already running.
+///
+/// The entry is this server's copy of the machine, and a launch it did not see
+/// (a resume, a restore, the CLI, a restart after a crash) can leave it saying
+/// stopped while the machine runs. The record decides: when the entry cannot
+/// reach the machine but the record says its process is alive, the entry is
+/// rebuilt from the record and asked again, briefly, since a machine just
+/// launched may still be restoring. Only then is the machine not running.
+/// (An exec right after a resume answered "not running" for a second, #2692.)
 pub(crate) async fn require_running(
+    state: &Arc<ApiState>,
+    name: &str,
     entry: &std::sync::Arc<parking_lot::Mutex<crate::api::state::MachineEntry>>,
 ) -> Result<(), ApiError> {
-    let entry = entry.clone();
-    let running =
-        tokio::task::spawn_blocking(move || entry.lock().manager.try_connect_existing().is_some())
-            .await?;
+    let (state, name, entry) = (state.clone(), name.to_string(), entry.clone());
+    let running = tokio::task::spawn_blocking(move || -> Result<bool, ApiError> {
+        if entry.lock().manager.try_connect_existing().is_some() {
+            return Ok(true);
+        }
+        let Some(record) = state.db().get_vm(&name).map_err(ApiError::database)? else {
+            return Ok(false);
+        };
+        if !record.is_process_alive() {
+            return Ok(false);
+        }
+        // A frozen fork base is alive but paused and never answers: each probe
+        // below would wait out its timeout, then report it as not running.
+        if crate::agent::state_probe::is_frozen_fork_base(&name, &record) {
+            return Err(ApiError::Conflict(format!(
+                "machine '{name}' is a frozen fork base and cannot run commands"
+            )));
+        }
+        let manager = crate::agent::AgentManager::for_existing_vm_record(&record)?;
+        {
+            let mut current = entry.lock();
+            let interceptor = current.external_interceptor;
+            let replaced = std::mem::replace(
+                &mut *current,
+                crate::api::handlers::machines::machine_entry_from_record(&record, manager),
+            );
+            replaced.manager.detach();
+            if record.external_interceptor_required {
+                current.external_interceptor = interceptor;
+            }
+        }
+        tracing::info!(machine = %name, "machine entry was stale; rebuilt from its record");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while entry.lock().manager.try_connect_existing().is_none() {
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(true)
+    })
+    .await??;
     if running {
         Ok(())
     } else {
@@ -112,7 +160,7 @@ async fn exec_buffered(
             .await
             .map_err(classify_ensure_running_error)?;
     } else {
-        require_running(&entry).await?;
+        require_running(&state, &id, &entry).await?;
     }
 
     // Resolve secrets ONCE, before the background/foreground split, so a
@@ -137,7 +185,8 @@ async fn exec_buffered(
     // overlay); plain machines run it in the VM.
     if req.background {
         let command = req.command.clone();
-        let user = req.user.clone();
+        let user =
+            crate::api::handlers::machine_command_user(req.user.clone(), machine_rec.as_ref());
         let machine_rec = machine_rec.clone();
         // An exec may be what establishes the workload container — the machine's
         // command exited, or the image's own default was short-lived — and that
@@ -189,7 +238,7 @@ async fn exec_buffered(
     // Env and workdir were resolved once above, shared with the background
     // path (see `machine_command_context` for precedence).
     let command = req.command.clone();
-    let user = req.user.clone();
+    let user = crate::api::handlers::machine_command_user(req.user.clone(), machine_rec.as_ref());
     let timeout = req.timeout_secs.map(Duration::from_secs);
     let stdin_data = req.stdin.clone();
 
@@ -287,7 +336,7 @@ pub async fn exec_stream(
             .await
             .map_err(classify_ensure_running_error)?;
     } else {
-        require_running(&entry).await?;
+        require_running(&state, &id, &entry).await?;
     }
 
     let machine_rec = state.lookup_vm(&id).await?;
@@ -300,7 +349,7 @@ pub async fn exec_stream(
     )?;
 
     let command = req.command.clone();
-    let user = req.user.clone();
+    let user = crate::api::handlers::machine_command_user(req.user.clone(), machine_rec.as_ref());
     let timeout = req.timeout_secs.map(Duration::from_secs);
     let stdin_data = req.stdin.map(String::into_bytes);
 
@@ -598,6 +647,10 @@ pub struct InteractiveQuery {
     /// instead: a byte stream in both directions with nothing between them and
     /// the command, no terminal line discipline, and stderr kept apart.
     pub tty: Option<bool>,
+    /// Run as this user: a name from the image or a numeric `uid[:gid]`.
+    /// Without one, the program runs as the machine's user, else the image's
+    /// USER. Only meaningful for image machines.
+    pub user: Option<String>,
 }
 
 /// Largest piece of a WebSocket message forwarded to the command as one stdin
@@ -721,7 +774,8 @@ fn interactive_command(
         ("id" = String, Path, description = "Machine name"),
         ("cmd" = Option<String>, Query, description = "Program to run (the machine's shell when absent)"),
         ("arg" = Option<Vec<String>>, Query, description = "One argument to the program, repeated in order"),
-        ("tty" = Option<bool>, Query, description = "Run on a pseudo-terminal (the default) or on pipes")
+        ("tty" = Option<bool>, Query, description = "Run on a pseudo-terminal (the default) or on pipes"),
+        ("user" = Option<String>, Query, description = "User to run as (image machines): a name or `uid[:gid]`; the machine's user when absent")
     ),
     responses(
         (status = 101, description = "Switching to the WebSocket terminal protocol"),
@@ -748,6 +802,7 @@ pub async fn exec_interactive(
 
     let machine_record = state.lookup_vm(&id).await?;
     let machine_image = machine_record.as_ref().and_then(|r| r.image.clone());
+    let user = crate::api::handlers::machine_command_user(q.user.clone(), machine_record.as_ref());
     // An interactive session may be what establishes the workload container,
     // and the mount lives there.
     let machine_for_run = machine_record.clone();
@@ -817,6 +872,7 @@ pub async fn exec_interactive(
                         let config = crate::agent::RunConfig::new(image, command)
                             .with_env(env.clone())
                             .with_workdir(workdir)
+                            .with_user(user)
                             .with_mounts(mounts_config)
                             .with_tty(tty)
                             .in_machine_opt(machine_for_run.as_ref(), &id, &env);

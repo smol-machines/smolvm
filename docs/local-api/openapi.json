@@ -11,6 +11,53 @@
   },
   "paths": {
     "/api/v1/cache-bases/{base}": {
+      "put": {
+        "tags": [
+          "Machines"
+        ],
+        "summary": "Fetch a cache base this server does not have yet, ahead of the first\nmachine that needs it.",
+        "description": "A base is fetched whole before a machine on it can start, and one of tens\nof GiB is minutes: the first start on each server after a new version was\npublished waited 100 to 220 s for it (2026-12-09). The control plane asks\nhere when a version is published, so the fetch is over before that start.\nAnswers at once: the fetch goes on in the background, is the one a create\nthat needs the base meanwhile waits for, and is verified against `sha256`\nbefore the base appears under its name.",
+        "operationId": "prefetch_cache_base",
+        "parameters": [
+          {
+            "name": "base",
+            "in": "path",
+            "description": "Cache base file name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrefetchCacheBaseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "The fetch has started"
+          },
+          "204": {
+            "description": "The base is already here"
+          },
+          "400": {
+            "description": "Invalid name, source or digest, or cache disks disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
       "delete": {
         "tags": [
           "Machines"
@@ -264,6 +311,15 @@
             "required": false,
             "schema": {
               "type": "boolean"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "description": "User to run as (image machines): a name or `uid[:gid]`; the machine's user when absent",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -827,7 +883,7 @@
             }
           },
           "409": {
-            "description": "Stdin is closed, or the session takes none",
+            "description": "Stdin is closed, the command has exited (code `EXEC_EXITED`), or the session takes none",
             "content": {
               "application/json": {
                 "schema": {
@@ -2297,7 +2353,7 @@
         "tags": [
           "Machines"
         ],
-        "summary": "Replace a stopped machine's extra CA roots, as `machine update\n--extra-ca-roots` does: they are added to its guest CA bundle and trusted by\nits credential interceptor from its next start. `null` removes them. A\npaused machine resumes with the trust it was paused with, so it is refused.",
+        "summary": "Replace a stopped machine's guest CA roots. Only the local operator can\nadd trust roots to the credential interceptor. `null` removes the guest roots. A\npaused machine resumes with the trust it was paused with, so it is refused.",
         "operationId": "set_machine_extra_ca_roots",
         "parameters": [
           {
@@ -3277,6 +3333,22 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ResumeMachineRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Machine resumed",
@@ -3284,6 +3356,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MachineInfo"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or missing interceptor binding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
                 }
               }
             }
@@ -4934,7 +5016,7 @@
               "string",
               "null"
             ],
-            "description": "Run as this user (image machines)."
+            "description": "Run as this user: a name from the image or a numeric `uid[:gid]`.\nWithout one, the command runs as the machine's user, else the image's\nUSER. Only meaningful for image machines."
           },
           "waitSeconds": {
             "type": [
@@ -5170,7 +5252,7 @@
               "string",
               "null"
             ],
-            "description": "Extra CA roots the machine trusts beside the public ones, as PEM\ncertificates (the content, never a path on the server; at most 2 MiB).\nThey are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,\nwhich `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and\ntrusted by the machine's credential interceptor for upstream\nconnections. Anything but certificates, such as a private key, is\nrefused."
+            "description": "Extra CA roots the machine trusts beside the public ones, as PEM\ncertificates (the content, never a path on the server; at most 2 MiB).\nThey are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,\nwhich `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name).\nThey do not extend the credential interceptor's upstream trust.\nAnything but certificates, such as a private key, is\nrefused."
           },
           "from": {
             "type": [
@@ -5885,7 +5967,7 @@
               "string",
               "null"
             ],
-            "description": "Run as this user: a name from the image or a numeric `uid[:gid]`,\noverriding the image's USER. Only meaningful for image machines; a bare\nVM has no container user to become.",
+            "description": "Run as this user: a name from the image or a numeric `uid[:gid]`.\nWithout one, the command runs as the machine's user, else the image's\nUSER. Only meaningful for image machines; a bare VM has no container\nuser to become.",
             "example": "1000:1000"
           }
         },
@@ -6198,7 +6280,7 @@
       },
       "ExternalInterceptorSpec": {
         "type": "object",
-        "description": "Host interceptor binding supplied in a machine start request.",
+        "description": "Host interceptor binding supplied in a machine start or resume request.",
         "required": [
           "address",
           "token"
@@ -6714,6 +6796,16 @@
             "type": "boolean",
             "description": "Share the golden's loaded CUDA weights with this clone instead of\ncopying them (one base copy in VRAM across sibling clones). Correct when\nthe base stays frozen (LoRA/QLoRA fine-tuning, inference)."
           },
+          "siblings": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many branch requests for this source the caller is sending at\nonce, this one included. Requests for one source that are queued\ntogether share one checkpoint of it; a caller that sends a batch as\nseparate requests says so here, and the first to arrive waits a moment\nfor the others instead of taking a checkpoint for itself alone.",
+            "example": 8,
+            "minimum": 0
+          },
           "waitReady": {
             "type": "boolean",
             "description": "Wait for the workload's standard forkpoint before snapshotting, then\nrelease the clone only after identity and fork parameters are installed."
@@ -6815,6 +6907,17 @@
             "type": "string",
             "description": "Server version.",
             "example": "0.5.2"
+          },
+          "vm_slice_limits": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VmSliceLimits",
+                "description": "Whether the slice the VMs run in has its CPU and memory limits; absent\nwhere this server keeps no such slice. A node whose slice has no\nmemory cap can lose the whole host to its VMs."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -7942,6 +8045,25 @@
         },
         "additionalProperties": false
       },
+      "PrefetchCacheBaseRequest": {
+        "type": "object",
+        "description": "Fetch a cache base ahead of the first machine that needs it.",
+        "required": [
+          "sourceUrl",
+          "sha256"
+        ],
+        "properties": {
+          "sha256": {
+            "type": "string",
+            "description": "SHA-256 (hex) the fetched base must have."
+          },
+          "sourceUrl": {
+            "type": "string",
+            "description": "Where to fetch the base: a signed https URL on an allowed object store."
+          }
+        },
+        "additionalProperties": false
+      },
       "PressureReading": {
         "type": "object",
         "description": "Percent of recent time at least one task (`some`) or every task (`full`)\nwaited for a resource.",
@@ -8485,6 +8607,23 @@
           }
         },
         "additionalProperties": false
+      },
+      "ResumeMachineRequest": {
+        "type": "object",
+        "description": "Optional body for `POST /machines/{name}/resume`.\nNo body or `{}` preserves the existing behavior for unmediated machines.",
+        "properties": {
+          "egressInterceptor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExternalInterceptorSpec",
+                "description": "Per-launch host interceptor, validated as on start. Credentials are\nnever saved in the machine record or its checkpoint."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
       },
       "RolloutBatchItemResponse": {
         "type": "object",
@@ -9488,6 +9627,29 @@
           }
         },
         "additionalProperties": false
+      },
+      "VmSliceLimits": {
+        "type": "object",
+        "description": "Whether the VM slice has the limits a serve gives it at start, as serve's\n`/health` says it: without its memory cap the VMs can take all the host's\nmemory (the host OOMs of 2026-11-09 are what the cap is for), and until\nthis was reported the only sign was a line in the node's journal.",
+        "required": [
+          "cpus",
+          "memory",
+          "retrying"
+        ],
+        "properties": {
+          "cpus": {
+            "type": "boolean",
+            "description": "VMs are kept off the CPUs reserved for the host."
+          },
+          "memory": {
+            "type": "boolean",
+            "description": "VMs cannot take the memory reserved for the host."
+          },
+          "retrying": {
+            "type": "boolean",
+            "description": "One that is not set is still being asked for (systemd did not answer\nat start, which happens while a host boots). `false` with one not set:\ngiven up, and it stays unset until serve is restarted."
+          }
+        }
       }
     }
   },

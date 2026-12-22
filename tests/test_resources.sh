@@ -11,7 +11,10 @@ init_smolvm
 log_info "Pre-flight cleanup: killing orphan processes..."
 kill_orphan_smolvm_processes
 
-trap cleanup_machine EXIT
+# No cleanup_machine trap: nothing here starts the "default" machine, and
+# run_tests.sh runs this suite beside the VM suites, where stopping and
+# deleting "default" on exit took it out from under the bare suite's first
+# "Machine start" ("boot process exited (code 0) before the agent was ready").
 
 echo ""
 echo "=========================================="

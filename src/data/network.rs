@@ -213,6 +213,50 @@ pub fn dns_forwarder_upstreams(
     select_forwarder_upstreams(dns_override, &host_nameservers(), &uplink)
 }
 
+/// The host's own resolvers as a DNS forwarder asks them, read now: what a
+/// machine without `--dns` follows from one network to the next
+/// ([`smolvm_network::ResolverLookup`]).
+///
+/// Only what the host names, never the public defaults: while the host's
+/// config is being rewritten it can read as empty for a moment, and a
+/// forwarder that took the defaults then would send a server's guests to
+/// public resolvers, which know none of its internal names. Naming none
+/// leaves the forwarder with the resolvers it has.
+pub fn host_forwarder_upstreams() -> Vec<std::net::SocketAddr> {
+    let uplink = resolv_conf_nameservers(
+        &std::fs::read_to_string(SYSTEMD_RESOLVED_UPLINK).unwrap_or_default(),
+    );
+    named_by_the_host(&host_nameservers(), &uplink)
+        .into_iter()
+        .map(|addr| std::net::SocketAddr::new(addr, 53))
+        .collect()
+}
+
+/// The pure half of [`host_forwarder_upstreams`]: the host's resolvers, else
+/// systemd-resolved's uplinks, else none.
+fn named_by_the_host(host: &[IpAddr], systemd_uplink: &[IpAddr]) -> Vec<IpAddr> {
+    let list = if host.is_empty() {
+        systemd_uplink
+    } else {
+        host
+    };
+    let mut out: Vec<IpAddr> = Vec::new();
+    for addr in list {
+        if out.len() < smolvm_network::MAX_UPSTREAM_RESOLVERS && !out.contains(addr) {
+            out.push(*addr);
+        }
+    }
+    out
+}
+
+/// What a machine's DNS forwarder follows: the host's resolvers as they
+/// change, unless `--dns` chose one for the machine's life.
+pub fn forwarder_lookup(dns_override: Option<Ipv4Addr>) -> Option<smolvm_network::ResolverLookup> {
+    dns_override
+        .is_none()
+        .then_some(smolvm_network::ResolverLookup(host_forwarder_upstreams))
+}
+
 /// The pure half of [`dns_forwarder_upstreams`].
 fn select_forwarder_upstreams(
     dns_override: Option<Ipv4Addr>,
@@ -384,6 +428,8 @@ pub struct PortMappingSpec {
     host: PortRange,
     guest: PortRange,
     protocol: PortProtocol,
+    /// The host address the mapping names, as in `192.168.1.10:8080:80`.
+    listen: Option<IpAddr>,
 }
 
 /// An inclusive range of ports.
@@ -456,6 +502,7 @@ impl From<PortMapping> for PortMappingSpec {
                 end: mapping.guest,
             },
             protocol: mapping.protocol,
+            listen: mapping.listen,
         }
     }
 }
@@ -463,8 +510,15 @@ impl From<PortMapping> for PortMappingSpec {
 impl PortMappingSpec {
     /// Parse a port mapping specification (`HOST:GUEST`, `PORT`, or equal-length
     /// ranges), optionally ending in `/tcp` or `/udp`.
+    ///
+    /// A mapping may name the host address it listens on, as Docker's `-p`
+    /// does: `192.168.1.10:8080:80`, `0.0.0.0:8080:80` or `[::1]:8080:80`.
+    /// That publishes one port on a LAN address without `SMOLVM_PUBLISH_ADDR`,
+    /// which moves every port and puts the host in fleet mode, where machines
+    /// cannot reach private addresses.
     pub fn parse(full: &str) -> Result<Self, String> {
-        let (spec, protocol) = PortProtocol::split_suffix(full)?;
+        let (full_spec, protocol) = PortProtocol::split_suffix(full)?;
+        let (listen, spec) = split_listen_address(full_spec)?;
         let (host, guest) = match spec.split_once(':') {
             Some((host, guest)) => (
                 PortRange::parse(host, "host")?,
@@ -486,6 +540,7 @@ impl PortMappingSpec {
             host,
             guest,
             protocol,
+            listen,
         })
     }
 
@@ -503,11 +558,39 @@ impl PortMappingSpec {
             ports.extend(
                 (spec.host.start..=spec.host.end)
                     .zip(spec.guest.start..=spec.guest.end)
-                    .map(|(host, guest)| PortMapping::with_protocol(host, guest, spec.protocol)),
+                    .map(|(host, guest)| {
+                        PortMapping::with_protocol(host, guest, spec.protocol)
+                            .listening_on(spec.listen)
+                    }),
             );
         }
         Ok(ports)
     }
+}
+
+/// Split a leading host address off a port specification: `ADDR:HOST:GUEST`
+/// for IPv4, `[ADDR]:HOST:GUEST` for IPv6. Returns the address, if one is
+/// named, and the `HOST:GUEST` that follows it.
+fn split_listen_address(spec: &str) -> Result<(Option<IpAddr>, &str), String> {
+    let (address, ports) = if let Some(rest) = spec.strip_prefix('[') {
+        let (address, ports) = rest.split_once("]:").ok_or_else(|| {
+            format!("invalid listen address: expected [ADDRESS]:HOST:GUEST in {spec}")
+        })?;
+        (address, ports)
+    } else if spec.matches(':').count() == 2 {
+        spec.split_once(':').expect("two colons were counted")
+    } else {
+        return Ok((None, spec));
+    };
+    let address: IpAddr = address
+        .parse()
+        .map_err(|_| format!("invalid listen address: {address}"))?;
+    if !ports.contains(':') {
+        return Err(format!(
+            "a mapping that names a listen address needs both ports, ADDRESS:HOST:GUEST: {spec}"
+        ));
+    }
+    Ok((Some(address), ports))
 }
 
 impl PortRange {
@@ -571,6 +654,13 @@ impl PortMapping {
         self
     }
 
+    /// Whether a `--remove-port` naming `removal` removes this mapping: the
+    /// same mapping, or the same ports when the removal names no address, so
+    /// a port is removed whatever address it listens on.
+    pub fn is_removed_by(&self, removal: &Self) -> bool {
+        self == removal || (removal.listen.is_none() && self.listening_on(None) == *removal)
+    }
+
     /// The listen addresses of `ports` that name one, for a machine record.
     pub fn listen_addresses(ports: &[Self]) -> Vec<ListenAddress> {
         ports
@@ -590,11 +680,17 @@ impl PortMapping {
         Self::new(port, port)
     }
 
-    /// `HOST:GUEST`, with `/udp` appended for a UDP mapping.
+    /// `HOST:GUEST`, with `/udp` appended for a UDP mapping and the listen
+    /// address in front when the mapping names one: what `-p` parses.
     pub fn label(&self) -> String {
+        let listen = match self.listen {
+            Some(IpAddr::V4(v4)) => format!("{v4}:"),
+            Some(IpAddr::V6(v6)) => format!("[{v6}]:"),
+            None => String::new(),
+        };
         match self.protocol {
-            PortProtocol::Tcp => format!("{}:{}", self.host, self.guest),
-            PortProtocol::Udp => format!("{}:{}/udp", self.host, self.guest),
+            PortProtocol::Tcp => format!("{listen}{}:{}", self.host, self.guest),
+            PortProtocol::Udp => format!("{listen}{}:{}/udp", self.host, self.guest),
         }
     }
 
@@ -681,6 +777,43 @@ impl PortMapping {
 mod tests {
     use super::*;
     use crate::network::EffectiveNetworkBackend;
+
+    /// What a forwarder follows is only what the host names: a host config
+    /// that reads as empty names none, and never the public defaults, which
+    /// a machine without any host resolver does get at start.
+    #[test]
+    fn a_followed_reading_never_falls_back_to_the_public_resolvers() {
+        let home: IpAddr = "192.168.1.1".parse().unwrap();
+        let uplink: IpAddr = "10.0.0.2".parse().unwrap();
+        assert!(named_by_the_host(&[], &[]).is_empty());
+        assert_eq!(named_by_the_host(&[home, home], &[uplink]), [home]);
+        assert_eq!(named_by_the_host(&[], &[uplink]), [uplink]);
+        // at start the same empty host config does take the defaults
+        assert!(select_forwarder_upstreams(None, &[], &[])
+            .iter()
+            .any(Option::is_some));
+        // and it stops at what a forwarder takes
+        let many: Vec<IpAddr> = (1..=5u8)
+            .map(|n| IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)))
+            .collect();
+        assert_eq!(
+            named_by_the_host(&many, &[]).len(),
+            smolvm_network::MAX_UPSTREAM_RESOLVERS
+        );
+    }
+
+    /// Not a check, a measurement: what one reading of the host's resolvers
+    /// costs. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn what_a_reading_of_the_hosts_resolvers_costs() {
+        let n = 20_000u32;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(host_forwarder_upstreams());
+        }
+        println!("one reading: {:?}", t.elapsed() / n);
+    }
 
     // The resolver a guest actually gets. Issue #1191: every pull went to
     // 1.1.1.1, so on a network that blocks the public resolvers (a VPN with
@@ -939,6 +1072,72 @@ mod tests {
         assert!(PortMapping::parse("0").is_err());
         assert!(PortMapping::parse("1:1").is_ok());
         assert!(PortMapping::parse("8080:80").is_ok());
+    }
+
+    // Issue #2745: the only way to publish on a LAN address was
+    // SMOLVM_PUBLISH_ADDR, which also puts the host in fleet mode and closes
+    // private addresses to the machine. A mapping names its own address.
+    #[test]
+    fn a_port_mapping_spec_may_name_its_listen_address() {
+        let one = |spec: &str| {
+            PortMappingSpec::expand_all(&[PortMappingSpec::parse(spec).unwrap()]).unwrap()
+        };
+        let lan: IpAddr = "192.168.1.10".parse().unwrap();
+        assert_eq!(
+            one("192.168.1.10:11234:80"),
+            [PortMapping::new(11234, 80).listening_on(Some(lan))]
+        );
+        assert_eq!(
+            one("0.0.0.0:53:53/udp"),
+            [PortMapping::with_protocol(53, 53, PortProtocol::Udp)
+                .listening_on(Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))]
+        );
+        assert_eq!(
+            one("[::1]:8080:80"),
+            [PortMapping::new(8080, 80).listening_on(Some("::1".parse().unwrap()))]
+        );
+        // A range keeps the address on every port it expands to.
+        let range = one("192.168.1.10:5173-5174:6173-6174");
+        assert_eq!(range.len(), 2);
+        assert!(range.iter().all(|p| p.listen == Some(lan)));
+        // No address: the default publish address, as before.
+        assert_eq!(one("8080:80"), [PortMapping::new(8080, 80)]);
+        assert_eq!(one("8080"), [PortMapping::same(8080)]);
+
+        // The label is what the parser takes back.
+        for spec in [
+            "192.168.1.10:11234:80",
+            "[::1]:8080:80",
+            "0.0.0.0:53:53/udp",
+            "8080:80",
+        ] {
+            assert_eq!(one(spec)[0].label(), spec);
+        }
+
+        // A removal without an address removes the port wherever it listens;
+        // one that names an address removes only that one.
+        let addressed = one("192.168.1.10:8080:80")[0];
+        assert!(addressed.is_removed_by(&one("8080:80")[0]));
+        assert!(addressed.is_removed_by(&addressed));
+        assert!(!addressed.is_removed_by(&one("10.0.0.1:8080:80")[0]));
+        assert!(!addressed.is_removed_by(&one("8080:81")[0]));
+        assert!(!addressed.is_removed_by(&one("8080:80/udp")[0]));
+        assert!(!one("8080:80")[0].is_removed_by(&addressed));
+
+        for bad in [
+            "not-an-address:8080:80",
+            "192.168.1.300:8080:80",
+            "[::1]:8080",
+            "[::1:8080:80",
+            "192.168.1.10::80",
+            "192.168.1.10:8080:",
+            "1:2:3:4",
+        ] {
+            assert!(
+                PortMappingSpec::parse(bad).is_err(),
+                "{bad} should be refused"
+            );
+        }
     }
 
     #[test]

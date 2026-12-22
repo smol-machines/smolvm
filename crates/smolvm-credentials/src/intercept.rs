@@ -485,12 +485,25 @@ impl PreparedBindings {
         placeholders: BTreeMap<String, String>,
         extra_cas: Vec<MachineCa>,
     ) {
+        self.commit_with(policy, placeholders, extra_cas, || {});
+    }
+
+    /// Publish resolver changes under the same lock as the policy swap.
+    /// The callback must not call back into interception or perform I/O.
+    pub fn commit_with(
+        self,
+        policy: CredentialPolicy,
+        placeholders: BTreeMap<String, String>,
+        extra_cas: Vec<MachineCa>,
+        update_resolver: impl FnOnce(),
+    ) {
         let state = &self.state;
         {
             let mut current = state.bindings.write().unwrap_or_else(|e| e.into_inner());
             let mut cas: Vec<Arc<MachineCa>> = current.cas.first().cloned().into_iter().collect();
             cas.extend(extra_cas.into_iter().map(Arc::new));
             // Before the swap: a flow that reads the new bindings finds a host they dropped already retired.
+            update_resolver();
             state.retire(&current.policy, &policy);
             *current = Arc::new(Bindings::new(policy, placeholders, cas));
             // Before the new bindings are visible: no request reading them takes a scrubber built for the old ones.
@@ -809,6 +822,14 @@ impl State {
                     .map(|()| value)
                     .map_err(ResolveError::Unavailable)
             });
+        // A resolver can finish after a rebind of the same name. Discard
+        // its value before injecting it or recording it against another host.
+        if !std::ptr::eq(self.bindings().as_ref(), bindings) {
+            return Ok(Err(text(
+                StatusCode::CONFLICT,
+                "credential bindings changed, retry the request",
+            )));
+        }
         self.remember(bindings, binding, resolved.as_ref().ok());
         Ok(resolved.map_err(|e| {
             tracing::warn!(machine = %self.machine, binding, host, error = %e, "credential resolution failed");
@@ -1306,6 +1327,12 @@ impl State {
         headers.remove(header::IF_RANGE);
         let method = parts.method.clone();
 
+        if !carried.is_empty() && !Arc::ptr_eq(&live, &self.bindings()) {
+            return Ok(text(
+                StatusCode::CONFLICT,
+                "credential bindings changed, retry the request",
+            ));
+        }
         let client = self.client_for(host, destination)?;
         let upstream = client
             .request(parts.method, format!("https://{authority}{target}"))
@@ -2505,6 +2532,30 @@ mod tests {
             .lock()
             .unwrap()
             .contains(&("Bearer other-secret".to_string(), "/v1/me".to_string())));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_request_must_retry_after_a_policy_swap() {
+        let f = fixture().await;
+        let state = &f.interceptor.state;
+        let previous = state.bindings();
+        let name = &previous.policy.credentials[0].name;
+        rebind(&f, CredentialPolicy::default(), BTreeMap::new(), Vec::new());
+        let result = state
+            .resolve(
+                &previous,
+                name,
+                CRED_HOST,
+                "127.0.0.1:443".parse().unwrap(),
+                "GET",
+                "/",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.expect_err("stale request").status(),
+            StatusCode::CONFLICT
+        );
     }
 
     /// A value sent to a host whose binding is then removed stays scrubbed there: the host is kept intercepted, so

@@ -28,6 +28,14 @@ const SYMLINK: u32 = 0o120000;
 
 const STAT: &str = "user.containers.override_stat";
 const LINKS: &str = "user.krun.symlink_owners";
+// Attributes the host's system puts on files itself, which a guest neither set
+// nor can set: macOS marks what an app under its provenance tracking writes
+// (a VMM started from a terminal app, say), and ignores a process's own write
+// or removal of that name.
+#[cfg(target_os = "macos")]
+const HOST_OWN: &[&str] = &["com.apple.provenance"];
+#[cfg(not(target_os = "macos"))]
+const HOST_OWN: &[&str] = &[];
 const PAX: &str = "SMOL.volume.metadata.v1";
 const END: &str = "SMOL_VOLUME_COMPLETE_V1";
 
@@ -111,6 +119,9 @@ fn guest_metadata(path: &Path, host: &Metadata) -> io::Result<GuestMetadata> {
         .split(|b| *b == 0)
         .filter(|n| !n.is_empty())
     {
+        if HOST_OWN.iter().any(|own| name == own.as_bytes()) {
+            continue;
+        }
         if name != STAT.as_bytes() && !(host.is_dir() && name == LINKS.as_bytes()) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

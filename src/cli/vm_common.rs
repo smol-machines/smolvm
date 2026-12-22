@@ -476,7 +476,7 @@ pub(crate) fn resolve_image_runtime_defaults(
 
     if let Some(image_info) = image_info {
         for spec in &image_info.env {
-            if let Some((key, value)) = smolvm::util::parse_env_spec(spec) {
+            if let Some((key, value)) = smolvm::util::artifact_env_entry(spec) {
                 apply_env_override(&mut resolved_env, key, value);
             }
         }
@@ -1837,6 +1837,11 @@ fn start_vm_named_with_db(
     Ok(())
 }
 
+/// Printed before a start or run downloads its image.
+pub fn print_image_download_notice() {
+    eprintln!("Downloading the image for this machine. This start can take longer than usual.");
+}
+
 /// The caller retains its guard through any fork finalization. A bare workload
 /// requests stop separately so stop can acquire the same lock after release.
 #[allow(clippy::too_many_arguments)]
@@ -1983,11 +1988,12 @@ fn start_vm_named_locked(
     // A machine with no network cannot pull its registry image in-guest; the
     // host fetches it instead. A restore resumes a guest that already has it.
     if !from_snapshot {
-        record = smolvm::image_store::pin_for_start(
+        record = smolvm::image_store::pin_for_start_with_download_notice(
             db,
             name,
             record,
             &smolvm::registry::PullAuth::FromConfig,
+            print_image_download_notice,
         )?;
     }
 
@@ -2035,13 +2041,14 @@ fn start_vm_named_locked(
     // guest pulls as before. A Ctrl-C or SIGTERM during a seed build deletes
     // the builder machine and ends the command; this machine stays created.
     let interrupted = smolvm::image_seed::interruptible(|| {
-        smolvm::image_seed::seed_first_start(
+        smolvm::image_seed::seed_first_start_with_download_notice(
             name,
             &record,
             from_snapshot,
             seed_digest_ttl,
             proxy,
             no_proxy,
+            print_image_download_notice,
         )
     });
     if let Some(signal) = interrupted {
@@ -4338,14 +4345,20 @@ mod unstarted_run_data_dir_tests {
 pub fn register_ephemeral_vm(
     name: &str,
     pid: Option<i32>,
-    cpus: u8,
-    mem: u32,
-    network: bool,
+    params: &CreateVmParams,
     image: Option<String>,
     mounts: &[HostMount],
 ) {
     let (live_mounts, staged_mounts) = HostMount::split_storage_tuples(mounts);
-    let mut record = VmRecord::new(name.to_string(), cpus, mem, live_mounts, vec![], network);
+    let mut record = VmRecord::new(
+        name.to_string(),
+        params.cpus,
+        params.mem,
+        live_mounts,
+        vec![],
+        params.net,
+    );
+    record.set_port_mappings(&params.port);
     record.staged_mounts = staged_mounts;
     record.mount_owners = HostMount::stored_owners(mounts);
     record.ephemeral = true;

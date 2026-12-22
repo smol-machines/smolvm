@@ -442,6 +442,114 @@ fn containing_registered_range(
         .map(|(index, (base, size))| (index, base, size))
 }
 
+/// The most bytes of parameters a CUDA kernel can declare (CUDA 12.1+; older
+/// drivers allow 4 KiB).
+const MAX_KERNEL_PARAM_BYTES: usize = 32764;
+
+/// A launch's argument values laid out for `kernelParams`: each blob at a
+/// 16-byte aligned offset, then [`MAX_KERNEL_PARAM_BYTES`] of zeros.
+struct KernelArgs {
+    buf: Vec<u128>,
+    offsets: Vec<usize>,
+}
+
+impl KernelArgs {
+    fn lay_out(params: &[Vec<u8>]) -> Self {
+        let mut offsets = Vec::with_capacity(params.len());
+        let mut len = 0usize;
+        for param in params {
+            offsets.push(len);
+            len += param.len().div_ceil(16) * 16;
+        }
+        let mut buf = vec![0u128; (len + MAX_KERNEL_PARAM_BYTES).div_ceil(16)];
+        // SAFETY: `buf` holds at least `len` bytes and every blob fits at its offset.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len() * 16)
+        };
+        for (param, &offset) in params.iter().zip(&offsets) {
+            bytes[offset..offset + param.len()].copy_from_slice(param);
+        }
+        Self { buf, offsets }
+    }
+
+    fn pointers(&self) -> Vec<*mut c_void> {
+        let base = self.buf.as_ptr().cast::<u8>();
+        self.offsets
+            .iter()
+            // SAFETY: every offset lies inside `buf`.
+            .map(|&offset| unsafe { base.add(offset) } as *mut c_void)
+            .collect()
+    }
+}
+
+/// A cuBLAS `*Ex` GEMM's alpha or beta, shipped as an f32, rebuilt as the scale
+/// type cuBLAS reads for `compute` (a `cublasComputeType_t`, or a legacy
+/// `cudaDataType`) and C matrix type `ctype`: half, float, double or int32, and
+/// the complex pair where C is complex. 16 zeroed bytes hold the largest
+/// (a complex double), so no compute type has cuBLAS read past them.
+pub(super) fn gemm_scale(value: f32, compute: i32, ctype: i32) -> [u128; 1] {
+    enum Base {
+        Half,
+        Float,
+        Double,
+        Int,
+    }
+    let base = match compute {
+        64 | 65 | 2 => Base::Half,
+        70 | 71 | 1 | 5 => Base::Double,
+        72 | 73 | 10 => Base::Int,
+        _ => Base::Float,
+    };
+    // Where C is complex the scale is a (real, imaginary) pair of the base
+    // type; the shipped value is its real part and the zeroed rest the
+    // imaginary one, so `ctype` changes only how many bytes cuBLAS reads.
+    let _ = ctype;
+    let mut out = [0u128; 1];
+    let bytes = out.as_mut_ptr().cast::<u8>();
+    // SAFETY: each write stays within the 16 bytes of `out`.
+    unsafe {
+        match base {
+            Base::Half => std::ptr::write_unaligned(bytes.cast::<u16>(), f32_to_f16(value)),
+            Base::Float => std::ptr::write_unaligned(bytes.cast::<f32>(), value),
+            Base::Double => std::ptr::write_unaligned(bytes.cast::<f64>(), f64::from(value)),
+            Base::Int => std::ptr::write_unaligned(bytes.cast::<i32>(), value as i32),
+        }
+    }
+    out
+}
+
+/// IEEE 754 binary16 bits of `value`, rounded to nearest, ties to even.
+fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = bits & 0x007f_ffff;
+    if exponent == 0xff {
+        let nan = if mantissa != 0 { 0x0200 } else { 0 };
+        return sign | 0x7c00 | nan;
+    }
+    let half_exponent = exponent - 127 + 15;
+    if half_exponent >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if half_exponent <= 0 {
+        if half_exponent < -10 {
+            return sign;
+        }
+        let full = mantissa | 0x0080_0000;
+        let shift = (14 - half_exponent) as u32;
+        let half = full >> shift;
+        let rest = full & ((1 << shift) - 1);
+        let halfway = 1 << (shift - 1);
+        let round = rest > halfway || (rest == halfway && half & 1 == 1);
+        return sign | (half + u32::from(round)) as u16;
+    }
+    let half = ((half_exponent as u32) << 10) | (mantissa >> 13);
+    let rest = mantissa & 0x1fff;
+    let round = rest > 0x1000 || (rest == 0x1000 && half & 1 == 1);
+    sign | (half + u32::from(round)) as u16
+}
+
 /// Code-generated forward-to-host-lib dispatch (see `smolvm-cuda-codegen`).
 /// Each `include!`d module exposes a `GenLib` with `load()` + `dispatch()`.
 mod gen_cublas {
@@ -2059,8 +2167,13 @@ impl Backend for GpuBackend {
     ) -> CuResult<()> {
         validate_cuda_function(function)?;
         // The Driver API wants `void* kernelParams[]`, each pointing at one
-        // argument's value. Point at each param blob in place (CUDA only reads).
-        let mut ptrs: Vec<*mut c_void> = params.iter().map(|p| p.as_ptr() as *mut c_void).collect();
+        // argument's value, and CUDA reads each at the size the kernel declares
+        // for it, whatever the guest sent. The blobs go into one buffer followed
+        // by the most a kernel can take in parameters, zeroed, so a short one is
+        // read on into the guest's own later arguments or zeros, never into the
+        // host memory after it.
+        let arena = KernelArgs::lay_out(params);
+        let mut ptrs: Vec<*mut c_void> = arena.pointers();
         let params_ptr = if ptrs.is_empty() {
             std::ptr::null_mut()
         } else {
@@ -4859,5 +4972,80 @@ mod cudnn_attr_bytes_tests {
             cudnn_attr_bytes((crate::proto::MAX_MSG / 8) as i64 + 1, 3),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod launch_and_scale_tests {
+    use super::*;
+
+    #[test]
+    fn a_short_argument_reads_on_into_zeros_never_past_the_buffer() {
+        // A guest sends 1 byte for an argument the kernel declares as 8.
+        let args = KernelArgs::lay_out(&[vec![0xab], vec![1, 2, 3, 4]]);
+        let ptrs = args.pointers();
+        assert_eq!(ptrs.len(), 2);
+        let buffer_end = args.buf.as_ptr().cast::<u8>() as usize + args.buf.len() * 16;
+        for &ptr in &ptrs {
+            assert_eq!(ptr as usize % 16, 0, "each argument is 16-byte aligned");
+            assert!(ptr as usize + MAX_KERNEL_PARAM_BYTES <= buffer_end);
+        }
+        let first = unsafe { std::slice::from_raw_parts(ptrs[0].cast::<u8>(), 8) };
+        assert_eq!(first, &[0xab, 0, 0, 0, 0, 0, 0, 0]);
+        let second = unsafe { std::slice::from_raw_parts(ptrs[1].cast::<u8>(), 4) };
+        assert_eq!(second, &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn no_arguments_lay_out_to_none() {
+        assert!(KernelArgs::lay_out(&[]).pointers().is_empty());
+    }
+
+    fn read<T: Copy>(scale: &[u128; 1]) -> T {
+        unsafe { std::ptr::read_unaligned(scale.as_ptr().cast::<T>()) }
+    }
+
+    #[test]
+    fn a_gemm_scale_is_rebuilt_as_the_type_its_compute_type_selects() {
+        // cublasComputeType_t: 32F, 32F_FAST_TF32 → float.
+        assert_eq!(read::<f32>(&gemm_scale(1.5, 68, 0)), 1.5);
+        assert_eq!(read::<f32>(&gemm_scale(1.5, 77, 0)), 1.5);
+        // 64F and 64F_PEDANTIC → double.
+        assert_eq!(read::<f64>(&gemm_scale(0.25, 70, 1)), 0.25);
+        assert_eq!(read::<f64>(&gemm_scale(-2.0, 71, 1)), -2.0);
+        // 16F → half; 32I → int.
+        assert_eq!(read::<u16>(&gemm_scale(1.0, 64, 2)), 0x3c00);
+        assert_eq!(read::<i32>(&gemm_scale(3.0, 72, 10)), 3);
+        // A legacy cudaDataType compute type (CUDA_R_64F).
+        assert_eq!(read::<f64>(&gemm_scale(2.0, 1, 1)), 2.0);
+    }
+
+    #[test]
+    fn a_complex_gemm_scale_has_a_zero_imaginary_part_and_nothing_past_16_bytes() {
+        // C is CUDA_C_64F with 64F compute: cuBLAS reads a cuDoubleComplex.
+        let scale = gemm_scale(1.0, 70, 5);
+        let pair: [f64; 2] = read(&scale);
+        assert_eq!(pair, [1.0, 0.0]);
+        let pair: [f32; 2] = read(&gemm_scale(0.5, 68, 4));
+        assert_eq!(pair, [0.5, 0.0]);
+    }
+
+    #[test]
+    fn f32_converts_to_half_bits() {
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(0.5), 0x3800);
+        assert_eq!(f32_to_f16(-2.0), 0xc000);
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(f32_to_f16(1.0e6), 0x7c00);
+        assert_eq!(f32_to_f16(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_f16(f32::NAN) & 0x7c00, 0x7c00);
+        assert_ne!(f32_to_f16(f32::NAN) & 0x03ff, 0);
+        // Smallest subnormal half, and one rounding to it.
+        assert_eq!(f32_to_f16(5.960_464_5e-8), 0x0001);
+        // 1 + 2^-11 is halfway between 1.0 and the next half: ties to even.
+        assert_eq!(f32_to_f16(1.0 + 1.0 / 2048.0), 0x3c00);
+        assert_eq!(f32_to_f16(1.0 + 3.0 / 2048.0), 0x3c02);
     }
 }

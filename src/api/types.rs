@@ -114,6 +114,16 @@ pub struct CacheDiskSpec {
     pub slot: bool,
 }
 
+/// Fetch a cache base ahead of the first machine that needs it.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PrefetchCacheBaseRequest {
+    /// Where to fetch the base: a signed https URL on an allowed object store.
+    pub source_url: String,
+    /// SHA-256 (hex) the fetched base must have.
+    pub sha256: String,
+}
+
 /// Publish a stopped machine's cache disk as a new base.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -278,9 +288,10 @@ pub struct ExecRequest {
     #[serde(default, rename = "cwd", alias = "workdir")]
     #[schema(example = "/workspace")]
     pub workdir: Option<String>,
-    /// Run as this user: a name from the image or a numeric `uid[:gid]`,
-    /// overriding the image's USER. Only meaningful for image machines; a bare
-    /// VM has no container user to become.
+    /// Run as this user: a name from the image or a numeric `uid[:gid]`.
+    /// Without one, the command runs as the machine's user, else the image's
+    /// USER. Only meaningful for image machines; a bare VM has no container
+    /// user to become.
     #[serde(default)]
     #[schema(example = "1000:1000")]
     pub user: Option<String>,
@@ -611,7 +622,9 @@ pub struct CreateExecSessionRequest {
     /// Working directory (`workdir` is accepted too).
     #[serde(default, rename = "cwd", alias = "workdir")]
     pub workdir: Option<String>,
-    /// Run as this user (image machines).
+    /// Run as this user: a name from the image or a numeric `uid[:gid]`.
+    /// Without one, the command runs as the machine's user, else the image's
+    /// USER. Only meaningful for image machines.
     #[serde(default)]
     pub user: Option<String>,
     /// Kill the command after this many seconds (exit code 124;
@@ -1046,6 +1059,11 @@ pub struct HealthResponse {
     /// the engine under it is upgraded to this one.
     #[schema(example = "1.35.0")]
     pub branch_source_floor: &'static str,
+    /// Whether the slice the VMs run in has its CPU and memory limits; absent
+    /// where this server keeps no such slice. A node whose slice has no
+    /// memory cap can lose the whole host to its VMs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vm_slice_limits: Option<crate::systemd_scope::VmSliceLimits>,
 }
 
 /// Machine counts for health response.
@@ -1343,9 +1361,9 @@ pub struct CreateMachineRequest {
     /// Extra CA roots the machine trusts beside the public ones, as PEM
     /// certificates (the content, never a path on the server; at most 2 MiB).
     /// They are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,
-    /// which `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and
-    /// trusted by the machine's credential interceptor for upstream
-    /// connections. Anything but certificates, such as a private key, is
+    /// which `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name).
+    /// They do not extend the credential interceptor's upstream trust.
+    /// Anything but certificates, such as a private key, is
     /// refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_ca_roots: Option<String>,
@@ -2081,7 +2099,18 @@ pub struct StartMachineRequest {
     pub cuda_vram_limit_mib: Option<u64>,
 }
 
-/// Host interceptor binding supplied in a machine start request.
+/// Optional body for `POST /machines/{name}/resume`.
+/// No body or `{}` preserves the existing behavior for unmediated machines.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeMachineRequest {
+    /// Per-launch host interceptor, validated as on start. Credentials are
+    /// never saved in the machine record or its checkpoint.
+    #[serde(default)]
+    pub egress_interceptor: Option<ExternalInterceptorSpec>,
+}
+
+/// Host interceptor binding supplied in a machine start or resume request.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ExternalInterceptorSpec {
@@ -2274,6 +2303,14 @@ pub struct ForkRequest {
     /// Labels set on the child over the ones inherited from the source.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<String, String>,
+    /// How many branch requests for this source the caller is sending at
+    /// once, this one included. Requests for one source that are queued
+    /// together share one checkpoint of it; a caller that sends a batch as
+    /// separate requests says so here, and the first to arrive waits a moment
+    /// for the others instead of taking a checkpoint for itself alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = 8)]
+    pub siblings: Option<u32>,
 }
 
 /// Preferred public name for [`ForkRequest`].

@@ -47,7 +47,7 @@ stop_timeout = 30                     # seconds it gets to exit before it is kil
 
 # Resources
 cpus = 2                              # vCPUs (default: 4)
-memory = 1024                         # MiB (default: half the host's RAM, at most 8192; elastic via balloon)
+memory = 1024                         # MiB (default: half the host's RAM, at most 8192; elastic on macOS and Linux)
 net = true                            # outbound networking (default: false)
 gpu = true                            # GPU acceleration, Vulkan via virtio-gpu (default: false)
 gpu_vram = 4096                       # GPU shared-memory region in MiB (default: 4096, ignored unless gpu = true)
@@ -57,6 +57,7 @@ overlay = 4                           # overlay disk GiB (default: 10)
 # Mounts, ports and provisioning ([dev] lists below replace these when set)
 volumes = ["$HOME/src:/app"]          # host paths expand $VAR/${VAR} ($$ is a literal $); a guest path alone is a directory on the machine's disk
 ports = ["8080:8080", "27015:27015/udp"]  # host:guest forwarding; /udp for UDP
+# ports = ["192.168.1.10:8080:8080"]     # an address in front publishes on that host address, not loopback (0.0.0.0 for every interface)
 init = ["pip install -r requirements.txt"]  # run once as root, on the machine's first start
 
 # Network policy: egress filtering by hostname and/or CIDR
@@ -88,7 +89,9 @@ entrypoint = ["/app/run"]             # override entrypoint for the packed binar
 cmd = ["serve"]                       # override cmd for the packed binary
 oci_platform = "linux/amd64"          # target OCI platform
 
-# Health check (used by `machine monitor`)
+# Health check (used by `machine monitor`). Durations here and in [restart]
+# are whole seconds, minutes or hours ("30s", "5m", "2h") or bare seconds;
+# any other value is refused.
 [health]
 exec = ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]  # runs in the agent, which has no curl
 interval = "10s"
@@ -110,13 +113,18 @@ ssh_agent = true                      # forward the host SSH agent into the VM
 [secrets]
 DATABASE_URL = { from_env  = "PROD_DB_URL" }      # host env var (at launch)
 GCP_CREDS    = { from_file = "/abs/creds.json" }  # absolute host file (at launch)
+API_TOKEN    = { from_keychain = "acme-api/ci" }  # macOS Keychain or Linux Secret Service item, SERVICE[/ACCOUNT] (at launch)
 ```
 
 Credential bindings are `[[network.credentials]]` tables, described in
 [credential substitution](credential-substitution.md). The other accepted keys
 are `net_backend`, `rosetta`, `cuda`, `auto_graph`, `docker_socket`,
-`auto_ports`, `auto_ports_exclude`, `block_io`, `disk_durability` and the `[branch]` (or `[fork]`) and `[service]`
-tables; `machine create --help` describes the flag each one mirrors.
+`auto_ports`, `auto_ports_exclude`, `block_io` and `disk_durability`;
+`machine create --help` describes the flag each one mirrors. The `[branch]` (or
+`[fork]`) table takes `enabled`, `pool_size` and `cuda_vram_limit_mib`, the
+Smolfile form of `machine start`'s `--branchable`, `--branch-pool-size` and
+`--cuda-vram-limit-mib`. A `[service]` table (`port`, `protocol`) is accepted as
+deployment metadata and does not change the machine.
 
 ## User names and numeric IDs
 

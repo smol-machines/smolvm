@@ -254,9 +254,9 @@ impl SmolvmDb {
             {
                 return Err(conflict("machine execution changed before recovery"));
             }
-            super::launch_admission::reconcile_transfer(
+            super::launch_admission::reconcile_control(
                 &tx,
-                std::slice::from_ref(&member),
+                &member,
                 std::slice::from_ref(&runtime),
             )?;
             let mut paths = super::launch_admission::recovery_paths(&tx, &member, &runtime)?;
@@ -267,11 +267,7 @@ impl SmolvmDb {
             )?);
             paths.sort();
             paths.dedup();
-            super::launch_admission::reconcile_transfer(
-                &tx,
-                std::slice::from_ref(&member),
-                &paths,
-            )?;
+            super::launch_admission::reconcile_control(&tx, &member, &paths)?;
             refuse_conflicts(&tx, Some(&record.name), &paths)?;
             let saved = Recovery {
                 version: 1,

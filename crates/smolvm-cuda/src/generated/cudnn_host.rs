@@ -134,7 +134,7 @@ impl GenLib {
             }
             13 => {
                 let handle = super::vh_resolve(__vh, __c.u64(), super::VhKind::CudnnHandle) as *mut c_void;
-                let alpha_v = __c.f32();
+                let mut alpha_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(alpha_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let xDesc = super::vh_resolve(__vh, __c.u64(), super::VhKind::CudnnTensor) as *mut c_void;
                 let x = super::dptr_resolve(__c.u64()) as *mut c_void;
                 let wDesc = super::vh_resolve(__vh, __c.u64(), super::VhKind::CudnnFilter) as *mut c_void;
@@ -143,11 +143,11 @@ impl GenLib {
                 let algo = __c.i32();
                 let workspace = super::dptr_resolve(__c.u64()) as *mut c_void;
                 let wsSize = __c.u64();
-                let beta_v = __c.f32();
+                let mut beta_v = [0u128; 1]; unsafe { std::ptr::write_unaligned(beta_v.as_mut_ptr().cast::<f32>(), __c.f32()) };
                 let yDesc = super::vh_resolve(__vh, __c.u64(), super::VhKind::CudnnTensor) as *mut c_void;
                 let y = super::dptr_resolve(__c.u64()) as *mut c_void;
                 let mut out = Vec::new();
-                let st = unsafe { (self.f_cudnnConvolutionForward)(handle, &alpha_v, xDesc, x, wDesc, w, convDesc, algo as c_int, workspace, wsSize as usize, &beta_v, yDesc, y) };
+                let st = unsafe { (self.f_cudnnConvolutionForward)(handle, alpha_v.as_ptr().cast(), xDesc, x, wDesc, w, convDesc, algo as c_int, workspace, wsSize as usize, beta_v.as_ptr().cast(), yDesc, y) };
                 (st, out)
             }
             _ => (super::super::CUDA_ERROR_NOT_FOUND, Vec::new()),

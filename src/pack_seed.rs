@@ -26,7 +26,7 @@ pub fn try_seed(
 mod imp {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, BufReader, Read, Seek, SeekFrom};
+    use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
     #[cfg(target_os = "macos")]
     use std::os::{
         fd::{AsRawFd, FromRawFd},
@@ -150,14 +150,18 @@ mod imp {
                     "packed layer type or length differs from its manifest",
                 ));
             }
-            let mut file = OpenOptions::new()
+            let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(output.join(format!("{id}.tar")))
                 .map_err(fail)?;
+            // io::copy reads straight into a BufWriter's buffer, so a layer is
+            // written a megabyte at a time rather than 8 KiB.
+            let mut file = BufWriter::with_capacity(1 << 20, file);
             if io::copy(&mut entry, &mut file).map_err(fail)? != expected {
                 return Err(fail("truncated packed layer"));
             }
+            file.flush().map_err(fail)?;
         }
         if !pending.is_empty() {
             return Err(fail("pack is missing a declared layer"));

@@ -205,6 +205,14 @@ impl SmolvmDb {
         paths: &[PathBuf],
         allow_deletion: bool,
     ) -> Result<()> {
-        self.with_read_conn(|conn| refuse_conflicts(conn, machine, paths, allow_deletion))
+        // One snapshot for the intents and for each one's machine. Read as
+        // statements of their own, a deletion that finished between them left
+        // an intent whose machine was gone, and whoever was reading (any start,
+        // branch, exec or health check of any machine) failed with that
+        // machine "not found".
+        self.with_read_conn(|conn| {
+            let snapshot = conn.transaction().db_err("begin deletion admission read")?;
+            refuse_conflicts(&snapshot, machine, paths, allow_deletion)
+        })
     }
 }

@@ -107,7 +107,9 @@ as `smolvm machine run --image ./image.tar` boots one.
 ## Storage
 
 - **Bind mounts** (`-v /host/path:/path`, `--mount type=bind`) share the host directory into the
-  machine. A single file can be bound; `:ro` is read-only.
+  machine. Use `:ro` for read-only access. A single-file bind shares only that file and requires
+  a regular file on the same filesystem as the engine directory. Writes follow the original inode.
+  Recreate the container after replacing the file by rename or upgrading an older single-file bind.
 - **Named volumes** are host directories under `engine/volumes/<name>/_data`. A new volume
   mounted over a path the image has files at starts with those files, as with Docker. On Linux,
   the owner a container sets on a volume's files (a database's `chown`) is kept as an extended
