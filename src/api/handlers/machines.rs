@@ -5064,6 +5064,18 @@ fn batch_child_names(
     source: &str,
     taken: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>, ApiError> {
+    // Bound generated names before allocating them. Explicit names override count.
+    let count = if req.names.is_empty() {
+        req.count as usize
+    } else {
+        req.names.len()
+    };
+    if count > crate::api::types::MAX_BRANCH_BATCH as usize {
+        return Err(ApiError::Unprocessable(format!(
+            "batch branch size {count} exceeds the maximum of {}",
+            crate::api::types::MAX_BRANCH_BATCH
+        )));
+    }
     let names: Vec<String> = if !req.names.is_empty() {
         req.names.clone()
     } else {
@@ -5079,13 +5091,6 @@ fn batch_child_names(
             .take(req.count as usize)
             .collect()
     };
-    if names.len() as u32 > crate::api::types::MAX_BRANCH_BATCH {
-        return Err(ApiError::Unprocessable(format!(
-            "batch branch size {} exceeds the maximum of {}",
-            names.len(),
-            crate::api::types::MAX_BRANCH_BATCH
-        )));
-    }
     let mut seen = std::collections::HashSet::new();
     for name in &names {
         if !seen.insert(name.as_str()) {
@@ -5098,7 +5103,7 @@ fn batch_child_names(
 }
 
 /// Branch a running source into many children, in the cloud API's shape. All
-/// or nothing: a child that fails deletes every child made before it.
+/// or nothing: when any child fails, every child that was made is deleted.
 #[utoipa::path(
     post,
     path = "/api/v1/machines/{name}/branches/batch",
@@ -5161,8 +5166,9 @@ async fn batch_branch(
         .map(|(name, _)| name)
         .collect();
     let names = batch_child_names(&req, &source, &taken)?;
+    state.ensure_nested_virt_allowed(record.nested_virt.unwrap_or(false))?;
     let labels = req.labels.clone().unwrap_or_else(|| record.labels.clone());
-    let mut clones = Vec::with_capacity(names.len());
+    let mut children = Vec::with_capacity(names.len());
     for name in names {
         let child: ForkRequest = serde_json::from_value(serde_json::json!({
             "name": name,
@@ -5173,28 +5179,78 @@ async fn batch_branch(
             "ports": req.ports,
         }))
         .map_err(|error| ApiError::internal(format!("build branch request: {error}")))?;
-        match fork_machine_inner(state.clone(), source.clone(), child).await {
+        children.push(child);
+    }
+    // All of them queued at once, so they share one checkpoint of the source
+    // and boot together. Waiting on each child before asking for the next
+    // made every child a batch of one.
+    // Own the entire transaction, including rollback, after admission.
+    with_owned_operation(move |reply| async move {
+        if reply.is_closed() {
+            return;
+        }
+        let outcomes = branch_queued(state.clone(), source, children).await;
+        let result = finish_batch(outcomes, |made| {
+            let state = state.clone();
+            async move {
+                delete_machine_transaction(
+                    state,
+                    made,
+                    DeleteQuery {
+                        force: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|_| ())
+            }
+        })
+        .await;
+        let _ = reply.send(result.map(|clones| {
+            (
+                axum::http::StatusCode::CREATED,
+                Json(ForkBatchResponse { clones }),
+            )
+        }));
+    })
+    .await
+}
+
+async fn finish_batch<F, Fut>(
+    outcomes: Vec<Result<MachineInfo, ApiError>>,
+    mut remove: F,
+) -> Result<Vec<MachineInfo>, ApiError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), ApiError>>,
+{
+    let mut clones = Vec::with_capacity(outcomes.len());
+    let mut failed = None;
+    for outcome in outcomes {
+        match outcome {
             Ok(info) => clones.push(info),
             Err(error) => {
-                for made in &clones {
-                    let _ = delete_machine_transaction(
-                        state.clone(),
-                        made.name.clone(),
-                        DeleteQuery {
-                            force: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                }
-                return Err(error);
+                failed.get_or_insert(error);
             }
         }
     }
-    Ok((
-        axum::http::StatusCode::CREATED,
-        Json(ForkBatchResponse { clones }),
-    ))
+    if let Some(error) = failed {
+        let mut remaining = Vec::new();
+        for made in clones {
+            if let Err(cleanup) = remove(made.name.clone()).await {
+                tracing::error!(child = %made.name, ?cleanup, "branch batch rollback failed");
+                remaining.push(made.name);
+            }
+        }
+        if !remaining.is_empty() {
+            return Err(ApiError::internal(format!(
+                "branch batch failed and rollback could not remove {}",
+                remaining.join(", ")
+            )));
+        }
+        return Err(error);
+    }
+    Ok(clones)
 }
 
 /// Internal fork entry point shared by the HTTP handler and pool reconciler.
@@ -5209,11 +5265,10 @@ pub(crate) async fn fork_machine_inner(
         state.ensure_nested_virt_allowed(source.nested_virt.unwrap_or(false))?;
     }
     if coalescable_branch(&req) {
-        return with_owned_operation(move |reply| async move {
-            state.queue_branch(&golden, crate::api::state::QueuedBranch { req, reply });
-            serve_queued_branches(state, golden).await;
-        })
-        .await;
+        return branch_queued(state, golden, vec![req])
+            .await
+            .pop()
+            .expect("one result per request");
     }
     // A disconnected request must not drop lifecycle guards while its blocking
     // preparation still creates disks and registers the child. Once preparation
@@ -5225,8 +5280,47 @@ pub(crate) async fn fork_machine_inner(
     .await
 }
 
+/// Queue `requests` to branch from `golden`, then serve its queue, so they
+/// share a transaction with each other and with whatever else is queued for
+/// it: one checkpoint of the source, and children that boot together. Each
+/// result comes back in the order of `requests`. The queue is served on a task
+/// of its own, so a caller that goes away does not drop lifecycle guards
+/// partway; its requests are dropped from the queue before any is prepared.
+async fn branch_queued(
+    state: Arc<ApiState>,
+    golden: String,
+    requests: Vec<ForkRequest>,
+) -> Vec<Result<MachineInfo, ApiError>> {
+    debug_assert!(requests.iter().all(coalescable_branch));
+    let (queued, replies): (Vec<_>, Vec<_>) = requests
+        .into_iter()
+        .map(|req| {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            (crate::api::state::QueuedBranch { req, reply }, result)
+        })
+        .unzip();
+    state.queue_branches(&golden, queued);
+    tokio::spawn(serve_queued_branches(state, golden));
+    let mut results = Vec::with_capacity(replies.len());
+    for result in replies {
+        results.push(result.await.unwrap_or_else(|error| {
+            Err(ApiError::internal(format!(
+                "machine lifecycle task failed: {error}"
+            )))
+        }));
+    }
+    results
+}
+
 /// Upper bound on the children of one branch batch that boot at once.
 const MAX_CONCURRENT_BRANCH_BOOTS: usize = 8;
+
+/// How many children of a batch boot at once on a host with `host_cpus`: no
+/// more than it has CPUs, since every booting child keeps one busy, and more
+/// at once on fewer CPUs only boots them all slower than in turn.
+fn concurrent_branch_boots(host_cpus: usize) -> usize {
+    host_cpus.clamp(1, MAX_CONCURRENT_BRANCH_BOOTS)
+}
 
 /// Whether a branch request can share its source's transaction with other
 /// requests queued for it. Every queued request was sent before the batch takes
@@ -5488,7 +5582,13 @@ async fn prepare_and_boot_branches(
                 succeeded
             }
         });
-    run_bounded_futures(boots, MAX_CONCURRENT_BRANCH_BOOTS, |succeeded| succeeded).await;
+    let host_cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    run_bounded_futures(boots, concurrent_branch_boots(host_cpus), |succeeded| {
+        succeeded
+    })
+    .await;
     Ok(())
 }
 
@@ -9118,6 +9218,14 @@ mod tests {
         assert!(registry_is_configured(&machines, "10.0.0.9:5000"));
     }
 
+    #[test]
+    fn a_batch_boots_no_more_children_at_once_than_the_host_has_cpus() {
+        assert_eq!(concurrent_branch_boots(6), 6);
+        assert_eq!(concurrent_branch_boots(1), 1);
+        assert_eq!(concurrent_branch_boots(0), 1);
+        assert_eq!(concurrent_branch_boots(64), MAX_CONCURRENT_BRANCH_BOOTS);
+    }
+
     /// A checkpoint names where its pack is pulled from; the caller's token
     /// must not follow it to a registry the server is not configured for,
     /// and the file must not aim the pull at the host's loopback.
@@ -9815,6 +9923,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn disconnected_batch_rolls_back_all_successful_children_after_a_failure() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, gate) = tokio::sync::oneshot::channel();
+        let (completed, done) = tokio::sync::oneshot::channel();
+        let request = tokio::spawn(with_owned_operation(move |reply| async move {
+            started.send(()).unwrap();
+            gate.await.unwrap();
+            let child = |name: &str| {
+                let record = VmRecord::new(name.into(), 2, 1024, vec![], vec![], false);
+                Ok(record_to_info(name, &record))
+            };
+            let mut removed = vec![];
+            let result = finish_batch(
+                vec![child("a"), Err(ApiError::internal("boot")), child("c")],
+                |name| {
+                    let failed = name == "a";
+                    removed.push(name);
+                    std::future::ready(if failed {
+                        Err(ApiError::internal("cleanup"))
+                    } else {
+                        Ok(())
+                    })
+                },
+            )
+            .await;
+            assert!(
+                matches!(&result, Err(ApiError::Internal(message)) if message.contains("rollback"))
+            );
+            completed.send(removed).unwrap();
+            let _ = reply.send(result);
+        }));
+        ready.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        finish.send(()).unwrap();
+        assert_eq!(done.await.unwrap(), ["a", "c"]);
+    }
+
     #[test]
     fn test_record_to_info() {
         let mut record = VmRecord::new(
@@ -10467,6 +10614,7 @@ mod tests {
         for bad in [
             serde_json::json!({}),
             serde_json::json!({"count": 65}),
+            serde_json::json!({"count": u32::MAX}),
             serde_json::json!({"names": ["a", "a"]}),
         ] {
             assert!(

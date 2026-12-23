@@ -4615,6 +4615,25 @@ fn rejuvenation_hosts_script(root: &str, clone: &str) -> String {
     )
 }
 
+/// Reseed the clone's kernel random generator from `seed`. `agent` is the guest's
+/// agent binary, the one program there that can issue the ioctls.
+///
+/// A source started by an older release boots its clones with that release's
+/// agent, which has no reseed mode and would start a second agent. `--version`
+/// makes it exit instead, and its answer selects the plain write: the seed is
+/// used at the kernel's next timed reseed.
+fn rejuvenation_rng_script(agent: &str, seed: &str) -> String {
+    format!(
+        "RNG=$(printf '%s' '{seed}' | {agent} {mode} --version); \
+         if [ \"$RNG\" != '{done}' ]; then \
+             echo 'rejuvenate-stage=rng-reseed-unsupported' >&2; \
+             printf '%s' '{seed}' > /dev/urandom 2>/dev/null || true; \
+         fi",
+        mode = smolvm_protocol::forkpoint::RESEED_RNG_ARG,
+        done = smolvm_protocol::forkpoint::RESEED_RNG_DONE,
+    )
+}
+
 /// Build the shell script that re-mints a clone's on-disk identity. Kept as a
 /// pure function of `(clone, seed, host_epoch)` so the security-critical
 /// contents (fresh machine-id, regenerated SSH host keys, wall-clock re-stamp)
@@ -4631,12 +4650,12 @@ fn rejuvenation_hosts_script(root: &str, clone: &str) -> String {
 /// instead (`crate::workload::persistent_overlay_owner`).
 ///
 /// The script is fail-hard on the *unambiguously per-machine* identity material
-/// (`set -e`): if a clone cannot get its own machine-id or SSH host keys, the
-/// fork must fail rather than vend a clone that impersonates the golden. Steps
-/// that are legitimately absent on minimal/library images (no sshd, no dbus,
-/// no cloud-init) are guarded so they no-op instead of failing.
+/// (`set -e`): if a clone cannot get its own machine-id, SSH host keys or random
+/// numbers, the fork must fail rather than vend a clone that impersonates the
+/// golden. Steps that are legitimately absent on minimal/library images (no
+/// sshd, no dbus, no cloud-init) are guarded so they no-op instead of failing.
 ///
-/// The wall-clock re-stamp is the one deliberate fail-*soft* step: a skewed
+/// The wall-clock re-stamp is a deliberate fail-*soft* step: a skewed
 /// clock breaks apt/TLS validity but is recoverable and is not an isolation
 /// breach, so it must not tear the clone down, it only leaves a `clock-failed`
 /// stage marker.
@@ -4785,6 +4804,7 @@ fn build_rejuvenation_script(
         "echo 'rejuvenate-stage=clock-skipped' >&2".to_string()
     };
     let hosts_block = rejuvenation_hosts_script(&root, clone);
+    let rng_block = rejuvenation_rng_script("/usr/local/bin/smolvm-agent", seed);
     // `keep_machine_id` is the one opt-out of the fail-hard identity set: a
     // same-tenant fan-out may keep the source's machine-id so per-machine caches
     // keyed by it (Nx names its cache database after it) survive the fork. SSH
@@ -4810,7 +4830,7 @@ fn build_rejuvenation_script(
          {runtime_hostname}\
          {restored_container}\
          echo 'rejuvenate-stage=identity' >&2; \
-         printf '%s' '{s}' > /dev/urandom 2>/dev/null || true; \
+         {rng_block}; \
          MID=$(printf '%.32s' '{s}'); \
          printf '%s\\n' '{c}' > {root}/etc/hostname; \
          {hosts_block}; \
@@ -4847,10 +4867,10 @@ fn rejuvenation_host_epoch() -> u64 {
     }
 }
 
-fn clock_reset_failed(stderr: &[u8]) -> bool {
+fn stage_reported(stderr: &[u8], stage: &str) -> bool {
     stderr
         .split(|byte| *byte == b'\n')
-        .any(|line| line == b"rejuvenate-stage=clock-failed")
+        .any(|line| line.strip_prefix(b"rejuvenate-stage=") == Some(stage.as_bytes()))
 }
 
 /// Per-clone identity rejuvenation after a fork. A fork CoW-clones the golden's
@@ -4861,7 +4881,7 @@ fn clock_reset_failed(stderr: &[u8]) -> bool {
 /// duplicate-identity bug. This runs over the freshly-booted clone's agent to
 /// give it a fresh hostname, machine-id, SSH host keys, to re-stamp its wall
 /// clock to the host's time on Linux/KVM (a fork inherits the golden's frozen
-/// CLOCK_REALTIME there), and to stir the kernel RNG with fresh host entropy so
+/// CLOCK_REALTIME there), and to reseed the kernel RNG from fresh host entropy so
 /// the random streams diverge. HVF/WHP use libkrun's host time-sync pusher
 /// instead and must not be stepped backward by a second clock source here.
 ///
@@ -4871,9 +4891,10 @@ fn clock_reset_failed(stderr: &[u8]) -> bool {
 /// tear the clone down — a clone that still carries the golden's identity must
 /// never be vended (see [`fail_closed_on_rejuvenation`]).
 ///
-/// The lone exception is the wall-clock re-stamp, which is fail-*soft* (a skewed
-/// clock is recoverable and not an impersonation vector): it cannot fail the
-/// rejuvenation, only emit a `clock-failed` stage marker.
+/// The wall-clock re-stamp is fail-*soft* (a skewed clock is recoverable and not
+/// an impersonation vector): it cannot fail the rejuvenation, only emit a
+/// `clock-failed` stage marker. The RNG reseed must succeed, except on a guest
+/// whose agent predates it, which leaves `rng-reseed-unsupported`.
 ///
 /// RESIDUAL LIMITATION (out of scope, intentional): this rejuvenates only
 /// *on-disk* identity. It cannot scrub the golden's *in-RAM* secrets — a
@@ -4882,9 +4903,10 @@ fn clock_reset_failed(stderr: &[u8]) -> bool {
 /// fork-from-warm and is not fixable here; the mitigation is a product
 /// constraint (goldens must be prepacked library base images that mint no
 /// per-instance boot secrets in RAM, and/or restart key daemons post-fork), not
-/// disk rejuvenation. Likewise this stirs but does not *credit* entropy
-/// (no `RNDADDENTROPY`/VMGENID yet) and does not re-address the network
-/// (MAC/IP; safe under the default TSI backend) — both are follow-ups.
+/// disk rejuvenation. Likewise a generator a process seeded in its own memory
+/// before the fork (Python's `random`, an OpenSSL DRBG) stays inherited. The
+/// network is not re-addressed either (MAC/IP; safe under the default TSI
+/// backend), a follow-up.
 pub fn rejuvenate_clone(clone: &str, record: &VmRecord) -> Result<()> {
     rejuvenate_clone_with(clone, record, false)
 }
@@ -4993,10 +5015,17 @@ fn rejuvenate_once(
         None,
     ) {
         Ok((0, _, stderr)) => {
-            if clock_reset_failed(&stderr) {
+            if stage_reported(&stderr, "clock-failed") {
                 tracing::warn!(
                     clone,
                     "clone rejuvenation succeeded but the Linux/KVM wall-clock reset failed"
+                );
+            }
+            if stage_reported(&stderr, "rng-reseed-unsupported") {
+                tracing::warn!(
+                    clone,
+                    "the source's guest agent is too old to reseed the clone's random generator; \
+                     clones of one checkpoint may draw the same random numbers for about a minute"
                 );
             }
             Ok(())
@@ -7546,8 +7575,8 @@ tmpfs /tmp tmpfs rw 0 0
         assert!(script.contains("/var/lib/dbus/machine-id"));
         assert!(script.contains("MID=$(printf '%.32s' 'deadbeef')"));
         assert!(
-            script.find("> /dev/urandom").unwrap() < script.find(r#""$KG" -A"#).unwrap(),
-            "host entropy must be mixed before SSH keys are generated: {script}"
+            script.find("smolvm-agent reseed-rng").unwrap() < script.find(r#""$KG" -A"#).unwrap(),
+            "the RNG must be reseeded before SSH keys are generated: {script}"
         );
         // The clone name and RNG seed are threaded through.
         assert!(script.contains("clone-a"));
@@ -7756,12 +7785,43 @@ tmpfs /tmp tmpfs rw 0 0
 
     #[test]
     fn clock_reset_failure_marker_is_detected_on_successful_exec() {
-        assert!(clock_reset_failed(
-            b"rejuvenate-stage=clock\nrejuvenate-stage=clock-failed\nrejuvenate-stage=hostname\n"
+        assert!(stage_reported(
+            b"rejuvenate-stage=clock\nrejuvenate-stage=clock-failed\nrejuvenate-stage=hostname\n",
+            "clock-failed"
         ));
-        assert!(!clock_reset_failed(
-            b"rejuvenate-stage=clock\nrejuvenate-stage=hostname\n"
+        assert!(!stage_reported(
+            b"rejuvenate-stage=clock\nrejuvenate-stage=hostname\n",
+            "clock-failed"
         ));
+    }
+
+    // Clones that keep the checkpoint's generator hand out the same random
+    // numbers, so only an agent too old to reseed may leave it, and visibly.
+    #[cfg(unix)]
+    #[test]
+    fn rng_reseed_fails_the_clone_unless_the_agent_predates_it() {
+        for (case, agent, succeeds, marker) in [
+            (
+                "reseeded",
+                "[ $(cat) = c0ffee ] && echo reseeded",
+                true,
+                false,
+            ),
+            ("older agent", "echo 1.45.0", true, true),
+            ("ioctl failed", "exit 1", false, false),
+        ] {
+            let script = rejuvenation_rng_script(&format!("/bin/sh -c '{agent}'"), "c0ffee");
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-ec", &script])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), succeeds, "{case}: {out:?}");
+            assert_eq!(
+                stage_reported(&out.stderr, "rng-reseed-unsupported"),
+                marker,
+                "{case}: {out:?}"
+            );
+        }
     }
 
     #[test]
