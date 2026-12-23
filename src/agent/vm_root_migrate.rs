@@ -37,6 +37,10 @@ use crate::disk_utils::{
 /// with them.
 const SCRATCH_DIRS: &[&str] = &["_restore-base", "checkpoint-unpack"];
 
+/// Stores that machines share, holding entries named by content. `_cow-bases`
+/// has a second level under each digest, one directory per disk and size.
+const SHARED_STORES: &[&str] = &["_cow-bases", "_shared"];
+
 /// Written in the new root once a full pass ran with the legacy root gone.
 /// Later processes then skip the pass, its lock and its walk.
 const MIGRATED_MARKER: &str = ".legacy-migrated";
@@ -182,6 +186,9 @@ pub(crate) fn ensure_machine_migrated(
         return;
     }
     if move_one(&old_dir, root) {
+        for store in SHARED_STORES {
+            move_one(&legacy.join(store), root);
+        }
         let new_dir = root.join(dir_name);
         fix_backing_paths(&new_dir, legacy, root, seed_root);
         fix_shared_pack_pointer(&new_dir, legacy, root);
@@ -269,6 +276,9 @@ fn move_one(old_dir: &Path, root: &Path) -> bool {
     }
     let new_dir = root.join(name);
     if new_dir.exists() {
+        if SHARED_STORES.contains(&name_str.as_str()) {
+            merge_store(old_dir, &new_dir);
+        }
         return false;
     }
     if machine_is_running(old_dir) {
@@ -294,6 +304,21 @@ fn move_one(old_dir: &Path, root: &Path) -> bool {
         let _ = fs::remove_dir_all(old_dir);
     }
     true
+}
+
+/// Bring over the entries `new` lacks from a store that exists in both roots:
+/// an older smolvm used after the move makes the store again, and the machines
+/// it creates back onto it. An entry in both is the same bytes and stays.
+fn merge_store(old: &Path, new: &Path) {
+    sweep_free_lock_files(old);
+    if let Ok(entries) = fs::read_dir(old) {
+        for entry in entries.flatten() {
+            if !move_one(&entry.path(), new) {
+                merge_store(&entry.path(), &new.join(entry.file_name()));
+            }
+        }
+    }
+    let _ = fs::remove_dir(old);
 }
 
 /// Whether a machine's VM may still be running, so its directory must not move.
@@ -912,6 +937,50 @@ mod tests {
         let backing = backing_of(&root.join("cccc/overlay.qcow2"));
         assert_eq!(backing, root.join("_cow-bases/abc/overlay-4096"));
         assert_eq!(fs::read(backing).unwrap(), b"base");
+    }
+
+    /// The second base shares its pack with one already moved, and sits in a
+    /// read-only directory as real bases do.
+    #[cfg(unix)]
+    #[test]
+    fn bases_an_older_version_makes_after_the_move_follow_their_machine() {
+        use std::os::unix::fs::PermissionsExt;
+        for bulk in [true, false] {
+            for base in ["def/overlay-4096", "abc/overlay-8192"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let legacy = tmp.path().join("cache/vms");
+                let root = tmp.path().join("data/vms");
+                let seeds = tmp.path().join("seeds");
+                fs::create_dir_all(root.join("_cow-bases/abc/overlay-4096")).unwrap();
+                let made = legacy.join("_cow-bases").join(base);
+                fs::create_dir_all(&made).unwrap();
+                fs::write(made.join("base.raw"), b"late").unwrap();
+                fs::set_permissions(made.join("base.raw"), fs::Permissions::from_mode(0o444))
+                    .unwrap();
+                fs::set_permissions(&made, fs::Permissions::from_mode(0o555)).unwrap();
+                fs::create_dir_all(legacy.join("eeee")).unwrap();
+                qcow2_with_backing(
+                    &legacy.join("eeee/overlay.qcow2"),
+                    made.join("base.raw").to_str().unwrap(),
+                );
+
+                if bulk {
+                    migrate_legacy_vm_root(&legacy, &root, &seeds);
+                } else {
+                    ensure_machine_migrated(&legacy, &root, &seeds, "eeee");
+                }
+
+                let backing = backing_of(&root.join("eeee/overlay.qcow2"));
+                assert_eq!(backing, root.join("_cow-bases").join(base).join("base.raw"));
+                assert_eq!(fs::read(&backing).unwrap(), b"late", "bulk {bulk}, {base}");
+                // A writable base is refused by the next machine from the pack.
+                let mode = fs::metadata(&backing).unwrap().permissions().mode();
+                assert_eq!(mode & 0o222, 0, "bulk {bulk}, {base}");
+                for dir in [made, backing.parent().unwrap().to_path_buf()] {
+                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
     }
 
     /// An older smolvm looks for a moved machine under the legacy root: it must
