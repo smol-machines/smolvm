@@ -23,7 +23,8 @@ fn artifact_prune_removes_the_extraction_and_keeps_daemon_disks_and_libs() {
     let checksum = format!("{:08x}", footer.checksum);
 
     let cache = temp.path().join("cache");
-    let shared_root = cache.join("smolvm/vms/_shared");
+    let data = temp.path().join("data");
+    let shared_root = data.join("smolvm/vms/_shared");
     let shared = shared_root.join(&checksum);
     let other_shared = shared_root.join("00000000");
     write_file(&shared.join("layers/data"));
@@ -44,6 +45,7 @@ fn artifact_prune_removes_the_extraction_and_keeps_daemon_disks_and_libs() {
         .arg(&artifact)
         .env("HOME", temp.path())
         .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_DATA_HOME", &data)
         .output()
         .unwrap();
 

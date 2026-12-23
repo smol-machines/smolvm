@@ -17,7 +17,7 @@ impl Fixture {
     fn new() -> Self {
         let fixture = Self {
             // macOS's per-user temporary directory can exceed the Unix-socket
-            // path budget once the machine's cache directory is appended.
+            // path budget once the machine's data directory is appended.
             root: tempfile::Builder::new()
                 .prefix("sr-")
                 .tempdir_in("/tmp")
@@ -62,24 +62,20 @@ impl Fixture {
         );
         output
     }
-    fn db(&self) -> SmolvmDb {
+    fn data(&self) -> PathBuf {
         let base = if cfg!(target_os = "macos") {
             "Library/Application Support"
         } else {
             ".local/share"
         };
-        SmolvmDb::open_at(&self.root.path().join(base).join("smolvm/server/smolvm.db")).unwrap()
+        self.root.path().join(base).join("smolvm")
+    }
+    fn db(&self) -> SmolvmDb {
+        SmolvmDb::open_at(&self.data().join("server/smolvm.db")).unwrap()
     }
     fn disks(&self) -> PathBuf {
-        let base = if cfg!(target_os = "macos") {
-            "Library/Caches"
-        } else {
-            ".cache"
-        };
-        self.root
-            .path()
-            .join(base)
-            .join("smolvm/vms")
+        self.data()
+            .join("vms")
             .join(smolvm::agent::vm_dir_hash(NAME))
     }
     fn assert_disks_unallocated(&self) {
