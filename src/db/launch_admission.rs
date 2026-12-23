@@ -214,7 +214,16 @@ pub(super) fn same_resource(a: &Path, b: &Path) -> std::io::Result<bool> {
         }
         match path.metadata() {
             Ok(value) => Ok(Some(value)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            // A machine moved out of the cache leaves records naming paths
+            // under the old root, where a file now stands.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     };

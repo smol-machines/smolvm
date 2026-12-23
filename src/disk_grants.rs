@@ -385,11 +385,15 @@ pub fn reconcile() {
     }
 }
 
-/// `<cache_dir>/smolvm/disk-grants/`, a root-only sibling of the VM data
+/// `<data_local_dir>/smolvm/disk-grants/`, a root-only sibling of the VM data
 /// dirs that no VMM can reach.
 pub fn grants_root() -> PathBuf {
-    crate::agent::vm_cache_root()
-        .parent()
+    grants_root_beside(&crate::agent::vm_cache_root())
+}
+
+/// The grants for the machine directories under `vms`.
+pub(crate) fn grants_root_beside(vms: &Path) -> PathBuf {
+    vms.parent()
         .map(|smolvm| smolvm.join("disk-grants"))
         .unwrap_or_else(|| PathBuf::from("/tmp/smolvm-disk-grants"))
 }

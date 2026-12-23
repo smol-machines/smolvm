@@ -1776,8 +1776,9 @@ fn staging_root(options: &CaptureOptions) -> Result<PathBuf> {
         .staging_dir
         .clone()
         .or_else(|| std::env::var_os("SMOLVM_PACK_STAGING").map(PathBuf::from))
-        .or_else(|| smolvm_paths::cache_dir().map(|cache| cache.join("smolvm")))
-        .unwrap_or_else(std::env::temp_dir);
+        // Prepared retention renames the staged extraction into the shared
+        // store under the machine root, so staging defaults to that volume.
+        .unwrap_or_else(crate::agent::data_root);
     std::fs::create_dir_all(&root)
         .map_err(|error| Error::agent("create checkpoint staging root", error.to_string()))?;
     Ok(root)
@@ -5577,7 +5578,7 @@ pub(crate) fn rewrite_qcow2_backing(path: &Path, backing: &str) -> Result<()> {
 /// The `(offset, bytes)` writes that make the qcow2 image in `file` name
 /// `backing` as its backing file. Only the header's backing name, its
 /// zero padding and its length field change.
-fn qcow2_backing_patches(
+pub(crate) fn qcow2_backing_patches(
     file: &mut std::fs::File,
     path: &Path,
     backing: &str,
@@ -7778,7 +7779,7 @@ fn share_service_owned_backing(
     destination: &Path,
     asset: &CheckpointAsset,
 ) -> Result<bool> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     if !crate::process::vm_uid_drop_active() {
         return Ok(false);
     }
@@ -7793,44 +7794,9 @@ fn share_service_owned_backing(
             "invalid verified disk asset",
         ));
     }
-    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-        return Ok(false);
-    }
-    let parent = source
-        .parent()
-        .ok_or_else(|| Error::agent("share checkpoint backing", "missing cache directory"))?;
-    let parent_metadata = std::fs::symlink_metadata(parent)?;
-    if !parent_metadata.is_dir() || parent_metadata.uid() != 0 {
-        return Ok(false);
-    }
-    // Protect the cache's original name before making this inode readable.
-    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-    std::fs::File::open(parent)?.sync_all()?;
-    if !crate::process::mark_checkpoint_backing(&input)? {
-        return Ok(false);
-    }
-    // The parent cache and each VM directory remain private. Read access here
-    // lets each isolated VMM use its own link; root ownership denies chmod/write.
-    input.set_permissions(std::fs::Permissions::from_mode(0o444))?;
-    match std::fs::hard_link(source, destination) {
-        Ok(()) => {}
-        // A different filesystem, or a base already linked into as many
-        // machines as the filesystem allows (ext4: 65,000), gets a private copy.
-        Err(error) if matches!(error.raw_os_error(), Some(libc::EXDEV | libc::EMLINK)) => {
-            return Ok(false)
-        }
-        Err(error) => return Err(error.into()),
-    }
-    let linked = std::fs::symlink_metadata(destination)?;
-    if linked.dev() != metadata.dev() || linked.ino() != metadata.ino() {
-        let _ = std::fs::remove_file(destination);
-        return Err(Error::agent(
-            "share checkpoint backing",
-            "source changed during publication",
-        ));
-    }
-    input.sync_all()?;
-    Ok(true)
+    // Unshared, it gets a private copy.
+    crate::process::share_immutable_backing(&input, source, destination)
+        .map_err(|error| Error::agent("share checkpoint backing", error.to_string()))
 }
 
 /// Retention may link a source-VMM-owned raw backing. Replace only the cache
