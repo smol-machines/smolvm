@@ -136,6 +136,8 @@ mod process;
 mod pty;
 mod publish_socket;
 mod relay;
+#[cfg(target_os = "linux")]
+mod reseed_rng;
 mod retry;
 mod rosetta;
 mod rosetta_tracer;
@@ -400,6 +402,10 @@ fn main() {
     }
     if forkpoint::helper_requested() {
         std::process::exit(forkpoint::run_helper());
+    }
+    #[cfg(target_os = "linux")]
+    if reseed_rng::helper_requested() {
+        std::process::exit(reseed_rng::run_helper());
     }
 
     // Namespace file helper. Dispatched here, before the async runtime starts,

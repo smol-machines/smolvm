@@ -107,5 +107,12 @@ pub const CONTAINER_INIT_ARG: &str = "container-init";
 /// `argv[0]` the helper gives that init, so it reads clearly in `ps`.
 pub const CONTAINER_INIT_NAME: &str = "smolvm-container-init";
 
+/// Argument that makes the agent binary reseed the kernel's random generator
+/// from the host seed on its stdin, then exit.
+pub const RESEED_RNG_ARG: &str = "reseed-rng";
+/// What that mode prints once the generator runs on the new seed. An agent
+/// without the mode prints something else.
+pub const RESEED_RNG_DONE: &str = "reseeded";
+
 /// Helper used by a released workload after clone-local preparation finishes.
 pub const WORKER_READY_HELPER_PATH: &str = "/usr/local/bin/smolvm-worker-ready";
