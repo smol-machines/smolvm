@@ -1901,7 +1901,7 @@ fn start_vm_named_locked(
     // `exec` failed.
     match smolvm::agent::state_probe::resolve_state(name, &record) {
         RecordState::Paused | RecordState::Pausing => {
-            return Err(Error::agent(
+            return Err(Error::agent_conflict(
                 "start",
                 "machine has saved execution; use resume",
             ));
@@ -2680,7 +2680,7 @@ pub fn stop_vm_named_with_timeout(
             );
             return Ok(());
         }
-        return Err(smolvm::Error::agent(
+        return Err(smolvm::Error::agent_conflict(
             "stop",
             "machine has saved execution; use resume or delete",
         ));
@@ -2780,7 +2780,7 @@ pub fn force_stop_vm_named(name: &str, pid: Option<i32>) -> smolvm::Result<()> {
         .get_vm(name)?
         .ok_or_else(|| smolvm::Error::vm_not_found(name))?;
     if record.paused_checkpoint.is_some() {
-        return Err(smolvm::Error::agent(
+        return Err(smolvm::Error::agent_conflict(
             "stop",
             "machine has saved execution; use resume or delete",
         ));
