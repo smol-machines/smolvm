@@ -29,8 +29,8 @@ server's environment to use the previous macOS path too.
 
 ## Storage and cleanup
 
-Seeds live under the machine cache's `_pack-storage-seeds` directory. The
-cache uses allocated disk blocks, not the sparse disk's logical size, and
+Seeds live in `_pack-storage-seeds`, beside the machines' directories. The
+seed cache uses allocated disk blocks, not the sparse disk's logical size, and
 `SMOLVM_PACK_CACHE_MAX_BYTES` sets its budget (default 20 GiB). The seed just
 used is retained even if it alone exceeds the budget. Evicting another seed
 does not affect machines already cloned from it.

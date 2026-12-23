@@ -45,12 +45,19 @@ else
     printf 'machines=skipped (smolvm not on PATH; it may already be uninstalled)\n'
 fi
 
+# Machines live in the data directory. Releases before #1561 kept them in the
+# cache, and one that runs through the upgrade stays there until it stops, so
+# both are read. With SMOLVM_DATA_DIR set, smolvm runs with HOME there on Linux.
 case "$(uname -s)" in
-    Darwin) cache_dir="$HOME/Library/Caches/smolvm" ;;
-    *)      cache_root="${SMOLVM_DATA_DIR:+$SMOLVM_DATA_DIR/.cache}"
-            cache_dir="${cache_root:-${XDG_CACHE_HOME:-$HOME/.cache}}/smolvm" ;;
+    Darwin) VMS_DIR="$HOME/Library/Application Support/smolvm/vms"
+            OLD_VMS_DIR="$HOME/Library/Caches/smolvm/vms" ;;
+    *)      data_root="${SMOLVM_DATA_DIR:+$SMOLVM_DATA_DIR/.local/share}"
+            VMS_DIR="${data_root:-${XDG_DATA_HOME:-$HOME/.local/share}}/smolvm/vms"
+            cache_root="${SMOLVM_DATA_DIR:+$SMOLVM_DATA_DIR/.cache}"
+            OLD_VMS_DIR="${cache_root:-${XDG_CACHE_HOME:-$HOME/.cache}}/smolvm/vms" ;;
 esac
-VMS_DIR="${SMOLVM_VMS_DIR:-$cache_dir/vms}"
+OLD_VMS_DIR="${SMOLVM_VMS_DIR:-$OLD_VMS_DIR}"
+VMS_DIR="${SMOLVM_VMS_DIR:-$VMS_DIR}"
 SMOLVM_PREFIX="${SMOLVM_PREFIX:-$HOME/.smolvm}"
 if [ -n "${SMOLVM:-}" ]; then
     case "$(readlink "$SMOLVM" 2>/dev/null || printf '%s' "$SMOLVM")" in
@@ -72,7 +79,7 @@ list_vm_processes() {
                 pid="${p#/proc/}"
                 cfg="$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null | sed -n '3p')"
                 case "$cfg" in
-                    "$VMS_DIR"/*) printf '%s %s\n' "$pid" "$cfg"; continue ;;
+                    "$VMS_DIR"/*|"$OLD_VMS_DIR"/*) printf '%s %s\n' "$pid" "$cfg"; continue ;;
                 esac
                 case "$(readlink "$p/exe" 2>/dev/null)" in
                     "$SMOLVM_PREFIX"/*) printf '%s forked-under %s\n' "$pid" "$SMOLVM_PREFIX" ;;
@@ -107,25 +114,25 @@ list_vm_processes() {
 # restored checkpoint, _restore-checkpoints the cache of recent restores that
 # replaced it in v1.22.0, checkpoint-unpack their scratch area, and _pack-templates
 # the macOS unpack of each pack that new machines clone (v1.31.2), none of them a
-# machine. Excluding them is what makes this a leak check rather than a false
-# alarm; the two restore caches are reported, since they hold guest memory and disks.
+# machine. smolvm's own directories start with an underscore or a dot, and a
+# machine's is 16 hex digits. Excluding them is what makes this a leak check
+# rather than a false alarm; the two restore caches are reported, since they
+# hold guest memory and disks.
 # An empty directory holds no state and is reported apart from the check.
-if [ -d "$cache_dir/vms" ]; then
-    left="$(find "$cache_dir/vms" -mindepth 1 -maxdepth 1 -type d ! -empty ! -name _shared ! -name _restore-base ! -name _restore-checkpoints ! -name checkpoint-unpack ! -name _pack-templates 2>/dev/null | wc -l | tr -d ' ')"
-    empty="$(find "$cache_dir/vms" -mindepth 1 -maxdepth 1 -type d -empty ! -name checkpoint-unpack 2>/dev/null | wc -l | tr -d ' ')"
-    [ "$empty" != 0 ] && printf 'empty_vm_dirs=%s (no state in them; not counted)\n' "$empty"
-else
-    left=0
-fi
-if [ -d "$cache_dir/vms/_restore-checkpoints" ]; then
-    printf 'restore_cache=present %s (recently restored checkpoints'"'"' memory and disks; machine create --from --restore-cache-entries 0 turns it off)\n' "$(du -sh "$cache_dir/vms/_restore-checkpoints" 2>/dev/null | cut -f1)"
-fi
-if [ -d "$cache_dir/vms/_pack-templates" ]; then
-    printf 'pack_templates=present %s (one unpacked template per pack, cloned for each machine created from it; the uninstaller removes it)\n' "$(du -sh "$cache_dir/vms/_pack-templates" 2>/dev/null | cut -f1)"
-fi
-if [ -d "$cache_dir/vms/_restore-base" ]; then
-    printf 'restore_base=present %s (the last restored checkpoint'"'"'s memory and disks; rm -rf it once no restore is running)\n' "$(du -sh "$cache_dir/vms/_restore-base" 2>/dev/null | cut -f1)"
-fi
+left="$(find "$VMS_DIR" "$OLD_VMS_DIR" -mindepth 1 -maxdepth 1 -type d ! -empty ! -name '[_.]*' ! -name checkpoint-unpack 2>/dev/null | sort -u | wc -l | tr -d ' ')"
+empty="$(find "$VMS_DIR" "$OLD_VMS_DIR" -mindepth 1 -maxdepth 1 -type d -empty ! -name '[_.]*' ! -name checkpoint-unpack 2>/dev/null | sort -u | wc -l | tr -d ' ')"
+[ "$empty" != 0 ] && printf 'empty_vm_dirs=%s (no state in them; not counted)\n' "$empty"
+for vms in "$VMS_DIR" "$OLD_VMS_DIR"; do
+    if [ -d "$vms/_restore-checkpoints" ]; then
+        printf 'restore_cache=present %s (recently restored checkpoints'"'"' memory and disks; machine create --from --restore-cache-entries 0 turns it off)\n' "$(du -sh "$vms/_restore-checkpoints" 2>/dev/null | cut -f1)"
+    fi
+    if [ -d "$vms/_pack-templates" ]; then
+        printf 'pack_templates=present %s (one unpacked template per pack, cloned for each machine created from it; the uninstaller removes it)\n' "$(du -sh "$vms/_pack-templates" 2>/dev/null | cut -f1)"
+    fi
+    if [ -d "$vms/_restore-base" ]; then
+        printf 'restore_base=present %s (the last restored checkpoint'"'"'s memory and disks; rm -rf it once no restore is running)\n' "$(du -sh "$vms/_restore-base" 2>/dev/null | cut -f1)"
+    fi
+done
 check vm_dirs "$left" 0
 if [ "$left" != 0 ]; then
     printf 'note=a boot that timed out or was killed leaves its VM directory; run smolvm serve start once to reclaim it, then check again. A machine still listed as stopped (eph) after that goes with smolvm machine delete --name <it> --force, or with the first machine command 630 seconds after its run started\n'

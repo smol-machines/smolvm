@@ -16,10 +16,11 @@ Measured on macOS arm64 after one install and one machine:
 |---|---|---|
 | `~/.smolvm` | the binary and its bundled libraries | about 88 MB |
 | `~/.local/bin/smolvm` | the launcher symlink on your `PATH` | a link |
-| `~/Library/Application Support/smolvm` | the agent rootfs and the machine registry | about 48 MB |
-| `~/Library/Caches/smolvm` | one directory per machine: disks and pulled layers | grows with each machine |
+| `~/Library/Application Support/smolvm` | the agent rootfs, the machine registry and one directory per machine with its disks | about 48 MB, and grows with each machine |
+| `~/Library/Caches/smolvm` | what smolvm can make again, such as the image seeds | grows with each image |
 
-On Linux the last two are `~/.local/share/smolvm` and `~/.cache/smolvm`. A separate
+On Linux the last two are `~/.local/share/smolvm` and `~/.cache/smolvm`. Before
+[#1561](https://github.com/smol-machines/smolvm/pull/1561) the machines were in the cache directory. A separate
 `~/.local/state/smolvm-skills` holds the list of machines this documentation's scripts created, so
 a cleanup deletes what it made and nothing else. `~/.config/smolvm` appears only once you have
 logged in to a registry, and the uninstaller leaves it alone on purpose.

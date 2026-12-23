@@ -9,7 +9,8 @@ v1.22.2, and the registry token and image archive rows on macOS arm64 and Linux 
 | install prefix (wrapper, `smolvm-bin`, `lib/`, `.version`, disk templates) | `$HOME/.smolvm` | `$HOME/.smolvm` |
 | launcher symlink | `$HOME/.local/bin/smolvm` | `$HOME/.local/bin/smolvm` |
 | agent rootfs | `$HOME/Library/Application Support/smolvm` | `$HOME/.local/share/smolvm` |
-| per-VM state | `$HOME/Library/Caches/smolvm/vms` | `$HOME/.cache/smolvm/vms` |
+| per-VM state | `$HOME/Library/Application Support/smolvm/vms` | `$HOME/.local/share/smolvm/vms` |
+| per-VM state before [#1561](https://github.com/smol-machines/smolvm/pull/1561) | `$HOME/Library/Caches/smolvm/vms` | `$HOME/.cache/smolvm/vms` |
 | baked layers, the images `--oci-cache` baked | `$HOME/Library/Caches/smolvm/init-layers` | `$HOME/.cache/smolvm/init-layers` |
 | image seeds, the shared seed of each registry image a machine has run (v1.22.0 and later) | `$HOME/Library/Caches/smolvm/image-seeds` | `$HOME/.cache/smolvm/image-seeds` |
 | registry pull tokens, kept between commands (v1.23.0, [#1511](https://github.com/smol-machines/smolvm/pull/1511)) | `$HOME/Library/Caches/smolvm/registry-tokens` | `$HOME/.cache/smolvm/registry-tokens` |
@@ -21,17 +22,23 @@ v1.22.2, and the registry token and image archive rows on macOS arm64 and Linux 
 | registry credentials | `$HOME/.config/smolvm` | `$HOME/.config/smolvm` |
 | `PATH` block | your shell profile | your shell profile |
 
+**Machines moved out of the cache in [#1561](https://github.com/smol-machines/smolvm/pull/1561).** The first command that
+uses a machine on a release with it moves every stopped machine into the data directory. One that is running stays in
+the old directory until it is next used while stopped, so the scripts here read both. Once the old
+directory is empty, a plain file named `vms` takes its place: it stops an older smolvm from starting
+the moved machines on blank disks. Leave it there.
+
 Checkpoints are not in this table because smolvm does not choose where they go: a
 `.smolcheckpoint` file or a `--store` directory lives wherever `machine checkpoint -o` was pointed,
 the uninstaller does not know about it, and it is removed with `rm -rf` once no machine will be
 restored from it. `smolvm machine checkpoint-prune --store <DIR>` drops a store's unreferenced
 objects without removing the store.
 
-On macOS the VM cache also holds `_restore-base`, a clone of the last restored checkpoint with its
+On macOS the per-VM directory also holds `_restore-base`, a clone of the last restored checkpoint with its
 memory, which stays until removed by hand or by the uninstaller. From v1.22.0 restores are cached in
-`_restore-checkpoints` instead, the three most recent and up to 16 GiB. Beside `vms/` the cache also
-keeps `agent-rootfs-tars/`, and from v1.31.2 `_pack-templates`, one unpacked template per pack that
-machines created from it clone; the uninstaller removes all of them with the cache directory.
+`_restore-checkpoints` instead, the three most recent and up to 16 GiB, and from v1.31.2 it holds
+`_pack-templates`, one unpacked template per pack that machines created from it clone. The cache also
+keeps `agent-rootfs-tars/`. The uninstaller removes all of them with the data and cache directories.
 
 The ones people miss are `smolvm-libs`, which appears only once a packed `.smolmachine` stub has
 run, and the last two rows, which the uninstaller deliberately leaves.

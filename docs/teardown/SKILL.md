@@ -83,7 +83,7 @@ installation's binary, data and cache. On macOS the last two are
 `~/Library/Application Support/smolvm` and `~/Library/Caches/smolvm`; a `--protected` directory
 that does not exist fails rather than passing. `SMOLVM=` points the scan at the scratch install's
 binary; on Linux, run it with `XDG_DATA_HOME` and `XDG_CACHE_HOME` unset, as the install was.
-Anything the real installation wrote today counts, and a running real machine writes to its cache
+Anything the real installation wrote today counts, and a running real machine writes to its data
 directory. Stop the real machines first, and pass `--since` with the time the test began, such as
 `--since "2026-10-03 14:00"`.
 
@@ -140,10 +140,10 @@ Full detail with the observations behind each is in `references/traps.md`.
 - **A paused machine refuses `stop`** with `machine has saved execution; use resume or delete`;
   `delete --force` removes it and its saved execution.
 
-And one false alarm: **`ls ~/.cache/smolvm/vms/ | wc -l` is not a leak check.** On Linux, after
+And one false alarm: **`ls ~/.local/share/smolvm/vms/ | wc -l` is not a leak check.** On Linux, after
 `machine create --from` or a checkpoint restore, `_shared` lives there: the shared pack store. Both
-scripts exclude it. An `--oci-cache` bake goes to `init-layers/` beside `vms/` and to the pack
-cache. The opposite case is real residue: **a boot that timed out leaves its VM directory**,
+scripts exclude it. An `--oci-cache` bake goes to `init-layers/` in the smolvm cache and to the
+pack cache. The opposite case is real residue: **a boot that timed out leaves its VM directory**,
 `verify-clean.sh` reports `vm_dirs=FAIL`, and running `smolvm serve start` once reclaims it; an
 ephemeral run it picks up while the run's CLI is still alive stays `stopped (eph)` after that, on
 Linux and macOS, until `machine delete --name <it> --force` or the first `machine` command 630
@@ -159,7 +159,7 @@ as `pack_templates=present`; on v1.34.0 the README's pack steps left 385 MB ther
 
 **A machine named `image-seed-<hash>-<pid>` or `init-bake-<hash>-<pid>` is smolvm's own helper.**
 From v1.22.0 the first run of a registry image builds a shared seed of it in a helper machine, and
-the seed itself lives in `image-seeds/` beside `vms/`. When that run is interrupted, or the helper
+the seed itself lives in `image-seeds/` in the smolvm cache. When that run is interrupted, or the helper
 cannot boot, the helper can stay listed as `created` or `stopped`: three did on Linux aarch64 on
 v1.22.2, at 8192 MiB each whatever the run asked for. It is neither the user's nor another
 session's; delete it by name with `--force`.

@@ -21,7 +21,9 @@ options; the cause is the path length. The one other cause is a binary that lost
 entitlement by being re-signed or built locally; [known limitations](../../limitations.md) has the
 fix for that, and the release binary the installer lays down has it.
 
-A VM's agent socket is `$HOME/Library/Caches/smolvm/vms/<16 hex>/agent.sock`. macOS
+A VM's agent socket was `$HOME/Library/Caches/smolvm/vms/<16 hex>/agent.sock` on those releases, and
+since [#1561](https://github.com/smol-machines/smolvm/pull/1561) it is under
+`$HOME/Library/Application Support/smolvm/vms/`, 13 bytes longer. macOS
 `sockaddr_un.sun_path` holds 104 bytes including the terminator, so once `$HOME` is deep enough
 the socket path no longer fits and **every** VM start fails immediately on those releases. From
 v1.35.4 smolvm binds a longer path through a short alias in /tmp and the VM starts; a named network

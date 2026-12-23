@@ -102,11 +102,11 @@ start` refuses it with `machine has saved execution; use resume`. `machine delet
 v1.18.2 the saved state of a 1024 MiB alpine guest was 70 MB on macOS and 73 MB on Linux, in the
 machine's own directory, so it goes with the delete.
 
-## `ls ~/.cache/smolvm/vms/ | wc -l` is not a leak check
+## `ls ~/.local/share/smolvm/vms/ | wc -l` is not a leak check
 
 On Linux, after `machine create --from` or a checkpoint restore, a `_shared` directory lives
 there: the shared pack store. It is cache, not residue. `cleanup.sh` and `verify-clean.sh` both
-exclude it. An `--oci-cache` bake writes to `init-layers/` beside `vms/` and to the pack cache,
+exclude it. An `--oci-cache` bake writes to `init-layers/` in the smolvm cache and to the pack cache,
 not here.
 
 ## Small leftover VM directories are not necessarily a leak either
@@ -140,7 +140,7 @@ They hold nothing; `verify-clean.sh` reports them as `empty_vm_dirs=` and does n
 directory then counts as a leak (`vm_dirs=FAIL`). `scripts/cleanup.sh` acts only on names still in
 `machine list` for that reason, and one `smolvm serve start` reclaims what an older script left.
 
-## Restored checkpoints stay in the cache
+## Restored checkpoints stay after a delete
 
 On macOS, `vms/_restore-base` is a clone of the most recently restored checkpoint, kept so the next
 restore writes only what differs. It holds that checkpoint's memory and disks, 243 MB after

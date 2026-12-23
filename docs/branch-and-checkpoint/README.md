@@ -26,7 +26,7 @@ A restored machine's disks are layered over the checkpoint's rather than copied:
 restores of one checkpoint cost about 29 MB of disk each while `du` reported five times that, and
 on Linux each restored machine holds small `qcow2` layers over the checkpoint's disks.
 
-smolvm also keeps restored checkpoints in its VM cache so the next restore writes only what
+smolvm also keeps restored checkpoints beside its machines so the next restore writes only what
 differs: `vms/_restore-base` on macOS before v1.22.0, and from v1.22.0 `vms/_restore-checkpoints`,
 the last three restored, 258 MB after this packet's procedure on macOS on v1.23.0. Both hold the
 checkpoint's memory and outlive every machine and checkpoint file, so remove them when you remove

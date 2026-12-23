@@ -37,13 +37,18 @@ if [ -z "$SMOLVM" ]; then
     exit 2
 fi
 
-# With SMOLVM_DATA_DIR set, smolvm runs with HOME there on Linux, so its cache
-# is under .cache in it.
+# Machines live in the data directory. Releases before #1561 kept them in the
+# cache, and one that runs through the upgrade stays there until it stops, so
+# both are read. With SMOLVM_DATA_DIR set, smolvm runs with HOME there on Linux.
 case "$(uname -s)" in
-    Darwin) VMS_DIR="$HOME/Library/Caches/smolvm/vms" ;;
-    *)      cache_root="${SMOLVM_DATA_DIR:+$SMOLVM_DATA_DIR/.cache}"
-            VMS_DIR="${cache_root:-${XDG_CACHE_HOME:-$HOME/.cache}}/smolvm/vms" ;;
+    Darwin) VMS_DIR="$HOME/Library/Application Support/smolvm/vms"
+            OLD_VMS_DIR="$HOME/Library/Caches/smolvm/vms" ;;
+    *)      data_root="${SMOLVM_DATA_DIR:+$SMOLVM_DATA_DIR/.local/share}"
+            VMS_DIR="${data_root:-${XDG_DATA_HOME:-$HOME/.local/share}}/smolvm/vms"
+            cache_root="${SMOLVM_DATA_DIR:+$SMOLVM_DATA_DIR/.cache}"
+            OLD_VMS_DIR="${cache_root:-${XDG_CACHE_HOME:-$HOME/.cache}}/smolvm/vms" ;;
 esac
+OLD_VMS_DIR="${SMOLVM_VMS_DIR:-$OLD_VMS_DIR}"
 VMS_DIR="${SMOLVM_VMS_DIR:-$VMS_DIR}"
 SMOLVM_PREFIX="${SMOLVM_PREFIX:-$HOME/.smolvm}"
 if [ -n "${SMOLVM:-}" ]; then
@@ -66,7 +71,7 @@ list_vm_processes() {
                 pid="${p#/proc/}"
                 cfg="$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null | sed -n '3p')"
                 case "$cfg" in
-                    "$VMS_DIR"/*) printf '%s %s\n' "$pid" "$cfg"; continue ;;
+                    "$VMS_DIR"/*|"$OLD_VMS_DIR"/*) printf '%s %s\n' "$pid" "$cfg"; continue ;;
                 esac
                 case "$(readlink "$p/exe" 2>/dev/null)" in
                     "$SMOLVM_PREFIX"/*) printf '%s forked-under %s\n' "$pid" "$SMOLVM_PREFIX" ;;
@@ -140,25 +145,21 @@ fi
 # `_shared` is the Linux shared pack store, written by machine create --from and
 # checkpoint restores. It is cache, not residue, so counting it as a leak gives
 # a false positive.
-if [ -d "$VMS_DIR" ]; then
-    left="$(find "$VMS_DIR" -mindepth 1 -maxdepth 1 -type d ! -name _shared 2>/dev/null | wc -l | tr -d ' ')"
-else
-    left=0
-fi
+left="$(find "$VMS_DIR" "$OLD_VMS_DIR" -mindepth 1 -maxdepth 1 -type d ! -name '[_.]*' ! -name checkpoint-unpack 2>/dev/null | sort -u | wc -l | tr -d ' ')"
 printf 'vm_dirs=%s\n' "$left"
 if [ "$left" -gt 0 ]; then
     printf 'note=leftover VM directories are not necessarily a leak: smolvm serve start prints "Reclaimed N dangling VM data dir(es)" on startup and clears them.\n'
 fi
 
 # What a bake leaves behind is cache, not residue, and deleting it costs you the
-# offline route. Report both places it can live: `init-layers` beside the VM
-# state, and the pack cache, which is where a v1.14.2 bake landed on macOS.
+# offline route. Report both places it can live: `init-layers` in the smolvm
+# cache, and the pack cache, which is where a v1.14.2 bake landed on macOS.
 case "$(uname -s)" in
     Darwin) PACK_CACHE="$HOME/Library/Caches/smolvm-pack" ;;
     *)      cache_root="${SMOLVM_DATA_DIR:+$SMOLVM_DATA_DIR/.cache}"
             PACK_CACHE="${cache_root:-${XDG_CACHE_HOME:-$HOME/.cache}}/smolvm-pack" ;;
 esac
-INIT_LAYERS="$(dirname "$VMS_DIR")/init-layers"
+INIT_LAYERS="$(dirname "$OLD_VMS_DIR")/init-layers"
 if [ -d "$INIT_LAYERS" ]; then
     printf 'image_cache_init_layers=%s\n' "$(du -sk "$INIT_LAYERS" 2>/dev/null | awk '{printf "%dMB", $1/1024}')"
 else

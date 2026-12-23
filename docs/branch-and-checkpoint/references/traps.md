@@ -158,7 +158,7 @@ each machine's directory said 150 to 190 MB. On Linux each restored machine's di
 
 ## smolvm keeps restored checkpoints after you delete them
 
-On macOS `vms/_restore-base` under smolvm's cache is, in the source's words, a pristine clone of the
+On macOS `vms/_restore-base`, beside the machines, is, in the source's words, a pristine clone of the
 most recently restored checkpoint, kept so the next restore writes only the chunks that differ. It
 was 243 MB here, with the checkpoint's `memory.bin` inside, and it stayed after every machine and
 every checkpoint file was deleted. `smolvm serve start`'s reclaim did not touch it.

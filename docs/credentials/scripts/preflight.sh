@@ -79,9 +79,14 @@ case "$kernel" in
         else
             emit hardware_verified yes
         fi
-        # A VM's agent socket lives under the cache directory. macOS sockaddr_un
-        # holds 104 bytes including the terminator.
-        sock="$HOME/Library/Caches/smolvm/vms/0123456789abcdef/agent.sock"
+        # A VM's agent socket lives in its machine's directory, under the data
+        # directory since #1561. macOS sockaddr_un holds 104 bytes including the
+        # terminator. Before v1.35.4, where a long path blocks, the directory was
+        # under the cache, 13 bytes shorter.
+        sock="$HOME/Library/Application Support/smolvm/vms/0123456789abcdef/agent.sock"
+        if [ -n "${version:-}" ] && [ "$(printf '%s\n%s\n' "$version" 1.35.4 | sort -V | head -1)" != "1.35.4" ]; then
+            sock="$HOME/Library/Caches/smolvm/vms/0123456789abcdef/agent.sock"
+        fi
         netsock="$HOME/Library/Caches/smolvm/net/0123456789abcdef/1.sock"
         len=${#sock}
         emit socket_path_bytes "$len"

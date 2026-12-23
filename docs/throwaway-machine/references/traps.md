@@ -251,10 +251,10 @@ ran, and the run lasted its whole `sleep 300`. The scripts match both names; Lin
 
 ## What is cache and what is residue
 
-`ls ~/.cache/smolvm/vms/ | wc -l` is not a leak check. A bake fills two separate caches and
+`ls ~/.local/share/smolvm/vms/ | wc -l` is not a leak check. A bake fills two separate caches and
 neither is residue:
 
-- `init-layers/`, beside `vms/` in the smolvm cache, where a bake writes its layers.
+- `init-layers/`, in the smolvm cache, where a bake writes its layers.
 - **the pack cache**, `~/Library/Caches/smolvm-pack` on macOS and `~/.cache/smolvm-pack` on Linux,
   where a cached run extracts them. On v1.14.2 on macOS a bake of one alpine image landed **here**:
   114 MB in the pack cache, `vms/_shared` absent. Observed 2026-09-08.

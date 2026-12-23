@@ -91,17 +91,18 @@ if [ "${exit_now:-0}" = "1" ]; then
     exit 0
 fi
 
+# Size of the directories named after the key, those that exist added up.
 report_dir() {
-    if [ -d "$2" ]; then
-        emit "$1" "$(du -sk "$2" 2>/dev/null | awk '{printf "%d", $1/1024}')MB"
-    else
-        emit "$1" absent
-    fi
+    key="$1"; shift
+    mb="$(du -sk "$@" 2>/dev/null | awk '{kb += $1} END {if (NR) printf "%dMB", kb/1024}')"
+    emit "$key" "${mb:-absent}"
 }
 
 report_dir install_prefix "$HOME/.smolvm"
-report_dir agent_rootfs   "$data_dir"
-report_dir vm_state       "$cache_dir"
+report_dir agent_rootfs   "$data_dir/agent-rootfs"
+# Machines moved from the cache to the data directory in #1561. The cache keeps
+# the image seeds and, until it stops, a machine that ran through the upgrade.
+report_dir vm_state       "$data_dir/vms" "$cache_dir"
 report_dir pack_cache     "$pack_dir"
 report_dir packed_libs    "$libs_dir"
 report_dir image_archives "$archives_dir"
@@ -112,15 +113,8 @@ if [ -L "$HOME/.local/bin/smolvm" ]; then emit launcher_symlink present; else em
 # `_shared` is the Linux shared pack store, written by machine create --from and
 # checkpoint restores. It is cache, not residue, so counting it as a leak gives
 # a false positive.
-if [ -d "$cache_dir/vms" ]; then
-    total="$(find "$cache_dir/vms" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
-    shared=0
-    [ -d "$cache_dir/vms/_shared" ] && shared=1
-    emit vm_dirs "$((total - shared))"
-else
-    emit vm_dirs 0
-fi
-# An --oci-cache bake writes its layers to init-layers beside vms.
+emit vm_dirs "$(find "$data_dir/vms" "$cache_dir/vms" -mindepth 1 -maxdepth 1 -type d ! -name '[_.]*' ! -name checkpoint-unpack 2>/dev/null | wc -l | tr -d ' ')"
+# An --oci-cache bake writes its layers to init-layers in the cache.
 if [ -d "$cache_dir/init-layers" ]; then emit bake_cache_present yes; else emit bake_cache_present no; fi
 
 if grep -qs 'smolvm' "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile" "$HOME/.config/fish/config.fish" 2>/dev/null; then
