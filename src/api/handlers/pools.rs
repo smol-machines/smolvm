@@ -1098,22 +1098,10 @@ fn validate_lease_batch(leases: &[AcquireForkLeaseRequest]) -> Result<(), ApiErr
 }
 
 fn lease_batch_error(error: ApiError) -> (&'static str, String) {
+    let code = error.code();
     match error {
-        ApiError::Unauthorized(message) => ("UNAUTHORIZED", message),
-        ApiError::Forbidden(message) => ("FORBIDDEN", message),
-        ApiError::NotFound(message) => ("NOT_FOUND", message),
-        ApiError::Conflict(message) => ("CONFLICT", message),
-        ApiError::PortConflict(message) => ("PORT_IN_USE", message),
-        ApiError::CloneIdentityRejuvenationFailed(message) => {
-            ("CLONE_IDENTITY_REJUVENATION_FAILED", message)
-        }
-        ApiError::BadRequest(message) => ("BAD_REQUEST", message),
-        ApiError::Unprocessable(message) => ("UNPROCESSABLE", message),
-        ApiError::PayloadTooLarge(message) => ("PAYLOAD_TOO_LARGE", message),
-        ApiError::Timeout => ("TIMEOUT", "request timed out".into()),
-        ApiError::Unavailable(message) => ("UNAVAILABLE", message),
-        ApiError::Internal(message) => ("INTERNAL_ERROR", message),
-        ApiError::ResizeRejected { message, .. } => ("RESIZE_REJECTED", message),
+        ApiError::Timeout => (code, "request timed out".into()),
+        other => (code, other.message().to_string()),
     }
 }
 

@@ -9,6 +9,28 @@
 - LLVM (macOS only, for building libkrun: `brew install llvm`)
 - [cargo-make](https://github.com/sagiegurari/cargo-make): `cargo install cargo-make`
 
+### With Nix
+
+`nix develop` opens a shell with the build tools above: rustup
+(which follows `rust-toolchain.toml`), cargo-make, git-lfs, e2fsprogs and, on
+Linux, crun and util-linux. It builds neither libkrun nor libkrunfw: smolvm
+links the prebuilt ones in `lib/`, so run `git lfs pull` first. Every command
+on this page then works unchanged inside the shell.
+
+A fresh checkout has no agent rootfs, and the agent is built inside a smol
+machine, so the first boot needs one from a release:
+
+```bash
+nix build .#smolvm -o released
+mkdir -p ~/.local/share/smolvm
+cp -R "$(readlink released)/libexec/smolvm/agent-rootfs" ~/.local/share/smolvm/
+chmod -R u+w ~/.local/share/smolvm/agent-rootfs
+cargo make dev
+./scripts/rebuild-agent.sh   # replaces the released agent with this checkout's
+```
+
+On macOS the directory is `~/Library/Application Support/smolvm`.
+
 ## Quick Start
 
 We use [`cargo-make`](https://github.com/sagiegurari/cargo-make) to orchestrate build tasks:
@@ -47,18 +69,21 @@ cargo make test
 
 # Run specific test suites
 cargo make test-cli        # CLI tests only
-cargo make test-sandbox    # Sandbox tests only
-cargo make test-machine    # MicroVM tests only
 cargo make test-pack       # Pack tests only
 cargo make test-lib        # Unit tests (no VM required)
+./tests/run_tests.sh bare network   # Specific VM suites (names in tests/run_tests.sh)
 ```
 
 ## Agent Rootfs
 
 The agent rootfs resolution order is:
 1. `SMOLVM_AGENT_ROOTFS` env var (explicit override)
-2. `./target/agent-rootfs` (local development)
-3. Platform data directory (`~/.local/share/smolvm/` on Linux, `~/Library/Application Support/smolvm/` on macOS)
+2. A rootfs tarball from an SDK bundle or `SMOLVM_AGENT_ROOTFS_TAR`, extracted once to a cache directory
+3. `agent-rootfs` next to the `smolvm` executable (distribution layout)
+4. Platform data directory (`~/.local/share/smolvm/` on Linux, `~/Library/Application Support/smolvm/` on macOS)
+
+`./target/agent-rootfs` is not searched. To use the one `cargo make agent-rootfs` builds, export
+`SMOLVM_AGENT_ROOTFS=$PWD/target/agent-rootfs`. `cargo make smolvm` sets it for you; `cargo make test` does not.
 
 ```bash
 # Build agent for Linux (size-optimized)
@@ -104,10 +129,10 @@ new features), see:
 
 ## Troubleshooting
 
-**Database lock errors** ("Database already open"):
+**Stuck machines**: each running machine is one `_boot-vm` process (`smolvm-bin _boot-vm` from an
+install, `target/release/smolvm _boot-vm` from a dev build). Stop all of them:
 ```bash
-pkill -f "smolvm serve"
-pkill -f "smolvm-bin machine start"
+pkill -f "_boot-vm"
 ```
 
 **Hung tests**: Check for stuck VM processes:

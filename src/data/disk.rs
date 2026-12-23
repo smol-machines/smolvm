@@ -284,8 +284,7 @@ impl CacheDisk {
     pub fn in_dir(dir: &std::path::Path, name: &str, mount_path: &str) -> Result<Self, String> {
         validate_base_name(name)?;
         let cache = Self::parse(&format!("{}:{mount_path}", dir.join(name).display()))?;
-        cache.validate()?;
-        ensure_self_contained(&cache.base, "cache base")?;
+        validate_cache_base(&cache.base)?;
         Ok(cache)
     }
 
@@ -451,15 +450,35 @@ pub fn validate_base_name(name: &str) -> Result<(), String> {
 /// Refuse a disk image that reads any file but itself: a qcow2 naming a
 /// backing file or an external data file. `what` names the disk in the error.
 fn ensure_self_contained(path: &std::path::Path, what: &str) -> Result<(), String> {
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("{}: cannot open ({e})", path.display()))?;
+    validate_header(file, path, what)
+}
+
+/// Validate the hidden staging file before it can enter the shared namespace.
+/// Use the same rules on existing bases, including those from older workers.
+pub(crate) fn validate_cache_base(path: &std::path::Path) -> Result<(), String> {
+    let file = crate::nofollow::open_file(path, false)
+        .map_err(|e| format!("{}: cannot open cache base ({e})", path.display()))?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("cache base must be a regular file".into());
+    }
+    validate_header(file, path, "cache base")
+}
+
+fn validate_header(
+    mut file: std::fs::File,
+    path: &std::path::Path,
+    what: &str,
+) -> Result<(), String> {
     use std::io::Read;
     const QCOW2_MAGIC: [u8; 4] = [0x51, 0x46, 0x49, 0xfb];
     const EXTERNAL_DATA_FILE: u64 = 1 << 2;
     let display = path.display();
-    let mut header = [0u8; 80];
-    let mut file =
-        std::fs::File::open(path).map_err(|e| format!("{display}: cannot open ({e})"))?;
-    let read = file
-        .read(&mut header)
+    let mut header = Vec::with_capacity(80);
+    let read = (&mut file)
+        .take(80)
+        .read_to_end(&mut header)
         .map_err(|e| format!("{display}: cannot read ({e})"))?;
     if read < 4 || header[..4] != QCOW2_MAGIC {
         return Ok(());

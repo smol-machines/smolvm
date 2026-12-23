@@ -274,14 +274,47 @@ pub fn extract_oci_layer<R: Read>(reader: R, dest: &Path) -> std::io::Result<()>
 /// post-extraction directory walk, which is especially costly inside a VM for
 /// package-heavy images containing hundreds of thousands of files.
 pub fn extract_oci_layer_with_size<R: Read>(reader: R, dest: &Path) -> std::io::Result<u64> {
+    extract_uncompressed(decompress_layer_reader(reader)?, dest)
+}
+
+/// Verify a layer's uncompressed OCI DiffID, optionally extracting into a
+/// staging directory. Discard the staging directory on any error.
+pub fn verify_layer(
+    reader: impl Read,
+    expected: &str,
+    dest: Option<&Path>,
+) -> std::io::Result<u64> {
+    use sha2::{Digest, Sha256};
+    struct Hashing<R>(R, Sha256);
+    impl<R: Read> Read for Hashing<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.update(&buf[..n]);
+            Ok(n)
+        }
+    }
+    let mut input = Hashing(decompress_layer_reader(reader)?, Sha256::new());
+    let size = match dest {
+        Some(dir) => extract_uncompressed(&mut input, dir)?,
+        None => 0,
+    };
+    // tar can stop at the first end marker. The DiffID includes all padding.
+    std::io::copy(&mut input, &mut std::io::sink())?;
+    if format!("sha256:{:x}", input.1.finalize()) != expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "layer does not match image config DiffID",
+        ));
+    }
+    Ok(size)
+}
+
+fn extract_uncompressed(reader: impl Read, dest: &Path) -> std::io::Result<u64> {
     #[cfg(unix)]
     use std::collections::{HashMap, HashSet};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    // Layers arrive gzip- or zstd-compressed (or, rarely, plain). Decompress
-    // transparently so a zstd layer no longer breaks extraction.
-    let reader = decompress_layer_reader(reader)?;
     let mut archive = tar::Archive::new(reader);
     archive.set_preserve_permissions(true);
     archive.set_preserve_mtime(true);
@@ -441,6 +474,18 @@ pub fn extract_oci_layer_with_size<R: Read>(reader: R, dest: &Path) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_id_checks_the_entire_uncompressed_stream() {
+        use sha2::{Digest, Sha256};
+        let tar = vec![0u8; 10240];
+        let expected = format!("sha256:{:x}", Sha256::digest(&tar));
+        let dest = tempfile::tempdir().unwrap();
+        let gzip = flate2::read::GzEncoder::new(tar.as_slice(), flate2::Compression::fast());
+        verify_layer(gzip, &expected, Some(dest.path())).unwrap();
+        verify_layer(tar.as_slice(), &expected, None).unwrap();
+        assert!(verify_layer(&tar[..1024], &expected, Some(dest.path())).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

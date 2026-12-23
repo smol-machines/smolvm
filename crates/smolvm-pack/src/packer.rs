@@ -204,6 +204,15 @@ impl PackedArtifactIdentity {
     }
 }
 
+/// What [`Packer::write_assets_and_manifest`] wrote: the writer back, the
+/// sizes of the assets and of the manifest after them, and their CRC-32.
+struct WrittenAssets<W> {
+    out: W,
+    assets_size: u64,
+    manifest_size: u64,
+    checksum: u32,
+}
+
 struct ChecksummedWriter<W> {
     inner: W,
     hasher: crc32fast::Hasher,
@@ -307,6 +316,39 @@ impl Packer {
         &mut self.manifest
     }
 
+    /// Write the compressed assets and then the manifest JSON into `out`,
+    /// after whatever it already holds, taking their CRC-32 as they are
+    /// written rather than reading the result back. A checkpoint `stream`
+    /// compresses its RAM and disks as they are captured.
+    fn write_assets_and_manifest<W: Write>(
+        &self,
+        out: W,
+        exclude_libs: bool,
+        stream: Option<&mut crate::checkpoint_stream::CheckpointStream<'_>>,
+    ) -> Result<WrittenAssets<W>> {
+        let out = ChecksummedWriter::new(out);
+        let mut out = match (&self.asset_collector, stream) {
+            (Some(collector), Some(stream)) => collector.compress_checkpoint_to(out, stream)?,
+            (Some(collector), None) => collector.compress_to(out, exclude_libs)?,
+            (None, _) => {
+                let encoder = zstd::stream::Encoder::new(out, 1)?;
+                let tar_builder = tar::Builder::new(encoder);
+                let encoder = tar_builder.into_inner()?;
+                encoder.finish()?
+            }
+        };
+        let assets_size = out.bytes;
+        let manifest_json = self.manifest.to_json()?;
+        out.write_all(&manifest_json)?;
+        out.flush()?;
+        Ok(WrittenAssets {
+            checksum: out.hasher.finalize(),
+            out: out.inner,
+            assets_size,
+            manifest_size: manifest_json.len() as u64,
+        })
+    }
+
     /// Pack everything into the output file using sidecar format.
     ///
     /// Creates two files:
@@ -317,7 +359,6 @@ impl Packer {
     /// properly code-signed on macOS.
     pub fn pack(self, output: impl AsRef<Path>) -> Result<PackedInfo> {
         let output = output.as_ref();
-        let temp_dir = tempfile::tempdir()?;
 
         // Get stub executable
         let stub_path = self
@@ -341,37 +382,19 @@ impl Packer {
 
         // 3. Build sidecar file with: assets (no libs) + manifest + footer
         let sidecar_path = sidecar_path_for(output);
-        let mut sidecar_file = File::create(&sidecar_path)?;
 
-        // 3a. Write compressed assets (excludes lib/ — those are embedded in the stub)
-        let assets_temp = temp_dir.path().join("assets.tar.zst");
-        let assets_size = if let Some(collector) = &self.asset_collector {
-            collector.compress(&assets_temp, true)?
-        } else {
-            let empty_file = File::create(&assets_temp)?;
-            let encoder = zstd::stream::Encoder::new(empty_file, 1)?;
-            let tar_builder = tar::Builder::new(encoder);
-            let encoder = tar_builder.into_inner()?;
-            encoder.finish()?;
-            fs::metadata(&assets_temp)?.len()
-        };
-
-        let mut assets_file = File::open(&assets_temp)?;
-        std::io::copy(&mut assets_file, &mut sidecar_file)?;
-
-        // 3b. Write manifest JSON
-        let manifest_offset = assets_size;
-        let manifest_json = self.manifest.to_json()?;
-        let manifest_size = manifest_json.len() as u64;
-        sidecar_file.write_all(&manifest_json)?;
-
-        // 3c. Calculate checksum of assets + manifest
-        sidecar_file.flush()?;
+        // 3a. Compressed assets (excludes lib/ — those are embedded in the stub)
+        //     and the manifest JSON, checksummed as they are written.
+        let WrittenAssets {
+            out: sidecar_file,
+            assets_size,
+            manifest_size,
+            checksum,
+        } = self.write_assets_and_manifest(File::create(&sidecar_path)?, true, None)?;
         drop(sidecar_file);
-        let checksum_size = assets_size + manifest_size;
-        let checksum = crc32_file_range(&sidecar_path, 0, checksum_size)?;
+        let manifest_offset = assets_size;
 
-        // 3d. Write footer to sidecar
+        // 3b. Write footer to sidecar
         let footer = PackFooter {
             stub_size: 0,     // Not used in sidecar mode
             assets_offset: 0, // Assets start at beginning of sidecar
@@ -444,39 +467,25 @@ impl Packer {
         prepare_artifact_parent(parent)?;
         let temp = tempfile::NamedTempFile::new_in(parent)?;
         let temp_path = temp.into_temp_path();
-        let artifact = ChecksummedWriter::new(DigestWriter {
+        let artifact = DigestWriter {
             inner: crate::artifact_writer::ArtifactWriter::create(
                 &temp_path,
                 self.direct_artifact_io,
             )?,
             sha256: compute_digest.then(DigestWorker::spawn).transpose()?,
             digest_error: None,
-        });
-        let mut artifact = if let Some(collector) = &self.asset_collector {
-            if let Some(stream) = stream {
-                collector.compress_checkpoint_to(artifact, stream)?
-            } else {
-                collector.compress_to(artifact, false)?
-            }
-        } else {
-            let encoder = zstd::stream::Encoder::new(artifact, 1)?;
-            let tar_builder = tar::Builder::new(encoder);
-            let encoder = tar_builder.into_inner()?;
-            encoder.finish()?
         };
-        let assets_size = artifact.bytes;
-        let manifest_json = self.manifest.to_json()?;
-        let manifest_offset = assets_size;
-        let manifest_size = manifest_json.len() as u64;
-        artifact.write_all(&manifest_json)?;
-        artifact.flush()?;
-        let checksum = artifact.hasher.finalize();
-        let mut artifact = artifact.inner;
+        let WrittenAssets {
+            out: mut artifact,
+            assets_size,
+            manifest_size,
+            checksum,
+        } = self.write_assets_and_manifest(artifact, false, stream)?;
         let footer = PackFooter {
             stub_size: 0,
             assets_offset: 0,
             assets_size,
-            manifest_offset,
+            manifest_offset: assets_size,
             manifest_size,
             checksum,
         };
@@ -682,7 +691,6 @@ impl Packer {
     /// and the default method on other platforms.
     fn pack_embedded_append(self, output: impl AsRef<Path>) -> Result<PackedInfo> {
         let output = output.as_ref();
-        let temp_dir = tempfile::tempdir()?;
 
         // Get stub executable
         let stub_path = self
@@ -696,36 +704,19 @@ impl Packer {
         let mut output_file = File::create(output)?;
         output_file.write_all(&stub_data)?;
 
-        // 2. Compress and append assets
-        let assets_temp = temp_dir.path().join("assets.tar.zst");
-        let assets_size = if let Some(collector) = &self.asset_collector {
-            collector.compress(&assets_temp, false)? // include libs in append mode
-        } else {
-            let empty_file = File::create(&assets_temp)?;
-            let encoder = zstd::stream::Encoder::new(empty_file, 1)?;
-            let tar_builder = tar::Builder::new(encoder);
-            let encoder = tar_builder.into_inner()?;
-            encoder.finish()?;
-            fs::metadata(&assets_temp)?.len()
-        };
-
+        // 2. Append compressed assets (libs included in append mode) and the
+        //    manifest JSON, checksummed as they are written.
         let assets_offset = stub_size; // Assets start right after stub
-        let mut assets_file = File::open(&assets_temp)?;
-        std::io::copy(&mut assets_file, &mut output_file)?;
-
-        // 3. Append manifest JSON
-        let manifest_offset = stub_size + assets_size;
-        let manifest_json = self.manifest.to_json()?;
-        let manifest_size = manifest_json.len() as u64;
-        output_file.write_all(&manifest_json)?;
-
-        // 4. Calculate checksum of assets + manifest
-        output_file.flush()?;
+        let WrittenAssets {
+            out: output_file,
+            assets_size,
+            manifest_size,
+            checksum,
+        } = self.write_assets_and_manifest(output_file, false, None)?;
         drop(output_file);
-        let checksum_size = assets_size + manifest_size;
-        let checksum = crc32_file_range(output, assets_offset, checksum_size)?;
+        let manifest_offset = stub_size + assets_size;
 
-        // 5. Append footer
+        // 3. Append footer
         let footer = PackFooter {
             stub_size,
             assets_offset, // Non-zero indicates embedded mode

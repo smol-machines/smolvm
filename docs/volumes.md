@@ -3,7 +3,31 @@
 Besides host directories (`-v HOST:GUEST[:ro][:uid=N[,gid=N]]`, where `uid=`/`gid=`
 make the guest user own every file that records no owner of its own, so a host
 directory belongs to that user without a `chown`), a volume can be an S3 bucket
-or a staged copy of a host directory.
+or a staged copy of a host directory. Linux workers also support named disks.
+
+## Keep files between machines
+
+On Linux hosts with persistent storage enabled, use `-v NAME:PATH` to give an
+agent a disk. SmolVM creates it on first use. Here a second agent reads a
+file the first one left in `/work`.
+
+```bash
+smolvm machine create --name writer -v agent-data:/work
+smolvm machine start --name writer
+smolvm machine exec --name writer -- sh -c 'echo hello > /work/message'
+smolvm machine stop --name writer
+
+smolvm machine create --name reader -v agent-data:/work
+smolvm machine start --name reader
+smolvm machine exec --name reader -- cat /work/message
+smolvm machine stop --name reader
+```
+
+Wait for the first machine to stop before attaching the same disk elsewhere.
+For parallel work, [branch the machine](branching.md) to give each agent its own copy.
+
+If `agent-data` is a directory in your current folder, SmolVM mounts that
+directory. Choose a volume name that doesn't match a local directory.
 
 ## S3 buckets
 

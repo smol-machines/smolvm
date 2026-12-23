@@ -1,0 +1,11 @@
+[package]
+name = "mighty-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "Unix control client for a worker running Mighty Storage"
+license = "Apache-2.0"
+repository = "https://github.com/smol-machines/smolvm"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

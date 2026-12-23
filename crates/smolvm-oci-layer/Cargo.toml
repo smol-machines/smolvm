@@ -1,6 +1,6 @@
 [package]
 name = "smolvm-oci-layer"
-version = "1.37.2"
+version = "1.40.12"
 edition = "2021"
 description = "OCI image-layer extraction: decompress a layer blob and unpack it into an overlayfs lowerdir, translating OCI whiteouts"
 license = "Apache-2.0"
@@ -16,6 +16,7 @@ path = "src/lib.rs"
 # than a pure-Rust decoder. Built for static musl with C fortification off
 # (`.cargo/config.toml`), since musl has no `__memcpy_chk`.
 [dependencies]
+sha2 = "0.10"
 tar = { workspace = true }
 flate2 = "1"
 zstd = { version = "0.14.3", default-features = false }

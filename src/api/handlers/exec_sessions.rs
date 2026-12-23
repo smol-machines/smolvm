@@ -15,7 +15,8 @@
 //! - text `{"type":"lost","from","to"}` when the reader asked for output no
 //!   longer held;
 //! - text `{"type":"stdin","applied":N}` after each stdin frame, and
-//!   `{"type":"error","message"}` for a frame that could not be applied;
+//!   `{"type":"error","code","message"}` for a frame that could not be applied,
+//!   with the HTTP stdin route's code (`EXEC_EXITED` once the command ended);
 //! - text `{"type":"exit","exitCode","error"}` last, then a normal close.
 //!
 //! Client to server:
@@ -266,7 +267,7 @@ async fn start_session(
             .await
             .map_err(classify_ensure_running_error)?;
     } else {
-        crate::api::handlers::exec::require_running(entry).await?;
+        crate::api::handlers::exec::require_running(state, id, entry).await?;
     }
     let machine_rec = state.lookup_vm(id).await?;
     let (env, workdir) = crate::api::handlers::machine_command_context(
@@ -306,7 +307,10 @@ async fn start_session(
                 crate::agent::RunConfig::new(image, req.command.clone())
                     .with_env(env)
                     .with_workdir(workdir)
-                    .with_user(req.user.clone())
+                    .with_user(crate::api::handlers::machine_command_user(
+                        req.user.clone(),
+                        machine_rec.as_ref(),
+                    ))
                     .with_mounts(mounts_config)
                     .with_timeout(timeout)
                     .with_tty(req.tty)
@@ -549,7 +553,7 @@ pub async fn list_exec_sessions(
     responses(
         (status = 200, description = "The last frame applied", body = ExecStdinResponse),
         (status = 404, description = "No such exec on this machine", body = ApiErrorResponse),
-        (status = 409, description = "Stdin is closed, or the session takes none", body = ApiErrorResponse),
+        (status = 409, description = "Stdin is closed, the command has exited (code `EXEC_EXITED`), or the session takes none", body = ApiErrorResponse),
         (status = 413, description = "Frame larger than the session's maxStdinFrame (512 KiB)", body = ApiErrorResponse),
         (status = 503, description = "The command did not take its input in time; nothing applied", body = ApiErrorResponse)
     )
@@ -573,6 +577,10 @@ fn stdin_error(e: StdinError) -> ApiError {
         StdinError::Closed { applied } => ApiError::Conflict(format!(
             "stdin is closed (last frame applied: {applied})"
         )),
+        StdinError::Exited { applied, code } => ApiError::ExecExited(format!(
+            "the command has exited{}; input sent after it ended is discarded (last frame applied: {applied})",
+            code.map(|c| format!(" (exit code {c})")).unwrap_or_default()
+        )),
         StdinError::Busy { applied } => ApiError::Unavailable(format!(
             "the command did not take its input within 30 s; nothing applied (last frame applied: {applied})"
         )),
@@ -586,6 +594,14 @@ fn stdin_error(e: StdinError) -> ApiError {
             "a stdin frame is missing (last frame applied: {applied})"
         )),
     }
+}
+
+/// The attach socket's frame for stdin it could not apply, with the code the
+/// HTTP stdin route answers (`EXEC_EXITED` for input sent after the command
+/// ended), so a client can tell that race from a real failure either way.
+fn stdin_error_frame(e: StdinError) -> serde_json::Value {
+    let error = stdin_error(e);
+    serde_json::json!({"type": "error", "code": error.code(), "message": error.message()})
 }
 
 /// Resize an exec session's terminal.
@@ -794,10 +810,7 @@ async fn attach(socket: WebSocket, session: Arc<ExecSession>, after: u64) {
                             Ok(applied) | Err(StdinError::Gap { applied }) => {
                                 serde_json::json!({"type": "stdin", "applied": applied})
                             }
-                            Err(e) => serde_json::json!({
-                                "type": "error",
-                                "message": format!("{:?}", stdin_error(e)),
-                            }),
+                            Err(e) => stdin_error_frame(e),
                         };
                         if out_tx.send(text(reply)).await.is_err() {
                             return;
@@ -824,10 +837,7 @@ async fn attach(socket: WebSocket, session: Arc<ExecSession>, after: u64) {
                                     Ok(applied) | Err(StdinError::Gap { applied }) => {
                                         serde_json::json!({"type": "stdin", "applied": applied})
                                     }
-                                    Err(e) => serde_json::json!({
-                                        "type": "error",
-                                        "message": format!("{:?}", stdin_error(e)),
-                                    }),
+                                    Err(e) => stdin_error_frame(e),
                                 };
                                 if out_tx.send(text(reply)).await.is_err() {
                                     return;
@@ -1006,6 +1016,27 @@ mod tests {
 
     /// A WebSocket attach dropped mid-session and resumed from the client's
     /// offset: every byte once, stdin resent across the switch applied once.
+    /// Stdin the attach socket could not apply is reported with the code the
+    /// HTTP stdin route gives, not as a Rust debug string.
+    #[test]
+    fn an_attach_reports_stdin_after_the_exit_with_its_code() {
+        let frame = stdin_error_frame(StdinError::Exited {
+            applied: 3,
+            code: Some(0),
+        });
+        assert_eq!(frame["type"], "error");
+        assert_eq!(frame["code"], "EXEC_EXITED");
+        let message = frame["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("the command has exited (exit code 0)"),
+            "{message}"
+        );
+        assert_eq!(
+            stdin_error_frame(StdinError::Closed { applied: 1 })["code"],
+            "CONFLICT"
+        );
+    }
+
     #[tokio::test]
     async fn an_attach_resumed_after_a_drop_loses_and_repeats_nothing() {
         use axum::extract::ws::WebSocketUpgrade;

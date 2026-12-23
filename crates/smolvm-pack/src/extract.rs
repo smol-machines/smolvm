@@ -1205,6 +1205,48 @@ fn safe_unpack_with_policy<R: Read>(
 /// keeps a few-KiB entry from claiming a hole the host then hashes for hours.
 const MAX_RUNTIME_IMAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
 
+/// The directory a checkpoint keeps its own state in (`checkpoint/memory.bin`
+/// and the files beside it), as an archive may spell it.
+const CHECKPOINT_STATE_DIR: &str = "checkpoint";
+
+/// Whether `entry_path` is [`CHECKPOINT_STATE_DIR`] at the archive's root or
+/// something inside it: what a restore reads on the host, as against the
+/// guest's own tree. A worker restores as root, and an entry extracted there
+/// takes the owner its archive gives it; the directory of a checkpoint uploaded
+/// from a customer's computer so arrived owned by that computer's user (501 on
+/// a Mac, 1000 on most Linux systems), and the restore refused the RAM image in
+/// it as "a shared file in a directory others may write", which it also says
+/// of a directory owned by neither root nor the restoring user. Every restore
+/// of a checkpoint uploaded from another computer failed that way
+/// (2026-12-10). The RAM image and the disks in that directory were already
+/// the host's; the directory itself, and the files beside them, were not.
+fn in_checkpoint_state_dir(entry_path: &Path) -> bool {
+    in_root_dir(entry_path, CHECKPOINT_STATE_DIR)
+}
+
+/// The agent rootfs a checkpoint carries, as a directory at the archive's root.
+const CARRIED_AGENT_ROOTFS_DIR: &str = "agent-rootfs";
+
+/// Whether `entry_path` is the directory `name` at the archive's root or
+/// something inside it.
+fn in_root_dir(entry_path: &Path, name: &str) -> bool {
+    entry_path
+        .components()
+        .find(|part| !matches!(part, std::path::Component::CurDir))
+        .is_some_and(|part| matches!(part, std::path::Component::Normal(first) if first == name))
+}
+
+/// Whether `entry_path` is [`CHECKPOINT_STATE_DIR`] at the archive's root.
+fn is_checkpoint_state_dir(entry_path: &Path) -> bool {
+    let mut names = entry_path
+        .components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir));
+    matches!(
+        (names.next(), names.next()),
+        (Some(std::path::Component::Normal(name)), None) if name == CHECKPOINT_STATE_DIR
+    )
+}
+
 /// [`safe_unpack_with_policy`], leaving out the archive paths in `skip` and
 /// everything under them.
 #[allow(clippy::too_many_arguments)]
@@ -1261,6 +1303,7 @@ fn safe_unpack_skipping<R: Read>(
         let mut entry = entry_result?;
         let entry_type = entry.header().entry_type();
         let entry_path = entry.path()?.to_path_buf();
+        validate_archive_member(&entry_path)?;
         if skip
             .iter()
             .any(|skip| normalize_path(&entry_path).starts_with(skip))
@@ -1597,13 +1640,30 @@ fn safe_unpack_skipping<R: Read>(
         // a 0700 data directory arrived as 0755, which PostgreSQL refuses to
         // start on, and a 0700 `.ssh` arrived world-readable.
         //
-        // Masked to the permission bits so a hostile header cannot carry setuid,
-        // setgid or sticky through, matching the sparse path.
+        // Masked to the permission bits so a hostile header cannot carry setuid
+        // or setgid through, nor sticky outside a carried agent rootfs, matching
+        // the sparse path.
         if entry_type == tar::EntryType::Directory {
+            let archived = entry.header().mode().unwrap_or(0o755);
             let mode = if host_disk {
                 0o700
+            } else if checkpoint && in_root_dir(&entry_path, CARRIED_AGENT_ROOTFS_DIR) {
+                // A restore boots the carried rootfs only if it has the digest
+                // the checkpoint recorded, which counts the sticky bit of `/tmp`.
+                // A sticky directory grants nothing, so that bit is kept here.
+                archived & 0o1777
             } else {
-                entry.header().mode().unwrap_or(0o755) & 0o777
+                archived & 0o777
+            };
+            // The directory of a checkpoint's own state is the host's, not the
+            // guest's: the restore opens the RAM image in it and refuses one
+            // whose directory group or others may write. Its mode came from
+            // the computer the checkpoint was made on, so one made under umask
+            // 002 could not be restored here. Never taken from the archive.
+            let mode = if checkpoint && is_checkpoint_state_dir(&entry_path) {
+                mode & !0o022
+            } else {
+                mode
             };
             if mode != 0o755 {
                 deferred_dir_modes.push((
@@ -1638,12 +1698,16 @@ fn safe_unpack_skipping<R: Read>(
         // Read the owner off the header before the entry is consumed: the
         // sparse path streams `entry` to exhaustion, after which the header is
         // still available but reading it here keeps both branches symmetric.
-        let uid = if host_runtime {
+        // A checkpoint's own state (its directory and everything in it) is
+        // the host's, and never takes the owner it had on the computer that
+        // made it.
+        let host_owned = host_runtime || (checkpoint && in_checkpoint_state_dir(&entry_path));
+        let uid = if host_owned {
             0
         } else {
             entry.header().uid().unwrap_or(0)
         };
-        let gid = if host_runtime {
+        let gid = if host_owned {
             0
         } else {
             entry.header().gid().unwrap_or(0)
@@ -2096,9 +2160,12 @@ fn extracted_from_at(
     let actual = digest()?;
     let mut lines = recorded.lines();
     let reusable = is_extracted(cache_dir) && lines.next() == Some(actual.as_str());
-    // The file was too new to be known by its identity when this cache was
-    // recorded, and has been left alone since: it is known by it from now on.
-    if reusable && lines.next().is_none_or(str::is_empty) {
+    // The same bytes under an identity this cache does not know: the file was
+    // too new to be known by its identity when the cache was recorded, or only
+    // its metadata changed since (a chmod, a touch, a copy of the same pack).
+    // Settled now, it is known by this identity from now on, rather than read
+    // in full on every later launch.
+    if reusable && lines.next() != identity.as_deref() {
         if let Some(identity) = identity {
             let _ = crate::beneath::write(
                 cache_dir,
@@ -2186,11 +2253,24 @@ fn record_extracted_from_at(
 
 /// Empty `cache_dir` before extracting a different artifact into it, so nothing
 /// another artifact left there survives the extraction.
-pub fn clear_for_extraction(cache_dir: &Path) {
-    if cache_dir.exists() {
+pub fn clear_for_extraction(cache_dir: &Path) -> std::io::Result<()> {
+    if cache_dir.try_exists()? {
+        // Stopping the daemon deliberately keeps its writable disks. A
+        // cache miss (even a forced one) must never act as a data reset.
+        let daemon = cache_dir.join("daemon");
+        for disk in ["storage.ext4", "overlay.raw"] {
+            let path = daemon.join(disk);
+            if path.try_exists()? {
+                return Err(std::io::Error::other(format!(
+                    "cannot replace this extraction while it holds a persistent disk at {}. Back up and move the daemon directory first.",
+                    path.display()
+                )));
+            }
+        }
         force_detach_layers_volume(cache_dir);
-        let _ = fs::remove_dir_all(cache_dir);
+        fs::remove_dir_all(cache_dir)?;
     }
+    Ok(())
 }
 
 /// SHA-256 of a whole file, lowercase hex.
@@ -2708,10 +2788,7 @@ pub fn extract_sidecar_for_machine(
                 eprintln!(
                     "note: could not reuse the unpacked pack ({e}); unpacking this machine's own copy"
                 );
-                if cache_dir.exists() {
-                    force_detach_layers_volume(cache_dir);
-                    fs::remove_dir_all(cache_dir)?;
-                }
+                clear_for_extraction(cache_dir)?;
             }
         }
     }
@@ -2727,7 +2804,9 @@ fn extract_via_template(
     footer: &PackFooter,
     root: &Path,
 ) -> std::io::Result<()> {
-    let template = shared_pack_dir(root, footer.checksum);
+    // A private machine clone inherits the whole template. Use a full
+    // identity here too, even when the CLI extraction cache is bypassed.
+    let template = root.join(file_sha256(sidecar_path)?);
     // Takes the template's lock, extracts only if it is not already complete,
     // and evicts other templates past the cap without touching this one.
     extract_sidecar_into_pack_cache(sidecar_path, &template, footer, false, false)?;
@@ -2741,10 +2820,7 @@ fn extract_via_template(
     force_detach_layers_volume(&template);
     // Marks the template as recently used for the oldest-first eviction.
     File::open(&template)?.set_modified(std::time::SystemTime::now())?;
-    if cache_dir.exists() {
-        force_detach_layers_volume(cache_dir);
-        fs::remove_dir_all(cache_dir)?;
-    }
+    clear_for_extraction(cache_dir)?;
     if let Some(parent) = cache_dir.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -2941,9 +3017,8 @@ fn extract_sidecar_capped(
 
     // If force-extracting over an existing cache, detach any mounted
     // case-sensitive volume first, then remove for a clean slate.
-    if force && cache_dir.exists() {
-        force_detach_layers_volume(cache_dir);
-        let _ = fs::remove_dir_all(cache_dir);
+    if force {
+        clear_for_extraction(cache_dir)?;
     }
 
     // The unsynced marker is durable before any RAM is written, so a crash
@@ -7128,8 +7203,35 @@ pub fn create_or_copy_storage_disk(
     create_storage_disk(storage_path, size)
 }
 
+// Check member names before normalization, whiteouts or filesystem operations.
+// Link targets have their own guest-root resolution rules.
+fn validate_archive_member(path: &Path) -> std::io::Result<()> {
+    use std::path::Component;
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid archive member path",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn member_names_are_checked_before_normalization() {
+        for name in ["", "/absolute", "../parent", "a/../b"] {
+            assert!(validate_archive_member(Path::new(name)).is_err());
+        }
+        for name in [".", "./layers/one", "dir/subdir/file"] {
+            validate_archive_member(Path::new(name)).unwrap();
+        }
+    }
+
     #[test]
     fn workspace_seed_is_available_in_the_separate_mounted_layers_directory() {
         let cache = tempfile::tempdir().unwrap();
@@ -7635,6 +7737,224 @@ mod tests {
             &[],
             &[],
         )
+    }
+
+    /// A checkpoint made on another computer brings its directories' modes
+    /// with it, and one made where new directories are group-writable (umask
+    /// 002, the default on many Linux systems) arrived with its `checkpoint`
+    /// directory group-writable. The restore then refused the RAM image in it
+    /// ("a shared file in a directory others may write"): a new account's first
+    /// two restores of an uploaded checkpoint failed that way (2026-12-10).
+    /// That directory is the host's, so it never arrives writable by group or
+    /// others. A directory of the guest's own tree keeps the mode it had.
+    /// What a checkpoint keeps for the host is told from the guest's tree by
+    /// where it is in the archive: the `checkpoint` directory at the root and
+    /// all inside it, however the archive spells the path, and nothing else.
+    #[test]
+    fn a_checkpoints_own_state_is_told_from_the_guests_tree() {
+        for path in [
+            "checkpoint",
+            "checkpoint/",
+            "./checkpoint/",
+            "checkpoint/memory.bin",
+            "./checkpoint/state.json",
+            "checkpoint/disks/storage.img",
+        ] {
+            assert!(in_checkpoint_state_dir(Path::new(path)), "{path}");
+        }
+        for path in [
+            "layers/",
+            "layers/checkpoint/",
+            "layers/home/checkpoint/memory.bin",
+            "checkpoint2/",
+            "checkpoints/memory.bin",
+            "agent-rootfs/checkpoint",
+        ] {
+            assert!(!in_checkpoint_state_dir(Path::new(path)), "{path}");
+        }
+    }
+
+    /// A checkpoint made by an ordinary user brings that user's id on every
+    /// entry. Restored by root, as a worker restores, its own state belongs to
+    /// root, so the restore will open the RAM image in it; the guest's tree
+    /// keeps the owners it had. Needs root: only root may give a file away.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkpoints_own_state_never_takes_the_owner_it_was_made_under() {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: only root can chown to another user");
+            return;
+        }
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut entry = |path: &str, kind: tar::EntryType, body: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_mode(if kind == tar::EntryType::Directory {
+                0o755
+            } else {
+                0o644
+            });
+            header.set_uid(501);
+            header.set_gid(20);
+            header.set_size(body.len() as u64);
+            header.set_cksum();
+            builder.append_data(&mut header, path, body).unwrap();
+        };
+        entry("checkpoint/", tar::EntryType::Directory, b"");
+        entry("checkpoint/memory.bin", tar::EntryType::Regular, b"ram");
+        entry("checkpoint/state.json", tar::EntryType::Regular, b"{}");
+        entry("layers/", tar::EntryType::Directory, b"");
+        entry("layers/owned-by-the-guest", tar::EntryType::Regular, b"x");
+        let bytes = builder.into_inner().unwrap();
+        safe_unpack_skipping(
+            &mut tar::Archive::new(&bytes[..]),
+            &dest,
+            &SafeUnpackLimits::from_env(),
+            true,
+            false,
+            true,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let owner = |path: &str| {
+            let meta = fs::metadata(dest.join(path)).unwrap();
+            (meta.uid(), meta.gid())
+        };
+        for path in [
+            "checkpoint",
+            "checkpoint/memory.bin",
+            "checkpoint/state.json",
+        ] {
+            assert_eq!(owner(path), (0, 0), "{path}");
+        }
+        assert_eq!(owner("layers/owned-by-the-guest"), (501, 20));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkpoints_state_directory_never_arrives_group_or_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        for (given, expected) in [
+            (0o775, 0o755),
+            (0o777, 0o755),
+            (0o770, 0o750),
+            (0o700, 0o700),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let dest = temp_dir.path().join("dest");
+            fs::create_dir(&dest).unwrap();
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut dir = |path: &str, mode: u32| {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_mode(mode);
+                header.set_size(0);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, std::io::empty())
+                    .unwrap();
+            };
+            dir("checkpoint/", given);
+            dir("layers/", 0o755);
+            dir("layers/guest-tmp/", 0o777);
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(3);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "checkpoint/memory.bin", &b"ram"[..])
+                .unwrap();
+            let bytes = builder.into_inner().unwrap();
+            safe_unpack_skipping(
+                &mut tar::Archive::new(&bytes[..]),
+                &dest,
+                &SafeUnpackLimits::from_env(),
+                true,
+                false,
+                true,
+                false,
+                &[],
+                &[],
+            )
+            .unwrap();
+            let mode =
+                |path: &str| fs::metadata(dest.join(path)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode("checkpoint"), expected, "given {given:o}");
+            assert_eq!(
+                fs::read(dest.join("checkpoint/memory.bin")).unwrap(),
+                b"ram"
+            );
+            assert_eq!(
+                mode("layers/guest-tmp"),
+                0o777,
+                "a guest directory keeps its mode"
+            );
+        }
+    }
+
+    /// A restore boots a checkpoint's carried agent rootfs only when it
+    /// unpacks to the digest the checkpoint recorded, and that digest counts
+    /// the sticky bit of `/tmp` and `/var/tmp`. A setgid bit still never
+    /// reaches the host.
+    #[cfg(unix)]
+    #[test]
+    fn a_carried_agent_rootfs_unpacks_to_the_digest_it_was_captured_with() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("source");
+        for dir in ["bin", "tmp", "var/tmp"] {
+            fs::create_dir_all(source.join(dir)).unwrap();
+        }
+        fs::write(source.join("bin/sh"), b"busybox").unwrap();
+        for dir in ["tmp", "var/tmp"] {
+            fs::set_permissions(source.join(dir), fs::Permissions::from_mode(0o1777)).unwrap();
+        }
+        let mut builder = tar::Builder::new(Vec::new());
+        builder.append_dir_all("agent-rootfs", &source).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o3777);
+        header.set_size(0);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "agent-rootfs/shared/", &b""[..])
+            .unwrap();
+        let bytes = builder.into_inner().unwrap();
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        safe_unpack_skipping(
+            &mut tar::Archive::new(&bytes[..]),
+            &dest,
+            &SafeUnpackLimits::from_env(),
+            true,
+            false,
+            true,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let carried = dest.join("agent-rootfs");
+        let mode = |path: &str| {
+            fs::metadata(carried.join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("shared"), 0o1777);
+        fs::remove_dir(carried.join("shared")).unwrap();
+        assert_eq!(
+            crate::assets::agent_rootfs_digest(&carried).unwrap(),
+            crate::assets::agent_rootfs_digest(&source).unwrap()
+        );
     }
 
     // A pack's or checkpoint's own files are opened by the host, which would
@@ -9144,6 +9464,39 @@ mod tests {
         invalidate_extraction(&dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_tree_must_be_gone_before_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("entry");
+        let dir = cache.join("readonly");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old"), b"old").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Privileged callers may succeed even with read-only directories.
+        let result = clear_for_extraction(&cache);
+        if dir.exists() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(result.is_err() || !cache.exists());
+    }
+
+    #[test]
+    fn replacing_a_cache_keeps_stopped_daemon_disks() {
+        for disk in ["storage.ext4", "overlay.raw"] {
+            let temp = tempfile::tempdir().unwrap();
+            let cache = temp.path().join("entry");
+            let daemon = cache.join("daemon");
+            fs::create_dir_all(&daemon).unwrap();
+            fs::write(daemon.join(disk), b"saved").unwrap();
+            assert!(clear_for_extraction(&cache).is_err());
+            assert_eq!(fs::read(daemon.join(disk)).unwrap(), b"saved");
+            fs::remove_file(daemon.join(disk)).unwrap();
+            clear_for_extraction(&cache).unwrap();
+        }
+    }
+
     #[test]
     fn test_is_extracted_partial() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -9194,7 +9547,7 @@ mod tests {
         assert!(reuse(&copy));
         assert_eq!(hashed.get(), 1);
         fs::write(cache.join("planted"), b"x").unwrap();
-        clear_for_extraction(&cache);
+        clear_for_extraction(&cache).unwrap();
         assert!(!cache.exists(), "nothing the other artifact left survives");
     }
 
@@ -9290,6 +9643,48 @@ mod tests {
         ahead.set_modified(later + 5 * SETTLED_AFTER).unwrap();
         record_extracted_from_at(&cache, &digest, &pack, later).unwrap();
         assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
+    }
+
+    /// A pack whose metadata alone changed (a chmod, a touch, the same release
+    /// downloaded again) is hashed once, then known by its new identity: not
+    /// read in full on every launch after.
+    #[cfg(unix)]
+    #[test]
+    fn a_pack_whose_metadata_changed_is_hashed_once_then_known_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("deadbeef");
+        fs::create_dir_all(&cache).unwrap();
+        mark_extracted(&cache).unwrap();
+        let pack = temp.path().join("app.smolmachine");
+        fs::write(&pack, b"the pack").unwrap();
+        let digest = file_sha256(&pack).unwrap();
+        let hashed = std::cell::Cell::new(0);
+        let reuse = |now: std::time::SystemTime| {
+            extracted_from_at(
+                &cache,
+                &pack,
+                || {
+                    hashed.set(hashed.get() + 1);
+                    file_sha256(&pack)
+                },
+                now,
+            )
+            .unwrap()
+            .0
+        };
+        let later = || std::time::SystemTime::now() + 5 * SETTLED_AFTER;
+        record_extracted_from(&cache, &digest, &pack).unwrap();
+        assert!(reuse(later()));
+        assert_eq!(hashed.get(), 1);
+
+        fs::set_permissions(&pack, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(extracted_unchanged(&cache, &pack).unwrap(), None);
+        assert!(reuse(later()), "the same bytes are still reused");
+        assert_eq!(hashed.get(), 2);
+        assert!(reuse(later()));
+        assert!(reuse(later()));
+        assert_eq!(hashed.get(), 2, "known by its new identity, not read again");
     }
 
     #[test]
@@ -10722,7 +11117,7 @@ mod tests {
             manifest_size: 0,
             checksum: 0x5eed,
         };
-        let template = shared_pack_dir(&vms.join(PACK_TEMPLATES_DIR), footer.checksum);
+        let template = vms.join(PACK_TEMPLATES_DIR).join(bytes_sha256(b""));
         fs::create_dir_all(template.join("layers").join("l1")).unwrap();
         fs::write(template.join(EXTRACTION_MARKER), "").unwrap();
         fs::write(

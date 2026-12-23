@@ -56,6 +56,7 @@ pub async fn health(State(state): State<Arc<ApiState>>) -> Json<HealthResponse> 
             crate::portable_checkpoint::DELTA_FORMAT_VERSION,
         ],
         branch_source_floor: crate::agent::fork::BRANCH_SOURCE_FLOOR,
+        vm_slice_limits: crate::systemd_scope::vm_slice_limits(),
     })
 }
 
@@ -91,6 +92,27 @@ pub async fn readyz() -> StatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node whose VM slice lost its memory cap says so in `/health`, where a
+    /// node agent or a roll's check reads it, and not only in its journal.
+    #[tokio::test]
+    async fn health_says_whether_the_vm_slice_has_its_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::SmolvmDb::open_at(&root.path().join("machines.db")).unwrap();
+        db.init_tables().unwrap();
+        let state = Arc::new(ApiState::with_db(db));
+        crate::systemd_scope::note_vm_slice_limits(crate::systemd_scope::VmSliceLimits {
+            cpus: true,
+            memory: false,
+            retrying: true,
+        });
+        let Json(response) = health(State(state.clone())).await;
+        let wire = serde_json::to_value(response).unwrap();
+        assert_eq!(
+            wire["vm_slice_limits"],
+            serde_json::json!({"cpus": true, "memory": false, "retrying": true})
+        );
+    }
 
     #[tokio::test]
     async fn health_reports_image_archive_restore_support_without_starting_machines() {

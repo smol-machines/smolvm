@@ -692,7 +692,7 @@ pub struct RunCmd {
             // The one-shot pack runner has no way to apply these, so they are
             // refused by name rather than dropped; `machine create --from`
             // takes every one of them.
-            "block_private", "allow_private", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
+            "block_private", "allow_private", "enforce_sni", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
         help_heading = "Machine source"
     )]
     pub from: Option<PathBuf>,
@@ -777,8 +777,10 @@ pub struct RunCmd {
     #[arg(long, help_heading = "Container")]
     pub allow_system_mounts: bool,
 
-    /// Expose port from container to host (single port or one-to-one range, repeatable; append /udp for UDP)
-    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|HOST[-END]:GUEST[-END][/udp]", help_heading = "Network")]
+    /// Expose port from container to host (single port or one-to-one range, repeatable; append /udp for UDP).
+    /// Ports listen on the host's loopback; an address in front, as in
+    /// `192.168.1.10:8080:80` or `0.0.0.0:8080:80`, publishes on that host address.
+    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|[ADDRESS:]HOST[-END]:GUEST[-END][/udp]", help_heading = "Network")]
     pub port: Vec<PortMappingSpec>,
 
     /// Enable outbound network access
@@ -906,6 +908,15 @@ pub struct RunCmd {
     #[arg(long = "allow-private", value_name = "CIDR", value_parser = parse_cidr, help_heading = "Network")]
     pub allow_private: Vec<String>,
 
+    /// Also check the name a connection asks for against the --allow-host
+    /// list, not only its address: the TLS SNI (or HTTP Host header) must name
+    /// an allowed host. Without it, an allowed host's address admits every
+    /// other site served from it, such as on a shared CDN. Note that a
+    /// connection that names no host (SSH, a ClientHello with no SNI) is
+    /// refused. Requires --allow-host or --allow-host-pattern.
+    #[arg(long, help_heading = "Network")]
+    pub enforce_sni: bool,
+
     /// Let the guest reach services on the HOST's own loopback (127.0.0.1 / ::1),
     /// through its gateway or host.docker.internal. This is the default for a
     /// machine on your own computer; the flag is kept for scripts that pass it.
@@ -953,8 +964,10 @@ pub struct RunCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB the machine may use [default: half the host's
-    /// RAM, at most 8192]. Memory is elastic: the host commits only what the
-    /// guest touches, up to this cap.
+    /// RAM, at most 8192]. On macOS and Linux the host commits only what the
+    /// guest uses. On Windows a running machine that is not branchable reserves
+    /// the full amount against the commit limit (RAM plus page file), and hands
+    /// unused RAM back once idle.
     #[arg(long, value_name = "MiB", help_heading = "Resources")]
     pub mem: Option<u32>,
 
@@ -1140,14 +1153,11 @@ pub struct RunCmd {
     pub proxy_opts: crate::cli::proxy_opts::ProxyOpts,
 }
 
-/// Cache directory for baked init layers: a sibling of the per-VM cache
-/// (`<cache>/smolvm/init-layers`), derived from the same canonical root as
-/// [`smolvm::agent::vm_cache_root`] so it shares the install's cache location.
+/// Cache directory for baked init layers (`<cache>/smolvm/init-layers`).
+/// Rebuildable on demand, so it lives under the cache root, not beside the
+/// machine disks in the data dir.
 fn init_layer_cache_dir() -> PathBuf {
-    smolvm::agent::vm_cache_root()
-        .parent()
-        .map(|smolvm_root| smolvm_root.join("init-layers"))
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/smolvm-init-layers"))
+    smolvm::agent::cache_root().join("init-layers")
 }
 
 /// Max real bytes the init-layer cache may occupy before eviction; override via
@@ -1768,6 +1778,7 @@ impl RunCmd {
         params.nested_virt = params.nested_virt || self.nested_virt;
         params.rosetta = params.rosetta || self.rosetta;
         params.no_workspace = params.no_workspace || self.no_workspace;
+        params.enforce_sni = params.enforce_sni || self.enforce_sni;
         params.oci_platform = self.oci_platform.clone();
         params.guest_subnet = self.guest_subnet.clone();
         if self.guest_subnet.is_some() {
@@ -1798,6 +1809,11 @@ impl RunCmd {
             (Some(from_smolfile), None) => Some(from_smolfile),
             (None, some) => some,
         };
+        smolvm::machine_spec::check_sni_enforceable(
+            params.enforce_sni,
+            params.dns_filter_hosts.as_deref(),
+            "machine run",
+        )?;
         merge_cli_credentials(&mut params, &self.credential)?;
         // Checked now: an ephemeral machine boots before its spec is resolved.
         params.extra_ca_roots = crate::cli::host_network::join_extra_ca_roots([
@@ -2034,6 +2050,7 @@ impl RunCmd {
                         allowed_cidrs: params.allowed_cidrs.clone(),
                         dns_filter_hosts: params.dns_filter_hosts.clone(),
                         block_private: params.block_private.clone(),
+                        enforce_sni: params.enforce_sni,
                         egress_rules: params.egress_rules.clone(),
                     }),
                     secret_refs: params.secret_refs.clone(),
@@ -2199,6 +2216,7 @@ impl RunCmd {
                     allowed_cidrs: params.allowed_cidrs.clone(),
                     dns_filter_hosts: params.dns_filter_hosts.clone(),
                     block_private: params.block_private.clone(),
+                    enforce_sni: params.enforce_sni,
                     egress_rules: params.egress_rules.clone(),
                 }),
                 secret_refs: params.secret_refs.clone(),
@@ -2338,6 +2356,7 @@ impl RunCmd {
             disk_volumes: disk_volumes.clone(),
             volume_mounts: Vec::new(),
             block_private: params.block_private.clone(),
+            enforce_sni: params.enforce_sni,
         };
         // This launch also allows what the `--allow-host` names resolve to now,
         // as `machine start` does for a stored machine. A detached run's record
@@ -2424,6 +2443,7 @@ impl RunCmd {
                 seed_proxy.as_deref(),
                 seed_no_proxy.as_deref(),
                 self.trust_host_certs,
+                vm_common::print_image_download_notice,
             );
         });
         if let Some(signal) = interrupted {
@@ -2447,12 +2467,14 @@ impl RunCmd {
                         .enable_all()
                         .build()
                         .map_err(|e| Error::agent("fetch image", e.to_string()))?;
-                    let fetched =
-                        rt.block_on(smolvm::image_store::fetch_image_archive_for_platform(
+                    let fetched = rt.block_on(
+                        smolvm::image_store::fetch_image_archive_with_download_notice(
                             &reference,
                             &smolvm::registry::PullAuth::FromConfig,
                             platform,
-                        ))?;
+                            vm_common::print_image_download_notice,
+                        ),
+                    )?;
                     packed_layers_dir =
                         smolvm::data::image_source::packed_layers_dir_for_ref(&fetched.local);
                     host_fetched = Some((reference, fetched.digest));
@@ -2580,9 +2602,7 @@ impl RunCmd {
             vm_common::register_ephemeral_vm(
                 &vm_name,
                 manager.child_pid(),
-                params.cpus,
-                params.mem,
-                params.net,
+                &params,
                 image.clone(),
                 &mounts,
             );
@@ -3050,10 +3070,9 @@ mod tests {
             &[],
         ));
 
-        // Outbound enabled via launch plan (e.g. --net or --guest-subnet) with no policy:
-        // the guest can pull directly.
+        // --guest-subnet sets params.net at creation, so the guest pulls directly.
         let mut resources = smolvm::agent::VmResources {
-            network: false,
+            network: true,
             guest_subnet: Some("10.42.0.0/24".to_string()),
             ..Default::default()
         };
@@ -3066,6 +3085,18 @@ mod tests {
             None,
             None,
             &[],
+        ));
+
+        // Blocking an existing machine keeps its link, with the host fetching.
+        resources.network = false;
+        let blocked = smolvm::network::plan_launch_network_with(&resources, None, 0, false);
+        assert!(!blocked.outbound);
+        assert!(super::run_egress_needs_host_fetch(
+            "alpine",
+            blocked.outbound,
+            None,
+            None,
+            &[]
         ));
 
         // Inbound-only ports without --net leave outbound false, so host fetches.
@@ -3355,8 +3386,46 @@ mod tests {
             super::machine_copy_path("vm:/workspace/a:b"),
             Some(("vm", "/workspace/a:b"))
         );
-        for path in ["./a:b", "/tmp/a:b", "folder/file:name", "plain-file"] {
+        for path in [
+            "./a:b",
+            "/tmp/a:b",
+            "folder/file:name",
+            "plain-file",
+            ":/workspace/file",
+            "vm:",
+            ":",
+        ] {
             assert_eq!(super::machine_copy_path(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn resolve_copy_endpoints_rejects_two_remote_paths_and_empty_parts() {
+        assert_eq!(
+            super::resolve_copy_endpoints("vm1:/a", "./out").unwrap(),
+            ("vm1".into(), "/a".into(), "./out".into(), false)
+        );
+        assert_eq!(
+            super::resolve_copy_endpoints("vm:/path", "out-12:30.txt").unwrap(),
+            ("vm".into(), "/path".into(), "out-12:30.txt".into(), false)
+        );
+        assert_eq!(
+            super::resolve_copy_endpoints("./in", "vm2:/b").unwrap(),
+            ("vm2".into(), "/b".into(), "./in".into(), true)
+        );
+
+        let both_err = super::resolve_copy_endpoints("vm1:/a", "vm2:/b").unwrap_err();
+        assert!(
+            both_err.to_string().contains("two machines"),
+            "unexpected error: {both_err}"
+        );
+
+        for (src, dst) in [(":/a", "./out"), ("./in", "vm1:"), ("./a", "./b")] {
+            let err = super::resolve_copy_endpoints(src, dst).unwrap_err();
+            assert!(
+                err.to_string().contains("machine:path"),
+                "unexpected error for ({src}, {dst}): {err}"
+            );
         }
     }
 
@@ -3466,12 +3535,18 @@ mod tests {
         let mut record =
             smolvm::config::VmRecord::new("web".into(), 1, 512, Vec::new(), Vec::new(), false);
         let defaults = monitor(&["machine", "monitor", "--name", "web"]);
-        assert_eq!(defaults.health_settings(&record), (secs(5), 3, secs(5)));
+        assert_eq!(
+            defaults.health_settings(&record).unwrap(),
+            (secs(5), 3, secs(5))
+        );
 
         record.health_timeout_secs = Some(2);
         record.health_retries = Some(4);
         record.health_interval_secs = Some(10);
-        assert_eq!(defaults.health_settings(&record), (secs(2), 4, secs(10)));
+        assert_eq!(
+            defaults.health_settings(&record).unwrap(),
+            (secs(2), 4, secs(10))
+        );
 
         let flags = monitor(&[
             "machine",
@@ -3485,7 +3560,54 @@ mod tests {
             "--interval",
             "30",
         ]);
-        assert_eq!(flags.health_settings(&record), (secs(7), 1, secs(30)));
+        assert_eq!(
+            flags.health_settings(&record).unwrap(),
+            (secs(7), 1, secs(30))
+        );
+
+        // A zero interval, timeout or retry count is refused, named by the
+        // flag or the Smolfile key it came from. Timeout and retries only
+        // matter with a health command.
+        record.health_cmd = Some(vec!["true".into()]);
+        let refused = |monitor: &super::MonitorCmd, record: &smolvm::config::VmRecord| {
+            monitor
+                .health_settings(record)
+                .expect_err("a zero health setting must be refused")
+                .to_string()
+        };
+        let zero_interval = monitor(&["machine", "monitor", "--name", "web", "--interval", "0"]);
+        assert!(refused(&zero_interval, &record).contains("--interval"));
+        let zero_retries = monitor(&[
+            "machine",
+            "monitor",
+            "--name",
+            "web",
+            "--health-retries",
+            "0",
+        ]);
+        assert!(refused(&zero_retries, &record).contains("--health-retries"));
+        let zero_timeout = monitor(&[
+            "machine",
+            "monitor",
+            "--name",
+            "web",
+            "--health-timeout",
+            "0",
+        ]);
+        assert!(refused(&zero_timeout, &record).contains("--health-timeout"));
+
+        record.health_interval_secs = Some(0);
+        assert!(refused(&defaults, &record).contains("[health] interval"));
+        // A flag replaces the Smolfile's zero.
+        assert_eq!(flags.health_settings(&record).unwrap().2, secs(30));
+        record.health_interval_secs = Some(10);
+        record.health_timeout_secs = Some(0);
+        assert!(refused(&defaults, &record).contains("[health] timeout"));
+        record.health_timeout_secs = Some(2);
+        record.health_retries = Some(0);
+        assert!(refused(&defaults, &record).contains("[health] retries"));
+        record.health_cmd = None;
+        assert_eq!(defaults.health_settings(&record).unwrap().1, 0);
     }
 
     #[test]
@@ -4904,6 +5026,44 @@ mod tests {
     }
 
     #[test]
+    fn resume_accepts_a_per_launch_mediated_interceptor() {
+        let token = "a5".repeat(32);
+        let cli = TestMachineCli::parse_from([
+            "machine",
+            "resume",
+            "--name",
+            "worker",
+            "--egress-interceptor",
+            "[::1]:43123",
+            "--mediated-egress",
+            "--egress-interceptor-token",
+            &token,
+        ]);
+        let MachineCmd::Resume(cmd) = cli.command else {
+            panic!("expected resume");
+        };
+        assert!(cmd.mediated_egress);
+        let endpoint = parse_external_interceptor(
+            cmd.egress_interceptor,
+            cmd.egress_interceptor_token.as_ref(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(endpoint.addr, "[::1]:43123".parse().unwrap());
+        assert_eq!(endpoint.token, [0xa5; 32]);
+        assert!(!format!("{cmd:?}").contains(&token));
+        assert!(TestMachineCli::try_parse_from([
+            "machine",
+            "resume",
+            "--name",
+            "worker",
+            "--mediated-egress"
+        ])
+        .is_err());
+        assert!(parse_external_interceptor(Some(endpoint.addr), None).is_err());
+    }
+
+    #[test]
     fn block_io_defaults_to_unset_and_accepts_async() {
         let cli = TestMachineCli::parse_from(["machine", "create", "--name", "default"]);
         let MachineCmd::Create(cmd) = cli.command else {
@@ -5684,8 +5844,10 @@ pub struct CreateCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB the machine may use [default: half the host's
-    /// RAM, at most 8192, or the Smolfile/pack value]. Elastic: only touched
-    /// memory is committed.
+    /// RAM, at most 8192, or the Smolfile/pack value]. On macOS and Linux the
+    /// host commits only what the guest uses. On Windows a running machine that
+    /// is not branchable reserves the full amount against the commit limit (RAM
+    /// plus page file), and hands unused RAM back once idle.
     #[arg(long, value_name = "MiB")]
     pub mem: Option<u32>,
 
@@ -5725,9 +5887,8 @@ pub struct CreateCmd {
     #[arg(long = "storage-volume", value_name = "NAME")]
     pub storage_volume: Option<String>,
 
-    /// Directory of the volume daemon that serves the machine's volumes
-    /// (`-v NAME:/path`, `--storage-volume`).
-    #[arg(long = "volume-daemon", value_name = "DIR")]
+    /// Override the worker storage directory.
+    #[arg(long = "volume-daemon", value_name = "DIR", hide = true)]
     pub volume_daemon: Option<std::path::PathBuf>,
 
     /// The filesystem a volume is given when the machine's first start finds
@@ -5791,12 +5952,10 @@ pub struct CreateCmd {
     /// A container path alone (`-v /var/lib/docker`) is a directory on the
     /// machine's own disk instead of its overlay root, which nested container
     /// runtimes need; it persists across stop and start.
-    /// A name before the colon (`-v db:/data[:ro]`) is a named volume: a disk
-    /// kept in an object store by this host's volume daemon, made the first
-    /// time it is used, that outlives the machine and can be mounted on any
-    /// host that reaches the same store. One machine has it at a time. A
-    /// directory of that name here is still a directory; write `./db` to be
-    /// sure of one. Linux hosts only.
+    /// On Linux hosts with persistent storage enabled, `-v agent-data:/work`
+    /// creates or reuses a disk that outlives the machine. Stop the machine
+    /// before attaching the disk to another one. A local directory named
+    /// `agent-data` takes precedence.
     #[arg(
         short = 'v',
         long = "volume",
@@ -5811,7 +5970,7 @@ pub struct CreateCmd {
     pub allow_system_mounts: bool,
 
     /// Expose port from VM to host (single port or one-to-one range, repeatable; append /udp for UDP)
-    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|HOST[-END]:GUEST[-END][/udp]")]
+    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|[ADDRESS:]HOST[-END]:GUEST[-END][/udp]")]
     pub port: Vec<PortMappingSpec>,
 
     /// Enable outbound network access
@@ -5933,6 +6092,15 @@ pub struct CreateCmd {
     /// registry (implies --block-private). Can be used multiple times.
     #[arg(long = "allow-private", value_name = "CIDR", value_parser = parse_cidr)]
     pub allow_private: Vec<String>,
+
+    /// Also check the name a connection asks for against the --allow-host
+    /// list, not only its address: the TLS SNI (or HTTP Host header) must name
+    /// an allowed host. Without it, an allowed host's address admits every
+    /// other site served from it, such as on a shared CDN. Note that a
+    /// connection that names no host (SSH, a ClientHello with no SNI) is
+    /// refused. Requires --allow-host or --allow-host-pattern.
+    #[arg(long)]
+    pub enforce_sni: bool,
 
     /// Enable GPU acceleration (Vulkan via virtio-gpu)
     #[arg(long)]
@@ -6176,7 +6344,15 @@ impl CreateCmd {
     /// Create the machine this command describes and return its record,
     /// without reporting it. Front ends that wrap `machine create` (the `smol`
     /// CLI) call this so every option takes the one path.
-    pub fn create(mut self) -> smolvm::Result<smolvm::VmRecord> {
+    pub fn create(self) -> smolvm::Result<smolvm::VmRecord> {
+        self.create_with_disk_sizes(&std::collections::HashMap::new())
+    }
+
+    /// Apply the account's disk sizes when first provisioning named volumes.
+    pub fn create_with_disk_sizes(
+        mut self,
+        _sizes: &std::collections::HashMap<String, u64>,
+    ) -> smolvm::Result<smolvm::VmRecord> {
         let host = crate::cli::host_network::HostNetwork::resolve(
             self.use_host_proxy,
             self.trust_host_certs,
@@ -6279,6 +6455,7 @@ impl CreateCmd {
         let volume_mounts = named_volumes
             .into_iter()
             .map(|(volume, target, read_only)| {
+                let size = _sizes.get(&volume).copied();
                 let (volume, namespace_key) =
                     smolvm::mighty_volume::in_namespace(self.volume_namespace.as_deref(), &volume)?;
                 let volume = smolvm::mighty_volume::StorageVolume::new(
@@ -6288,7 +6465,7 @@ impl CreateCmd {
                             .as_deref()
                             .unwrap_or(&smolvm::mighty_volume::default_daemon_dir()),
                     ),
-                    None,
+                    size,
                 )?
                 .with_attach_flags(
                     // A key named outright is the one used.
@@ -6442,6 +6619,7 @@ impl CreateCmd {
             outbound_localhost_only,
             block_private,
             allow_private,
+            enforce_sni,
             gpu,
             nested_virt,
             gpu_vram_mib,
@@ -6552,6 +6730,7 @@ impl CreateCmd {
             cli.net = true;
         }
         cli.nested_virt |= *nested_virt;
+        cli.enforce_sni |= *enforce_sni;
         if guest_subnet.is_some() {
             cli.guest_subnet = guest_subnet.clone();
         }
@@ -7304,6 +7483,17 @@ impl ForkCmd {
                 ),
             ));
         }
+        // A pin is a pair of ports; the child's listen addresses are not
+        // set here, so an address would be dropped without a word.
+        if let Some(addressed) = ports.iter().find(|port| port.listen.is_some()) {
+            return Err(smolvm::Error::config(
+                "branch ports",
+                format!(
+                    "{} cannot be pinned: a branch pin is HOST:GUEST, without a listen address",
+                    addressed.label()
+                ),
+            ));
+        }
         let ports: Vec<(u16, u16)> = ports.into_iter().map(|port| port.to_tuple()).collect();
         // Parse per-fork secret refs (TrustedLocal — host env/absolute file);
         // they merge into the clone's secret_refs and resolve fresh per exec.
@@ -7619,10 +7809,31 @@ impl PauseCmd {
 pub struct ResumeCmd {
     #[arg(short = 'n', long, env = smolvm::data::consts::ENV_SMOLVM_MACHINE_NAME)]
     pub name: String,
+
+    /// Host loopback interceptor for this resume. Requires SMOLVM_INTERCEPTOR_TOKEN.
+    #[arg(long, value_name = "ADDR")]
+    pub egress_interceptor: Option<std::net::SocketAddr>,
+
+    /// Require a pre-dial host decision for each outbound TCP flow.
+    #[arg(long, requires = "egress_interceptor")]
+    pub mediated_egress: bool,
+
+    #[arg(
+        long,
+        env = "SMOLVM_INTERCEPTOR_TOKEN",
+        hide = true,
+        hide_env_values = true,
+        value_parser = clap::builder::StringValueParser::new().map(smolvm::secrets::Secret::new)
+    )]
+    pub egress_interceptor_token: Option<smolvm::secrets::Secret>,
 }
 
 impl ResumeCmd {
     pub fn run(self) -> smolvm::Result<()> {
+        let external_interceptor = parse_external_interceptor(
+            self.egress_interceptor,
+            self.egress_interceptor_token.as_ref(),
+        )?;
         // Resume is idempotent: a machine that is not paused but running is
         // left as it is and the call succeeds, so a retry after a resume that
         // already happened does not fail. Say which one happened, so a resume
@@ -7630,7 +7841,15 @@ impl ResumeCmd {
         let was_paused = smolvm::db::SmolvmDb::open()?
             .get_vm(&self.name)?
             .is_some_and(|record| record.paused_checkpoint.is_some());
-        smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_detached(&self.name)?;
+        smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_with(
+            &self.name,
+            smolvm::embedded::ResumeOptions {
+                detached: true,
+                external_interceptor,
+                mediated_egress: self.mediated_egress,
+                ..Default::default()
+            },
+        )?;
         if was_paused {
             println!("Machine '{}' resumed", self.name);
         } else {
@@ -8005,7 +8224,7 @@ pub struct UpdateCmd {
     pub remove_volume: Vec<String>,
 
     /// Add port mapping or one-to-one range (append /udp for UDP)
-    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|HOST[-END]:GUEST[-END][/udp]")]
+    #[arg(short = 'p', long = "port", value_parser = PortMappingSpec::parse, value_name = "PORT[-END]|[ADDRESS:]HOST[-END]:GUEST[-END][/udp]")]
     pub port: Vec<PortMappingSpec>,
 
     /// Remove port mapping or one-to-one range
@@ -8558,7 +8777,7 @@ impl UpdateCmd {
         let mut final_ports: Vec<PortMapping> = record
             .port_mappings()
             .into_iter()
-            .filter(|existing| !remove_ports.contains(existing))
+            .filter(|existing| !remove_ports.iter().any(|rm| existing.is_removed_by(rm)))
             .collect();
         for p in &add_ports {
             if !final_ports.contains(p) {
@@ -8599,6 +8818,26 @@ impl UpdateCmd {
             return Err(smolvm::Error::config(
                 "update",
                 "published UDP ports cannot change on a running machine; stop it first",
+            ));
+        }
+        // The running network takes port pairs, not listen addresses, so a
+        // port that names one is neither added nor removed while it runs: it
+        // would be published on the default address, or leave its address
+        // behind in the record for the next port given that number.
+        let addressed = |ports: &[PortMapping]| {
+            let mut addressed: Vec<PortMapping> = ports
+                .iter()
+                .filter(|p| p.listen.is_some())
+                .copied()
+                .collect();
+            addressed.sort_by_key(|p| (p.host, p.guest));
+            addressed
+        };
+        if addressed(&all) != addressed(&record.port_mappings()) {
+            return Err(smolvm::Error::config(
+                "update",
+                "a published port that names a listen address cannot be added or removed \
+                 on a running machine; stop it first",
             ));
         }
         let next: Vec<(u16, u16)> = all
@@ -8908,7 +9147,7 @@ impl UpdateCmd {
             let mut ports = r.port_mappings();
             for rm in &remove_ports {
                 let before = ports.len();
-                ports.retain(|existing| existing != rm);
+                ports.retain(|existing| !existing.is_removed_by(rm));
                 if ports.len() < before {
                     changes.push(format!("  removed port: {}", rm.label()));
                 }
@@ -9082,7 +9321,9 @@ impl UpdateCmd {
                     roots.matches("BEGIN CERTIFICATE").count()
                 ));
                 r.extra_ca_roots = Some(roots.clone());
+                r.operator_ca_roots = true;
             } else if self.remove_extra_ca_roots && r.extra_ca_roots.take().is_some() {
+                r.operator_ca_roots = false;
                 changes.push("  extra CA roots: removed".to_string());
             }
 
@@ -9506,28 +9747,34 @@ fn machine_copy_path(value: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (name, path) = value.split_once(':')?;
-    if name.contains(['/', '\\']) {
+    if name.is_empty() || path.is_empty() || name.contains(['/', '\\']) {
         return None;
     }
     Some((name, path))
+}
+
+fn resolve_copy_endpoints(src: &str, dst: &str) -> smolvm::Result<(String, String, String, bool)> {
+    match (machine_copy_path(src), machine_copy_path(dst)) {
+        (Some(_), Some((_, dst_path))) if dst_path.starts_with('/') => Err(smolvm::Error::config(
+            "cp",
+            "cannot copy directly between two machines; one of SRC or DST must be a local path",
+        )),
+        (Some((name, path)), _) => Ok((name.to_string(), path.to_string(), dst.to_string(), false)),
+        (None, Some((name, path))) => {
+            Ok((name.to_string(), path.to_string(), src.to_string(), true))
+        }
+        (None, None) => Err(smolvm::Error::config(
+            "cp",
+            "one of SRC or DST must use machine:path syntax (e.g., myvm:/workspace/file)",
+        )),
+    }
 }
 
 impl CpCmd {
     pub fn run(self) -> smolvm::Result<()> {
         // Parse src/dst to determine direction
         let (machine_name, guest_path, local_path, is_upload) =
-            if let Some((name, path)) = machine_copy_path(&self.src) {
-                // Download: machine:path -> local
-                (name.to_string(), path.to_string(), self.dst.clone(), false)
-            } else if let Some((name, path)) = machine_copy_path(&self.dst) {
-                // Upload: local -> machine:path
-                (name.to_string(), path.to_string(), self.src.clone(), true)
-            } else {
-                return Err(smolvm::Error::config(
-                    "cp",
-                    "one of SRC or DST must use machine:path syntax (e.g., myvm:/workspace/file)",
-                ));
-            };
+            resolve_copy_endpoints(&self.src, &self.dst)?;
 
         if !is_upload && (self.mode.is_some() || self.uid.is_some() || self.gid.is_some()) {
             return Err(smolvm::Error::config(
@@ -9800,18 +10047,57 @@ pub struct MonitorCmd {
 impl MonitorCmd {
     /// Health check timeout, retries and check interval: a flag wins over the
     /// machine's Smolfile `[health]` value, which wins over the default.
-    fn health_settings(&self, record: &smolvm::config::VmRecord) -> (Duration, u32, Duration) {
+    ///
+    /// A zero value is refused by where it came from. With an interval of 0
+    /// the loop never sleeps, and every pass looks like a host suspend (more
+    /// than three intervals elapsed), so it spins printing "detected suspend"
+    /// and never checks; with a timeout of 0 the agent kills the check at its
+    /// first poll, so it fails as timed out (124); with 0 retries no failure
+    /// is needed to reach the limit, so a healthy machine is stopped each pass.
+    /// Timeout and retries are checked only when a health command is set.
+    fn health_settings(
+        &self,
+        record: &smolvm::config::VmRecord,
+    ) -> smolvm::Result<(Duration, u32, Duration)> {
         let timeout = self
             .health_timeout
             .or(record.health_timeout_secs)
             .unwrap_or(5);
         let retries = self.health_retries.or(record.health_retries).unwrap_or(3);
         let interval = self.interval.or(record.health_interval_secs).unwrap_or(5);
-        (
+        let source = |flag: bool, flag_name: &str, key: &str| {
+            if flag {
+                flag_name.to_string()
+            } else {
+                format!("the machine's Smolfile [health] {key}")
+            }
+        };
+        if interval == 0 {
+            return Err(smolvm::Error::config(
+                source(self.interval.is_some(), "--interval", "interval"),
+                "the health check interval must be at least 1 second",
+            ));
+        }
+        // Timeout and retries only matter when there is a check to run.
+        let checks = self.health_cmd.is_some() || record.health_cmd.is_some();
+        if checks && timeout == 0 {
+            return Err(smolvm::Error::config(
+                source(self.health_timeout.is_some(), "--health-timeout", "timeout"),
+                "the health check timeout must be at least 1 second",
+            ));
+        }
+        if checks && retries == 0 {
+            return Err(smolvm::Error::config(
+                source(self.health_retries.is_some(), "--health-retries", "retries"),
+                "health check retries must be at least 1: it is how many failed checks in a \
+                 row trigger a restart",
+            ));
+        }
+        Ok((
             Duration::from_secs(timeout),
             retries,
             Duration::from_secs(interval),
-        )
+        ))
     }
 
     pub fn run(self) -> smolvm::Result<()> {
@@ -9861,7 +10147,7 @@ impl MonitorCmd {
             .clone()
             .map(|c| vec!["sh".into(), "-c".into(), c])
             .or_else(|| record.health_cmd.clone());
-        let (health_timeout, health_retries, interval) = self.health_settings(&record);
+        let (health_timeout, health_retries, interval) = self.health_settings(&record)?;
         let startup_grace = record
             .health_startup_grace_secs
             .map(Duration::from_secs)

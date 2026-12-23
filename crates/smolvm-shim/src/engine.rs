@@ -66,16 +66,37 @@ fn remove_sandbox_share_at(root: &Path, id: &str) -> std::io::Result<()> {
             "invalid sandbox id for share cleanup",
         ));
     }
-    // The share is a mount of its own (see `mount_share_nodev`); detach it
-    // so the tree under it can go.
-    let _ = nix::mount::umount2(
-        &root.join(id).join("podshare"),
-        nix::mount::MntFlags::MNT_DETACH,
-    );
-    match std::fs::remove_dir_all(root.join(id)) {
+    let sandbox = root.join(id);
+    let share = sandbox.join("podshare");
+    // Keep nodev and nosuid in force until the last image entry is gone.
+    // A failed sweep leaves the protective mount in place for a retry.
+    if sandbox.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && share.symlink_metadata().is_ok_and(|m| m.is_dir())
+    {
+        clear_share(&share)?;
+        match nix::mount::umount2(&share, nix::mount::MntFlags::MNT_DETACH) {
+            Ok(()) | Err(nix::errno::Errno::EINVAL) => {}
+            // Unprivileged unit tests and unmounted staging trees need no unmount.
+            Err(nix::errno::Errno::EPERM) => std::fs::remove_dir(&share)?,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    match std::fs::remove_dir_all(sandbox) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
+}
+
+fn clear_share(share: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(share)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Make the pod share a `nodev,nosuid` mount of itself. The root shim copies
@@ -84,8 +105,21 @@ fn remove_sandbox_share_at(root: &Path, id: &str) -> std::io::Result<()> {
 /// node for any uid, the VMM's included, while the guest still sees the inode.
 fn mount_share_nodev(share_dir: &Path) -> Result<(), String> {
     use nix::mount::{mount, umount2, MntFlags, MsFlags};
-    // A crashed shim may have left one behind; don't stack another on top.
-    let _ = umount2(share_dir, MntFlags::MNT_DETACH);
+    // Reuse a surviving mount without ever exposing the underlying tree.
+    let remount = || {
+        mount(
+            None::<&str>,
+            share_dir,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_NODEV | MsFlags::MS_NOSUID,
+            None::<&str>,
+        )
+    };
+    match remount() {
+        Ok(()) => return Ok(()),
+        Err(nix::errno::Errno::EINVAL) => {}
+        Err(e) => return Err(format!("secure {}: {e}", share_dir.display())),
+    }
     mount(
         Some(share_dir),
         share_dir,
@@ -94,14 +128,7 @@ fn mount_share_nodev(share_dir: &Path) -> Result<(), String> {
         None::<&str>,
     )
     .map_err(|e| format!("bind {}: {e}", share_dir.display()))?;
-    mount(
-        None::<&str>,
-        share_dir,
-        None::<&str>,
-        MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_NODEV | MsFlags::MS_NOSUID,
-        None::<&str>,
-    )
-    .map_err(|e| {
+    remount().map_err(|e| {
         let _ = umount2(share_dir, MntFlags::MNT_DETACH);
         format!("remount {} nodev,nosuid: {e}", share_dir.display())
     })
@@ -1514,18 +1541,11 @@ fn materialize_bind_mounts(
         // `mounts/` belongs to the sandbox's uid, whose VMM could otherwise
         // plant a link where `cp`, `chown` or `chmod` is about to write and
         // turn root's copy into a write anywhere on the host.
+        let pinned = pin_volume_source(Path::new(&source))
+            .map_err(|e| format!("open mount source {source}: {e}"))?;
         let staging = mounts.staging()?;
         let dst = staging.path.join("copy");
-        // `cp -aT` makes `dst` a copy of `source` (file or dir), preserving
-        // modes/owners/symlinks; reflink keeps it cheap on the same fs.
-        let status = std::process::Command::new("cp")
-            .args(["-aT", "--reflink=auto", &source])
-            .arg(&dst)
-            .status()
-            .map_err(|e| format!("spawn cp for mount {source}: {e}"))?;
-        if !status.success() {
-            return Err(format!("copy mount {source}: cp exited {status}"));
-        }
+        copy_pinned_volume(&pinned, &dst).map_err(|e| format!("copy mount {source}: {e}"))?;
 
         // A VMM that dropped to the sandbox's uid reads the copy as that uid,
         // so hand the copy to it. Secrets and ConfigMaps are often root-only
@@ -1541,13 +1561,15 @@ fn materialize_bind_mounts(
             if !status.success() {
                 return Err(format!("chown mount {source}: exited {status}"));
             }
-            let status = std::process::Command::new("chmod")
-                .args(["-R", "u+rX"])
-                .arg(&dst)
-                .status()
-                .map_err(|e| format!("spawn chmod for mount {source}: {e}"))?;
-            if !status.success() {
-                return Err(format!("chmod mount {source}: exited {status}"));
+            if !pinned.metadata().map_err(|e| e.to_string())?.is_symlink() {
+                let status = std::process::Command::new("chmod")
+                    .args(["-R", "u+rX"])
+                    .arg(&dst)
+                    .status()
+                    .map_err(|e| format!("spawn chmod for mount {source}: {e}"))?;
+                if !status.success() {
+                    return Err(format!("chmod mount {source}: exited {status}"));
+                }
             }
         }
         mounts.install(&staging, &n.to_string())?;
@@ -1555,7 +1577,7 @@ fn materialize_bind_mounts(
         // The copy flattens whatever the host had mounted below the source,
         // so tell the guest where those mounts were: a read-only volume that
         // is not recursive leaves a writable mount below it writable.
-        let submounts = std::fs::canonicalize(&source)
+        let submounts = std::fs::read_link(proc_file(&pinned))
             .ok()
             .zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
             .map(|(real, mountinfo)| submounts_below(&mountinfo, &real))
@@ -1579,6 +1601,7 @@ fn materialize_bind_mounts(
 /// a link, and its owner and mode are set through that descriptor: the
 /// sandbox's VMM can write `<id>/` and could swap a name there for a link.
 struct MountsDir {
+    share: std::os::fd::OwnedFd,
     fd: std::os::fd::OwnedFd,
 }
 
@@ -1613,10 +1636,10 @@ impl MountsDir {
         if unsafe { nix::libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
             return Err(format!("chmod mounts: {}", std::io::Error::last_os_error()));
         }
-        Ok(Self { fd })
+        Ok(Self { fd, share })
     }
 
-    /// A new staging directory in `mounts/`, root's and mode 0700, so nobody
+    /// A new staging directory in the host-owned share, root's and mode 0700, so nobody
     /// else can enter it while root fills it.
     fn staging(&self) -> Result<Staging, String> {
         use std::os::fd::AsRawFd;
@@ -1628,10 +1651,10 @@ impl MountsDir {
         );
         let c_name = std::ffi::CString::new(name.clone()).map_err(|e| e.to_string())?;
         // SAFETY: a live directory descriptor and a NUL-terminated name.
-        if unsafe { nix::libc::mkdirat(self.fd.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
+        if unsafe { nix::libc::mkdirat(self.share.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
             return Err(format!("mkdir {name}: {}", std::io::Error::last_os_error()));
         }
-        let fd = open_dir_at(&self.fd, &c_name).map_err(|e| format!("open {name}: {e}"))?;
+        let fd = open_dir_at(&self.share, &c_name).map_err(|e| format!("open {name}: {e}"))?;
         // whatever is at the name now, only root may enter it
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::File::from(fd.try_clone().map_err(|e| e.to_string())?)
@@ -1682,7 +1705,7 @@ impl MountsDir {
         // SAFETY: a live directory descriptor and a NUL-terminated name.
         unsafe {
             nix::libc::unlinkat(
-                self.fd.as_raw_fd(),
+                self.share.as_raw_fd(),
                 staging.name.as_ptr(),
                 nix::libc::AT_REMOVEDIR,
             )
@@ -1692,6 +1715,72 @@ impl MountsDir {
             None => Ok(()),
         }
     }
+}
+
+/// Pin a CRI source before invoking a helper. Never reopen a mutable parent
+/// by name. Keep symlinks inside a projected Secret or ConfigMap as links.
+fn pin_volume_source(source: &Path) -> std::io::Result<std::fs::File> {
+    use nix::fcntl::{openat, OFlag};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::path::Component;
+    // Kubelet may name /run through the distribution's /var/run alias.
+    // Normalize only that known system alias, never an arbitrary pod path.
+    let alias = source
+        .strip_prefix("/var/run")
+        .ok()
+        .filter(|rest| !rest.as_os_str().is_empty())
+        .filter(|_| {
+            std::fs::read_link("/var/run")
+                .is_ok_and(|link| link == Path::new("/run") || link == Path::new("../run"))
+        })
+        .map(|rest| Path::new("/run").join(rest));
+    let source = alias.as_deref().unwrap_or(source);
+    let mut current = std::fs::File::open("/")?;
+    let mut parts = source.components();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        let fd = openat(
+            current.as_raw_fd(),
+            Path::new(name),
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?;
+        // SAFETY: openat returned a fresh, owned descriptor.
+        current = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(current)
+}
+
+fn proc_file(file: &std::fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        file.as_raw_fd()
+    ))
+}
+
+fn copy_pinned_volume(source: &std::fs::File, dst: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if source.metadata()?.is_symlink() {
+        let target = nix::fcntl::readlinkat(source.as_raw_fd(), "")?;
+        return std::os::unix::fs::symlink(target, dst);
+    }
+    // -H follows only the command line descriptor, never links within the tree.
+    let status = std::process::Command::new("cp")
+        .args(["-aTH", "--reflink=auto", "--"])
+        .arg(proc_file(source))
+        .arg(dst)
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!("cp exited {status}")));
+    }
+    Ok(())
 }
 
 /// Open directory `name` in `dir` without following a link.
@@ -2121,10 +2210,21 @@ mod tests {
             nix::sys::stat::makedev(1, 3),
         )
         .unwrap();
+        mount_share_nodev(&share).unwrap();
         let error = std::fs::File::open(&node).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(nix::errno::Errno::EACCES as i32));
         std::fs::write(share.join("file"), b"served").unwrap();
         assert_eq!(std::fs::read(share.join("file")).unwrap(), b"served");
+        clear_share(&share).unwrap();
+        assert!(!node.exists());
+        assert!(std::fs::read_dir(&share).unwrap().next().is_none());
+        assert!(nix::sys::statvfs::statvfs(&share)
+            .unwrap()
+            .flags()
+            .contains(
+                nix::sys::statvfs::FsFlags::ST_NODEV | nix::sys::statvfs::FsFlags::ST_NOSUID
+            ));
+        std::fs::write(share.join("last"), b"pending").unwrap();
         remove_sandbox_share_at(root.path(), "sandbox").unwrap();
         assert!(!root.path().join("sandbox").exists());
     }
@@ -2186,6 +2286,37 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["0"], "no staging directory left behind");
+    }
+
+    #[test]
+    fn volume_source_stays_pinned_and_projected_links_survive() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("value"), b"original").unwrap();
+        std::os::unix::fs::symlink("value", source.join("key")).unwrap();
+        let pinned = pin_volume_source(&source).unwrap();
+        let file = pin_volume_source(&source.join("value")).unwrap();
+        let link = pin_volume_source(&source.join("key")).unwrap();
+        std::fs::rename(&source, root.path().join("old")).unwrap();
+        std::os::unix::fs::symlink("old", &source).unwrap();
+        assert!(pin_volume_source(&source.join("value")).is_err());
+        let tree = root.path().join("tree");
+        copy_pinned_volume(&pinned, &tree).unwrap();
+        assert_eq!(
+            std::fs::read_link(tree.join("key")).unwrap(),
+            Path::new("value")
+        );
+        copy_pinned_volume(&file, &root.path().join("file")).unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("file")).unwrap(),
+            b"original"
+        );
+        copy_pinned_volume(&link, &root.path().join("link")).unwrap();
+        assert_eq!(
+            std::fs::read_link(root.path().join("link")).unwrap(),
+            Path::new("value")
+        );
     }
 
     #[test]

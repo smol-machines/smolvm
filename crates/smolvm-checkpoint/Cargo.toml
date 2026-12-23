@@ -1,6 +1,6 @@
 [package]
 name = "smolvm-checkpoint"
-version = "1.37.2"
+version = "1.40.12"
 edition = "2021"
 description = "Incremental checkpoint storage and portable export for SmolVM"
 license = "Apache-2.0"
@@ -18,6 +18,9 @@ tempfile = "3"
 tracing = "0.1"
 libc = "0.2"
 tar = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 sha2 = "0.10"

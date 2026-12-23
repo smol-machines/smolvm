@@ -145,6 +145,9 @@ pub struct VirtioPollConfig {
     /// Every upstream resolver, in the order to try them (see
     /// [`crate::GuestNetworkConfig::upstream_resolvers`]).
     pub upstream_resolvers: [Option<IpAddr>; crate::MAX_UPSTREAM_RESOLVERS],
+    /// Reads the host's resolvers afresh (see
+    /// [`crate::GuestNetworkConfig::upstream_lookup`]).
+    pub upstream_lookup: Option<crate::ResolverLookup>,
     /// Dedicated loopback service reachable only at the guest-visible gateway.
     pub host_service: Option<crate::GatewayHostService>,
     /// Host interceptor and the outbound streams routed through it.
@@ -384,6 +387,7 @@ fn run_network_stack(
             relay_wake.clone(),
             Arc::new(move || shutdown_queues.is_shutting_down()),
             crate::upstream_list(config.upstream_dns, &config.upstream_resolvers),
+            config.upstream_lookup,
         )
     };
     let mut dns_gateway = DnsGateway::new();
@@ -1637,8 +1641,8 @@ fn classify_guest_frame(
         Err(_) => return FrameAction::Passthrough,
     };
 
-    // Fabric member: any IPv4 destination inside the fabric pool but outside
-    // this VM's own /30 is another member's address — forward the whole IP
+    // Fabric member: only the leased addresses identify members. Both ends
+    // must match the addresses used by peer policy. Forward the whole IP
     // packet regardless of transport protocol (this is routing, so ICMP and
     // encapsulations like VXLAN work the same as TCP/UDP).
     if let Some(own_index) = fabric_own_index {
@@ -1646,6 +1650,12 @@ fn classify_guest_frame(
             if let Ok(ipv4) = Ipv4Packet::new_checked(ethernet.payload()) {
                 if let Some(index) = crate::fabric::fabric_index(ipv4.dst_addr()) {
                     if index != own_index && index != 0 {
+                        let [a, b] = crate::fabric::FABRIC_OCTETS;
+                        if ipv4.src_addr().octets() != [a, b, own_index, 2]
+                            || ipv4.dst_addr().octets() != [a, b, index, 2]
+                        {
+                            return FrameAction::Drop;
+                        }
                         return FrameAction::Fabric { index };
                     }
                 }
@@ -1800,6 +1810,7 @@ mod tests {
             prefix_len6: 64,
             upstream_dns: Ipv4Addr::new(1, 1, 1, 1),
             upstream_resolvers: [None; crate::MAX_UPSTREAM_RESOLVERS],
+            upstream_lookup: None,
             host_service: None,
             intercept: None,
             mtu: 1500,
@@ -1916,12 +1927,24 @@ mod tests {
     }
 
     #[test]
-    fn fabric_member_forwards_other_subnets_but_not_its_own() {
+    fn network_contract_fabric_routes_only_member_addresses() {
         let gw = IpAddr::V4(Ipv4Addr::new(100, 96, 3, 1));
-        // Another member's guest: forwarded to its subnet regardless of port.
+        let mut frame = tcp_syn_frame([100, 96, 5, 2], 443);
         assert_eq!(
-            classify_guest_frame(&tcp_syn_frame([100, 96, 5, 2], 443), &[gw], Some(3)),
+            classify_guest_frame(&frame, &[gw], Some(3)),
+            FrameAction::Drop
+        );
+        frame[26..30].copy_from_slice(&[100, 96, 3, 2]);
+        assert_eq!(
+            classify_guest_frame(&frame, &[gw], Some(3)),
             FrameAction::Fabric { index: 5 }
+        );
+        // Another member's gateway is not a leased peer address.
+        let mut gateway = tcp_syn_frame([100, 96, 5, 1], 443);
+        gateway[26..30].copy_from_slice(&[100, 96, 3, 2]);
+        assert_eq!(
+            classify_guest_frame(&gateway, &[gw], Some(3)),
+            FrameAction::Drop
         );
         // Own subnet stays local (the gateway relay path).
         assert!(matches!(

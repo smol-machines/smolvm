@@ -154,11 +154,44 @@ impl InteractiveInputSender {
     /// Queue one input event, waiting while the channel is full.
     pub async fn send(&self, input: InteractiveInput) -> std::result::Result<(), InputClosed> {
         self.tx.send(input).await.map_err(|_| InputClosed)?;
-        // A full wake buffer already holds a pending wake-up, so a failed
-        // write loses nothing.
+        self.wake_the_loop();
+        Ok(())
+    }
+
+    /// [`Self::send`] for callers on plain threads, as the embedded runtime
+    /// is: parks the calling thread while the channel is full, which is how
+    /// the session's backpressure reaches whoever produces its input. Must
+    /// not be called from inside an async runtime worker.
+    pub fn blocking_send(&self, input: InteractiveInput) -> std::result::Result<(), InputClosed> {
+        self.tx.blocking_send(input).map_err(|_| InputClosed)?;
+        self.wake_the_loop();
+        Ok(())
+    }
+
+    /// Queue one input event if the channel has room, without waiting. A
+    /// full channel hands the event back as `Ok(Some(input))`, so a caller
+    /// that waits for room can stop waiting when it has reason to, which a
+    /// thread parked in [`Self::blocking_send`] cannot.
+    pub fn try_send(
+        &self,
+        input: InteractiveInput,
+    ) -> std::result::Result<Option<InteractiveInput>, InputClosed> {
+        use tokio::sync::mpsc::error::TrySendError;
+        match self.tx.try_send(input) {
+            Ok(()) => {
+                self.wake_the_loop();
+                Ok(None)
+            }
+            Err(TrySendError::Full(input)) => Ok(Some(input)),
+            Err(TrySendError::Closed(_)) => Err(InputClosed),
+        }
+    }
+
+    // A full wake buffer already holds a pending wake-up, so a failed write
+    // loses nothing.
+    fn wake_the_loop(&self) {
         #[cfg(unix)]
         let _ = (&*self.wake).write(&[0]);
-        Ok(())
     }
 }
 
@@ -199,6 +232,11 @@ impl InteractiveInputReceiver {
         {
             true
         }
+    }
+
+    /// Whether every sender is gone, so no further input can arrive.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.rx.is_closed()
     }
 
     pub(crate) fn try_recv(
@@ -2125,13 +2163,17 @@ impl AgentClient {
     /// guest's disk. Prefer this wherever the merged tree can be large: staging
     /// the tar guest-side needs room for a second full copy of everything being
     /// flattened, which is what exhausts an export helper's disk on a big image.
-    pub fn flatten_layers_to_path<F: FnMut(u64)>(
+    ///
+    /// Returns the archive's size and its SHA-256 (`sha256:<hex>`), hashed from
+    /// the chunks as they are written, so the caller need not read the file
+    /// back to name it.
+    pub fn flatten_layers_to_path(
         &mut self,
         lowerdirs: &[String],
         local_path: &std::path::Path,
         cap: u64,
-        on_progress: F,
-    ) -> Result<u64> {
+    ) -> Result<(u64, String)> {
+        use sha2::Digest;
         // The agent sends nothing while it mounts the overlay and spawns tar, so
         // the same widened window the staged form needs applies here too.
         let _timeout_guard = self.set_extended_read_timeout(flatten_timeout())?;
@@ -2139,7 +2181,14 @@ impl AgentClient {
             lowerdirs: lowerdirs.to_vec(),
             output: None,
         })?;
-        self.receive_stream_to_path(local_path, cap, on_progress, "flatten layers")
+        let mut hasher = sha2::Sha256::new();
+        let total = self.receive_stream_chunks_to_path(
+            local_path,
+            cap,
+            |chunk| hasher.update(chunk),
+            "flatten layers",
+        )?;
+        Ok((total, format!("sha256:{}", hex::encode(hasher.finalize()))))
     }
 
     /// Get storage status.
@@ -3275,7 +3324,7 @@ impl AgentClient {
             &mut self.stream,
             &data,
             input.wake_fd(),
-            || input.rx.is_closed(),
+            || input.is_closed(),
             MAX_FRAME_SIZE as usize,
         )?
         else {
@@ -3300,7 +3349,7 @@ impl AgentClient {
             // Dropping every sender means the remote peer disconnected, even
             // if stdin is queued. Waiting to dequeue Disconnected can hang
             // forever when the guest command is not reading its input.
-            if input.rx.is_closed() {
+            if input.is_closed() {
                 return Ok(DISCONNECT_EXIT_CODE);
             }
             if let Some(e) = writer.take_error() {
@@ -3329,7 +3378,7 @@ impl AgentClient {
 
             // The sender may have closed while poll was asleep. Cancellation
             // must also take precedence over reading another output frame.
-            if input.rx.is_closed() {
+            if input.is_closed() {
                 return Ok(DISCONNECT_EXIT_CODE);
             }
 
@@ -3978,6 +4027,27 @@ impl AgentClient {
         mut on_progress: F,
         operation: &str,
     ) -> Result<u64> {
+        let mut total = 0u64;
+        self.receive_stream_chunks_to_path(
+            local_path,
+            cap,
+            |chunk| {
+                total += chunk.len() as u64;
+                on_progress(total);
+            },
+            operation,
+        )
+    }
+
+    /// [`receive_stream_to_path`](Self::receive_stream_to_path), handing each
+    /// chunk to `on_chunk` once it is written.
+    fn receive_stream_chunks_to_path(
+        &mut self,
+        local_path: &std::path::Path,
+        cap: u64,
+        mut on_chunk: impl FnMut(&[u8]),
+        operation: &str,
+    ) -> Result<u64> {
         use std::io::Write;
 
         // An existing destination (including a symlink) must keep its previous
@@ -4032,7 +4102,7 @@ impl AgentClient {
                             file.write_all(&data)
                                 .map_err(|e| Error::agent("write local file", e.to_string()))?;
                             total = next_total;
-                            on_progress(total);
+                            on_chunk(&data);
                         }
                         if done {
                             file.flush()
@@ -4605,10 +4675,37 @@ where
 /// carries a large dependency tree (e.g. a ~5 GiB torch + CUDA-wheels env)
 /// without lowering the default DoS bound for everyone else.
 pub fn file_transfer_max_total() -> u64 {
-    std::env::var("SMOLVM_FILE_TRANSFER_MAX_BYTES")
-        .ok()
-        .and_then(|s| crate::util::parse_size_bytes(s.trim()).ok())
-        .unwrap_or(FILE_TRANSFER_MAX_TOTAL)
+    transfer_cap_override().unwrap_or(FILE_TRANSFER_MAX_TOTAL)
+}
+
+/// The cap `SMOLVM_FILE_TRANSFER_MAX_BYTES` names, when it names one.
+///
+/// A value that is set but is not a usable size (a typo, a size too large for
+/// 64 bits) leaves the default cap in force, and that must not pass in
+/// silence: the operator asked for a larger transfer and would otherwise meet
+/// the default's refusal with nothing saying their setting was dropped. The
+/// warning is logged once per process, since every transfer asks.
+fn transfer_cap_override() -> Option<u64> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let raw = std::env::var("SMOLVM_FILE_TRANSFER_MAX_BYTES").ok()?;
+    match parse_transfer_cap(&raw) {
+        Ok(bytes) => Some(bytes),
+        Err(reason) => {
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    value = %raw,
+                    %reason,
+                    "SMOLVM_FILE_TRANSFER_MAX_BYTES is not a usable size; the default transfer caps apply"
+                );
+            });
+            None
+        }
+    }
+}
+
+/// `SMOLVM_FILE_TRANSFER_MAX_BYTES` as a byte count, or why it is not one.
+fn parse_transfer_cap(raw: &str) -> std::result::Result<u64, String> {
+    crate::util::parse_size_bytes(raw.trim())
 }
 
 /// Default ceiling for pack-export reads (64 GiB).
@@ -4624,10 +4721,7 @@ const PACK_EXPORT_MAX_TOTAL: u64 = 64 << 30;
 /// its own payload — is the wrong ceiling here. Every pack read shares this one
 /// so the routes of a single export cannot disagree.
 pub fn pack_export_max_total() -> u64 {
-    std::env::var("SMOLVM_FILE_TRANSFER_MAX_BYTES")
-        .ok()
-        .and_then(|s| crate::util::parse_size_bytes(s.trim()).ok())
-        .unwrap_or(PACK_EXPORT_MAX_TOTAL)
+    transfer_cap_override().unwrap_or(PACK_EXPORT_MAX_TOTAL)
 }
 
 fn consume_streamed_read_with_progress<F, P>(next_response: F, on_progress: P) -> Result<Vec<u8>>
@@ -4952,6 +5046,24 @@ mod read_cap_tests {
     #[test]
     fn pack_export_cap_is_never_below_the_transfer_cap() {
         assert!(pack_export_max_total() >= file_transfer_max_total());
+    }
+
+    #[test]
+    fn a_transfer_cap_that_is_not_a_size_is_refused_with_a_reason() {
+        assert_eq!(parse_transfer_cap(" 256GiB\n"), Ok(256u64 << 30));
+        // The last two are sizes too large for 64 bits, which once became the
+        // maximum and so read as "no cap".
+        for raw in [
+            "lots",
+            "10X",
+            "0",
+            "",
+            "99999999999999T",
+            "18446744073709551616",
+        ] {
+            let reason = parse_transfer_cap(raw).expect_err(raw);
+            assert!(!reason.is_empty(), "{raw:?} must say why it is not a size");
+        }
     }
 
     #[test]
@@ -6591,12 +6703,49 @@ mod flatten_version_tests {
                 &["/storage/layers".into()],
                 &output.path().join("out.tar"),
                 1024,
-                |_| {},
             )
             .unwrap_err();
         server.join().unwrap();
         assert!(!output.path().join("out.tar").exists());
         error.to_string()
+    }
+
+    #[test]
+    fn a_flattened_archive_is_hashed_as_it_arrives() {
+        use sha2::Digest;
+        let (client_stream, mut server_stream) = UdsStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut header = [0u8; 4];
+            server_stream.read_exact(&mut header).unwrap();
+            let mut request = vec![0u8; u32::from_be_bytes(header) as usize];
+            server_stream.read_exact(&mut request).unwrap();
+            let envelope: Envelope<AgentRequest> = serde_json::from_slice(&request).unwrap();
+            assert!(matches!(
+                envelope.body,
+                AgentRequest::FlattenLayers { output: None, .. }
+            ));
+            for (data, done) in [
+                (b"first part ".to_vec(), false),
+                (b"and the rest".to_vec(), true),
+            ] {
+                server_stream
+                    .write_all(&encode_message(&AgentResponse::DataChunk { data, done }).unwrap())
+                    .unwrap();
+            }
+        });
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("out.tar");
+        let (total, digest) = AgentClient::from_stream(client_stream)
+            .flatten_layers_to_path(&["/storage/layers".into()], &path, 1024)
+            .unwrap();
+        server.join().unwrap();
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(written, b"first part and the rest");
+        assert_eq!(total, written.len() as u64);
+        assert_eq!(
+            digest,
+            format!("sha256:{}", hex::encode(sha2::Sha256::digest(&written)))
+        );
     }
 
     #[test]

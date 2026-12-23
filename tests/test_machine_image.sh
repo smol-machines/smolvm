@@ -19,6 +19,79 @@ echo "  Image-Backed Machine Tests"
 echo "=========================================="
 echo ""
 
+test_image_download_hint() (
+    local work hint='Downloading the image for this machine. This start can take longer than usual.'
+    work=$(mktemp -d /tmp/smolvm-image-hint.XXXXXX) || return 1
+    export SMOLVM_DATA_DIR="$work/data" SMOLVM_IMAGE_SEEDS=1
+    trap '
+        for name in cold cached; do
+            "$SMOLVM" machine delete --name "$name" -f >/dev/null 2>&1 || true
+        done
+        rm -rf "$work"
+    ' EXIT
+
+    # A fresh state directory makes the first pull cold, regardless of prior tests.
+    local image=alpine:latest
+    "$SMOLVM" machine create --name cold --image "$image" "$@" || return 1
+    # run_with_timeout combines output; save stderr before it does.
+    run_with_timeout 120 bash -c 'exec "$@" 2>&3' _ \
+        "$SMOLVM" machine start --name cold --no-workload \
+        3>"$work/cold.err" >"$work/cold.out" || {
+        cat "$work/cold.out" "$work/cold.err"
+        return 1
+    }
+    [[ $(grep -Fxc "$hint" "$work/cold.err") == 1 ]] || {
+        echo 'Expected one download hint on stderr during the cold start'
+        cat "$work/cold.err"
+        return 1
+    }
+    if grep -Fq "$hint" "$work/cold.out"; then return 1; fi
+    "$SMOLVM" machine stop --name cold || return 1
+
+    # A different VM can reuse the shared image; the original VM keeps its disk.
+    "$SMOLVM" machine create --name cached --image "$image" "$@" || return 1
+    local name output
+    for name in cached cold; do
+        output=$(run_with_timeout 120 "$SMOLVM" machine start --name "$name" --no-workload 2>&1) || {
+            echo "$output"; return 1
+        }
+        if [[ $output == *"$hint"* ]]; then
+            echo "Unexpected download hint on $name: $output"
+            return 1
+        fi
+    done
+)
+
+test_image_download_hint_on_run() (
+    local work hint='Downloading the image for this machine. This start can take longer than usual.'
+    work=$(mktemp -d /tmp/smolvm-image-hint.XXXXXX) || return 1
+    trap 'rm -rf "$work"' EXIT
+
+    # Seeds on: the first run builds the image's seed. Seeds off and no network:
+    # the host fetches the image. Either way the second run reuses it.
+    local seeds run
+    for seeds in 1 0; do
+        export SMOLVM_DATA_DIR="$work/data$seeds" SMOLVM_IMAGE_SEEDS=$seeds
+        for run in cold warm; do
+            run_with_timeout 120 bash -c 'exec "$@" 2>&3' _ \
+                "$SMOLVM" machine run --image alpine:latest -- true \
+                3>"$work/$run.err" >"$work/$run.out" || {
+                cat "$work/$run.out" "$work/$run.err"
+                return 1
+            }
+        done
+        [[ $(grep -Fxc "$hint" "$work/cold.err") == 1 ]] || {
+            echo "Expected one download hint on stderr during the cold run (seeds $seeds)"
+            cat "$work/cold.err"
+            return 1
+        }
+        if cat "$work/cold.out" "$work/warm.out" "$work/warm.err" | grep -Fq "$hint"; then
+            echo "Unexpected download hint on stdout or on the warm run (seeds $seeds)"
+            return 1
+        fi
+    done
+)
+
 test_create_with_image() {
     local vm_name="create-image-test-$$"
 
@@ -467,9 +540,9 @@ test_exec_does_not_write_disks() (
     # Compare the same set of devices in both samples. Missing, malformed,
     # duplicated or decreasing counters cannot establish that a disk was idle.
     max_disk_delta() {
-        awk -v before="$1" -v after="$2" 'BEGIN {
-            n = split(before, rows, "\n")
-            m = split(after, later, "\n")
+        BEFORE="$1" AFTER="$2" awk 'BEGIN {
+            n = split(ENVIRON["BEFORE"], rows, "\n")
+            m = split(ENVIRON["AFTER"], later, "\n")
             if (!n || n != m) exit 1
             for (i = 1; i <= n; i++) {
                 if (rows[i] !~ /^vd[a-z]+=[0-9]+$/) exit 1
@@ -513,6 +586,9 @@ test_exec_does_not_write_disks() (
     (( delta < 120 )) || { echo "Execs wrote $delta sectors on one disk: '$a' -> '$b'"; return 1; }
 )
 
+run_test "Guest image download hint only on cold start" test_image_download_hint --net || true
+run_test "Host image download hint only on cold start" test_image_download_hint || true
+run_test "Image download hint only on cold run" test_image_download_hint_on_run || true
 run_test "Create with --image" test_create_with_image || true
 run_test "Mirrored pull keeps original image reference" test_mirrored_image_is_cached_under_original_reference || true
 run_test "cp: reads and writes the container filesystem exec uses" test_cp_matches_exec_on_image_machine || true

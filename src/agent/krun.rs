@@ -180,6 +180,11 @@ pub struct KrunFunctions {
 }
 
 impl KrunFunctions {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn library_dir(&self) -> &Path {
+        &self._lib_dir
+    }
+
     /// Load libkrun from the given library directory.
     ///
     /// libkrunfw is preloaded with `RTLD_GLOBAL` because libkrun may resolve it

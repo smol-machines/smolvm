@@ -659,6 +659,7 @@ mod tests {
                 read_only: false,
                 share: Some(0),
                 subpath: None,
+                isolated_file: false,
                 mode: String::new(),
                 options: vec![],
                 copy_up: false,

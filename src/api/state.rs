@@ -670,6 +670,7 @@ impl ApiState {
                 allowed_cidrs: record.allowed_cidrs.clone(),
                 egress_rules: record.egress_rules.clone(),
                 allowed_hosts: record.dns_filter_hosts.clone(),
+                enforce_sni: record.enforce_sni,
                 credentials: record.credential_policy.clone(),
                 network_backend: record.network_backend,
                 guest_subnet: record.guest_subnet.clone(),
@@ -820,6 +821,31 @@ impl ApiState {
     /// transaction with the oldest one: those that wait for the same forkpoint
     /// and leave the source the same way.
     /// Returns an empty batch when nothing is queued.
+    /// Whether every request the next batch for `source` was announced with
+    /// is queued: true when the batch's requests (those [`take_branch_batch`]
+    /// would take) number at least the largest `siblings` any of them names,
+    /// capped at [`MAX_ANNOUNCED_SIBLINGS`], and when none names one.
+    ///
+    /// [`take_branch_batch`]: Self::take_branch_batch
+    pub(crate) fn branch_batch_gathered(&self, source: &str) -> bool {
+        let queues = self.branch_queues.lock();
+        let Some(first) = queues.get(source).and_then(|queue| queue.first()) else {
+            return true;
+        };
+        let key = |req: &crate::api::types::ForkRequest| {
+            (req.wait_ready, req.ready_timeout_secs, req.freeze_source)
+        };
+        let first_key = key(&first.req);
+        let batch = queues[source]
+            .iter()
+            .filter(|queued| key(&queued.req) == first_key);
+        let (mut queued, mut announced) = (0usize, 0u32);
+        for request in batch {
+            queued += 1;
+            announced = announced.max(request.req.siblings.unwrap_or(0));
+        }
+        queued >= announced.min(MAX_ANNOUNCED_SIBLINGS) as usize
+    }
     pub(crate) fn take_branch_batch(&self, source: &str) -> Vec<QueuedBranch> {
         let mut queues = self.branch_queues.lock();
         let Some(queue) = queues.get_mut(source) else {
@@ -1515,6 +1541,9 @@ pub fn build_launch_features(
 }
 
 /// A branch request waiting for its source, and where to send its answer.
+/// The most requests a batch waits to gather, whatever its requests announce.
+pub(crate) const MAX_ANNOUNCED_SIBLINGS: u32 = 64;
+
 pub(crate) struct QueuedBranch {
     pub(crate) req: crate::api::types::ForkRequest,
     pub(crate) reply: tokio::sync::oneshot::Sender<Result<MachineInfo, ApiError>>,
@@ -1569,6 +1598,13 @@ pub async fn ensure_machine_running(
                 );
             }
             return Ok(false);
+        }
+        // A frozen fork base is up but paused for good: "retry" would never help.
+        if crate::agent::state_probe::is_frozen_fork_base(&record.name, &record) {
+            return Err(crate::Error::agent_conflict(
+                "start machine",
+                "machine is a frozen fork base and cannot run commands",
+            ));
         }
         // Up but not answering (busy, or still restoring): fail this request
         // rather than stop the VM and boot it fresh.
@@ -1938,6 +1974,7 @@ pub fn resource_spec_to_vm_resources(spec: &ResourceSpec, network: bool) -> VmRe
         disk_volumes: spec.disk_volumes.clone(),
         volume_mounts: Vec::new(),
         block_private: None,
+        enforce_sni: spec.enforce_sni,
         allowed_cidrs: spec.allowed_cidrs.clone(),
         egress_rules: spec.egress_rules.clone(),
         // Custom DNS is a local-CLI feature for now; the cloud ResourceSpec
@@ -1981,6 +2018,7 @@ pub fn vm_resources_to_spec(res: VmResources) -> ResourceSpec {
         // VmResources has no hostname allow-list; callers that need it graft it
         // back from the source record (see the MachineEntry reload path).
         allowed_hosts: None,
+        enforce_sni: res.enforce_sni,
         credentials: None,
         network_backend: res.network_backend,
         guest_subnet: res.guest_subnet,
@@ -2225,6 +2263,48 @@ mod tests {
         assert_eq!(names(state.take_branch_batch("other")), ["d"]);
     }
 
+    /// A batch announced as so many requests is gathered once that many of
+    /// its own kind are queued; a request that announces nothing never waits.
+    #[test]
+    fn an_announced_batch_is_gathered_once_all_of_it_is_queued() {
+        let (_dir, state) = temp_api_state();
+        let mut replies = Vec::new();
+        let mut queue = |name: &str, freeze_source: bool, siblings: Option<u32>| {
+            let mut body = serde_json::json!({ "name": name, "freezeSource": freeze_source });
+            if let Some(siblings) = siblings {
+                body["siblings"] = siblings.into();
+            }
+            let req: crate::api::types::ForkRequest = serde_json::from_value(body).unwrap();
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            replies.push(receiver);
+            state.queue_branch("src", QueuedBranch { req, reply });
+        };
+        // Nothing queued, and a lone request that announces nothing: no wait.
+        assert!(state.branch_batch_gathered("src"));
+        queue("lone", false, None);
+        assert!(state.branch_batch_gathered("src"));
+        assert_eq!(state.take_branch_batch("src").len(), 1);
+        // Three announced: not gathered at one or two, gathered at three.
+        queue("a", false, Some(3));
+        assert!(!state.branch_batch_gathered("src"));
+        queue("b", false, Some(3));
+        // A request of another kind is not of this batch and does not count.
+        queue("other", true, Some(3));
+        assert!(!state.branch_batch_gathered("src"));
+        queue("c", false, Some(3));
+        assert!(state.branch_batch_gathered("src"));
+        assert_eq!(state.take_branch_batch("src").len(), 3);
+        // What is left is the request of the other kind, which announced three.
+        assert!(!state.branch_batch_gathered("src"));
+        // More announced than a batch may wait for: the cap is what is waited for.
+        for i in 0..MAX_ANNOUNCED_SIBLINGS - 2 {
+            queue(&format!("big-{i}"), true, Some(1000));
+        }
+        assert!(!state.branch_batch_gathered("src"));
+        queue("big-last", true, Some(1000));
+        assert!(state.branch_batch_gathered("src"));
+    }
+
     #[test]
     fn pool_reconcile_notifications_are_retained_and_coalesced() {
         let (_dir, state) = temp_api_state();
@@ -2301,6 +2381,7 @@ mod tests {
             allowed_cidrs: None,
             egress_rules: Vec::new(),
             allowed_hosts: None,
+            enforce_sni: false,
             credentials: None,
             network_backend: None,
             guest_subnet: None,
@@ -2402,6 +2483,7 @@ mod tests {
                     allowed_cidrs: None,
                     egress_rules: Vec::new(),
                     allowed_hosts: None,
+                    enforce_sni: false,
                     credentials: None,
                     network_backend: None,
                     guest_subnet: None,
@@ -2472,6 +2554,7 @@ mod tests {
                 allowed_cidrs: None,
                 egress_rules: Vec::new(),
                 allowed_hosts: None,
+                enforce_sni: false,
                 credentials: None,
                 network_backend: None,
                 guest_subnet: None,
@@ -2539,6 +2622,7 @@ mod tests {
                     allowed_cidrs: None,
                     egress_rules: Vec::new(),
                     allowed_hosts: None,
+                    enforce_sni: false,
                     credentials: None,
                     network_backend: None,
                     guest_subnet: None,
@@ -2619,6 +2703,7 @@ mod tests {
                     allowed_cidrs: None,
                     egress_rules: Vec::new(),
                     allowed_hosts: None,
+                    enforce_sni: false,
                     credentials: None,
                     network_backend: None,
                     guest_subnet: None,

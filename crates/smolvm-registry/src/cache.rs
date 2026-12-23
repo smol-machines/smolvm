@@ -148,11 +148,45 @@ impl BlobCache {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no cache dir"))?
             .join("smolvm-registry")
             .join("blobs");
-        Self::open(cache_dir, configured_max_size())
+        Self::open_inner(cache_dir, configured_max_size(), true)
     }
 
-    /// Open or create a cache at a specific path with a size limit.
+    /// Open or create a dedicated cache. Nonempty custom directories must be private on Unix.
     pub fn open(root: PathBuf, max_size: u64) -> std::io::Result<Self> {
+        Self::open_inner(root, max_size, false)
+    }
+
+    fn open_inner(root: PathBuf, max_size: u64, managed: bool) -> std::io::Result<Self> {
+        #[cfg(not(unix))]
+        let _ = managed;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&root)?;
+            // Restrict an existing cache too, including references and
+            // partially downloaded blobs left by previous versions.
+            let metadata = root.symlink_metadata()?;
+            if !metadata.is_dir() || root.parent().is_none() {
+                return Err(io::Error::other(
+                    "expected a dedicated registry cache directory",
+                ));
+            }
+            let dir = fs::File::open(&root)?;
+            let opened = dir.metadata()?;
+            if (metadata.dev(), metadata.ino()) != (opened.dev(), opened.ino()) {
+                return Err(io::Error::other("registry cache changed while opening"));
+            }
+            if opened.mode() & 0o777 != 0o700 {
+                if !managed && fs::read_dir(&root)?.next().is_some() {
+                    return Err(io::Error::other("custom registry cache requires mode 0700"));
+                }
+                dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        #[cfg(not(unix))]
         fs::create_dir_all(&root)?;
         Ok(Self { root, max_size })
     }
@@ -601,6 +635,24 @@ fn private_to_owner(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn open_restricts_existing_and_new_caches() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("blobs");
+        for existing in [false, true] {
+            if existing {
+                fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::write(root.join("existing"), b"x").unwrap();
+                assert!(BlobCache::open(root.clone(), 1024).is_err());
+                assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+            }
+            BlobCache::open_inner(root.clone(), 1024, existing).unwrap();
+            assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
 
     #[test]
     fn test_put_and_get() {

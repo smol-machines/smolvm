@@ -385,18 +385,31 @@ struct AgentInner {
 /// `sockaddr_un.sun_path` limit (~104 bytes) applies to the full socket
 /// path, and a 16-char hash keeps that path bounded.
 ///
-/// Layout: `<cache_dir>/smolvm/vms/<hash16>/`
+/// Layout: `<data_local_dir>/smolvm/vms/<hash16>/`
 ///   - `<hash16>` = first 16 hex chars (8 bytes) of SHA-256 of the name
 ///   - A plaintext `name` file inside the directory records the original
 ///     name. This is load-bearing: [`ensure_vm_dir`] reads it to detect
 ///     hash collisions. External tooling can use it for debugging too.
 ///
-/// **No legacy fallback, no migration**: smolvm is alpha. VMs created under
-/// any older layout scheme are not readable by this version — users recreate
-/// them. Dual-path support would silently expire VMs when their legacy
-/// name-path exceeds the kernel socket budget, so we don't offer it.
+/// Machines made before the root moved out of the cache are migrated when
+/// [`vm_cache_root`] is first touched; one that was running then still
+/// resolves to its directory under `<cache_dir>/smolvm/vms/` until it stops.
+/// Older naming schemes (by name rather than hash) are still not read: users
+/// recreate those machines, since a name-path can exceed the socket budget.
 pub fn vm_data_dir(name: &str) -> PathBuf {
-    vm_cache_root().join(vm_dir_hash(name))
+    let hash = vm_dir_hash(name);
+    let dir = vm_cache_root().join(&hash);
+    if !dir.exists() {
+        // A machine the migration skipped because it was running still lives
+        // in the legacy root. Keep resolving it there, so stop, exec and status
+        // reach the live VM and nothing creates an empty directory that would
+        // shadow its disks. It migrates the next time it is touched stopped.
+        let legacy = cache_root().join("vms").join(&hash);
+        if legacy.is_dir() {
+            return legacy;
+        }
+    }
+    dir
 }
 
 /// Whether the VM named `name` is running as a branch source: what its running
@@ -413,8 +426,20 @@ fn forkable_in_running_config(path: &Path) -> Option<bool> {
         .map(|config| config.forkable)
 }
 
-/// Most of a guest console log read into an error message: its tail.
-const MAX_CONSOLE_LOG_READ: u64 = 256 * 1024;
+/// Most of a guest console log read at once: its tail. The engine's own
+/// failure reporting reads this much, and so does the embedded runtime's
+/// console accessor.
+pub const MAX_CONSOLE_LOG_READ: u64 = 256 * 1024;
+
+/// File name of the guest console log in a machine's data directory.
+pub(crate) const CONSOLE_LOG_FILE: &str = "agent-console.log";
+
+/// Path of the guest console log for the machine named `name`. The boot
+/// process truncates it at each start, so it holds the current boot's output;
+/// it appears when the machine first starts.
+pub fn console_log_path(name: &str) -> PathBuf {
+    vm_data_dir(name).join(CONSOLE_LOG_FILE)
+}
 
 /// Largest running configuration read back: mounts, ports and resources.
 const MAX_RUNNING_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
@@ -1899,13 +1924,83 @@ fn read_sample_file(path: &Path) -> Option<String> {
     String::from_utf8(crate::nofollow::read_file(path, MAX_SAMPLE_FILE_BYTES).ok()?).ok()
 }
 
-/// Cache root: `<cache_dir>/smolvm/vms/`.
-pub fn vm_cache_root() -> PathBuf {
+/// Root of smolvm's re-creatable cache state: `<cache_dir>/smolvm/`.
+///
+/// Image seeds and inter-VM network sockets live here. Nothing irreplaceable
+/// may: the OS and cleanup tools treat the cache as expendable, and
+/// everything under it must be rebuildable on demand.
+pub fn cache_root() -> PathBuf {
     smolvm_paths::cache_dir()
         .or_else(smolvm_paths::data_local_dir)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("smolvm")
-        .join("vms")
+}
+
+/// Where `--trust-host-certs` stages the host's certificate bundles:
+/// `<data_local_dir>/smolvm/host-trust/`. A machine records the mount, so its
+/// bundle must outlive a cache purge.
+pub fn host_trust_root() -> PathBuf {
+    data_root().join("host-trust")
+}
+
+/// The path a recorded mount source names now. A host trust bundle an older
+/// version staged in the cache is found by its name in [`host_trust_root`],
+/// where the migration moves it.
+pub(crate) fn current_mount_source(recorded: &str) -> PathBuf {
+    let recorded = PathBuf::from(recorded);
+    match recorded.strip_prefix(cache_root().join("host-trust")) {
+        Ok(name) if !recorded.exists() => host_trust_root().join(name),
+        _ => recorded,
+    }
+}
+
+/// Root of smolvm's irreplaceable state: `<data_local_dir>/smolvm/`.
+///
+/// Holds the machine directories and the database. Staging areas that
+/// publish into the machine store by rename or hard link default here too,
+/// because those operations only work within one filesystem.
+pub fn data_root() -> PathBuf {
+    smolvm_paths::data_local_dir()
+        .or_else(smolvm_paths::data_dir)
+        .or_else(smolvm_paths::cache_dir)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("smolvm")
+}
+
+/// Whether touching the machine root migrates the legacy one. Unit tests reach
+/// the root in the user's own directories, as they always have, and must not
+/// move the user's machines or sweep their cache; the migration is tested on
+/// temporary roots of its own.
+const MIGRATE_LEGACY_ROOT: bool = !cfg!(test);
+
+/// Root holding every machine's directory: `<data_local_dir>/smolvm/vms/`.
+///
+/// Machine disks are irreplaceable user state, so they live in the data
+/// directory beside the database, not in the cache (#373). Machines made by
+/// older versions lived under `<cache_dir>/smolvm/vms`; the first call in a
+/// process moves them over and rewrites the absolute qcow2 backing paths
+/// that would otherwise dangle, skipping machines that are running.
+///
+/// The root is resolved on every call, like the other state directories, so
+/// a process that changes its home or `SMOLVM_DATA_DIR` sees the new one. The
+/// migration runs once per root, under a lock, so concurrent callers never
+/// move the same machine twice.
+pub fn vm_cache_root() -> PathBuf {
+    static MIGRATED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    let root = data_root().join("vms");
+    let mut migrated = MIGRATED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if MIGRATE_LEGACY_ROOT && migrated.insert(root.clone()) {
+        super::vm_root_migrate::migrate_legacy_vm_root(
+            &cache_root().join("vms"),
+            &root,
+            &cache_root().join("image-seeds"),
+        );
+    }
+    root
 }
 
 /// Registry directory for a named inter-VM network
@@ -1914,16 +2009,13 @@ pub fn vm_cache_root() -> PathBuf {
 /// name hash as [`vm_data_dir`] keeps every socket path inside the kernel's
 /// `sockaddr_un` budget regardless of the network's name.
 pub fn network_registry_dir(network: &str) -> PathBuf {
-    vm_cache_root()
-        .parent()
-        .map(|smolvm_root| smolvm_root.join("net"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/smolvm-net"))
-        .join(vm_dir_hash(network))
+    cache_root().join("net").join(vm_dir_hash(network))
 }
 
 /// Per-node registry for the collision-free per-VM uid allocator
-/// (`<cache_dir>/smolvm/uids/`), a sibling of the VM data dirs. Root-managed; the
-/// dropped VMMs never touch it. See `process::allocate_vm_uid`.
+/// (`<data_local_dir>/smolvm/uids/`), beside the machines whose uids it
+/// records, so a cache purge cannot free a stopped machine's uid.
+/// Root-managed; the dropped VMMs never touch it. See `process::allocate_vm_uid`.
 pub fn vm_uid_registry_dir() -> PathBuf {
     vm_cache_root()
         .parent()
@@ -2053,6 +2145,17 @@ fn prune_orphaned_ready_markers_in(rootfs: &Path, vm_cache_root: &Path) {
 /// agent launch setup). Safe to call repeatedly: the `name` file is written
 /// once and verified on subsequent calls.
 pub fn ensure_vm_dir(name: &str) -> std::io::Result<PathBuf> {
+    // A machine that was running during the bulk migration stayed in the
+    // legacy cache root. Catch it here, before a fresh empty dir in the new
+    // root could shadow its real disks forever.
+    if MIGRATE_LEGACY_ROOT {
+        super::vm_root_migrate::ensure_machine_migrated(
+            &cache_root().join("vms"),
+            &vm_cache_root(),
+            &cache_root().join("image-seeds"),
+            &vm_dir_hash(name),
+        );
+    }
     ensure_vm_dir_at(&vm_data_dir(name), name)
 }
 
@@ -2361,6 +2464,14 @@ impl AgentManager {
         // the platform runtime dir (`/run/user/<uid>/smolvm` on Linux,
         // `~/Library/Caches/smolvm` on macOS) — shared across ephemeral runs.
         let smolvm_runtime = if let Some(ref vm_name) = name {
+            if MIGRATE_LEGACY_ROOT {
+                super::vm_root_migrate::ensure_machine_migrated(
+                    &cache_root().join("vms"),
+                    &vm_cache_root(),
+                    &cache_root().join("image-seeds"),
+                    &vm_dir_hash(vm_name),
+                );
+            }
             vm_data_dir(vm_name)
         } else {
             smolvm_paths::runtime_dir()
@@ -2379,7 +2490,7 @@ impl AgentManager {
         let vsock_socket = smolvm_runtime.join("agent.sock");
         let pid_file = smolvm_runtime.join("agent.pid");
         let config_file = smolvm_runtime.join("agent.config.json");
-        let console_log = Some(smolvm_runtime.join("agent-console.log"));
+        let console_log = Some(smolvm_runtime.join(CONSOLE_LOG_FILE));
         let startup_error_log: PathBuf = smolvm_runtime.join("agent-startup-error.log");
         #[cfg(unix)]
         let vm_lock = smolvm_runtime.join("vm.lock");
@@ -4593,16 +4704,23 @@ impl AgentManager {
         // A machine restored from a checkpoint whose guest had the mount keeps
         // it, empty when no roots were named again, so the guest resumes with
         // the devices it was captured with.
-        let (extra_ca_roots, keep_roots_mount) = match features.extra_ca_roots.take() {
-            Some(pem) => (Some(pem), false),
-            None => match self.name() {
-                Some(name) => crate::db::SmolvmDb::open()?
-                    .get_vm(name)?
-                    .map(|record| (record.extra_ca_roots, record.extra_ca_roots_mount))
-                    .unwrap_or_default(),
-                None => (None, false),
-            },
-        };
+        let (extra_ca_roots, keep_roots_mount, operator_roots) =
+            match features.extra_ca_roots.take() {
+                Some(pem) => (Some(pem), false, true),
+                None => match self.name() {
+                    Some(name) => crate::db::SmolvmDb::open()?
+                        .get_vm(name)?
+                        .map(|record| {
+                            (
+                                record.extra_ca_roots,
+                                record.extra_ca_roots_mount,
+                                record.operator_ca_roots,
+                            )
+                        })
+                        .unwrap_or_default(),
+                    None => (None, false, false),
+                },
+            };
         if let Some(dir) = data_dir.as_deref() {
             if let Some(mount) = crate::credentials::stage_extra_roots(
                 dir,
@@ -4613,7 +4731,7 @@ impl AgentManager {
             }
         }
         if let Some(launch) = features.credentials.as_mut() {
-            launch.upstream_roots_pem = extra_ca_roots;
+            launch.upstream_roots_pem = if operator_roots { extra_ca_roots } else { None };
         }
         // Whether the per-VM uid drop is active for this boot. The idmapped pack
         // bind mount needs CAP_SYS_ADMIN (root) — the same precondition as the

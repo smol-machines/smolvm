@@ -120,6 +120,7 @@ impl MachineSpec {
             disk_volumes,
             volume_mounts: _,
             block_private,
+            enforce_sni,
             allowed_cidrs,
             egress_rules,
             dns,
@@ -154,6 +155,7 @@ impl MachineSpec {
             allowed_cidrs,
             allowed_hosts: (!allowed_hosts.is_empty()).then_some(allowed_hosts),
             block_private,
+            enforce_sni,
             egress_rules,
             // A value comes from `supply_credential_values`, else from the
             // embedding process's own variable of the binding's name.
@@ -310,8 +312,6 @@ pub fn set_egress_policy(
             actual: format!("{state:?}"),
         });
     }
-    let mut updated = record.clone();
-    updated.apply_egress_policy(policy)?;
     db.update_vm_for_record(&record, |r| {
         if !matches!(
             r.actual_state(),
@@ -322,25 +322,8 @@ pub fn set_egress_policy(
                 "machine started while settings were being reviewed",
             ));
         }
-        let had_outbound = r.outbound_without_credentials();
-        r.network = updated.network;
-        r.allowed_cidrs = updated.allowed_cidrs.clone();
-        r.dns_filter_hosts = updated.dns_filter_hosts.clone();
-        r.egress_rules = updated.egress_rules.clone();
-        // checked again as the record is now: a binding may have been added since it was reviewed
-        if had_outbound
-            && !r.outbound_without_credentials()
-            && r.credential_policy.as_ref().is_some_and(|p| !p.is_empty())
-        {
-            return Err(Error::config(
-                "egress policy",
-                format!(
-                    "machine '{name}' has credential bindings, which require outbound networking; \
-                     remove them before turning networking off"
-                ),
-            ));
-        }
-        Ok(())
+        // Evaluate the current bindings and network membership in the same transaction.
+        r.apply_egress_policy(policy)
     })?;
     Ok(())
 }
@@ -396,7 +379,11 @@ pub(crate) fn start_vm_with_interceptor(
     Ok(started)
 }
 
-pub(crate) fn resume_vm(db: &SmolvmDb, name: &str, detached: bool) -> Result<StartedVm> {
+pub(crate) fn resume_vm(
+    db: &SmolvmDb,
+    name: &str,
+    options: &super::ResumeOptions,
+) -> Result<StartedVm> {
     let record = get_record(db, name)?;
     let started = launch_from_record(
         &record,
@@ -405,7 +392,9 @@ pub(crate) fn resume_vm(db: &SmolvmDb, name: &str, detached: bool) -> Result<Sta
             // On Linux x86_64, restore with branchable RAM so libkrun can map the
             // retained checkpoint image directly instead of copying it.
             forkable: crate::portable_checkpoint::resume_launches_branchable(),
-            watch_parent: detached.then_some(false),
+            watch_parent: options.detached.then_some(false),
+            external_interceptor: options.external_interceptor,
+            mediated_egress: options.mediated_egress,
             // A same-machine restore keeps its existing owner, rather than
             // inferring a new UID from the temporary snapshot's directory depth.
             uid_share_dir: Some(crate::agent::vm_data_dir(name)),
@@ -1307,6 +1296,28 @@ mod tests {
             ))
             .unwrap()],
         }
+    }
+
+    #[test]
+    fn a_spec_command_replaces_the_image_workload_command() {
+        let db = test_db();
+        let mut spec = test_spec("overridden", true);
+        spec.image = Some("alpine:3.20".into());
+        spec.command = vec!["sh".into(), "-c".into(), "echo override".into()];
+        create_vm(&db, &spec).unwrap();
+        let record = get_record(&db, "overridden").unwrap();
+        assert_eq!(record.cmd, spec.command);
+        assert!(
+            record.entrypoint.is_empty(),
+            "a command replaces the image entrypoint"
+        );
+
+        // An empty command preserves the image's own entrypoint/CMD.
+        let mut spec = test_spec("image-defaults", true);
+        spec.image = Some("alpine:3.20".into());
+        create_vm(&db, &spec).unwrap();
+        let record = get_record(&db, "image-defaults").unwrap();
+        assert!(record.cmd.is_empty() && record.entrypoint.is_empty());
     }
 
     #[test]

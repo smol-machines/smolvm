@@ -34,6 +34,7 @@ pub(crate) mod test_guest;
 pub mod video;
 pub(crate) mod virtiofs;
 pub use virtiofs::legacy_packed_layers_dax_window;
+mod vm_root_migrate;
 /// Encoded browser video is unavailable on non-Unix hosts because the helper
 /// transport uses a mode-restricted Unix socket.
 #[cfg(not(unix))]
@@ -106,6 +107,7 @@ pub use client::{
 };
 pub use fsnotify_watch::FsNotifyWatcher;
 pub use krun::{host_layers_supported, KrunFunctions};
+pub(crate) use launcher::shared_layers_populated;
 pub use launcher::{
     create_disk_overlays, find_lib_dir, launch_agent_vm, validate_external_interceptor,
     DiskOverlaySpec, LaunchConfig, LaunchFeatures, VmDisks,
@@ -118,16 +120,17 @@ pub use manager::{
     apply_live_published_ports, cleanup_dead_vm_runtime, lock_live_egress,
 };
 pub use manager::{
-    bind_ready_listener, branchable_now, disk_used_mb, docker_config_dir, docker_config_mount,
-    ensure_vm_dir, machine_layers_cache_dir, prune_orphaned_ready_markers, read_egress_denials,
-    read_egress_flows, read_egress_signals, read_egress_telemetry, read_guest_pressure,
-    read_log_tail, read_mediation_machine_id, read_shared_pack_pointer, resolve_disk_image,
-    restore_base_dir, running_forkable, shared_pack_cache_root, shared_pack_pointer_path,
-    vm_cache_root, vm_data_dir, vm_dir_hash, vm_uid_registry_dir, AgentManager, AgentState,
-    EgressDenial, EgressFlowSummary, EgressSignal, GuestPressure, PressureStall,
-    EGRESS_TELEMETRY_FILE, SHARED_PACK_POINTER,
+    bind_ready_listener, branchable_now, cache_root, console_log_path, data_root, disk_used_mb,
+    docker_config_dir, docker_config_mount, ensure_vm_dir, host_trust_root,
+    machine_layers_cache_dir, prune_orphaned_ready_markers, read_egress_denials, read_egress_flows,
+    read_egress_signals, read_egress_telemetry, read_guest_pressure, read_log_tail,
+    read_mediation_machine_id, read_shared_pack_pointer, resolve_disk_image, restore_base_dir,
+    running_forkable, shared_pack_cache_root, shared_pack_pointer_path, vm_cache_root, vm_data_dir,
+    vm_dir_hash, vm_uid_registry_dir, AgentManager, AgentState, EgressDenial, EgressFlowSummary,
+    EgressSignal, GuestPressure, PressureStall, EGRESS_TELEMETRY_FILE, MAX_CONSOLE_LOG_READ,
+    SHARED_PACK_POINTER,
 };
-pub(crate) use manager::{connect_socket_in, sweep_machine_leftovers};
+pub(crate) use manager::{connect_socket_in, current_mount_source, sweep_machine_leftovers};
 
 /// Agent VM name.
 pub const AGENT_VM_NAME: &str = "smolvm-agent";

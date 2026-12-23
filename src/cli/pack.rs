@@ -10,10 +10,8 @@
 use clap::{Args, Subcommand};
 use smolvm::agent::{AgentClient, AgentManager, LaunchFeatures, VmResources};
 
-/// Default memory for packed VMs. Same as machine create — memory is elastic
-/// via virtio balloon, so the host only commits what the guest actually uses.
+/// Default guest RAM for packed VMs, in MiB.
 pub(crate) const PACK_DEFAULT_MEMORY_MIB: u32 = 8192;
-use sha2::{Digest, Sha256};
 use smolvm::config::{RecordState, SmolvmConfig};
 use smolvm::platform::{Arch, Os, Platform, VmExecutor};
 use smolvm::Error;
@@ -483,7 +481,10 @@ pub struct PackCreateCmd {
     pub cpus: Option<u8>,
 
     /// Maximum memory in MiB machines from this pack may use [default: 8192,
-    /// or the Smolfile/source VM value]. Elastic: only touched memory is committed.
+    /// or the Smolfile/source VM value]. On macOS and Linux the host commits
+    /// only what the guest uses. On Windows a running machine that is not
+    /// branchable reserves the full amount against the commit limit (RAM plus
+    /// page file), and hands unused RAM back once idle.
     #[arg(long, value_name = "MiB")]
     pub mem: Option<u32>,
 
@@ -973,6 +974,7 @@ impl PackCreateCmd {
                 disk_volumes: Vec::new(),
                 volume_mounts: Vec::new(),
                 block_private: None,
+                enforce_sni: false,
                 gpu_vram_mib: None,
                 rosetta: false,
                 no_workspace: false,
@@ -1073,21 +1075,16 @@ impl PackCreateCmd {
             };
 
             // Stream the merged tar to disk (never buffered whole in memory,
-            // never staged in the guest), then content-address it. Stage in
-            // the layers dir so the final rename is atomic on the same
-            // filesystem.
+            // never staged in the guest), content-addressing it on the way
+            // past. Stage in the layers dir so the final rename is atomic on
+            // the same filesystem.
             print!("  Exporting merged layer...");
             let _ = std::io::Write::flush(&mut std::io::stdout());
             let tmp_file = collector
                 .layer_staging_path(&format!("sha256:{}", "0".repeat(64)))
                 .with_file_name("merged-layers.tmp");
-            let total_bytes = client
-                .flatten_layers_to_path(
-                    &stack,
-                    &tmp_file,
-                    smolvm::agent::pack_export_max_total(),
-                    |_| {},
-                )
+            let (total_bytes, merged_digest) = client
+                .flatten_layers_to_path(&stack, &tmp_file, smolvm::agent::pack_export_max_total())
                 .map_err(|e| Error::agent("export merged layer", e.to_string()))?;
             if total_bytes == 0 {
                 let _ = std::fs::remove_file(&tmp_file);
@@ -1097,23 +1094,6 @@ impl PackCreateCmd {
                 ));
             }
 
-            let mut hasher = Sha256::new();
-            {
-                use std::io::Read;
-                let mut f = std::fs::File::open(&tmp_file)
-                    .map_err(|e| Error::agent("read merged layer", e.to_string()))?;
-                let mut buf = vec![0u8; 4 * 1024 * 1024];
-                loop {
-                    let n = f
-                        .read(&mut buf)
-                        .map_err(|e| Error::agent("hash merged layer", e.to_string()))?;
-                    if n == 0 {
-                        break;
-                    }
-                    hasher.update(&buf[..n]);
-                }
-            }
-            let merged_digest = format!("sha256:{}", hex::encode(hasher.finalize()));
             let merged_file = collector.layer_staging_path(&merged_digest);
             std::fs::rename(&tmp_file, &merged_file)
                 .map_err(|e| Error::agent("write merged layer", e.to_string()))?;
@@ -1318,6 +1298,7 @@ impl PackCreateCmd {
             pack_config.allowed_cidrs,
             pack_config.dns_filter_hosts,
             pack_config.block_private,
+            false,
             pack_config.egress_rules,
         );
         manifest.allowed_cidrs = policy.allowed_cidrs;

@@ -664,7 +664,7 @@ impl<'a> EntryFields<'a> {
                 match io {
                     EntryIo::Data(mut d) => {
                         let expected = d.limit();
-                        if io::copy(&mut d, &mut f)? != expected {
+                        if copy_data(&mut d, &mut f, expected)? != expected {
                             return Err(other("failed to write entire file"));
                         }
                     }
@@ -949,6 +949,20 @@ impl<'a> EntryFields<'a> {
         }
         Ok(canon_target)
     }
+}
+
+/// `io::copy` for a file's data, through a `BufWriter` of up to 1 MiB, which
+/// it reads straight into: its own 8 KiB buffer made a 2 GiB checkpoint memory
+/// image about 262,000 reads and writes, each through the decompressor and
+/// checksum, and that bound the restore. A small file keeps the plain copy.
+fn copy_data<R: Read, W: Write>(reader: &mut R, writer: &mut W, expected: u64) -> io::Result<u64> {
+    if expected <= 64 * 1024 {
+        return io::copy(reader, writer);
+    }
+    let mut writer = io::BufWriter::with_capacity(expected.min(1 << 20) as usize, writer);
+    let copied = io::copy(reader, &mut writer)?;
+    writer.flush()?;
+    Ok(copied)
 }
 
 impl<'a> Read for EntryFields<'a> {

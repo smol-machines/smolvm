@@ -155,6 +155,7 @@
 //! |--------|------|-------------|
 //! | `from_env` | string | Host environment variable to read at exec time |
 //! | `from_file` | string | Absolute host file path to read at exec time |
+//! | `from_keychain` | string | Host keychain item (`SERVICE` or `SERVICE/ACCOUNT`) to read at exec time |
 //!
 //! # Command Model
 //!
@@ -398,6 +399,11 @@ pub struct NetworkConfig {
     /// Private ranges to re-open under `block_private` (implies it).
     #[serde(default)]
     pub allow_private: Vec<String>,
+    /// Refuse connections whose TLS SNI or HTTP `Host` is not an allowed host,
+    /// so an allowed host's address cannot be used to reach other sites on the
+    /// same CDN. Needs `allow_hosts` or `allow_host_patterns`.
+    #[serde(default)]
+    pub enforce_sni: bool,
     /// Denied egress CIDR ranges, checked before anything is allowed.
     #[serde(default)]
     pub deny_cidrs: Vec<String>,

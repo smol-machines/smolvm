@@ -93,6 +93,16 @@ fn prospective_resources_resolve_symlink_parents_and_refuse_dangling_links() {
 }
 
 #[test]
+fn a_recorded_path_under_what_is_now_a_file_is_no_resource() {
+    let root = tempfile::tempdir().unwrap();
+    let moved = root.path().join("moved");
+    fs::write(&moved, b"disk").unwrap();
+    let old_root = root.path().join("vms");
+    fs::write(&old_root, b"notice").unwrap();
+    assert!(!super::same_resource(&old_root.join("aaaa/storage.raw"), &moved).unwrap());
+}
+
+#[test]
 fn transfer_refuses_preparation_roots_and_future_paths_until_release() {
     if !crate::test_support::in_own_process!() {
         return;
