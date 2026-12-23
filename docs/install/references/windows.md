@@ -122,10 +122,11 @@ used. Pointing `$env:LOCALAPPDATA` at a scratch directory changes nothing: smolv
 known folder through the Windows API, which ignores the variable, and from v1.38.2 to v1.39.0 the
 scratch directory stayed empty.
 
-**From v1.38.2 to v1.39.0 `SMOLVM_DATA_DIR` moved it.** Set to a directory, it becomes the root that stands
-in for the profile, so state lands in `<root>\AppData\Local\smolvm`, and the image archives, the
-pack cache and the stub libraries in `smolvm-image-archives`, `smolvm-pack` and `smolvm-libs`
-beside it:
+**`SMOLVM_DATA_DIR` moves it, from v1.38.2.** Set to a directory, it becomes the root that stands
+in for the profile. From v1.41.2 state lands in `<root>\smolvm`, and the image archives, the pack
+cache and the stub libraries in `smolvm-image-archives`, `smolvm-pack` and `smolvm-libs` beside it.
+Earlier releases put all four under `<root>\AppData\Local`, and a root that already holds
+`AppData\Local\smolvm` keeps using it:
 
 ```powershell
 $env:SMOLVM_DATA_DIR = "$dir\state"
@@ -140,10 +141,9 @@ real profile was not written: its database's modification time and the three sid
 were the same before and after, and a `machine list` without the variable showed no machines.
 Removing the root removed the run.
 
-`--state-dir <dir>` on a command does the same on v1.38.3 and v1.39.0: `machine create --state-dir
-<dir>` made `<dir>\AppData\Local\smolvm`, not `<dir>` itself (#2432, open), a `machine list`
-without the flag showed no machines, and the machine started in 9.8 and 8.2 s on v1.39.0 (8.6 and
-7.8 s on v1.38.3) and ran `exec`. Pass the flag on every
+`--state-dir <dir>` on a command does the same from v1.38.3. On v1.38.3 and v1.39.0, after `machine
+create --state-dir <dir>`, a `machine list` without the flag showed no machines, and the machine
+started in 9.8 and 8.2 s on v1.39.0 (8.6 and 7.8 s on v1.38.3) and ran `exec`. Pass the flag on every
 command that touches that machine.
 
 Either way, teardown removes the tree by hand: it reached **30762 MB** of apparent size in one
