@@ -1275,6 +1275,9 @@ fn describe_agent_error(message: String) -> String {
 }
 
 /// Extract typed data from an `Ok` response.
+/// Largest reply to a ping: a version and the names of the agent's features.
+const MAX_PONG_FRAME: u32 = 64 * 1024;
+
 fn expect_data<T: serde::de::DeserializeOwned>(resp: AgentResponse, op: &str) -> Result<T> {
     match resp {
         AgentResponse::Ok {
@@ -1655,17 +1658,32 @@ impl AgentClient {
         req: &AgentRequest,
         idle_timeout: Duration,
     ) -> Result<AgentResponse> {
-        // Encode and send request
+        let body = self.request_body(req, idle_timeout, MAX_FRAME_SIZE)?;
+        self.decode_response(&body)
+    }
+
+    /// Send a request and read its reply's frame, of at most `max_frame` bytes.
+    fn request_body(
+        &mut self,
+        req: &AgentRequest,
+        idle_timeout: Duration,
+        max_frame: u32,
+    ) -> Result<Vec<u8>> {
         let data = self.encode_traced(req)?;
         write_all_with_idle_timeout(&mut self.stream, &data, idle_timeout)
             .map_err(|e| Error::agent("send message", e.to_string()))?;
-
-        // Read response
-        self.receive()
+        self.receive_body(max_frame)
     }
 
     fn ping_info(&mut self) -> Result<(u32, Vec<String>)> {
-        let resp = self.request(&AgentRequest::Ping)?;
+        // Every status query and machine listing pings each guest, so what one
+        // can make the host read and decode for it is kept small.
+        let body = self.request_body(
+            &AgentRequest::Ping,
+            Duration::from_secs(REQUEST_WRITE_IDLE_TIMEOUT_SECS),
+            MAX_PONG_FRAME,
+        )?;
+        let resp = self.decode_response(&body)?;
 
         match resp {
             AgentResponse::Pong {
@@ -2204,16 +2222,28 @@ impl AgentClient {
     /// Agents older than this request reject it as an unknown variant, so a
     /// caller should treat an error as "not available" rather than a failure.
     pub fn list_directory(&mut self, path: &str) -> Result<Vec<smolvm_protocol::DirectoryEntry>> {
-        let resp = self.request(&AgentRequest::ListDirectory {
-            path: path.to_string(),
-            target: self.file_target.clone(),
-        })?;
-        #[derive(serde::Deserialize)]
-        struct Listing {
-            entries: Vec<smolvm_protocol::DirectoryEntry>,
+        use smolvm_protocol::binary_stream::{decode_directory_response, DirectoryResponse};
+        let body = self.request_body(
+            &AgentRequest::ListDirectory {
+                path: path.to_string(),
+                target: self.file_target.clone(),
+            },
+            Duration::from_secs(REQUEST_WRITE_IDLE_TIMEOUT_SECS),
+            MAX_FRAME_SIZE,
+        )?;
+        match decode_directory_response(&body)
+            .map_err(|e| Error::agent("deserialize response", e.to_string()))?
+        {
+            DirectoryResponse::Entries(entries) => Ok(entries),
+            DirectoryResponse::Other(AgentResponse::Error { message, code }) => Err(agent_error(
+                "list directory",
+                describe_agent_error(message),
+                code.as_deref(),
+            )),
+            DirectoryResponse::Other(_) => {
+                Err(Error::agent("list directory", "unexpected response type"))
+            }
         }
-        let listing: Listing = expect_data(resp, "list directory")?;
-        Ok(listing.entries)
     }
 
     /// Bind a host directory the VMM attached under `share` onto `target`.
@@ -4495,6 +4525,11 @@ impl AgentClient {
     /// [`MIN_FRAME_BODY_WINDOW`]; [`MID_FRAME_READ_LIMIT`] with no read
     /// timeout), however the peer paces its bytes.
     fn receive(&mut self) -> Result<AgentResponse> {
+        let body = self.receive_body(MAX_FRAME_SIZE)?;
+        self.decode_response(&body)
+    }
+
+    fn receive_body(&mut self, max_frame: u32) -> Result<Vec<u8>> {
         // Check if a read timeout is set — if so, WouldBlock before any data
         // means a real timeout and should be propagated. If no timeout (interactive
         // sessions), WouldBlock is always a spurious macOS vsock EAGAIN.
@@ -4513,17 +4548,14 @@ impl AgentClient {
         let len = u32::from_be_bytes(header) as usize;
 
         // Validate frame size to prevent OOM from malicious/buggy responses
-        if len > MAX_FRAME_SIZE as usize {
+        if len > max_frame as usize {
             // Header consumed but body not read — stream is desynchronized.
             // Shut down the read half so all future reads fail immediately
             // rather than interpreting body bytes as a frame header.
             let _ = self.stream.shutdown(std::net::Shutdown::Read);
             return Err(Error::agent(
                 "validate frame",
-                format!(
-                    "frame too large: {} bytes (max: {} bytes)",
-                    len, MAX_FRAME_SIZE
-                ),
+                format!("frame too large: {} bytes (max: {} bytes)", len, max_frame),
             ));
         }
 
@@ -4538,7 +4570,7 @@ impl AgentClient {
             return Err(e.into());
         }
 
-        self.decode_response(&buf)
+        Ok(buf)
     }
 
     fn decode_response(&mut self, body: &[u8]) -> Result<AgentResponse> {
@@ -4807,6 +4839,37 @@ mod relay_output_tests {
         let mut out = FailingWriter(io::ErrorKind::PermissionDenied);
         let err = relay_output(&mut out, b"y\n").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// Status queries ping every guest, so a guest's answer to one is held to
+    /// what a pong needs, while the same frame answers other requests.
+    #[test]
+    fn a_ping_reply_is_limited_to_what_a_pong_needs() {
+        use super::*;
+        use std::io::{Read, Write};
+
+        let answer = |pad: usize| {
+            let (host, mut guest) = UdsStream::pair().unwrap();
+            let guest = std::thread::spawn(move || {
+                let mut header = [0; 4];
+                guest.read_exact(&mut header).unwrap();
+                let mut request = vec![0; u32::from_be_bytes(header) as usize];
+                guest.read_exact(&mut request).unwrap();
+                let body = format!(
+                    r#"{{"status":"pong","version":{PROTOCOL_VERSION},"capabilities":["{}"]}}"#,
+                    "a".repeat(pad)
+                );
+                guest.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+                // The host stops reading a frame it refuses.
+                let _ = guest.write_all(body.as_bytes());
+            });
+            let result = AgentClient::from_stream(host).ping();
+            guest.join().unwrap();
+            result
+        };
+        assert_eq!(answer(1024).unwrap(), PROTOCOL_VERSION);
+        let error = answer(MAX_PONG_FRAME as usize).unwrap_err().to_string();
+        assert!(error.contains("frame too large"), "{error}");
     }
 
     #[test]
