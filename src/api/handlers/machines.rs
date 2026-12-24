@@ -3530,7 +3530,7 @@ async fn create_machine_to_end(
                             &image,
                             &crate::registry::PullAuth::FromConfig,
                             storage_gb,
-                            crate::image_seed::api_digest_ttl(),
+                            crate::image_seed::digest_ttl(),
                             None,
                             None,
                         )
@@ -4634,7 +4634,13 @@ async fn start_machine_transaction(
         };
         let image = record.image.clone().unwrap_or_default();
         refuse_private_registry_pull(&image).await?;
-        let fetched = crate::image_store::fetch_image_archive(&image, &auth).await?;
+        let fetched = crate::image_store::fetch_image_archive_within(
+            &image,
+            &auth,
+            crate::image_seed::digest_ttl(),
+            || {},
+        )
+        .await?;
         record.pin_host_fetched_image(fetched.local.clone(), fetched.digest.clone());
         state
             .update_vm_for_record(&record, move |r| {
@@ -4705,7 +4711,7 @@ async fn start_machine_transaction(
                 &name_clone,
                 &image,
                 &seed_auth,
-                crate::image_seed::api_digest_ttl(),
+                crate::image_seed::digest_ttl(),
             ) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -4742,7 +4748,7 @@ async fn start_machine_transaction(
                         &image,
                         &seed_auth,
                         storage_gb,
-                        crate::image_seed::api_digest_ttl(),
+                        crate::image_seed::digest_ttl(),
                         None,
                         None,
                     )

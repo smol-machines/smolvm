@@ -35,18 +35,23 @@
 //! on Linux. Clones are independent of the seed, so eviction never has to keep
 //! one alive.
 
-/// How long `smolvm serve` trusts a digest it resolved for an image seed, in
-/// seconds; 0 (the default) resolves at the registry on every create and start.
-static API_DIGEST_TTL_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long this process trusts a digest it resolved for an image, in seconds;
+/// 0 (the default) resolves at the registry on every first start.
+static DIGEST_TTL_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Set the digest TTL the API's seed paths use (`serve start --seed-digest-ttl`).
-pub fn set_api_digest_ttl(secs: u64) {
-    API_DIGEST_TTL_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+/// Trust an image digest resolved at most `secs` seconds ago instead of asking
+/// the registry on every first start; 0 turns it off. Process-wide: `serve
+/// start --seed-digest-ttl` sets it for the API, and a program embedding the
+/// engine for the machines it starts. Within the window an image already on
+/// this host boots with no registry contact, and a moved tag or a revoked
+/// credential is not noticed.
+pub fn set_digest_ttl(secs: u64) {
+    DIGEST_TTL_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The digest TTL the API's seed paths use, or `None` when it is off.
-pub fn api_digest_ttl() -> Option<u64> {
-    Some(API_DIGEST_TTL_SECS.load(std::sync::atomic::Ordering::Relaxed)).filter(|secs| *secs > 0)
+/// The digest TTL [`set_digest_ttl`] set, or `None` when it is off.
+pub fn digest_ttl() -> Option<u64> {
+    Some(DIGEST_TTL_SECS.load(std::sync::atomic::Ordering::Relaxed)).filter(|secs| *secs > 0)
 }
 
 /// Whether eviction after a seed build runs on its own thread instead of in the
@@ -351,6 +356,7 @@ mod imp {
     use sha2::{Digest, Sha256};
 
     use crate::config::VmRecord;
+    use crate::digest_cache::{self, Resolved};
     use crate::registry::PullAuth;
     use crate::storage::DiskFormat;
     use crate::{Error, Result};
@@ -631,66 +637,6 @@ mod imp {
         crate::data::image_source::archive_file_for_ref(image)
     }
 
-    /// One remembered resolution: the digest `image` pointed to for one
-    /// credential fingerprint, and when it was resolved.
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct CachedDigest {
-        image: String,
-        digest: String,
-        resolved_at_unix: u64,
-    }
-
-    /// Cache file for `image` as resolved by `auth`. The credential
-    /// fingerprint is part of the name, so a caller only ever reuses a
-    /// resolution its own credentials performed. `FromConfig` is one
-    /// fingerprint, so a `docker login` change inside the window is not
-    /// noticed, same as any other credential change while the TTL runs.
-    fn digest_cache_path(image: &str, auth: &PullAuth) -> PathBuf {
-        let mut hash = Sha256::new();
-        hash.update(image.as_bytes());
-        hash.update([0]);
-        match auth {
-            PullAuth::FromConfig => hash.update(b"from-config"),
-            PullAuth::Anonymous => hash.update(b"anonymous"),
-            PullAuth::Basic { username, password } => {
-                hash.update(b"basic:");
-                hash.update(username.as_bytes());
-                hash.update([0]);
-                hash.update(password.as_bytes());
-            }
-            PullAuth::Bearer(token) => {
-                hash.update(b"bearer:");
-                hash.update(token.as_bytes());
-            }
-            PullAuth::Identity(token) => {
-                hash.update(b"identity:");
-                hash.update(token.as_bytes());
-            }
-        }
-        seed_root()
-            .join("digests")
-            .join(format!("{}.json", hex::encode(hash.finalize())))
-    }
-
-    /// The digest in `body` when it is for `image` and younger than the TTL.
-    pub(super) fn fresh_cached_digest(
-        body: &[u8],
-        image: &str,
-        ttl_secs: u64,
-        now_unix: u64,
-    ) -> Option<String> {
-        let entry: CachedDigest = serde_json::from_slice(body).ok()?;
-        // A timestamp in the future means a clock moved; that entry would
-        // otherwise read as fresh until wall time caught up past it.
-        if entry.image != image
-            || entry.resolved_at_unix > now_unix
-            || now_unix - entry.resolved_at_unix > ttl_secs
-        {
-            return None;
-        }
-        Some(entry.digest)
-    }
-
     /// The digest `image` points to, through the opt-in TTL cache
     /// (`--seed-digest-ttl`). With no TTL (the default) this is exactly
     /// `resolve()`: every first start resolves at the registry, which doubles
@@ -703,35 +649,11 @@ mod imp {
         digest_ttl: Option<u64>,
         resolve: impl Fn() -> Result<String>,
     ) -> Result<String> {
-        let Some(ttl_secs) = digest_ttl.filter(|secs| *secs > 0) else {
-            return resolve();
-        };
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let path = digest_cache_path(image, auth);
-        if let Ok(body) = std::fs::read(&path) {
-            if let Some(digest) = fresh_cached_digest(&body, image, ttl_secs, now_unix) {
-                return Ok(digest);
-            }
+        if let Some(digest) = digest_cache::fresh(Resolved::Reference, image, auth, digest_ttl) {
+            return Ok(digest);
         }
         let digest = resolve()?;
-        // Best effort: a failed write only means the next start resolves again.
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-            if let Ok(body) = serde_json::to_vec(&CachedDigest {
-                image: image.to_string(),
-                digest: digest.clone(),
-                resolved_at_unix: now_unix,
-            }) {
-                let tmp = path.with_extension("tmp");
-                if std::fs::write(&tmp, body).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
-                }
-            }
-        }
+        digest_cache::remember(Resolved::Reference, image, auth, digest_ttl, &digest);
         Ok(digest)
     }
 
@@ -940,7 +862,7 @@ mod imp {
                     // The cached digest is what moved. Drop it, or every
                     // retry inside the TTL window repeats this build and
                     // fails the same way.
-                    let _ = std::fs::remove_file(digest_cache_path(image, auth));
+                    digest_cache::forget(Resolved::Reference, image, auth);
                     return Err(Error::config(
                         "image seed",
                         format!("{image} moved during the seed build"),
@@ -2338,29 +2260,5 @@ mod tests {
         std::fs::remove_file(&disk).unwrap();
         std::fs::write(&disk, vec![0u8; 4096]).unwrap();
         assert!(checked_builder_disk(&builder, &disk, DiskFormat::Raw).is_ok());
-    }
-
-    #[test]
-    fn cached_digest_honors_image_and_ttl() {
-        let body = serde_json::json!({
-            "image": "alpine",
-            "digest": "sha256:aa",
-            "resolved_at_unix": 1000
-        })
-        .to_string();
-        let body = body.as_bytes();
-        // Fresh: 60 s old inside a 300 s window.
-        assert_eq!(
-            fresh_cached_digest(body, "alpine", 300, 1060),
-            Some("sha256:aa".into())
-        );
-        // Stale: 400 s old.
-        assert_eq!(fresh_cached_digest(body, "alpine", 300, 1400), None);
-        // A different image never reuses the entry.
-        assert_eq!(fresh_cached_digest(body, "busybox", 300, 1060), None);
-        // A future timestamp (clock moved) reads as a miss.
-        assert_eq!(fresh_cached_digest(body, "alpine", 300, 900), None);
-        // Garbage reads as a miss, not an error.
-        assert_eq!(fresh_cached_digest(b"not json", "alpine", 300, 1060), None);
     }
 }

@@ -362,11 +362,19 @@ pub(crate) fn start_vm_with_interceptor(
         name,
         record,
         &crate::registry::PullAuth::FromConfig,
+        crate::image_seed::digest_ttl(),
     )?;
     crate::network::private_floor::log_record_hosts_blocked_by_private_floor(name, &record);
     // A fresh registry-image machine starts on a shared seed of its image, as
     // the CLI and API do, so an SDK create skips the in-guest pull.
-    crate::image_seed::seed_first_start(name, &record, false, None, None, None);
+    crate::image_seed::seed_first_start(
+        name,
+        &record,
+        false,
+        crate::image_seed::digest_ttl(),
+        None,
+        None,
+    );
     let mut started = launch_from_record(
         &record,
         LaunchFeatures {
@@ -549,8 +557,16 @@ pub(crate) fn start_forkable_vm(db: &SmolvmDb, name: &str) -> Result<StartedVm> 
         name,
         record,
         &crate::registry::PullAuth::FromConfig,
+        crate::image_seed::digest_ttl(),
     )?;
-    crate::image_seed::seed_first_start(name, &record, false, None, None, None);
+    crate::image_seed::seed_first_start(
+        name,
+        &record,
+        false,
+        crate::image_seed::digest_ttl(),
+        None,
+        None,
+    );
     let features = LaunchFeatures {
         forkable: true,
         ..LaunchFeatures::default()

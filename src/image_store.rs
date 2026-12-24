@@ -21,6 +21,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use smolvm_registry::{OciManifest, RegistryClient};
 
+use crate::digest_cache::{self, Resolved};
 use crate::registry::{registry_client, PullAuth, Reference};
 use crate::{Error, Result};
 
@@ -327,6 +328,37 @@ pub async fn fetch_image_archive_with_download_notice(
     fetch_archive(reference, auth, oci_platform, on_download, false).await
 }
 
+/// Like [`fetch_image_archive`], but an image `auth` resolved at most
+/// `digest_ttl` seconds ago and whose archive is still staged is reused with no
+/// registry contact (see [`crate::image_seed::set_digest_ttl`]).
+pub async fn fetch_image_archive_within(
+    reference: &str,
+    auth: &PullAuth,
+    digest_ttl: Option<u64>,
+    on_download: fn(),
+) -> Result<FetchedImage> {
+    if let Some(digest) = digest_cache::fresh(Resolved::HostFetch, reference, auth, digest_ttl) {
+        let unpinned = without_pinned_tag(reference);
+        if let Ok(parsed) = Reference::parse(&unpinned) {
+            let host = crate::registry::extract_registry(&unpinned);
+            let key = fetched_key(&host, &repo_for(&host, &parsed), &digest);
+            if let Some(local) = crate::data::image_source::fetched_archive(&key) {
+                return Ok(FetchedImage { local, digest });
+            }
+        }
+    }
+    let fetched =
+        fetch_image_archive_with_download_notice(reference, auth, None, on_download).await?;
+    digest_cache::remember(
+        Resolved::HostFetch,
+        reference,
+        auth,
+        digest_ttl,
+        &fetched.digest,
+    );
+    Ok(fetched)
+}
+
 #[cfg(unix)]
 pub(crate) async fn fetch_engine_archive(reference: &str, auth: &PullAuth) -> Result<FetchedImage> {
     fetch_archive(reference, auth, None, || {}, true).await
@@ -550,13 +582,15 @@ pub fn archive_config_digest(archive: &std::path::Path) -> Result<String> {
 pub fn host_fetch_for(
     record: &crate::config::VmRecord,
     auth: &PullAuth,
+    digest_ttl: Option<u64>,
 ) -> Result<Option<FetchedImage>> {
-    host_fetch_with_download_notice(record, auth, || {})
+    host_fetch_with_download_notice(record, auth, digest_ttl, || {})
 }
 
 fn host_fetch_with_download_notice(
     record: &crate::config::VmRecord,
     auth: &PullAuth,
+    digest_ttl: Option<u64>,
     on_download: fn(),
 ) -> Result<Option<FetchedImage>> {
     if !record.image_needs_host_fetch() {
@@ -569,10 +603,10 @@ fn host_fetch_with_download_notice(
         .enable_all()
         .build()
         .map_err(|e| Error::agent("fetch image", e.to_string()))?;
-    rt.block_on(fetch_image_archive_with_download_notice(
+    rt.block_on(fetch_image_archive_within(
         image,
         auth,
-        None,
+        digest_ttl,
         on_download,
     ))
     .map(Some)
@@ -585,8 +619,9 @@ pub fn pin_for_start(
     name: &str,
     record: crate::config::VmRecord,
     auth: &PullAuth,
+    digest_ttl: Option<u64>,
 ) -> Result<crate::config::VmRecord> {
-    pin_for_start_with_download_notice(db, name, record, auth, || {})
+    pin_for_start_with_download_notice(db, name, record, auth, digest_ttl, || {})
 }
 
 /// Like [`pin_for_start`], but notify the caller before downloading image blobs.
@@ -595,11 +630,13 @@ pub fn pin_for_start_with_download_notice(
     name: &str,
     record: crate::config::VmRecord,
     auth: &PullAuth,
+    digest_ttl: Option<u64>,
     on_download: fn(),
 ) -> Result<crate::config::VmRecord> {
     let review = crate::db::launch_admission::LaunchReview::from_record(&record)?;
     review.validate(db)?;
-    let Some(fetched) = host_fetch_with_download_notice(&record, auth, on_download)? else {
+    let Some(fetched) = host_fetch_with_download_notice(&record, auth, digest_ttl, on_download)?
+    else {
         return Ok(record);
     };
     db.update_reviewed_vm_durable(&review, name, |r| {
