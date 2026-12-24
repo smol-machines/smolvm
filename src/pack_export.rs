@@ -1024,9 +1024,13 @@ fn prepare_export_layer_mount(
         && features.packed_layers_dir.is_some()
     {
         let helper_layers = helper_dir.join("pack");
-        let lease = crate::artifact_cache::copy_shared_pack_lease(&source_layers, &helper_layers)
-            .map_err(|error| Error::agent("lease export layers", error.to_string()))?
-            .ok_or_else(|| Error::agent("lease export layers", "source lease disappeared"))?;
+        let lease = crate::artifact_cache::copy_shared_pack_lease(
+            &source_layers,
+            &helper_layers,
+            crate::artifact_cache::LeaseUse::Mount,
+        )
+        .map_err(|error| Error::agent("lease export layers", error.to_string()))?
+        .ok_or_else(|| Error::agent("lease export layers", "source lease disappeared"))?;
         // The helper drops to the source UID; root-owned shared layers must
         // reach it through an idmapped mount, not the private cache path.
         features.packed_layers_dir = Some(helper_layers);
@@ -1803,6 +1807,10 @@ fn export_flattened_from_artifact_sourced(
     include_workspace: bool,
 ) -> crate::Result<()> {
     let cache_dir = machine_layers_cache_dir(vm_name);
+    #[cfg(target_os = "linux")]
+    if let Some(sidecar) = source_smolmachine {
+        crate::agent::reclaim_shared_pack_pointer(&cache_dir, Path::new(sidecar));
+    }
     let pack_content_dir = read_shared_pack_pointer(&cache_dir).unwrap_or(cache_dir.clone());
     let mut layer_ids = ordered_cached_layer_ids(&pack_content_dir);
     // Self-heal a missing or damaged layer cache from the machine's source

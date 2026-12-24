@@ -4972,8 +4972,10 @@ fn checkpoint_packed_layers(name: &str, vm: &VmRecord) -> Result<Option<Checkpoi
         return Ok(None);
     };
     let sidecar = Path::new(sidecar);
-    let shared =
-        crate::agent::read_shared_pack_pointer(&crate::agent::machine_layers_cache_dir(name));
+    let layers_cache_dir = crate::agent::machine_layers_cache_dir(name);
+    #[cfg(target_os = "linux")]
+    crate::agent::reclaim_shared_pack_pointer(&layers_cache_dir, sidecar);
+    let shared = crate::agent::read_shared_pack_pointer(&layers_cache_dir);
     let (artifact_sha256, footer_checksum) = if sidecar.try_exists()? {
         let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar)
             .map_err(|error| Error::agent("read pack footer", error.to_string()))?;

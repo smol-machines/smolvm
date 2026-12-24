@@ -458,17 +458,34 @@ fn pack_has_image_layers(sidecar: &Path) -> bool {
 /// was created from, when the file at its name is not one smolvm kept
 /// ([`super::read_shared_pack_pointer`]): an earlier engine handed the pointer
 /// to the machine's uid at the uid drop, or that uid put another file there.
-/// What that file names is not used: the entry is the one the sidecar in the
-/// machine's record selects. Best effort: once that pack is gone the pointer
-/// stays unfollowed.
+/// What that file names is used only when it is proved to be that pack's
+/// extraction ([`crate::artifact_cache::republish_proved_lease`]); otherwise
+/// the entry is the one the sidecar in the machine's record selects. Best
+/// effort: once that pack is gone too the pointer stays unfollowed.
+///
+/// Every start does this. A machine that has been up since an earlier engine
+/// started it has not had one, so what reads the pointer of a running machine
+/// (a branch, a checkpoint, an export) does it first as well.
 #[cfg(target_os = "linux")]
-fn reclaim_shared_pack_pointer(layers_cache_dir: &Path, sidecar: &Path) {
+pub(crate) fn reclaim_shared_pack_pointer(layers_cache_dir: &Path, sidecar: &Path) {
     let pointer = super::shared_pack_pointer_path(layers_cache_dir);
     match crate::nofollow::read_kept_file(&pointer, 4096) {
         Ok(_) => return,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(_) if !smolvm_pack::extract::shared_extract_enabled() => return,
         Err(_) => {}
+    }
+    match crate::artifact_cache::republish_proved_lease(layers_cache_dir, sidecar) {
+        Ok(true) => {
+            tracing::info!(pointer = %pointer.display(), "published the shared pack pointer again");
+            return;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::debug!(pointer = %pointer.display(), %error, "shared pack pointer names no proved extraction");
+        }
+    }
+    if !smolvm_pack::extract::shared_extract_enabled() {
+        return;
     }
     let published = smolvm_pack::packer::read_footer_from_sidecar(sidecar)
         .map_err(std::io::Error::other)

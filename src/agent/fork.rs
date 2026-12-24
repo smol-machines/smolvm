@@ -4379,10 +4379,24 @@ fn prepare_clone_from_snapshot(
         let golden_layers = crate::agent::machine_layers_cache_dir(golden);
         #[cfg(target_os = "linux")]
         {
+            use crate::artifact_cache::LeaseUse;
             let clone_layers = crate::agent::machine_layers_cache_dir(clone);
-            let copied_shared_lease =
-                crate::artifact_cache::copy_shared_pack_lease(&golden_layers, &clone_layers)
-                    .map_err(|e| Error::agent("copy shared pack lease", e.to_string()))?;
+            // The source may have been up since before this engine: its lease
+            // is taken back first. One made from a checkpoint names no pack,
+            // so nothing of its clone's is mounted from the lease.
+            let lease_use = match golden_rec.source_smolmachine.as_deref() {
+                Some(sidecar) => {
+                    super::reclaim_shared_pack_pointer(&golden_layers, Path::new(sidecar));
+                    LeaseUse::Mount
+                }
+                None => LeaseUse::Retain,
+            };
+            let copied_shared_lease = crate::artifact_cache::copy_shared_pack_lease(
+                &golden_layers,
+                &clone_layers,
+                lease_use,
+            )
+            .map_err(|e| Error::agent("copy shared pack lease", e.to_string()))?;
             if copied_shared_lease.is_none() && smolvm_pack::extract::is_extracted(&golden_layers) {
                 std::os::unix::fs::symlink(&golden_layers, &clone_layers)
                     .map_err(|e| Error::agent("link clone pack dir", e.to_string()))?;
