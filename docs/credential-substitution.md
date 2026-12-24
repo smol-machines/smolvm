@@ -69,8 +69,10 @@ smolvm machine create --name oauth --image curlimages/curl:8.11.1 \
 
 Inside the VM, `curl -d "grant_type=refresh_token&refresh_token=$REFRESH_TOKEN"
 https://auth.example.com/token` sends the host's current file value as one
-percent-encoded form field. The same placeholder in a header and the form body
-of one request is allowed; two different placeholders are refused.
+percent-encoded form field. The placeholder must be the whole value of its
+field; text beside it in the same field (`token=Bearer+$REFRESH_TOKEN`) is
+refused. The same placeholder in a header and the form body of one request is
+allowed; two different placeholders are refused.
 
 The CLI accepts `:body` and `:set-header=HEADER` together in either order:
 `:body:set-header=HEADER` or `:set-header=HEADER:body`.
@@ -303,6 +305,13 @@ the destination. The interceptor reads the TLS server name:
   server-sent events.
 - **Any other host**: the bytes are relayed untouched. The guest sees the real
   server's certificate, and a placeholder in such a request is just a string.
+  The server name is read again whenever the server asks for the ClientHello
+  again (a TLS 1.3 HelloRetryRequest): a connection that then names another
+  host is closed.
+- **A TLS handshake whose server name cannot be read** (a ClientHello that is
+  malformed, or that with its record headers takes more than 16 KiB): the
+  connection is closed. The server could still read from it the name of a host
+  some binding allows, and its responses would go back unchecked.
 
 Bindings changed while the machine runs apply from the next request. A host a
 removed binding allowed stays intercepted until the machine stops, with nothing
@@ -326,6 +335,8 @@ Refused with a `403` and a one-line reason in the body:
 - a placeholder in a routing or framing header (`Host`, `Content-Length`,
   `Transfer-Encoding`, `Connection`, `Cookie`, …);
 - more than one placeholder in a request;
+- under `:body`, a placeholder that is not the whole value of a form field
+  (`name=$TOKEN`, up to the next `&` or the end of the body);
 - a placeholder the machine did not mint, or one whose binding does not allow
   this host or method (`405`).
 
@@ -408,7 +419,11 @@ restarts.
   credential hosts.
 - Request bodies are buffered up to 8 MiB on credential hosts; responses are
   not buffered.
-- An upstream can still return a credential in its response body. This is
+- Values are replaced in responses as they are, or in JSON, percent or Base64
+  spelling. To keep that possible, a request asks for no byte range, compression
+  or charset that hides ASCII (UTF-16, for example), and a response that comes as
+  one anyway is answered with `502` (a gzip or deflate body is decoded instead). An
+  upstream that transforms a value in another way can still return it: this is
   substitution, not data-loss prevention.
 
 ## Comparison with `--secret-env` / `--secret-file`

@@ -9,7 +9,9 @@
 //!    the machine CA, serves HTTP/1.1, replaces the placeholder with the value
 //!    the resolver returns, and forwards the request over a verified TLS
 //!    connection to the destination IP the guest chose;
-//! 4. otherwise splices the raw bytes to the destination untouched.
+//! 4. otherwise splices the raw bytes to the destination untouched, ending
+//!    the flow if a ClientHello its server asks for again (a TLS 1.3
+//!    HelloRetryRequest) names another host than the first.
 //!
 //! Bindings change while the machine runs ([`InterceptorControl`]). A host a
 //! binding stops covering stays intercepted, nothing injected, for as long as
@@ -25,15 +27,16 @@
 //! bindings carry (see [`crate::scrub`]), so a host that reflects a request's
 //! credential cannot hand it to the guest. To keep that check complete,
 //! requests ask for an uncompressed whole response: `Accept-Encoding` is set to
-//! `identity` and range requests are dropped. A server that compresses anyway
-//! has a gzip or deflate body decoded before the check; any other encoding is
-//! refused.
+//! `identity`, and range requests and charsets other than ASCII's supersets are
+//! dropped, or refused when a server answers with one all the same. A server
+//! that compresses anyway has a gzip or deflate body decoded before the check;
+//! any other encoding is refused.
 
 use crate::ca::MachineCa;
 use crate::policy::{placeholder_shaped, CredentialPolicy, PLACEHOLDER_PREFIX};
 use crate::resolver::{CredentialRequest, CredentialResolver, ResolveError};
 use crate::scrub::{Scrubber, Secret, MAX_FORM_LEN};
-use crate::sni::{peek_client_hello, Peek, MAX_CLIENT_HELLO};
+use crate::sni::{peek_client_hello, HelloWatch, Peek, MAX_CLIENT_HELLO};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt};
@@ -586,7 +589,13 @@ async fn handle_flow(state: Arc<State>, mut stream: TcpStream) -> Result<()> {
 
     let host = match peek {
         Peek::ServerName(host) => Some(host),
-        Peek::NoServerName | Peek::Unreadable | Peek::Incomplete => None,
+        Peek::NoServerName => None,
+        // The name it asks for is unknown, not absent: the server may still read one from it, and spliced it
+        // would reach a host a binding covers with nothing scrubbed and no change of bindings able to end it.
+        Peek::Unreadable | Peek::Incomplete => {
+            tracing::warn!(machine = %state.machine, %destination, "TLS opening whose server name cannot be read; refused");
+            anyhow::bail!("TLS opening to {destination} whose server name cannot be read");
+        }
     };
     // Chosen under the spliced-flow lock, which a change of bindings takes to pick the flows it ends: a flow
     // spliced here is one that change sees. A host a pending change will cover waits for it.
@@ -633,7 +642,8 @@ async fn handle_flow(state: Arc<State>, mut stream: TcpStream) -> Result<()> {
 
 /// Reads the guest's first bytes into `buffered` until they show whether the
 /// flow opens with a ClientHello and which server it names. A stream that
-/// closes first, or a hello larger than the parser accepts, names none.
+/// closes first names none. A hello that is still incomplete after the most
+/// bytes the parser accepts is unreadable, not one without a name.
 async fn read_client_hello<R: AsyncRead + Unpin>(
     stream: &mut R,
     buffered: &mut Vec<u8>,
@@ -649,7 +659,7 @@ async fn read_client_hello<R: AsyncRead + Unpin>(
                 }
                 buffered.extend_from_slice(&chunk[..n]);
             }
-            Peek::Incomplete => return Ok(Peek::NoServerName),
+            Peek::Incomplete => return Ok(Peek::Unreadable),
             decided => return Ok(decided),
         }
     }
@@ -665,7 +675,8 @@ async fn read_preamble(state: &State, stream: &mut TcpStream) -> Result<SocketAd
     Ok(state.endpoint.read_preamble(&full[..])?)
 }
 
-/// Splice a flow through untouched until either side closes, or a change of bindings covering its host ends it.
+/// Splice a flow through untouched until either side closes, a change of bindings covering its host ends it, or it
+/// names another host in a later ClientHello.
 /// Dropping `guard` with the sockets tells that change the flow is gone.
 async fn passthrough(
     mut guest: TcpStream,
@@ -676,9 +687,9 @@ async fn passthrough(
     let splice = guard.0.clone();
     let relay = async {
         let _ = upstream.set_nodelay(true);
-        upstream.write_all(&buffered).await?;
+        relay_hellos(&mut guest, &mut upstream, buffered, splice.host.as_deref()).await?;
         let _ = tokio::io::copy_bidirectional(&mut guest, &mut upstream).await;
-        Ok::<_, std::io::Error>(())
+        Ok::<_, anyhow::Error>(())
     };
     tokio::select! {
         relayed = relay => relayed?,
@@ -690,6 +701,59 @@ async fn passthrough(
     drop(upstream);
     drop(guard);
     Ok(())
+}
+
+/// Carry a spliced flow, `buffered` first, for as long as it may show another ClientHello: a TLS server that answers
+/// one with a HelloRetryRequest reads a second, and may serve the host that one names. Each must name the `host` the
+/// flow was spliced for, or it would reach a host a binding covers with nothing checked. Returns once no other can
+/// follow, or a side has stopped sending.
+async fn relay_hellos(
+    guest: &mut TcpStream,
+    upstream: &mut TcpStream,
+    buffered: Vec<u8>,
+    host: Option<&str>,
+) -> Result<()> {
+    let mut watch = HelloWatch::default();
+    let mut sent = buffered;
+    let mut answer = [0u8; 4096];
+    loop {
+        // Judged before it is passed on: the server never has a whole hello that was not.
+        for peek in watch.client(&sent) {
+            let named = match peek {
+                Peek::ServerName(name) => Some(name),
+                Peek::NoServerName => None,
+                Peek::Unreadable | Peek::Incomplete => {
+                    anyhow::bail!("spliced flow for {host:?} sent TLS that cannot be followed")
+                }
+            };
+            anyhow::ensure!(
+                named.as_deref() == host,
+                "spliced flow for {host:?} named {named:?} in a ClientHello"
+            );
+        }
+        upstream.write_all(&sent).await?;
+        sent.resize(4096, 0);
+        let read = loop {
+            if watch.is_over() {
+                return Ok(());
+            }
+            tokio::select! {
+                read = guest.read(&mut sent) => break read?,
+                read = upstream.read(&mut answer) => {
+                    let read = read?;
+                    if read == 0 {
+                        return Ok(());
+                    }
+                    watch.server(&answer[..read]);
+                    guest.write_all(&answer[..read]).await?;
+                }
+            }
+        };
+        if read == 0 {
+            return Ok(());
+        }
+        sent.truncate(read);
+    }
 }
 
 async fn terminate(
@@ -1220,11 +1284,19 @@ impl State {
                     "smolvm credentials: header substitution is disabled for this binding",
                 ));
             }
-            if body_placeholder.is_some() && !binding.injection_location.body {
-                return Ok(text(
-                    StatusCode::FORBIDDEN,
-                    "smolvm credentials: body substitution is disabled for this binding",
-                ));
+            if body_placeholder.is_some() {
+                if !binding.injection_location.body {
+                    return Ok(text(
+                        StatusCode::FORBIDDEN,
+                        "smolvm credentials: body substitution is disabled for this binding",
+                    ));
+                }
+                if !is_whole_form_value(&body, placeholder) {
+                    return Ok(text(
+                        StatusCode::FORBIDDEN,
+                        "smolvm credentials: a body placeholder must be a whole form field value",
+                    ));
+                }
             }
             let secret = match self
                 .resolve(
@@ -1325,6 +1397,15 @@ impl State {
         );
         headers.remove(header::RANGE);
         headers.remove(header::IF_RANGE);
+        // Apache httpd reads the first like `Range`, Azure storage the second,
+        // which on a write says where the body goes.
+        headers.remove("request-range");
+        if matches!(parts.method, Method::GET | Method::HEAD) {
+            headers.remove("x-ms-range");
+        }
+        // Nor may the guest pick a charset the check cannot read through.
+        headers.remove(header::ACCEPT_CHARSET);
+        keep_readable_charsets(&mut headers);
         let method = parts.method.clone();
 
         if !carried.is_empty() && !Arc::ptr_eq(&live, &self.bindings()) {
@@ -1353,6 +1434,22 @@ impl State {
         let has_body = method != Method::HEAD
             && status != StatusCode::NO_CONTENT
             && status != StatusCode::NOT_MODIFIED;
+        if has_body {
+            let refused = if is_partial(&response_headers) {
+                Some("part of a response")
+            } else if response_charsets(&response_headers).any(|charset| hides_ascii(&charset)) {
+                Some("a response in a charset")
+            } else {
+                None
+            };
+            if let Some(what) = refused {
+                tracing::warn!(machine = %self.machine, host, "credential host sent {what} that cannot be checked; refused");
+                return Ok(text(
+                    StatusCode::BAD_GATEWAY,
+                    format!("smolvm credentials: the host sent {what} that could not be checked for credentials"),
+                ));
+            }
+        }
         let encodings: Vec<String> = response_headers
             .get_all(header::CONTENT_ENCODING)
             .iter()
@@ -1720,6 +1817,161 @@ fn find_body_placeholder(
     Ok(Some(placeholder.to_string()))
 }
 
+/// Split a header value at `separator`, except inside a quoted string.
+fn split_unquoted(value: &str, separator: char) -> Vec<&str> {
+    let (mut parts, mut start) = (Vec::new(), 0);
+    let (mut quoted, mut escaped) = (false, false);
+    for (at, c) in value.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            c if c == separator && !quoted => {
+                parts.push(&value[start..at]);
+                start = at + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
+/// The charset a media type parameter (`charset=utf-8`) names, lowercased.
+fn charset_parameter(parameter: &str) -> Option<String> {
+    let (name, value) = parameter.split_once('=')?;
+    name.trim()
+        .eq_ignore_ascii_case("charset")
+        .then(|| value.replace(['"', '\\'], "").trim().to_ascii_lowercase())
+}
+
+/// Whether text in `charset` spells ASCII in other bytes than ASCII does, so a
+/// credential value in it matches none of the forms the scrubber looks for.
+fn hides_ascii(charset: &str) -> bool {
+    const EBCDIC: &[u16] = &[
+        37, 273, 277, 278, 280, 284, 285, 290, 297, 420, 423, 424, 500, 838, 870, 871, 875, 880,
+        905, 918, 924, 1025, 1026, 1047, 1112, 1122, 1123, 1140, 1141, 1142, 1143, 1144, 1145,
+        1146, 1147, 1148, 1149,
+    ];
+    let name: String = charset
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let name = name.strip_prefix("cs").unwrap_or(&name);
+    if name.contains("utf8") {
+        return false;
+    }
+    let name = name.strip_prefix('x').unwrap_or(name);
+    let page = ["ibm", "cp", "ccsid"]
+        .iter()
+        .fold(name, |name, prefix| {
+            name.strip_prefix(prefix).unwrap_or(name)
+        })
+        .trim_start_matches('0')
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    ["utf16", "utf32", "utf7", "ucs", "iso10646", "unicode"]
+        .iter()
+        .any(|family| name.starts_with(family))
+        || name.contains("ebcdic")
+        || page.parse().is_ok_and(|page| EBCDIC.contains(&page))
+}
+
+/// Drop from `Accept` each charset parameter that asks for text the scrubber
+/// cannot read.
+fn keep_readable_charsets(headers: &mut header::HeaderMap) {
+    let accepts = |value: &header::HeaderValue| {
+        let kept: Vec<String> = split_unquoted(value.to_str().ok()?, ',')
+            .into_iter()
+            .map(|range| {
+                split_unquoted(range, ';')
+                    .into_iter()
+                    .filter(|part| !charset_parameter(part).is_some_and(|c| hides_ascii(&c)))
+                    .collect::<Vec<_>>()
+                    .join(";")
+            })
+            .collect();
+        header::HeaderValue::from_str(&kept.join(",")).ok()
+    };
+    let kept: Vec<_> = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(accepts)
+        .collect();
+    headers.remove(header::ACCEPT);
+    for value in kept {
+        headers.append(header::ACCEPT, value);
+    }
+}
+
+/// The charsets a response's `Content-Type` names.
+fn response_charsets(headers: &header::HeaderMap) -> impl Iterator<Item = String> + '_ {
+    headers
+        .get_all(header::CONTENT_TYPE)
+        .iter()
+        .flat_map(|value| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            split_unquoted(&value, ';')
+                .into_iter()
+                .filter_map(charset_parameter)
+                .collect::<Vec<_>>()
+        })
+}
+
+/// Whether a response carries only some bytes of a body: a value cut by the
+/// edge of such a range matches nothing. A range of anything else, like the
+/// rows some APIs page through, is a whole body.
+fn is_partial(headers: &header::HeaderMap) -> bool {
+    let multipart = headers.get_all(header::CONTENT_TYPE).iter().any(|value| {
+        value
+            .as_bytes()
+            .trim_ascii_start()
+            .get(..20)
+            .is_some_and(|mime| mime.eq_ignore_ascii_case(b"multipart/byteranges"))
+    });
+    multipart
+        || headers.get_all(header::CONTENT_RANGE).iter().any(|value| {
+            let value = String::from_utf8_lossy(value.as_bytes()).to_ascii_lowercase();
+            let Some(range) = value.trim().strip_prefix("bytes") else {
+                return false;
+            };
+            let range = range.trim_start_matches([' ', '\t', '=', ':']);
+            // `*/N` says how long the body is and carries none of it.
+            if range.starts_with('*') {
+                return false;
+            }
+            let whole = range.split_once('/').and_then(|(span, total)| {
+                let (first, last) = span.split_once('-')?;
+                let last: u64 = last.trim().parse().ok()?;
+                let total: u64 = total.trim().parse().ok()?;
+                Some(first.trim() == "0" && last.checked_add(1) == Some(total))
+            });
+            whole != Some(true)
+        })
+}
+
+/// Whether `placeholder` is the whole value of one field, `name=value`, of the
+/// form `body` it was found in.
+///
+/// Guest bytes next to it in the same field would be decoded together with the
+/// value: `%4` takes the value's first character into its escape, `\u00`
+/// inside a JSON field its first two. The server's echo of that is no form of
+/// the value the response scrubber looks for.
+fn is_whole_form_value(body: &[u8], placeholder: &str) -> bool {
+    let Some(start) = find(body, placeholder.as_bytes()) else {
+        return false;
+    };
+    let field = body[..start]
+        .iter()
+        .rposition(|&c| c == b'&')
+        .map_or(0, |separator| separator + 1);
+    matches!(
+        body[field..start].split_last(),
+        Some((b'=', name)) if !name.contains(&b'=')
+    ) && matches!(body.get(start + placeholder.len()), None | Some(b'&'))
+}
+
 /// Percent-encode the secret as one form field value: separators and control
 /// characters in a credential must never become new fields in the request.
 fn form_encode(secret: &[u8]) -> String {
@@ -2042,6 +2294,7 @@ mod tests {
                             let (encoding, range) =
                                 (get(header::ACCEPT_ENCODING), get(header::RANGE));
                             let path = request.uri().path().to_string();
+                            let headers = request.headers().clone();
                             let body = request.into_body().collect().await.unwrap().to_bytes();
                             recorded_bodies
                                 .lock()
@@ -2072,6 +2325,34 @@ mod tests {
                                     ))
                                     .map_err(|never| match never {})
                                     .boxed();
+                                    reply
+                                }
+                                // What the server was asked for, by name.
+                                "/asked" => {
+                                    let mut reply = text(StatusCode::OK, "");
+                                    let asked: String = headers
+                                        .iter()
+                                        .map(|(name, value)| format!("{name}: {value:?}\n"))
+                                        .collect();
+                                    *reply.body_mut() = Full::new(Bytes::from(asked))
+                                        .map_err(|never| match never {})
+                                        .boxed();
+                                    reply
+                                }
+                                // A server that answers as `x-reply-*` says, whatever it is asked.
+                                "/reply" => {
+                                    let mut reply = text(StatusCode::OK, "rows");
+                                    if let Some(range) = headers.get("x-reply-range") {
+                                        *reply.status_mut() = StatusCode::PARTIAL_CONTENT;
+                                        reply
+                                            .headers_mut()
+                                            .insert(header::CONTENT_RANGE, range.clone());
+                                    }
+                                    if let Some(kind) = headers.get("x-reply-type") {
+                                        reply
+                                            .headers_mut()
+                                            .insert(header::CONTENT_TYPE, kind.clone());
+                                    }
                                     reply
                                 }
                                 // A server that compresses whatever it is asked.
@@ -3329,6 +3610,7 @@ mod tests {
             StaticResolver::new().with("refresh", "real"),
         )
         .await;
+        let after_an_escape = format!("%4{}", f.placeholder);
         for (method, content_type, value, expected) in [
             ("POST", "application/json", f.placeholder.as_str(), "415"),
             (
@@ -3341,6 +3623,12 @@ mod tests {
                 "POST",
                 "application/x-www-form-urlencoded",
                 "SMOL_PLACEHOLDER_FORGED_0123456789ABCDEF0123456789ABCDEF",
+                "403",
+            ),
+            (
+                "POST",
+                "application/x-www-form-urlencoded",
+                after_an_escape.as_str(),
                 "403",
             ),
         ] {
@@ -3493,6 +3781,35 @@ mod tests {
         )
         .is_err());
         assert_eq!(form_encode(b"a+b&c=d\n"), "a%2Bb%26c%3Dd%0A");
+    }
+
+    #[test]
+    fn a_form_body_placeholder_is_a_whole_field_value() {
+        let p = "SMOL_PLACEHOLDER_X_1";
+        for body in [
+            format!("token={p}"),
+            format!("grant_type=refresh_token&token={p}"),
+            format!("token={p}&grant_type=refresh_token"),
+            format!("a=b&token={p}&c=d"),
+        ] {
+            assert!(is_whole_form_value(body.as_bytes(), p), "{body}");
+        }
+        for body in [
+            // An unfinished escape would take in the start of the value.
+            format!("note=%4{p}"),
+            format!("note=%{p}"),
+            format!("payload=%7B%22text%22%3A%22%5Cu00{p}%22%7D"),
+            format!("note=%4={p}"),
+            format!("note=x{p}"),
+            format!("note={p}-x"),
+            format!("note={p}%"),
+            format!("note={p}="),
+            format!("{p}=note"),
+            format!("a=b&{p}"),
+            p.to_string(),
+        ] {
+            assert!(!is_whole_form_value(body.as_bytes(), p), "{body}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3703,6 +4020,105 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_guest_cannot_ask_for_a_response_that_cannot_be_checked() {
+        let f = fixture().await;
+        let request = format!(
+            "GET /asked HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\nRequest-Range: bytes=0-29\r\nx-ms-range: bytes=0-29\r\nAccept-Charset: utf-16\r\nAccept: text/plain; charset=\"UTF-16\"; q=0.9, application/json; charset=utf-8\r\nConnection: close\r\n\r\n",
+            f.placeholder
+        );
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+            .await
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(response.starts_with("http/1.1 200"), "{response}");
+        for dropped in ["request-range", "x-ms-range", "accept-charset", "utf-16"] {
+            assert!(!response.contains(dropped), "{dropped}: {response}");
+        }
+        assert!(
+            response.contains("text/plain; q=0.9, application/json; charset=utf-8"),
+            "{response}"
+        );
+        // On a write it says where the body goes, and asks for no part of a response.
+        let write = request.replacen("GET", "PUT", 1);
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &write)
+            .await
+            .unwrap();
+        assert!(response.contains("x-ms-range"), "{response}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_response_in_part_or_in_a_charset_that_hides_values_is_refused() {
+        let f = fixture().await;
+        for (header, value, status) in [
+            ("range", "bytes 0-29/57", 502),
+            ("range", "bytes 30-56/57", 502),
+            ("range", "bytes 0-29/*", 502),
+            ("type", "multipart/byteranges; boundary=x", 502),
+            ("type", "application/json; charset=utf-16", 502),
+            ("type", "text/plain;Charset=\"UTF-16LE\"", 502),
+            ("type", "text/plain; charset=IBM037", 502),
+            // All of a body, and ranges of rows rather than bytes.
+            ("range", "bytes 0-3/4", 206),
+            ("range", "0-24/3573458", 206),
+            ("range", "items 0-24/*", 206),
+            ("type", "text/html; charset=ISO-8859-1", 200),
+            ("type", "text/html; charset=shift_jis", 200),
+            ("type", "text/event-stream", 200),
+        ] {
+            let request = format!(
+                "GET /reply HTTP/1.1\r\nHost: {CRED_HOST}\r\nX-Reply-{header}: {value}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                f.placeholder
+            );
+            let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+                .await
+                .unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{value}: {response}"
+            );
+        }
+    }
+
+    #[test]
+    fn charsets_that_spell_ascii_in_other_bytes_are_known() {
+        for charset in [
+            "utf-16",
+            "utf-16be",
+            "x-utf-16le-bom",
+            "utf-32",
+            "utf-7",
+            "ucs-2",
+            "csunicode",
+            "iso-10646-ucs-2",
+            "ibm037",
+            "cp500",
+            "cp1140",
+            "ebcdic-cp-us",
+            "ibm01140",
+            "x-ibm037",
+        ] {
+            assert!(hides_ascii(charset), "{charset}");
+        }
+        for charset in [
+            "utf-8",
+            "utf8",
+            "unicode-1-1-utf-8",
+            "us-ascii",
+            "iso-8859-1",
+            "windows-1252",
+            "cp1252",
+            "ibm437",
+            "gb18030",
+            "big5",
+            "euc-kr",
+            "koi8-r",
+            "",
+        ] {
+            assert!(!hides_ascii(charset), "{charset}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_encoding_that_cannot_be_checked_is_refused() {
         let f = fixture().await;
         let request =
@@ -3819,5 +4235,126 @@ mod tests {
             .unwrap();
         assert_eq!(peek, Peek::ServerName(CRED_HOST.into()));
         assert_eq!(buffered, hello);
+    }
+
+    /// `hello`'s handshake bytes re-framed as records of at most `size` bytes.
+    fn reframed(hello: &[u8], size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in hello[5..].chunks(size) {
+            out.extend_from_slice(&[0x16, 0x03, 0x01]);
+            out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_client_hello_past_what_the_parser_accepts_is_unreadable_not_nameless() {
+        // Larger than the parser takes, in two records as a TLS client sends it.
+        let large = padded_client_hello(CRED_HOST, MAX_CLIENT_HELLO);
+        let large = reframed(&large, MAX_CLIENT_HELLO);
+        // One the parser takes, cut into records whose headers carry it past what is buffered.
+        let split = padded_client_hello(CRED_HOST, 4096);
+        let split = reframed(&split, 1);
+        for hello in [large, split] {
+            let mut buffered = Vec::new();
+            let peek = read_client_hello(&mut &hello[..], &mut buffered)
+                .await
+                .unwrap();
+            assert_eq!(peek, Peek::Unreadable);
+        }
+    }
+
+    /// A ClientHello too large to read still names the credential host to the server: spliced through, the guest
+    /// would read back there, unscrubbed, a value a binding sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_hello_too_large_to_read_is_refused_not_spliced() {
+        let f = fixture_with_secret("ghp_largehellosecret135").await;
+        let store = format!(
+            "GET /store HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            f.placeholder
+        );
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &store)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+        // A guest that trusts the real server too, padding its hello past 16 KiB with protocol names.
+        let mut config = (*client_config(&f.upstream.cert_pem)).clone();
+        config.alpn_protocols = (1..=66u8).map(|i| vec![i; 255]).collect();
+        config.alpn_protocols.push(b"http/1.1".to_vec());
+        let mut tcp = TcpStream::connect(f.interceptor.endpoint().addr)
+            .await
+            .unwrap();
+        tcp.write_all(&f.interceptor.endpoint().preamble(f.upstream.addr))
+            .await
+            .unwrap();
+        let mut verdict = [0xffu8; 1];
+        tcp.read_exact(&mut verdict).await.unwrap();
+        assert_eq!(verdict[0], 0, "interceptor could not reach the upstream");
+        let name = ServerName::try_from(CRED_HOST.to_string()).unwrap();
+        let response = match TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+        {
+            Ok(mut tls) => {
+                let read = format!("GET /read HTTP/1.1\r\nHost: {CRED_HOST}\r\n\r\n");
+                exchange(&mut tls, &read).await
+            }
+            Err(_) => String::new(),
+        };
+        assert!(
+            !response.contains("ghp_largehellosecret135"),
+            "read back past the interceptor: {response}"
+        );
+        assert!(response.is_empty(), "connection relayed: {response}");
+        assert!(f.interceptor.state.spliced.lock().unwrap().is_empty());
+    }
+
+    /// A server that answers a ClientHello with a HelloRetryRequest may serve the host the second one names: a
+    /// flow spliced for the first name would read a credential host's responses unscrubbed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spliced_flow_that_names_another_host_when_asked_to_retry_is_ended() {
+        let f = fixture().await;
+        let mut retry = vec![
+            0x16, 0x03, 0x03, 0x00, 0x2c, 0x02, 0x00, 0x00, 0x28, 0x03, 0x03,
+        ];
+        retry.extend_from_slice(&crate::sni::HELLO_RETRY_RANDOM);
+        retry.extend_from_slice(&[0x00, 0x13, 0x01, 0x00, 0x00, 0x00]);
+        for (second, spliced) in [(OTHER_HOST, true), (CRED_HOST, false)] {
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut guest = TcpStream::connect(f.interceptor.endpoint().addr)
+                .await
+                .unwrap();
+            let preamble = f
+                .interceptor
+                .endpoint()
+                .preamble(server.local_addr().unwrap());
+            guest.write_all(&preamble).await.unwrap();
+            let first = padded_client_hello(OTHER_HOST, 0);
+            guest.write_all(&first).await.unwrap();
+            let (mut upstream, _) = server.accept().await.unwrap();
+            let mut hello = vec![0u8; first.len()];
+            upstream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, first);
+
+            upstream.write_all(&retry).await.unwrap();
+            let mut answer = vec![0u8; 1 + retry.len()];
+            guest.read_exact(&mut answer).await.unwrap();
+            assert_eq!(answer[1..], retry);
+            let second = padded_client_hello(second, 0);
+            guest.write_all(&second).await.unwrap();
+            let _ = guest.shutdown().await;
+
+            let mut rest = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(10), upstream.read_to_end(&mut rest))
+                .await
+                .expect("the flow was left open");
+            if spliced {
+                assert_eq!(rest, second);
+            } else {
+                assert!(rest.is_empty(), "the second hello reached the host");
+            }
+        }
     }
 }
