@@ -26,7 +26,10 @@ const DNS_RR_TTL_OFFSET: usize = 4;
 const DNS_RR_RDLEN_OFFSET: usize = 8;
 const DNS_CLASS_IN: u16 = 1;
 const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_CNAME: u16 = 5;
 const DNS_TYPE_AAAA: u16 = 28;
+const DNS_TYPE_IXFR: u16 = 251;
+const DNS_TYPE_AXFR: u16 = 252;
 const DNS_A_RDATA_LEN: usize = 4;
 const DNS_AAAA_RDATA_LEN: usize = 16;
 pub const DNS_RCODE_SERVFAIL: u16 = 2;
@@ -40,6 +43,9 @@ const DNS_POINTER_TAG: u8 = 0xc0;
 const DNS_POINTER_MASK: u8 = 0xc0;
 const DNS_POINTER_OFFSET_MASK: u8 = 0x3f;
 const DNS_MAX_COMPRESSION_JUMPS: usize = 16;
+/// Longest CNAME chain followed from the question name; resolvers give up at
+/// about this length themselves.
+const DNS_MAX_CNAME_CHAIN: usize = 16;
 const DNS_MAX_LABEL_LEN: usize = 63;
 
 /// The gateway's own name: the guest's stand-in for "the host" (a guest flow
@@ -97,14 +103,41 @@ pub fn question_name(packet: &[u8]) -> Option<String> {
     Some(name)
 }
 
-/// Extract `(IpAddr, ttl)` pairs from the A and AAAA records in a DNS response.
+/// Whether the name [`question_name`] reads is reached through a compression
+/// pointer. A question is the first name in a message and has none before it
+/// to point at, so a pointer there leads into bytes that are not a name at all
+/// (EDNS option data, say): bytes a forwarder may rewrite and a resolver may
+/// read differently. No resolver library sends such a query.
+pub fn question_is_compressed(packet: &[u8]) -> bool {
+    if read_u16(packet, DNS_QDCOUNT_OFFSET) != Some(DNS_ONE_QUESTION) {
+        return false;
+    }
+    let mut pos = DNS_HEADER_LEN;
+    while let Some(&len) = packet.get(pos) {
+        if len & DNS_POINTER_MASK == DNS_POINTER_TAG {
+            return true;
+        }
+        if len == 0 || len & DNS_POINTER_MASK != 0 {
+            return false;
+        }
+        pos += 1 + len as usize;
+    }
+    false
+}
+
+/// Extract `(IpAddr, ttl)` pairs from the A and AAAA records in a DNS response
+/// that answer its question: those owned by the name asked, or by a name its
+/// CNAME chain leads to. A record for any other owner sharing the answer
+/// section (a zone transfer lists the whole zone there) is not an address of
+/// the name asked.
 pub fn answer_ip_records(packet: &[u8]) -> Vec<(IpAddr, u32)> {
     parse_answer_ip_records(packet).unwrap_or_default()
 }
 
 /// Whether `packet` is a plain standard query: not a response, opcode QUERY,
-/// one question and no answer or authority records. Only such a message is
-/// forwarded for a name the allow list learns addresses from.
+/// one question and no answer or authority records, and not a request for a
+/// zone transfer, whose reply lists every other name of the zone. Only such a
+/// message is forwarded for a name the allow list learns addresses from.
 pub fn is_plain_query(packet: &[u8]) -> bool {
     let read = |offset| read_u16(packet, offset);
     packet.len() >= DNS_HEADER_LEN
@@ -113,6 +146,14 @@ pub fn is_plain_query(packet: &[u8]) -> bool {
         && read(DNS_QDCOUNT_OFFSET) == Some(DNS_ONE_QUESTION)
         && read(DNS_ANCOUNT_OFFSET) == Some(0)
         && read(DNS_NSCOUNT_OFFSET) == Some(0)
+        && !is_zone_transfer(packet)
+}
+
+/// Whether the question asks for a zone transfer (AXFR or IXFR).
+fn is_zone_transfer(packet: &[u8]) -> bool {
+    question_section_end(packet)
+        .and_then(|end| read_u16(packet, end - DNS_QUESTION_FIXED_LEN))
+        .is_some_and(|qtype| qtype == DNS_TYPE_AXFR || qtype == DNS_TYPE_IXFR)
 }
 
 fn parse_answer_ip_records(packet: &[u8]) -> Option<Vec<(IpAddr, u32)>> {
@@ -126,21 +167,16 @@ fn parse_answer_ip_records(packet: &[u8]) -> Option<Vec<(IpAddr, u32)>> {
     if flags & DNS_FLAG_RESPONSE == 0 || flags & DNS_RCODE_MASK != 0 {
         return None;
     }
-    let qdcount = read_u16(packet, DNS_QDCOUNT_OFFSET)? as usize;
     let ancount = read_u16(packet, DNS_ANCOUNT_OFFSET)? as usize;
-    let mut offset = DNS_HEADER_LEN;
-
-    for _ in 0..qdcount {
-        let (_, after_name) = read_name(packet, offset)?;
-        if after_name + DNS_QUESTION_FIXED_LEN > packet.len() {
-            return None;
-        }
-        offset = after_name + DNS_QUESTION_FIXED_LEN;
-    }
+    // The one question names whose addresses these are. A record's place in
+    // the answer section does not: a zone transfer lists every owner there.
+    let question = question_name(packet)?;
+    let mut offset = question_section_end(packet)?;
 
     let mut ips = Vec::new();
+    let mut aliases = Vec::new();
     for _ in 0..ancount {
-        let (_, after_name) = read_name(packet, offset)?;
+        let (owner, after_name) = read_name(packet, offset)?;
         if after_name + DNS_RR_FIXED_LEN > packet.len() {
             return None;
         }
@@ -157,6 +193,7 @@ fn parse_answer_ip_records(packet: &[u8]) -> Option<Vec<(IpAddr, u32)>> {
         }
         if class == DNS_CLASS_IN && rr_type == DNS_TYPE_A && rdlen == DNS_A_RDATA_LEN {
             ips.push((
+                owner,
                 IpAddr::V4(Ipv4Addr::new(
                     packet[offset],
                     packet[offset + 1],
@@ -169,11 +206,33 @@ fn parse_answer_ip_records(packet: &[u8]) -> Option<Vec<(IpAddr, u32)>> {
             let octets: [u8; DNS_AAAA_RDATA_LEN] = packet[offset..offset + DNS_AAAA_RDATA_LEN]
                 .try_into()
                 .ok()?;
-            ips.push((IpAddr::V6(Ipv6Addr::from(octets)), ttl));
+            ips.push((owner, IpAddr::V6(Ipv6Addr::from(octets)), ttl));
+        } else if class == DNS_CLASS_IN && rr_type == DNS_TYPE_CNAME {
+            // A target that runs past its record is no alias.
+            if let Some((target, end)) = read_name(packet, offset) {
+                if end <= offset + rdlen {
+                    aliases.push((owner, target));
+                }
+            }
         }
         offset += rdlen;
     }
-    Some(ips)
+
+    // Follow the question's CNAME chain, in whatever order its links came.
+    let mut answering = vec![question];
+    for _ in 0..DNS_MAX_CNAME_CHAIN {
+        let last = &answering[answering.len() - 1];
+        let Some((_, target)) = aliases.iter().find(|(owner, _)| owner == last) else {
+            break;
+        };
+        answering.push(target.clone());
+    }
+    Some(
+        ips.into_iter()
+            .filter(|(owner, _, _)| answering.contains(owner))
+            .map(|(_, ip, ttl)| (ip, ttl))
+            .collect(),
+    )
 }
 
 /// A NOERROR answer for the gateway's own name ([`GATEWAY_HOSTNAME`]): an A
@@ -327,8 +386,11 @@ fn read_name(packet: &[u8], offset: usize) -> Option<(String, usize)> {
         if len > DNS_MAX_LABEL_LEN || pos + len > packet.len() {
             return None;
         }
-        let label = std::str::from_utf8(&packet[pos..pos + len]).ok()?;
-        labels.push(escape_label(label).to_ascii_lowercase());
+        // A label is arbitrary bytes, and a resolver forwards them as they
+        // are. One that is not UTF-8 is read with U+FFFD in place of the bad
+        // bytes, so policy still sees the domains the name is under.
+        let label = String::from_utf8_lossy(&packet[pos..pos + len]);
+        labels.push(escape_label(&label).to_ascii_lowercase());
         pos += len;
         if !jumped {
             next_offset = pos;
@@ -405,6 +467,13 @@ mod tests {
         let mut notify = query_for("api.example.com");
         notify[2] |= 4 << 3; // opcode NOTIFY
         assert!(!is_plain_query(&notify));
+        for qtype in [DNS_TYPE_AXFR, DNS_TYPE_IXFR] {
+            let mut transfer = query_for("api.example.com");
+            let qtype_offset = transfer.len() - DNS_QUESTION_FIXED_LEN;
+            transfer[qtype_offset..qtype_offset + DNS_U16_LEN]
+                .copy_from_slice(&qtype.to_be_bytes());
+            assert!(!is_plain_query(&transfer), "a transfer lists other names");
+        }
 
         let mut echoed = forged.clone();
         echoed[2] |= 0x80; // QR
@@ -454,6 +523,48 @@ mod tests {
         // that escape stands for.
         assert_eq!(escape_label("a\\046b"), "a\\092046b");
         assert_eq!(escape_label("a.b"), "a\\046b");
+    }
+
+    // Label bytes are the guest's to choose. A name that could not be read
+    // would be one no policy can match, and a resolver still resolves it.
+    #[test]
+    fn a_label_that_is_not_utf8_keeps_its_parent_domains() {
+        let mut query = query_for("x.watched.example");
+        query[DNS_HEADER_LEN + 1] = 0xff;
+        assert_eq!(
+            question_name(&query).as_deref(),
+            Some("\u{fffd}.watched.example")
+        );
+        assert!(hostname_allowed(
+            &question_name(&query).unwrap(),
+            &["watched.example".to_string()]
+        ));
+        assert!(!hostname_allowed(
+            &question_name(&query).unwrap(),
+            &["=x.watched.example".to_string()]
+        ));
+    }
+
+    // A question name reached through a pointer is told apart from one
+    // written out, wherever in the name the pointer is.
+    #[test]
+    fn tells_a_compressed_question_name() {
+        let plain = query_for("www.example.com");
+        assert!(!question_is_compressed(&plain));
+        assert!(!question_is_compressed(&plain[..20]), "cut short");
+        assert!(!question_is_compressed(&[0, 1, 2]));
+
+        // The whole name, then only its tail, read from behind the question.
+        let mut whole = plain[..12].to_vec();
+        whole.extend_from_slice(&[0xc0, 18, 0, 1, 0, 1]);
+        whole.extend_from_slice(&plain[12..29]);
+        assert_eq!(question_name(&whole).as_deref(), Some("www.example.com"));
+        assert!(question_is_compressed(&whole));
+        let mut tail = plain.clone();
+        tail.splice(16..29, [0xc0, 22]);
+        tail.extend_from_slice(&plain[16..29]);
+        assert_eq!(question_name(&tail).as_deref(), Some("www.example.com"));
+        assert!(question_is_compressed(&tail));
     }
 
     #[test]
@@ -578,6 +689,57 @@ mod tests {
                 (IpAddr::V4(Ipv4Addr::new(104, 16, 132, 229)), 300),
                 (IpAddr::V6(v6), 600),
             ]
+        );
+    }
+
+    /// One IN record: `owner` and `rdata` as wire bytes.
+    fn record(owner: &[u8], rr_type: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut rr = owner.to_vec();
+        rr.extend_from_slice(&rr_type.to_be_bytes());
+        rr.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        rr.extend_from_slice(&60u32.to_be_bytes());
+        rr.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        rr.extend_from_slice(rdata);
+        rr
+    }
+
+    // An answer section can hold records of other owners (a zone transfer
+    // lists the whole zone): only the name asked, and the names its CNAME
+    // chain leads to, give it addresses.
+    #[test]
+    fn extracts_only_records_answering_the_question() {
+        let apex = [DNS_POINTER_TAG, DNS_HEADER_LEN as u8];
+        let mut transfer = query_for("example.com");
+        transfer[2] = 0x81;
+        transfer[7] = 0x03; // ancount = 3
+        transfer.extend(record(&apex, DNS_TYPE_A, &[192, 0, 2, 1]));
+        transfer.extend(record(b"\x05admin\xc0\x0c", DNS_TYPE_A, &[192, 0, 2, 2]));
+        transfer.extend(record(
+            b"\x02db\xc0\x0c",
+            DNS_TYPE_AAAA,
+            &Ipv6Addr::LOCALHOST.octets(),
+        ));
+        assert_eq!(
+            answer_ip_records(&transfer),
+            vec![(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 60)]
+        );
+
+        // example.com -> cdn.example.com -> edge.example.com, links out of
+        // order and the owner in another case.
+        let mut chained = query_for("example.com");
+        chained[2] = 0x81;
+        chained[7] = 0x04; // ancount = 4
+        chained.extend(record(b"\x04EDGE\xc0\x0c", DNS_TYPE_A, &[192, 0, 2, 3]));
+        chained.extend(record(
+            b"\x03cdn\xc0\x0c",
+            DNS_TYPE_CNAME,
+            b"\x04edge\xc0\x0c",
+        ));
+        chained.extend(record(&apex, DNS_TYPE_CNAME, b"\x03cdn\xc0\x0c"));
+        chained.extend(record(b"\x05admin\xc0\x0c", DNS_TYPE_A, &[192, 0, 2, 2]));
+        assert_eq!(
+            answer_ip_records(&chained),
+            vec![(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)), 60)]
         );
     }
 

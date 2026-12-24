@@ -98,7 +98,7 @@ enum Arrival {
     Adopt(u64, Box<NewTcpConnection>),
     Opened {
         id: u64,
-        result: io::Result<OpenedFlow>,
+        result: io::Result<Box<OpenedFlow>>,
     },
 }
 
@@ -106,6 +106,7 @@ struct OpenedFlow {
     stream: TcpStream,
     pending_guest_data: Option<(Vec<u8>, usize)>,
     from_smoltcp: Receiver<Vec<u8>>,
+    opening: Option<OpeningWatch>,
 }
 
 /// Handle the poll loop keeps on its machine's reactor.
@@ -181,11 +182,11 @@ enum Stage {
         deadline: Option<Instant>,
         waiting: Waiting,
     },
-    /// A setup thread owns the flow's host side until it reports back.
+    /// A setup thread owns the flow's host side, and its opening watch,
+    /// until it reports back.
     Opening {
         to_smoltcp: SyncSender<Vec<u8>>,
         mediated: bool,
-        opening: Option<OpeningWatch>,
     },
     /// Bytes flow; the stream is in the poller.
     Relaying(RelayPump),
@@ -274,24 +275,24 @@ impl Reactor {
                 let Stage::Opening {
                     to_smoltcp,
                     mediated,
-                    opening,
                 } = flow.stage
                 else {
                     self.flows.insert(id, flow);
                     return;
                 };
                 let started = result.and_then(|opened| {
+                    let opened = *opened;
                     prepare_host_stream(&opened.stream)?;
-                    RelayPump::new(
+                    Ok(RelayPump::new(
                         opened.stream,
                         opened.from_smoltcp,
                         to_smoltcp,
                         RelayFlow {
                             mediated,
                             pending_guest_data: opened.pending_guest_data,
-                            opening,
+                            opening: opened.opening,
                         },
-                    )
+                    ))
                 });
                 match started.and_then(|pump| self.register(id, pump)) {
                     Ok(pump) => {
@@ -339,7 +340,7 @@ impl Reactor {
                 waiting,
             ),
             RelayTarget::Attached(stream) => {
-                let started = prepare_host_stream(&stream).and_then(|()| {
+                let started = prepare_host_stream(&stream).map(|()| {
                     RelayPump::new(
                         stream,
                         waiting.from_smoltcp,
@@ -360,7 +361,7 @@ impl Reactor {
                     from_smoltcp,
                     to_smoltcp,
                     mediated,
-                    opening,
+                    mut opening,
                 } = waiting;
                 let thread_exit_state = exit_state.clone();
                 self.flows.insert(
@@ -370,7 +371,6 @@ impl Reactor {
                         stage: Stage::Opening {
                             to_smoltcp,
                             mediated,
-                            opening,
                         },
                         errors_only: false,
                     },
@@ -384,13 +384,17 @@ impl Reactor {
                             let result = open_relay_target(
                                 target,
                                 &from_smoltcp,
+                                &mut opening,
                                 &relay_wake,
                                 &thread_exit_state,
                             )
-                            .map(|(stream, pending_guest_data)| OpenedFlow {
-                                stream,
-                                pending_guest_data,
-                                from_smoltcp,
+                            .map(|(stream, pending_guest_data)| {
+                                Box::new(OpenedFlow {
+                                    stream,
+                                    pending_guest_data,
+                                    from_smoltcp,
+                                    opening,
+                                })
                             });
                             push(&shared, Arrival::Opened { id, result });
                         });
@@ -522,7 +526,7 @@ impl Reactor {
                     unreachable!("stage checked above");
                 };
                 let stream: TcpStream = socket.into();
-                let started = prepare_host_stream(&stream).and_then(|()| {
+                let started = prepare_host_stream(&stream).map(|()| {
                     RelayPump::new(
                         stream,
                         waiting.from_smoltcp,

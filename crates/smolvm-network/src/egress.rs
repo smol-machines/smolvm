@@ -29,6 +29,10 @@ use smolvm_protocol::{EgressRule, FlowTransport, RuleAction};
 /// Learned-IP TTL clamp, matching libkrun's DNS filter.
 const MIN_LEARNED_TTL: u64 = 60;
 const MAX_LEARNED_TTL: u64 = 3600;
+/// Learned IPs kept at most; the ones learned longest ago go first once it is
+/// reached. The guest picks the names it asks and an allowed name's zone picks
+/// the answers, so nothing else limits how many addresses they teach.
+const MAX_LEARNED_IPS: usize = 4096;
 
 /// A parsed CIDR (IPv4 or IPv6) with cheap containment testing.
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +91,36 @@ impl Cidr {
             _ => false,
         }
     }
+
+    /// Whether a Deny rule on this range covers a flow to `ip`. An IPv4-mapped
+    /// or NAT64 IPv6 address reaches the same host as its IPv4 form, so a V4
+    /// range covers it. A range holding `127.0.0.1` also covers the other spellings
+    /// of the host's loopback: `::1`, which the relay dials for a flow to the
+    /// IPv6 gateway and where a listener on `[::]` answers as it does on
+    /// `127.0.0.1`, and the unspecified addresses, which `connect()` takes to
+    /// loopback. `--deny-cidr 127.0.0.0/8` closes the host's loopback only if
+    /// it closes those too. Deny only: an allow of `127.0.0.1` opens no IPv6
+    /// listener.
+    fn denies(&self, ip: IpAddr) -> bool {
+        let canonical = reached_as(ip);
+        let holds = |loopback: IpAddr| self.contains(loopback);
+        let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        self.contains(ip)
+            || self.contains(canonical)
+            || ((canonical.is_unspecified() || canonical == v6) && holds(v4))
+            || (canonical == IpAddr::V6(Ipv6Addr::UNSPECIFIED) && holds(v6))
+    }
+
+    /// Whether an allow on this range admits a flow to `ip`. A Deny holds
+    /// against every spelling of a destination; an allow is for the host the
+    /// flow reaches, and an IPv4-mapped IPv6 address dials its IPv4 host. So an
+    /// IPv4 range admits every spelling of its hosts, and an IPv6 range
+    /// (`::/0`) admits no IPv4-mapped address. A NAT64 address is dialed as
+    /// written, so a range of either family admits it.
+    fn admits(&self, ip: IpAddr) -> bool {
+        self.contains(ip.to_canonical()) || self.contains(reached_as(ip))
+    }
 }
 
 /// The destinations an allow list admits.
@@ -140,13 +174,15 @@ impl Rules {
 /// An IP learned from an allowed DNS answer.
 struct Learned {
     expires_at: Instant,
+    /// When an answer last carried it: past [`MAX_LEARNED_IPS`] the oldest go.
+    learned_at: Instant,
     /// The name whose answer admitted it, so revoking the name revokes it.
     name: Option<String>,
 }
 
 struct AllowList {
     rules: RwLock<Arc<Rules>>,
-    /// IPs learned from allowed DNS answers.
+    /// IPs learned from allowed DNS answers, at most [`MAX_LEARNED_IPS`].
     learned: Mutex<HashMap<IpAddr, Learned>>,
 }
 
@@ -349,10 +385,32 @@ fn floor_mode() -> FloorMode {
     }
 }
 
+/// The IPv4 address an IPv6 destination reaches, if it is one spelled in
+/// IPv6: the IPv4-mapped form (`::ffff:a.b.c.d`), or the NAT64 well-known
+/// prefix (`64:ff9b::a.b.c.d`, RFC 6052), which a translator on the host's
+/// network carries to `a.b.c.d`. Every check of an IPv4 range against an IPv6
+/// address goes through this, so none is passed by spelling.
+pub(crate) fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    match v6.segments() {
+        [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
+            Some(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)))
+        }
+        _ => v6.to_ipv4_mapped(),
+    }
+}
+
+/// `ip` as the IPv4 address it reaches, or as it is when it embeds none.
+fn reached_as(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => embedded_ipv4(v6).map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 /// The cloud-metadata link-local range (`169.254.0.0/16` / `fe80::/10`) and
 /// the clouds' IPv6 metadata endpoints — the one destination floored in every
-/// mode except `Off`, including via an IPv4-mapped IPv6 address so it can't be
-/// smuggled past.
+/// mode except `Off`, including via an IPv4-mapped or NAT64 IPv6 address so it
+/// can't be smuggled past.
 fn is_metadata_or_link_local(ip: IpAddr) -> bool {
     if is_cloud_metadata_endpoint(ip) {
         return true;
@@ -362,7 +420,7 @@ fn is_metadata_or_link_local(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             (v6.segments()[0] & 0xffc0) == 0xfe80
                 || CLOUD_METADATA_V6.contains(&v6)
-                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+                || embedded_ipv4(v6).is_some_and(|v4| v4.is_link_local())
         }
     }
 }
@@ -372,43 +430,52 @@ fn is_metadata_or_link_local(ip: IpAddr) -> bool {
 /// bridge ([`crate::netns_tap`]), where link-local addresses are ordinary pod
 /// infrastructure (Calico's `169.254.1.1` gateway, NodeLocal DNSCache's
 /// `169.254.20.10`). Covers `169.254.169.0/24` (IMDS on AWS, GCP, Azure,
-/// OpenStack, Oracle and the rest, plus AWS's resolver and time service),
-/// `169.254.170.0/24` (ECS task and EKS Pod Identity credentials), Alibaba's
-/// `100.100.100.200`, [`CLOUD_METADATA_V6`] and the IPv4-mapped forms. These
-/// are also included in the general metadata floor.
+/// OpenStack, Oracle and most others, plus AWS's resolver and time service),
+/// `169.254.170.0/24` (ECS task and EKS Pod Identity credentials), Tencent
+/// Cloud's `169.254.0.23` and Scaleway's `169.254.42.42` (single addresses:
+/// their neighbours are not metadata), Alibaba's `100.100.100.200`,
+/// [`CLOUD_METADATA_V6`] and the IPv4-mapped and NAT64 forms. These are also
+/// included in the general metadata floor.
 pub fn is_cloud_metadata_endpoint(ip: IpAddr) -> bool {
     fn v4(v4: Ipv4Addr) -> bool {
-        matches!(v4.octets(), [169, 254, 169 | 170, _] | [100, 100, 100, 200])
+        matches!(
+            v4.octets(),
+            [169, 254, 169 | 170, _]
+                | [169, 254, 0, 23]
+                | [169, 254, 42, 42]
+                | [100, 100, 100, 200]
+        )
     }
     match ip {
         IpAddr::V4(addr) => v4(addr),
         IpAddr::V6(addr) => {
-            CLOUD_METADATA_V6.contains(&addr) || addr.to_ipv4_mapped().is_some_and(v4)
+            CLOUD_METADATA_V6.contains(&addr) || embedded_ipv4(addr).is_some_and(v4)
         }
     }
 }
 
 /// IPv6 instance-metadata endpoints outside `fe80::/10`: AWS
-/// (`fd00:ec2::254`) and Google Cloud (`fd20:ce::254`).
-const CLOUD_METADATA_V6: [Ipv6Addr; 2] = [
+/// (`fd00:ec2::254`), Google Cloud (`fd20:ce::254`) and Scaleway
+/// (`fd00:42::42`).
+const CLOUD_METADATA_V6: [Ipv6Addr; 3] = [
     Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254),
     Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),
+    Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 0x42),
 ];
 
 /// The host's own loopback / unspecified addresses — what `127.0.0.1` and `::1`
 /// mean to the guest, but which the gateway forwards to the HOST. Floored in
 /// every mode except `Off`; re-openable in the local modes only by an explicit
 /// static allow-list entry (never a learned DNS IP, so it can't be reached by
-/// rebinding). Covers the IPv4-mapped IPv6 form so it can't be smuggled past.
+/// rebinding). Covers the IPv4-mapped and NAT64 IPv6 forms so it can't be
+/// smuggled past.
 fn is_host_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_unspecified()
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+                || embedded_ipv4(v6).is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
         }
     }
 }
@@ -453,7 +520,11 @@ fn is_reserved(ip: IpAddr) -> bool {
                 || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
                 || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
                 || v6.is_multicast() // ff00::/8, delivered on the host's LAN
-                || v6.to_ipv4_mapped().is_some_and(is_reserved_v4)
+                // 64:ff9b:1::/48 is NAT64 for local use (RFC 8215): a
+                // translator carries it to IPv4 addresses of its own network,
+                // private ones included, read from bits the network chooses.
+                || v6.segments()[..3] == [0x64, 0xff9b, 1]
+                || embedded_ipv4(v6).is_some_and(is_reserved_v4)
         }
     }
 }
@@ -722,6 +793,10 @@ impl EgressPolicy {
             rules.extend(current.iter().filter(|rule| rule.reopens_private).cloned());
             *current = Arc::new(rules);
         }
+        // Publish before pruning: `learn` checks the rules in force under the
+        // learned lock, so an answer racing this is either refused by the new
+        // rules or learned ahead of the prune that forgets it.
+        *list.rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&next);
         if let Ok(mut learned) = list.learned.lock() {
             learned.retain(|_, entry| {
                 entry
@@ -730,7 +805,6 @@ impl EgressPolicy {
                     .is_none_or(|name| next.keeps_learned(name))
             });
         }
-        *list.rules.write().unwrap_or_else(|e| e.into_inner()) = next;
         Ok(())
     }
 
@@ -785,26 +859,14 @@ impl EgressPolicy {
         ip: IpAddr,
         port: Option<u16>,
     ) -> Option<RuleAction> {
-        // An IPv4-mapped IPv6 address reaches the same host as its IPv4 form,
-        // so a V4 rule must match it too or a Deny is bypassed by spelling.
-        let mapped = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4),
-            IpAddr::V4(_) => None,
-        };
-        // Unspecified destinations can resolve to the host. Match loopback
-        // denies as well, without widening an allow rule.
-        let local = match mapped.unwrap_or(ip) {
-            IpAddr::V4(v4) if v4.is_unspecified() => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            IpAddr::V6(v6) if v6.is_unspecified() => Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-            _ => None,
-        };
+        // A Deny holds against every spelling of a destination, a rule that
+        // lets the flow on only for the host it reaches (see [`Cidr::denies`]
+        // and [`Cidr::admits`]).
         let matches = |rule: &&CompiledRule| {
             rule.transport.is_none_or(|value| value == transport)
-                && rule.cidr.is_none_or(|cidr| {
-                    cidr.contains(ip)
-                        || mapped.is_some_and(|v4| cidr.contains(v4))
-                        || (rule.action == RuleAction::Deny
-                            && local.is_some_and(|addr| cidr.contains(addr)))
+                && rule.cidr.is_none_or(|cidr| match rule.action {
+                    RuleAction::Deny => cidr.denies(ip),
+                    RuleAction::Allow | RuleAction::Redirect => cidr.admits(ip),
                 })
                 && rule.ports.is_none_or(|ports| {
                     port.is_some_and(|port| (ports.start..=ports.end).contains(&port))
@@ -851,16 +913,10 @@ impl EgressPolicy {
         ip: IpAddr,
         port: Option<u16>,
     ) -> bool {
-        let mapped = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4),
-            IpAddr::V4(_) => None,
-        };
         self.compiled_rules().iter().any(|rule| {
             rule.action == RuleAction::Deny
                 && rule.transport.is_none_or(|value| transport == Some(value))
-                && rule.cidr.is_none_or(|cidr| {
-                    cidr.contains(ip) || mapped.is_some_and(|v4| cidr.contains(v4))
-                })
+                && rule.cidr.is_none_or(|cidr| cidr.denies(ip))
                 && rule.ports.is_none_or(|ports| {
                     port.is_none_or(|port| (ports.start..=ports.end).contains(&port))
                 })
@@ -870,9 +926,14 @@ impl EgressPolicy {
     /// [`Self::deny_rule_covers`] for a raw IP packet a guest sends to another
     /// member of its network. A denied packet that would open a flow (a TCP
     /// SYN, a UDP datagram, an ICMP echo request) is recorded as a denial.
+    /// A packet too malformed to read a destination from cannot be checked
+    /// against a deny, so any deny rule covers it.
     pub fn denies_peer_packet(&self, packet: &[u8]) -> bool {
         let Some(peer) = PeerPacket::parse(packet) else {
-            return false;
+            return self
+                .compiled_rules()
+                .iter()
+                .any(|rule| rule.action == RuleAction::Deny);
         };
         if !self.deny_rule_covers(peer.transport, peer.destination, peer.port) {
             return false;
@@ -911,18 +972,12 @@ impl EgressPolicy {
         {
             return false;
         }
-        let mapped = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4),
-            IpAddr::V4(_) => None,
-        };
         !self.compiled_rules().iter().any(|rule| {
             rule.action == RuleAction::Allow
                 && rule
                     .transport
                     .is_none_or(|value| value == FlowTransport::Tcp)
-                && rule.cidr.is_none_or(|cidr| {
-                    cidr.contains(ip) || mapped.is_some_and(|v4| cidr.contains(v4))
-                })
+                && rule.cidr.is_none_or(|cidr| cidr.admits(ip))
         })
     }
 
@@ -1026,6 +1081,16 @@ impl EgressPolicy {
         self
     }
 
+    /// Replace the attached watchlist's copy with `text`, loaded at the next
+    /// check, for tests of a list that changes while the machine runs.
+    #[cfg(test)]
+    pub(crate) fn rewrite_watchlist(&self, text: &str) {
+        self.watchlist
+            .as_deref()
+            .expect("a watchlist is attached")
+            .rewrite(text);
+    }
+
     /// Whether a watchlist is attached, so callers can skip work when not.
     pub fn watching(&self) -> bool {
         self.watchlist.is_some()
@@ -1044,13 +1109,39 @@ impl EgressPolicy {
         verdict.block
     }
 
-    /// Note an outbound destination against the watchlist, like `observe_dns`.
-    pub fn observe_destination(&self, destination: std::net::SocketAddr) -> bool {
+    /// Note a guest DNS query sent to `resolver` whose question cannot be
+    /// read, returning whether the watchlist refuses it: it could ask for any
+    /// name, so it is refused when a `block` entry refuses some name.
+    pub fn observe_unreadable_dns(&self, resolver: std::net::SocketAddr) -> bool {
         let Some(watchlist) = self.watchlist.as_deref() else {
             return false;
         };
-        let dest = destination.to_string();
-        let verdict = watchlist.observe_ip(destination.ip(), &dest);
+        let verdict = watchlist.observe_unreadable_query(&resolver.to_string());
+        if let Some(label) = &verdict.record {
+            self.record_signal(label, &resolver);
+        }
+        verdict.block
+    }
+
+    /// Note an outbound destination against the watchlist, like `observe_dns`.
+    pub fn observe_destination(&self, destination: std::net::SocketAddr) -> bool {
+        self.observe_ip(destination.ip(), &destination)
+    }
+
+    /// Note the destination of a guest ICMP echo against the watchlist, like
+    /// `observe_destination`. An echo has no port, so the bare address is
+    /// what a match records.
+    pub fn observe_echo(&self, destination: IpAddr) -> bool {
+        self.observe_ip(destination, &destination)
+    }
+
+    /// Match `ip` against the watchlist, recording a match as `dest`.
+    fn observe_ip(&self, ip: IpAddr, dest: &dyn std::fmt::Display) -> bool {
+        let Some(watchlist) = self.watchlist.as_deref() else {
+            return false;
+        };
+        let dest = dest.to_string();
+        let verdict = watchlist.observe_ip(ip, &dest);
         if let Some(label) = &verdict.record {
             self.record_signal(label, &dest);
         }
@@ -1273,14 +1364,14 @@ impl EgressPolicy {
                 return self
                     .inner
                     .as_ref()
-                    .is_some_and(|list| list.rules().cidrs.iter().any(|cidr| cidr.contains(ip)));
+                    .is_some_and(|list| list.rules().cidrs.iter().any(|cidr| cidr.admits(ip)));
             }
             return false;
         }
         match &self.inner {
             None => true,
             Some(list) => {
-                if list.rules().cidrs.iter().any(|cidr| cidr.contains(ip)) {
+                if list.rules().cidrs.iter().any(|cidr| cidr.admits(ip)) {
                     return true;
                 }
                 // A restricted machine reaches its host's loopback only through
@@ -1313,8 +1404,9 @@ impl EgressPolicy {
     }
 
     /// Learn the A/AAAA records of an allowed DNS answer as temporarily-allowed
-    /// IPs. TTLs are clamped to [60s, 3600s]; expired entries are pruned. No-op
-    /// when unrestricted.
+    /// IPs. TTLs are clamped to [60s, 3600s]; expired entries are pruned, and
+    /// past [`MAX_LEARNED_IPS`] the ones learned longest ago. No-op when
+    /// unrestricted.
     pub fn learn_ip_records(&self, records: &[(IpAddr, u32)]) {
         self.learn(None, records);
     }
@@ -1324,11 +1416,6 @@ impl EgressPolicy {
     /// for a name revoked while the query was in flight is not learned.
     pub fn learn_dns_answer(&self, answer: &[u8]) {
         let name = dns::question_name(answer).and_then(|n| dns::normalize_hostname(&n));
-        if let (Some(list), Some(name)) = (&self.inner, name.as_deref()) {
-            if !list.rules().keeps_learned(name) {
-                return;
-            }
-        }
         self.learn(name, &dns::answer_ip_records(answer));
     }
 
@@ -1339,6 +1426,15 @@ impl EgressPolicy {
         let Ok(mut learned) = list.learned.lock() else {
             return;
         };
+        // Checked with the lock held, which `replace_allow_list` takes to
+        // prune only once its rules are in force: a name it revokes is either
+        // refused here or learned before that prune.
+        if name
+            .as_deref()
+            .is_some_and(|name| !list.rules().keeps_learned(name))
+        {
+            return;
+        }
         let now = Instant::now();
         learned.retain(|_, entry| entry.expires_at > now);
         for (ip, ttl) in records {
@@ -1346,11 +1442,26 @@ impl EgressPolicy {
             let expires_at = now + Duration::from_secs(ttl);
             let entry = learned.entry(*ip).or_insert(Learned {
                 expires_at,
+                learned_at: now,
                 name: name.clone(),
             });
+            entry.learned_at = now;
             if expires_at >= entry.expires_at {
                 entry.expires_at = expires_at;
                 entry.name = name.clone();
+            }
+        }
+        // Evict by age, not by expiry: the addresses of the answer just learned
+        // are the ones the guest is about to connect to, whatever their TTL.
+        let excess = learned.len().saturating_sub(MAX_LEARNED_IPS);
+        if excess > 0 {
+            let mut by_age: Vec<(Instant, IpAddr)> = learned
+                .iter()
+                .map(|(ip, entry)| (entry.learned_at, *ip))
+                .collect();
+            by_age.sort_unstable();
+            for (_, ip) in by_age.iter().take(excess) {
+                learned.remove(ip);
             }
         }
     }
@@ -1387,7 +1498,7 @@ mod tests {
 
     #[test]
     fn the_clouds_ipv6_metadata_endpoints_are_floored_in_every_mode() {
-        for address in ["fd00:ec2::254", "fd20:ce::254"] {
+        for address in ["fd00:ec2::254", "fd20:ce::254", "fd00:42::42"] {
             let ip: IpAddr = address.parse().unwrap();
             for mode in [
                 FloorMode::MetadataOnly,
@@ -1409,18 +1520,31 @@ mod tests {
             "169.254.169.253",
             "169.254.170.2",
             "169.254.170.23",
+            "169.254.0.23",
+            "169.254.42.42",
             "100.100.100.200",
             "fd00:ec2::254",
             "fd20:ce::254",
+            "fd00:42::42",
             "::ffff:169.254.169.254",
+            "::ffff:169.254.0.23",
+            "::ffff:169.254.42.42",
             "::ffff:100.100.100.200",
         ] {
             let ip: IpAddr = address.parse().unwrap();
             assert!(is_cloud_metadata_endpoint(ip), "{address}");
             assert!(is_floored(ip, FloorMode::MetadataOnly), "{address}");
         }
-        // Link-local pod infrastructure (Calico gateway, NodeLocal DNSCache).
-        for address in ["169.254.1.1", "169.254.20.10", "10.0.0.1", "fd00:ec2::253"] {
+        // Link-local pod infrastructure (Calico gateway, NodeLocal DNSCache)
+        // and the neighbours of the single-address endpoints.
+        for address in [
+            "169.254.1.1",
+            "169.254.20.10",
+            "169.254.0.1",
+            "169.254.42.1",
+            "10.0.0.1",
+            "fd00:ec2::253",
+        ] {
             let ip: IpAddr = address.parse().unwrap();
             assert!(!is_cloud_metadata_endpoint(ip), "{address}");
         }
@@ -1485,6 +1609,35 @@ mod tests {
         assert!(policy.allows(pypi));
     }
 
+    #[test]
+    fn the_learned_table_stays_bounded() {
+        let policy = EgressPolicy::new(None, Some(&["example.com".into()]));
+        let address = |i: usize| IpAddr::V4(Ipv4Addr::from(0x0b00_0000 + i as u32));
+        let learned = |policy: &EgressPolicy| {
+            let list = policy.inner.as_ref().unwrap();
+            list.learned.lock().unwrap().len()
+        };
+        // One new subdomain after another, each answered with a new address.
+        for i in 0..MAX_LEARNED_IPS + 10 {
+            policy.learn(Some(format!("h{i}.example.com")), &[(address(i), 3600)]);
+        }
+        assert_eq!(learned(&policy), MAX_LEARNED_IPS);
+        assert!(!policy.allows(address(0)), "the oldest address went first");
+        assert!(policy.allows(address(MAX_LEARNED_IPS + 9)));
+
+        // A full table of long-lived addresses still takes a whole new answer,
+        // short TTLs included, and an address learned again is not the oldest.
+        policy.learn(Some("h10.example.com".into()), &[(address(10), 3600)]);
+        let answer: Vec<_> = (0..4)
+            .map(|i| (address(2 * MAX_LEARNED_IPS + i), 1))
+            .collect();
+        policy.learn(Some("example.com".into()), &answer);
+        assert_eq!(learned(&policy), MAX_LEARNED_IPS);
+        assert!(answer.iter().all(|(ip, _)| policy.allows(*ip)));
+        assert!(policy.allows(address(10)));
+        assert!(!policy.allows(address(11)));
+    }
+
     /// A list left with no hosts has no name filter, which passes every name.
     #[test]
     fn replacing_the_last_host_revokes_the_addresses_learned_for_it() {
@@ -1513,6 +1666,57 @@ mod tests {
             .unwrap();
         policy.learn_dns_answer(&late);
         assert!(!policy.allows(IpAddr::V4(Ipv4Addr::new(140, 82, 112, 6))));
+    }
+
+    /// The poll thread learns answers while the control thread replaces the
+    /// list: whichever runs first, a revoked name's addresses do not outlive
+    /// the replacement.
+    #[test]
+    fn an_answer_racing_a_revocation_is_not_left_learned() {
+        use crate::dns_cache::tests::{answer, query};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let hosts = ["api.github.com".to_string(), "pypi.org".to_string()];
+        let policy = EgressPolicy::new(None, Some(&hosts));
+        let github = Ipv4Addr::new(140, 82, 112, 6);
+        let racing = answer(
+            &query(1, "api.github.com", 1, false),
+            &[(300, github.octets())],
+        );
+        // Addresses that stay learned, so the prune takes a while.
+        let kept: Vec<_> = (0..4096u32)
+            .map(|n| (IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n)), 300))
+            .collect();
+        policy.learn(Some("pypi.org".into()), &kept);
+        let stop = Arc::new(AtomicBool::new(false));
+        let answers = Arc::new(AtomicUsize::new(0));
+        let poll_thread = {
+            let (policy, stop, answers) = (policy.clone(), Arc::clone(&stop), Arc::clone(&answers));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    policy.learn_dns_answer(&racing);
+                    answers.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        let granted = render_live_policy(&[], &hosts);
+        let revoked = render_live_policy(&[], &hosts[1..]);
+        let mut outlived = 0;
+        for _ in 0..50 {
+            policy.replace_allow_list(&granted).unwrap();
+            while !policy.allows_v4(github) {
+                std::thread::yield_now();
+            }
+            policy.replace_allow_list(&revoked).unwrap();
+            // Let the answer in flight during the replacement land.
+            let seen = answers.load(Ordering::Relaxed);
+            while answers.load(Ordering::Relaxed) < seen + 2 {
+                std::thread::yield_now();
+            }
+            outlived += usize::from(policy.allows_v4(github));
+        }
+        stop.store(true, Ordering::Relaxed);
+        poll_thread.join().unwrap();
+        assert_eq!(outlived, 0, "revoked addresses were learned again");
     }
 
     #[test]
@@ -1642,6 +1846,271 @@ mod tests {
         assert!(!policy.allows_flow(FlowTransport::Tcp, v4, Some(443)));
         assert!(!policy.allows_flow(FlowTransport::Tcp, mapped, Some(443)));
         assert!(policy.allows_flow(FlowTransport::Tcp, other, Some(443)));
+    }
+
+    #[test]
+    fn v4_deny_rule_also_matches_the_nat64_form() {
+        use smolvm_protocol::{EgressRule, FlowTransport, RuleAction};
+        let policy = EgressPolicy::unrestricted()
+            .with_rules(&[EgressRule {
+                transport: None,
+                cidr: Some("203.0.113.0/24".into()),
+                ports: None,
+                action: RuleAction::Deny,
+            }])
+            .unwrap();
+        let nat64: IpAddr = "64:ff9b::203.0.113.7".parse().unwrap();
+        let other: IpAddr = "64:ff9b::198.51.100.7".parse().unwrap();
+        for transport in [FlowTransport::Tcp, FlowTransport::Udp, FlowTransport::Icmp] {
+            assert!(!policy.allows_flow(transport, nat64, Some(443)));
+            assert!(policy.allows_flow(transport, other, Some(443)));
+        }
+        assert!(policy.deny_rule_covers(Some(FlowTransport::Tcp), nat64, Some(443)));
+        assert!(!policy.deny_rule_covers(Some(FlowTransport::Tcp), other, Some(443)));
+    }
+
+    // The host dials an IPv4-mapped IPv6 address as IPv4, so "any IPv6" beside
+    // a few IPv4 ranges must not admit every other IPv4 host by that spelling.
+    #[test]
+    fn an_ipv6_allow_range_does_not_admit_an_ipv4_mapped_destination() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let cidrs = ["198.51.100.0/24".to_string(), "::/0".to_string()];
+        for floor in [FloorMode::MetadataOnly, FloorMode::MetadataAndLoopback] {
+            let mut listed = EgressPolicy::new(Some(&cidrs), None);
+            listed.floor = floor;
+            for refused in ["127.0.0.1", "0.0.0.0", "192.0.2.7", "10.0.0.1"] {
+                for address in [ip(refused), ip(&format!("::ffff:{refused}"))] {
+                    assert!(!listed.allows(address), "{address} {floor:?}");
+                    for transport in [FlowTransport::Tcp, FlowTransport::Udp] {
+                        assert!(
+                            !listed.allows_flow(transport, address, Some(5432)),
+                            "{address} {floor:?}"
+                        );
+                    }
+                }
+            }
+            // The IPv4 range admits either spelling, and IPv6 stays open.
+            assert!(listed.allows(ip("198.51.100.9")), "{floor:?}");
+            assert!(listed.allows(ip("::ffff:198.51.100.9")), "{floor:?}");
+            assert!(listed.allows(ip("2001:db8::1")), "{floor:?}");
+            assert!(listed.allows(ip("::1")), "{floor:?}");
+        }
+
+        // Naming the IPv4 loopback range reopens it in either spelling.
+        let mut loopback = EgressPolicy::new(Some(&["127.0.0.0/8".to_string()]), None);
+        loopback.floor = FloorMode::MetadataAndLoopback;
+        assert!(loopback.allows(ip("127.0.0.1")));
+        assert!(loopback.allows(ip("::ffff:127.0.0.1")));
+    }
+
+    #[test]
+    fn an_ipv6_allow_rule_does_not_admit_an_ipv4_mapped_destination() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let rule = |cidr: &str, action: RuleAction| EgressRule {
+            transport: Some(FlowTransport::Tcp),
+            cidr: Some(cidr.to_string()),
+            ports: None,
+            action,
+        };
+        let tcp = |policy: &EgressPolicy, address: &str| {
+            policy.allows_flow(FlowTransport::Tcp, ip(address), Some(5432))
+        };
+        let mut policy = EgressPolicy::deny_all()
+            .with_rules(&[
+                rule("198.51.100.0/24", RuleAction::Allow),
+                rule("::/0", RuleAction::Allow),
+            ])
+            .unwrap();
+        policy.floor = FloorMode::MetadataAndLoopback;
+        for refused in ["::ffff:127.0.0.1", "::ffff:0.0.0.0", "::ffff:192.0.2.7"] {
+            assert!(!tcp(&policy, refused), "{refused}");
+        }
+        for admitted in ["198.51.100.9", "::ffff:198.51.100.9", "2001:db8::1", "::1"] {
+            assert!(tcp(&policy, admitted), "{admitted}");
+        }
+
+        // Nor does a redirect on the range hand one to the decider.
+        let redirected = EgressPolicy::deny_all()
+            .with_rules(&[rule("::/0", RuleAction::Redirect)])
+            .unwrap();
+        assert!(tcp(&redirected, "2001:db8::1"));
+        assert!(!tcp(&redirected, "::ffff:192.0.2.7"));
+
+        // A deny on the same range still holds against the mapped spelling.
+        let denied = EgressPolicy::unrestricted()
+            .with_rules(&[deny_cidr("::/0")])
+            .unwrap();
+        assert!(!tcp(&denied, "::ffff:192.0.2.7"));
+
+        // An IPv6 `--allow-private` range reopens no private IPv4 address.
+        let mut open = EgressPolicy::unrestricted();
+        open.floor = FloorMode::MetadataOnly;
+        let private = open.with_private_floor(&["::/0".to_string()]).unwrap();
+        assert!(!tcp(&private, "::ffff:10.0.0.1"));
+        assert!(private.private_floor_blocks(ip("::ffff:10.0.0.1")));
+        assert!(tcp(&private, "fd00::1"));
+    }
+
+    #[test]
+    fn a_nat64_address_is_floored_as_the_ipv4_address_it_reaches() {
+        use smolvm_protocol::FlowTransport;
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        assert_eq!(
+            embedded_ipv4("64:ff9b::a00:5".parse().unwrap()),
+            Some(Ipv4Addr::new(10, 0, 0, 5))
+        );
+        assert_eq!(
+            embedded_ipv4("::ffff:10.0.0.5".parse().unwrap()),
+            Some(Ipv4Addr::new(10, 0, 0, 5))
+        );
+        // Only the well-known /96 carries an address in its last 32 bits.
+        assert_eq!(embedded_ipv4("64:ff9b:0:1::a00:5".parse().unwrap()), None);
+        assert_eq!(embedded_ipv4("2606:4700::1111".parse().unwrap()), None);
+
+        // Cloud metadata, in every mode that floors anything.
+        for mode in [
+            FloorMode::MetadataOnly,
+            FloorMode::MetadataAndLoopback,
+            FloorMode::Private,
+            FloorMode::Strict,
+        ] {
+            assert!(is_floored(ip("64:ff9b::169.254.169.254"), mode), "{mode:?}");
+            assert!(!is_floored(ip("64:ff9b::8.8.8.8"), mode), "{mode:?}");
+        }
+        assert!(is_cloud_metadata_endpoint(ip("64:ff9b::169.254.170.2")));
+        assert!(is_cloud_metadata_endpoint(ip("64:ff9b::100.100.100.200")));
+        assert!(is_floored(
+            ip("64:ff9b::127.0.0.1"),
+            FloorMode::MetadataAndLoopback
+        ));
+        assert!(!is_floored(
+            ip("64:ff9b::10.0.0.5"),
+            FloorMode::MetadataAndLoopback
+        ));
+
+        // The private ranges, and the local-use prefix whatever it embeds.
+        for mode in [FloorMode::Private, FloorMode::Strict] {
+            for address in [
+                "64:ff9b::10.0.0.5",
+                "64:ff9b::192.168.1.5",
+                "64:ff9b::100.64.0.1",
+                "64:ff9b:1::10.0.0.5",
+                "64:ff9b:1:a00:5::",
+            ] {
+                assert!(is_floored(ip(address), mode), "{address} under {mode:?}");
+            }
+        }
+        assert!(!is_floored(
+            ip("64:ff9b:1::10.0.0.5"),
+            FloorMode::MetadataAndLoopback
+        ));
+
+        let mut strict = EgressPolicy::unrestricted();
+        strict.floor = FloorMode::Strict;
+        let mut local = EgressPolicy::unrestricted();
+        local.floor = FloorMode::MetadataAndLoopback;
+        let blocked = local
+            .with_private_floor(&["10.20.0.0/16".to_string()])
+            .unwrap();
+        for transport in [FlowTransport::Tcp, FlowTransport::Udp, FlowTransport::Icmp] {
+            for policy in [&strict, &blocked] {
+                assert!(!policy.allows_flow(transport, ip("64:ff9b::10.0.0.5"), Some(443)));
+                assert!(!policy.allows_flow(transport, ip("64:ff9b:1::10.0.0.5"), Some(443)));
+                assert!(policy.allows_flow(transport, ip("64:ff9b::8.8.8.8"), Some(443)));
+            }
+        }
+        // An `--allow-private` range re-opens its NAT64 form as its IPv4 one.
+        assert!(blocked.allows_flow(FlowTransport::Tcp, ip("10.20.3.4"), Some(443)));
+        assert!(blocked.allows_flow(FlowTransport::Tcp, ip("64:ff9b::10.20.3.4"), Some(443)));
+        assert!(blocked.private_floor_blocks(ip("64:ff9b::10.0.0.5")));
+        assert!(!blocked.private_floor_blocks(ip("64:ff9b::10.20.3.4")));
+        assert!(!blocked.private_floor_blocks(ip("64:ff9b::169.254.169.254")));
+    }
+
+    #[test]
+    fn an_ipv4_loopback_deny_rule_also_closes_the_hosts_other_loopback_spellings() {
+        use smolvm_protocol::{EgressRule, FlowTransport, PortRange, RuleAction};
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let tcp = |policy: &EgressPolicy, addr: &str| {
+            policy.allows_flow(FlowTransport::Tcp, ip(addr), Some(5432))
+        };
+        let rule = |cidr: &str, action| EgressRule {
+            transport: None,
+            cidr: Some(cidr.into()),
+            ports: None,
+            action,
+        };
+        // `--deny-cidr 127.0.0.0/8` on its own: `::1` is the same host's
+        // loopback, where the relay takes a flow to the IPv6 gateway, and
+        // `connect()` takes the unspecified addresses there too.
+        let policy = EgressPolicy::unrestricted()
+            .with_host_loopback_allowed()
+            .with_rules(&[rule("127.0.0.0/8", RuleAction::Deny)])
+            .unwrap();
+        for addr in [
+            "127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::1",
+            "::",
+            "0.0.0.0",
+            "::ffff:0.0.0.0",
+        ] {
+            assert!(!tcp(&policy, addr), "{addr}");
+            assert!(
+                !policy.allows_flow(FlowTransport::Udp, ip(addr), Some(5432)),
+                "{addr}"
+            );
+            assert!(
+                !policy.allows_flow(FlowTransport::Icmp, ip(addr), None),
+                "{addr}"
+            );
+            assert!(policy.deny_rule_covers(None, ip(addr), None), "{addr}");
+        }
+        for addr in ["2001:db8::1", "::2", "1.1.1.1"] {
+            assert!(tcp(&policy, addr), "{addr}");
+            assert!(!policy.deny_rule_covers(None, ip(addr), None), "{addr}");
+        }
+
+        // Only a range holding 127.0.0.1 does, and a port it does not name
+        // stays open.
+        let elsewhere = EgressPolicy::unrestricted()
+            .with_host_loopback_allowed()
+            .with_rules(&[rule("127.0.0.2/32", RuleAction::Deny)])
+            .unwrap();
+        assert!(tcp(&elsewhere, "::1"));
+        assert!(tcp(&elsewhere, "0.0.0.0"));
+        let one_port = EgressPolicy::unrestricted()
+            .with_host_loopback_allowed()
+            .with_rules(&[EgressRule {
+                transport: Some(FlowTransport::Tcp),
+                ports: Some(PortRange {
+                    start: 5432,
+                    end: 5432,
+                }),
+                ..rule("127.0.0.1/32", RuleAction::Deny)
+            }])
+            .unwrap();
+        assert!(!tcp(&one_port, "::1"));
+        assert!(one_port.allows_flow(FlowTransport::Tcp, ip("::1"), Some(8080)));
+        assert!(one_port.allows_flow(FlowTransport::Udp, ip("::1"), Some(5432)));
+
+        // An allow ahead of the deny wins as for any other address, and an
+        // allow of 127.0.0.1 does not open `::1`.
+        let reopened = EgressPolicy::unrestricted()
+            .with_host_loopback_allowed()
+            .with_rules(&[
+                rule("::1/128", RuleAction::Allow),
+                rule("127.0.0.0/8", RuleAction::Deny),
+            ])
+            .unwrap();
+        assert!(tcp(&reopened, "::1"));
+        assert!(!tcp(&reopened, "127.0.0.1"));
+        let mut v4_only = EgressPolicy::unrestricted()
+            .with_rules(&[rule("127.0.0.1/32", RuleAction::Allow)])
+            .unwrap();
+        v4_only.floor_for_test_default();
+        assert!(tcp(&v4_only, "127.0.0.1"));
+        assert!(!tcp(&v4_only, "::1"));
     }
 
     #[test]
@@ -1818,6 +2287,28 @@ mod tests {
         assert!(!opens(&ipv4_packet(dst, 1, 0, &[0, 0, 0, 0])));
         assert_eq!(PeerPacket::parse(&[0x45, 0, 0]), None);
         assert_eq!(PeerPacket::parse(&[]), None);
+    }
+
+    #[test]
+    fn a_peer_packet_no_deny_can_be_checked_against_is_denied_by_any() {
+        let member = [100, 96, 1, 2];
+        let policy = EgressPolicy::unrestricted()
+            .with_rules(&[deny_cidr("100.96.1.2/32")])
+            .unwrap();
+        let datagram = ipv4_packet(member, 17, 0, &[0, 1, 0, 53, 0, 8, 0, 0]);
+        // A version that is neither IPv4 nor IPv6, a header shorter than
+        // IPv4's, and one longer than the packet.
+        for first_byte in [0x55, 0x44, 0x4f] {
+            let mut packet = datagram.clone();
+            packet[0] = first_byte;
+            assert_eq!(PeerPacket::parse(&packet), None);
+            assert!(policy.denies_peer_packet(&packet));
+            // Without a deny, membership is still the grant.
+            assert!(!EgressPolicy::unrestricted().denies_peer_packet(&packet));
+            let allow_only = EgressPolicy::new(Some(&["8.8.8.8/32".to_string()]), None);
+            assert!(!allow_only.denies_peer_packet(&packet));
+        }
+        assert!(policy.denies_peer_packet(&[]));
     }
 
     #[test]
