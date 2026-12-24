@@ -2761,7 +2761,7 @@ pub(crate) fn machine_entry_from_record(record: &VmRecord, manager: AgentManager
     let mounts = record.host_mounts().iter().map(MountSpec::from).collect();
     let ports = record.port_mappings().iter().map(PortSpec::from).collect();
     MachineEntry {
-        manager,
+        manager: Arc::new(manager),
         cache_disk: record.cache_disk.clone(),
         image: record.image.clone(),
         credentials: crate::credentials::CredentialLaunch::for_record(&record.name, record),
@@ -6822,7 +6822,14 @@ async fn stop_machine_transaction(
     let entry = state.get_machine(&name).ok();
     let record = tokio::task::spawn_blocking(move || {
         if let Some(entry) = entry {
-            entry.lock().manager.stop_persisted(&record, stop_timeout)
+            // The guest paces its stop: a staged-mount sync, then a shutdown
+            // handshake it can stretch for minutes. Release the entry before
+            // waiting on it, as `with_machine_client_traced` does, or every
+            // request that locks this machine's entry parks a thread until the
+            // guest lets go. The lifecycle lock held above is what keeps a
+            // start, delete or restart out meanwhile.
+            let manager = entry.lock().manager.clone();
+            manager.stop_persisted(&record, stop_timeout)
         } else {
             let manager = crate::agent::AgentManager::for_existing_vm_record(&record)?;
             manager.detach();
@@ -6951,6 +6958,12 @@ pub async fn drain_machines(state: &Arc<ApiState>) -> bool {
                 }
             };
             let name_for_kill = name.clone();
+            // A stop does not hold the machine's entry while it waits on the
+            // guest (see `stop_machine_transaction`), so the lifecycle lock,
+            // taken as an explicit stop takes it, is what keeps the supervisor
+            // and a start away from a machine that is being stopped.
+            let lifecycle = state.lifecycle_lock(&name);
+            let _guard = lifecycle.lock().await;
             let entry = state.get_machine(&name).ok();
             let blocking_admission = admission.clone();
             let stopped = tokio::task::spawn_blocking(move || {
@@ -6963,7 +6976,8 @@ pub async fn drain_machines(state: &Arc<ApiState>) -> bool {
                     }
                 };
                 let result = if let Some(entry) = entry {
-                    entry.lock().manager.stop_persisted(&record, None)
+                    let manager = entry.lock().manager.clone();
+                    manager.stop_persisted(&record, None)
                 } else {
                     crate::agent::AgentManager::for_existing_vm_record(&record).and_then(|manager| {
                         manager.detach();
@@ -7055,29 +7069,21 @@ async fn delete_machine_transaction(
             // when its fork pool is deleting its workers at the same time. That
             // clone is gone, which is what the cascade wants; failing here would
             // report the golden itself as not found and leave it half-deleted.
-            match delete_one_with(state.clone(), clone, query.force).await {
+            match delete_one(state.clone(), clone, query.force).await {
                 Ok(_) | Err(ApiError::NotFound(_)) => {}
                 Err(error) => return Err(error),
             }
         }
     }
-    delete_one_with(state, name, query.force).await.map(Json)
+    delete_one(state, name, query.force).await.map(Json)
 }
 
 /// Delete a single machine (no cascade): stop it, delete its data directory,
 /// then remove it from the registry and database. Refuses if it is a fork base
 /// with live clones. Shared by [`delete_machine`] (once per golden, and once per
-/// clone during a cascade).
+/// clone during a cascade) and the fork-pool controller. `force` keeps a running
+/// guest from holding up the delete (see `deletion::delete_machine_locked_with`).
 pub(crate) async fn delete_one(
-    state: Arc<ApiState>,
-    name: String,
-) -> Result<DeleteResponse, ApiError> {
-    delete_one_with(state, name, false).await
-}
-
-/// [`delete_one`]; `force` keeps a running guest from holding up the delete
-/// (see `deletion::delete_machine_locked_with`).
-pub(crate) async fn delete_one_with(
     state: Arc<ApiState>,
     name: String,
     force: bool,
@@ -7168,11 +7174,13 @@ async fn delete_one_transaction(
     let reviewed = record.clone();
     tokio::task::spawn_blocking(move || {
         if let Ok(entry) = state_delete.get_machine(&reviewed.name) {
-            let entry = entry.lock();
+            // Not under the entry: without `force` this waits on the guest
+            // exactly as a stop does (see `stop_machine_transaction`).
+            let manager = entry.lock().manager.clone();
             crate::deletion::delete_machine_locked_with(
                 state_delete.db(),
                 &reviewed,
-                Some(&entry.manager),
+                Some(&manager),
                 true,
                 false,
                 force,
@@ -7348,7 +7356,7 @@ pub async fn put_credential_values(
     // gets the new ones directly; the held copy covers its next boot.
     let running = record.actual_state() == RecordState::Running;
     let live = running.then(|| values.clone());
-    crate::credentials::supply_values(&name, values);
+    crate::credentials::supply_values(&name, &record, values);
     if let Some(values) = live {
         let machine = name.clone();
         tokio::task::spawn_blocking(move || {
@@ -11133,6 +11141,9 @@ mod held_process_tests {
 
 #[cfg(test)]
 mod transfer_admission_tests;
+
+#[cfg(all(test, unix))]
+mod guest_paced_stop_tests;
 
 #[cfg(test)]
 mod reviewed_lifecycle_tests;

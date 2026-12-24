@@ -414,6 +414,17 @@ struct IdempotencyEntry {
     digest: [u8; 32],
     created: Instant,
     result: OnceCell<Result<Arc<RolloutGenerateResponse>, CachedError>>,
+    callers: AtomicUsize,
+}
+
+type IdempotencyCache = SyncMutex<HashMap<String, Arc<IdempotencyEntry>>>;
+
+/// One caller's hold on an idempotency entry. A caller dropped mid-run (its
+/// client went away) records no result, so the last one out frees the slot.
+struct IdempotencyGuard<'a> {
+    cache: &'a IdempotencyCache,
+    key: &'a str,
+    entry: &'a Arc<IdempotencyEntry>,
 }
 
 struct PolicyEntry {
@@ -664,6 +675,24 @@ impl Drop for CohortTicket {
     }
 }
 
+impl Drop for IdempotencyGuard<'_> {
+    fn drop(&mut self) {
+        // `callers` only changes under the cache lock.
+        let mut cache = self.cache.lock();
+        if self.entry.callers.fetch_sub(1, Ordering::AcqRel) != 1
+            || self.entry.result.get().is_some()
+        {
+            return;
+        }
+        if cache
+            .get(self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, self.entry))
+        {
+            cache.remove(self.key);
+        }
+    }
+}
+
 impl Drop for PolicyGuard {
     fn drop(&mut self) {
         if self.policy.active.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -699,7 +728,7 @@ pub(crate) struct RolloutExecutor {
     policy_state: RwLock<PolicyState>,
     publish_lock: Mutex<()>,
     cohort_admission: Arc<CohortAdmission>,
-    idempotency: Mutex<HashMap<String, Arc<IdempotencyEntry>>>,
+    idempotency: IdempotencyCache,
 }
 
 /// In-memory executor registry. The framework client re-registers declaratively
@@ -867,7 +896,7 @@ impl RolloutExecutor {
             }),
             publish_lock: Mutex::new(()),
             cohort_admission: Arc::new(CohortAdmission::default()),
-            idempotency: Mutex::new(HashMap::new()),
+            idempotency: SyncMutex::new(HashMap::new()),
         })
     }
 
@@ -1462,7 +1491,7 @@ impl RolloutExecutor {
         )
         .into();
         let (entry, created) = {
-            let mut cache = self.idempotency.lock().await;
+            let mut cache = self.idempotency.lock();
             let now = Instant::now();
             if cache.len() >= MAX_IDEMPOTENCY_ENTRIES {
                 cache.retain(|_, item| now.duration_since(item.created) < IDEMPOTENCY_TTL);
@@ -1489,16 +1518,23 @@ impl RolloutExecutor {
                         request.idempotency_key
                     )));
                 }
+                existing.callers.fetch_add(1, Ordering::AcqRel);
                 (existing.clone(), false)
             } else {
                 let entry = Arc::new(IdempotencyEntry {
                     digest,
                     created: now,
                     result: OnceCell::new(),
+                    callers: AtomicUsize::new(1),
                 });
                 cache.insert(request.idempotency_key.clone(), entry.clone());
                 (entry, true)
             }
+        };
+        let _caller = IdempotencyGuard {
+            cache: &self.idempotency,
+            key: &request.idempotency_key,
+            entry: &entry,
         };
         let executor = self.clone();
         let request_for_run = request.clone();
@@ -1519,7 +1555,7 @@ impl RolloutExecutor {
                 Ok(response)
             }
             Err(error) => {
-                let mut cache = self.idempotency.lock().await;
+                let mut cache = self.idempotency.lock();
                 if cache
                     .get(&request.idempotency_key)
                     .is_some_and(|current| Arc::ptr_eq(current, &entry))
@@ -2417,6 +2453,47 @@ mod tests {
         let (first, second) = tokio::join!(executor.generate(abandoned), executor.generate(peer));
         first.unwrap();
         second.unwrap();
+        assert_eq!(backend.generations.load(Ordering::Acquire), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn abandoned_generate_releases_its_idempotency_slot() {
+        let (address, backend, server) = start_mock_backend().await;
+        let (_registry, executor, _root) = create_published_executor(address).await;
+        let mut abandoned = sample_generate("abandoned-request-1");
+        abandoned.cohort = Some(RolloutCohort {
+            id: "abandoned-round".into(),
+            size: 2,
+            max_wait_ms: None,
+        });
+
+        let spawn_generate = |request: RolloutGenerateRequest| {
+            let executor = executor.clone();
+            tokio::spawn(async move { executor.generate(request).await })
+        };
+        let first = spawn_generate(abandoned.clone());
+        let retry = spawn_generate(abandoned.clone());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(executor.idempotency.lock().len(), 1);
+
+        // Both callers go away long before the 5 s deadline. The entry stays
+        // while one of them still waits on the key and goes with the last.
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(executor.idempotency.lock().len(), 1);
+        retry.abort();
+        assert!(retry.await.unwrap_err().is_cancelled());
+        assert!(executor.idempotency.lock().is_empty());
+        assert!(executor.cohort_admission.entries.lock().is_empty());
+        assert_eq!(backend.generations.load(Ordering::Acquire), 0);
+
+        let mut peer = sample_generate("abandoned-request-2");
+        peer.cohort = abandoned.cohort.clone();
+        let (first, second) = tokio::join!(executor.generate(abandoned), executor.generate(peer));
+        assert!(!first.unwrap().cached);
+        second.unwrap();
+        assert_eq!(executor.idempotency.lock().len(), 2);
         assert_eq!(backend.generations.load(Ordering::Acquire), 2);
         server.abort();
     }

@@ -173,8 +173,10 @@ pub struct MachineEntry {
     /// API-provided interceptor binding retained only in this server process
     /// so automatic and implicit restarts can rebind without persisting a token.
     pub external_interceptor: Option<smolvm_protocol::InterceptEndpoint>,
-    /// The agent manager for this machine.
-    pub manager: AgentManager,
+    /// The agent manager for this machine. Shared, so a caller about to wait
+    /// on the guest (stop, drain, delete) takes its own reference and releases
+    /// the entry first; see [`with_machine_client_traced`] for why it must.
+    pub manager: Arc<AgentManager>,
     /// Host mounts configured for this machine.
     pub mounts: Vec<MountSpec>,
     /// Port mappings configured for this machine.
@@ -724,7 +726,7 @@ impl ApiState {
                                 &record,
                             ),
                             external_interceptor: None,
-                            manager,
+                            manager: Arc::new(manager),
                             mounts,
                             ports,
                             resources,
@@ -1588,7 +1590,7 @@ pub async fn ensure_machine_running(
             let observer = AgentManager::for_existing_vm_record(&record)?;
             observer.detach();
             entry.manager.detach();
-            entry.manager = observer;
+            entry.manager = Arc::new(observer);
         }
 
         // An implicit start (exec/run/files/images) never restarts a machine
@@ -2475,7 +2477,7 @@ mod tests {
             MachineEntry {
                 credentials: None,
                 external_interceptor: None,
-                manager: AgentManager::for_vm(name).unwrap(),
+                manager: Arc::new(AgentManager::for_vm(name).unwrap()),
                 image: None,
                 mounts: vec![],
                 ports: vec![],
@@ -2546,7 +2548,7 @@ mod tests {
         let entry = |image: &str| MachineEntry {
             credentials: None,
             external_interceptor: None,
-            manager: AgentManager::for_vm(name).unwrap(),
+            manager: Arc::new(AgentManager::for_vm(name).unwrap()),
             image: Some(image.to_string()),
             mounts: vec![],
             ports: vec![],
@@ -2614,7 +2616,7 @@ mod tests {
             MachineEntry {
                 credentials: None,
                 external_interceptor: None,
-                manager,
+                manager: Arc::new(manager),
                 image: None,
                 mounts: vec![],
                 ports: vec![],
@@ -2695,7 +2697,7 @@ mod tests {
             MachineEntry {
                 credentials: None,
                 external_interceptor: None,
-                manager,
+                manager: Arc::new(manager),
                 image: None,
                 mounts: vec![],
                 ports: vec![],
