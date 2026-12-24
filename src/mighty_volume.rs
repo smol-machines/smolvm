@@ -1281,7 +1281,10 @@ pub fn check_store_if_engine(
     check_store(settings, store).map(|asked| Some(Some(asked)))
 }
 
-/// Have a volume daemon running in `dir`, starting one if none answers there.
+/// Have a volume daemon running in `dir`, starting one if none answers there
+/// and this user's settings name a store for it. A host that runs the daemon
+/// itself names none, and its daemon is waited for while it is restarted: this
+/// can block for [`mighty_sdk::RESTART_WAIT`].
 /// A daemon started here serves volumes over sockets and runs as this user:
 /// it asks nothing of the host's kernel. It is left running, for the next
 /// machine and for what it has yet to send to the store.
@@ -1294,12 +1297,24 @@ pub fn ensure_daemon(dir: &Path) -> Result<()> {
     }
     let fail = |what: String| Error::agent("volume daemon", what);
     let settings = crate::settings::SmolSettings::load().unwrap_or_default();
-    let store = settings.volumes.store.clone().ok_or_else(|| {
-        Error::config(
+    let Some(store) = settings.volumes.store.clone() else {
+        // The host runs the daemon itself (a service). One that had its
+        // directory made is being restarted: waited for, and not mistaken for
+        // a host without volumes.
+        if dir.is_dir() {
+            if client.reachable_after_restart()? {
+                return Ok(());
+            }
+            return Err(fail(format!(
+                "this host's volume daemon in {} does not answer; try again",
+                dir.display()
+            )));
+        }
+        return Err(Error::config(
             "volume store",
             "Persistent storage is unavailable on this host. Use a Linux host with named volumes enabled, or mount a local directory with `-v ./data:/work`.",
-        )
-    })?;
+        ));
+    };
     let environment = store_environment(&store)?;
     let engine = engine_binary(&settings)?;
     // Before a daemon is started for it: a store this host was never given

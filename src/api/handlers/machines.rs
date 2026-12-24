@@ -3305,9 +3305,22 @@ async fn create_machine_to_end(
         ));
     }
     #[cfg(unix)]
-    for mount in &volume_mounts {
-        crate::mighty_volume::ensure_daemon(&mount.volume.daemon_dir)
-            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    if !volume_mounts.is_empty() {
+        let dirs: std::collections::BTreeSet<_> = volume_mounts
+            .iter()
+            .map(|mount| mount.volume.daemon_dir.clone())
+            .collect();
+        // Off the async threads: a daemon being restarted is waited for.
+        tokio::task::spawn_blocking(move || {
+            dirs.iter()
+                .try_for_each(|dir| crate::mighty_volume::ensure_daemon(dir))
+        })
+        .await?
+        .map_err(|error| match error {
+            // What the host was not set up for, the caller has to know.
+            crate::Error::Config { .. } => ApiError::BadRequest(error.to_string()),
+            _ => ApiError::Unavailable(error.to_string()),
+        })?;
     }
 
     // Fetch a cache disk base this node lacks before any other work, so a bad
