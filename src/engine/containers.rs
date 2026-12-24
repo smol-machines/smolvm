@@ -669,7 +669,7 @@ pub(crate) async fn create(
     };
     let mut labels = BTreeMap::new();
     labels.insert(MACHINE_LABEL.to_string(), id.clone());
-    let spec = crate::machine_spec::CreateSpec {
+    let mut spec = crate::machine_spec::CreateSpec {
         net: host_config.network_mode != "none",
         network_backend: match host_config.network_mode.as_str() {
             "none" => None,
@@ -696,15 +696,17 @@ pub(crate) async fn create(
         cpus: cpus_of(&host_config),
         mem: memory_of(&host_config),
         rosetta: needs_rosetta(&image),
-        dns: host_config.dns.iter().find_map(|d| d.parse().ok()),
+        dns: dns_of(&host_config),
         dns_options: host_config.dns_options.clone(),
-        // On an internal network only, a container has no way out.
-        allowed_cidrs: super::network::internal_only(engine, &networks).then(Vec::new),
         switch: (!networks.is_empty() && host_config.network_mode != "host")
             .then(|| super::network::attachment(engine, &id)),
         labels,
         ..Default::default()
     };
+    // On an internal network only, a container has no way out.
+    if super::network::internal_only(engine, &networks) {
+        super::network::no_way_out(&mut spec);
+    }
     let record = ContainerRecord {
         id: id.clone(),
         name: name.clone(),
@@ -924,6 +926,36 @@ fn memory_of(host: &HostConfig) -> Option<u32> {
     (host.memory > 0).then(|| ((host.memory >> 20) as u32 + 64).max(192))
 }
 
+/// The machine's resolver. A `none` container gets none: Docker only writes
+/// `--dns` to its resolv.conf, while to a machine a resolver is one of the
+/// options that turn networking on.
+fn dns_of(host: &HostConfig) -> Option<std::net::Ipv4Addr> {
+    if host.network_mode == "none" {
+        return None;
+    }
+    host.dns.iter().find_map(|d| d.parse().ok())
+}
+
+/// Take the network off the stopped machine of a `none` container that has
+/// one, preserving its image and disk data.
+fn without_network(engine: &Engine, machine: &str) -> ApiResult<()> {
+    let networked = engine
+        .db
+        .get_vm(machine)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .is_some_and(|vm| vm.network);
+    if networked {
+        engine
+            .db
+            .update_vm_durable(machine, |vm| {
+                vm.network = false;
+                vm.dns = None;
+            })
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
 fn needs_rosetta(image: &ImageRecord) -> bool {
     cfg!(all(target_os = "macos", target_arch = "aarch64")) && image.architecture() == "amd64"
 }
@@ -1095,9 +1127,12 @@ fn resolve_mounts(
         })?;
     }
     // `--volumes-from`: another container's volumes and binds, at the same
-    // paths, read-only with `:ro`.
+    // paths, read-only with `ro` among the mode's options (`:ro`, `:ro,z`).
+    // The mode only narrows: what the other container has read-only stays
+    // read-only with `:rw` too, as with Docker.
     for from in &req.host_config.volumes_from {
         let (name, mode) = from.split_once(':').unwrap_or((from.as_str(), ""));
+        let read_only = mode.split(',').any(|o| o == "ro");
         let other = engine
             .find_container(name)
             .ok_or_else(|| ApiError::no_such_container(name))?;
@@ -1105,13 +1140,8 @@ fn resolve_mounts(
             if m.kind == "tmpfs" || mounts.iter().any(|o| o.destination == m.destination) {
                 continue;
             }
-            let read_only = match mode {
-                "ro" => true,
-                "rw" => false,
-                _ => m.read_only,
-            };
             mounts.push(MountRecord {
-                read_only,
+                read_only: m.read_only || read_only,
                 copy_up: false,
                 share: None,
                 ..m
@@ -1535,6 +1565,10 @@ async fn start_locked(engine: &Arc<Engine>, c: &Arc<Container>) -> ApiResult<boo
                 r.ports.clear();
             });
         }
+    }
+    if record.host_config.network_mode == "none" {
+        // Older versions let `--dns` turn the machine's network on.
+        without_network(engine, &record.machine)?;
     }
     super::network::before_start(engine, c).await?;
     let record = c.record();
@@ -2487,6 +2521,46 @@ pub(crate) async fn stop_machine(engine: &Arc<Engine>, machine: &str, timeout: O
     .await;
 }
 
+/// End a running container's machine without asking its guest, for a forced
+/// remove whose stop the guest did not act on, and wait for that exit to be
+/// recorded as any other is: the delete that follows must not find a live
+/// execution. Guest writes that were not synchronized are lost, as with
+/// `machine stop --force`.
+async fn power_off_machine(engine: &Arc<Engine>, c: &Arc<Container>) -> ApiResult<()> {
+    let mut exits = c.subscribe_exits();
+    let before = exits.borrow().exits;
+    let machine = c.record().machine;
+    // A container in another container's machine has none of its own to end.
+    if machine.is_empty() || !c.is_running() {
+        return Ok(());
+    }
+    let e = engine.clone();
+    let ended = tokio::task::spawn_blocking(move || {
+        let _source_lock = crate::agent::fork::lock_fork_source(&machine)?;
+        let Some(reviewed) = e.db.get_vm(&machine)? else {
+            return Ok(false);
+        };
+        let Some(pid) = reviewed.pid.filter(|_| reviewed.process_can_run()) else {
+            return Ok(false);
+        };
+        let manager = crate::agent::AgentManager::for_existing_vm_record(&reviewed)?;
+        manager.detach();
+        manager.power_off_persisted(&reviewed, pid)?;
+        Ok::<_, crate::Error>(true)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(mutation_error)?;
+    if ended {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(30),
+            exits.wait_for(|s| s.exits > before),
+        )
+        .await;
+    }
+    Ok(())
+}
+
 /// Send `signal` to the container's command.
 pub(crate) async fn signal(c: &Container, signal: &str) -> ApiResult<()> {
     signal_processes(c, signal, false).await
@@ -2714,6 +2788,9 @@ pub(crate) async fn remove(
             )));
         }
         stop_locked(engine, c, Some(0), Some("SIGKILL".into())).await?;
+        // The stop asks the guest to end the command and then to shut down.
+        // A guest that did neither must not keep its machine.
+        power_off_machine(engine, c).await?;
     }
     let _vm = c.vm.lock().await;
     // Stop or exit recovery may have changed the execution while we waited.
@@ -2727,6 +2804,11 @@ pub(crate) async fn remove(
     let machine = record.machine.clone();
     let pending_exit = exit_cleanup::pending(&record).then(|| record.clone());
     tokio::task::spawn_blocking(move || {
+        // A guest can report its command's exit and decline the shutdown that
+        // follows, which leaves a machine running behind a container that is
+        // not. The delete stops it as `DELETE /machines/{name}` does, and a
+        // forced remove does not wait for the guest's answer (see
+        // `deletion::delete_machine_locked_with`).
         let deleted = if machine.is_empty() {
             None
         } else if let Some(record) = pending_exit {
@@ -2735,13 +2817,14 @@ pub(crate) async fn remove(
                 crate::Error::agent_conflict("remove exited container", error.message)
             })?;
             if let Some(vm) = &vm {
-                crate::deletion::delete_machine_locked(&e.db, vm, None, false, false)?;
+                crate::deletion::delete_machine_locked_with(&e.db, vm, None, true, false, force)?;
             }
             vm
         } else {
+            let _source_lock = crate::agent::fork::lock_fork_source(&machine)?;
             let vm = e.db.get_vm(&machine)?;
-            if vm.is_some() {
-                crate::embedded::control::delete_vm(&e.db, &machine)?;
+            if let Some(vm) = &vm {
+                crate::deletion::delete_machine_locked_with(&e.db, vm, None, true, false, force)?;
             }
             vm
         };
@@ -3521,6 +3604,45 @@ mod tests {
         assert!(file.is_file());
     }
 
+    #[test]
+    fn a_container_without_a_network_gets_a_machine_without_one() {
+        let host = |mode: &str| -> HostConfig {
+            serde_json::from_value(serde_json::json!({"NetworkMode":mode,"Dns":["9.9.9.9"]}))
+                .unwrap()
+        };
+        assert_eq!(dns_of(&host("bridge")), Some([9, 9, 9, 9].into()));
+        assert_eq!(dns_of(&host("none")), None);
+        // The machine spec takes a resolver as a request for a network.
+        let resolved = |mode: &str| {
+            crate::machine_spec::resolve(
+                crate::machine_spec::SpecSource::from_image(Some("alpine")),
+                crate::machine_spec::CreateSpec {
+                    net: mode != "none",
+                    dns: dns_of(&host(mode)),
+                    ..Default::default()
+                },
+                crate::machine_spec::Caller::Embedded,
+            )
+            .unwrap()
+        };
+        assert!(resolved("bridge").net);
+        assert!(!resolved("none").net);
+    }
+
+    #[test]
+    fn an_older_none_containers_machine_loses_its_network() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = super::super::test_engine(root.path());
+        let machine = format!("none-dns-{:032x}", rand::random::<u128>());
+        let mut vm = crate::config::VmRecord::new(machine.clone(), 1, 128, vec![], vec![], true);
+        vm.dns = Some([9, 9, 9, 9].into());
+        engine.db.insert_vm(&machine, &vm).unwrap();
+        without_network(&engine, &machine).unwrap();
+        let vm = engine.db.get_vm(&machine).unwrap().unwrap();
+        assert!(!vm.network);
+        assert_eq!(vm.dns, None);
+    }
+
     #[tokio::test]
     async fn orphaned_shared_container_remains_removable_without_an_active_transfer() {
         let root = tempfile::tempdir().unwrap();
@@ -4197,6 +4319,62 @@ mod tests {
         // `--entrypoint ""` drops the image's entrypoint and keeps its cmd.
         assert_eq!(argv(&cfg(Some(vec![]), None)), ["postgres"]);
         assert_eq!(argv(&cfg(Some(vec![""]), Some(vec!["id"]))), ["id"]);
+    }
+
+    #[test]
+    fn volumes_from_mode_only_narrows_the_source_mounts() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = super::super::test_engine(root.path());
+        // `data` has its bind read-write, `archive` has it read-only.
+        for (name, id, read_only) in [("data", "a", false), ("archive", "b", true)] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let record: ContainerRecord = serde_json::from_value(serde_json::json!({
+                "id": id.repeat(64), "name": name, "created": "", "image": "", "image_id": "",
+                "pull_ref": "", "machine": "", "config": {}, "host_config": {}, "host_config_raw": {},
+                "networks": {}, "path": "sh", "args": [], "state": StateRecord::default(),
+                "restart_count": 0, "ports": [], "mounts": [{
+                    "kind": "bind", "source": dir, "destination": "/data", "read_only": read_only
+                }]
+            }))
+            .unwrap();
+            engine
+                .containers
+                .write()
+                .insert(record.id.clone(), Container::from_record(record));
+        }
+        // Whether the mount, and the machine share serving it, is read-only.
+        let read_only = |from: &str| {
+            let req = CreateRequest {
+                host_config: HostConfig {
+                    volumes_from: vec![from.into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let (mounts, shares, _) = resolve_mounts(
+                &engine,
+                &req,
+                &image(serde_json::json!({})),
+                "",
+                &mut FileShares::default(),
+            )
+            .unwrap();
+            assert_eq!((mounts.len(), shares.len()), (1, 1), "{from}");
+            assert_eq!(mounts[0].read_only, shares[0].read_only, "{from}");
+            shares[0].read_only
+        };
+        for from in ["data", "data:rw", "data:z", "data:rw,Z"] {
+            assert!(!read_only(from), "{from}");
+        }
+        // `ro` counts wherever it stands among the options, as in a bind.
+        for from in ["data:ro", "data:ro,z", "data:z,ro", "data:ro,Z"] {
+            assert!(read_only(from), "{from}");
+        }
+        // No mode gives more than the other container has.
+        for from in ["archive", "archive:ro", "archive:rw", "archive:rw,z"] {
+            assert!(read_only(from), "{from}");
+        }
     }
 
     #[test]

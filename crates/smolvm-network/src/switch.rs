@@ -34,6 +34,13 @@
 //! a source inside that address's subnet. Networks never share a subnet, so
 //! "inside the subnet" means "on the same network".
 //!
+//! A machine the engine took off its last network is detached: its endpoint
+//! file lists no address, and its stack drops every frame its guest sends,
+//! whatever egress policy it booted with, until the engine puts it on a
+//! network again. A machine with no endpoint file is not a started container
+//! (the engine boots a stopped one's machine to copy files) and keeps the
+//! link it booted with.
+//!
 //! Membership changes are file changes: the engine rewrites the endpoint
 //! file and the symlinks, and the stack picks the new addresses up within a
 //! quarter second. Nothing here needs the engine to be running for packets
@@ -43,9 +50,10 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use crate::queues::NetworkFrameQueues;
 
@@ -82,9 +90,41 @@ impl SwitchEndpoint {
 
     /// The machine's addresses as the engine last wrote them.
     pub fn read_members(&self) -> Vec<Member> {
-        std::fs::read(self.config_path())
-            .map(|bytes| parse_endpoint_file(&bytes))
-            .unwrap_or_default()
+        self.read_file().members()
+    }
+
+    fn read_file(&self) -> EndpointFile {
+        match std::fs::read(self.config_path()) {
+            Ok(bytes) => EndpointFile::Written(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => EndpointFile::Missing,
+            Err(_) => EndpointFile::Unreadable,
+        }
+    }
+}
+
+/// An endpoint file as it was read.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum EndpointFile {
+    /// The engine wrote none.
+    #[default]
+    Missing,
+    Unreadable,
+    Written(Vec<u8>),
+}
+
+impl EndpointFile {
+    fn members(&self) -> Vec<Member> {
+        match self {
+            Self::Written(bytes) => parse_endpoint_file(bytes),
+            Self::Missing | Self::Unreadable => Vec::new(),
+        }
+    }
+
+    /// Whether the machine is on no network: the engine wrote the file and it
+    /// lists no address. Only a missing file is not the engine's word; one
+    /// that cannot be read leaves the machine no way out either.
+    fn detaches(&self) -> bool {
+        *self != Self::Missing && self.members().is_empty()
     }
 }
 
@@ -234,16 +274,22 @@ pub enum Route {
 pub struct SwitchHandle {
     endpoint: SwitchEndpoint,
     members: Arc<RwLock<Vec<Member>>>,
+    /// Whether the engine took the machine off its last network.
+    detached: Arc<AtomicBool>,
     sender: SyncSender<(IpAddr, Vec<u8>)>,
     names: Arc<RwLock<HashMap<NetworkName, NamesFile>>>,
-    /// When the endpoint file was last read.
-    seen: Arc<std::sync::Mutex<Option<SystemTime>>>,
+    /// The endpoint file as it was last read. Its bytes, not its timestamp:
+    /// the engine may replace the file twice within one tick of the kernel's
+    /// timestamp clock, and a replacement may take a freed inode number, so no
+    /// metadata tells the second file from the first.
+    seen: Arc<std::sync::Mutex<EndpointFile>>,
 }
 
-/// One network's names file, cached until it changes.
+/// One network's names file, parsed once for each text it has held. Like the
+/// endpoint file, it is told from its replacement by content.
 #[derive(Default)]
 struct NamesFile {
-    modified: Option<SystemTime>,
+    text: Option<String>,
     entries: HashMap<String, Vec<IpAddr>>,
 }
 
@@ -291,6 +337,12 @@ impl SwitchHandle {
         members.iter().any(|m| is_gateway(m, ip))
     }
 
+    /// Whether the machine is on no network: the engine disconnected it from
+    /// its last one, or started it after that. Nothing it sends goes anywhere.
+    pub fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Relaxed)
+    }
+
     /// Queue one guest IP packet for its peer. Dropped (as IP may drop)
     /// when the queue is full or the source is not the machine's own address
     /// on the destination's network.
@@ -325,11 +377,11 @@ impl SwitchHandle {
                 .join("n")
                 .join(network.as_str())
                 .join("names");
-            let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let text = std::fs::read_to_string(&path).ok();
             {
                 let cache = self.names.read().unwrap_or_else(|e| e.into_inner());
                 if let Some(file) = cache.get(&network) {
-                    if file.modified == modified && modified.is_some() {
+                    if file.text == text && text.is_some() {
                         if let Some(ips) = file.entries.get(&name) {
                             found.extend(ips.iter().copied());
                         }
@@ -337,16 +389,14 @@ impl SwitchHandle {
                     }
                 }
             }
-            let entries = std::fs::read_to_string(&path)
-                .map(|text| parse_names(&text))
-                .unwrap_or_default();
+            let entries = text.as_deref().map(parse_names).unwrap_or_default();
             if let Some(ips) = entries.get(&name) {
                 found.extend(ips.iter().copied());
             }
             self.names
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(network, NamesFile { modified, entries });
+                .insert(network, NamesFile { text, entries });
         }
         found.dedup();
         (!found.is_empty()).then_some(found)
@@ -354,15 +404,15 @@ impl SwitchHandle {
 }
 
 impl SwitchHandle {
-    /// Reread the endpoint file if it changed since it was last read.
+    /// Read the endpoint file and take its members if it is not the file
+    /// last read.
     fn refresh_members(&self) {
-        let modified = std::fs::metadata(self.endpoint.config_path())
-            .and_then(|m| m.modified())
-            .ok();
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if *seen != modified {
-            *seen = modified;
-            *self.members.write().unwrap_or_else(|e| e.into_inner()) = self.endpoint.read_members();
+        let file = self.endpoint.read_file();
+        if *seen != file {
+            self.detached.store(file.detaches(), Ordering::Relaxed);
+            *self.members.write().unwrap_or_else(|e| e.into_inner()) = file.members();
+            *seen = file;
         }
     }
 }
@@ -403,16 +453,15 @@ pub fn start_switch(
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
     listener.set_nonblocking(true)?;
-    let seen = Arc::new(std::sync::Mutex::new(
-        std::fs::metadata(endpoint.config_path())
-            .and_then(|m| m.modified())
-            .ok(),
-    ));
-    let members = Arc::new(RwLock::new(endpoint.read_members()));
+    let file = endpoint.read_file();
+    let detached = file.detaches();
+    let members = Arc::new(RwLock::new(file.members()));
+    let seen = Arc::new(std::sync::Mutex::new(file));
     let (sender, receiver) = sync_channel::<(IpAddr, Vec<u8>)>(SENDER_QUEUE_DEPTH);
     let handle = SwitchHandle {
         endpoint: endpoint.clone(),
         members: members.clone(),
+        detached: Arc::new(AtomicBool::new(detached)),
         sender,
         names: Arc::new(RwLock::new(HashMap::new())),
         seen: seen.clone(),
@@ -873,6 +922,7 @@ mod tests {
                 id: "x".into(),
             },
             members: Arc::new(RwLock::new(vec![member("a", "172.18.0.2", 16)])),
+            detached: Arc::default(),
             sender,
             names: Arc::default(),
             seen: Arc::default(),
@@ -913,6 +963,7 @@ mod tests {
                 member("a", "172.18.0.2", 16),
                 member("b", "172.19.0.3", 16),
             ])),
+            detached: Arc::default(),
             sender,
             names: Arc::default(),
             seen: Arc::default(),
@@ -923,5 +974,109 @@ mod tests {
         // A machine on `a` only does not see `b`'s names.
         *handle.members.write().unwrap() = vec![member("a", "172.18.0.2", 16)];
         assert!(handle.lookup("cache").is_none());
+    }
+
+    /// Replace `path` as the engine does, by renaming a new file over it, and
+    /// give the new file the timestamp `at`.
+    fn replace(path: &Path, body: &str, at: std::time::SystemTime) {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, body).unwrap();
+        let file = std::fs::File::options().write(true).open(&tmp).unwrap();
+        file.set_modified(at).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    #[test]
+    fn rewrites_within_one_timestamp_tick_are_all_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = SwitchEndpoint {
+            dir: dir.path().to_path_buf(),
+            id: "x".into(),
+        };
+        std::fs::create_dir_all(dir.path().join("ep")).unwrap();
+        let names = dir.path().join("n").join("a").join("names");
+        std::fs::create_dir_all(names.parent().unwrap()).unwrap();
+        let (sender, _rx) = sync_channel(1);
+        let handle = SwitchHandle {
+            endpoint: endpoint.clone(),
+            members: Arc::default(),
+            detached: Arc::default(),
+            sender,
+            names: Arc::default(),
+            seen: Arc::default(),
+        };
+        // Every file carries one timestamp, as writes within one tick of the
+        // kernel's clock do. The second version is read and the third is not,
+        // so that the fourth may have the second's inode number as well.
+        let tick = std::time::SystemTime::now();
+        let on_a = [member("a", "172.18.0.2", 16)];
+        let on_both = [on_a[0], member("b", "172.19.0.2", 16)];
+        replace(&endpoint.config_path(), &render_endpoint_file(&on_a), tick);
+        for (db, read) in [(5, true), (6, true), (7, false), (8, true)] {
+            let ip: IpAddr = format!("172.18.0.{db}").parse().unwrap();
+            replace(&names, &format!("db {ip}\n"), tick);
+            if read {
+                assert_eq!(handle.lookup("db"), Some(vec![ip]));
+            }
+        }
+        for (members, read) in [
+            (&on_both[..], true),
+            (&on_a[..], true),
+            (&on_both[..], false),
+            (&[][..], true),
+        ] {
+            replace(
+                &endpoint.config_path(),
+                &render_endpoint_file(members),
+                tick,
+            );
+            if read {
+                handle.refresh_members();
+                assert_eq!(*handle.members.read().unwrap(), members);
+            }
+        }
+    }
+
+    #[test]
+    fn a_machine_off_its_last_network_is_detached() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = SwitchEndpoint {
+            dir: dir.path().to_path_buf(),
+            id: "x".into(),
+        };
+        let file = endpoint.config_path();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let (sender, _rx) = sync_channel(1);
+        let handle = SwitchHandle {
+            endpoint: endpoint.clone(),
+            members: Arc::default(),
+            detached: Arc::default(),
+            sender,
+            names: Arc::default(),
+            seen: Arc::default(),
+        };
+        let state = || {
+            let file = endpoint.read_file();
+            (file.members(), file.detaches())
+        };
+        // No file: the engine did not start the machine as a container.
+        assert_eq!(state(), (Vec::new(), false));
+        handle.refresh_members();
+        assert!(!handle.is_detached());
+        // Off its last network, the engine writes an empty list, and the
+        // running stack picks it up.
+        std::fs::write(&file, render_endpoint_file(&[])).unwrap();
+        assert_eq!(state(), (Vec::new(), true));
+        handle.refresh_members();
+        assert!(handle.is_detached());
+        let members = vec![member("a", "172.18.0.2", 16)];
+        std::fs::write(&file, render_endpoint_file(&members)).unwrap();
+        assert_eq!(state(), (members, false));
+        // A file that names no address, or cannot be read, opens no way out.
+        std::fs::write(&file, b"not json").unwrap();
+        assert_eq!(state(), (Vec::new(), true));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(state(), (Vec::new(), true));
     }
 }

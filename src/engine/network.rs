@@ -13,7 +13,8 @@
 //!
 //! The engine writes, the stacks read:
 //!
-//! - `ep/<container>.json`: the container's addresses, primary first;
+//! - `ep/<container>.json`: the container's addresses, primary first (none
+//!   once it has left its last network: its stack then lets nothing out);
 //! - `n/<network>/<address>`: a link to the container's endpoint socket,
 //!   which is both its membership and its route;
 //! - `n/<network>/names`: every name on the network and its address.
@@ -484,6 +485,10 @@ pub(crate) fn attach_at_create(
         .networks
         .find(mode)
         .ok_or_else(|| ApiError::not_found(format!("network {mode} not found")))?;
+    // `none` named by its id is still no network.
+    if primary.driver == "null" {
+        return Ok(out);
+    }
     let mut wanted: Vec<(NetworkRecord, EndpointSettings)> = Vec::new();
     let mut primary_settings = EndpointSettings::default();
     for (key, settings) in &req.networking_config.endpoints_config {
@@ -577,6 +582,14 @@ pub(crate) fn internal_only(engine: &Engine, networks: &BTreeMap<String, Endpoin
         && networks
             .keys()
             .all(|n| engine.networks.find(n).is_some_and(|r| r.internal))
+}
+
+/// Leave a machine no way out: no address is allowed, and no name is
+/// forwarded to the host's resolver (the names on the container's networks
+/// are the switch's to answer).
+pub(crate) fn no_way_out(spec: &mut crate::machine_spec::CreateSpec) {
+    spec.allowed_cidrs = Some(Vec::new());
+    spec.allowed_hosts = Some(Vec::new());
 }
 
 /// The container's networks, primary first.
@@ -1751,6 +1764,69 @@ mod tests {
             let body = serde_json::json!({"Image":"i","HostConfig":{"NetworkMode":mode}});
             assert_eq!(at_create(body), (mode.into(), vec![network.to_string()]));
         }
+    }
+
+    #[test]
+    fn the_none_network_joins_nothing_by_name_or_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = super::super::test_engine(dir.path());
+        let none = engine.networks.find("none").unwrap().id;
+        for mode in ["none", none.as_str(), &none[..12]] {
+            let req: CreateRequest = serde_json::from_value(serde_json::json!({
+                "HostConfig":{"NetworkMode":mode},
+                "NetworkingConfig":{"EndpointsConfig":{"bridge":{}}}
+            }))
+            .unwrap();
+            assert!(attach_at_create(&engine, "", "c", &req).unwrap().is_empty());
+        }
+    }
+
+    /// A container on internal networks only is given no way out, by address
+    /// or through the host's resolver; one that is also on another network
+    /// keeps that network's.
+    #[test]
+    fn internal_networks_only_allow_no_address_and_forward_no_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = super::super::test_engine(dir.path());
+        let network = |name: &str, internal: bool| {
+            let request = NetworkCreateRequest {
+                name: name.into(),
+                internal,
+                ..Default::default()
+            };
+            engine.networks.create(&engine.store, request).unwrap()
+        };
+        let (isolated, open) = (network("isolated", true), network("open", false));
+        let on = |networks: &[&NetworkRecord]| -> BTreeMap<String, EndpointRecord> {
+            let endpoint =
+                |n: &NetworkRecord| endpoint_for(n, &EndpointSettings::default(), "member");
+            networks
+                .iter()
+                .map(|n| (n.name.clone(), endpoint(n)))
+                .collect()
+        };
+        assert!(internal_only(&engine, &on(&[&isolated])));
+        assert!(!internal_only(&engine, &on(&[&isolated, &open])));
+        assert!(!internal_only(&engine, &on(&[])));
+
+        let mut spec = crate::machine_spec::CreateSpec {
+            net: true,
+            network_backend: Some(crate::network::NetworkBackend::VirtioNet),
+            ..Default::default()
+        };
+        no_way_out(&mut spec);
+        let name = format!("no-way-out-{:032x}", rand::random::<u128>());
+        crate::embedded::control::create_vm_from_spec(&engine.db, &name, None, spec).unwrap();
+        let vm = engine.db.get_vm(&name).unwrap().unwrap();
+        assert!(vm.launch_network_plan().outbound);
+        // The policy as the launcher builds it from the machine's record.
+        let policy = smolvm_network::EgressPolicy::new(
+            vm.allowed_cidrs.as_deref(),
+            vm.dns_filter_hosts.as_deref(),
+        );
+        assert!(!policy.allows_v4(Ipv4Addr::new(203, 0, 113, 99)));
+        assert!(policy.dns_filter_active());
+        assert!(!policy.hostname_allowed("example.com"));
     }
 
     #[test]

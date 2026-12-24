@@ -62,6 +62,11 @@ pub(crate) fn unpack(archive: &Path, dir: &Path) -> std::io::Result<()> {
     tar.unpack(dir)
 }
 
+/// How many image indexes may nest between `index.json` and an image
+/// manifest. A blob is read by its name, whatever it hashes to, so an index
+/// can list itself: without a limit the walk would never end.
+const MAX_INDEX_NESTING: usize = 8;
+
 /// The images of an unpacked archive: `manifest.json` (`docker save`) or,
 /// without one, `index.json` (an OCI image layout).
 pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
@@ -144,7 +149,7 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
         inside(&format!("blobs/{alg}/{hex}"))
     };
     let mut out = Vec::new();
-    let mut pending: Vec<(serde_json::Value, Option<String>)> = index["manifests"]
+    let mut pending: Vec<(serde_json::Value, Option<String>, usize)> = index["manifests"]
         .as_array()
         .cloned()
         .unwrap_or_default()
@@ -153,10 +158,10 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
             let name = d["annotations"]["io.containerd.image.name"]
                 .as_str()
                 .map(String::from);
-            (d, name)
+            (d, name, 0)
         })
         .collect();
-    while let Some((descriptor, name)) = pending.pop() {
+    while let Some((descriptor, name, nesting)) = pending.pop() {
         let digest = descriptor["digest"]
             .as_str()
             .ok_or("descriptor without digest")?;
@@ -166,13 +171,18 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
         .map_err(|e| format!("{digest}: {e}"))?;
         if let Some(manifests) = doc["manifests"].as_array() {
             // An index: take the entry for this host's platform.
+            if nesting == MAX_INDEX_NESTING {
+                return Err(format!(
+                    "{digest}: image indexes nest deeper than {MAX_INDEX_NESTING} levels"
+                ));
+            }
             let arch = super::util::host_arch();
             let chosen = manifests
                 .iter()
                 .find(|m| m["platform"]["architecture"] == arch)
                 .or_else(|| manifests.first());
             if let Some(m) = chosen {
-                pending.push((m.clone(), name));
+                pending.push((m.clone(), name, nesting + 1));
             }
             continue;
         }
@@ -1389,6 +1399,52 @@ mod tests {
         .unwrap();
         members.extend([PathBuf::from("index.json"), PathBuf::from("blobs/sha256")]);
         members
+    }
+
+    /// An OCI layout whose `index.json` reaches its one image manifest
+    /// through `nesting` image indexes.
+    fn nested_oci_fixture(root: &Path, nesting: usize) {
+        std::fs::create_dir_all(root.join("blobs/sha256")).unwrap();
+        let blob = |doc: serde_json::Value| {
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            let hash = hex::encode(Sha256::digest(&bytes));
+            std::fs::write(root.join("blobs/sha256").join(&hash), bytes).unwrap();
+            serde_json::json!({"digest": format!("sha256:{hash}")})
+        };
+        let config = blob(serde_json::json!({}));
+        let mut descriptor = blob(serde_json::json!({"config": config, "layers": []}));
+        for _ in 0..nesting {
+            descriptor = blob(serde_json::json!({"manifests": [descriptor]}));
+        }
+        std::fs::write(
+            root.join("index.json"),
+            serde_json::to_vec(&serde_json::json!({"manifests": [descriptor]})).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn image_indexes_nest_up_to_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        nested_oci_fixture(dir.path(), MAX_INDEX_NESTING);
+        assert_eq!(read_images(dir.path()).unwrap().len(), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        nested_oci_fixture(dir.path(), MAX_INDEX_NESTING + 1);
+        assert!(read_images(dir.path()).unwrap_err().contains("nest deeper"));
+    }
+
+    #[test]
+    fn an_index_that_names_itself_is_refused() {
+        // Blob names are not checked against their content, so an index can
+        // be stored under the very digest it lists.
+        let dir = tempfile::tempdir().unwrap();
+        let hash = "a".repeat(64);
+        let index = format!(r#"{{"manifests":[{{"digest":"sha256:{hash}"}}]}}"#);
+        std::fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
+        std::fs::write(dir.path().join("index.json"), &index).unwrap();
+        std::fs::write(dir.path().join("blobs/sha256").join(&hash), &index).unwrap();
+        assert!(read_images(dir.path()).unwrap_err().contains("nest deeper"));
     }
 
     #[cfg(unix)]

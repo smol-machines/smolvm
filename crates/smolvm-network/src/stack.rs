@@ -411,7 +411,9 @@ fn run_network_stack(
 
         while let Some(frame) = device.stage_next_frame() {
             // The container switch takes packets for other machines on this
-            // machine's networks, and answers the guest's ARP for them.
+            // machine's networks, and answers the guest's ARP for them. It
+            // takes every frame of a machine taken off its last network,
+            // which has no way out.
             #[cfg(unix)]
             if let Some(handle) = switch.as_ref() {
                 match switch_action(frame, handle, config.gateway_mac) {
@@ -427,6 +429,10 @@ fn run_network_stack(
                         if queues.host_to_guest.push(reply).is_ok() {
                             queues.host_wake.wake();
                         }
+                        device.drop_staged_frame();
+                        continue;
+                    }
+                    Some(SwitchAction::Drop) => {
                         device.drop_staged_frame();
                         continue;
                     }
@@ -1584,6 +1590,8 @@ enum SwitchAction {
     /// A frame to hand straight back to the guest (an ARP reply or an IPv6
     /// neighbor advertisement).
     Reply(Vec<u8>),
+    /// A frame of a machine on no network: it goes nowhere.
+    Drop,
 }
 
 #[cfg(unix)]
@@ -1592,6 +1600,11 @@ fn switch_action(
     switch: &crate::switch::SwitchHandle,
     gateway_mac: [u8; 6],
 ) -> Option<SwitchAction> {
+    // Off its last network the machine reaches no peer, and nothing goes on
+    // to the relays either: their egress policy dates from its creation.
+    if switch.is_detached() {
+        return Some(SwitchAction::Drop);
+    }
     if frame.len() < 14 {
         return None;
     }
@@ -1961,6 +1974,71 @@ mod tests {
             classify_guest_frame(&tcp_syn_frame([100, 96, 5, 2], 443), &[gw], None),
             FrameAction::TcpSyn { .. }
         ));
+    }
+
+    /// A machine on the container switch; the engine wrote `members` as its
+    /// endpoint file, or wrote none.
+    #[cfg(unix)]
+    fn switch_handle(
+        dir: &std::path::Path,
+        id: &str,
+        members: Option<&str>,
+        queues: &Arc<NetworkFrameQueues>,
+    ) -> crate::switch::SwitchHandle {
+        let endpoint = crate::switch::SwitchEndpoint {
+            dir: dir.to_path_buf(),
+            id: id.into(),
+        };
+        std::fs::create_dir_all(dir.join("ep")).unwrap();
+        if let Some(members) = members {
+            std::fs::write(endpoint.config_path(), members).unwrap();
+        }
+        crate::switch::start_switch(
+            endpoint,
+            queues.clone(),
+            [2, 0, 0, 0, 0, 1],
+            [2, 0, 0, 0, 0, 2],
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_off_its_last_network_has_no_way_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let queues = NetworkFrameQueues::shared(32);
+        let gateway_mac = [2, 0, 0, 0, 0, 1];
+        let peer = tcp_syn_frame([172, 17, 0, 3], 443);
+        let gateway = tcp_syn_frame([172, 17, 0, 1], 443);
+        let outside = tcp_syn_frame([203, 0, 113, 5], 443);
+        // On a network, a peer's address is the switch's, and everything else
+        // goes on to the relays under the machine's egress policy.
+        let on = switch_handle(
+            dir.path(),
+            "on",
+            Some(r#"{"members":[{"network":"n1","ip":"172.17.0.2","prefix":16}]}"#),
+            &queues,
+        );
+        assert!(matches!(
+            switch_action(&peer, &on, gateway_mac),
+            Some(SwitchAction::Forward { .. })
+        ));
+        assert!(switch_action(&gateway, &on, gateway_mac).is_none());
+        assert!(switch_action(&outside, &on, gateway_mac).is_none());
+        // Disconnected from its last network, which the engine writes as an
+        // empty list: nothing goes on, whatever the policy would allow.
+        let off = switch_handle(dir.path(), "off", Some(r#"{"members":[]}"#), &queues);
+        for frame in [&peer, &gateway, &outside, &vec![0xff; 14]] {
+            assert!(matches!(
+                switch_action(frame, &off, gateway_mac),
+                Some(SwitchAction::Drop)
+            ));
+        }
+        // A stopped container's machine booted to copy files has no endpoint
+        // file and keeps its default link, to pull its image if it has to.
+        let files = switch_handle(dir.path(), "files", None, &queues);
+        assert!(switch_action(&outside, &files, gateway_mac).is_none());
+        queues.begin_shutdown();
     }
 
     #[test]
