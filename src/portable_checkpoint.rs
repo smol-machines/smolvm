@@ -2633,6 +2633,10 @@ pub fn capture_and_stop_to_path(
     options: &CaptureOptions,
     publish_resume_point: impl FnMut(PauseCaptureStage) -> Result<()>,
 ) -> Result<CaptureResult> {
+    // What the last resume was held to is the last pause's: the volumes are
+    // recorded anew when this one stops the machine.
+    #[cfg(unix)]
+    crate::mighty_volume::forget_pause(&crate::agent::vm_data_dir(name))?;
     capture_with_completion(
         name,
         output,
@@ -9010,7 +9014,9 @@ pub fn give_up_lost_pause(name: &str) -> Result<bool> {
     })?;
     let vm_data = crate::agent::vm_data_dir(name);
     #[cfg(unix)]
-    crate::mighty_volume::forget_pause_lost(&vm_data);
+    if let Err(error) = crate::mighty_volume::forget_pause(&vm_data) {
+        tracing::warn!(%error, "could not remove a given-up pause's volume marks");
+    }
     if let Some(path) = artifact {
         if let Err(error) = std::fs::remove_file(&path) {
             tracing::warn!(%error, path = %path.display(), "could not remove a given-up pause's artifact");

@@ -224,10 +224,52 @@ pub fn pause_lost(vm_dir: &Path) -> bool {
     pause_lost_file(vm_dir).exists()
 }
 
-/// The pause is given up: the machine starts from its disks, whatever they
-/// hold now.
-pub fn forget_pause_lost(vm_dir: &Path) {
-    let _ = std::fs::remove_file(pause_lost_file(vm_dir));
+/// The mark that a resume of the machine's pause was begun. While it is there
+/// the records of how the volumes were left are still that pause's: what a
+/// resume that failed did with a volume does not replace them, since the saved
+/// memory it is tried again with has not changed either.
+fn resuming_file(vm_dir: &Path) -> PathBuf {
+    records_dir(vm_dir).join("resuming")
+}
+
+/// The machine's last pause is over, given up or followed by another: nothing
+/// is held to how that one left the volumes.
+pub fn forget_pause(vm_dir: &Path) -> Result<()> {
+    for file in [pause_lost_file(vm_dir), resuming_file(vm_dir)] {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn record_left(vm_dir: &Path, volume: &str, left: Left) -> Result<()> {
+    let text = format!("{} {}", left.epoch, left.generation);
+    crate::nofollow::replace_file(&left_file(vm_dir, volume), text.as_bytes(), 0o600)?;
+    Ok(())
+}
+
+/// Let go of `volume` as a resume that did not finish left it, and say where
+/// it stands now, or `None` if it was written to since the pause.
+///
+/// That resume may have attached it any number of times (a daemon that went
+/// away mid-request, a VMM that did not start), so which attachment this is
+/// says nothing. The commit does: a detach commits every write there is
+/// before it answers, and a commit is made only of writes, so a volume let go
+/// at the commit the pause left it at holds what it held then.
+fn left_by_unfinished_resume(volume: &StorageVolume, left: Left) -> Result<Option<Left>> {
+    volume.attach_served(true)?;
+    let now = volume.detach().ok_or_else(|| {
+        Error::agent(
+            "resume machine",
+            format!(
+                "volume '{}' could not be released after an earlier resume did not finish; try again",
+                volume.name
+            ),
+        )
+    })?;
+    Ok((now.epoch == left.epoch && now.generation > left.generation).then_some(now))
 }
 
 // A durable RAM image alone is insufficient. An unsuccessful detach leaves
@@ -266,24 +308,39 @@ pub(crate) fn verify_pause(vm_dir: &Path) -> Result<()> {
 /// a disk that anything has written since, it would write that stale account
 /// back. A volume another host has attached in the meantime, even to read, is
 /// taken to have changed.
+///
+/// A resume that did not finish can be tried again: each volume is first let
+/// go as that one left it, and must hold what it held at the pause.
 pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
-    for (mount, left) in paused_mounts(vm_dir, "resume machine")? {
+    let mounts = paused_mounts(vm_dir, "resume machine")?;
+    if mounts.is_empty() {
+        return Ok(());
+    }
+    let again = resuming_file(vm_dir).exists();
+    std::fs::write(resuming_file(vm_dir), b"")?;
+    for (mount, left) in mounts {
         let name = &mount.volume.name;
         ensure_daemon(&mount.volume.daemon_dir)?;
         hold(vm_dir, name)?;
-        let attached = mount
-            .volume
-            .attach_served(true)
-            .and_then(|_| mount.volume.standing());
-        let now = match attached {
-            Ok(now) => now,
-            Err(error) => {
-                release_hold(vm_dir, name);
-                return Err(error);
+        let attached = || -> Result<bool> {
+            let left = if again {
+                let Some(now) = left_by_unfinished_resume(&mount.volume, left)? else {
+                    return Ok(false);
+                };
+                record_left(vm_dir, name, now)?;
+                now
+            } else {
+                left
+            };
+            mount.volume.attach_served(true)?;
+            if left.is_next(mount.volume.standing()?) {
+                return Ok(true);
             }
-        };
-        if !left.is_next(now) {
             mount.volume.detach();
+            Ok(false)
+        };
+        let as_left = attached().inspect_err(|_| release_hold(vm_dir, name))?;
+        if !as_left {
             release_hold(vm_dir, name);
             let _ = std::fs::write(pause_lost_file(vm_dir), name.as_bytes());
             return Err(Error::agent_conflict(
@@ -2336,20 +2393,24 @@ pub fn forget(vm_dir: &Path) {
 
 /// After a machine has stopped: release its volumes, if it has any.
 pub fn release_after_stop(vm_dir: &Path) {
+    let resuming = resuming_file(vm_dir).exists();
     for mount in recorded_mounts(vm_dir).unwrap_or_default() {
         // Only the machine that has the volume lets it go. One that asked
         // for it and was refused, or never started, has nothing to release:
         // detaching here would take the disk from under the machine using it.
         if holds(vm_dir, &mount.volume.name) {
+            let left = mount.volume.detach();
             // How it was left, for a paused machine's resume to hold the
-            // volume to ([`attach_as_left`]).
-            let record = left_file(vm_dir, &mount.volume.name);
-            match mount.volume.detach() {
-                Some(left) => {
-                    let _ = std::fs::write(&record, format!("{} {}", left.epoch, left.generation));
-                }
-                None => {
-                    let _ = std::fs::remove_file(&record);
+            // volume to ([`attach_as_left`]). Not after a resume that did not
+            // finish: the guest may have run and written before it failed, and
+            // the saved memory is still that of the pause before.
+            if !resuming {
+                let recorded = match left {
+                    Some(left) => record_left(vm_dir, &mount.volume.name, left).is_ok(),
+                    None => false,
+                };
+                if !recorded {
+                    let _ = std::fs::remove_file(left_file(vm_dir, &mount.volume.name));
                 }
             }
             release_hold(vm_dir, &mount.volume.name);
@@ -2420,10 +2481,159 @@ mod tests {
             let error = attach_as_left(&dir).unwrap_err().to_string();
             assert!(error.contains("volume 'two'"), "{error}");
             assert!(!holds(&dir, "one"));
-            forget_pause_lost(&dir);
+            forget_pause(&dir).unwrap();
         }
         std::fs::write(left_file(&dir, "two"), "20 7").unwrap();
         verify_pause(&dir).unwrap();
+        assert!(!pause_lost(&dir));
+    }
+
+    /// A volume daemon in `root` with one volume, "db", at commit 10 and let
+    /// go by its fourth attachment, as `10 4` records. It counts as the engine
+    /// does: every attach is the next attachment, and a detach commits only
+    /// what was written.
+    struct CountingDaemon {
+        state: std::sync::Arc<std::sync::Mutex<Counted>>,
+    }
+
+    struct Counted {
+        epoch: u64,
+        generation: u64,
+        attached: bool,
+        written: bool,
+        /// Fail the next request that is not an attach.
+        fail: bool,
+    }
+
+    impl CountingDaemon {
+        fn start(root: &Path) -> Self {
+            let listener = std::os::unix::net::UnixListener::bind(root.join("ctl.sock")).unwrap();
+            let state = std::sync::Arc::new(std::sync::Mutex::new(Counted {
+                epoch: 10,
+                generation: 4,
+                attached: false,
+                written: false,
+                fail: false,
+            }));
+            let (shared, volume) = (state.clone(), root.join("db"));
+            std::thread::spawn(move || {
+                for peer in listener.incoming() {
+                    let mut peer = peer.unwrap();
+                    let mut line = String::new();
+                    if BufReader::new(&peer).read_line(&mut line).unwrap_or(0) == 0 {
+                        continue; // reachability check
+                    }
+                    let mut v = shared.lock().unwrap();
+                    let answer = match line.split_whitespace().next().unwrap() {
+                        "attach" if v.attached => "error db is already attached".to_string(),
+                        "attach" => {
+                            v.attached = true;
+                            v.generation += 1;
+                            std::fs::create_dir_all(&volume).unwrap();
+                            std::fs::write(volume.join("dev"), "/dev/ublkb0").unwrap();
+                            "ok".to_string()
+                        }
+                        _ if std::mem::take(&mut v.fail) => "error unavailable".to_string(),
+                        command => {
+                            if command == "detach" {
+                                v.attached = false;
+                                v.epoch += u64::from(std::mem::take(&mut v.written));
+                            }
+                            format!("{{\"epoch\":{},\"generation\":{}}}", v.epoch, v.generation)
+                        }
+                    };
+                    let _ = writeln!(peer, "{answer}");
+                }
+            });
+            Self { state }
+        }
+
+        fn with<T>(&self, f: impl FnOnce(&mut Counted) -> T) -> T {
+            f(&mut self.state.lock().unwrap())
+        }
+    }
+
+    /// A paused machine on [`CountingDaemon`]'s volume.
+    fn paused_on(root: &Path) -> (CountingDaemon, PathBuf) {
+        let dir = root.join("vms").join("demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        record_mounts(
+            &dir,
+            &mounted(&StorageVolume::new("db", Some(root), None).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(left_file(&dir, "db"), "10 4").unwrap();
+        (CountingDaemon::start(root), dir)
+    }
+
+    #[test]
+    fn a_resume_cut_short_by_the_daemon_can_be_tried_again() {
+        let root = tempfile::tempdir().unwrap();
+        let (daemon, dir) = paused_on(root.path());
+        // The daemon went away once it had attached it.
+        daemon.with(|v| v.fail = true);
+        assert!(attach_as_left(&dir).is_err());
+        assert!(!holds(&dir, "db"));
+        // The next daemon served what it found attached, once more counted.
+        daemon.with(|v| v.generation += 1);
+        attach_as_left(&dir).unwrap();
+        // The launch failed after that, and its volume was let go; and again
+        // with nothing let go, for a server that died.
+        release_after_stop(&dir);
+        attach_as_left(&dir).unwrap();
+        attach_as_left(&dir).unwrap();
+        assert!(!pause_lost(&dir));
+        assert!(holds(&dir, "db") && daemon.with(|v| v.attached && v.epoch == 10));
+    }
+
+    #[test]
+    fn a_volume_written_by_a_resume_that_failed_is_not_given_the_old_memory() {
+        for let_go in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (daemon, dir) = paused_on(root.path());
+            attach_as_left(&dir).unwrap();
+            daemon.with(|v| v.written = true); // the guest ran
+            if let_go {
+                release_after_stop(&dir);
+            }
+            let refused = attach_as_left(&dir).unwrap_err().to_string();
+            assert!(refused.contains("no longer matches"), "{refused}");
+            assert!(pause_lost(&dir) && !holds(&dir, "db"));
+            assert!(daemon.with(|v| !v.attached));
+        }
+    }
+
+    #[test]
+    fn a_volume_another_host_had_since_the_pause_is_refused() {
+        // Before any resume was begun, even a volume nobody wrote to.
+        let root = tempfile::tempdir().unwrap();
+        let (daemon, dir) = paused_on(root.path());
+        daemon.with(|v| v.generation += 1);
+        assert!(attach_as_left(&dir).is_err());
+        assert!(pause_lost(&dir));
+        // Between a resume that was cut short and the next, once written to.
+        let root = tempfile::tempdir().unwrap();
+        let (daemon, dir) = paused_on(root.path());
+        attach_as_left(&dir).unwrap();
+        release_after_stop(&dir);
+        daemon.with(|v| (v.generation, v.epoch) = (v.generation + 1, v.epoch + 1));
+        assert!(attach_as_left(&dir).is_err());
+        assert!(pause_lost(&dir));
+    }
+
+    #[test]
+    fn the_next_pause_is_held_to_its_own_record() {
+        let root = tempfile::tempdir().unwrap();
+        let (daemon, dir) = paused_on(root.path());
+        attach_as_left(&dir).unwrap();
+        daemon.with(|v| v.written = true); // the machine runs
+        forget_pause(&dir).unwrap(); // and is paused again
+        release_after_stop(&dir);
+        assert_eq!(
+            std::fs::read_to_string(left_file(&dir, "db")).unwrap(),
+            "11 5"
+        );
+        attach_as_left(&dir).unwrap();
         assert!(!pause_lost(&dir));
     }
 
