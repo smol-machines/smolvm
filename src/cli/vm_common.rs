@@ -3189,12 +3189,19 @@ fn describe_auto_ports(state: &smolvm::network::auto_ports::AutoPortsState) -> S
             skipped.port, skipped.reason
         ));
     }
+    if state.over_limit > 0 {
+        lines.push_str(&format!(
+            "  {} more ports: listening, not published automatically (limit of {} reached)\n",
+            state.over_limit,
+            smolvm::network::auto_ports::MAX_AUTO_PORTS
+        ));
+    }
     lines
 }
 
 /// The `auto_ports` object of a machine's JSON status: its settings, and
-/// while it runs the ports published (each marked `auto`) and the listening
-/// ones left unpublished.
+/// while it runs the ports published (each marked `auto`), the listening
+/// ones left unpublished and how many more wait past the limit.
 fn auto_ports_json(
     name: &str,
     record: &VmRecord,
@@ -3213,6 +3220,7 @@ fn auto_ports_json(
             .map(|port| serde_json::json!({"host": port, "guest": port, "auto": true}))
             .collect::<Vec<_>>(),
         "skipped": live.skipped,
+        "over_limit": live.over_limit,
     }))
 }
 

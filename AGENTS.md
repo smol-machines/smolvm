@@ -253,7 +253,8 @@ same port on `127.0.0.1`/`[::1]`, within about a second of `listen()` and until 
 listening: dev servers (also ones bound to the guest's `127.0.0.1`), image workloads, and
 `docker run -p` inside the machine (Compose, Testcontainers). Off by default; a host port already
 in use is skipped and logged, never moved; ports below 1024 and `--auto-ports-exclude PORT` are
-left out; a `-p` mapping keeps its guest port. `machine status` marks them `auto`, and
+left out; a `-p` mapping keeps its guest port; at most 1024 are published at once, lowest first.
+`machine status` marks them `auto`, and
 `machine ls --json` lists them under `auto_ports`. Only machines the local CLI starts use it (not
 `smolvm serve`, the SDKs, or a running branch), on TSI and virtio-net alike; a port in a separate
 network namespace, or Docker with `"userland-proxy": false`, is not seen. Details:

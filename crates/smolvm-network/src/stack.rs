@@ -574,7 +574,7 @@ fn run_network_stack(
             published_udp.deliver_inbound(&mut sockets, &channels.from_host);
         }
 
-        relay_accepted_tcp_connection(
+        let published_tcp_backlog = relay_accepted_tcp_connection(
             &mut tcp_receiver,
             &mut relays,
             &mut interface,
@@ -741,6 +741,13 @@ fn run_network_stack(
             .min()
             .map(|deadline| deadline.saturating_duration_since(StdInstant::now()));
         let timeout = timeout.into_iter().chain(dns_tcp_delay).min();
+        // Accepted published connections left for the next pass are taken on
+        // at once; the wake that announced them may already be spent.
+        let timeout = if published_tcp_backlog {
+            Some(Duration::ZERO)
+        } else {
+            timeout
+        };
 
         // Block until either wake notifies the shared poller or the timeout
         // elapses. The wakes are notify-only, so no events are reported; the
@@ -980,15 +987,24 @@ fn deliver_icmp_replies(
     }
 }
 
+/// Accepted published connections taken on per pass of the poll loop, so a
+/// client connecting in a loop cannot keep the rest of the machine's traffic
+/// waiting (the acceptor's `ACCEPT_BATCH`, on the consuming side).
+const PUBLISH_ACCEPTS_PER_PASS: usize = 64;
+
 /// Receive the accepted TCP connection from the tcp_channel, and then relay it to
 /// the TcpRelayTable where the TCP network packets will be relayed to the guest.
+///
+/// Takes at most [`PUBLISH_ACCEPTS_PER_PASS`] connections; true when it stopped
+/// there, so more may be queued and the caller must not block before its next
+/// pass.
 fn relay_accepted_tcp_connection(
     tcp_receiver: &mut Option<Receiver<AcceptedTcpConnection>>,
     relays: &mut TcpRelayTable,
     interface: &mut Interface,
     gateway_ipv4: Ipv4Addr,
     guest_ipv4: Ipv4Addr,
-) {
+) -> bool {
     // Published-port model:
     //
     // host client -> accepted host TcpStream
@@ -999,11 +1015,13 @@ fn relay_accepted_tcp_connection(
     // The guest does not see the original host peer address here. This path is
     // effectively a small userspace TCP proxy/NAT at the gateway boundary.
     let mut disconnected = false;
+    let mut taken = 0;
 
     if let Some(receiver) = tcp_receiver.as_mut() {
-        loop {
+        while taken < PUBLISH_ACCEPTS_PER_PASS {
             match receiver.try_recv() {
                 Ok(connection) => {
+                    taken += 1;
                     let guest_destination =
                         SocketAddr::new(std::net::IpAddr::V4(guest_ipv4), connection.guest_port);
                     tracing::debug!(
@@ -1038,6 +1056,7 @@ fn relay_accepted_tcp_connection(
     if disconnected {
         *tcp_receiver = None;
     }
+    taken == PUBLISH_ACCEPTS_PER_PASS
 }
 
 /// Bound on outstanding forwarded DNS queries (UDP context) awaiting an answer
@@ -1931,6 +1950,58 @@ mod tests {
             return tcp.seq_number().0;
         }
         panic!("interface did not emit its initial SYN");
+    }
+
+    #[test]
+    fn accepted_published_connections_are_taken_a_bounded_number_per_pass() {
+        let gateway = Ipv4Addr::new(100, 96, 0, 1);
+        let guest = Ipv4Addr::new(100, 96, 0, 2);
+        let mut device = smoltcp::phy::Loopback::new(smoltcp::phy::Medium::Ethernet);
+        let mut interface = Interface::new(
+            Config::new(HardwareAddress::Ethernet(EthernetAddress([
+                2, 0, 0, 0, 0, 1,
+            ]))),
+            &mut device,
+            Instant::ZERO,
+        );
+        let mut relays = TcpRelayTable::new(None, EgressPolicy::unrestricted(), vec![], None);
+
+        // One more than a pass takes is already queued, as under a client that
+        // connects faster than the poll loop takes connections on.
+        let queued = PUBLISH_ACCEPTS_PER_PASS + 1;
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(queued);
+        for _ in 0..queued {
+            let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let peer_addr = stream.local_addr().unwrap();
+            let connection = AcceptedTcpConnection {
+                stream,
+                host_port: 8080,
+                guest_port: 80,
+                peer_addr,
+            };
+            assert!(sender.try_send(connection).is_ok());
+        }
+        let mut receiver = Some(receiver);
+
+        // The first pass stops at the bound and reports the rest...
+        assert!(relay_accepted_tcp_connection(
+            &mut receiver,
+            &mut relays,
+            &mut interface,
+            gateway,
+            guest,
+        ));
+        assert_eq!(relays.active_connections(), PUBLISH_ACCEPTS_PER_PASS);
+        // ...which the next pass takes, with nothing left to come back for.
+        assert!(!relay_accepted_tcp_connection(
+            &mut receiver,
+            &mut relays,
+            &mut interface,
+            gateway,
+            guest,
+        ));
+        assert_eq!(relays.active_connections(), queued);
     }
 
     #[test]

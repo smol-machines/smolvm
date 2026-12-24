@@ -220,6 +220,10 @@ not. It works the same on TSI and virtio-net. The rules are predictable rather t
   stays with that mapping.
 - Only loopback: auto ports never listen on another host address, and stay off where
   `SMOLVM_PUBLISH_ADDR` widens published ports.
+- At most 1024 at once. Each one takes a port the host could otherwise connect out from, and the
+  guest decides how many it listens on. Past the limit the lowest-numbered ports are published and
+  the rest wait for one to close; `machine status` and `machine ls --json`
+  (`auto_ports.over_limit`) count them. Publish a port that must not wait with `-p`.
 - Off by default, and only for machines the local CLI starts: `smolvm serve` and the SDK runtime
   start a machine without them, and a branch does not inherit them while it runs.
 
