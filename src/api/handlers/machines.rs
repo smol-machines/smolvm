@@ -7247,22 +7247,7 @@ pub async fn set_machine_ports(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
     let running = record.actual_state() == RecordState::Running;
-    // A port spec names no listen address, so a port this request keeps keeps
-    // the address it was published on (`-p 127.0.0.1:8080:80`) instead of
-    // widening to every address; a port it drops takes its address with it.
-    let recorded = record.port_mappings();
-    let ports: Vec<PortMapping> = req
-        .ports
-        .iter()
-        .map(|spec| {
-            let mapping = PortMapping::from(spec);
-            let listen = recorded
-                .iter()
-                .find(|r| r.host == mapping.host && r.protocol == mapping.protocol)
-                .and_then(|r| r.listen);
-            mapping.listening_on(listen)
-        })
-        .collect();
+    let ports: Vec<PortMapping> = req.ports.iter().map(PortMapping::from).collect();
     let db = state.db().clone();
     let saved = tokio::task::spawn_blocking(move || {
         let _guard = guard;
