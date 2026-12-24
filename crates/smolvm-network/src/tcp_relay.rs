@@ -106,8 +106,12 @@ pub struct TcpRelayTable {
     connections: HashMap<u64, TrackedConnection>,
     /// Flow by `(guest endpoint, peer endpoint)`.
     by_tuple: HashMap<(SocketAddr, SocketAddr), u64>,
-    /// Flows to service on the next pass.
-    touched: Vec<u64>,
+    /// Flows to service on the next pass. A set, and of open flows only: how
+    /// many frames reach one pass is up to the guest, and must not decide how
+    /// much is kept here.
+    touched: HashSet<u64>,
+    /// Service every flow on the next pass (see `touch_all`).
+    touched_all: bool,
     /// Flows' next smoltcp timer, earliest first, in milliseconds of the poll
     /// loop's clock. Entries whose time no longer matches the flow's
     /// `next_poll` are stale and skipped.
@@ -489,7 +493,8 @@ impl TcpRelayTable {
         Self {
             connections: HashMap::new(),
             by_tuple: HashMap::new(),
-            touched: Vec::new(),
+            touched: HashSet::new(),
+            touched_all: false,
             timers: BinaryHeap::new(),
             poll_queue: Arc::new(PollQueue::default()),
             used_published_ports: HashSet::new(),
@@ -801,17 +806,17 @@ impl TcpRelayTable {
             return PollIngressSingleResult::None;
         };
         let result = interface.poll_ingress_single(now, device, &mut connection.set);
-        self.touched.push(id);
+        self.touched.insert(id);
         result
     }
 
     /// Service every flow on the next pass. For neighbor discovery: a flow
     /// whose output waited on the guest's link address only learns that it
     /// arrived by being polled, and otherwise waits out smoltcp's one-second
-    /// retry. Address resolution happens about once a minute, so the walk is
-    /// cheap.
+    /// retry. Only noted here: the guest sends as many of these frames as it
+    /// likes, and however many reach one pass cost it a single walk.
     pub(crate) fn touch_all(&mut self) {
-        self.touched.extend(self.connections.keys().copied());
+        self.touched_all = true;
     }
 
     /// Earliest time (ms of the poll loop's clock) a flow's smoltcp timer is due.
@@ -837,7 +842,10 @@ impl TcpRelayTable {
         device: &mut D,
         now: smoltcp::time::Instant,
     ) -> Vec<NewTcpConnection> {
-        let mut ids = std::mem::take(&mut self.touched);
+        let mut ids: Vec<u64> = self.touched.drain().collect();
+        if std::mem::take(&mut self.touched_all) {
+            ids.extend(self.connections.keys().copied());
+        }
         for id in self.poll_queue.take() {
             if let Some(connection) = self.connections.get(&id) {
                 connection.exit_state.queued.store(false, Ordering::Release);
@@ -925,6 +933,7 @@ impl TcpRelayTable {
             return;
         };
         self.by_tuple.remove(&connection.key);
+        self.touched.remove(&id);
         if let Some(port) = connection.reserved_published_port {
             self.used_published_ports.remove(&port);
             // A published connection that closed before the guest handshake
@@ -1036,7 +1045,7 @@ impl TcpRelayTable {
 
         let key = (source, destination);
         self.by_tuple.insert(key, id);
-        self.touched.push(id);
+        self.touched.insert(id);
         self.connections.insert(
             id,
             TrackedConnection {
@@ -1146,7 +1155,7 @@ impl TcpRelayTable {
         // The guest answers from its own endpoint to the gateway's.
         let key = (destination, source);
         self.by_tuple.insert(key, id);
-        self.touched.push(id);
+        self.touched.insert(id);
         self.connections.insert(
             id,
             TrackedConnection {
@@ -3812,6 +3821,61 @@ mod tests {
         // Every flow is open and quiet: nothing is queued for the next pass.
         assert!(table.touched.is_empty());
         assert!(table.poll_queue.take().is_empty());
+    }
+
+    /// How many frames the poll loop takes between two passes is up to the
+    /// guest: what they queue for the next pass must not grow with them.
+    #[test]
+    fn frames_between_passes_queue_each_open_flow_once() {
+        use smoltcp::wire::IpAddress;
+        let mut link = TestLink {
+            queue: Default::default(),
+        };
+        let mut interface = test_interface(&mut link);
+        let mut guest = SocketSet::new(vec![]);
+        let mut table = TcpRelayTable::new(None, EgressPolicy::unrestricted(), vec![], None);
+        let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 443);
+        let source = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 96, 0, 1)), 40_000);
+        assert!(table.create_tcp_socket(source, destination));
+        let client = guest.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 1024]),
+        ));
+        guest
+            .get_mut::<tcp::Socket>(client)
+            .connect(
+                interface.context(),
+                (IpAddress::v4(192, 0, 2, 10), 443),
+                40_000,
+            )
+            .unwrap();
+        let mut established = 0;
+        for now_ms in (10..400).step_by(10) {
+            established +=
+                poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+        }
+        assert_eq!(established, 1);
+        assert!(table.touched.is_empty());
+
+        // A second flow the guest never finishes opening, then address
+        // resolution and a frame for the open flow, a thousand times over.
+        let half_open = SocketAddr::new(source.ip(), 40_001);
+        assert!(table.create_tcp_socket(half_open, destination));
+        let open = table.flow_for(source, destination).unwrap();
+        let now = smoltcp::time::Instant::from_millis(400);
+        for _ in 0..1_000 {
+            table.touch_all();
+            link.queue.push_back(vec![0u8; 14]);
+            table.ingress(open, &mut interface, &mut link, now);
+        }
+        assert_eq!(table.active_connections(), 2);
+        assert_eq!(table.touched.len(), 2);
+
+        // One pass services both flows and leaves nothing behind.
+        table.service(&mut interface, &mut link, now);
+        assert!(table.touched.is_empty());
+        assert!(!table.touched_all);
+        assert_eq!(table.active_connections(), 2);
     }
 
     /// A guest opens a flow the allow list admits, the list is replaced before

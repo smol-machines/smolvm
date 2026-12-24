@@ -440,3 +440,140 @@ fn an_icmpv6_error_for_an_unspecified_source_is_not_sent() {
     gateway.ingress(frame);
     assert!(gateway.egress().is_empty());
 }
+
+/// One guest UDP datagram to `destination` (IPv4 or IPv6 by its family), from
+/// the guest's address of that family.
+fn guest_udp(gateway: &Gateway, destination: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    use smoltcp::wire::{Ipv4Repr, UdpRepr};
+    let udp = UdpRepr {
+        src_port: 12345,
+        dst_port: destination.port(),
+    };
+    let source: IpAddr = match destination {
+        SocketAddr::V4(_) => gateway.config.guest_ipv4.into(),
+        SocketAddr::V6(_) => gateway.config.guest_ipv6.into(),
+    };
+    let checksum = smoltcp::phy::ChecksumCapabilities::default();
+    let mut body = vec![0; udp.header_len() + payload.len()];
+    udp.emit(
+        &mut UdpPacket::new_unchecked(&mut body[..]),
+        &source.into(),
+        &destination.ip().into(),
+        payload.len(),
+        |buffer| buffer.copy_from_slice(payload),
+        &checksum,
+    );
+    match (source, destination.ip()) {
+        (IpAddr::V4(src_addr), IpAddr::V4(dst_addr)) => {
+            let ip = Ipv4Repr {
+                src_addr,
+                dst_addr,
+                next_header: IpProtocol::Udp,
+                payload_len: body.len(),
+                hop_limit: 64,
+            };
+            let mut bytes = vec![0; ip.buffer_len() + body.len()];
+            let mut packet = Ipv4Packet::new_unchecked(&mut bytes[..]);
+            ip.emit(&mut packet, &checksum);
+            packet.payload_mut().copy_from_slice(&body);
+            guest_frame(gateway, EthernetProtocol::Ipv4, &bytes)
+        }
+        (IpAddr::V6(src_addr), IpAddr::V6(dst_addr)) => guest_frame(
+            gateway,
+            EthernetProtocol::Ipv6,
+            &ipv6_packet(src_addr, dst_addr, IpProtocol::Udp, &body),
+        ),
+        _ => unreachable!("the source is chosen by the destination's family"),
+    }
+}
+
+#[test]
+fn a_multicast_or_broadcast_datagram_is_not_relayed_to_another_destination_on_its_port() {
+    // smoltcp gives a multicast or broadcast datagram, of either family, to
+    // the first socket bound to its port. It is relayed to its own
+    // destination: attributed to that socket's, an IPv6 one reached an IPv4
+    // host, whose reply then panicked the poll thread on egress.
+    let mut gateway = Gateway::new();
+    let mut table = udp_relay::UdpSocketTable::new();
+    let (tx, rx) = mpsc::sync_channel(8);
+    let (reply_tx, reply_rx) = mpsc::sync_channel(8);
+    let unicast: SocketAddr = "203.0.113.7:9000".parse().unwrap();
+    let groups: [SocketAddr; 3] = [
+        "[ff02::1]:9000".parse().unwrap(),
+        "224.0.0.251:9000".parse().unwrap(),
+        "255.255.255.255:9000".parse().unwrap(),
+    ];
+
+    // The stack's own order: classify, admit, ingress, drain.
+    let mut relay = |gateway: &mut Gateway, destination: SocketAddr, admitted: bool| {
+        let frame = guest_udp(gateway, destination, b"payload");
+        assert_eq!(
+            classify_guest_frame(&frame, &[], None),
+            FrameAction::UdpFlow { destination }
+        );
+        if admitted {
+            assert!(table.ensure_socket(destination, &mut gateway.sockets));
+        }
+        gateway.ingress(frame);
+        table.drain_to_relay(&mut gateway.sockets, &tx);
+        rx.try_iter().collect::<Vec<_>>()
+    };
+
+    let relayed = relay(&mut gateway, unicast, true);
+    assert_eq!(relayed.len(), 1);
+    assert_eq!(relayed[0].destination, unicast);
+
+    // Not admitted (in the stack such a frame never reaches smoltcp at all):
+    // the unicast socket takes the datagram, and nothing is relayed.
+    for group in groups {
+        assert!(relay(&mut gateway, group, false).is_empty(), "{group}");
+    }
+
+    for group in groups {
+        let relayed = relay(&mut gateway, group, true);
+        assert_eq!(relayed.len(), 1, "{group}");
+        assert_eq!(relayed[0].destination, group);
+        assert_eq!(relayed[0].guest.is_ipv4(), group.is_ipv4());
+        assert_eq!(relayed[0].payload, b"payload");
+        reply_tx.send(relayed.into_iter().next().unwrap()).unwrap();
+    }
+
+    // Replies to what was relayed leave without a panic.
+    table.deliver_replies(&mut gateway.sockets, &reply_rx);
+    gateway.egress();
+}
+
+#[test]
+fn a_published_udp_session_carries_only_datagrams_addressed_to_it() {
+    let mut gateway = Gateway::new();
+    let mut table =
+        PublishedUdpTable::new(gateway.config.gateway_ipv4, gateway.config.guest_ipv4, 123);
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.send(InboundUdpDatagram {
+        host_port: 9000,
+        guest_port: 12345,
+        client: SocketAddr::from(([127, 0, 0, 1], 10000)),
+        payload: b"request".to_vec(),
+    })
+    .unwrap();
+    table.deliver_inbound(&mut gateway.sockets, &rx);
+    let frames = gateway.egress();
+    let ip = Ipv4Packet::new_checked(&frames[0][14..]).unwrap();
+    let session_port = UdpPacket::new_checked(ip.payload()).unwrap().src_port();
+
+    let (to_host, from_guest) = mpsc::sync_channel(8);
+    // A group's datagram on the session's port lands in the session socket,
+    // but is no answer to the session's client.
+    for group in [Ipv4Addr::new(224, 0, 0, 251), Ipv4Addr::BROADCAST] {
+        let frame = guest_udp(&gateway, (group, session_port).into(), b"group");
+        gateway.ingress(frame);
+        assert!(!table.drain_to_host(&mut gateway.sockets, &to_host));
+    }
+    let reply = (gateway.config.gateway_ipv4, session_port).into();
+    assert!(table.is_session_endpoint(reply));
+    let frame = guest_udp(&gateway, reply, b"reply");
+    gateway.ingress(frame);
+    assert!(table.drain_to_host(&mut gateway.sockets, &to_host));
+    assert_eq!(from_guest.try_recv().unwrap().payload, b"reply");
+    assert!(from_guest.try_recv().is_err());
+}
