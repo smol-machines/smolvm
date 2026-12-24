@@ -7881,9 +7881,9 @@ impl ResumeCmd {
         // left as it is and the call succeeds, so a retry after a resume that
         // already happened does not fail. Say which one happened, so a resume
         // after a pause that failed does not claim it brought anything back.
-        let was_paused = smolvm::db::SmolvmDb::open()?
+        let paused = smolvm::db::SmolvmDb::open()?
             .get_vm(&self.name)?
-            .is_some_and(|record| record.paused_checkpoint.is_some());
+            .filter(|record| record.paused_checkpoint.is_some());
         smolvm::embedded::EmbeddedRuntime::new()?.resume_machine_with(
             &self.name,
             smolvm::embedded::ResumeOptions {
@@ -7893,8 +7893,9 @@ impl ResumeCmd {
                 ..Default::default()
             },
         )?;
-        if was_paused {
+        if let Some(record) = paused {
             println!("Machine '{}' resumed", self.name);
+            super::machine_credentials::warn_unset(&self.name, &record);
         } else {
             println!("Machine '{}' was not paused; it is running", self.name);
         }
