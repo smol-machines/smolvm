@@ -273,7 +273,10 @@ fn run_with_registration<R: Send>(
     let baseline = |snapshot: &mut Snapshot| {
         #[cfg(test)]
         tests::hold_baseline();
-        if let Err(error) = snapshot.baseline(&roots, &stop, unsettled_since) {
+        let started = unsettled_since
+            .checked_add(UNSETTLED_MARGIN)
+            .unwrap_or(unsettled_since);
+        if let Err(error) = snapshot.baseline(&roots, &stop, unsettled_since, started) {
             if stop.load(Ordering::SeqCst) {
                 return false;
             }
@@ -733,6 +736,11 @@ mod tests {
         );
         // The guest may have read `late` already; the walk has not reached it.
         std::fs::write(source.join("late"), b"after").unwrap();
+        std::fs::write(source.join("made"), b"new").unwrap();
+        let has_creation_time = std::fs::metadata(source.join("made"))
+            .unwrap()
+            .created()
+            .is_ok();
         drop(gate);
 
         let listener = UnixListener::bind(&socket).unwrap();
@@ -748,8 +756,9 @@ mod tests {
         peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let mut seen = std::collections::HashSet::new();
-        while !seen.contains("/run/smolvm/virtiofs/smolvm0/late") {
+        let mut seen = std::collections::HashMap::new();
+        let guest = |name: &str| format!("/run/smolvm/virtiofs/smolvm0/{name}");
+        while !(seen.contains_key(&guest("late")) && seen.contains_key(&guest("made"))) {
             let mut header = [0; 4];
             peer.read_exact(&mut header)
                 .expect("the edit made during the walk never arrived");
@@ -759,14 +768,19 @@ mod tests {
             let AgentRequest::FsNotify { events } = request.body else {
                 panic!("unexpected request");
             };
-            seen.extend(events.into_iter().map(|event| event.path));
+            for event in events {
+                *seen.entry(event.path).or_insert(0) |= event.mask;
+            }
             peer.write_all(&encode_message(&AgentResponse::Ok { data: None }).unwrap())
                 .unwrap();
         }
         assert!(
-            !seen.iter().any(|path| path.contains("/old-")),
+            !seen.keys().any(|path| path.contains("/old-")),
             "unchanged files were reported: {seen:?}"
         );
+        let created = |name: &str| seen[&guest(name)] & fsnotify_mask::FS_CREATE != 0;
+        assert!(!created("late"), "an edit was reported as a new file");
+        assert_eq!(created("made"), has_creation_time, "a file made meanwhile");
         drop(watcher);
     }
 
