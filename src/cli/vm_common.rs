@@ -1284,6 +1284,7 @@ pub fn fork_vm_batch(
         smolvm::agent::fork::wait_for_forkpoint(golden, timeout)?;
     }
 
+    let no_names = std::collections::BTreeMap::new();
     let specs: Vec<_> = clones
         .iter()
         .map(|(name, env)| smolvm::agent::fork::ForkSpec {
@@ -1294,6 +1295,7 @@ pub fn fork_vm_batch(
             fork_secrets,
             hold,
             labels,
+            volume_names: &no_names,
         })
         .collect();
     eprintln!(

@@ -822,6 +822,7 @@ pub fn fork_vm_batch(
     let startup_commit = Some(transaction.file());
     #[cfg(not(unix))]
     let startup_commit = None;
+    let no_names = std::collections::BTreeMap::new();
     let specs: Vec<_> = clones
         .iter()
         .map(|(name, ports)| crate::agent::fork::ForkSpec {
@@ -832,6 +833,7 @@ pub fn fork_vm_batch(
             fork_secrets: &empty_secrets,
             hold: false,
             labels: &[],
+            volume_names: &no_names,
         })
         .collect();
     let prepared = crate::agent::fork::prepare_forks(db, golden, &specs, source_policy)?;

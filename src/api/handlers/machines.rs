@@ -5573,23 +5573,27 @@ async fn prepare_and_boot_branches(
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect::<Vec<(String, String)>>(),
+                    queued.req.volume_names.clone(),
                 )
             })
             .collect();
         tokio::task::spawn_blocking(move || {
             let specs: Vec<_> = children
                 .iter()
-                .map(|(clone, ports, forkable, fork_env, secrets, labels)| {
-                    crate::agent::fork::ForkSpec {
-                        clone,
-                        pinned_ports: ports,
-                        clone_forkable: *forkable,
-                        fork_env,
-                        fork_secrets: secrets,
-                        hold: false,
-                        labels,
-                    }
-                })
+                .map(
+                    |(clone, ports, forkable, fork_env, secrets, labels, volume_names)| {
+                        crate::agent::fork::ForkSpec {
+                            clone,
+                            pinned_ports: ports,
+                            clone_forkable: *forkable,
+                            fork_env,
+                            fork_secrets: secrets,
+                            hold: false,
+                            labels,
+                            volume_names,
+                        }
+                    },
+                )
                 .collect();
             crate::agent::fork::prepare_forks(&db, &golden_b, &specs, source_policy)
         })
@@ -5693,6 +5697,7 @@ async fn check_queued_branch(
     let fork_env = crate::util::parse_request_env_list(&req.env).map_err(ApiError::BadRequest)?;
     crate::agent::fork::validate_fork_env(&fork_env)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    check_volume_names(golden, req)?;
     if req.name == golden {
         return Err(ApiError::Conflict(format!(
             "clone name '{}' is already used by the golden",
@@ -5707,6 +5712,25 @@ async fn check_queued_branch(
     }
     host_ports.extend(pinned_ports.iter().map(|(host, _)| *host));
     Ok(fork_env)
+}
+
+/// Refuse a branch that names a volume its source does not have, alone: found
+/// while the batch is prepared, it would fail every branch in it.
+fn check_volume_names(golden: &str, req: &ForkRequest) -> Result<(), ApiError> {
+    if req.volume_names.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    return crate::mighty_volume::branch_volume_names(
+        &crate::agent::vm_data_dir(golden),
+        &req.volume_names,
+    )
+    .map(|_| ())
+    .map_err(|e| ApiError::BadRequest(e.to_string()));
+    #[cfg(not(unix))]
+    Err(ApiError::BadRequest(format!(
+        "machine '{golden}' has no volumes to name on this host"
+    )))
 }
 
 async fn with_owned_operation<T, F, Fut>(work: F) -> Result<T, ApiError>
@@ -5730,6 +5754,11 @@ async fn fork_machine_transaction(
 ) -> Result<MachineInfo, ApiError> {
     let _source_admission = state.db().admit_machine_mutation(&golden)?;
     let _clone_admission = state.db().admit_machine_mutation(&req.name)?;
+    if !req.volume_names.is_empty() {
+        return Err(ApiError::BadRequest(
+            "a held branch's volumes cannot be named".to_string(),
+        ));
+    }
     let clone = req.name.clone();
     let pinned_ports = branch_pins(&req.ports)?;
     let req_share_weights = req.share_weights;
@@ -5962,6 +5991,7 @@ pub(crate) async fn fork_held_machines_inner(
         let clones_for_prep = clones.clone();
         tokio::task::spawn_blocking(move || {
             let empty_secrets = std::collections::BTreeMap::new();
+            let no_names = std::collections::BTreeMap::new();
             let specs: Vec<_> = clones_for_prep
                 .iter()
                 .map(|clone| crate::agent::fork::ForkSpec {
@@ -5972,6 +6002,7 @@ pub(crate) async fn fork_held_machines_inner(
                     fork_secrets: &empty_secrets,
                     hold: true,
                     labels: &[],
+                    volume_names: &no_names,
                 })
                 .collect();
             crate::agent::fork::prepare_forks_reusing(

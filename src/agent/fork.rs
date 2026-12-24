@@ -3374,6 +3374,9 @@ pub struct ForkSpec<'a> {
     pub hold: bool,
     /// Labels set on the clone over the ones it inherits from the golden.
     pub labels: &'a [(String, String)],
+    /// The names the caller gives the clone's volumes, by guest path (`/` for
+    /// the machine's own disk). A volume named here is the caller's to delete.
+    pub volume_names: &'a BTreeMap<String, String>,
 }
 
 /// Freeze a running, forkable `golden`, snapshot it, register `clone` in the DB
@@ -3408,6 +3411,7 @@ pub fn prepare_fork(
             fork_secrets,
             hold: false,
             labels,
+            volume_names: &BTreeMap::new(),
         }],
         source_policy,
     )?;
@@ -3438,6 +3442,7 @@ pub fn prepare_held_fork(
             fork_secrets,
             hold: true,
             labels,
+            volume_names: &BTreeMap::new(),
         }],
         source_policy,
     )?;
@@ -4054,8 +4059,15 @@ pub(crate) fn prepare_forks_reusing(
     #[cfg(unix)]
     let targets: Vec<_> = specs
         .iter()
-        .map(|spec| (vm_data_dir(spec.clone), spec.clone))
-        .collect();
+        .map(|spec| {
+            Ok(crate::mighty_volume::CloneTarget {
+                vm_dir: vm_data_dir(spec.clone),
+                machine: spec.clone,
+                names: crate::mighty_volume::branch_volume_names(&gdir, spec.volume_names)?,
+            })
+        })
+        .collect::<Result<_>>()
+        .map_err(preparation_error)?;
     #[cfg(unix)]
     let cloned_volumes =
         crate::mighty_volume::clone_for_branches(&gdir, &targets).map_err(preparation_error)?;
@@ -4082,9 +4094,9 @@ pub(crate) fn prepare_forks_reusing(
                 #[cfg(unix)]
                 if cloned_volumes {
                     // Includes targets whose local preparation never started.
-                    for (dir, _) in &targets {
-                        crate::mighty_volume::delete_owned(dir);
-                        crate::mighty_volume::forget(dir);
+                    for target in &targets {
+                        crate::mighty_volume::delete_cloned(&target.vm_dir);
+                        crate::mighty_volume::forget(&target.vm_dir);
                     }
                 }
                 return Err(preparation_error(error));
@@ -4393,7 +4405,7 @@ fn prepare_clone_from_snapshot(
 pub fn discard_clone(db: &SmolvmDb, clone: &str) {
     let dir = vm_data_dir(clone);
     #[cfg(unix)]
-    crate::mighty_volume::discard(&dir);
+    crate::mighty_volume::discard_branch(&dir);
     let _ = db.remove_vm(clone);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -1461,6 +1461,13 @@ fn owned_file(vm_dir: &Path) -> PathBuf {
     records_dir(vm_dir).join("owned")
 }
 
+/// Where the record is kept of the volumes cloned for a machine under names its
+/// caller gave: the caller's to delete once the machine runs, and only a
+/// branch that never came up takes them with it ([`discard_branch`]).
+fn callers_file(vm_dir: &Path) -> PathBuf {
+    records_dir(vm_dir).join("callers")
+}
+
 /// The most machines with volumes this host stops or deletes at once. Each
 /// holds one of the host's shared blocking threads until the volume daemon has
 /// released its volumes, and a daemon that has stalled releases none: 600
@@ -1559,15 +1566,70 @@ pub fn snapshot_for_branches(source_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A machine to give clones of another's volumes to.
+pub(crate) struct CloneTarget<'a> {
+    /// Its data directory.
+    pub vm_dir: PathBuf,
+    /// Its name, which the clones made for it are named after.
+    pub machine: &'a str,
+    /// The names its caller keeps some of the clones under instead
+    /// ([`branch_volume_names`]). Those are the caller's: deleting the machine
+    /// leaves them in the store.
+    pub names: BranchVolumeNames,
+}
+
+/// Where a branch has a volume to the name its caller gives that volume.
+pub type BranchVolumeNames = std::collections::BTreeMap<String, String>;
+
+/// What a branch request says of its volumes (guest path to name, `/` for the
+/// machine's own disk) as the engine keeps it: each name in the namespace of
+/// the source's volume there, so a request reaches no other namespace. A path
+/// where the source has no volume is refused.
+pub fn branch_volume_names(
+    source_dir: &Path,
+    asked: &BranchVolumeNames,
+) -> Result<BranchVolumeNames> {
+    if asked.is_empty() {
+        return Ok(BranchVolumeNames::new());
+    }
+    let mounts = recorded_mounts(source_dir)?;
+    asked
+        .iter()
+        .map(|(path, name)| {
+            let target = if path == "/" { STORAGE_DISK } else { path };
+            let mount = mounts
+                .iter()
+                .find(|mount| mount.target == target)
+                .ok_or_else(|| {
+                    Error::config(
+                        "branch volume names",
+                        format!("the source has no volume at '{path}'"),
+                    )
+                })?;
+            let stored = match mount.volume.name.split_once('.') {
+                Some((namespace, _)) if is_namespace(namespace) => format!("{namespace}.{name}"),
+                _ => name.clone(),
+            };
+            StorageVolume::new(&stored, None, None)?;
+            Ok((target.to_string(), stored))
+        })
+        .collect()
+}
+
 /// Clone one branch from its source's frozen volume snapshot.
 pub fn clone_for_branch(source_dir: &Path, clone_dir: &Path, clone: &str) -> Result<()> {
-    clone_for_branches(source_dir, &[(clone_dir.to_path_buf(), clone)]).map(|_| ())
+    let target = CloneTarget {
+        vm_dir: clone_dir.to_path_buf(),
+        machine: clone,
+        names: BranchVolumeNames::new(),
+    };
+    clone_for_branches(source_dir, &[target]).map(|_| ())
 }
 
 /// Clone the frozen source once per target. All target startup locks must
 /// be held. Records live outside the VM directories, so prepare these before
 /// publishing any machine to the database.
-pub(crate) fn clone_for_branches(source_dir: &Path, targets: &[(PathBuf, &str)]) -> Result<bool> {
+pub(crate) fn clone_for_branches(source_dir: &Path, targets: &[CloneTarget]) -> Result<bool> {
     let mounts = recorded_mounts(source_dir)?;
     if mounts.is_empty() {
         return Ok(false);
@@ -1591,7 +1653,7 @@ pub(crate) fn clone_for_branches(source_dir: &Path, targets: &[(PathBuf, &str)])
 
 fn clone_mounts(
     sources: Vec<(Mount, String)>,
-    targets: &[(PathBuf, &str)],
+    targets: &[CloneTarget],
     operation: &str,
     origins: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
@@ -1614,8 +1676,14 @@ fn clone_mounts(
             let mut batch = !snapshot.is_empty();
             for (group, rows) in targets.chunks(32).zip(mounted.chunks_mut(32)) {
                 let mut names = Vec::with_capacity(group.len());
-                for ((_, machine), row) in group.iter().zip(rows) {
-                    let (name, origin) = clone_name(source, machine, origins);
+                for (target, row) in group.iter().zip(rows) {
+                    let named = target.names.get(&mount.target);
+                    let (name, origin) = match named {
+                        // A line of clones of its own: what is cloned from it
+                        // is named after it.
+                        Some(name) => (name.clone(), name.clone()),
+                        None => clone_name(source, target.machine, origins),
+                    };
                     let mut child = mount.clone();
                     child.volume = StorageVolume::new(&name, Some(dir), mount.volume.size_gib)?
                         .with_filesystem(mount.volume.filesystem);
@@ -1623,7 +1691,7 @@ fn clone_mounts(
                         .volume
                         .attach_flags
                         .clone_from(&mount.volume.attach_flags);
-                    row.push((child, origin));
+                    row.push((child, origin, named.is_some()));
                     names.push(name);
                 }
                 if batch && names.len() > 1 {
@@ -1645,19 +1713,28 @@ fn clone_mounts(
                 }
             }
         }
-        for ((vm_dir, _), row) in targets.iter().zip(mounted) {
+        for (target, row) in targets.iter().zip(mounted) {
+            let vm_dir = &target.vm_dir;
             let mut owned = Vec::new();
+            let mut callers = Vec::new();
             let mut began = Vec::new();
             let mut mounts = Vec::new();
-            for (mount, origin) in row {
+            for (mount, origin, named) in row {
                 let name = &mount.volume.name;
-                owned.push(name.clone());
+                if named {
+                    callers.push(name.clone());
+                } else {
+                    owned.push(name.clone());
+                }
                 began.push(format!("{name}\t{origin}"));
                 mounts.push(mount);
             }
             recorded += 1;
             ensure_records_dir(vm_dir)?;
             std::fs::write(owned_file(vm_dir), owned.join("\n"))?;
+            if !callers.is_empty() {
+                std::fs::write(callers_file(vm_dir), callers.join("\n"))?;
+            }
             std::fs::write(origins_file(vm_dir), began.join("\n"))?;
             record_mounts(vm_dir, &mounts)?;
         }
@@ -1671,8 +1748,8 @@ fn clone_mounts(
                 tracing::warn!(%name, %error, "could not roll back cloned volume");
             }
         }
-        for (vm_dir, _) in &targets[..recorded] {
-            forget(vm_dir);
+        for target in &targets[..recorded] {
+            forget(&target.vm_dir);
         }
     }
     tracing::debug!(
@@ -1818,7 +1895,11 @@ pub fn clone_for_restore(
         .collect::<Result<Vec<_>>>()?;
     clone_mounts(
         sources,
-        &[(vm_dir.to_path_buf(), machine)],
+        &[CloneTarget {
+            vm_dir: vm_dir.to_path_buf(),
+            machine,
+            names: BranchVolumeNames::new(),
+        }],
         "restore checkpoint",
         &std::collections::HashMap::new(),
     )
@@ -1987,7 +2068,11 @@ impl StorageDiskCopy {
         let dir = vm_dir.with_file_name(&name);
         clone_mounts(
             vec![(mount, snapshot)],
-            &[(dir.clone(), name.as_str())],
+            &[CloneTarget {
+                vm_dir: dir.clone(),
+                machine: &name,
+                names: BranchVolumeNames::new(),
+            }],
             operation,
             &recorded_origins(vm_dir),
         )?;
@@ -2179,7 +2264,12 @@ fn finish_left_attached() {
 /// They are released by now. Best-effort: a volume left behind costs what it
 /// alone holds, and the collector removes what nothing names.
 pub fn delete_owned(vm_dir: &Path) {
-    let Ok(names) = std::fs::read_to_string(owned_file(vm_dir)) else {
+    delete_listed(vm_dir, &owned_file(vm_dir));
+}
+
+/// Delete the machine's volumes that `list` names, one to a line.
+fn delete_listed(vm_dir: &Path, list: &Path) {
+    let Ok(names) = std::fs::read_to_string(list) else {
         return;
     };
     // Resolve each clone against its own daemon, including when rolling
@@ -2218,6 +2308,20 @@ pub fn discard(vm_dir: &Path) {
     release_after_stop(vm_dir);
     delete_owned(vm_dir);
     forget(vm_dir);
+}
+
+/// [`discard`] of a branch that never came up: also the volumes cloned for it
+/// under names its caller gave, which nothing has used.
+pub fn discard_branch(vm_dir: &Path) {
+    release_after_stop(vm_dir);
+    delete_cloned(vm_dir);
+    forget(vm_dir);
+}
+
+/// Delete every volume cloned for a machine that never ran, whoever named it.
+pub fn delete_cloned(vm_dir: &Path) {
+    delete_owned(vm_dir);
+    delete_listed(vm_dir, &callers_file(vm_dir));
 }
 
 /// The machine is gone: forget which volumes its disks were on.
@@ -2896,10 +3000,15 @@ mod tests {
             assert_eq!(line.trim(), "clone-batch org.db@base org.db.a org.db.b");
             writeln!(peer, "ok").unwrap();
         });
-        let targets = ["a", "b"].map(|name| (root.path().join("vms").join(name), name));
+        let targets = ["a", "b"].map(|name| target(root.path(), name));
         assert!(clone_for_branches(&source, &targets).unwrap());
         server.join().unwrap();
-        for (dir, machine) in targets {
+        for CloneTarget {
+            vm_dir: dir,
+            machine,
+            ..
+        } in targets
+        {
             let name = format!("org.db.{machine}");
             mounts[0].volume.name = name.clone();
             assert_eq!(recorded_mounts(&dir).unwrap(), mounts);
@@ -2950,6 +3059,63 @@ mod tests {
         let mut end = std::os::unix::net::UnixStream::connect(dir.join("ctl.sock")).unwrap();
         writeln!(end, "done").unwrap();
         daemon.join().unwrap()
+    }
+
+    fn target<'a>(root: &Path, machine: &'a str) -> CloneTarget<'a> {
+        CloneTarget {
+            vm_dir: root.join("vms").join(machine),
+            machine,
+            names: BranchVolumeNames::new(),
+        }
+    }
+
+    /// A volume the caller named is the caller's: the machine may by then run
+    /// on another host, on that volume, so deleting it here must not take the
+    /// volume from under it. A branch that never came up takes it along.
+    #[test]
+    fn a_volume_the_caller_named_outlives_the_branch_it_was_cloned_for() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let disk = StorageVolume::new("org.root", Some(root.path()), None).unwrap();
+        let data = StorageVolume::new("org.db", Some(root.path()), None).unwrap();
+        let mut mounts = mounted(&data);
+        mounts.push(as_storage_disk(disk, 20).unwrap());
+        record_mounts(&source, &mounts).unwrap();
+        std::fs::write(branch_snapshot_file(&source), "base").unwrap();
+        let ask = |path: &str, name: &str| {
+            branch_volume_names(&source, &[(path.into(), name.into())].into())
+        };
+        assert!(ask("/elsewhere", "new").is_err());
+        assert!(ask("/", "bad/name").is_err());
+        let mut targets = ["ran", "failed"].map(|name| target(root.path(), name));
+        for target in &mut targets {
+            target.names = ask("/", &format!("new-{}", target.machine)).unwrap();
+        }
+        clone_for_branches(&source, &targets).unwrap();
+        let [ran, failed] = targets.map(|target| target.vm_dir);
+        let recorded = recorded_mounts(&ran).unwrap();
+        let names: Vec<_> = recorded.iter().map(|m| m.volume.name.as_str()).collect();
+        assert_eq!(names, ["org.db.ran", "org.new-ran"]);
+        // A branch of that branch is named after the new volume.
+        assert_eq!(recorded_origins(&ran)["org.new-ran"], "org.new-ran");
+
+        discard(&ran);
+        discard_branch(&failed);
+
+        assert!(!records_dir(&ran).exists() && !records_dir(&failed).exists());
+        let deleted: Vec<_> = asked_of(daemon, root.path())
+            .into_iter()
+            .filter(|asked| asked.starts_with("delete"))
+            .collect();
+        assert_eq!(
+            deleted,
+            [
+                "delete org.db.ran",
+                "delete org.db.failed",
+                "delete org.new-failed"
+            ]
+        );
     }
 
     /// A branch whose boot failed left its clone attached, and the next branch
@@ -3143,10 +3309,7 @@ mod tests {
             requests
         });
         let names: Vec<_> = (0..34).map(|i| format!("vm{i}")).collect();
-        let targets: Vec<_> = names
-            .iter()
-            .map(|name| (root.path().join("vms").join(name), name.as_str()))
-            .collect();
+        let targets: Vec<_> = names.iter().map(|name| target(root.path(), name)).collect();
         let error = clone_for_branches(&source, &targets).unwrap_err();
         assert!(error.to_string().contains("already exists"));
         let mut end =
@@ -3162,7 +3325,7 @@ mod tests {
         for (i, request) in requests[2..].iter().enumerate() {
             assert_eq!(request, &format!("delete org.db.vm{i}"));
         }
-        assert!(targets.iter().all(|(dir, _)| !records_dir(dir).exists()));
+        assert!(targets.iter().all(|t| !records_dir(&t.vm_dir).exists()));
     }
 
     #[test]
