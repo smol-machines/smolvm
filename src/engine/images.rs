@@ -294,32 +294,44 @@ impl Images {
         })
     }
 
-    /// The image `name` refers to: an id (full or a unique prefix, with or
-    /// without `sha256:`), a tag, or a digest reference.
+    /// The image `name` refers to: a full id, a tag, a digest reference, or
+    /// else a unique id prefix (ids with or without `sha256:`). A tag comes
+    /// before a prefix, as in Docker: an image's author chooses its id, and
+    /// it must not take the name of another image.
     pub(crate) fn resolve(&self, name: &str) -> Option<ImageRecord> {
         let records = self.records.read();
         let hex = name.strip_prefix("sha256:").unwrap_or(name);
-        if hex.len() >= 4 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            let mut matches = records
-                .values()
-                .filter(|r| r.id.trim_start_matches("sha256:").starts_with(hex));
-            if let (Some(r), None) = (matches.next(), matches.next()) {
+        if let Some(r) = records
+            .values()
+            .find(|r| r.id.trim_start_matches("sha256:") == hex)
+        {
+            return Some(r.clone());
+        }
+        if let Ok(parsed) = ImageRef::parse(name) {
+            if let Some(digest) = &parsed.digest {
+                let want = format!("{}@{digest}", parsed.familiar_repo());
+                return records
+                    .values()
+                    .find(|r| r.repo_digests.contains(&want))
+                    .cloned();
+            }
+            let tagged = parsed
+                .familiar_tag()
+                .and_then(|tag| records.values().find(|r| r.repo_tags.contains(&tag)));
+            if let Some(r) = tagged {
                 return Some(r.clone());
             }
         }
-        let parsed = ImageRef::parse(name).ok()?;
-        if let Some(digest) = &parsed.digest {
-            let want = format!("{}@{digest}", parsed.familiar_repo());
-            return records
-                .values()
-                .find(|r| r.repo_digests.contains(&want))
-                .cloned();
+        if hex.len() < 4 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
         }
-        let tag = parsed.familiar_tag()?;
-        records
+        let mut matches = records
             .values()
-            .find(|r| r.repo_tags.contains(&tag))
-            .cloned()
+            .filter(|r| r.id.trim_start_matches("sha256:").starts_with(hex));
+        match (matches.next(), matches.next()) {
+            (Some(r), None) => Some(r.clone()),
+            _ => None,
+        }
     }
 
     pub(crate) fn all(&self) -> Vec<ImageRecord> {
@@ -998,6 +1010,50 @@ mod tests {
             assert_eq!(previous.architecture(), "arm64");
             assert!(previous.repo_tags.is_empty());
             assert_eq!(previous.repo_digests.len(), 1);
+        }
+    }
+
+    #[test]
+    fn tag_wins_over_another_images_id_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let images = Images::load(
+            &store,
+            crate::db::SmolvmDb::open_at(&dir.path().join("test.db")).unwrap(),
+        )
+        .unwrap();
+        // An image's id is its author's to choose: this one starts with the
+        // name (and the tag) of someone else's image.
+        let mut other = pulled_record("vendor/tool:1", 'a', 'a', 'b');
+        other.id = format!("sha256:cafe2024{}", "b".repeat(56));
+        images.insert(&store, other.clone()).unwrap();
+        assert_eq!(images.resolve("cafe").unwrap().id, other.id);
+
+        let cafe = pulled_record("cafe:latest", 'c', 'c', 'd');
+        images.insert(&store, cafe.clone()).unwrap();
+        let build = pulled_record("cafe2024:latest", 'e', 'e', 'f');
+        images.insert(&store, build.clone()).unwrap();
+        for images in [
+            images,
+            Images::load(
+                &store,
+                crate::db::SmolvmDb::open_at(&dir.path().join("test.db")).unwrap(),
+            )
+            .unwrap(),
+        ] {
+            assert_eq!(images.resolve("cafe").unwrap().id, cafe.id);
+            assert_eq!(images.resolve("cafe:latest").unwrap().id, cafe.id);
+            assert_eq!(images.resolve("cafe2024").unwrap().id, build.id);
+            // The other image still answers to its tag, its id and the
+            // prefixes of that id no name claims.
+            assert_eq!(images.resolve("vendor/tool:1").unwrap().id, other.id);
+            assert_eq!(images.resolve(&other.id).unwrap().id, other.id);
+            assert_eq!(images.resolve(&other.id[7..]).unwrap().id, other.id);
+            assert_eq!(images.resolve("cafe2").unwrap().id, other.id);
+            assert_eq!(images.resolve("sha256:cafe2024").unwrap().id, other.id);
+            assert_eq!(images.resolve(&cafe.id[..19]).unwrap().id, cafe.id);
+            assert!(images.resolve("caf").is_none());
+            assert!(images.resolve("beef").is_none());
         }
     }
 

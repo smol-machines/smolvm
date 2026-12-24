@@ -82,6 +82,12 @@ container. Restart policies, health checks (and so Compose's `depends_on: servic
 `docker pause`, `docker top`, `docker stats`, `docker cp`, `docker logs --follow --timestamps
 --tail`, `docker attach`, `docker wait` and `docker rename` work as they do with Docker.
 
+A machine stops when its guest confirms the shutdown, and a guest can decline. Removing a
+container does not depend on that answer: `docker rm` asks a machine still running behind an
+exited container to shut down once more and then ends it regardless, and `docker rm -f` ends the
+machine without the shutdown handshake (guest writes not yet synchronized are lost). A removed
+container leaves no machine, published port or mount behind.
+
 Images are pulled from the image's registry with the credentials in `~/.docker/config.json`,
 including credential helpers, or the ones a client sends (`X-Registry-Auth`). A
 `[images.registries."docker.io"] mirror` in the smolvm configuration applies to the engine too. A
@@ -121,8 +127,9 @@ as `smolvm machine run --image ./image.tar` boots one.
   source, gets a new volume named by a random id, as with Docker, unless something else is
   mounted there. It starts with the image's files at that path, stays with the container across
   restarts (and across a Compose recreate), and goes with `docker rm -v` or `docker volume prune`.
-- **`--volumes-from`** mounts another container's volumes and binds at the same paths (`:ro`
-  makes them read-only).
+- **`--volumes-from`** mounts another container's volumes and binds at the same paths (`:ro`,
+  alone or with other options as in `:ro,z`, makes them read-only; a mount the other container
+  has read-only stays read-only whatever the mode).
 - **tmpfs** (`--tmpfs`, `--mount type=tmpfs`) is a tmpfs in the machine.
 
 ## Ports
@@ -144,7 +151,9 @@ engine connects those stacks with a switch:
   address, container name, service name and alias; a name resolves only on the networks the asking
   container shares with it.
 - Containers on different networks cannot reach each other at all, by name or address.
-- `docker network connect` and `disconnect` work on running containers.
+- `docker network connect` and `disconnect` work on running containers. A container disconnected
+  from its last network has no network at all, running or started later: nothing it sends leaves
+  its machine, and its published ports stop answering, until it is connected to a network again.
 - `--internal` networks have no way out.
 - `--ipv6` (Compose's `enable_ipv6: true`) gives a network an IPv6 subnet as well, the one the
   client names or a unique-local /64: each container gets an IPv6 address on it, reachable by the

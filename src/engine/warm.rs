@@ -125,6 +125,7 @@ fn adjust(clone: &mut VmRecord, own: &VmRecord) {
     clone.udp_ports = own.udp_ports.clone();
     clone.listen_addresses = own.listen_addresses.clone();
     clone.allowed_cidrs = own.allowed_cidrs.clone();
+    clone.dns_filter_hosts = own.dns_filter_hosts.clone();
     clone.egress_rules = own.egress_rules.clone();
     clone.dns = own.dns;
     clone.dns_options = own.dns_options.clone();
@@ -665,6 +666,9 @@ mod tests {
         let own = {
             let mut vm = record();
             vm.ports = vec![(8080, 80)];
+            // On an internal network only: no address and no name allowed.
+            vm.allowed_cidrs = Some(vec![]);
+            vm.dns_filter_hosts = Some(vec![]);
             vm.dns_options = vec!["ndots:2".into()];
             vm
         };
@@ -674,6 +678,8 @@ mod tests {
         adjust(&mut clone, &own);
         assert_eq!(clone.ports, vec![(8080, 80)]);
         assert_eq!(clone.switch, own.switch);
+        assert_eq!(clone.allowed_cidrs, own.allowed_cidrs);
+        assert_eq!(clone.dns_filter_hosts, own.dns_filter_hosts);
         assert_eq!(clone.dns_options, own.dns_options);
         assert_eq!(clone.golden.as_deref(), Some("docker-base-1"));
     }
