@@ -72,6 +72,9 @@ pub const MAX_INFLIGHT_UNSHARED: usize = 8;
 pub const DNS_MAX_MSG: usize = 4096;
 /// Receive buffer for the loopback listener.
 const LISTENER_RECV_BUFFER: usize = 4 << 20;
+/// Datagrams taken from the loopback listener before their senders are
+/// checked: as many as there are exchanges for them to start.
+const LISTENER_BATCH: usize = MAX_INFLIGHT;
 const RCODE_SERVFAIL: u8 = 2;
 const RCODE_REFUSED: u8 = 5;
 
@@ -489,6 +492,12 @@ impl Upstreams {
 /// `upstreams`, in order, and with a `lookup` to the host's own resolvers as
 /// they change. Returns the bound address; the thread stops once `stop` says
 /// so (checked at least every 250 ms).
+///
+/// The hypervisor runs in this process, and only this process's sockets are
+/// served, so another machine's guest that finds the port learns nothing from
+/// the cache and holds no exchange. Where they cannot be told from other
+/// processes' (not on Unix, or without the descriptor list) every loopback
+/// peer is served.
 pub fn serve_loopback(
     upstreams: Vec<SocketAddr>,
     lookup: Option<crate::ResolverLookup>,
@@ -500,22 +509,77 @@ pub fn serve_loopback(
     // receive buffer holds only a couple of hundred small datagrams.
     let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(LISTENER_RECV_BUFFER);
     let local = socket.local_addr()?;
+    // The listener is itself a UDP socket of this process.
+    let own_only = own_udp_sockets().iter().any(|own| bound_to(*own, local));
+    if !own_only {
+        tracing::warn!(
+            "cannot list this process's sockets; the DNS forwarder answers any local process"
+        );
+    }
     std::thread::Builder::new()
         .name("smolvm-dns".into())
-        .spawn(move || run_loopback(socket, Upstreams::new(upstreams, lookup), stop))?;
+        .spawn(move || run_loopback(socket, Upstreams::new(upstreams, lookup), own_only, stop))?;
     Ok(local)
+}
+
+/// The local addresses of this process's UDP sockets, the hypervisor's among
+/// them. A loopback source address does not say a datagram came from one:
+/// every local process has that, among them another machine's gateway
+/// relaying its guest's datagrams to host loopback. A source address one of
+/// these sockets is bound to does: the kernel gives a bound port to no other
+/// socket unless both asked to share it, which no relay's socket does.
+#[cfg(unix)]
+fn own_udp_sockets() -> Vec<SocketAddr> {
+    use std::os::fd::{BorrowedFd, RawFd};
+    let descriptors = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    let Ok(descriptors) = std::fs::read_dir(descriptors) else {
+        return Vec::new();
+    };
+    descriptors
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<RawFd>().ok())
+        .filter_map(|fd| {
+            // SAFETY: the descriptor is only asked what it is and never kept;
+            // if another thread closed it meanwhile, the calls fail.
+            let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+            let socket = socket2::SockRef::from(&fd);
+            let local = socket.local_addr().ok()?.as_socket()?;
+            socket
+                .r#type()
+                .is_ok_and(|kind| kind == socket2::Type::DGRAM)
+                .then_some(local)
+        })
+        .collect()
+}
+
+/// Without a way to list this process's sockets, none is recognized.
+#[cfg(not(unix))]
+fn own_udp_sockets() -> Vec<SocketAddr> {
+    Vec::new()
+}
+
+/// Whether a socket whose local address is `local` sends from `peer`. An
+/// unconnected socket bound to the wildcard address keeps reporting it.
+fn bound_to(local: SocketAddr, peer: SocketAddr) -> bool {
+    local.port() == peer.port()
+        && local.is_ipv4() == peer.is_ipv4()
+        && (local.ip() == peer.ip() || local.ip().is_unspecified())
 }
 
 fn run_loopback(
     socket: UdpSocket,
     mut upstreams: Upstreams,
+    own_only: bool,
     stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
     use polling::{Event, Events, Poller};
     let Ok(poller) = Poller::new() else {
         return;
     };
-    // Only loopback peers are served: the hypervisor's own sockets.
     let reply = |socket: &UdpSocket, (peer, answer): Answer<SocketAddr>| {
         if let Some(answer) = answer {
             let _ = socket.send_to(&answer, peer);
@@ -523,6 +587,7 @@ fn run_loopback(
     };
     let mut forwarder: Forwarder<SocketAddr> = Forwarder::new();
     let mut buf = vec![0u8; DNS_MAX_MSG];
+    let mut queries: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
     // Key 0 is the listener, `index + 1` an upstream socket. (`usize::MAX` is
     // the poller's own notification key and cannot be registered.)
     const LISTENER: usize = 0;
@@ -531,17 +596,32 @@ fn run_loopback(
             return;
         }
         let now = Instant::now();
-        loop {
+        while queries.len() < LISTENER_BATCH {
             match socket.recv_from(&mut buf) {
                 Ok((len, peer)) if peer.ip().is_loopback() => {
-                    if let Some(answer) =
-                        forwarder.submit(peer, buf[..len].to_vec(), upstreams.current(now), now)
-                    {
-                        reply(&socket, answer);
-                    }
+                    queries.push((peer, buf[..len].to_vec()));
                 }
                 Ok(_) => {}
                 Err(_) => break,
+            }
+        }
+        if !queries.is_empty() {
+            // Only the hypervisor's own sockets are served. They are listed
+            // once for the batch, and after it arrived: a socket that sent one
+            // of these is still open, waiting for its answer. Listing them for
+            // each datagram would let a flood from elsewhere starve the guest.
+            let own = if own_only {
+                own_udp_sockets()
+            } else {
+                Vec::new()
+            };
+            for (peer, query) in queries.drain(..) {
+                if own_only && !own.iter().any(|own| bound_to(*own, peer)) {
+                    continue;
+                }
+                if let Some(answer) = forwarder.submit(peer, query, upstreams.current(now), now) {
+                    reply(&socket, answer);
+                }
             }
         }
         // SAFETY: every socket added here is deleted below before the
@@ -1094,6 +1174,7 @@ mod tests {
         assert_eq!(f.sockets().count(), MAX_INFLIGHT_UNSHARED + 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_loopback_server_answers_a_burst() {
         let r = resolver(Mode::DropFirst(0));
@@ -1123,6 +1204,56 @@ mod tests {
             assert!(client.join().unwrap() > 12);
         }
         assert!(r.seen.load(Ordering::Relaxed) <= 2);
+        halt.store(true, Ordering::Relaxed);
+    }
+
+    /// Another process on the host, such as another machine's gateway relaying
+    /// its guest's datagrams to host loopback, is not this machine's
+    /// hypervisor: it must learn nothing from the cache and hold no exchange.
+    #[cfg(unix)]
+    #[test]
+    fn the_loopback_server_answers_no_other_process() {
+        const FORWARDER: &str = "SMOLVM_TEST_DNS_FORWARDER";
+        const UNANSWERED: i32 = 42;
+        let ask = |socket: &UdpSocket, name: &str| {
+            socket
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            socket.send(&query(1, name, 1, false)).unwrap();
+            socket.recv(&mut [0u8; 512]).is_ok()
+        };
+        // The other process: this test, run again with the address to ask. It
+        // asks for the cached name and for one that would start an exchange.
+        if let Ok(forwarder) = std::env::var(FORWARDER) {
+            let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+            socket.connect(forwarder).unwrap();
+            let answered = ask(&socket, "mine.example") || ask(&socket, "other.example");
+            std::process::exit(if answered { 1 } else { UNANSWERED });
+        }
+        let r = resolver(Mode::DropFirst(0));
+        let halt = Arc::new(AtomicBool::new(false));
+        let halt2 = halt.clone();
+        let addr = serve_loopback(
+            vec![r.addr],
+            None,
+            Arc::new(move || halt2.load(Ordering::Relaxed)),
+        )
+        .unwrap();
+        // The hypervisor's way: a socket per query, connected to the forwarder.
+        let own = UdpSocket::bind("0.0.0.0:0").unwrap();
+        own.connect(addr).unwrap();
+        assert!(ask(&own, "mine.example"), "this process is served");
+        // The answer is now cached, so the other process would get it at once.
+        let other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dns_forward::tests::the_loopback_server_answers_no_other_process",
+            ])
+            .env(FORWARDER, addr.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(other.status.code(), Some(UNANSWERED), "{other:?}");
+        assert_eq!(r.seen.load(Ordering::Relaxed), 1, "no exchange was started");
         halt.store(true, Ordering::Relaxed);
     }
 }

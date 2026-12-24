@@ -110,6 +110,16 @@ pod holds at most 128 forwarded connections at once.
 A `hostPort` is the CNI's work, as for any runtime: the network's plugin chain
 needs `portmap`.
 
+## Stopping a container
+
+The agent inside the VM delivers a signal to a pod's container and reports the
+container's exit. For `SIGKILL` the shim does not depend on the guest doing
+either: when no exit has arrived 5 seconds after it, the shim reports the
+process killed (exit status 137) itself, whatever the guest answered. A guest
+therefore cannot keep a container from being stopped, which is what containerd
+waits for before it deletes the pod's sandbox and, with it, the VM. Anything
+the guest kept running ends with the VM.
+
 ## Shim child-process ownership
 
 The embedded engine waits for foreground helpers such as `cp`, `chmod` and

@@ -15,7 +15,9 @@
 //!   `Started` → `Stdout`/`Stderr`… → `Exited` on that connection, pumped to
 //!   containerd's fifos by a per-process blocking thread (see [`run_pump`]).
 //! - `kill`/`pids`/`delete` → `PodSignal`/`PodPids`/`PodDelete`; deleting the
-//!   sandbox id stops + deletes the machine itself.
+//!   sandbox id stops + deletes the machine itself. SIGKILL is final whatever
+//!   the guest answers: the host publishes the exit itself once
+//!   [`KILL_EXIT_GRACE`] has passed without one.
 //!
 //! The engine API is synchronous, so every engine/agent call is wrapped in
 //! `tokio::task::spawn_blocking`.
@@ -39,6 +41,41 @@ use smolvm_protocol::{AgentRequest, AgentResponse};
 
 use crate::backend::{ExitInfo, ExitWatch, PodBackend, ProcessSpec, Stdio};
 use smolvm::process::POD_SHARE_HOST_ROOT;
+
+/// Make `<root>/<id>`, the directory a sandbox's share lives in, closed to
+/// everyone but root; [`admit_vmm`] then lets the sandbox's own VMM through.
+/// Image trees are copied below it with the modes they came with (0644 files,
+/// a 1777 `/tmp`), so this directory is what keeps them from every other uid
+/// on the node, another pod's VMM included. One that a crashed shim left, or
+/// that an earlier shim made 0755, is closed the same way.
+fn make_sandbox_dir(root: &Path, id: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::create_dir_all(root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
+    let dir = root.join(id);
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("mkdir {}: {e}", dir.display()));
+        }
+        _ => {}
+    }
+    admit_vmm(&dir, None)?;
+    Ok(dir)
+}
+
+/// Let group `gid`, the one the sandbox's VMM drops to, pass through the
+/// sandbox directory `dir`, and nobody else: search only, so the VMM reaches
+/// its share below but lists and renames nothing here. `None` when the VMM
+/// keeps root, which needs no grant.
+fn admit_vmm(dir: &Path, gid: Option<u32>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(gid) = gid {
+        std::os::unix::fs::chown(dir, None, Some(gid))
+            .map_err(|e| format!("chgrp {}: {e}", dir.display()))?;
+    }
+    let mode = if gid.is_some() { 0o710 } else { 0o700 };
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("chmod {}: {e}", dir.display()))
+}
 
 /// Reap the sandbox's host share after its VM has been deleted. The sandbox id
 /// must be one path component: containerd supplies it, but it must never be
@@ -264,6 +301,17 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// how stale stdin/resize forwarding can get.
 const PUMP_POLL: Duration = Duration::from_millis(50);
 
+/// How long the guest has to report a process's exit after SIGKILL before the
+/// host reports it killed. containerd stops a pod's containers with SIGKILL
+/// and waits for each exit before it tears the sandbox VM down, so a guest
+/// that never reports one must not be able to hold that up.
+const KILL_EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a container or exec `Delete` waits for the guest to clean up. The
+/// process has exited by then, so its answer changes nothing the host does,
+/// and the caller's own deadline may be only a few seconds.
+const DELETE_GRACE: Duration = Duration::from_secs(2);
+
 /// Synthetic guest-process pids reported to containerd. The agent does not
 /// report real guest pids on `Started`, and containerd only needs a stable,
 /// non-zero identifier per process.
@@ -337,6 +385,19 @@ impl ProcEntry {
     }
 }
 
+/// Publish a process's exit unless one is already published. The first exit
+/// stands, whether the guest reported it or the host declared it after
+/// SIGKILL; returns whether this one was it.
+fn publish_exit_once(exit_tx: &watch::Sender<Option<ExitInfo>>, info: ExitInfo) -> bool {
+    exit_tx.send_if_modified(|exit| {
+        if exit.is_some() {
+            return false;
+        }
+        *exit = Some(info);
+        true
+    })
+}
+
 pub struct EnginePodBackend {
     sandbox: Mutex<Option<Arc<Sandbox>>>,
     procs: Mutex<HashMap<String, ProcEntry>>,
@@ -396,6 +457,51 @@ impl EnginePodBackend {
             .lock()
             .map_err(|e| e.to_string())?
             .insert(k, entry);
+        Ok(())
+    }
+
+    /// SIGKILL for a container or exec process. The guest is asked to deliver
+    /// it and, like every other signal, answers as it pleases: it may
+    /// acknowledge and do nothing, refuse, or not answer at all. Unlike every
+    /// other signal, SIGKILL is not the guest's to decline, so once `grace`
+    /// has passed without an exit on the process's stream the host publishes
+    /// exit 137 itself and the request succeeds. Whatever still runs in the
+    /// guest then ends with the VM, on the sandbox's delete.
+    async fn kill_within(
+        &self,
+        sandbox: Arc<Sandbox>,
+        k: String,
+        req: AgentRequest,
+        grace: Duration,
+    ) -> Result<(), String> {
+        let (exit_tx, mut exit_rx) = {
+            let map = self.procs.lock().map_err(|e| e.to_string())?;
+            let p = map.get(&k).ok_or_else(|| format!("no such process {k}"))?;
+            (p.exit_tx.clone(), p.exit_rx.clone())
+        };
+        let forwarded = tokio::task::spawn_blocking(move || {
+            let resp =
+                pod_request_within(&sandbox.socket, &req, grace, MAX_POD_REQUESTS_IN_FLIGHT)?;
+            expect_ok(resp, "PodSignal")
+        });
+        let reported = async {
+            if let Err(e) = forwarded.await.map_err(|e| e.to_string()).and_then(|r| r) {
+                warn!("SIGKILL for {k}: {e}");
+            }
+            let _ = exit_rx.wait_for(Option::is_some).await;
+        };
+        if tokio::time::timeout(grace, reported).await.is_err() {
+            let killed = ExitInfo {
+                status: 128 + 9,
+                exited_at_ns: now_ns(),
+                oom: false,
+            };
+            if publish_exit_once(&exit_tx, killed) {
+                warn!(
+                    "{k}: no exit from the guest within {grace:?} of SIGKILL; reporting it killed"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -466,10 +572,13 @@ fn pod_request_within(
         .map_err(|e| late(format!("send {}: {e}", req.log_summary())))?;
     // Skip Progress-style frames; return the first terminal response.
     loop {
-        match client
-            .recv_raw()
-            .map_err(|e| late(format!("recv {}: {e}", req.log_summary())))?
-        {
+        match client.recv_raw().map_err(|e| {
+            late(format!(
+                "recv {}: {}",
+                req.log_summary(),
+                guest_text(&e.to_string())
+            ))
+        })? {
             AgentResponse::Progress { .. } => continue,
             resp => return Ok(resp),
         }
@@ -614,11 +723,44 @@ impl Deadlines {
     }
 }
 
+/// The most of the guest's text an error message keeps. An agent reply is a
+/// frame of up to 32 MiB, and these messages go whole into the shim's log,
+/// which containerd copies into the node's own, and into Task API answers.
+const MAX_GUEST_TEXT_BYTES: usize = 1024;
+
+/// Text the guest chose, as an error message may repeat it: cut at
+/// [`MAX_GUEST_TEXT_BYTES`], and with control characters escaped so that it
+/// stays on the log line it is reported on.
+fn guest_text(text: &str) -> String {
+    let mut end = text.len().min(MAX_GUEST_TEXT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut shown = String::with_capacity(end);
+    for c in text[..end].chars() {
+        if c.is_control() {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    if end < text.len() {
+        shown.push_str(&format!("… ({} bytes not shown)", text.len() - end));
+    }
+    shown
+}
+
+/// An agent reply the request has no use for, named by its variant only: the
+/// payload is the guest's, and `{:?}` would print every byte of it.
+fn unexpected(op: &str, resp: &AgentResponse) -> String {
+    format!("{op}: unexpected agent response {}", resp.log_summary())
+}
+
 fn expect_ok(resp: AgentResponse, op: &str) -> Result<(), String> {
     match resp {
         AgentResponse::Ok { .. } => Ok(()),
-        AgentResponse::Error { message, .. } => Err(format!("{op}: {message}")),
-        other => Err(format!("{op}: unexpected agent response {other:?}")),
+        AgentResponse::Error { message, .. } => Err(format!("{op}: {}", guest_text(&message))),
+        other => Err(unexpected(op, &other)),
     }
 }
 
@@ -673,9 +815,7 @@ fn apply_guest_net_sysctls(
     )?;
     match resp {
         AgentResponse::Completed { .. } => Ok(()),
-        other => Err(format!(
-            "apply net sysctls: unexpected agent response {other:?}"
-        )),
+        other => Err(unexpected("apply net sysctls", &other)),
     }
 }
 
@@ -703,14 +843,19 @@ fn mount_pod_share_in_guest(socket: &Path) -> Result<(), String> {
         AgentResponse::Completed { exit_code: 0, .. } => Ok(()),
         AgentResponse::Completed {
             exit_code, stderr, ..
-        } => Err(format!(
-            "mount pod share in guest failed (exit {exit_code}): {}",
-            String::from_utf8_lossy(&stderr)
+        } => {
+            // Decode no more of the guest's stderr than the message keeps.
+            let stderr = &stderr[..stderr.len().min(MAX_GUEST_TEXT_BYTES)];
+            Err(format!(
+                "mount pod share in guest failed (exit {exit_code}): {}",
+                guest_text(&String::from_utf8_lossy(stderr))
+            ))
+        }
+        AgentResponse::Error { message, .. } => Err(format!(
+            "mount pod share in guest: {}",
+            guest_text(&message)
         )),
-        AgentResponse::Error { message, .. } => Err(format!("mount pod share in guest: {message}")),
-        other => Err(format!(
-            "mount pod share in guest: unexpected agent response {other:?}"
-        )),
+        other => Err(unexpected("mount pod share in guest", &other)),
     }
 }
 
@@ -782,7 +927,8 @@ fn open_fifo_stdin(path: &str) -> Option<std::fs::File> {
 /// requests, then block up to [`PUMP_POLL`] for one agent frame. On `Exited`
 /// the exit is published on the watch channel exactly once and the thread
 /// (and its connection) winds down; any earlier failure publishes exit 255 so
-/// waiters never hang.
+/// waiters never hang. An exit the host published first (SIGKILL, see
+/// [`EnginePodBackend::kill_within`]) stands and ends the pump the same way.
 #[allow(clippy::too_many_arguments)]
 fn run_pump(
     socket: PathBuf,
@@ -804,11 +950,13 @@ fn run_pump(
             .map_err(|e| format!("send PodStart: {e}"))?;
         match client
             .recv_raw()
-            .map_err(|e| format!("recv PodStart: {e}"))?
+            .map_err(|e| format!("recv PodStart: {}", guest_text(&e.to_string())))?
         {
             AgentResponse::Started => Ok(client),
-            AgentResponse::Error { message, .. } => Err(format!("PodStart: {message}")),
-            other => Err(format!("PodStart: unexpected response {other:?}")),
+            AgentResponse::Error { message, .. } => {
+                Err(format!("PodStart: {}", guest_text(&message)))
+            }
+            other => Err(unexpected("PodStart", &other)),
         }
     };
     let mut client = match setup() {
@@ -826,13 +974,14 @@ fn run_pump(
     }
     // Never leave waiters hanging: if the loop ended without a real exit
     // (connection lost, agent error), publish exit 255.
-    if exit_tx.borrow().is_none() {
-        let _ = exit_tx.send(Some(ExitInfo {
+    publish_exit_once(
+        &exit_tx,
+        ExitInfo {
             status: 255,
             exited_at_ns: now_ns(),
             oom: false,
-        }));
-    }
+        },
+    );
 }
 
 fn pump_loop(
@@ -859,6 +1008,12 @@ fn pump_loop(
 
     let mut inbuf = [0u8; 8192];
     loop {
+        // The host published the exit itself (SIGKILL the guest did not
+        // report in time): the process is over, and so is its stream.
+        if exit_tx.borrow().is_some() {
+            return Ok(());
+        }
+
         // 1) Relay commands from the async side.
         loop {
             match cmd_rx.try_recv() {
@@ -927,19 +1082,27 @@ fn pump_loop(
                 }
             }
             Ok(AgentResponse::Exited { exit_code, oom }) => {
-                let _ = exit_tx.send(Some(ExitInfo {
-                    status: exit_code as u32,
-                    exited_at_ns: now_ns(),
-                    oom,
-                }));
+                publish_exit_once(
+                    exit_tx,
+                    ExitInfo {
+                        status: exit_code as u32,
+                        exited_at_ns: now_ns(),
+                        oom,
+                    },
+                );
                 return Ok(());
             }
             Ok(AgentResponse::Error { message, .. }) => {
-                return Err(format!("agent error: {message}"));
+                return Err(format!("agent error: {}", guest_text(&message)));
             }
             Ok(_) => {}
             Err(e) if is_timeout(&e) => {}
-            Err(e) => return Err(format!("streaming connection lost: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "streaming connection lost: {}",
+                    guest_text(&e.to_string())
+                ))
+            }
         }
     }
 }
@@ -991,9 +1154,8 @@ impl PodBackend for EnginePodBackend {
             // The bundle lives under /run/containerd/... which the engine's mount
             // validation rejects as a protected system path. Host the pod share
             // in a dedicated, non-protected dir keyed by sandbox id instead.
-            let share_dir = Path::new(POD_SHARE_HOST_ROOT)
-                .join(&id_owned)
-                .join("podshare");
+            let sandbox_dir = make_sandbox_dir(Path::new(POD_SHARE_HOST_ROOT), &id_owned)?;
+            let share_dir = sandbox_dir.join("podshare");
             std::fs::create_dir_all(&share_dir)
                 .map_err(|e| format!("mkdir {}: {e}", share_dir.display()))?;
             mount_share_nodev(&share_dir)?;
@@ -1045,6 +1207,21 @@ impl PodBackend for EnginePodBackend {
                 }
                 Err(e) => return Err(e.to_string()),
             }
+            // The VMM opens the share as the uid the engine drops it to, which
+            // the start below allocates on the machine's data directory. Take
+            // that allocation now (the start finds the same one), so the VMM
+            // is let into the sandbox directory before it runs.
+            let data_dir = smolvm::agent::ensure_vm_dir(&id_owned)
+                .map_err(|e| format!("sandbox data dir: {e}"))?;
+            let vmm_ids = smolvm::process::vm_drop_ids(
+                &smolvm::agent::vm_uid_registry_dir(),
+                &data_dir,
+                None,
+                None,
+            )
+            .transpose()
+            .map_err(|e| format!("allocate sandbox uid: {e}"))?;
+            admit_vmm(&sandbox_dir, vmm_ids.map(|(_, gid)| gid))?;
             // With a CNI netns, bridge the sandbox's virtio-net NIC into it so
             // the pod carries its CNI-assigned IP; otherwise a plain start (the
             // VM keeps smolvm's NAT gateway — outbound only, no pod IP).
@@ -1220,6 +1397,10 @@ impl PodBackend for EnginePodBackend {
         if self.is_sandbox_task(id, exec_id) {
             return Ok(pid);
         }
+        // Killed before it was started: the exit is published and final.
+        if exit_tx.borrow().is_some() {
+            return Err(format!("process {k} has already exited"));
+        }
 
         let sandbox = self.sandbox()?;
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
@@ -1283,6 +1464,11 @@ impl PodBackend for EnginePodBackend {
             signal,
             all,
         };
+        if signal == 9 {
+            return self
+                .kill_within(sandbox, key(id, exec_id), req, KILL_EXIT_GRACE)
+                .await;
+        }
         tokio::task::spawn_blocking(move || {
             expect_ok(pod_request(&sandbox.socket, &req)?, "PodSignal")
         })
@@ -1361,12 +1547,14 @@ impl PodBackend for EnginePodBackend {
             // Best-effort guest-side cleanup: the VM may already be gone when
             // containerd deletes exited tasks during pod teardown, and a
             // failing Delete would wedge containerd's teardown loop.
-            match pod_request(
+            match pod_request_within(
                 &sandbox.socket,
                 &AgentRequest::PodDelete {
                     id: id_owned.clone(),
                     exec_id: exec_owned.clone(),
                 },
+                DELETE_GRACE,
+                MAX_POD_REQUESTS_IN_FLIGHT,
             )
             .and_then(|r| expect_ok(r, "PodDelete"))
             {
@@ -1401,8 +1589,10 @@ impl PodBackend for EnginePodBackend {
         let req = AgentRequest::PodPids { id: id.to_string() };
         tokio::task::spawn_blocking(move || match pod_request(&sandbox.socket, &req)? {
             AgentResponse::Pids { pids } => Ok(pids),
-            AgentResponse::Error { message, .. } => Err(format!("PodPids: {message}")),
-            other => Err(format!("PodPids: unexpected agent response {other:?}")),
+            AgentResponse::Error { message, .. } => {
+                Err(format!("PodPids: {}", guest_text(&message)))
+            }
+            other => Err(unexpected("PodPids", &other)),
         })
         .await
         .map_err(|e| e.to_string())?
@@ -1432,8 +1622,10 @@ impl PodBackend for EnginePodBackend {
                     kernel_memory_bytes,
                     oom_kills,
                 },
-                AgentResponse::Error { message, .. } => return Err(format!("PodStats: {message}")),
-                other => return Err(format!("PodStats: unexpected agent response {other:?}")),
+                AgentResponse::Error { message, .. } => {
+                    return Err(format!("PodStats: {}", guest_text(&message)))
+                }
+                other => return Err(unexpected("PodStats", &other)),
             };
             Ok(Some(encode_cgroup_metrics(&sample)?))
         })
@@ -2075,6 +2267,9 @@ mod pod_request_tests {
         Drip,
         /// Answers properly, after one `Progress` frame.
         Honest,
+        /// Answers with a megabyte-long status no response has, holding a
+        /// line break.
+        UnknownStatus,
     }
 
     fn frame(response: &AgentResponse) -> Vec<u8> {
@@ -2119,6 +2314,14 @@ mod pod_request_tests {
             Agent::Honest => {
                 let _ = stream.write_all(&progress);
                 let _ = stream.write_all(&frame(&AgentResponse::Pids { pids: vec![7] }));
+            }
+            Agent::UnknownStatus => {
+                let body = format!(
+                    r#"{{"status":"gone\nW0101 forged{}"}}"#,
+                    "A".repeat(1 << 20)
+                );
+                let _ = stream.write_all(&(body.len() as u32).to_be_bytes());
+                let _ = stream.write_all(body.as_bytes());
             }
         }
     }
@@ -2165,6 +2368,52 @@ mod pod_request_tests {
     }
 
     #[test]
+    fn an_unexpected_reply_is_named_without_its_payload() {
+        let reply = AgentResponse::Stdout {
+            data: vec![0xff; 4 << 20],
+        };
+        assert_eq!(
+            expect_ok(reply, "PodDelete").unwrap_err(),
+            "PodDelete: unexpected agent response Stdout"
+        );
+    }
+
+    #[test]
+    fn guest_text_in_an_error_is_cut_and_cannot_start_a_line() {
+        assert_eq!(
+            guest_text("container 'c' not found"),
+            "container 'c' not found"
+        );
+
+        let message = format!("gone\nW0101 forged{}", "A".repeat(4 << 20));
+        let error = expect_ok(AgentResponse::error(message, "NOT_FOUND"), "PodDelete").unwrap_err();
+        assert!(error.starts_with("PodDelete: gone\\nW0101 forgedAAAA"));
+        assert!(error.ends_with(" bytes not shown)"), "{}", error.len());
+        assert!(error.len() < 2 * MAX_GUEST_TEXT_BYTES, "{}", error.len());
+
+        // A two-byte character straddling the cut is left out whole.
+        let text = format!("{}\u{e9}tail", "A".repeat(MAX_GUEST_TEXT_BYTES - 1));
+        assert_eq!(
+            guest_text(&text),
+            format!(
+                "{}… (6 bytes not shown)",
+                "A".repeat(MAX_GUEST_TEXT_BYTES - 1)
+            )
+        );
+    }
+
+    #[test]
+    fn a_reply_that_does_not_decode_is_reported_cut_and_on_one_line() {
+        let (_dir, socket) = agent(Agent::UnknownStatus);
+        let error = pod_request_within(&socket, &pids(), Duration::from_secs(10), 8)
+            .expect_err("no response has this status");
+        let start: String = error.chars().take(256).collect();
+        assert!(error.contains("gone\\nW0101 forgedAAAA"), "{start}");
+        assert!(!error.contains('\n'));
+        assert!(error.len() < 2 * MAX_GUEST_TEXT_BYTES, "{}", error.len());
+    }
+
+    #[test]
     fn requests_past_the_in_flight_limit_fail_at_once() {
         let (_dir, socket) = agent(Agent::Silent);
         let stalled: Vec<_> = (0..2)
@@ -2194,6 +2443,207 @@ mod pod_request_tests {
                 .unwrap_or(0),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod kill_tests {
+    //! A guest agent that decides for itself what a signal does, served on a
+    //! real Unix socket and driven through the real `start` and `kill` paths.
+    use super::*;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    #[derive(Clone, Copy)]
+    enum Guest {
+        /// Answers `PodSignal` with `Ok` and does nothing.
+        Acknowledges,
+        /// Answers `PodSignal` with an error.
+        Refuses,
+        /// Reads `PodSignal` and never answers.
+        Silent,
+        /// Ends the container as the shipped agent does: `Exited` on its
+        /// `PodStart` stream, then `Ok`.
+        Honest,
+    }
+
+    /// The status the honest guest reports, unlike the host's own 137.
+    const GUEST_STATUS: i32 = 143;
+
+    fn frame(response: &AgentResponse) -> Vec<u8> {
+        smolvm_protocol::encode_message(response).unwrap()
+    }
+
+    fn read_request(stream: &mut UnixStream) -> Option<AgentRequest> {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).ok()?;
+        let mut body = vec![0u8; u32::from_be_bytes(header) as usize];
+        stream.read_exact(&mut body).ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    fn serve(
+        mut stream: UnixStream,
+        guest: Guest,
+        container: Arc<Mutex<Option<UnixStream>>>,
+        released: mpsc::Sender<()>,
+    ) {
+        match read_request(&mut stream) {
+            Some(AgentRequest::PodStart { .. }) => {
+                *container.lock().unwrap() = stream.try_clone().ok();
+                let _ = stream.write_all(&frame(&AgentResponse::Started));
+                // Hold the stream until the shim lets go of it.
+                while read_request(&mut stream).is_some() {}
+                let _ = released.send(());
+            }
+            Some(AgentRequest::PodSignal { .. }) => match guest {
+                Guest::Acknowledges => {
+                    let _ = stream.write_all(&frame(&AgentResponse::ok(None)));
+                }
+                Guest::Refuses => {
+                    let _ = stream.write_all(&frame(&AgentResponse::error(
+                        "unknown pod container: c",
+                        smolvm_protocol::error_codes::NOT_FOUND,
+                    )));
+                }
+                Guest::Silent => {
+                    let _ = stream.read(&mut [0u8; 1]);
+                }
+                Guest::Honest => {
+                    if let Some(mut container) = container.lock().unwrap().take() {
+                        let _ = container.write_all(&frame(&AgentResponse::Exited {
+                            exit_code: GUEST_STATUS,
+                            oom: false,
+                        }));
+                    }
+                    let _ = stream.write_all(&frame(&AgentResponse::ok(None)));
+                }
+            },
+            Some(AgentRequest::PodDelete { .. }) if matches!(guest, Guest::Silent) => {
+                let _ = stream.read(&mut [0u8; 1]);
+            }
+            _ => {}
+        }
+    }
+
+    /// A guest that never answers `PodDelete` holds a container's `Delete` no
+    /// longer than the grace, and its task and files go all the same.
+    #[tokio::test]
+    async fn a_silent_guest_cannot_keep_a_container_from_being_deleted() {
+        let (dir, backend, _released) = pod(Guest::Silent);
+        let files = dir.path().join("c");
+        std::fs::create_dir(&files).unwrap();
+        tokio::time::timeout(DELETE_GRACE * 3, backend.delete("c", None))
+            .await
+            .expect("delete waited on the guest")
+            .unwrap();
+        assert!(!files.exists());
+        assert!(backend.procs.lock().unwrap().is_empty());
+    }
+
+    /// A pod whose sandbox agent is `guest`, with container `c` created.
+    /// The receiver hears when the guest's `PodStart` stream is closed.
+    fn pod(guest: Guest) -> (tempfile::TempDir, EnginePodBackend, mpsc::Receiver<()>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let container = Arc::new(Mutex::new(None));
+        let (released_tx, released_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (container, released) = (container.clone(), released_tx.clone());
+                std::thread::spawn(move || serve(stream, guest, container, released));
+            }
+        });
+        let backend = EnginePodBackend {
+            sandbox: Mutex::new(Some(Arc::new(Sandbox {
+                id: "sandbox".into(),
+                share_dir: dir.path().to_path_buf(),
+                socket,
+                netns: None,
+                hostname: None,
+                sysctls: None,
+            }))),
+            procs: Mutex::new(HashMap::new()),
+        };
+        backend
+            .insert_proc(key("c", None), ProcEntry::new(Stdio::default(), 7))
+            .unwrap();
+        (dir, backend, released_rx)
+    }
+
+    fn sigkill() -> AgentRequest {
+        AgentRequest::PodSignal {
+            id: "c".into(),
+            exec_id: None,
+            signal: 9,
+            all: true,
+        }
+    }
+
+    async fn exit_of(backend: &EnginePodBackend) -> Option<ExitInfo> {
+        *backend.wait_channel("c", None).await.unwrap().borrow()
+    }
+
+    #[tokio::test]
+    async fn sigkill_ends_a_container_whatever_the_guest_answers() {
+        for guest in [Guest::Acknowledges, Guest::Refuses, Guest::Silent] {
+            let (_dir, backend, released) = pod(guest);
+            backend.start("c", None).await.unwrap();
+            let started = Instant::now();
+            backend
+                .kill_within(
+                    backend.sandbox().unwrap(),
+                    key("c", None),
+                    sigkill(),
+                    Duration::from_millis(300),
+                )
+                .await
+                .expect("SIGKILL is not the guest's to refuse");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "returned after {elapsed:?}"
+            );
+            let exit = exit_of(&backend)
+                .await
+                .expect("the host publishes the exit");
+            assert_eq!((exit.status, exit.oom), (137, false));
+            // The pump ends with the process and closes its stream.
+            released
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the pump let go of the container's stream");
+            // The container cannot be started again behind the published exit.
+            assert!(backend.start("c", None).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exit_the_guest_reports_after_sigkill_stands() {
+        let (_dir, backend, _released) = pod(Guest::Honest);
+        backend.start("c", None).await.unwrap();
+        let started = Instant::now();
+        backend.kill("c", None, 9, true).await.unwrap();
+        assert!(started.elapsed() < KILL_EXIT_GRACE);
+        let exit = exit_of(&backend)
+            .await
+            .expect("the guest reported the exit");
+        assert_eq!(exit.status, GUEST_STATUS as u32);
+    }
+
+    #[tokio::test]
+    async fn other_signals_are_only_forwarded() {
+        let (_dir, backend, _released) = pod(Guest::Acknowledges);
+        backend.start("c", None).await.unwrap();
+        backend.kill("c", None, 15, true).await.unwrap();
+        assert_eq!(exit_of(&backend).await, None);
+
+        let (_dir, backend, _released) = pod(Guest::Refuses);
+        backend.start("c", None).await.unwrap();
+        let error = backend.kill("c", None, 15, true).await.unwrap_err();
+        assert!(error.contains("PodSignal"), "{error}");
+        assert_eq!(exit_of(&backend).await, None);
     }
 }
 
@@ -2370,6 +2820,30 @@ mod tests {
             rewritten.contains("\"ro\""),
             "mount options pass through: {rewritten}"
         );
+    }
+
+    /// Image copies keep their own modes, so the sandbox directory above
+    /// them is what no other uid (another pod's VMM) may pass.
+    #[test]
+    fn sandbox_dir_admits_only_its_own_vmm() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let root = tempfile::tempdir().unwrap();
+
+        let dir = make_sandbox_dir(root.path(), "pod").unwrap();
+        assert_eq!(dir, root.path().join("pod"));
+        assert_eq!(mode(&dir), 0o700);
+
+        // The VMM drops to the sandbox's uid: its group may search, no more.
+        let gid = std::fs::metadata(root.path()).unwrap().gid();
+        admit_vmm(&dir, Some(gid)).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().gid(), gid);
+        assert_eq!(mode(&dir), 0o710);
+
+        // One left open, by a crashed shim or an earlier one, is closed again.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(make_sandbox_dir(root.path(), "pod").unwrap(), dir);
+        assert_eq!(mode(&dir), 0o700);
     }
 
     #[test]

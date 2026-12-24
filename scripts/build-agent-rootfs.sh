@@ -275,6 +275,8 @@ install_packages_apk_static() {
     echo "${ALPINE_MIRROR}/v${ALPINE_BRANCH}/main" > "$OUTPUT_DIR/etc/apk/repositories"
     echo "${ALPINE_MIRROR}/v${ALPINE_BRANCH}/community" >> "$OUTPUT_DIR/etc/apk/repositories"
 
+    # apk checks every index and package against the keys the minirootfs ships
+    # in etc/apk/keys, and refuses what none of them signed.
     # --no-scripts: skip pre/post-install scripts and triggers.
     # When cross-building (e.g. aarch64 rootfs on x86_64 host), those scripts
     # are aarch64 ELF binaries that the host kernel can't exec, causing exit
@@ -296,7 +298,6 @@ install_packages_apk_static() {
         --initdb \
         "${APK_STATIC_INITDB_ARGS[@]}" \
         --no-cache \
-        --allow-untrusted \
         --no-scripts \
         --arch "$ALPINE_ARCH" \
         add $APK_PACKAGES
@@ -305,7 +306,6 @@ install_packages_apk_static() {
         "${APK_STATIC_COMMAND[@]}" \
             --root "$OUTPUT_DIR" \
             --no-cache \
-            --allow-untrusted \
             --no-scripts \
             --arch "$ALPINE_ARCH" \
             upgrade

@@ -176,9 +176,8 @@ pub(crate) async fn start(
             .map_err(|e| format!("start exec: {e}"))?
         {
             smolvm_protocol::AgentResponse::Started => Ok((reader, writer)),
-            other => {
-                Err(super::runtime::error_text(&other).unwrap_or_else(|| format!("{other:?}")))
-            }
+            other => Err(super::runtime::error_text(&other)
+                .unwrap_or_else(|| format!("unexpected response: {}", other.log_summary()))),
         }
     }
     .await;

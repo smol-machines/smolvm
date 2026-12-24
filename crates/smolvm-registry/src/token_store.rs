@@ -186,7 +186,8 @@ pub(crate) fn load_any(base_url: &str, identity_fingerprint: &str) -> Option<Per
         {
             continue;
         }
-        if entry.expires_at_instant().is_none() {
+        // A file written before tokens were checked, or edited since.
+        if entry.expires_at_instant().is_none() || !sendable(&entry.token) {
             continue;
         }
         if best
@@ -205,10 +206,11 @@ const MAX_TOKEN_BYTES: usize = 16 * 1024;
 /// Longest a stored token is trusted, whatever the registry said.
 const MAX_TOKEN_LIFETIME_SECS: u64 = 24 * 60 * 60;
 
-/// `entry` as it may be stored: `None` past [`MAX_TOKEN_BYTES`], its expiry
-/// clamped to [`MAX_TOKEN_LIFETIME_SECS`] from `now`.
+/// `entry` as it may be stored: `None` past [`MAX_TOKEN_BYTES`] or when its
+/// token is not [`sendable`], its expiry clamped to
+/// [`MAX_TOKEN_LIFETIME_SECS`] from `now`.
 fn bounded(entry: &PersistedToken, now: u64) -> Option<PersistedToken> {
-    if entry.token.len() > MAX_TOKEN_BYTES {
+    if entry.token.len() > MAX_TOKEN_BYTES || !sendable(&entry.token) {
         return None;
     }
     Some(PersistedToken {
@@ -217,6 +219,14 @@ fn bounded(entry: &PersistedToken, now: u64) -> Option<PersistedToken> {
             .min(now.saturating_add(MAX_TOKEN_LIFETIME_SECS)),
         ..entry.clone()
     })
+}
+
+/// Whether `token` can go in an `Authorization` header. The token service
+/// chooses it, and one that cannot (a control character such as a newline)
+/// makes every request it is attached to fail before anything is sent, so no
+/// 401 ever arrives to replace it: it must reach neither cache.
+pub(crate) fn sendable(token: &str) -> bool {
+    reqwest::header::HeaderValue::from_bytes(token.as_bytes()).is_ok()
 }
 
 /// Whether a store file is small enough to be a token entry worth reading.
@@ -246,7 +256,9 @@ fn prune_stale() {
             || std::fs::read(&path)
                 .ok()
                 .and_then(|body| serde_json::from_slice::<PersistedToken>(&body).ok())
-                .is_none_or(|entry| entry.expires_at_instant().is_none());
+                .is_none_or(|entry| {
+                    entry.expires_at_instant().is_none() || !sendable(&entry.token)
+                });
         if stale {
             let _ = std::fs::remove_file(&path);
         }
@@ -319,6 +331,21 @@ mod tests {
             bounded(&short, now).unwrap().expires_at_unix,
             short.expires_at_unix
         );
+    }
+
+    /// A token that cannot be a header value is not kept: attached to the
+    /// first request of every later pull, it would fail each one unsent.
+    #[test]
+    fn a_token_that_cannot_be_sent_is_not_kept() {
+        let now = now_unix();
+        for token in ["line\nbreak", "carriage\rreturn", "nul\0", "del\x7f"] {
+            assert!(!sendable(token), "{token:?}");
+            let mut unsendable = entry("r", 300);
+            unsendable.token = token.into();
+            assert!(bounded(&unsendable, now).is_none(), "{token:?} kept");
+        }
+        assert!(sendable("eyJhbGciOiJSUzI1NiJ9.e30.c2ln-_~+/="));
+        assert!(bounded(&entry("r", 300), now).is_some());
     }
 
     #[test]

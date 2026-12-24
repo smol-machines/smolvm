@@ -1978,6 +1978,32 @@ pub mod error_codes {
 }
 
 impl AgentResponse {
+    /// The response's variant name and nothing else, for logs and error
+    /// messages: the twin of [`AgentRequest::log_summary`].
+    ///
+    /// Use this, never `{:?}`, to report a response the caller did not
+    /// expect. The guest chose its content, and `Debug` prints a payload byte
+    /// by byte as decimal numbers, so one 32 MiB `Stdout` frame becomes a
+    /// 160 MiB string. The match is exhaustive with no catch-all on purpose,
+    /// as it is for requests.
+    pub fn log_summary(&self) -> &'static str {
+        match self {
+            AgentResponse::ContainerSession { .. } => "ContainerSession",
+            AgentResponse::Ok { .. } => "Ok",
+            AgentResponse::Pong { .. } => "Pong",
+            AgentResponse::Progress { .. } => "Progress",
+            AgentResponse::Error { .. } => "Error",
+            AgentResponse::Completed { .. } => "Completed",
+            AgentResponse::Started => "Started",
+            AgentResponse::Stdout { .. } => "Stdout",
+            AgentResponse::Stderr { .. } => "Stderr",
+            AgentResponse::Exited { .. } => "Exited",
+            AgentResponse::Pids { .. } => "Pids",
+            AgentResponse::Stats { .. } => "Stats",
+            AgentResponse::DataChunk { .. } => "DataChunk",
+        }
+    }
+
     /// Create an error response with the given message and code.
     ///
     /// # Example

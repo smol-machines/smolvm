@@ -144,23 +144,31 @@ fn is_auth_denial(err: &smolvm_registry::RegistryError) -> bool {
 /// Whether a (platform-resolved) OCI manifest describes a smolmachine pack:
 /// any layer whose mediaType carries the smolmachines vendor prefix.
 ///
-/// Parses leniently (`serde_json::Value`) so Docker v2 / OCI manifests that
-/// don't match our strict `OciManifest` struct still classify as "not a pack"
-/// rather than erroring.
+/// Parses leniently (only the layers' media types, all optional) so Docker v2
+/// / OCI manifests that don't match our strict `OciManifest` struct still
+/// classify as "not a pack" rather than erroring. Not `serde_json::Value`: the
+/// registry chooses the document, and a tree of every value in one costs a
+/// hundred times its size.
 pub fn manifest_has_pack_layer(manifest_bytes: &[u8]) -> bool {
-    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(manifest_bytes) else {
-        return false;
-    };
-    doc.get("layers")
-        .and_then(|l| l.as_array())
-        .is_some_and(|layers| {
-            layers.iter().any(|layer| {
-                layer
-                    .get("mediaType")
-                    .and_then(|m| m.as_str())
-                    .is_some_and(|m| m.starts_with(PACK_MEDIA_TYPE_PREFIX))
-            })
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        #[serde(default)]
+        layers: Vec<Layer>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Layer {
+        media_type: Option<String>,
+    }
+
+    serde_json::from_slice::<Manifest>(manifest_bytes).is_ok_and(|doc| {
+        doc.layers.iter().any(|layer| {
+            layer
+                .media_type
+                .as_deref()
+                .is_some_and(|m| m.starts_with(PACK_MEDIA_TYPE_PREFIX))
         })
+    })
 }
 
 /// The explicit registry host of an `--image` value, if it names one
@@ -346,6 +354,20 @@ mod tests {
             &serde_json::to_vec(&index).unwrap()
         ));
         assert!(!manifest_has_pack_layer(b"not json"));
+
+        // Only the layers' media types are read: a layer that names none
+        // leaves a pack a pack, and a field the probe does not know is
+        // skipped, not built (this one is nested deeper than `serde_json`
+        // builds a value).
+        let unread = (0..200).fold(serde_json::json!({"": 0}), |v, _| serde_json::json!([v]));
+        let odd = serde_json::json!({
+            "annotations": {"a": unread},
+            "layers": [
+                {"size": 1},
+                {"mediaType": "application/vnd.smolmachines.smolmachine.v1", "urls": [unread]}
+            ]
+        });
+        assert!(manifest_has_pack_layer(&serde_json::to_vec(&odd).unwrap()));
     }
 
     #[test]
