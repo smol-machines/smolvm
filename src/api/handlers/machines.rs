@@ -1044,6 +1044,11 @@ pub struct CaptureCheckpointQuery {
     /// `defer_upload` ignores it instead and uploads inline, so one request
     /// works on both and the reply (`captured` or `uploaded`) says which ran.
     pub defer_upload: Option<bool>,
+    /// For a machine whose storage disk is a volume: name a snapshot of the
+    /// volume instead of carrying what it holds. For a copy that is used
+    /// while the machine exists; without it the checkpoint is whole and
+    /// outlives the machine and its volume.
+    pub name_storage_volume: Option<bool>,
 }
 
 /// Capture a live checkpoint of a running machine and stream it back as a
@@ -1112,6 +1117,7 @@ pub async fn capture_portable_checkpoint(
     });
     let incremental = capture_options.incremental.unwrap_or(false);
     let force_full = capture_options.force_full.unwrap_or(false);
+    let name_storage_volume = capture_options.name_storage_volume.unwrap_or(false);
     // Keep staging alive until the background capture finishes, even on disconnect.
     let (transfer, result) = with_owned_transfer(transfer, move |_dir| {
         if incremental {
@@ -1119,6 +1125,7 @@ pub async fn capture_portable_checkpoint(
                 &capture_name,
                 &capture_path,
                 force_full,
+                name_storage_volume,
                 move || drop(guard),
             )
             .map(|capture| (capture.result.clone(), None, Some(capture)));
@@ -1128,6 +1135,7 @@ pub async fn capture_portable_checkpoint(
             &capture_path,
             &crate::portable_checkpoint::CaptureOptions {
                 prepared_cache_budget_bytes,
+                name_storage_volume,
                 ..Default::default()
             },
             crate::portable_checkpoint::DEFAULT_HISTORY,
@@ -3413,6 +3421,20 @@ async fn create_machine_to_end(
     let manifest_checkpoint = manifest
         .as_ref()
         .and_then(|manifest| manifest.checkpoint.clone());
+    // A pack of a machine without an image keeps that machine's root filesystem
+    // on the overlay disk, which stays on this host: the volume would hold only
+    // part of the machine, and the rest would be lost with the host.
+    #[cfg(unix)]
+    if vm_seed.is_some()
+        && volume_mounts
+            .iter()
+            .any(crate::mighty_volume::Mount::is_storage_disk)
+    {
+        return Err(ApiError::BadRequest(
+            "this artifact was made from a machine without an image, whose files a volume at `/` would not hold; create it without storageVolume"
+                .into(),
+        ));
+    }
     // An artifact that names volumes gives the machine those, and a checkpoint
     // resumes a machine whose disks are settled: a request cannot give volumes
     // to either. A pack that names none (an export made without them) leaves
@@ -7591,9 +7613,16 @@ pub async fn resize_machine(
 
     if let Some(storage_gb) = req.storage_gb {
         if storage_gb > current_storage_gb {
-            let storage_path = manager.storage_path();
-            expand_disk::<Storage>(storage_path, storage_gb)
-                .map_err(|e| ApiError::internal(format!("failed to expand storage: {}", e)))?;
+            #[cfg(unix)]
+            let on_volume =
+                crate::mighty_volume::grow_storage_disk(&vm_data_dir(&name), storage_gb)
+                    .map_err(|e| ApiError::internal(format!("failed to expand storage: {e}")))?;
+            #[cfg(not(unix))]
+            let on_volume = false;
+            if !on_volume {
+                expand_disk::<Storage>(manager.storage_path(), storage_gb)
+                    .map_err(|e| ApiError::internal(format!("failed to expand storage: {}", e)))?;
+            }
         }
     }
 

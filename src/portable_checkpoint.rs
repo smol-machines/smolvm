@@ -1075,6 +1075,10 @@ pub struct CaptureOptions {
     pub lib_dir: Option<PathBuf>,
     /// Directory containing the guest agent root filesystem.
     pub rootfs_dir: Option<PathBuf>,
+    /// For a machine whose storage disk is a volume: name a snapshot of the
+    /// volume instead of carrying what it holds. Smaller and quicker, but the
+    /// checkpoint then restores only while that volume exists.
+    pub name_storage_volume: bool,
 }
 
 /// Timings and size returned by a completed portable checkpoint capture.
@@ -2377,6 +2381,7 @@ pub(crate) fn capture_to_store(
     name: &str,
     output: &Path,
     store: &Path,
+    name_storage_volume: bool,
     release_source: impl FnOnce(),
 ) -> Result<CaptureResult> {
     capture_with_completion(
@@ -2384,6 +2389,7 @@ pub(crate) fn capture_to_store(
         output,
         &CaptureOptions {
             store_dir: Some(store.to_path_buf()),
+            name_storage_volume,
             ..Default::default()
         },
         0,
@@ -2873,20 +2879,31 @@ fn capture_with_completion(
     #[cfg(not(unix))]
     let mut pins: Option<LayerPins> = None;
     let mut linked_heads = std::collections::HashMap::new();
-    let (checkpoint_disks, deferred_backings) = stage_disk_chains_with_links(
+    // A storage disk on a volume is not among the machine's files: what it
+    // holds is copied from the volume once the source runs again. A pause
+    // keeps the volume, and one asked to only names it.
+    #[cfg(unix)]
+    let carries_storage_volume = !stop_after_capture
+        && !options.name_storage_volume
+        && crate::mighty_volume::storage_disk_on_volume(&crate::agent::vm_data_dir(name));
+    #[cfg(not(unix))]
+    let carries_storage_volume = false;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let (mut checkpoint_disks, deferred_backings) = stage_disk_chains_with_links(
         &crate::agent::vm_data_dir(name),
         &snapshot_dir,
         pins.as_mut(),
         stored.is_some().then_some(&mut linked_heads),
         cache_disk.as_ref().map(|(base, _)| base.as_path()),
         stop_after_capture && stored.is_none() && !retain,
+        carries_storage_volume,
     )?;
     // Its volumes too, at this same boundary: a snapshot of each, which waits
     // for what the volume has not yet sent to its store. A pause takes none:
     // the machine stops and its volumes stay as they are, and the artifact
     // names them for whoever resumes it, here or on another host.
     #[cfg(unix)]
-    let checkpoint_volumes = if stop_after_capture {
+    let mut checkpoint_volumes = if stop_after_capture {
         crate::mighty_volume::of_paused(&crate::agent::vm_data_dir(name))?
     } else {
         crate::mighty_volume::snapshot_for_checkpoint(&crate::agent::vm_data_dir(name))?
@@ -2896,6 +2913,17 @@ fn capture_with_completion(
     if !stop_after_capture {
         pause.resume()?;
     }
+    #[cfg(unix)]
+    let storage_copy = if carries_storage_volume {
+        let copy = crate::mighty_volume::StorageDiskCopy::at_checkpoint(
+            &crate::agent::vm_data_dir(name),
+            &mut checkpoint_volumes,
+        )?;
+        checkpoint_disks.insert(0, copied_storage_disk(copy.size()?)?);
+        Some(copy)
+    } else {
+        None
+    };
     log_phase(
         name,
         if stop_after_capture {
@@ -3163,6 +3191,15 @@ fn capture_with_completion(
     } else {
         Vec::new()
     };
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut storage_gib = vm
+        .storage_gb
+        .unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB);
+    // A volume has the size it was made with, whatever the record says.
+    #[cfg(unix)]
+    if let Some(copy) = &storage_copy {
+        storage_gib = copy.size()?.div_ceil(1 << 30);
+    }
     manifest.checkpoint = Some(PortableCheckpointManifest {
         memory_kept_beside: streamed_memory.is_some() && kept_memory.is_some(),
         volumes: checkpoint_volumes,
@@ -3177,10 +3214,7 @@ fn capture_with_completion(
         // Persist the effective sizes, not the optional user overrides. This
         // keeps the artifact self-describing if runtime defaults change before
         // it is restored on another host.
-        storage_gib: Some(
-            vm.storage_gb
-                .unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB),
-        ),
+        storage_gib: Some(storage_gib),
         overlay_gib: Some(
             vm.overlay_gb
                 .unwrap_or(crate::storage::DEFAULT_OVERLAY_SIZE_GIB),
@@ -3269,6 +3303,11 @@ fn capture_with_completion(
         }
         drop(source_lock.take());
         release_source.take().unwrap()();
+    }
+    #[cfg(unix)]
+    if let Some(copy) = storage_copy {
+        copy.write_to(&snapshot_dir.join("disks/storage/0"))?;
+        log_phase(name, "capture_storage_volume", &mut phase);
     }
 
     if let Some((directory, mut writer)) = stored {
@@ -5413,6 +5452,24 @@ fn checkpoint_disk_roles(cache: bool) -> Vec<(&'static str, &'static str)> {
     roles
 }
 
+/// The storage disk of a machine that keeps it on a volume, as a checkpoint
+/// carries it: one raw image of what the volume held, `size` bytes long.
+#[cfg(unix)]
+fn copied_storage_disk(size: u64) -> Result<CheckpointDisk> {
+    Ok(CheckpointDisk {
+        role: "storage".to_string(),
+        files: vec![CheckpointDiskFile {
+            asset: CheckpointAsset {
+                path: "checkpoint/disks/storage/0".to_string(),
+                size,
+                sha256: String::new(),
+            },
+            target: disk_target("storage", 0, "raw")?,
+            format: "raw".to_string(),
+        }],
+    })
+}
+
 fn disk_target(role: &str, index: usize, format: &str) -> Result<String> {
     if index == 0 {
         return match (role, format) {
@@ -6762,7 +6819,7 @@ fn stage_disk_chains(
     checkpoint_dir: &Path,
     pins: Option<&mut LayerPins>,
 ) -> Result<(Vec<CheckpointDisk>, DeferredBackings)> {
-    stage_disk_chains_with_links(vm_data, checkpoint_dir, pins, None, None, false)
+    stage_disk_chains_with_links(vm_data, checkpoint_dir, pins, None, None, false, false)
 }
 
 /// Stage immutable qcow2 backing layers by hard link for stored captures;
@@ -6771,6 +6828,9 @@ fn stage_disk_chains(
 /// With `cache_base`, the machine's cache disk is captured too: its layers
 /// down to that shared base, which is not, the deepest naming
 /// [`CACHE_BASE_TARGET`] in its place.
+///
+/// With `storage_apart`, the storage disk is a volume and the caller stages
+/// it ([`copied_storage_disk`]); the file beside the volume is unused.
 fn stage_disk_chains_with_links(
     vm_data: &Path,
     checkpoint_dir: &Path,
@@ -6778,10 +6838,14 @@ fn stage_disk_chains_with_links(
     mut linked_heads: Option<&mut std::collections::HashMap<String, Vec<u8>>>,
     cache_base: Option<&Path>,
     held_through_pack: bool,
+    storage_apart: bool,
 ) -> Result<(Vec<CheckpointDisk>, DeferredBackings)> {
     let mut disks = Vec::new();
     let mut deferred = DeferredBackings::default();
     for (role, raw_name) in checkpoint_disk_roles(cache_base.is_some()) {
+        if role == "storage" && storage_apart {
+            continue;
+        }
         let (mut source, initial_format) = crate::agent::resolve_disk_image(vm_data, raw_name);
         if !source.is_file() {
             continue;
@@ -6953,7 +7017,7 @@ fn stage_disk_chains_with_links(
             files,
         });
     }
-    if disks.len() != 2 + usize::from(cache_base.is_some()) {
+    if disks.len() != 2 + usize::from(cache_base.is_some()) - usize::from(storage_apart) {
         return Err(Error::agent(
             "stage checkpoint disk",
             "portable checkpoints require storage and overlay disks, and the cache disk of a machine with one",
@@ -11603,7 +11667,7 @@ mod tests {
             file.write_all_at(b"tail", end).unwrap();
         }
         let (disks, deferred) =
-            stage_disk_chains_with_links(&vm, &checkpoint, None, None, None, true).unwrap();
+            stage_disk_chains_with_links(&vm, &checkpoint, None, None, None, true, false).unwrap();
         assert_eq!(disks.len(), 2);
         assert_eq!(deferred.0.len(), 2);
         for disk in &disks {
@@ -13538,6 +13602,7 @@ mod tests {
                 None,
                 Some(&base.canonicalize().unwrap()),
                 false,
+                false,
             )
             .unwrap();
             let roles: Vec<_> = disks.iter().map(|disk| disk.role.as_str()).collect();
@@ -13608,6 +13673,7 @@ mod tests {
             None,
             None,
             Some(&other.canonicalize().unwrap()),
+            false,
             false,
         ) else {
             panic!("a cache layer over another base was captured");

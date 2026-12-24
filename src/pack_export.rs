@@ -158,6 +158,62 @@ fn image_export_source(vm: &VmRecord, rebase_from_image: bool) -> Option<ImageEx
     })
 }
 
+/// A bare machine's storage disk as a raw image its pack can carry.
+fn bare_storage_for_pack(vm_dir: &Path, staging_dir: &Path) -> crate::Result<PathBuf> {
+    #[cfg(unix)]
+    if let Some(copy) = crate::mighty_volume::StorageDiskCopy::of(vm_dir)? {
+        let flat = staging_dir.join("storage-volume.raw");
+        copy.write_to(&flat)?;
+        return Ok(flat);
+    }
+    let (storage_disk, storage_fmt) = resolve_disk_image(vm_dir, STORAGE_DISK_FILENAME);
+    if !storage_disk.exists() {
+        return Err(Error::agent(
+            "collect storage",
+            format!("storage disk not found at {}", storage_disk.display()),
+        ));
+    }
+    match storage_fmt {
+        DiskFormat::Raw => admitted_raw_disk(vm_dir, &storage_disk, staging_dir, "storage-own.raw"),
+        DiskFormat::Qcow2 => {
+            let flat = staging_dir.join("storage-flat.raw");
+            flatten_qcow2_to_raw(&storage_disk, &flat)?;
+            Ok(flat)
+        }
+    }
+}
+
+/// Copy a block device into a file of its size, leaving what reads as zero
+/// unwritten so a mostly empty disk costs its data and not its size. With
+/// `written`, only those ranges are read: the rest is known to be zeros.
+#[cfg(unix)]
+pub(crate) fn copy_device_to_sparse_file(
+    device: &Path,
+    written: Option<&[std::ops::Range<u64>]>,
+    out: &Path,
+) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
+    let mut from = std::fs::File::open(device)?;
+    let size = from.seek(SeekFrom::End(0))?;
+    let to = std::fs::File::create(out)?;
+    to.set_len(size)?;
+    let mut chunk = vec![0_u8; 1 << 20];
+    let whole = 0..size;
+    for range in written.unwrap_or(std::slice::from_ref(&whole)) {
+        let (mut at, end) = (range.start, range.end.min(size));
+        while at < end {
+            let want = (end - at).min(chunk.len() as u64) as usize;
+            from.read_exact_at(&mut chunk[..want], at)?;
+            if chunk[..want].iter().any(|byte| *byte != 0) {
+                to.write_all_at(&chunk[..want], at)?;
+            }
+            at += want as u64;
+        }
+    }
+    Ok(())
+}
+
 /// Collect a stopped machine's pack assets into `collector` and report the
 /// pack mode. The caller has already: loaded the record, verified the machine
 /// is stopped, and collected its base assets (runtime libs, agent rootfs,
@@ -176,7 +232,6 @@ pub fn collect_from_vm_assets(
     #[cfg(unix)]
     crate::lazy_disk::settle(&vm_dir)?;
     let (overlay_disk, overlay_fmt) = resolve_disk_image(&vm_dir, OVERLAY_DISK_FILENAME);
-    let (storage_disk, storage_fmt) = resolve_disk_image(&vm_dir, STORAGE_DISK_FILENAME);
     let is_image_based = vm.image.is_some();
 
     if !is_image_based && !overlay_disk.exists() {
@@ -264,22 +319,7 @@ pub fn collect_from_vm_assets(
                 .add_overlay_template(&overlay_for_pack)
                 .map_err(|e| Error::agent("collect overlay", e.to_string()))?;
 
-            if !storage_disk.exists() {
-                return Err(Error::agent(
-                    "collect storage",
-                    format!("storage disk not found at {}", storage_disk.display()),
-                ));
-            }
-            let storage_for_pack = match storage_fmt {
-                DiskFormat::Raw => {
-                    admitted_raw_disk(&vm_dir, &storage_disk, staging_dir, "storage-own.raw")?
-                }
-                DiskFormat::Qcow2 => {
-                    let flat = staging_dir.join("storage-flat.raw");
-                    flatten_qcow2_to_raw(&storage_disk, &flat)?;
-                    flat
-                }
-            };
+            let storage_for_pack = bare_storage_for_pack(&vm_dir, staging_dir)?;
             println!("Copying storage disk ({})...", storage_for_pack.display());
             collector
                 .add_vm_storage_template(&storage_for_pack)
@@ -648,6 +688,10 @@ struct ExportVm {
     /// Size of the disk the helper writes the image and flattened output to,
     /// so a failure that fills it can say so.
     storage_gib: u64,
+    /// The copy the helper reads when the source's storage disk is a volume,
+    /// deleted after the helper is gone.
+    #[cfg(unix)]
+    _source_copy: Option<crate::mighty_volume::StorageDiskCopy>,
 }
 
 impl ExportVm {
@@ -663,7 +707,22 @@ impl ExportVm {
     ) -> crate::Result<Self> {
         #[cfg(unix)]
         crate::lazy_disk::settle(source_vm_dir)?;
-        let (storage_disk, storage_fmt) = resolve_disk_image(source_vm_dir, STORAGE_DISK_FILENAME);
+        // A helper that outlived its export holds its copy's device open, and
+        // the copy is removed only once that helper is stopped.
+        #[cfg(unix)]
+        if crate::mighty_volume::storage_disk_on_volume(source_vm_dir) {
+            reap_stale_export_scratch();
+        }
+        #[cfg(unix)]
+        let source_copy = crate::mighty_volume::StorageDiskCopy::of(source_vm_dir)?;
+        #[cfg(unix)]
+        let source_device = source_copy.as_ref().map(|copy| copy.device().to_path_buf());
+        #[cfg(not(unix))]
+        let source_device: Option<PathBuf> = None;
+        let (storage_disk, storage_fmt) = match &source_device {
+            Some(device) => (device.clone(), DiskFormat::Raw),
+            None => resolve_disk_image(source_vm_dir, STORAGE_DISK_FILENAME),
+        };
         // A machine that has never been started has no disks yet — attaching
         // the nonexistent image would boot the helper into a cryptic libkrun
         // EINVAL. Fail with the actionable story instead.
@@ -700,7 +759,13 @@ impl ExportVm {
         // and the agent died, surfacing as a bare "connection closed" with
         // nothing naming the disk. These disks are sparse, so a generous
         // virtual size costs nothing on the host until it is actually written.
-        let source_apparent_gib = disk_virtual_size(&storage_disk, storage_fmt)
+        let source_bytes = match &source_device {
+            Some(device) => std::fs::File::open(device)
+                .and_then(|mut file| std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)))
+                .ok(),
+            None => disk_virtual_size(&storage_disk, storage_fmt),
+        };
+        let source_apparent_gib = source_bytes
             .map(|bytes| bytes.div_ceil(1024 * 1024 * 1024))
             .unwrap_or(0);
         let packed_layers_gib = packed_layers_dir
@@ -722,16 +787,29 @@ impl ExportVm {
             AgentManager::for_vm_with_sizes(&scratch_name, Some(helper_storage_gib), None)?;
         std::fs::write(data_dir.join(EXPORT_SCRATCH_MARKER), &scratch_name)?;
         // Mounting ext4 can replay its journal and update metadata. Keep those
-        // writes in scratch storage, never in the stopped machine's disk.
-        let source_view = data_dir.join("export-source.qcow2");
-        if let Err(error) =
-            crate::agent::create_disk_overlays(&[(source_view.clone(), storage_disk, storage_fmt)])
-        {
-            let _ = std::fs::remove_dir_all(&data_dir);
-            return Err(error);
-        }
+        // writes in scratch storage, never in the stopped machine's disk. A
+        // volume's copy is scratch already.
+        let source_disk = match source_device {
+            Some(device) => {
+                #[cfg(unix)]
+                give_to_owner_of(source_vm_dir, &device)?;
+                (device, false, DiskFormat::Raw)
+            }
+            None => {
+                let source_view = data_dir.join("export-source.qcow2");
+                if let Err(error) = crate::agent::create_disk_overlays(&[(
+                    source_view.clone(),
+                    storage_disk,
+                    storage_fmt,
+                )]) {
+                    let _ = std::fs::remove_dir_all(&data_dir);
+                    return Err(error);
+                }
+                (source_view, false, DiskFormat::Qcow2)
+            }
+        };
         let features = LaunchFeatures {
-            extra_disks: vec![(source_view, false, DiskFormat::Qcow2)],
+            extra_disks: vec![source_disk],
             packed_layers_dir,
             // Under per-VM uid isolation the source VM's dir is 0700/its-own-uid;
             // this helper's whole job is reading that VM's disks, so run it as
@@ -805,6 +883,8 @@ impl ExportVm {
             manager,
             data_dir,
             storage_gib: helper_storage_gib,
+            #[cfg(unix)]
+            _source_copy: source_copy,
         })
     }
 
@@ -896,6 +976,23 @@ impl ExportVm {
             Err(_) => String::new(),
         }
     }
+}
+
+/// Let the export helper open `device`: it runs as the user that owns the
+/// source machine's directory (`uid_share_dir`), and the device is root's.
+#[cfg(unix)]
+fn give_to_owner_of(source_vm_dir: &Path, device: &Path) -> crate::Result<()> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    let owner = crate::disk_grants::machine_owner(source_vm_dir);
+    std::os::unix::fs::chown(device, owner, None).map_err(|e| {
+        Error::agent(
+            "pack from VM",
+            format!("giving {} to the export helper: {e}", device.display()),
+        )
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1374,6 +1471,33 @@ mod cached_export_tests {
         );
         unrelated.kill().unwrap();
         unrelated.wait().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_disk_reads_as_the_device_and_leaves_zeros_unwritten() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("device"), dir.path().join("copy"));
+        let device = std::fs::File::create(&from).unwrap();
+        // Not a whole number of chunks, with data at both ends.
+        device.set_len((64 << 20) + 4096).unwrap();
+        device.write_all_at(&[0xAB; 4096], 1024).unwrap();
+        device.write_all_at(&[0xCD; 4096], 64 << 20).unwrap();
+        // Read whole, and where it is known what was written: one range ends
+        // past the device, whose size is no multiple of the unit.
+        let written = [0..1 << 20, 64 << 20..96 << 20];
+        for known in [None, Some(&written[..])] {
+            copy_device_to_sparse_file(&from, known, &to).unwrap();
+            assert!(std::fs::read(&from).unwrap() == std::fs::read(&to).unwrap());
+            assert!(std::fs::metadata(&to).unwrap().blocks() * 512 < 8 << 20);
+        }
+        copy_device_to_sparse_file(&from, Some(&written[..1]), &to).unwrap();
+        let copied = std::fs::read(&to).unwrap();
+        assert!(
+            copied[1024] == 0xAB && copied[64 << 20] == 0,
+            "read no further than told"
+        );
     }
 
     /// A never-started machine is refused before any helper boots, naming the

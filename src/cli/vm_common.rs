@@ -4068,14 +4068,20 @@ pub fn expand_disks(
         && record.checkpoint_head.is_none();
     // Preflight both targets before growing either disk. In particular, a
     // missing overlay on a stopped machine must not leave its storage grown.
-    let storage_physical = if new_storage_gb.is_some_and(|size| size > current_storage_gb) {
-        disk_resize_is_physical(
-            manager.storage_path(),
-            fresh && !record.packed_image_on_storage,
-        )?
-    } else {
-        false
-    };
+    #[cfg(unix)]
+    let storage_on_volume =
+        smolvm::mighty_volume::storage_disk_on_volume(&smolvm::agent::vm_data_dir(name));
+    #[cfg(not(unix))]
+    let storage_on_volume = false;
+    let storage_physical =
+        if !storage_on_volume && new_storage_gb.is_some_and(|size| size > current_storage_gb) {
+            disk_resize_is_physical(
+                manager.storage_path(),
+                fresh && !record.packed_image_on_storage,
+            )?
+        } else {
+            false
+        };
     let overlay_physical = if new_overlay_gb.is_some_and(|size| size > current_overlay_gb) {
         disk_resize_is_physical(manager.overlay_path(), fresh)?
     } else {
@@ -4090,6 +4096,13 @@ pub fn expand_disks(
             if storage_physical {
                 expand_disk::<Storage>(storage_path, storage_gb)
                     .map_err(|e| smolvm::Error::storage("expand storage disk", e.to_string()))?;
+            }
+            #[cfg(unix)]
+            if storage_on_volume {
+                smolvm::mighty_volume::grow_storage_disk(
+                    &smolvm::agent::vm_data_dir(name),
+                    storage_gb,
+                )?;
             }
             changes.push(format!(
                 "  storage: {} GiB → {} GiB",
