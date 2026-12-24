@@ -4311,6 +4311,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "smolvm-protocol",
  "tempfile",

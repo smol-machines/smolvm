@@ -2,8 +2,8 @@
 //! placeholder minting.
 
 pub use smolvm_protocol::credentials::{
-    covered_by_allow_list, CredentialBinding, CredentialPolicy, InjectionLocation, PolicyError,
-    DEFAULT_METHODS, PLACEHOLDER_PREFIX,
+    covered_by_allow_list, CredentialBinding, CredentialPolicy, InjectionLocation, McpScope,
+    PolicyError, DEFAULT_METHODS, PLACEHOLDER_PREFIX,
 };
 use std::collections::BTreeMap;
 

@@ -94,8 +94,8 @@ Rules checked at create:
 ## Setting a header
 
 A binding with `set_header` sets that request header to the credential's
-value on every request to its hosts with its methods, replacing whatever the
-guest sent. The value is the whole header value, `Bearer …` or `Basic …`
+value on every request to its hosts with its methods (for an MCP binding, only
+at its endpoint), replacing whatever the guest sent. The value is the whole header value, `Bearer …` or `Basic …`
 included. With the CLI form, `ENV_VAR` still receives an unused opaque
 placeholder in the guest; the complete secret value and resolved header remain
 on the host. This is the shape of a firewall that brokers credentials by
@@ -125,14 +125,94 @@ methods = ["GET", "POST"]
 - `set_header` is a lowercase header name. Routing, framing and cookie
   headers (`host`, `content-length`, `transfer-encoding`, `connection`,
   `cookie`, …) are refused.
-- A request whose method the binding does not allow is forwarded without the
-  header, as the guest sent it.
-- Two bindings may not set the same header for hosts that overlap.
+- A request whose method the binding does not allow, or, for an MCP binding,
+  whose path is not its endpoint, is forwarded without the header, as the
+  guest sent it.
+- Two bindings may not set the same header for hosts that overlap, unless they
+  are for different MCP endpoints.
 - If the value cannot be resolved the request fails with a `502` rather than
   going out without it.
 - `environment_variable` still names where the CLI reads the value from, and
   still receives a (then unused) placeholder in the guest. A binding whose
   values are supplied by an API caller or embedder may omit it.
+
+## Scoping an MCP endpoint
+
+A binding with an `mcp` table is an MCP binding. Its scope names one
+[Model Context Protocol](https://modelcontextprotocol.io) endpoint on the
+binding's hosts, and the tools, resources and prompts a request there may use.
+The credential is sent only to that endpoint, and every request to the endpoint
+is checked against the scope. An agent in the guest can then use a server whose
+credential grants every tool, and still call only the tools you list.
+
+```toml
+[[network.credentials]]
+name = "docs"
+environment_variable = "DOCS_MCP_AUTH"   # host variable holding "Bearer …"
+allowed_hosts = ["mcp.example.com"]
+set_header = "authorization"
+mcp = { path = "/mcp", tools = ["search_*", "fetch"], resources = ["docs://*"] }
+```
+
+Over the API, the same object goes under a binding's `mcp`. The CLI has no
+`--credential` form for it; `machine credentials add` keeps the scope of a
+binding it replaces.
+
+- `path` is the endpoint's path, without a query. A request's path is compared
+  with it as a server may route it, so `/mcp/`, `/MCP` and `/m%63p` are the
+  endpoint `/mcp` too.
+- `tools`, `resources` and `prompts` hold case-sensitive patterns in which `*`
+  matches any run of characters, including none. Nothing is allowed unless
+  listed; `["*"]` allows everything of that kind. A resource template is
+  matched as written: `docs://*` covers `docs://{path}`. A resource URI with a
+  `.` or `..` segment, escaped or not, is never allowed. A list holds at most
+  256 patterns, each at most 1024 bytes.
+- smolvm checks the tool a request calls (`tools/call`), the resource it reads,
+  subscribes to or unsubscribes from (`resources/read`, `resources/subscribe`,
+  `resources/unsubscribe`, `subscriptions/listen`), the prompt it gets
+  (`prompts/get`), and the prompt or resource it completes
+  (`completion/complete`). If the scope does not allow one of them, the whole
+  request, batch included, is refused with a `403` before any value is
+  resolved, and nothing is sent.
+- Requests that name none of these, such as `initialize`, `ping` and the
+  `*/list` requests, are forwarded, and so are the client's notifications and
+  its responses to the server. Task requests (`tasks/*`) are forwarded only
+  when the scope allows every tool, since a server may answer them for any
+  task the credential started. A method smolvm does not know is refused, so
+  one a later protocol revision adds is not forwarded unchecked.
+- A request body must be one JSON-RPC message or a batch. Keys are matched
+  whatever their case (`Method` counts as `method`), and a body in which any
+  object repeats a key in any case is refused, tool arguments included, so
+  smolvm and the server cannot read different copies. Method names are matched
+  exactly. A request with no body (the `GET` that opens a stream, the `DELETE`
+  that ends a session) is forwarded.
+- The answer to a list request (`tools/list`, `prompts/list`, `resources/list`,
+  `resources/templates/list`) leaves out the entries the scope does not allow,
+  so a client is not offered what it cannot use. To do this smolvm reads a JSON
+  answer whole, and each server-sent event of a streamed one until it ends,
+  each up to 64 MiB. A larger JSON answer fails with a `502`; a larger event
+  ends the stream. No other response is held back.
+- When more than one binding scopes the same endpoint, a request, and a list
+  entry, must be allowed by each of them. Bindings for different endpoints on
+  one host may set the same header.
+- A placeholder for an MCP binding sent to any other path is refused (`403`),
+  and a `set_header` binding sets its header only at its endpoint. An MCP
+  binding cannot set `injection_location.body`: MCP requests carry no form
+  body.
+
+What a scope does not cover:
+
+- The scope narrows what the host-held credential can do. A guest that holds
+  a credential of its own for the same server, such as a session it was handed
+  or a token it obtained itself, can still reach the server where smolvm does
+  not look: on another port, under another name for the server, or at another
+  path the server routes to the same handler.
+- A server on the deprecated HTTP+SSE transport (protocol revision 2024-11-05)
+  takes requests at a second URL it announces on its stream. Requests to that
+  URL are not checked, so a scope does not restrict such a server. Set `path`
+  to a Streamable HTTP endpoint.
+- A refusal is an HTTP `403` with a one-line reason, not a JSON-RPC error; a
+  client reports it as a failed request.
 
 ## Where the value comes from
 
@@ -178,8 +258,8 @@ machine whose values otherwise come from this host
 (`PUT /api/v1/machines/{name}/credential-bindings`, `set_credential_bindings`):
 it takes only supplied values, at once and at every later start, and never this
 host's environment or `[secrets]`. A binding left exactly as it was keeps its
-source. Changing a binding's variable, hosts or header drops the value already
-held for it, so a value never follows a binding to a new destination, and a
+source. Changing a binding in any other way, its variable, hosts, header or
+MCP scope included, drops the value already held for it, so a value never follows a binding to a new destination, and a
 variable that backed a binding defined from this host, and names one of the
 machine's `[secrets]` references, is never handed to the workload as plaintext
 after such a change. Values the API server or embedder supplied itself are
@@ -327,7 +407,11 @@ Refused with a `403` and a one-line reason in the body:
   `Transfer-Encoding`, `Connection`, `Cookie`, …);
 - more than one placeholder in a request;
 - a placeholder the machine did not mint, or one whose binding does not allow
-  this host or method (`405`).
+  this host or method (`405`);
+- a placeholder for an MCP binding sent to a path other than its endpoint;
+- a request to a scoped MCP endpoint that the scope does not allow, that uses
+  a method smolvm does not know, or whose body is not JSON-RPC smolvm can check
+  (see [Scoping an MCP endpoint](#scoping-an-mcp-endpoint)).
 
 Under `:body`, the binding's placeholder sent to its host in a body that is not
 `application/x-www-form-urlencoded`, with no placeholder in a header, is
@@ -390,6 +474,12 @@ credential CA asset. Those versions restore only the machine CA from any
 checkpoint, so hosts bound while it ran fail TLS until the restored machine
 restarts.
 
+A checkpoint carries each binding's MCP scope, and a restore keeps it as
+captured; re-authorizing a binding with a different scope is refused. smolvm 1.40.12 and earlier refuse a binding with an `mcp`
+field: they cannot restore such a checkpoint, and one machine record holding a
+scope makes their machine database unreadable. Remove the scope, or the
+machine, before going back to such a version.
+
 ## Backends and limits
 
 - A credential policy selects the `virtio-net` backend by default (like
@@ -407,7 +497,8 @@ restarts.
   upstream may be HTTP/2. WebSocket upgrades and `CONNECT` are refused on
   credential hosts.
 - Request bodies are buffered up to 8 MiB on credential hosts; responses are
-  not buffered.
+  not buffered, except the answer to a list request on a scoped MCP endpoint
+  (see [Scoping an MCP endpoint](#scoping-an-mcp-endpoint)).
 - An upstream can still return a credential in its response body. This is
   substitution, not data-loss prevention.
 

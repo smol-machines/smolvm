@@ -628,8 +628,11 @@ pub struct ResolvedSpec {
 
 /// Check that `requested` names every binding `captured` holds, each exactly
 /// as captured: same environment variable, hosts, header and injection
-/// location. Methods stay as captured; a flag cannot name them. Anything else
-/// would let the restore read or send a value the checkpoint never bound.
+/// location, and the same MCP scope when one is named. Methods stay as
+/// captured, and so does a scope left unnamed; a flag cannot name either, and
+/// both only narrow where a value goes. Anything else would let the restore
+/// read or send a value the checkpoint never bound, or drop a scope the owner
+/// declared.
 fn reauthorize_captured_credentials(
     captured: Option<&CredentialPolicy>,
     requested: &CredentialPolicy,
@@ -667,6 +670,7 @@ fn reauthorize_captured_credentials(
             || have.set_header.as_deref().map(str::to_ascii_lowercase)
                 != want.set_header.as_deref().map(str::to_ascii_lowercase)
             || have.injection_location != want.injection_location
+            || want.mcp.is_some() && want.mcp != have.mcp
         {
             return Err(refuse(format!(
                 "binding '{}' was captured as {}, which this flag does not match",
