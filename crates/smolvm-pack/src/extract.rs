@@ -1100,6 +1100,7 @@ fn safe_unpack_with_policy<R: Read>(
         owner_xattr,
         true,
         false,
+        false,
         &[],
         &[],
     )
@@ -1153,7 +1154,8 @@ fn is_checkpoint_state_dir(entry_path: &Path) -> bool {
 }
 
 /// [`safe_unpack_with_policy`], leaving out the archive paths in `skip` and
-/// everything under them.
+/// everything under them. `agent_rootfs` says the whole archive is an agent
+/// rootfs, whose directories keep their sticky bit.
 #[allow(clippy::too_many_arguments)]
 fn safe_unpack_skipping<R: Read>(
     archive: &mut tar::Archive<R>,
@@ -1163,6 +1165,7 @@ fn safe_unpack_skipping<R: Read>(
     owner_xattr: bool,
     translate_whiteouts: bool,
     guest_tree: bool,
+    agent_rootfs: bool,
     skip: &[PathBuf],
     required: &[PathBuf],
 ) -> std::io::Result<UnpackReport> {
@@ -1577,7 +1580,9 @@ fn safe_unpack_skipping<R: Read>(
             let archived = entry.header().mode().unwrap_or(0o755);
             let mode = if host_disk {
                 0o700
-            } else if checkpoint && in_root_dir(&entry_path, CARRIED_AGENT_ROOTFS_DIR) {
+            } else if agent_rootfs
+                || (checkpoint && in_root_dir(&entry_path, CARRIED_AGENT_ROOTFS_DIR))
+            {
                 // A restore boots the carried rootfs only if it has the digest
                 // the checkpoint recorded, which counts the sticky bit of `/tmp`.
                 // A sticky directory grants nothing, so that bit is kept here.
@@ -4657,6 +4662,7 @@ pub fn extract_checkpoint_sidecar(
         false,
         true,
         false,
+        false,
         &skip,
         required,
     )?;
@@ -4728,6 +4734,7 @@ fn extract_checkpoint_sidecar_checked(
             true,
             false,
             true,
+            false,
             false,
             &skip,
             required,
@@ -5464,6 +5471,7 @@ fn materialize_tar_dir(
             owner_xattr,
             translate_whiteouts,
             true,
+            final_dir.ends_with(CARRIED_AGENT_ROOTFS_DIR),
             &[],
             &[],
         )
@@ -7812,6 +7820,7 @@ mod tests {
             owner_xattr,
             true,
             true,
+            false,
             &[],
             &[],
         )
@@ -7897,6 +7906,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             &[],
             &[],
         )
@@ -7958,6 +7968,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
                 &[],
                 &[],
             )
@@ -8015,6 +8026,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             &[],
             &[],
         )
@@ -8029,9 +8041,23 @@ mod tests {
         };
         assert_eq!(mode("shared"), 0o1777);
         fs::remove_dir(carried.join("shared")).unwrap();
+        let captured = crate::assets::agent_rootfs_digest(&source).unwrap();
         assert_eq!(
             crate::assets::agent_rootfs_digest(&carried).unwrap(),
-            crate::assets::agent_rootfs_digest(&source).unwrap()
+            captured
+        );
+
+        // The same tree carried as `agent-rootfs.tar`, unpacked on extraction.
+        let cache = temp_dir.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        let mut builder =
+            tar::Builder::new(fs::File::create(cache.join("agent-rootfs.tar")).unwrap());
+        builder.append_dir_all(".", &source).unwrap();
+        builder.finish().unwrap();
+        post_process_extraction(&cache, &[], true, false, false).unwrap();
+        assert_eq!(
+            crate::assets::agent_rootfs_digest(&cache.join("agent-rootfs")).unwrap(),
+            captured
         );
     }
 
