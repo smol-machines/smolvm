@@ -116,13 +116,7 @@ pub(crate) fn remove_owned_data_and_record(
     // Volumes the machine's first start made go with it; their record is in
     // the directory removed next.
     #[cfg(unix)]
-    {
-        // A machine that was created and never stopped still holds its devices.
-        crate::mighty_volume::release_after_stop(runtime);
-        // A branch's volumes were cloned for it and go with it.
-        crate::mighty_volume::delete_owned(runtime);
-        crate::mighty_volume::forget(runtime);
-    }
+    crate::mighty_volume::discard(runtime);
     remove_data_dir(name, runtime)?;
     crate::credentials::remove_bindings_lock(runtime);
     crate::portable_checkpoint::remove_paused_layers(runtime)?;

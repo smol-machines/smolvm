@@ -678,8 +678,7 @@ pub(crate) fn fork_vm_adjusted(
     adjust(&mut prep.clone_record);
     let record = prep.clone_record.clone();
     if let Err(error) = db.update_vm(clone, |r| *r = record) {
-        let _ = db.remove_vm(clone);
-        let _ = std::fs::remove_dir_all(crate::agent::vm_data_dir(clone));
+        crate::agent::fork::discard_clone(db, clone);
         return Err(error);
     }
     boot_prepared_fork(db, clone, prep, false, None, None, None, false)
@@ -751,8 +750,7 @@ fn boot_prepared_fork(
         Err((first, retry)) => {
             // prepare_fork already registered the clone; fail closed only after
             // both complete boot transactions fail.
-            let _ = db.remove_vm(clone);
-            let _ = std::fs::remove_dir_all(crate::agent::vm_data_dir(clone));
+            crate::agent::fork::discard_clone(db, clone);
             Err(Error::agent(
                 "fork clone boot",
                 format!("clone '{clone}' first attempt failed: {first}; retry failed: {retry}"),
@@ -943,8 +941,7 @@ pub fn fork_vm_batch(
             }
         }
         for (name, _) in clones {
-            let _ = db.remove_vm(name);
-            let _ = std::fs::remove_dir_all(crate::agent::vm_data_dir(name));
+            crate::agent::fork::discard_clone(db, name);
         }
         return Err(error);
     }

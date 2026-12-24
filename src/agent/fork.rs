@@ -4371,6 +4371,19 @@ fn prepare_clone_from_snapshot(
     result
 }
 
+/// Undo a prepared branch that never came up: its volumes, its record and its
+/// directory. Its VM must already be stopped. The volumes were cloned for it
+/// and may be attached, and what names them is kept outside its directory, so
+/// removing only the record and directory leaves them attached for good and
+/// their names taken from the next branch called the same.
+pub fn discard_clone(db: &SmolvmDb, clone: &str) {
+    let dir = vm_data_dir(clone);
+    #[cfg(unix)]
+    crate::mighty_volume::discard(&dir);
+    let _ = db.remove_vm(clone);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Give the clone its own disks. The source's block workers were quiesced and
 /// flushed at the checkpoint boundary, so the generation is a consistent
 /// backing even when the source has resumed. On Linux and Windows each

@@ -2211,6 +2211,15 @@ pub fn delete_owned(vm_dir: &Path) {
     }
 }
 
+/// Let go of everything a stopped machine that is going away has of its
+/// volumes: the devices it still holds, the volumes cloned for it, and the
+/// record of both. A volume it was only given stays in the store.
+pub fn discard(vm_dir: &Path) {
+    release_after_stop(vm_dir);
+    delete_owned(vm_dir);
+    forget(vm_dir);
+}
+
 /// The machine is gone: forget which volumes its disks were on.
 pub fn forget(vm_dir: &Path) {
     let dir = records_dir(vm_dir);
@@ -2941,6 +2950,41 @@ mod tests {
         let mut end = std::os::unix::net::UnixStream::connect(dir.join("ctl.sock")).unwrap();
         writeln!(end, "done").unwrap();
         daemon.join().unwrap()
+    }
+
+    /// A branch whose boot failed left its clone attached, and the next branch
+    /// of that name was refused because the clone already existed.
+    #[test]
+    fn a_discarded_branch_leaves_no_volume_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let volume = StorageVolume::new("org.db", Some(root.path()), None).unwrap();
+        record_mounts(&source, &mounted(&volume)).unwrap();
+        hold(&source, "org.db").unwrap();
+        std::fs::write(branch_snapshot_file(&source), "base").unwrap();
+        let branch = root.path().join("vms/kid");
+        clone_for_branch(&source, &branch, "kid").unwrap();
+        hold(&branch, "org.db.kid").unwrap();
+        let clone = recorded_mounts(&branch).unwrap()[0].volume.clone();
+        clone.attach().unwrap();
+
+        discard(&branch);
+        discard(&branch); // a rollback may run after a deletion already did
+
+        assert!(!records_dir(&branch).exists());
+        assert!(!holds(&branch, "org.db.kid"));
+        assert!(holds(&source, "org.db"));
+        assert_eq!(
+            asked_of(daemon, root.path()),
+            [
+                "clone org.db@base",
+                "attach org.db.kid",
+                "detach org.db.kid",
+                "delete org.db.kid",
+            ],
+            "the source's own volume is only cloned"
+        );
     }
 
     #[test]
