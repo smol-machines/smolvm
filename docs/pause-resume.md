@@ -24,6 +24,12 @@ compatibility restrictions apply. Delete dependent live branches before pausing
 their source. Ordinary start and stop refuse a paused machine rather than discard
 its saved execution; use resume or explicitly delete it.
 
+A credential read from an environment variable is read from the environment
+`machine resume` runs in, not the one `machine start` had. If the variable is not
+set there, resume warns and requests that use the credential fail with a `502`.
+Set it and run `smolvm machine credentials refresh --name worker`. See
+[credential substitution](credential-substitution.md#where-the-value-comes-from).
+
 The node API exposes `POST /api/v1/machines/{name}/pause` and `/resume`.
 
 A machine that requires an external egress interceptor needs its host binding

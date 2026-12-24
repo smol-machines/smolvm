@@ -142,7 +142,10 @@ The host resolves each binding on every request, in the process `machine start`
 launched. A file reference is therefore read fresh each time, so rotating the
 file needs no restart. An environment variable is read from the environment
 `machine start` ran with, so changing it later, including on a `machine exec`,
-has no effect until a restart.
+has no effect until a restart. `machine resume` starts that process again, so
+after a pause the variable is read from the environment `machine resume` ran
+with. Both commands warn when it is not set. `machine credentials refresh` hands
+a running machine the values in the current shell without a restart.
 
 1. A `[secrets]` reference (or `--secret-env` / `--secret-file`) under the
    **same variable name** as the binding's `environment_variable`. That

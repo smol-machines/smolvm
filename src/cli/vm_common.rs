@@ -2080,6 +2080,9 @@ fn start_vm_named_locked(
         "Starting machine '{}'{}{}{}...",
         name, mount_info, port_info, auto_info
     );
+    if !from_snapshot {
+        super::machine_credentials::warn_unset(name, &record);
+    }
 
     // Resolve SSH agent socket path if enabled
     let ssh_agent_socket = if record.ssh_agent {
