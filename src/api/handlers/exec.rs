@@ -1096,7 +1096,12 @@ pub async fn stream_logs(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     let log_path = match query.source.as_deref() {
-        None | Some("console") => console_log_path(&state, &id)?,
+        None | Some("console") => {
+            // Locks the machine's entry, which can be held for a whole boot,
+            // and may read the database: both off the reactor.
+            let (state, id) = (state.clone(), id.clone());
+            tokio::task::spawn_blocking(move || console_log_path(&state, &id)).await??
+        }
         Some("workload") => workload_log_path(&state, &id).await?,
         Some(other) => {
             return Err(ApiError::BadRequest(format!(

@@ -166,7 +166,9 @@ embedded runtime (`create_machine_with_credentials`) take them only from
 environment. Supplied values are held in the supplying process's memory,
 never written anywhere, and apply from the machine's next start; a running
 machine also gets them at once, so its next request to a bound host carries the
-new value without a restart. A value naming no binding of the machine is
+new value without a restart. They are held for that machine alone: once it is
+deleted, by whichever process, a machine created or restored under its name
+gets none of them. A value naming no binding of the machine is
 refused, and a running machine that cannot take values live (one started before
 live values were supported) fails the call while keeping them for its next start.
 

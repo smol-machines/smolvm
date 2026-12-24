@@ -786,8 +786,9 @@ fn is_foreign_web_request(allowed: &[HeaderValue], headers: &axum::http::HeaderM
 }
 
 /// Whether a `Host` value names this machine without DNS: `localhost` or an IP
-/// address. A page can re-point any other name at 127.0.0.1 (DNS rebinding).
-fn is_local_host_name(host: &str) -> bool {
+/// address. A page can re-point any other name at one of this host's addresses
+/// (DNS rebinding).
+pub(crate) fn is_local_host_name(host: &str) -> bool {
     let name = host_name(host);
     name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok()
 }

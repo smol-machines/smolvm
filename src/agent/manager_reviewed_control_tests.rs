@@ -804,3 +804,73 @@ fn live_changes_reach_a_machine_whose_socket_path_is_long() {
         },
     );
 }
+
+/// What answers on a live-change socket may be the machine's own user: a
+/// reply without end is refused at the byte limit instead of being held in
+/// memory, and one trickled inside every read timeout still ends at the one
+/// deadline.
+#[test]
+fn a_live_reply_is_capped_and_ends_at_one_deadline() {
+    use std::io::{Read, Write};
+    let (stream, mut peer) = crate::platform::uds::UdsStream::pair().unwrap();
+    let flood = std::thread::spawn(move || {
+        let mut request = String::new();
+        peer.read_to_string(&mut request).unwrap();
+        while peer.write_all(&[b'a'; 4096]).is_ok() {}
+        request
+    });
+    let started = Instant::now();
+    let refusal = exchange_live_request(stream, "18080:80\n", Duration::from_secs(5)).unwrap_err();
+    assert_eq!(refusal, "reply exceeds byte limit");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(flood.join().unwrap(), "18080:80\n");
+
+    let (stream, mut peer) = crate::platform::uds::UdsStream::pair().unwrap();
+    let trickle = std::thread::spawn(move || {
+        while peer.write_all(b"a").is_ok() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let started = Instant::now();
+    let refusal =
+        exchange_live_request(stream, "18080:80\n", Duration::from_millis(300)).unwrap_err();
+    assert!(refusal.starts_with("no reply within"), "{refusal}");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(2),
+        "the trickled reply was read for {elapsed:?}"
+    );
+    trickle.join().unwrap();
+}
+
+/// A request longer than the socket buffer does not wait on a peer that never
+/// reads it, and reaches whole a peer that does.
+#[test]
+fn a_live_request_never_read_ends_at_the_deadline() {
+    use std::io::{Read, Write};
+    let request = "cidr 192.0.2.0/24\n".repeat(64 * 1024);
+    let (stream, peer) = crate::platform::uds::UdsStream::pair().unwrap();
+    let started = Instant::now();
+    let refusal = exchange_live_request(stream, &request, Duration::from_millis(300)).unwrap_err();
+    assert!(refusal.starts_with("no reply within"), "{refusal}");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the unread request was held for {elapsed:?}"
+    );
+    drop(peer);
+
+    let (stream, mut peer) = crate::platform::uds::UdsStream::pair().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut received = String::new();
+        peer.read_to_string(&mut received).unwrap();
+        peer.write_all(b"ok\n").unwrap();
+        received
+    });
+    let reply = exchange_live_request(stream, &request, Duration::from_secs(5)).unwrap();
+    assert_eq!(reply, "ok\n");
+    assert!(
+        server.join().unwrap() == request,
+        "the request arrived whole"
+    );
+}

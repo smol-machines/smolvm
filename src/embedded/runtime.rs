@@ -1584,7 +1584,7 @@ impl EmbeddedRuntime {
             let running =
                 crate::agent::state_probe::resolve_state(name, &record) == RecordState::Running;
             let live = running.then(|| values.clone());
-            crate::credentials::supply_values(name, values);
+            crate::credentials::supply_values(name, &record, values);
             match live {
                 Some(values) => crate::agent::apply_live_credential_values(name, &values),
                 None => Ok(()),
@@ -1645,7 +1645,8 @@ impl EmbeddedRuntime {
                 .collect();
             // values this embedder supplied stay with their binding even when it changes their binding's hosts: they
             // are its own, unlike a value the operator handed the running machine, which the change dropped
-            let held = crate::credentials::retain_and_supply_values(name, &keep, values);
+            let held =
+                crate::credentials::retain_and_supply_values(name, &set.record, &keep, values);
             // a deferred binding is not the running machine's yet
             let live_values: std::collections::BTreeMap<_, _> = held
                 .into_iter()
@@ -2707,8 +2708,10 @@ mod tests {
             .map(|b| b.name)
             .collect();
         assert_eq!(names, ["github", "notion"]);
+        let record = control::get_record(&runtime.db, "rebind").unwrap();
         let held = crate::credentials::retain_and_supply_values(
             "rebind",
+            &record,
             &["github", "notion"],
             Default::default(),
         );
@@ -2725,6 +2728,7 @@ mod tests {
             .unwrap();
         let held = crate::credentials::retain_and_supply_values(
             "rebind",
+            &record,
             &["github", "notion"],
             Default::default(),
         );

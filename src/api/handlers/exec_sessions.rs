@@ -392,9 +392,9 @@ enum Plan {
     Image(Box<crate::agent::RunConfig>),
 }
 
-/// Run a session's command in a task of its own, on the agent connection
-/// `connect` opens. The receiver answers once the command runs, or with the
-/// error that kept it from starting; the session records how it ended.
+/// Run a session's command in a task and on a thread of its own, on the agent
+/// connection `connect` opens. The receiver answers once the command runs, or
+/// with the error that kept it from starting; the session records how it ended.
 fn spawn_runner<C>(
     session: Arc<ExecSession>,
     connect: C,
@@ -410,7 +410,7 @@ where
     let run_session = session.clone();
     let start = std::time::Instant::now();
     tokio::spawn(async move {
-        let result = tokio::task::spawn_blocking(move || -> crate::Result<i32> {
+        let result = on_session_thread(move || -> crate::Result<i32> {
             let mut client = connect()?;
             let on_started = {
                 let session = run_session.clone();
@@ -468,9 +468,9 @@ where
                     error: Some(format!("{e}")),
                 }
             }
-            Err(join) => Exit {
+            Err(thread) => Exit {
                 code: None,
-                error: Some(format!("exec session task failed: {join}")),
+                error: Some(format!("exec session task failed: {thread}")),
             },
         };
         if let Some(tx) = started_tx.lock().take() {
@@ -483,6 +483,31 @@ where
         session.finish(exit);
     });
     started_rx
+}
+
+/// Run `work` on a thread of its own and wait for what it returns.
+///
+/// A session's command runs for as long as the guest says it does, and a
+/// machine may hold as many sessions as the runtime's blocking pool has
+/// threads. On that pool they would leave none for the short blocking work of
+/// every other request (record lookups, starts, stops, `/readyz`), on every
+/// machine, until they ended.
+async fn on_session_thread<F, T>(work: F) -> Result<T, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("smolvm-exec-session".into())
+        .spawn(move || {
+            let _ = done_tx.send(work());
+        })
+        .map_err(|e| format!("spawn session thread: {e}"))?;
+    // The sender dropped without an answer: `work` panicked.
+    done_rx
+        .await
+        .map_err(|_| "session thread panicked".to_string())
 }
 
 /// Read an exec session's output.
@@ -1013,6 +1038,38 @@ mod tests {
         tokio::task::spawn_blocking(move || guest.finish())
             .await
             .unwrap();
+    }
+
+    /// Sessions outlast the requests that start them, for as long as the guest
+    /// likes: as many of them as the blocking pool has threads must leave the
+    /// pool to the blocking work of other requests.
+    #[test]
+    fn running_sessions_leave_the_blocking_pool_free() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .max_blocking_threads(2)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let reg = ExecSessions::with_limits(Limits::default());
+            let mut running = Vec::new();
+            for id in ["exec-pool001", "exec-pool002"] {
+                running.push(start(&reg, id, &["sleep", "30"], false, None).await);
+            }
+            // What `/readyz` asks of the pool.
+            let probe = tokio::task::spawn_blocking(|| ());
+            tokio::time::timeout(Duration::from_secs(5), probe)
+                .await
+                .expect("running sessions hold every blocking thread")
+                .unwrap();
+            for (session, guest) in running {
+                assert_eq!(session.state(), SessionState::Running);
+                session.kill("deleted").await;
+                tokio::task::spawn_blocking(move || guest.finish())
+                    .await
+                    .unwrap();
+            }
+        });
     }
 
     /// A WebSocket attach dropped mid-session and resumed from the client's

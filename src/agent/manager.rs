@@ -1225,23 +1225,72 @@ pub(crate) fn allocate_live_port(name: &str, guest: u16) -> Result<u16> {
     Ok(mapping.0)
 }
 
+/// The longest reply read from a live-change socket: `ok`, `ok <host>:<guest>`
+/// or one `error: <reason>` line.
+const MAX_LIVE_REPLY: usize = 64 * 1024;
+/// How long a live-change socket has to take a request and answer it.
+const LIVE_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn send_live_request(
     name: &str,
     socket: &str,
     rendered: &str,
 ) -> std::result::Result<String, String> {
-    use std::io::{Read, Write};
-    let mut stream = connect_machine_socket(name, socket, Duration::from_secs(2))?;
+    let stream = connect_machine_socket(name, socket, Duration::from_secs(2))?;
+    exchange_live_request(stream, rendered, LIVE_CHANGE_TIMEOUT)
+}
+
+/// Send `rendered` on `stream` and return what its peer answers before it
+/// closes. The peer is the machine's boot process, which under per-VM uid
+/// isolation may be the machine's own user: its reply is the machine's input,
+/// like the rest of its directory. It may answer without end, a byte at a
+/// time, or never read what it is sent, so the reply is capped at
+/// [`MAX_LIVE_REPLY`] and the exchange has one deadline `timeout` ahead: no
+/// read or write starts past it, and none waits longer than `timeout`.
+fn exchange_live_request(
+    mut stream: crate::platform::uds::UdsStream,
+    rendered: &str,
+    timeout: Duration,
+) -> std::result::Result<String, String> {
+    use std::io::{ErrorKind, Read, Write};
+    // A piece at a time: the write timeout starts again for each buffer the
+    // kernel fills, so one write of a long request could wait it out many times.
+    const PIECE: usize = 16 * 1024;
+    let deadline = Instant::now() + timeout;
+    let timed_out = || format!("no reply within {} s", timeout.as_secs());
+    let failed = |e: std::io::Error| match e.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => timed_out(),
+        _ => e.to_string(),
+    };
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .and_then(|()| stream.write_all(rendered.as_bytes()))
-        .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(|e| e.to_string())?;
-    let mut reply = String::new();
+    for piece in rendered.as_bytes().chunks(PIECE) {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        stream.write_all(piece).map_err(failed)?;
+    }
     stream
-        .read_to_string(&mut reply)
+        .shutdown(std::net::Shutdown::Write)
         .map_err(|e| e.to_string())?;
-    Ok(reply)
+    let mut reply = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return String::from_utf8(reply).map_err(|_| "reply is not UTF-8".into()),
+            Ok(read) if read > MAX_LIVE_REPLY - reply.len() => {
+                return Err("reply exceeds byte limit".into())
+            }
+            Ok(read) => reply.extend_from_slice(&buffer[..read]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(failed(e)),
+        }
+    }
 }
 
 /// Connect to socket `socket` in machine `name`'s directory, refusing what is
@@ -4957,12 +5006,18 @@ impl AgentManager {
         }
 
         // Supplied credential values ride in the boot process's own
-        // environment, never in the boot config written below.
-        let credential_env = features
-            .credentials
-            .as_mut()
-            .map(|launch| launch.child_env())
-            .unwrap_or_default();
+        // environment, never in the boot config written below. A branch may
+        // use its golden's, which are those held for the golden as it is now.
+        let credential_env = match features.credentials.as_mut() {
+            Some(launch) => {
+                let golden = match launch.golden() {
+                    Some(golden) => crate::db::SmolvmDb::open()?.get_vm(golden)?,
+                    None => None,
+                };
+                launch.child_env(golden.as_ref())
+            }
+            None => Vec::new(),
+        };
         // On a pod network no interceptor signs for the guest, so its trust needs nothing.
         let credential_trust = features
             .credentials
@@ -7820,7 +7875,7 @@ mod tests {
 
         // Bindings whose values are only ever supplied name no host variable.
         launch.supplied_only = true;
-        launch.child_env();
+        launch.child_env(None);
         assert_eq!(names(Some(&launch)), settings);
     }
 

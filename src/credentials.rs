@@ -9,6 +9,7 @@
 
 use crate::config::VmRecord;
 use crate::data::storage::HostMount;
+use crate::db::launch_admission::RecordIdentity;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use smolvm_credentials::{
@@ -1440,6 +1441,11 @@ pub struct CredentialLaunch {
     /// bytes in the boot config, filled by the manager from the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_roots_pem: Option<String>,
+    /// The record this launch was described from ([`Self::for_record`]), which
+    /// is the machine supplied values must have been handed over for. Host-only
+    /// like [`VmRecord::database_identity`]: never in the boot config.
+    #[serde(skip)]
+    record: Option<RecordIdentity>,
 }
 
 impl CredentialLaunch {
@@ -1461,6 +1467,7 @@ impl CredentialLaunch {
             .sources
             .retain(|binding, _| record.credential_host_sourced(binding));
         launch.withheld_variables = record.credential_withheld_variables.clone();
+        launch.record = record.database_identity.clone();
         Some(launch)
     }
 
@@ -1503,7 +1510,14 @@ impl CredentialLaunch {
             supplied_only: false,
             withheld_variables: BTreeSet::new(),
             upstream_roots_pem: None,
+            record: None,
         })
+    }
+
+    /// The golden whose CA, and whose supplied values, a branch's launch
+    /// shares; `None` for a machine that is not a branch.
+    pub fn golden(&self) -> Option<&str> {
+        (self.ca_owner != self.machine).then_some(self.ca_owner.as_str())
     }
 
     /// Create the lineage's CA on first use. Called by the launcher before the
@@ -1599,40 +1613,69 @@ impl CredentialLaunch {
 /// them supplies them again before the next boot.
 type SuppliedValues = BTreeMap<String, zeroize::Zeroizing<String>>;
 
-static SUPPLIED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, SuppliedValues>>> =
+/// The values held under a machine's name, with the record they were supplied
+/// for. A name outlives its machine: another process (the CLI) can delete the
+/// machine and create or restore another under its name without this one
+/// hearing of it, and that machine, whose bindings may name any host, was
+/// supplied nothing.
+struct Supplied {
+    record: Option<RecordIdentity>,
+    values: SuppliedValues,
+}
+
+impl Supplied {
+    /// The values, when they were supplied for `record`. Without an identity
+    /// on both sides nothing says they were, and they are withheld.
+    fn values_for(&self, record: Option<&RecordIdentity>) -> Option<&SuppliedValues> {
+        (self.record.is_some() && self.record.as_ref() == record).then_some(&self.values)
+    }
+}
+
+static SUPPLIED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Supplied>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Hold `values` (binding name → value) for `machine`'s next boots, replacing
-/// any held before.
-pub fn supply_values(machine: &str, values: SuppliedValues) {
+/// any held before. `record` is the machine's record as the caller read it:
+/// the values are for that machine, never for a later one of its name.
+pub fn supply_values(machine: &str, record: &VmRecord, values: SuppliedValues) {
     let mut held = SUPPLIED.lock().unwrap_or_else(|e| e.into_inner());
     if values.is_empty() {
         held.remove(machine);
     } else {
-        held.insert(machine.to_string(), values);
+        let record = record.database_identity.clone();
+        held.insert(machine.to_string(), Supplied { record, values });
     }
 }
 
 /// Keep the values held for `machine` whose binding is in `keep`, then hold
-/// `values` over them; returns what is now held.
+/// `values` over them; returns what is now held. Values held for an earlier
+/// machine of the name, not for `record`, are dropped rather than kept.
 pub fn retain_and_supply_values(
     machine: &str,
+    record: &VmRecord,
     keep: &[&str],
     values: SuppliedValues,
 ) -> SuppliedValues {
     let mut held = SUPPLIED.lock().unwrap_or_else(|e| e.into_inner());
-    let mut merged = held.remove(machine).unwrap_or_default();
+    let record = record.database_identity.clone();
+    let mut merged = held
+        .remove(machine)
+        .filter(|held| held.values_for(record.as_ref()).is_some())
+        .map(|held| held.values)
+        .unwrap_or_default();
     merged.retain(|binding, _| keep.contains(&binding.as_str()));
     merged.extend(values);
     if !merged.is_empty() {
-        held.insert(machine.to_string(), merged.clone());
+        let values = merged.clone();
+        held.insert(machine.to_string(), Supplied { record, values });
     }
     merged
 }
 
 /// Drop whatever was supplied for `machine`.
 pub fn forget_values(machine: &str) {
-    supply_values(machine, BTreeMap::new());
+    let mut held = SUPPLIED.lock().unwrap_or_else(|e| e.into_inner());
+    held.remove(machine);
 }
 
 /// Name of the variable carrying a supplied value into the boot process.
@@ -1647,12 +1690,27 @@ impl CredentialLaunch {
     /// boot process, so it never lands in the boot config on disk. A binding
     /// with no host source and no value is pointed at a variable that is
     /// removed, so it resolves to nothing rather than to a host variable.
-    pub fn child_env(&mut self) -> Vec<(String, Option<zeroize::Zeroizing<String>>)> {
+    ///
+    /// Only values supplied for the record this launch was described from
+    /// count: those held under its name for a machine since deleted are not
+    /// this machine's. The same goes for a branch's golden, so `golden` is
+    /// that machine's record ([`Self::golden`]) as it is now.
+    pub fn child_env(
+        &mut self,
+        golden: Option<&VmRecord>,
+    ) -> Vec<(String, Option<zeroize::Zeroizing<String>>)> {
         let held = SUPPLIED.lock().unwrap_or_else(|e| e.into_inner());
         // A branch uses its golden's values unless some were supplied for the
         // branch itself: it restores guest state that already relies on them,
         // and its own name is new to whoever supplied the golden's.
-        let supplied = held.get(&self.machine).or_else(|| held.get(&self.ca_owner));
+        let supplied = held
+            .get(&self.machine)
+            .and_then(|held| held.values_for(self.record.as_ref()))
+            .or_else(|| {
+                let golden = self.golden().and(golden)?;
+                held.get(&self.ca_owner)?
+                    .values_for(golden.database_identity.as_ref())
+            });
         let mut env = Vec::new();
         for (index, binding) in self.policy.credentials.iter().enumerate() {
             let value = supplied
@@ -2863,7 +2921,8 @@ mod tests {
         assert_eq!(resolver.resolve(&request).unwrap().as_str(), "second");
     }
 
-    fn launch(machine: &str, supplied_only: bool) -> CredentialLaunch {
+    /// The launch of `record`, a machine with bindings `a` and `b`.
+    fn launch(record: &VmRecord, supplied_only: bool) -> CredentialLaunch {
         let policy = CredentialPolicy {
             credentials: vec![
                 parse_credential_flag("a=A_KEY@api.a.com").unwrap(),
@@ -2871,7 +2930,7 @@ mod tests {
             ],
         };
         let mut launch = CredentialLaunch::from_parts(
-            machine,
+            &record.name,
             &policy,
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -2879,22 +2938,33 @@ mod tests {
         )
         .unwrap();
         launch.supplied_only = supplied_only;
+        launch.record = record.database_identity.clone();
         launch
+    }
+
+    /// A machine's record as a database holds it: values are supplied for, and
+    /// a launch described from, a record that was read.
+    fn stored(name: &str) -> (tempfile::TempDir, crate::db::SmolvmDb, VmRecord) {
+        let (dir, db) = bindings_db(name, |_| {});
+        let record = db.get_vm(name).unwrap().unwrap();
+        (dir, db, record)
+    }
+
+    fn value(binding: &str, value: &str) -> SuppliedValues {
+        [(
+            binding.to_string(),
+            zeroize::Zeroizing::new(value.to_string()),
+        )]
+        .into()
     }
 
     #[test]
     fn supplied_values_reach_only_the_boot_process() {
         let machine = "cred-test-supplied";
-        supply_values(
-            machine,
-            [(
-                "a".to_string(),
-                zeroize::Zeroizing::new("value-a".to_string()),
-            )]
-            .into(),
-        );
-        let mut l = launch(machine, false);
-        let env = l.child_env();
+        let (_dir, _db, record) = stored(machine);
+        supply_values(machine, &record, value("a", "value-a"));
+        let mut l = launch(&record, false);
+        let env = l.child_env(None);
         // The supplied binding moves to a private variable carrying its value.
         assert_eq!(env.len(), 1);
         assert_eq!(env[0].0, "SMOLVM_CREDENTIAL_0");
@@ -2908,21 +2978,48 @@ mod tests {
         // The launch, as written to the boot config, names but never holds it.
         assert!(!serde_json::to_string(&l).unwrap().contains("value-a"));
         forget_values(machine);
-        assert!(launch(machine, false).child_env().is_empty());
+        assert!(launch(&record, false).child_env(None).is_empty());
+    }
+
+    /// This process holds values by machine name and hears of a delete only
+    /// when it made it. A machine the CLI deleted, and another created or
+    /// restored under its name (with bindings of its artifact's choosing), must
+    /// leave the successor with nothing: the values were never supplied for it.
+    #[test]
+    fn supplied_values_never_reach_a_later_machine_of_the_name() {
+        let machine = "cred-test-successor";
+        let (_dir, db, record) = stored(machine);
+        supply_values(machine, &record, value("a", "value-a"));
+
+        db.remove_vm(machine).unwrap();
+        db.insert_vm(machine, &record).unwrap();
+        let successor = db.get_vm(machine).unwrap().unwrap();
+        let env = launch(&successor, true).child_env(None);
+        assert_eq!(env.len(), 2);
+        assert!(env.iter().all(|(_, value)| value.is_none()), "{env:?}");
+        // nor are they kept for it by a binding change that keeps `a`
+        let kept = retain_and_supply_values(machine, &successor, &["a"], value("b", "value-b"));
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["b"]);
+        let env = launch(&successor, true).child_env(None);
+        assert!(env[0].1.is_none(), "{env:?}");
+        assert_eq!(env[1].1.as_deref().map(String::as_str), Some("value-b"));
+        // and a launch that names no record is handed none
+        let mut unidentified = launch(&successor, true);
+        unidentified.record = None;
+        assert!(unidentified
+            .child_env(None)
+            .iter()
+            .all(|(_, value)| value.is_none()));
+        forget_values(machine);
     }
 
     #[test]
     fn a_branch_uses_its_goldens_values_until_given_its_own() {
         let golden = "cred-test-golden";
         let clone = "cred-test-golden-branch";
-        supply_values(
-            golden,
-            [(
-                "a".to_string(),
-                zeroize::Zeroizing::new("golden-a".to_string()),
-            )]
-            .into(),
-        );
+        let (_dir, db, golden_record) = stored(golden);
+        let (_clone_dir, _clone_db, clone_record) = stored(clone);
+        supply_values(golden, &golden_record, value("a", "golden-a"));
         let policy = CredentialPolicy {
             credentials: vec![parse_credential_flag("a=A_KEY@api.a.com").unwrap()],
         };
@@ -2935,17 +3032,19 @@ mod tests {
         )
         .unwrap();
         l.supplied_only = true;
-        let env = l.child_env();
+        l.record = clone_record.database_identity.clone();
+        let env = l.child_env(Some(&golden_record));
         assert_eq!(env[0].1.as_deref().map(String::as_str), Some("golden-a"));
-        supply_values(
-            clone,
-            [(
-                "a".to_string(),
-                zeroize::Zeroizing::new("branch-a".to_string()),
-            )]
-            .into(),
-        );
-        let env = l.child_env();
+        // not those of an earlier machine of the golden's name
+        db.remove_vm(golden).unwrap();
+        db.insert_vm(golden, &golden_record).unwrap();
+        let successor = db.get_vm(golden).unwrap().unwrap();
+        let env = l.child_env(Some(&successor));
+        assert!(env[0].1.is_none(), "{env:?}");
+        let env = l.child_env(None);
+        assert!(env[0].1.is_none(), "{env:?}");
+        supply_values(clone, &clone_record, value("a", "branch-a"));
+        let env = l.child_env(Some(&golden_record));
         assert_eq!(env[0].1.as_deref().map(String::as_str), Some("branch-a"));
         forget_values(golden);
         forget_values(clone);
@@ -2954,9 +3053,10 @@ mod tests {
     #[test]
     fn api_bindings_never_fall_back_to_host_variables() {
         let machine = "cred-test-api";
+        let (_dir, _db, record) = stored(machine);
         forget_values(machine);
-        let mut l = launch(machine, true);
-        let env = l.child_env();
+        let mut l = launch(&record, true);
+        let env = l.child_env(None);
         // Nothing supplied: both bindings point at variables that are removed.
         assert_eq!(env.len(), 2);
         assert!(env
@@ -3421,7 +3521,7 @@ mod tests {
         .unwrap();
         assert_eq!(host_sources(&name, &api), vec!["gh"]);
         let mut launch = CredentialLaunch::for_record(&name, &api).unwrap();
-        let env = launch.child_env();
+        let env = launch.child_env(None);
         // nothing supplied: both point at a variable the boot process does not get
         assert_eq!(env.len(), 2);
         assert!(env.iter().all(|(_, value)| value.is_none()));
