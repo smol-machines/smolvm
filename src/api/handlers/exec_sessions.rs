@@ -25,8 +25,9 @@
 //!   (512 KiB) of bytes;
 //! - text `{"type":"eof","seq":N}` (close stdin), `{"type":"resize","cols","rows"}`,
 //!   `{"type":"ack","offset":N}` (the client holds every byte before N; the
-//!   command may run at most one output window past it), `{"type":"terminate"}`
-//!   (kill the command).
+//!   command may run at most one output window past it, or fewer bytes when
+//!   they come in many small pieces, so acknowledge output as it is taken),
+//!   `{"type":"terminate"}` (kill the command).
 //!
 //! A WebSocket that closes or drops without `terminate` only detaches: the
 //! command keeps running, and a new attach with `?after=` the client's offset

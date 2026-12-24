@@ -405,12 +405,23 @@ impl UdpSocketTable {
         to_relay: &SyncSender<UdpDatagram>,
     ) -> bool {
         let mut forwarded = false;
-        for (&destination, &handle) in &self.sockets {
+        for (&bound, &handle) in &self.sockets {
             let socket = sockets.get_mut::<UdpSocket>(handle);
             while socket.can_recv() {
                 let Ok((payload, metadata)) = socket.recv() else {
                     break;
                 };
+                // smoltcp also hands a bound socket the multicast and broadcast
+                // datagrams for its port, of either address family, so the
+                // destination is the datagram's own, not the socket's. It is
+                // relayed only there, and only if it was admitted (`ensure_socket`).
+                let destination = match metadata.local_address {
+                    Some(address) => SocketAddr::new(address.into(), bound.port()),
+                    None => bound,
+                };
+                if !self.sockets.contains_key(&destination) {
+                    continue;
+                }
                 self.last_active.insert(destination, Instant::now());
                 let guest = endpoint_to_socket_addr(metadata.endpoint);
                 let datagram = UdpDatagram {
