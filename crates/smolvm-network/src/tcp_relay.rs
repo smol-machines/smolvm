@@ -27,6 +27,7 @@
 //! - channels bridge payloads between them
 
 use crate::egress::EgressPolicy;
+use crate::opening::Opening;
 use crate::queues::WakePipe;
 use crate::tcp_reactor::{RelayReactor, RelayWaker};
 use crate::virtio_net_log;
@@ -36,6 +37,7 @@ use smoltcp::phy::Device;
 use smoltcp::socket::tcp;
 use smoltcp::wire::IpListenEndpoint;
 use smolvm_protocol::mediated_egress::{Decision, FlowPrelude, MAX_INITIAL_BYTES};
+use smolvm_protocol::sni::{HelloWatch, Peek};
 use smolvm_protocol::{FlowTransport, RuleAction};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -1692,10 +1694,17 @@ pub(crate) struct RelayFlow {
 /// until they say what the connection is (a miner's stratum login, a TLS
 /// server name) and then shown to the egress policy once. Holding copies
 /// never delays the guest's bytes on their way to the host.
+///
+/// A TLS flow is followed past its opening for as long as its server may ask
+/// for the ClientHello again (a HelloRetryRequest): such a server may serve
+/// the name in the second hello, so that one is shown to the policy too.
 pub(crate) struct OpeningWatch {
     egress: EgressPolicy,
     destination: SocketAddr,
     seen: Vec<u8>,
+    /// The opening as it was shown to the policy, once it is known.
+    opening: Option<Opening>,
+    hellos: HelloWatch,
 }
 
 impl OpeningWatch {
@@ -1704,17 +1713,49 @@ impl OpeningWatch {
             egress,
             destination,
             seen: Vec::new(),
+            opening: None,
+            hellos: HelloWatch::default(),
         }
     }
 
     /// Take the next guest segment. `None` while more are needed; once the
-    /// opening is known, whether a `block` watchlist entry refuses the flow.
+    /// opening is known and no other ClientHello can follow it, whether a
+    /// `block` watchlist entry refuses the flow. A block is known at once.
     fn feed(&mut self, segment: &[u8]) -> Option<bool> {
-        let room = crate::opening::MAX_OPENING_BYTES.saturating_sub(self.seen.len());
-        self.seen
-            .extend_from_slice(&segment[..segment.len().min(room)]);
-        let opening = crate::opening::classify(&self.seen)?;
-        Some(self.egress.observe_opening(self.destination, &opening))
+        // Every byte from the first, whatever `seen` has room for.
+        let hellos = self.hellos.client(segment);
+        if self.opening.is_none() {
+            let room = crate::opening::MAX_OPENING_BYTES.saturating_sub(self.seen.len());
+            self.seen
+                .extend_from_slice(&segment[..segment.len().min(room)]);
+            let opening = crate::opening::classify(&self.seen)?;
+            if self.egress.observe_opening(self.destination, &opening) {
+                return Some(true);
+            }
+            self.seen = Vec::new();
+            self.opening = Some(opening);
+        }
+        for peek in hellos {
+            let hello = match peek {
+                Peek::ServerName(name) => Opening::ServerName(name),
+                Peek::NoServerName => Opening::Other,
+                Peek::Unreadable | Peek::Incomplete => Opening::UnreadableHello,
+            };
+            // The opening's own hello, or its name again, was shown already.
+            if self.opening.as_ref() != Some(&hello)
+                && self.egress.observe_opening(self.destination, &hello)
+            {
+                return Some(true);
+            }
+        }
+        self.hellos.is_over().then_some(false)
+    }
+
+    /// Take the next host segment. Whether the watch is over: the opening is
+    /// known and the host's answer to it asks for no other ClientHello.
+    fn answer(&mut self, segment: &[u8]) -> bool {
+        self.hellos.server(segment);
+        self.opening.is_some() && self.hellos.is_over()
     }
 }
 
@@ -1967,6 +2008,13 @@ impl RelayPump {
                         did_work = true;
                     }
                     Ok(read) => {
+                        if self
+                            .opening
+                            .as_mut()
+                            .is_some_and(|watch| watch.answer(&read_buffer[..read]))
+                        {
+                            self.opening = None;
+                        }
                         if !self.offer_host_data(
                             read_buffer[..read].to_vec(),
                             relay_wake,
@@ -2594,6 +2642,44 @@ mod tests {
         }
     }
 
+    /// The name a server asks for again is held to the allowed hosts too.
+    #[test]
+    fn sni_enforcement_ends_a_flow_that_names_another_host_when_asked_to_retry() {
+        let mut retry = vec![
+            0x16, 0x03, 0x03, 0x00, 0x2c, 0x02, 0x00, 0x00, 0x28, 0x03, 0x03,
+        ];
+        retry.extend_from_slice(&smolvm_protocol::sni::HELLO_RETRY_RANDOM);
+        retry.extend_from_slice(&[0x00, 0x13, 0x01, 0x00, 0x00, 0x00]);
+        let first = crate::opening::client_hello("registry.test");
+        for (name, relayed) in [("registry.test", true), ("example.com", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let server = listener.local_addr().unwrap();
+            let (first_len, answer) = (first.len(), retry.clone());
+            let (received_tx, received_rx) = mpsc::channel();
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hello = vec![0u8; first_len];
+                stream.read_exact(&mut hello).unwrap();
+                stream.write_all(&answer).unwrap();
+                let mut second = [0u8; 1];
+                let _ = received_tx.send(stream.read(&mut second).unwrap_or(0));
+            });
+            let (to_proxy, from_proxy, exit_state) =
+                spawn_watched_relay(server, Some(name_policy(dir.path(), true)));
+            to_proxy.try_send(first.clone()).unwrap();
+            assert_eq!(read_echo(&from_proxy, retry.len()), retry);
+            to_proxy
+                .try_send(crate::opening::client_hello(name))
+                .unwrap();
+            let received = received_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(received > 0, relayed, "{name}");
+            if !relayed {
+                wait_for_exit_mode(&exit_state, RelayExitMode::Abort, Duration::from_secs(2));
+            }
+        }
+    }
+
     #[test]
     fn sni_enforcement_relays_a_flow_that_names_an_allowed_host() {
         let openings = [
@@ -2646,6 +2732,57 @@ mod tests {
         let leaked = received.recv_timeout(Duration::from_secs(2)).unwrap();
         let names_it = leaked.windows(11).any(|w| w == b"example.com");
         assert!(hello.starts_with(&leaked) && !names_it, "{leaked:?}");
+    }
+
+    /// A server that answers a ClientHello with a HelloRetryRequest may
+    /// serve the name in the second one, so that name is matched too.
+    #[test]
+    fn a_blocked_server_name_in_a_retried_hello_ends_the_flow_before_it_leaves() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let digest = sha2::Sha256::digest(b"pool.example");
+        std::fs::write(
+            dir.path().join(crate::watchlist::EGRESS_WATCHLIST_FILE),
+            format!("p1 dns-sha256:{digest:x} block\n"),
+        )
+        .unwrap();
+        let first = crate::opening::client_hello("front.example");
+        let mut retry = vec![
+            0x16, 0x03, 0x03, 0x00, 0x2c, 0x02, 0x00, 0x00, 0x28, 0x03, 0x03,
+        ];
+        retry.extend_from_slice(&smolvm_protocol::sni::HELLO_RETRY_RANDOM);
+        retry.extend_from_slice(&[0x00, 0x13, 0x01, 0x00, 0x00, 0x00]);
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let server = listener.local_addr().unwrap();
+        let (first_len, answer) = (first.len(), retry.clone());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut received = vec![0u8; first_len];
+            stream.read_exact(&mut received).unwrap();
+            stream.write_all(&answer).unwrap();
+            let _ = stream.read_to_end(&mut received);
+            let _ = accepted_tx.send(received);
+        });
+        let (to_proxy, from_proxy, exit_state) =
+            spawn_watched_relay(server, Some(watching_policy(dir.path())));
+        to_proxy.try_send(first.clone()).unwrap();
+        let mut answered = Vec::new();
+        while answered.len() < retry.len() {
+            answered.extend(from_proxy.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        assert_eq!(answered, retry);
+        to_proxy
+            .try_send(crate::opening::client_hello("Pool.Example"))
+            .unwrap();
+        wait_for_exit_mode(&exit_state, RelayExitMode::Abort, Duration::from_secs(2));
+        assert_eq!(
+            accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            first,
+            "the second ClientHello never reached the server"
+        );
+        let log = std::fs::read_to_string(dir.path().join(crate::EGRESS_SIGNALS_LOG)).unwrap();
+        assert!(log.contains("egress watch p1 pool.example"), "{log}");
     }
 
     #[test]
