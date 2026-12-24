@@ -9,7 +9,7 @@ use std::io;
 use std::path::Path;
 
 /// Maximum log file size before rotation (10 MB).
-const MAX_LOG_SIZE: u64 = 10 * BYTES_PER_MIB;
+pub(crate) const MAX_LOG_SIZE: u64 = 10 * BYTES_PER_MIB;
 
 /// Maximum number of rotated log files to keep.
 pub(crate) const MAX_LOG_FILES: usize = 3;

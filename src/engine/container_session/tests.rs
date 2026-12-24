@@ -755,3 +755,77 @@ async fn a_missing_saved_execution_is_never_replaced_with_a_new_start() {
         .is_err());
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn a_guest_forging_cursors_at_every_reconnect_cannot_flood_recovery_notices() {
+    const RECONNECTS: u64 = 12;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, execution) = begin(&listener).await;
+        for reconnect in 0..RECONNECTS {
+            drop(stream);
+            stream = listener.accept().await.unwrap().0;
+            let AgentRequest::ContainerSession {
+                control: Control::Attach { resume, .. },
+            } = request(&mut stream).await
+            else {
+                panic!("expected attach")
+            };
+            // Jump ahead once, then claim one record less than the host saw.
+            let claimed = if reconnect == 0 {
+                1000
+            } else {
+                resume.output_next - 1
+            };
+            event(
+                &mut stream,
+                Event::Attached {
+                    stdin_closed: false,
+                    snapshot: Snapshot {
+                        execution: execution.clone(),
+                        output_first: claimed,
+                        output_next: claimed,
+                        input_next: 1,
+                    },
+                },
+            )
+            .await;
+        }
+        event(
+            &mut stream,
+            Event::Exited {
+                exit: wire::Exit {
+                    code: 7,
+                    oom: false,
+                },
+            },
+        )
+        .await;
+    });
+    let mut session = Session::new(socket, "overlay".into(), origin());
+    session.start(spec()).await.unwrap();
+    let mut notices = Vec::new();
+    let exit = timeout(
+        Duration::from_secs(10),
+        session.pump(
+            &InputQueue::default(),
+            |_, _| {},
+            |s| notices.push(s.to_string()),
+            |_| {},
+            || true,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(exit.code, 7);
+    // Every forged cursor was still reconciled; only the reporting is bounded.
+    assert_eq!(session.resume.output_next, 1000 - (RECONNECTS - 1));
+    assert_eq!(notices.len(), NOTICE_LIMIT as usize + 1, "{notices:?}");
+    assert!(notices[0].contains("were lost"), "{notices:?}");
+    assert!(notices[1].contains("earlier container output cursor"));
+    assert!(notices.last().unwrap().contains("withheld"), "{notices:?}");
+    server.await.unwrap();
+}
