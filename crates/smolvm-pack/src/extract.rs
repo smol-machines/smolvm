@@ -2225,40 +2225,40 @@ fn persistent_daemon_disk(cache_dir: &Path) -> std::io::Result<Option<PathBuf>> 
 /// modes of its directories, and one its owner may not write or search cannot
 /// be emptied: those get their owner's access back before a second try.
 fn remove_extraction(cache_dir: &Path) -> std::io::Result<()> {
-    match fs::remove_dir_all(cache_dir) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        #[cfg(not(unix))]
-        Err(error) => return Err(error),
-        // Modes do not stop root, whose removal failed for another reason, and
-        // a machine's own process may be renaming what a mode change names.
-        #[cfg(unix)]
-        Err(error) if unsafe { libc::geteuid() } == 0 => return Err(error),
-        #[cfg(unix)]
-        Err(_) => {}
-    }
+    let removed = match fs::remove_dir_all(cache_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    };
+    // Modes do not stop root, whose removal failed for another reason, and a
+    // machine's own process may be renaming what a mode change names.
     #[cfg(unix)]
-    {
-        let mut pending = vec![cache_dir.to_path_buf()];
-        while let Some(dir) = pending.pop() {
-            // The directory itself, never what a link in its place names.
-            if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
-                continue;
-            }
-            set_mode(&dir, 0o700);
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            pending.extend(
-                entries
-                    .flatten()
-                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                    .map(|entry| entry.path()),
-            );
-        }
-        fs::remove_dir_all(cache_dir)?;
+    if removed.is_err() && unsafe { libc::geteuid() } != 0 {
+        restore_owner_access(cache_dir);
+        return fs::remove_dir_all(cache_dir);
     }
-    Ok(())
+    removed
+}
+
+/// Give the owner access to every directory of the tree at `root`.
+#[cfg(unix)]
+fn restore_owner_access(root: &Path) {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        // The directory itself, never what a link in its place names.
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        set_mode(&dir, 0o700);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        pending.extend(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path()),
+        );
+    }
 }
 
 /// SHA-256 of a whole file, lowercase hex.
