@@ -42,6 +42,10 @@ pub struct NodeUtilization {
     pub disk_gb: u64,
 }
 
+/// Machines probed at once while a starting server reconnects. The threads only
+/// wait on sockets, so there can be more of them than cores.
+const RECONNECT_THREADS: usize = 64;
+
 /// Records whose disk state must survive startup reconciliation. Every
 /// persistent machine survives, as does every stopped or live one, and each of
 /// them keeps every ancestor in its qcow2 lineage alive even when an ancestor
@@ -577,182 +581,207 @@ impl ApiState {
         };
 
         let retained_lineage = retained_fork_lineage(&vms);
-        let mut loaded = Vec::new();
+        let vms: Vec<_> = vms
+            .into_iter()
+            .filter(|(_, record)| !externally_supervised(record))
+            .collect();
 
-        for (name, mut record) in vms {
-            if externally_supervised(&record) {
-                continue;
+        // The server answers nothing until this returns, and a frozen branch
+        // source never answers its ping, so each one costs the whole probe
+        // timeout. Probe side by side rather than one after another.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let loaded = parking_lot::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..vms.len().min(RECONNECT_THREADS) {
+                scope.spawn(|| {
+                    while let Some((name, record)) =
+                        vms.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        if self.load_persisted_machine(name, record.clone(), &retained_lineage) {
+                            loaded.lock().push(name.clone());
+                        }
+                    }
+                });
             }
-            // A restarting server must preserve transfer-owned metadata and
-            // still expose the machine for observation and recovery.
-            let admission = self.db.admit_machine_mutation(&name);
-            // A machine that was started but whose process is gone (a host
-            // reboot, a crash, a kill -9) is kept as stopped with its disks, so
-            // a start boots it again. Only a dead ephemeral machine that no
-            // retained clone depends on is removed. Machines in "created" state
-            // (pid=None) have never been started and are preserved as they are.
-            if admission.is_ok()
-                && record.paused_checkpoint.is_none()
-                && record.pid.is_some()
-                && !record.is_process_alive()
-            {
-                if retained_lineage.contains(&name) {
-                    if record.ephemeral {
-                        tracing::warn!(
-                            machine = %name,
-                            "machine process died but a retained fork descendant still depends on its disks; preserving it as stopped"
-                        );
-                    } else {
-                        tracing::warn!(
-                            machine = %name,
-                            "machine process died while the server was down; keeping it as stopped"
-                        );
-                    }
-                    record.pid = None;
-                    record.pid_start_time = None;
-                    record.state = RecordState::Stopped;
-                    match self.db.update_vm(&name, |stored| {
-                        stored.pid = None;
-                        stored.pid_start_time = None;
-                        stored.state = RecordState::Stopped;
-                    }) {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            tracing::warn!(machine = %name, "dead machine disappeared during startup reconciliation");
-                            continue;
-                        }
-                        Err(e) => {
-                            tracing::warn!(machine = %name, error = %e, "failed to mark dead machine stopped; leaving its data untouched");
-                            continue;
-                        }
-                    }
-                } else {
-                    tracing::info!(machine = %name, "cleaning up dead ephemeral machine from database");
-                    match self.db.remove_vm(&name) {
-                        Ok(Some(_)) => {
-                            let dir = crate::agent::vm_data_dir(&name);
-                            // As a delete does: what the dead VMM left running
-                            // as the machine's uid goes, and the uid is
-                            // released, before the directory whose owner names
-                            // that uid. A machine created under the name later
-                            // must not be handed a uid something still runs as.
-                            if let Err(error) =
-                                crate::agent::cleanup_dead_vm_runtime_at(&name, &self.db, &dir)
-                            {
-                                tracing::warn!(machine = %name, error = %error, "failed to clean dead machine runtime state");
-                            }
-                            crate::process::free_vm_uid(&crate::agent::vm_uid_registry_dir(), &dir);
-                            if let Err(error) = crate::util::remove_dir_all_flat(&dir) {
-                                if error.kind() != std::io::ErrorKind::NotFound {
-                                    tracing::warn!(machine = %name, error = %error, "failed to remove dead machine data dir");
-                                }
-                            }
-                            continue;
-                        }
-                        Ok(None) => continue,
-                        Err(error) => {
-                            // A live startup/preparation can own the disks even
-                            // when this scan read an older process identity.
-                            tracing::warn!(machine = %name, %error, "preserving machine after refused removal");
-                            match self.db.get_vm(&name) {
-                                Ok(Some(latest)) => record = latest,
-                                _ => continue,
-                            }
-                        }
-                    }
-                }
-            }
+        });
+        let mut loaded = loaded.into_inner();
+        loaded.sort_unstable();
+        loaded
+    }
 
-            // Convert VmRecord to MachineEntry
-            let mounts: Vec<MountSpec> = record.host_mounts().iter().map(MountSpec::from).collect();
-
-            let ports: Vec<PortSpec> = record.port_mappings().iter().map(PortSpec::from).collect();
-
-            let resources = ResourceSpec {
-                cpus: Some(record.cpus),
-                memory_mb: Some(record.mem),
-                network: Some(record.network),
-                gpu: record.gpu,
-                cuda: Some(record.cuda),
-                nested_virt: record.nested_virt,
-                storage_gb: record.storage_gb,
-                overlay_gb: record.overlay_gb,
-                block_io: Some(record.block_io),
-                disk_durability: Some(record.disk_durability),
-                cache_disk: record.cache_disk.as_ref().map(cache_disk_spec),
-                allowed_cidrs: record.allowed_cidrs.clone(),
-                egress_rules: record.egress_rules.clone(),
-                allowed_hosts: record.dns_filter_hosts.clone(),
-                enforce_sni: record.enforce_sni,
-                credentials: record.credential_policy.clone(),
-                network_backend: record.network_backend,
-                guest_subnet: record.guest_subnet.clone(),
-                disk_volumes: record.disk_volumes.clone(),
-            };
-
-            // Create AgentManager and try to reconnect
-            let manager = AgentManager::for_vm(&name);
-            match manager {
-                Ok(manager) => {
-                    // Loading inventory does not transfer ownership of guests
-                    // started by another CLI, SDK, or previous API process.
-                    manager.detach();
-                    // Try to reconnect to existing running VM
-                    let reconnected = manager
-                        .try_connect_existing_with_pid_and_start_time(
-                            record.pid,
-                            record.pid_start_time,
-                        )
-                        .is_some();
-
-                    if reconnected {
-                        tracing::info!(machine = %name, pid = ?record.pid, "reconnected to machine");
-                    } else {
-                        // Process is alive but agent isn't reachable yet (transient
-                        // boot/socket timing). Register the machine anyway so it's
-                        // visible via APIs and the supervisor can manage it. Keep
-                        // the DB record for future reconnect attempts.
-                        tracing::info!(machine = %name, pid = ?record.pid, "machine alive but not yet reachable, registering for later reconnect");
-                    }
-
-                    let mut machines = self.machines.write();
-                    machines.insert(
-                        name.clone(),
-                        Arc::new(parking_lot::Mutex::new(MachineEntry {
-                            cache_disk: record.cache_disk.clone(),
-                            image: record.image.clone(),
-                            credentials: crate::credentials::CredentialLaunch::for_record(
-                                &record.name,
-                                &record,
-                            ),
-                            external_interceptor: None,
-                            manager: Arc::new(manager),
-                            mounts,
-                            ports,
-                            resources,
-                            restart: record.restart.clone(),
-                            network: record.network,
-                            secret_refs: record.secret_refs.clone(),
-                            source_smolmachine: record.packed_layer_source().map(str::to_owned),
-                            packed_image_on_storage: record.packed_image_on_storage,
-                            forkable: record.forkable_on_start(),
-                            cuda_fork_pool_size: record.cuda_fork_pool_size,
-                            cuda_vram_limit_mib: record.cuda_vram_limit_mib,
-                            forkpoint_held: record.forkpoint_held,
-                        })),
+    /// Load one machine for [`Self::load_persisted_machines`]. False when it
+    /// was not registered: cleaned up, or left alone for a later try.
+    fn load_persisted_machine(
+        &self,
+        name: &str,
+        mut record: VmRecord,
+        retained_lineage: &HashSet<String>,
+    ) -> bool {
+        // A restarting server must preserve transfer-owned metadata and
+        // still expose the machine for observation and recovery.
+        let admission = self.db.admit_machine_mutation(name);
+        // A machine that was started but whose process is gone (a host
+        // reboot, a crash, a kill -9) is kept as stopped with its disks, so
+        // a start boots it again. Only a dead ephemeral machine that no
+        // retained clone depends on is removed. Machines in "created" state
+        // (pid=None) have never been started and are preserved as they are.
+        if admission.is_ok()
+            && record.paused_checkpoint.is_none()
+            && record.pid.is_some()
+            && !record.is_process_alive()
+        {
+            if retained_lineage.contains(name) {
+                if record.ephemeral {
+                    tracing::warn!(
+                        machine = %name,
+                        "machine process died but a retained fork descendant still depends on its disks; preserving it as stopped"
                     );
-                    loaded.push(name.clone());
+                } else {
+                    tracing::warn!(
+                        machine = %name,
+                        "machine process died while the server was down; keeping it as stopped"
+                    );
                 }
-                Err(e) => {
-                    // Process is alive but manager creation failed (transient
-                    // filesystem/env issue). Preserve the DB record so the VM
-                    // isn't orphaned — next server restart can retry.
-                    tracing::warn!(machine = %name, error = %e, "failed to create manager for alive machine, preserving DB record");
+                record.pid = None;
+                record.pid_start_time = None;
+                record.state = RecordState::Stopped;
+                match self.db.update_vm(name, |stored| {
+                    stored.pid = None;
+                    stored.pid_start_time = None;
+                    stored.state = RecordState::Stopped;
+                }) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        tracing::warn!(machine = %name, "dead machine disappeared during startup reconciliation");
+                        return false;
+                    }
+                    Err(e) => {
+                        tracing::warn!(machine = %name, error = %e, "failed to mark dead machine stopped; leaving its data untouched");
+                        return false;
+                    }
+                }
+            } else {
+                tracing::info!(machine = %name, "cleaning up dead ephemeral machine from database");
+                match self.db.remove_vm(name) {
+                    Ok(Some(_)) => {
+                        let dir = crate::agent::vm_data_dir(name);
+                        // As a delete does: what the dead VMM left running
+                        // as the machine's uid goes, and the uid is
+                        // released, before the directory whose owner names
+                        // that uid. A machine created under the name later
+                        // must not be handed a uid something still runs as.
+                        if let Err(error) =
+                            crate::agent::cleanup_dead_vm_runtime_at(name, &self.db, &dir)
+                        {
+                            tracing::warn!(machine = %name, error = %error, "failed to clean dead machine runtime state");
+                        }
+                        crate::process::free_vm_uid(&crate::agent::vm_uid_registry_dir(), &dir);
+                        if let Err(error) = crate::util::remove_dir_all_flat(&dir) {
+                            if error.kind() != std::io::ErrorKind::NotFound {
+                                tracing::warn!(machine = %name, error = %error, "failed to remove dead machine data dir");
+                            }
+                        }
+                        return false;
+                    }
+                    Ok(None) => return false,
+                    Err(error) => {
+                        // A live startup/preparation can own the disks even
+                        // when this scan read an older process identity.
+                        tracing::warn!(machine = %name, %error, "preserving machine after refused removal");
+                        match self.db.get_vm(name) {
+                            Ok(Some(latest)) => record = latest,
+                            _ => return false,
+                        }
+                    }
                 }
             }
         }
 
-        loaded
+        // Convert VmRecord to MachineEntry
+        let mounts: Vec<MountSpec> = record.host_mounts().iter().map(MountSpec::from).collect();
+
+        let ports: Vec<PortSpec> = record.port_mappings().iter().map(PortSpec::from).collect();
+
+        let resources = ResourceSpec {
+            cpus: Some(record.cpus),
+            memory_mb: Some(record.mem),
+            network: Some(record.network),
+            gpu: record.gpu,
+            cuda: Some(record.cuda),
+            nested_virt: record.nested_virt,
+            storage_gb: record.storage_gb,
+            overlay_gb: record.overlay_gb,
+            block_io: Some(record.block_io),
+            disk_durability: Some(record.disk_durability),
+            cache_disk: record.cache_disk.as_ref().map(cache_disk_spec),
+            allowed_cidrs: record.allowed_cidrs.clone(),
+            egress_rules: record.egress_rules.clone(),
+            allowed_hosts: record.dns_filter_hosts.clone(),
+            enforce_sni: record.enforce_sni,
+            credentials: record.credential_policy.clone(),
+            network_backend: record.network_backend,
+            guest_subnet: record.guest_subnet.clone(),
+            disk_volumes: record.disk_volumes.clone(),
+        };
+
+        // Create AgentManager and try to reconnect
+        let manager = AgentManager::for_vm(name);
+        match manager {
+            Ok(manager) => {
+                // Loading inventory does not transfer ownership of guests
+                // started by another CLI, SDK, or previous API process.
+                manager.detach();
+                // Try to reconnect to existing running VM
+                let reconnected = manager
+                    .try_connect_existing_with_pid_and_start_time(record.pid, record.pid_start_time)
+                    .is_some();
+
+                if reconnected {
+                    tracing::info!(machine = %name, pid = ?record.pid, "reconnected to machine");
+                } else {
+                    // Process is alive but agent isn't reachable yet (transient
+                    // boot/socket timing). Register the machine anyway so it's
+                    // visible via APIs and the supervisor can manage it. Keep
+                    // the DB record for future reconnect attempts.
+                    tracing::info!(machine = %name, pid = ?record.pid, "machine alive but not yet reachable, registering for later reconnect");
+                }
+
+                let mut machines = self.machines.write();
+                machines.insert(
+                    name.to_string(),
+                    Arc::new(parking_lot::Mutex::new(MachineEntry {
+                        cache_disk: record.cache_disk.clone(),
+                        image: record.image.clone(),
+                        credentials: crate::credentials::CredentialLaunch::for_record(
+                            &record.name,
+                            &record,
+                        ),
+                        external_interceptor: None,
+                        manager: Arc::new(manager),
+                        mounts,
+                        ports,
+                        resources,
+                        restart: record.restart.clone(),
+                        network: record.network,
+                        secret_refs: record.secret_refs.clone(),
+                        source_smolmachine: record.packed_layer_source().map(str::to_owned),
+                        packed_image_on_storage: record.packed_image_on_storage,
+                        forkable: record.forkable_on_start(),
+                        cuda_fork_pool_size: record.cuda_fork_pool_size,
+                        cuda_vram_limit_mib: record.cuda_vram_limit_mib,
+                        forkpoint_held: record.forkpoint_held,
+                    })),
+                );
+                true
+            }
+            Err(e) => {
+                // Process is alive but manager creation failed (transient
+                // filesystem/env issue). Preserve the DB record so the VM
+                // isn't orphaned — next server restart can retry.
+                tracing::warn!(machine = %name, error = %e, "failed to create manager for alive machine, preserving DB record");
+                false
+            }
+        }
     }
 
     /// Reclaim abandoned creations after acquiring their exact ownership.
@@ -2773,6 +2802,49 @@ mod tests {
         let retained = state.db.get_vm(name).unwrap().unwrap();
         assert_eq!(retained.state, RecordState::Paused);
         assert_eq!(retained.paused_checkpoint, record.paused_checkpoint);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_probes_silent_machines_side_by_side() {
+        let (_dir, state) = temp_api_state();
+        let run = std::process::id();
+        let names: Vec<String> = (0..8).map(|i| format!("silent-{run}-{i}")).collect();
+        // Like a frozen branch source: the socket accepts, nothing ever answers.
+        let listeners: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let mut record = VmRecord::new(name.clone(), 1, 512, vec![], vec![], false);
+                record.pid = Some(run as i32);
+                record.pid_start_time = crate::process::process_start_time(run as i32);
+                record.state = RecordState::Running;
+                state.db.insert_vm(name, &record).unwrap();
+                let manager = AgentManager::for_vm(name).unwrap();
+                manager.detach();
+                let socket = manager.vsock_socket();
+                std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+                std::os::unix::net::UnixListener::bind(socket).unwrap()
+            })
+            .collect();
+
+        let started = std::time::Instant::now();
+        let loaded = state.load_persisted_machines();
+        let took = started.elapsed();
+        drop(listeners);
+        for name in &names {
+            let _ = std::fs::remove_dir_all(crate::agent::vm_data_dir(name));
+        }
+
+        assert_eq!(loaded, names, "every live machine is registered, in order");
+        // One probe waits 3 s; eight in turn would hold the server for 24 s.
+        assert!(
+            took >= std::time::Duration::from_secs(2),
+            "the probe never waited: {took:?}"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(12),
+            "probed one by one: {took:?}"
+        );
     }
 
     #[test]
