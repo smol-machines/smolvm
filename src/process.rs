@@ -3028,6 +3028,283 @@ fn mount_idmapped(
     result
 }
 
+/// A tmpfs of this process's own that holds at most a fixed amount, until it
+/// is dropped. See [`private_tmpfs`].
+#[cfg(target_os = "linux")]
+pub struct PrivateTmpfs {
+    /// The tmpfs's root directory, for this process and for any other that
+    /// runs as the same user or as root.
+    pub path: std::path::PathBuf,
+    holder: libc::pid_t,
+    /// The holder's stdin is the other end: it lets go of the tmpfs when this
+    /// one is closed, by a drop or by the death of this process.
+    owner: std::os::unix::net::UnixStream,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PrivateTmpfs {
+    fn drop(&mut self) {
+        let _ = self.owner.shutdown(std::net::Shutdown::Both);
+        let mut status = 0;
+        // SAFETY: reaps the holder this value started; a stale pid only errors.
+        unsafe { libc::waitpid(self.holder, &mut status, 0) };
+    }
+}
+
+/// Mount a tmpfs that holds at most `bytes` in at most `inodes` files.
+///
+/// A limit needs a filesystem of its own, and mounting one needs
+/// CAP_SYS_ADMIN, which a VMM does not have. So a helper mounts it: directly
+/// when it is privileged, otherwise in a user namespace of its own, where this
+/// process's uid and gid are mapped to themselves, so the files belong to this
+/// user either way. The mount is attached to no mount namespace. The host's
+/// mount table never shows it; it is reached through the helper's descriptor,
+/// `/proc/<helper>/fd/<n>`, and lives as long as that.
+///
+/// The helper then becomes `smolvm _tmpfs-holder`, which only waits for its
+/// stdin to end. A fresh image holds nothing of this process's memory or
+/// environment and is readable through `/proc` by its own user, which a VMM is
+/// not ([`harden_self`]): the CUDA daemon of the same user has to open files
+/// there.
+///
+/// Fails where the host allows neither mount (unprivileged user namespaces
+/// turned off, or a sandbox already around this process); the caller then does
+/// without rather than take a directory with no limit. Linux ≥ 5.2.
+#[cfg(target_os = "linux")]
+pub fn private_tmpfs(bytes: u64, inodes: u64) -> std::io::Result<PrivateTmpfs> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    // Everything the helper uses is made before the fork.
+    let cstring = |bytes: Vec<u8>| {
+        std::ffi::CString::new(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+    };
+    let size = cstring(bytes.to_string().into_bytes())?;
+    let nr_inodes = cstring(inodes.to_string().into_bytes())?;
+    let options = [
+        (c"size", size.as_c_str()),
+        (c"nr_inodes", nr_inodes.as_c_str()),
+        (c"mode", c"0700"),
+    ];
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let uid_map = format!("{uid} {uid} 1\n");
+    let gid_map = format!("{gid} {gid} 1\n");
+    let (holder_exe, holder_argv) = tmpfs_holder_command()?;
+    let (owner, holder_stdin) = UnixStream::pair()?;
+    // Close-on-exec: the end of what the helper reports is the holder running.
+    let (mut reports, report) = UnixStream::pair()?;
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // CHILD: async-signal-safe calls only (post-fork in a possibly threaded
+        // process).
+        let mounted = mount_detached_tmpfs(&options).or_else(|e| {
+            if e.raw_os_error() != Some(libc::EPERM) {
+                return Err(e);
+            }
+            // In a user namespace of its own this process may mount, once its
+            // mount namespace belongs to that namespace too.
+            unsafe {
+                // After a uid drop the process is not dumpable and its
+                // /proc/self files, the maps among them, are root's.
+                libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0);
+                if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            write_proc_self(c"/proc/self/uid_map", uid_map.as_bytes())?;
+            // Must deny setgroups(2) before a gid_map may be written in a userns.
+            let _ = write_proc_self(c"/proc/self/setgroups", b"deny");
+            write_proc_self(c"/proc/self/gid_map", gid_map.as_bytes())?;
+            mount_detached_tmpfs(&options)
+        });
+        let send = |error: i32, tmpfs: libc::c_int| unsafe {
+            let message = [error, tmpfs];
+            libc::write(report.as_raw_fd(), message.as_ptr().cast(), 8);
+        };
+        match mounted {
+            Ok(tmpfs) => unsafe {
+                send(0, tmpfs);
+                // The holder gets the mount and the owner's socket as its
+                // stdin, and nothing else this process had open.
+                libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC);
+                libc::dup2(holder_stdin.as_raw_fd(), 0);
+                libc::fcntl(0, libc::F_SETFD, 0);
+                libc::fcntl(tmpfs, libc::F_SETFD, 0);
+                // No environment either: the holder's is readable by its
+                // user, and this one may name secrets.
+                let envp = [std::ptr::null::<libc::c_char>()];
+                libc::execve(holder_exe.as_ptr(), holder_argv.as_ptr(), envp.as_ptr());
+                let e = std::io::Error::last_os_error();
+                send(e.raw_os_error().unwrap_or(libc::EIO), -1);
+            },
+            Err(e) => send(e.raw_os_error().unwrap_or(libc::EIO), -1),
+        }
+        unsafe { libc::_exit(1) };
+    }
+
+    // PARENT. Only the helper has the other ends now, so its death reads as EOF.
+    drop(holder_stdin);
+    drop(report);
+    // Dropped on an error below, this reaps the helper.
+    let mut tmpfs = PrivateTmpfs {
+        path: std::path::PathBuf::new(),
+        holder: pid,
+        owner,
+    };
+    let mut message = [0u8; 8];
+    let decode = |message: &[u8; 8]| {
+        (
+            i32::from_ne_bytes([message[0], message[1], message[2], message[3]]),
+            i32::from_ne_bytes([message[4], message[5], message[6], message[7]]),
+        )
+    };
+    reports.read_exact(&mut message)?;
+    let (error, mount) = decode(&message);
+    if error != 0 {
+        return Err(std::io::Error::from_raw_os_error(error));
+    }
+    // A second report is the exec that failed; none is the holder running.
+    if reports.read_exact(&mut message).is_ok() {
+        return Err(std::io::Error::from_raw_os_error(decode(&message).0));
+    }
+    tmpfs.path = std::path::PathBuf::from(format!("/proc/{pid}/fd/{mount}"));
+    Ok(tmpfs)
+}
+
+/// The program a helper of [`private_tmpfs`] turns into, and its arguments.
+#[cfg(all(target_os = "linux", not(test)))]
+fn tmpfs_holder_command() -> std::io::Result<(std::ffi::CString, [*const libc::c_char; 4])> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let exe = std::ffi::CString::new(self_exe_for_spawn()?.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let argv = [
+        c"smolvm".as_ptr(),
+        c"_tmpfs-holder".as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+    ];
+    Ok((exe, argv))
+}
+
+/// Under test this executable is the harness, which has no `_tmpfs-holder`;
+/// a shell's `read` waits for the end of its stdin just the same.
+#[cfg(all(target_os = "linux", test))]
+fn tmpfs_holder_command() -> std::io::Result<(std::ffi::CString, [*const libc::c_char; 4])> {
+    let argv = [
+        c"sh".as_ptr(),
+        c"-c".as_ptr(),
+        c"read _".as_ptr(),
+        std::ptr::null(),
+    ];
+    Ok((c"/bin/sh".to_owned(), argv))
+}
+
+/// Body of `smolvm _tmpfs-holder`, what the helper of [`private_tmpfs`]
+/// becomes: keep the mount it was started with for as long as the owner keeps
+/// the other end of stdin open. Nothing is ever sent; the read ends when the
+/// owner is gone.
+pub fn hold_until_stdin_closes() {
+    use std::io::Read;
+
+    let mut rest = [0u8; 64];
+    loop {
+        match std::io::stdin().read(&mut rest) {
+            Ok(0) => return,
+            Err(e) if e.kind() != std::io::ErrorKind::Interrupted => return,
+            _ => {}
+        }
+    }
+}
+
+/// Create a tmpfs with `options` (`fsconfig` keys and values) as a detached
+/// mount: `fsopen`, configure, `fsmount`, and never `move_mount`. Only system
+/// calls, so the forked helper of [`private_tmpfs`] may run it.
+#[cfg(target_os = "linux")]
+fn mount_detached_tmpfs(
+    options: &[(&std::ffi::CStr, &std::ffi::CStr)],
+) -> std::io::Result<libc::c_int> {
+    let errno = || std::io::Error::last_os_error();
+
+    let context = unsafe { libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), FSOPEN_CLOEXEC) }
+        as libc::c_int;
+    if context < 0 {
+        return Err(errno());
+    }
+    let mounted = (|| {
+        for (key, value) in options {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_fsconfig,
+                    context,
+                    FSCONFIG_SET_STRING,
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                return Err(errno());
+            }
+        }
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_fsconfig,
+                context,
+                FSCONFIG_CMD_CREATE,
+                std::ptr::null::<libc::c_char>(),
+                std::ptr::null::<libc::c_char>(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(errno());
+        }
+        let mount = unsafe {
+            libc::syscall(
+                libc::SYS_fsmount,
+                context,
+                FSMOUNT_CLOEXEC,
+                (libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV | libc::MOUNT_ATTR_NOEXEC)
+                    as libc::c_uint,
+            )
+        } as libc::c_int;
+        if mount < 0 {
+            return Err(errno());
+        }
+        Ok(mount)
+    })();
+    unsafe {
+        libc::close(context);
+    }
+    mounted
+}
+
+/// Write one of the forked helper's own `/proc/self` files. Only system calls.
+#[cfg(target_os = "linux")]
+fn write_proc_self(path: &std::ffi::CStr, content: &[u8]) -> std::io::Result<()> {
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let written = libc::write(fd, content.as_ptr().cast(), content.len());
+        let result = if written == content.len() as isize {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+        libc::close(fd);
+        result
+    }
+}
+
 /// Path to spawn another copy of the currently running executable.
 ///
 /// On Linux this returns `/proc/self/exe`, which the kernel resolves at exec
@@ -5754,8 +6031,59 @@ extern "C" fn sigint_kill_handler(_sig: libc::c_int) {
 #[cfg(target_os = "linux")]
 const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
 
+/// `FSOPEN_CLOEXEC`, `FSCONFIG_SET_STRING`, `FSCONFIG_CMD_CREATE` and
+/// `FSMOUNT_CLOEXEC` from <linux/mount.h>, and `CLOSE_RANGE_CLOEXEC` from
+/// <linux/close_range.h>; the libc crate defines none of the first four and
+/// the last for glibc only.
+#[cfg(target_os = "linux")]
+const FSOPEN_CLOEXEC: libc::c_uint = 0x0000_0001;
+#[cfg(target_os = "linux")]
+const FSCONFIG_SET_STRING: libc::c_uint = 1;
+#[cfg(target_os = "linux")]
+const FSCONFIG_CMD_CREATE: libc::c_uint = 6;
+#[cfg(target_os = "linux")]
+const FSMOUNT_CLOEXEC: libc::c_uint = 0x0000_0001;
+#[cfg(target_os = "linux")]
+const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+
 #[cfg(test)]
 mod tests {
+    /// A private tmpfs refuses what exceeds its limits by itself, whoever
+    /// writes and whatever the host's shared memory still has room for, and is
+    /// gone with its owner.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_private_tmpfs_holds_no_more_than_its_limits() {
+        use std::io::Write;
+
+        const LIMIT: u64 = 1 << 20;
+        let tmpfs = match super::private_tmpfs(LIMIT, 4) {
+            Ok(tmpfs) => tmpfs,
+            // A host that lets this user mount nothing.
+            Err(e) => {
+                eprintln!("skipping a_private_tmpfs_holds_no_more_than_its_limits: {e}");
+                return;
+            }
+        };
+        let root = tmpfs.path.clone();
+        let mut file = std::fs::File::create(root.join("blob")).unwrap();
+        let error = file.write_all(&vec![0u8; 2 * LIMIT as usize]).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert!(file.metadata().unwrap().len() <= LIMIT);
+        drop(file);
+        std::fs::remove_file(root.join("blob")).unwrap();
+
+        // The root directory is one of the four inodes.
+        for name in ["a", "b", "c"] {
+            std::fs::File::create(root.join(name)).unwrap();
+        }
+        let error = std::fs::File::create(root.join("d")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+
+        drop(tmpfs);
+        assert!(!root.exists());
+    }
+
     /// A process counts as a machine's only when all four of its uids are
     /// the machine's.
     #[test]

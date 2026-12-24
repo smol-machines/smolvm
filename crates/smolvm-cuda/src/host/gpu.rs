@@ -23,6 +23,7 @@ const CUDA_LIB: &str = "libcuda.dylib"; // not expected to exist; macOS has no C
 type CuResultCode = c_int;
 
 const CUDA_ERROR_INVALID_VALUE: c_int = 1;
+const CUDA_ERROR_INVALID_IMAGE: c_int = 200;
 const CUDA_ERROR_INVALID_HANDLE: c_int = 400;
 const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
 
@@ -31,26 +32,248 @@ const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
 /// does this for unavailable fallback kernels), and NVIDIA's driver
 /// dereferences rather than validates some such values. Record every
 /// launchable minted in this daemon process so untrusted wire handles fail as
-/// INVALID_HANDLE instead of taking down the shared CUDA daemon.
-fn live_cuda_functions() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
-    static FUNCTIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
-        std::sync::OnceLock::new();
-    FUNCTIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+/// INVALID_HANDLE instead of taking down the shared CUDA daemon. Each is kept
+/// with what the driver frees it with.
+fn live_cuda_functions() -> &'static std::sync::Mutex<std::collections::HashMap<u64, FunctionOwner>>
+{
+    static FUNCTIONS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, FunctionOwner>>,
+    > = std::sync::OnceLock::new();
+    FUNCTIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn register_cuda_function(function: u64) {
+/// What a launchable is freed with: a CUfunction with its module and context, a
+/// CUkernel (and a CUfunction made from one) with its library. 0 is none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FunctionOwner {
+    module: u64,
+    library: u64,
+    ctx: u64,
+}
+
+fn register_cuda_function(function: u64, owner: FunctionOwner) {
     if function != 0 {
-        live_cuda_functions().lock().unwrap().insert(function);
+        live_cuda_functions()
+            .lock()
+            .unwrap()
+            .insert(function, owner);
     }
 }
 
-fn validate_cuda_function(function: u64) -> CuResult<()> {
-    live_cuda_functions()
+/// Launchables taken out of use ahead of the driver call that frees them, for
+/// the reason given at `RetiredContext`.
+#[derive(Default)]
+pub(super) struct RetiredFunctions(Vec<(u64, FunctionOwner)>);
+
+impl RetiredFunctions {
+    fn of(freed: impl Fn(&FunctionOwner) -> bool) -> Self {
+        let mut retired = Vec::new();
+        live_cuda_functions().lock().unwrap().retain(|&f, owner| {
+            let gone = freed(owner);
+            if gone {
+                retired.push((f, *owner));
+            }
+            !gone
+        });
+        Self(retired)
+    }
+
+    /// The functions of `ctx`.
+    pub(super) fn of_context(ctx: u64) -> Self {
+        Self::of(|owner| owner.ctx == ctx)
+    }
+
+    /// The driver freed none of them after all.
+    pub(super) fn kept(self) {
+        live_cuda_functions().lock().unwrap().extend(self.0);
+    }
+}
+
+/// The owner of a launchable this process handed out and has not freed. The
+/// request being dispatched uses the module or library with it, so neither is
+/// unloaded by another connection until the driver call made with it is done.
+fn cuda_function_owner(function: u64) -> CuResult<FunctionOwner> {
+    let owner = live_cuda_functions()
         .lock()
         .unwrap()
-        .contains(&function)
-        .then_some(())
-        .ok_or(CUDA_ERROR_INVALID_HANDLE)
+        .get(&function)
+        .copied()
+        .ok_or(CUDA_ERROR_INVALID_HANDLE)?;
+    let live = (owner.module == 0 || super::module_is_live(owner.module))
+        && (owner.library == 0
+            || super::worker_handle_use(&super::WORKER_LIBRARIES, owner.library));
+    live.then_some(owner).ok_or(CUDA_ERROR_INVALID_HANDLE)
+}
+
+fn validate_cuda_function(function: u64) -> CuResult<()> {
+    cuda_function_owner(function).map(|_| ())
+}
+
+#[cfg(test)]
+mod live_function_tests {
+    use super::{register_cuda_function, validate_cuda_function, FunctionOwner, RetiredFunctions};
+    use crate::host::{
+        worker_handle_register, worker_handle_take, worker_module_register, worker_module_take,
+        WORKER_LIBRARIES,
+    };
+
+    // A CUfunction is freed with its module and its context, a CUkernel with
+    // its library; those of any other owner stay launchable.
+    #[test]
+    fn a_function_is_refused_once_its_owner_is_freed() {
+        let refused = Err(super::CUDA_ERROR_INVALID_HANDLE);
+        let ctx = 0x7f53_0000_1000;
+        let (module, other_module, library) =
+            (0x7f53_0001_1000, 0x7f53_0001_2000, 0x7f53_0001_3000);
+        worker_module_register(module, 0);
+        worker_module_register(other_module, 0);
+        worker_handle_register(&WORKER_LIBRARIES, library, 0);
+        let of = |module, library, ctx| FunctionOwner {
+            module,
+            library,
+            ctx,
+        };
+        let functions = [
+            (0x7f53_0000_3000, of(module, 0, 0)),
+            (0x7f53_0000_4000, of(other_module, 0, 0)),
+            (0x7f53_0000_5000, of(0, library, 0)),
+            (0x7f53_0000_6000, of(0, library, ctx)),
+        ];
+        for (function, owner) in functions {
+            register_cuda_function(function, owner);
+        }
+        let expect = |live: [bool; 4]| {
+            for ((function, owner), live) in functions.into_iter().zip(live) {
+                let expected = if live { Ok(()) } else { refused };
+                assert_eq!(validate_cuda_function(function), expected, "{owner:?}");
+            }
+        };
+        expect([true; 4]);
+        assert!(worker_module_take(module));
+        expect([false, true, true, true]);
+        RetiredFunctions::of_context(ctx).kept();
+        expect([false, true, true, true]);
+        RetiredFunctions::of_context(ctx);
+        expect([false, true, true, false]);
+        assert!(worker_handle_take(&WORKER_LIBRARIES, library));
+        expect([false, true, false, false]);
+        assert!(worker_module_take(other_module));
+    }
+}
+
+/// The copy of a guest module image to hand to `cuModuleLoadData` or
+/// `cuLibraryLoadData`. Both take a bare pointer: the driver finds the end of
+/// the image from the image itself (ELF tables, fatbin sizes, the NUL after PTX
+/// text), so an image that names bytes outside itself makes the driver read
+/// this process's heap, and the guest reads the loaded module back. Refuse
+/// those, and end the copy with a zeroed fatbin header's worth of bytes: that
+/// terminates text and stops a driver looking for one more container. Without
+/// a length the driver cannot tell these bytes from the image's own, so only a
+/// parser already past the end of what the guest sent ever reads them.
+fn checked_module_image(image: &[u8]) -> CuResult<Vec<u8>> {
+    module_image_is_self_contained(image)
+        .then(|| [image, &[0; 16]].concat())
+        .ok_or(CUDA_ERROR_INVALID_IMAGE)
+}
+
+fn module_image_is_self_contained(image: &[u8]) -> bool {
+    // `__fatBinC_Wrapper_t` and the legacy `__cudaFatCudaBinary` hold
+    // pointers, which from a guest would be host addresses.
+    const POINTER_FORMATS: [u32; 2] = [0x4662_43b1, 0x1ee5_5a01];
+    if image.starts_with(b"\x7fELF") {
+        cubin_extents(image).is_some()
+    } else if image.starts_with(&FATBIN_MAGIC) {
+        fatbin_extents(image).is_some()
+    } else {
+        // Anything else is PTX text, which ends at the NUL the copy adds.
+        !le_field(image, 0, 4).is_some_and(|magic| POINTER_FORMATS.contains(&(magic as u32)))
+    }
+}
+
+const FATBIN_MAGIC: [u8; 4] = 0xba55_ed50_u32.to_le_bytes();
+
+/// The little-endian unsigned field of `width` bytes at `at`.
+fn le_field(bytes: &[u8], at: usize, width: usize) -> Option<u64> {
+    let mut value = [0u8; 8];
+    value[..width].copy_from_slice(bytes.get(at..at.checked_add(width)?)?);
+    Some(u64::from_le_bytes(value))
+}
+
+/// The `len` bytes at `offset`, if `bytes` has them all.
+fn extent(bytes: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    bytes.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+/// `Some` if the header tables of a cubin (a little-endian ELF64, the layout
+/// the guest shims size) and every segment and section they list lie inside it.
+fn cubin_extents(elf: &[u8]) -> Option<()> {
+    let field = |at, width| le_field(elf, at, width);
+    // An empty table, segment or section names no bytes, wherever its offset
+    // points.
+    let contents = |offset, len| match len {
+        0 => Some(&[][..]),
+        _ => extent(elf, offset, len),
+    };
+    if elf.get(4..6)? != [2, 1] {
+        return None; // not ELFCLASS64, ELFDATA2LSB
+    }
+    let (phoff, phentsize, phnum) = (field(0x20, 8)?, field(0x36, 2)?, field(0x38, 2)?);
+    let (shoff, shentsize, shnum) = (field(0x28, 8)?, field(0x3a, 2)?, field(0x3c, 2)?);
+    let shstrndx = field(0x3e, 2)?;
+    // Extended numbering keeps the real counts in section 0, and the name
+    // table is found by index: neither may point past the section table.
+    if phnum == 0xffff || (shnum == 0 && shoff != 0) || shstrndx >= shnum.max(1) {
+        return None;
+    }
+    if (phnum > 0 && phentsize < 56) || (shnum > 0 && shentsize < 64) {
+        return None;
+    }
+    let segments = contents(phoff, phentsize * phnum)?;
+    for segment in segments.chunks_exact(phentsize.max(1) as usize) {
+        // p_offset, p_filesz
+        contents(le_field(segment, 8, 8)?, le_field(segment, 32, 8)?)?;
+    }
+    let sections = contents(shoff, shentsize * shnum)?;
+    for section in sections.chunks_exact(shentsize.max(1) as usize) {
+        // sh_offset, sh_size; an SHT_NOBITS section has no bytes in the file.
+        if le_field(section, 4, 4)? != 8 {
+            contents(le_field(section, 24, 8)?, le_field(section, 32, 8)?)?;
+        }
+    }
+    Some(())
+}
+
+/// `Some` if a fatbin container, its entries, any cubin stored in one, and any
+/// container chained directly behind it (the driver walks those too) lie
+/// inside `image`.
+fn fatbin_extents(mut image: &[u8]) -> Option<()> {
+    while image.starts_with(&FATBIN_MAGIC) {
+        // u32 magic, u16 version, u16 headerSize, u64 fatSize (without header).
+        let header = le_field(image, 6, 2)?;
+        if header < 16 {
+            return None;
+        }
+        let mut entries = extent(image, header, le_field(image, 8, 8)?)?;
+        image = &image[header as usize + entries.len()..];
+        while !entries.is_empty() {
+            // u16 kind, u16 version, u32 headerSize, u64 size (padded),
+            // u32 compressedSize, ...: 64 bytes or more, then the payload.
+            let header = le_field(entries, 4, 4)?;
+            if header < 64 {
+                return None;
+            }
+            let payload = extent(entries, header, le_field(entries, 8, 8)?)?;
+            if le_field(entries, 16, 4)? > payload.len() as u64 {
+                return None;
+            }
+            if payload.starts_with(b"\x7fELF") {
+                cubin_extents(payload)?;
+            }
+            entries = &entries[header as usize + payload.len()..];
+        }
+    }
+    Some(())
 }
 
 #[repr(C)]
@@ -115,6 +338,11 @@ pub struct GpuBackend {
     ctx_get_stream_priority_range: unsafe extern "C" fn(*mut c_int, *mut c_int) -> CuResultCode,
     primary_ctx_retain: unsafe extern "C" fn(*mut *mut c_void, c_int) -> CuResultCode,
     primary_ctx_release: unsafe extern "C" fn(c_int) -> CuResultCode,
+    primary_ctx_get_state:
+        Option<unsafe extern "C" fn(c_int, *mut c_uint, *mut c_int) -> CuResultCode>,
+    /// The context current on this backend's serving thread, as the context
+    /// calls below leave it (see [`Backend::ctx_get_current`]).
+    current_ctx: u64,
     module_load_data: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> CuResultCode,
     module_get_function:
         unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> CuResultCode,
@@ -144,8 +372,7 @@ pub struct GpuBackend {
         Option<unsafe extern "C" fn(*mut c_int, c_int, *mut c_void, c_int) -> CuResultCode>,
     kernel_set_attribute:
         Option<unsafe extern "C" fn(c_int, c_int, *mut c_void, c_int) -> CuResultCode>,
-    cuda_library_builds: std::collections::HashMap<u64, (u32, Vec<Vec<u8>>)>,
-    next_cuda_library_build: u64,
+    cuda_library_builds: LibraryBuilds,
     live_cuda_libraries: std::collections::HashSet<u64>,
     /// The module `cuLibraryGetModule` handed out for a live library. The
     /// library owns it: it is a usable module (`LIBRARY_MODULES`) for as long
@@ -193,12 +420,6 @@ pub struct GpuBackend {
     mem_host_get_device_pointer:
         Option<unsafe extern "C" fn(*mut u64, *mut c_void, c_uint) -> CuResultCode>,
     mem_host_unregister: Option<unsafe extern "C" fn(*mut c_void) -> CuResultCode>,
-    /// `cuMemAllocHost_v2` / `cuMemFreeHost` — allocate pinned host memory, used
-    /// for the gather/scatter staging buffer on heavily-fragmented zero-copy
-    /// transfers. `None` on very old drivers (then the fragmented path DMAs each
-    /// segment directly).
-    mem_host_alloc: Option<unsafe extern "C" fn(*mut *mut c_void, usize) -> CuResultCode>,
-    mem_free_host: Option<unsafe extern "C" fn(*mut c_void) -> CuResultCode>,
     #[allow(clippy::type_complexity)]
     launch_kernel: unsafe extern "C" fn(
         *mut c_void,
@@ -344,8 +565,11 @@ pub struct GpuBackend {
     /// snapshot of its (frozen) parent's map — the descriptors are real host
     /// pointers valid in the shared primary context, so copying the id→pointer
     /// pairs is enough. Lock cost is negligible: every access already sits
-    /// behind a guest round-trip.
-    vhandles: std::sync::Arc<std::sync::Mutex<VhTable>>,
+    /// behind a guest round-trip. The copy names the parent's objects, so it
+    /// comes with the parent's [`LineageLock`] (see [`Handles`]).
+    vhandles: std::sync::Arc<VhMap>,
+    /// `vhandles` is the one table every channel of a clone worker uses.
+    shares_vhandles: bool,
     /// Host mappings of guest RAM, each `(gpa_start, host_va, len)`, for
     /// zero-copy `memcpy_gpa_*` (via `krun_get_guest_ram`). Empty outside a
     /// microVM / on older libkrun. Guest RAM is usually split into a low and a
@@ -373,11 +597,138 @@ pub struct GpuBackend {
     /// Whether lazy guest-RAM pinning has been attempted (once per backend).
     guest_ram_pin_tried: bool,
     shm_pin_tried: bool,
-    /// Reusable pinned host staging buffer `(addr, capacity)` for the gather /
-    /// scatter path on fragmented zero-copy transfers. Held as an address (not a
-    /// pointer) so the backend stays `Send`; 0 until first needed, grown on
-    /// demand, freed on drop.
-    staging: (usize, usize),
+    /// Reusable pinned host staging buffer for the gather / scatter path on
+    /// fragmented zero-copy transfers. Empty until first needed, grown on
+    /// demand, released on drop.
+    staging: StagingBuffer,
+}
+
+/// The staging buffer of fragmented zero-copy transfers: an anonymous mapping
+/// the backend owns, pinned like guest RAM with a best-effort
+/// `cuMemHostRegister` (unpinned it is only slower). Held as an address (not a
+/// pointer) so the backend stays `Send`; `addr` is 0 while there is none.
+///
+/// It must not be driver memory (`cuMemAllocHost`). The driver frees that with
+/// the context it was allocated in, and the guest decides when that happens
+/// (`CtxDestroy`, or the `PrimaryCtxRelease` that drops the primary context),
+/// so the address cached here would dangle for the next transfer. With a
+/// mapping of our own, losing the context loses only the pin.
+#[derive(Default)]
+struct StagingBuffer {
+    addr: usize,
+    cap: usize,
+    /// Whether `ensure` pinned the mapping (to unregister before unmapping it).
+    registered: bool,
+}
+
+impl StagingBuffer {
+    /// A buffer of at least `size` bytes, the current one if it is big enough.
+    /// `None` if it cannot be mapped.
+    #[cfg(unix)]
+    fn ensure(
+        &mut self,
+        size: usize,
+        register: Option<unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CuResultCode>,
+        unregister: Option<unsafe extern "C" fn(*mut c_void) -> CuResultCode>,
+    ) -> Option<*mut u8> {
+        if self.addr != 0 && self.cap >= size {
+            return Some(self.addr as *mut u8);
+        }
+        self.release(unregister);
+        // Whole pages, as the driver pins them.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        let cap = size.checked_next_multiple_of(page)?;
+        // SAFETY: a fresh anonymous mapping; nothing else refers to it.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                cap,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return None;
+        }
+        self.addr = p as usize;
+        self.cap = cap;
+        if let Some(reg) = register {
+            // SAFETY: [p, p+cap) is the live mapping made above.
+            // 1 = CU_MEMHOSTREGISTER_PORTABLE: pinned for every context, as
+            // `cuMemAllocHost` memory is.
+            self.registered = unsafe { reg(p, cap, 1) } == 0;
+        }
+        Some(p as *mut u8)
+    }
+
+    #[cfg(not(unix))]
+    fn ensure(
+        &mut self,
+        _size: usize,
+        _register: Option<unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CuResultCode>,
+        _unregister: Option<unsafe extern "C" fn(*mut c_void) -> CuResultCode>,
+    ) -> Option<*mut u8> {
+        None
+    }
+
+    /// Unpin and unmap the buffer, if there is one.
+    fn release(&mut self, unregister: Option<unsafe extern "C" fn(*mut c_void) -> CuResultCode>) {
+        let Self {
+            addr,
+            cap,
+            registered,
+        } = std::mem::take(self);
+        if addr == 0 {
+            return;
+        }
+        if let (true, Some(unreg)) = (registered, unregister) {
+            // SAFETY: we registered exactly this range. A failure is ignored:
+            // the context it was pinned into may be gone, and the pin with it.
+            unsafe { unreg(addr as *mut c_void) };
+        }
+        // SAFETY: `addr` is a mapping of `cap` bytes made by `ensure`, and no
+        // transfer is using it (they are synchronous).
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(addr as *mut c_void, cap)
+        };
+        #[cfg(not(unix))]
+        let _ = cap;
+    }
+}
+
+/// Live `cuMemHostAlloc` file mappings across every connection this process
+/// serves: the sum of all backends' `mapped_host_files`. Each one is a mapping
+/// of this process, which machines may share and whose mapping count the kernel
+/// limits (`vm.max_map_count`, 65530 by default). At that limit the thread for
+/// a new connection cannot be started, or aborts the process as it starts.
+static MAPPED_HOST_FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `cuMemHostAlloc` file mappings one connection may hold at a time. The guest
+/// names the file and may name the same one every time, so the size cap on a
+/// mapping does not bound how many of them it makes this process hold.
+#[cfg(target_os = "linux")]
+const MAX_HOST_ALLOCATIONS: usize = 128;
+
+/// `cuMemHostAlloc` file mappings all connections of this process may hold
+/// together: far enough below the kernel's limit that no number of connections
+/// uses up the mappings the process needs to serve the others.
+#[cfg(target_os = "linux")]
+const MAX_PROCESS_HOST_ALLOCATIONS: usize = 16 * 1024;
+
+/// Count one more host-allocation mapping in `live` for a connection that
+/// holds `held` of them. `false`, with nothing counted, at either cap.
+#[cfg(target_os = "linux")]
+fn reserve_host_file_mapping(live: &std::sync::atomic::AtomicUsize, held: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    held < MAX_HOST_ALLOCATIONS
+        && live
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                (live < MAX_PROCESS_HOST_ALLOCATIONS).then_some(live + 1)
+            })
+            .is_ok()
 }
 
 /// Above this segment count, a fragmented zero-copy transfer gathers into one
@@ -605,7 +956,16 @@ struct Cublas {
 /// prefixes. Removes the need to export `SMOLVM_*_LIB` on typical hosts, where
 /// the toolkit lives under `/opt/cuda` or `/usr/local/cuda` without ldconfig
 /// entries.
+///
+/// The library stays loaded for the life of the process: an object created in
+/// it can outlive the backend that opened it (see [`SHARED_OBJECTS`]).
 pub(super) fn open_host_lib(env_var: &str, sonames: &[&str]) -> Result<Library, String> {
+    let lib = find_host_lib(env_var, sonames)?;
+    std::mem::forget(find_host_lib(env_var, sonames));
+    Ok(lib)
+}
+
+fn find_host_lib(env_var: &str, sonames: &[&str]) -> Result<Library, String> {
     if let Ok(path) = std::env::var(env_var) {
         // SAFETY: loading a user-designated shared library.
         return unsafe { Library::new(&path).map_err(|e| format!("load {path}: {e}")) };
@@ -688,6 +1048,66 @@ impl Nvcomp {
     }
 }
 
+/// The incremental `cuLibraryLoadData` builds open on one connection
+/// (generic library id 6, functions 3..=5 and 10). Images are buffered in
+/// host memory until their build is completed or cancelled, so the byte
+/// budget is charged over every open build, not per build, and the number
+/// of open builds is bounded: the guest shim opens one per thread inside
+/// `cuLibraryLoadData` and closes it before returning, but a guest that
+/// speaks the protocol itself may open any number and never close them.
+#[derive(Default)]
+struct LibraryBuilds {
+    builds: std::collections::HashMap<u64, (u32, Vec<Vec<u8>>)>,
+    next: u64,
+}
+
+impl LibraryBuilds {
+    /// One primary image plus up to 4096 v2 prelinked dependencies.
+    const MAX_IMAGES: usize = 4097;
+    /// Image bytes buffered across every open build on the connection.
+    const MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+    /// Builds open at once: one per guest thread inside `cuLibraryLoadData`.
+    const MAX_OPEN: usize = 64;
+
+    /// Open an empty build of `kind`; `None` when too many are already open.
+    fn open(&mut self, kind: u32) -> Option<u64> {
+        if self.builds.len() >= Self::MAX_OPEN {
+            return None;
+        }
+        let build = self.next.max(1);
+        self.next = build.wrapping_add(1).max(1);
+        self.builds.insert(build, (kind, Vec::new()));
+        Some(build)
+    }
+
+    /// Append `image` to `build`; `false` when the build is unknown, the
+    /// image empty, or a limit would be exceeded.
+    fn add_image(&mut self, build: u64, image: Vec<u8>) -> bool {
+        let total = self
+            .builds
+            .values()
+            .flat_map(|(_, images)| images)
+            .try_fold(0usize, |n, image| n.checked_add(image.len()))
+            .and_then(|n| n.checked_add(image.len()));
+        let Some((_, images)) = self.builds.get_mut(&build) else {
+            return false;
+        };
+        if image.is_empty()
+            || images.len() >= Self::MAX_IMAGES
+            || total.is_none_or(|n| n > Self::MAX_BYTES)
+        {
+            return false;
+        }
+        images.push(image);
+        true
+    }
+
+    /// Close `build`, returning its kind and images.
+    fn take(&mut self, build: u64) -> Option<(u32, Vec<Vec<u8>>)> {
+        self.builds.remove(&build)
+    }
+}
+
 unsafe fn sym<T>(lib: &Library, name: &[u8]) -> Result<T, String> {
     let s: Symbol<T> = lib
         .get(name)
@@ -733,6 +1153,8 @@ impl GpuBackend {
                     b"cuDevicePrimaryCtxRelease_v2\0",
                     b"cuDevicePrimaryCtxRelease\0",
                 )?,
+                primary_ctx_get_state: sym(&lib, b"cuDevicePrimaryCtxGetState\0").ok(),
+                current_ctx: 0,
                 module_load_data: sym(&lib, b"cuModuleLoadData\0")?,
                 module_get_function: sym(&lib, b"cuModuleGetFunction\0")?,
                 module_get_global: sym2(&lib, b"cuModuleGetGlobal_v2\0", b"cuModuleGetGlobal\0")?,
@@ -745,8 +1167,7 @@ impl GpuBackend {
                 kernel_get_function: sym(&lib, b"cuKernelGetFunction\0").ok(),
                 kernel_get_attribute: sym(&lib, b"cuKernelGetAttribute\0").ok(),
                 kernel_set_attribute: sym(&lib, b"cuKernelSetAttribute\0").ok(),
-                cuda_library_builds: std::collections::HashMap::new(),
-                next_cuda_library_build: 1,
+                cuda_library_builds: LibraryBuilds::default(),
                 live_cuda_libraries: std::collections::HashSet::new(),
                 cuda_library_modules: std::collections::HashMap::new(),
                 func_get_param_info: sym(&lib, b"cuFuncGetParamInfo\0").ok(),
@@ -781,8 +1202,6 @@ impl GpuBackend {
                 )
                 .ok(),
                 mem_host_unregister: sym(&lib, b"cuMemHostUnregister\0").ok(),
-                mem_host_alloc: sym(&lib, b"cuMemAllocHost_v2\0").ok(),
-                mem_free_host: sym(&lib, b"cuMemFreeHost\0").ok(),
                 launch_kernel: sym(&lib, b"cuLaunchKernel\0")?,
                 ctx_synchronize: sym(&lib, b"cuCtxSynchronize\0")?,
                 stream_create: sym(&lib, b"cuStreamCreate\0")?,
@@ -864,19 +1283,15 @@ impl GpuBackend {
                     // snapshot adoption loses handles created after the
                     // snapshot (guest creates a cuBLAS handle on one channel,
                     // GEMMs flow on another → vh-miss → NOT_INITIALIZED).
-                    static WORKER_VHANDLES: std::sync::OnceLock<
-                        std::sync::Arc<std::sync::Mutex<VhTable>>,
-                    > = std::sync::OnceLock::new();
+                    static WORKER_VHANDLES: std::sync::OnceLock<std::sync::Arc<VhMap>> =
+                        std::sync::OnceLock::new();
                     WORKER_VHANDLES
-                        .get_or_init(|| {
-                            std::sync::Arc::new(std::sync::Mutex::new(
-                                std::collections::HashMap::new(),
-                            ))
-                        })
+                        .get_or_init(|| std::sync::Arc::new(VhMap::default()))
                         .clone()
                 } else {
-                    std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
+                    std::sync::Arc::new(VhMap::default())
                 },
+                shares_vhandles: std::env::var_os("SMOLVM_CUDA_CLONE_LAYOUT").is_some(),
                 cublaslt: None,
                 cudnn_bn: None,
                 guest_ram: Vec::new(),
@@ -888,11 +1303,31 @@ impl GpuBackend {
                 mapped_host_files: Vec::new(),
                 guest_ram_pin_tried: false,
                 shm_pin_tried: false,
-                staging: (0, 0),
+                staging: StagingBuffer::default(),
                 _lib: lib,
             };
             Ok(b)
         }
+    }
+
+    /// The driver took the current context off this thread's context stack
+    /// (`cuCtxDestroy` of it, or `cuCtxSetCurrent(NULL)`), which makes the
+    /// one pushed before it, if any, current again: ask which.
+    fn current_ctx_popped(&mut self) {
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        let status = unsafe { (self.ctx_get_current)(&mut ctx) };
+        self.current_ctx = if status == 0 { ctx as u64 } else { 0 };
+    }
+
+    /// Take a library, its module and what came from them out of use before the
+    /// driver frees them: the claims wait out a request on another connection
+    /// that is still using one. Returns the module with its context.
+    fn retire_library(&mut self, library: u64) -> Option<(u64, u64)> {
+        super::worker_handle_take(&super::WORKER_LIBRARIES, library);
+        let module = self.cuda_library_modules.remove(&library)?;
+        let ctx = super::module_context(module);
+        super::worker_handle_take(&super::LIBRARY_MODULES, module);
+        Some((module, ctx))
     }
 
     /// Driver Library API bridge used by generic library id 6, functions
@@ -903,10 +1338,6 @@ impl GpuBackend {
         func: u16,
         args: &[u8],
     ) -> Option<CuResult<(i32, Vec<u8>)>> {
-        // One primary image plus up to 4096 v2 prelinked dependencies.
-        const MAX_IMAGES: usize = 4097;
-        const MAX_LIBRARY_BYTES: usize = 2 * 1024 * 1024 * 1024;
-
         let read_handle = |bytes: &[u8]| -> Result<u64, c_int> {
             bytes
                 .get(..8)
@@ -925,9 +1356,9 @@ impl GpuBackend {
                 .then_some(library)
                 .ok_or(CUDA_ERROR_INVALID_HANDLE)
         };
-        let read_kernel = |bytes: &[u8]| -> Result<u64, c_int> {
+        let read_kernel = |bytes: &[u8]| -> Result<(u64, FunctionOwner), c_int> {
             let kernel = read_handle(bytes)?;
-            validate_cuda_function(kernel).map(|()| kernel)
+            cuda_function_owner(kernel).map(|owner| (kernel, owner))
         };
         let read_module = |bytes: &[u8]| -> Result<u64, c_int> {
             let module = read_handle(bytes)?;
@@ -954,39 +1385,29 @@ impl GpuBackend {
                     .map(u32::from_le_bytes)
                     .filter(|kind| *kind <= 2)
                     .ok_or(CUDA_ERROR_INVALID_VALUE);
-                match kind {
-                    Ok(kind) => {
-                        let build = self.next_cuda_library_build.max(1);
-                        self.next_cuda_library_build = build.wrapping_add(1).max(1);
-                        self.cuda_library_builds.insert(build, (kind, Vec::new()));
-                        response(0, build as *mut c_void)
-                    }
+                match kind.map(|kind| self.cuda_library_builds.open(kind)) {
+                    Ok(Some(build)) => response(0, build as *mut c_void),
+                    Ok(None) => response(CUDA_ERROR_INVALID_VALUE, std::ptr::null_mut()),
                     Err(status) => response(status, std::ptr::null_mut()),
                 }
             }
             4 => match read_handle(args) {
-                Ok(build) => match self.cuda_library_builds.get_mut(&build) {
-                    Some((_, images)) => {
-                        let total = images
-                            .iter()
-                            .try_fold(0usize, |n, image| n.checked_add(image.len()))
-                            .and_then(|n| n.checked_add(args.len().saturating_sub(8)));
-                        if images.len() >= MAX_IMAGES
-                            || total.is_none_or(|n| n > MAX_LIBRARY_BYTES)
-                            || args.len() <= 8
-                        {
-                            response(CUDA_ERROR_INVALID_VALUE, std::ptr::null_mut())
-                        } else {
-                            images.push(args[8..].to_vec());
-                            response(0, std::ptr::null_mut())
-                        }
-                    }
-                    None => response(CUDA_ERROR_INVALID_VALUE, std::ptr::null_mut()),
-                },
+                Ok(_) if args.len() <= 8 => {
+                    response(CUDA_ERROR_INVALID_VALUE, std::ptr::null_mut())
+                }
+                Ok(build) => {
+                    let added = checked_module_image(&args[8..]).and_then(|image| {
+                        self.cuda_library_builds
+                            .add_image(build, image)
+                            .then_some(())
+                            .ok_or(CUDA_ERROR_INVALID_VALUE)
+                    });
+                    response(added.err().unwrap_or(0), std::ptr::null_mut())
+                }
                 Err(status) => response(status, std::ptr::null_mut()),
             },
             5 => match read_handle(args) {
-                Ok(build) => match self.cuda_library_builds.remove(&build) {
+                Ok(build) => match self.cuda_library_builds.take(build) {
                     Some((kind, images)) if !images.is_empty() => {
                         let Some(load) = self.library_load_data else {
                             return Some(response(CUDA_ERROR_NOT_SUPPORTED, std::ptr::null_mut()));
@@ -1030,6 +1451,11 @@ impl GpuBackend {
                             };
                             if status == 0 {
                                 self.live_cuda_libraries.insert(library as u64);
+                                super::worker_handle_register(
+                                    &super::WORKER_LIBRARIES,
+                                    library as u64,
+                                    0,
+                                );
                             }
                             response(status, library)
                         }
@@ -1040,11 +1466,17 @@ impl GpuBackend {
             },
             6 => match (read_library(args), self.library_unload) {
                 (Ok(library), Some(unload)) => {
+                    let module = self.retire_library(library);
+                    let functions = RetiredFunctions::of(|owner| owner.library == library);
                     let status = unsafe { unload(library as *mut c_void) };
                     if status == 0 {
                         self.live_cuda_libraries.remove(&library);
-                        if let Some(module) = self.cuda_library_modules.remove(&library) {
-                            super::worker_handle_take(&super::LIBRARY_MODULES, module);
+                    } else {
+                        functions.kept();
+                        super::worker_handle_register(&super::WORKER_LIBRARIES, library, 0);
+                        if let Some((module, ctx)) = module {
+                            self.cuda_library_modules.insert(library, module);
+                            super::worker_handle_register(&super::LIBRARY_MODULES, module, ctx);
                         }
                     }
                     response(status, std::ptr::null_mut())
@@ -1061,7 +1493,13 @@ impl GpuBackend {
                                 get_kernel(&mut kernel, library as *mut c_void, name.as_ptr())
                             };
                             if status == 0 {
-                                register_cuda_function(kernel as u64);
+                                register_cuda_function(
+                                    kernel as u64,
+                                    FunctionOwner {
+                                        library,
+                                        ..FunctionOwner::default()
+                                    },
+                                );
                             }
                             response(status, kernel)
                         }
@@ -1073,11 +1511,17 @@ impl GpuBackend {
                 _ => response(CUDA_ERROR_INVALID_VALUE, std::ptr::null_mut()),
             },
             8 => match (read_kernel(args), self.kernel_get_function) {
-                (Ok(kernel), Some(get_function)) => {
+                (Ok((kernel, owner)), Some(get_function)) => {
                     let mut function = std::ptr::null_mut();
                     let status = unsafe { get_function(&mut function, kernel as *mut c_void) };
                     if status == 0 {
-                        register_cuda_function(function as u64);
+                        register_cuda_function(
+                            function as u64,
+                            FunctionOwner {
+                                ctx: self.current_ctx,
+                                ..owner
+                            },
+                        );
                     }
                     response(status, function)
                 }
@@ -1090,7 +1534,11 @@ impl GpuBackend {
                     let status = unsafe { get_module(&mut module, library as *mut c_void) };
                     if status == 0 {
                         self.cuda_library_modules.insert(library, module as u64);
-                        super::worker_handle_register(&super::LIBRARY_MODULES, module as u64);
+                        super::worker_handle_register(
+                            &super::LIBRARY_MODULES,
+                            module as u64,
+                            self.current_ctx,
+                        );
                     }
                     response(status, module)
                 }
@@ -1099,7 +1547,7 @@ impl GpuBackend {
             },
             10 => match read_handle(args) {
                 Ok(build) => response(
-                    if self.cuda_library_builds.remove(&build).is_some() {
+                    if self.cuda_library_builds.take(build).is_some() {
                         0
                     } else {
                         CUDA_ERROR_INVALID_VALUE
@@ -1233,6 +1681,14 @@ impl GpuBackend {
                         {
                             return Some(response(CUDA_ERROR_NOT_SUPPORTED, std::ptr::null_mut()));
                         }
+                        // Past either cap the guest falls back to registering
+                        // its own RAM, as it does when the mapping itself fails.
+                        if !reserve_host_file_mapping(
+                            &MAPPED_HOST_FILES,
+                            self.mapped_host_files.len(),
+                        ) {
+                            return Some(response(2, std::ptr::null_mut()));
+                        }
                         let mapping = unsafe {
                             libc::mmap(
                                 std::ptr::null_mut(),
@@ -1244,6 +1700,7 @@ impl GpuBackend {
                             )
                         };
                         if mapping == libc::MAP_FAILED {
+                            MAPPED_HOST_FILES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                             return Some(response(2, std::ptr::null_mut()));
                         }
                         let hva = mapping as u64;
@@ -1252,14 +1709,20 @@ impl GpuBackend {
                             unsafe { (self.device_get_attribute)(&mut unified, 41, 0) };
                         if attribute_status != 0 || unified == 0 {
                             unsafe { libc::munmap(mapping, len_usize) };
+                            MAPPED_HOST_FILES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                             return Some(response(CUDA_ERROR_NOT_SUPPORTED, std::ptr::null_mut()));
                         }
                         let status = unsafe { register(mapping, len_usize, 2) };
                         if status == 0 {
                             self.registered.push((hva, len));
                             self.mapped_host_files.push((hva, len));
+                            // The guest can still shrink the file under the
+                            // mapping; a SIGBUS in it must not take the
+                            // process down (see `GuestFileMap` in host.rs).
+                            super::GuestFileMap::register(hva as usize, len_usize);
                         } else {
                             unsafe { libc::munmap(mapping, len_usize) };
+                            MAPPED_HOST_FILES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         response(status, mapping)
                     }
@@ -1350,27 +1813,61 @@ fn chk(code: CuResultCode) -> CuResult<()> {
 /// fork clone resuming a dead token just starts with an empty map. Lets a
 /// clone's fresh connection adopt a snapshot of its (frozen) parent's handle
 /// map — see [`GpuBackend::begin_session`].
-type VhMap = std::sync::Mutex<VhTable>;
+type VhMap = std::sync::Mutex<Handles>;
 static HANDOFF: std::sync::Mutex<Option<std::collections::HashMap<u64, std::sync::Weak<VhMap>>>> =
     std::sync::Mutex::new(None);
 
 /// Library objects (real pointers) a handoff copied into a second session's
-/// map. The parent is not frozen in general — a golden's reconnect and a
-/// forked guest process both resume a token whose session keeps serving — so
-/// from then on two maps name the object and a destroy on either side only
-/// retires the caller's name: [`vh_retire`] never frees one of these (the
-/// other session would keep handing the freed pointer to the library). Never
-/// freed also means the address is never reused for another object, so the
-/// set stays accurate. Leaks the objects, like `TEMPLATE_GRAPHS` in host.rs.
-static HANDED_OFF: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
+/// map → how many sessions' maps name them. The parent is not frozen in
+/// general — a golden's reconnect and a forked guest process both resume a
+/// token whose session keeps serving — so a destroy on one side only retires
+/// that session's names ([`vh_retire`]): the others would keep handing the
+/// freed pointer to the library. The last session to let go of an object
+/// frees it, and its entry here goes with it.
+static SHARED_OBJECTS: std::sync::Mutex<Option<std::collections::HashMap<u64, usize>>> =
     std::sync::Mutex::new(None);
 
-fn handed_off(real: u64) -> bool {
-    HANDED_OFF
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|s| s.contains(&real))
+/// Serialises the library calls of every session a handoff gave the same
+/// objects. [`SHARED_OBJECTS`] keeps such an object alive; this keeps two
+/// sessions' threads from being inside the library on it at the same moment,
+/// which cuDNN does not allow (its handles and descriptors carry no lock).
+type LineageLock = std::sync::Arc<std::sync::Mutex<()>>;
+
+/// What a session's `vhandles` mutex guards: its handle table, and the lock
+/// its library calls hold (see [`GpuBackend::gen_lib_call`]). They are kept
+/// together so a handoff cannot copy one without the other: whichever token
+/// the table is resumed through, the copy serialises with every session that
+/// can name the same objects.
+#[derive(Clone, Default)]
+struct Handles {
+    table: VhTable,
+    serial: LineageLock,
+}
+
+/// A session forgets `real`. Whether another session's map still names it.
+fn let_go_of_shared(real: u64) -> bool {
+    let mut shared = SHARED_OBJECTS.lock().unwrap();
+    let Some(shared) = shared.as_mut() else {
+        return false;
+    };
+    let Some(sessions) = shared.get_mut(&real) else {
+        return false;
+    };
+    *sessions -= 1;
+    let still_named = *sessions > 0;
+    if !still_named {
+        shared.remove(&real);
+    }
+    still_named
+}
+
+/// The distinct objects a handle table names, each with its kind.
+fn objects_in(table: &VhTable) -> std::collections::HashMap<u64, VhKind> {
+    table
+        .values()
+        .filter(|&&(_, real)| real != 0)
+        .map(|&(kind, real)| (real, kind))
+        .collect()
 }
 
 fn next_lineage_token<V>(taken: &std::collections::HashMap<u64, V>) -> u64 {
@@ -1393,11 +1890,15 @@ fn next_lineage_token<V>(taken: &std::collections::HashMap<u64, V>) -> u64 {
 /// a fresh token and return it. The parent's entries are real host pointers
 /// valid in the shared primary context, so copying id→pointer pairs is enough
 /// for a fork clone to keep using them. The parent may well stay live, so the
-/// copied objects are marked [`HANDED_OFF`] under the parent's map lock (the
-/// lock its destroys hold while they decide whether to free) and outlive
-/// either session's destroy. Closed sessions' entries (dead `Weak`s) are
-/// pruned on the way through.
-fn handoff_register(dst: &std::sync::Arc<VhMap>, resume_token: u64) -> u64 {
+/// copied objects are counted in [`SHARED_OBJECTS`] under the parent's map
+/// lock (the lock its destroys hold while they decide whether to free) and
+/// outlive either session's destroy, and `dst` takes over the parent's
+/// [`LineageLock`] with the table so the two never call the library on one of
+/// them at once. What `dst` held before comes back with the token, for the
+/// caller to destroy. Closed sessions' entries (dead `Weak`s) are pruned on
+/// the way through.
+fn handoff_register(dst: &std::sync::Arc<VhMap>, resume_token: u64) -> (u64, Option<Handles>) {
+    let mut replaced = None;
     let mut reg = HANDOFF.lock().unwrap();
     let reg = reg.get_or_insert_with(std::collections::HashMap::new);
     if resume_token != 0 {
@@ -1407,17 +1908,15 @@ fn handoff_register(dst: &std::sync::Arc<VhMap>, resume_token: u64) -> u64 {
             // on the same mutex and is a no-op anyway.
             if !std::sync::Arc::ptr_eq(&parent, dst) {
                 let parent = parent.lock().unwrap();
-                HANDED_OFF
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(std::collections::HashSet::new)
-                    .extend(
-                        parent
-                            .values()
-                            .map(|&(_, real)| real)
-                            .filter(|&real| real != 0),
-                    );
-                *dst.lock().unwrap() = parent.clone();
+                {
+                    let mut shared = SHARED_OBJECTS.lock().unwrap();
+                    let shared = shared.get_or_insert_with(Default::default);
+                    for real in objects_in(&parent.table).into_keys() {
+                        *shared.entry(real).or_insert(1) += 1;
+                    }
+                }
+                // The table, and with it the lock its objects are used under.
+                replaced = Some(std::mem::replace(&mut *dst.lock().unwrap(), parent.clone()));
             }
         }
     }
@@ -1426,7 +1925,7 @@ fn handoff_register(dst: &std::sync::Arc<VhMap>, resume_token: u64) -> u64 {
     if token != 0 {
         reg.insert(token, std::sync::Arc::downgrade(dst));
     }
-    token
+    (token, replaced)
 }
 
 impl Backend for GpuBackend {
@@ -1434,7 +1933,22 @@ impl Backend for GpuBackend {
         unsafe { chk((self.init)(0)) }
     }
     fn begin_session(&mut self, resume_token: u64) -> u64 {
-        handoff_register(&self.vhandles, resume_token)
+        let (token, replaced) = handoff_register(&self.vhandles, resume_token);
+        if let Some(replaced) = replaced {
+            self.destroy_library_objects(replaced);
+        }
+        token
+    }
+    fn release_library_objects(&mut self) {
+        // A clone worker's channels share one table, whose objects are in use
+        // on the others: they go with the process.
+        if !self.shares_vhandles {
+            let handles = std::mem::take(&mut *self.vhandles.lock().unwrap());
+            self.destroy_library_objects(handles);
+        }
+    }
+    fn end_session(&mut self) {
+        self.release_context_state();
     }
     fn device_get_count(&mut self) -> CuResult<i32> {
         let mut n = 0;
@@ -1507,13 +2021,27 @@ impl Backend for GpuBackend {
     fn ctx_create(&mut self, device: i32) -> CuResult<u64> {
         let mut ctx: *mut c_void = std::ptr::null_mut();
         unsafe { chk((self.ctx_create)(&mut ctx, 0, device))? };
+        self.current_ctx = ctx as u64;
         Ok(ctx as u64)
     }
     fn ctx_destroy(&mut self, ctx: u64) -> CuResult<()> {
-        unsafe { chk((self.ctx_destroy)(ctx as *mut c_void)) }
+        unsafe { chk((self.ctx_destroy)(ctx as *mut c_void))? };
+        if self.current_ctx == ctx {
+            self.current_ctx_popped();
+        }
+        Ok(())
     }
     fn ctx_set_current(&mut self, ctx: u64) -> CuResult<()> {
-        unsafe { chk((self.ctx_set_current)(ctx as *mut c_void)) }
+        unsafe { chk((self.ctx_set_current)(ctx as *mut c_void))? };
+        if ctx == 0 {
+            self.current_ctx_popped();
+        } else {
+            self.current_ctx = ctx;
+        }
+        Ok(())
+    }
+    fn ctx_get_current(&mut self) -> u64 {
+        self.current_ctx
     }
     fn ctx_enable_peer_access(&mut self, peer_ctx: u64, flags: u32) -> CuResult<()> {
         unsafe {
@@ -1544,18 +2072,23 @@ impl Backend for GpuBackend {
         // thread — bind it here so every later call on this connection's
         // serving thread (module load, alloc, launch) has a current context.
         unsafe { chk((self.ctx_set_current)(ctx))? };
+        self.current_ctx = ctx as u64;
         Ok(ctx as u64)
     }
     fn primary_ctx_release(&mut self, device: i32) -> CuResult<()> {
         unsafe { chk((self.primary_ctx_release)(device)) }
     }
+    fn primary_ctx_active(&mut self, device: i32) -> bool {
+        let Some(get_state) = self.primary_ctx_get_state else {
+            return false;
+        };
+        let (mut flags, mut active) = (0, 0);
+        unsafe { get_state(device, &mut flags, &mut active) == 0 && active != 0 }
+    }
     fn module_load_data(&mut self, image: &[u8]) -> CuResult<u64> {
         // cuModuleLoadData reads a NUL-terminated PTX string or a cubin blob.
-        // Ensure a trailing NUL so PTX text is well-formed for the JIT.
-        let mut buf = image.to_vec();
-        if !buf.ends_with(&[0]) {
-            buf.push(0);
-        }
+        // The checked copy ends in NULs so PTX text is well-formed for the JIT.
+        let buf = checked_module_image(image)?;
         let mut module: *mut c_void = std::ptr::null_mut();
         let code = unsafe { (self.module_load_data)(&mut module, buf.as_ptr() as *const c_void) };
         if code != 0 {
@@ -1579,7 +2112,14 @@ impl Backend for GpuBackend {
                 cname.as_ptr(),
             ))?
         };
-        register_cuda_function(func as u64);
+        register_cuda_function(
+            func as u64,
+            FunctionOwner {
+                module,
+                library: 0,
+                ctx: super::module_context(module),
+            },
+        );
         Ok(func as u64)
     }
     fn module_get_global(&mut self, module: u64, name: &str) -> CuResult<(u64, u64)> {
@@ -1597,7 +2137,12 @@ impl Backend for GpuBackend {
         Ok((dptr, bytes as u64))
     }
     fn module_unload(&mut self, module: u64) -> CuResult<()> {
-        unsafe { chk((self.module_unload)(module as *mut c_void)) }
+        let functions = RetiredFunctions::of(|owner| owner.module == module);
+        let unloaded = unsafe { chk((self.module_unload)(module as *mut c_void)) };
+        if unloaded.is_err() {
+            functions.kept();
+        }
+        unloaded
     }
     fn func_get_param_info(&mut self, function: u64) -> CuResult<Vec<u32>> {
         // CUDA 12.4+. Walk parameter indices until INVALID_VALUE marks the end.
@@ -1876,29 +2421,17 @@ impl Backend for GpuBackend {
     }
 
     #[cfg(unix)]
-    fn set_guest_ram_procmem(&mut self, pid: u32, regions: Vec<(u64, u64, u64)>) -> bool {
-        // Only install the clone regions if we can actually open its /proc/mem.
-        // Their host VAs live in the CLONE's address space, so without proc_mem
-        // the normal GPA path would deref foreign pointers — leave guest_ram
-        // empty on failure so memcpy_gpa returns NOT_FOUND and the shim falls
-        // back to the (safe) ring-copy path instead.
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(format!("/proc/{pid}/mem"))
-        {
-            Ok(f) => {
-                self.proc_mem = Some(f);
-                self.proc_mem_regions = regions;
-                true
-            }
-            Err(e) => {
-                eprintln!(
-                    "clone-worker: /proc/{pid}/mem open failed ({e}); proc-mem off, ring copy"
-                );
-                false
-            }
-        }
+    fn set_guest_ram_procmem(&mut self, mem: std::fs::File, regions: Vec<(u64, u64, u64)>) -> bool {
+        // `mem` is the clone's /proc/<pid>/mem as the embedder opened it while
+        // it could still tell whose memory that was. Nothing here opens one by
+        // pid: the number may have passed to another process since, and a
+        // root daemon or worker could open any. The regions' host VAs live in
+        // the CLONE's address space and are only ever offsets into `mem`, so
+        // they stay out of `guest_ram`, where the normal GPA path would deref
+        // them.
+        self.proc_mem = Some(mem);
+        self.proc_mem_regions = regions;
+        true
     }
 
     fn gpa_to_hva(&mut self, gpa: u64, len: u64) -> Option<u64> {
@@ -3068,8 +3601,8 @@ impl Backend for GpuBackend {
         // The golden's handle names the same kind of object as the worker's
         // re-created one, which its create call just recorded.
         let mut vh = self.vhandles.lock().unwrap();
-        if let Some(&entry) = vh.get(&real) {
-            vh.insert(golden, entry);
+        if let Some(&entry) = vh.table.get(&real) {
+            vh.table.insert(golden, entry);
         }
     }
 }
@@ -3107,13 +3640,40 @@ fn cudnn_attr_bytes(count: i64, attr_type: i32) -> Option<usize> {
         .filter(|&bytes| bytes <= crate::proto::MAX_MSG)
 }
 
+/// `CUDNN_ATTR_TENSOR_IS_BY_VALUE`: the tensor's data is a scalar in host memory.
+const CUDNN_ATTR_TENSOR_IS_BY_VALUE: i32 = 908;
+/// `CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION`: setting it deserializes a
+/// whole execution plan, tensors included.
+const CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION: i32 = 405;
+
+/// Whether a `cudnnBackendSetAttribute` of `name` with the element bytes
+/// `elems` could give cuDNN a pass-by-value tensor. cuDNN reads the
+/// variant-pack pointer of such a tensor on the CPU, as HOST memory, when a
+/// plan executes, and every `VOID_PTR` on this wire is a value the guest chose,
+/// forwarded as a device address for the driver to check. Read as a host
+/// address it would let the guest pick what this process reads. So no tensor
+/// may become by-value: the flag may only be cleared (every byte zero,
+/// whatever element type the guest claims), and a serialized plan, which
+/// brings its own tensors with their flags, is not loaded at all.
+fn cudnn_sets_by_value(name: i32, elems: &[u8]) -> bool {
+    match name {
+        CUDNN_ATTR_TENSOR_IS_BY_VALUE => elems.iter().any(|&b| b != 0),
+        CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION => true,
+        _ => false,
+    }
+}
+
 /// The 6-function cuDNN v8 **backend (graph) API** PyTorch uses for convolution.
 /// Descriptors and device pointers passing through are the server's real host
 /// pointers (opaque to the guest), so attribute arrays forward as raw bytes.
+/// Pass-by-value tensors are refused (see [`cudnn_sets_by_value`]).
 struct CudnnBackend {
     _lib: Library,
     create: unsafe extern "C" fn(c_int, *mut *mut c_void) -> c_int,
     destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
+    /// `cudnnDestroy`, for a handle whose destroy waited for the descriptors
+    /// holding it (see [`Holds`]).
+    destroy_handle: unsafe extern "C" fn(*mut c_void) -> c_int,
     set_attr: unsafe extern "C" fn(*mut c_void, c_int, c_int, i64, *const c_void) -> c_int,
     get_attr: unsafe extern "C" fn(*mut c_void, c_int, c_int, i64, *mut i64, *mut c_void) -> c_int,
     finalize: unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -3130,6 +3690,7 @@ impl CudnnBackend {
             let b = CudnnBackend {
                 create: sym(&lib, b"cudnnBackendCreateDescriptor\0")?,
                 destroy: sym(&lib, b"cudnnBackendDestroyDescriptor\0")?,
+                destroy_handle: sym(&lib, b"cudnnDestroy\0")?,
                 set_attr: sym(&lib, b"cudnnBackendSetAttribute\0")?,
                 get_attr: sym(&lib, b"cudnnBackendGetAttribute\0")?,
                 finalize: sym(&lib, b"cudnnBackendFinalize\0")?,
@@ -3149,7 +3710,9 @@ impl CudnnBackend {
         /// `cudnnBackendAttributeType_t` values whose 8-byte elements are
         /// handles the guest may know only by virtual id: HANDLE(0) — the
         /// cudnnHandle_t itself — and BACKEND_DESCRIPTOR(15). VOID_PTR(6)
-        /// elements are device pointers (untagged), translated harmlessly.
+        /// elements are device pointers (untagged), translated harmlessly:
+        /// no tensor is by-value (see `cudnn_sets_by_value`), so cuDNN never
+        /// reads one as host memory.
         fn handle_bearing(ty: i32) -> bool {
             matches!(ty, 0 | 6 | 15)
         }
@@ -3160,6 +3723,17 @@ impl CudnnBackend {
             } else {
                 VhKind::CudnnBackendDescriptor
             }
+        }
+        // Bytes of fixed arguments each call reads at fixed offsets below. The
+        // guest chooses the blob's length, so a shorter one is refused here.
+        let fixed = match func {
+            0 => 4,
+            1 | 4 => 8,
+            2 | 3 | 5 => 24,
+            _ => 0,
+        };
+        if args.len() < fixed {
+            return (CUDA_ERROR_INVALID_VALUE, Vec::new());
         }
         let rd_u64 = |a: &[u8], o: usize| u64::from_le_bytes(a[o..o + 8].try_into().unwrap());
         let rd_i32 = |a: &[u8], o: usize| i32::from_le_bytes(a[o..o + 4].try_into().unwrap());
@@ -3188,7 +3762,18 @@ impl CudnnBackend {
                 else {
                     return (0, Vec::new());
                 };
-                (unsafe { (self.destroy)(desc as *mut c_void) }, Vec::new())
+                // The objects only this descriptor still held are freed with
+                // it, as the guest asked earlier (see [`Holds`]).
+                let due = vh_release(desc);
+                let st = unsafe { (self.destroy)(desc as *mut c_void) };
+                for (kind, real) in due {
+                    if kind == VhKind::CudnnHandle {
+                        unsafe { (self.destroy_handle)(real as *mut c_void) };
+                    } else {
+                        unsafe { (self.destroy)(real as *mut c_void) };
+                    }
+                }
+                (st, Vec::new())
             }
             2 => {
                 // set_attr(desc, name, type, count, elements...)
@@ -3204,6 +3789,10 @@ impl CudnnBackend {
                     Some(n) if n <= elems.len() => {}
                     _ => return (CUDA_ERROR_INVALID_VALUE, Vec::new()),
                 }
+                // A by-value tensor's VOID_PTR would be read as host memory.
+                if cudnn_sets_by_value(name, &elems) {
+                    return (CUDA_ERROR_INVALID_VALUE, Vec::new());
+                }
                 if handle_bearing(ty) {
                     for chunk in elems.as_chunks_mut::<8>().0 {
                         let h = u64::from_le_bytes(*chunk);
@@ -3212,7 +3801,11 @@ impl CudnnBackend {
                         let r = if ty == 6 {
                             dptr_resolve(h)
                         } else {
-                            vh_resolve(vh, h, element_kind(ty))
+                            // cuDNN keeps this pointer in `desc`: the object
+                            // must outlive it.
+                            let r = vh_resolve(vh, h, element_kind(ty));
+                            vh_hold(desc as u64, r);
+                            r
                         };
                         *chunk = r.to_le_bytes();
                     }
@@ -3238,7 +3831,11 @@ impl CudnnBackend {
                 };
                 let input = &args[24..];
                 let mut buf = vec![0u8; cap];
+                // Seed whole elements only: the translation below works on
+                // whole elements, so a trailing partial handle would reach
+                // cuDNN as sent, zero-extended to an address the guest chose.
                 let seed = input.len().min(cap);
+                let seed = seed - seed % cudnn_elem_size(ty);
                 buf[..seed].copy_from_slice(&input[..seed]);
                 if handle_bearing(ty) {
                     for chunk in buf[..seed].as_chunks_mut::<8>().0 {
@@ -3396,6 +3993,19 @@ impl CublasLt {
         // sizeof(cublasLtMatmulHeuristicResult_t): algo[64] + workspaceSize(8)
         // + state(4) + wavesCount(4) + reserved[4](16) = 96 bytes.
         const HEUR_RESULT_SZ: usize = 96;
+        // Bytes of fixed arguments each call reads at fixed offsets below. The
+        // guest chooses the blob's length, so a shorter one is refused here.
+        let fixed = match func {
+            0 | 1 | 4 | 7 | 12 => 8,
+            2 | 5 | 8 => 12,
+            3 => 28,
+            9 => 60,
+            10 => 208,
+            _ => 0,
+        };
+        if args.len() < fixed {
+            return (CUDA_ERROR_INVALID_VALUE, Vec::new());
+        }
         let rd_u64 = |o: usize| u64::from_le_bytes(args[o..o + 8].try_into().unwrap());
         let rd_i64 = |o: usize| i64::from_le_bytes(args[o..o + 8].try_into().unwrap());
         let rd_i32 = |o: usize| i32::from_le_bytes(args[o..o + 4].try_into().unwrap());
@@ -3617,6 +4227,24 @@ enum VhKind {
     CudnnBackendDescriptor,
 }
 
+/// The `LibCall` library and function that destroy an object of `kind`, given
+/// its handle. `None` for a kind no forwarded call creates.
+fn destroy_call(kind: VhKind) -> Option<(u8, u16)> {
+    Some(match kind {
+        VhKind::CublasHandle => (LIB_CUBLAS, 1),
+        VhKind::CudnnHandle => (LIB_CUDNN, 1),
+        VhKind::CudnnTensor => (LIB_CUDNN, 5),
+        VhKind::CudnnFilter => (LIB_CUDNN, 8),
+        VhKind::CudnnConvolution => (LIB_CUDNN, 11),
+        VhKind::CudnnBackendDescriptor => (LIB_CUDNN_BACKEND, 1),
+        VhKind::CublasLtMatmulDesc => (LIB_CUBLASLT, 1),
+        VhKind::CublasLtMatrixLayout => (LIB_CUBLASLT, 4),
+        VhKind::CublasLtMatmulPreference => (LIB_CUBLASLT, 7),
+        VhKind::CublasLtHandle => (LIB_CUBLASLT, 12),
+        VhKind::CudnnActivation => return None,
+    })
+}
+
 /// Guest-visible handle → (kind, real host pointer) of every library object
 /// the session created, keyed both by the guest-assigned virtual id (when the
 /// create carried one) and by the real pointer the create reply returned.
@@ -3674,16 +4302,93 @@ fn vh_record(map: &mut VhTable, kind: VhKind, real: u64) {
 /// Resolve the handle a destroy call of kind `kind` is about to free and retire
 /// it: no name of the object — its virtual id, its real pointer or a clone
 /// alias — resolves afterwards. A handle naming an object of another kind is
-/// left alone. Linear in the table, which a destroy can afford. `None` when a
-/// handoff gave the object to another session too ([`HANDED_OFF`]): it must
-/// then stay alive, and the destroy is complete once this session has
-/// forgotten it.
+/// left alone. Linear in the table, which a destroy can afford. `None` when
+/// another session still names the object ([`SHARED_OBJECTS`]) or a cuDNN
+/// backend descriptor still holds it ([`Holds`]): it must then stay alive, and
+/// the destroy is complete once this session has forgotten it.
 fn vh_retire(map: &mut VhTable, h: u64, kind: VhKind) -> Option<u64> {
     let real = vh_resolve(map, h, kind);
     if real != 0 {
         map.retain(|_, &mut (_, r)| r != real);
     }
-    (real == 0 || !handed_off(real)).then_some(real)
+    (real == 0 || !(let_go_of_shared(real) || vh_defer(real, kind))).then_some(real)
+}
+
+/// Library objects (real pointers) that cuDNN backend descriptors hold. A
+/// HANDLE or BACKEND_DESCRIPTOR attribute puts the bare pointer of one object
+/// inside another, where the handle table cannot retire it, and the library
+/// follows it later (an operation graph uses its cuDNN handle when finalized).
+/// The guest chooses the order of its destroys, so the host keeps a held
+/// object alive: its destroy only retires the names ([`vh_retire`]) and the
+/// object is freed with the last descriptor holding it ([`vh_release`]).
+#[derive(Default)]
+struct Holds {
+    /// Descriptor → the objects set on it. Kept until the descriptor is freed:
+    /// the host does not know which later call makes cuDNN drop a pointer.
+    held_by: std::collections::HashMap<u64, std::collections::HashSet<u64>>,
+    /// Held object → the number of descriptors holding it.
+    holders: std::collections::HashMap<u64, usize>,
+    /// Held objects the guest has destroyed, with the kind to free them as.
+    owed: std::collections::HashMap<u64, VhKind>,
+}
+static HOLDS: std::sync::Mutex<Option<Holds>> = std::sync::Mutex::new(None);
+
+/// Descriptor `holder` is given the pointer of `held` to keep. A descriptor
+/// naming itself needs no entry: nothing else reaches it once it is freed.
+fn vh_hold(holder: u64, held: u64) {
+    if holder == 0 || held == 0 || holder == held {
+        return;
+    }
+    let mut holds = HOLDS.lock().unwrap();
+    let holds = holds.get_or_insert_with(Holds::default);
+    if holds.held_by.entry(holder).or_default().insert(held) {
+        *holds.holders.entry(held).or_default() += 1;
+    }
+}
+
+/// Whether a descriptor holds `real`, which a destroy of kind `kind` is about
+/// to free. If so the free is owed until [`vh_release`] finds it due.
+fn vh_defer(real: u64, kind: VhKind) -> bool {
+    let mut holds = HOLDS.lock().unwrap();
+    let Some(holds) = holds.as_mut() else {
+        return false;
+    };
+    let held = holds.holders.contains_key(&real);
+    if held {
+        holds.owed.insert(real, kind);
+    }
+    held
+}
+
+/// Descriptor `holder` is about to be freed and holds nothing any more. Call
+/// this before the free: afterwards the library may give the address to a new
+/// descriptor, of any session. Returns the objects no other descriptor holds
+/// and whose destroy is owed, for the caller to free after `holder`, in this
+/// order: a descriptor among them lets go of what it held in turn, and comes
+/// before it.
+fn vh_release(holder: u64) -> Vec<(VhKind, u64)> {
+    let mut holds = HOLDS.lock().unwrap();
+    let Some(holds) = holds.as_mut() else {
+        return Vec::new();
+    };
+    let mut due = Vec::new();
+    let mut freed = vec![holder];
+    while let Some(holder) = freed.pop() {
+        for held in holds.held_by.remove(&holder).unwrap_or_default() {
+            let Some(n) = holds.holders.get_mut(&held) else {
+                continue;
+            };
+            *n -= 1;
+            if *n == 0 {
+                holds.holders.remove(&held);
+                if let Some(kind) = holds.owed.remove(&held) {
+                    due.push((kind, held));
+                    freed.push(held);
+                }
+            }
+        }
+    }
+    due
 }
 
 /// Resolve a wire `cudaStream_t` against the session stream table. Streams are
@@ -3758,30 +4463,39 @@ struct Cur<'a> {
     vh: &'a VhTable,
 }
 impl Cur<'_> {
-    fn take(&mut self, n: usize) -> &[u8] {
-        let s = &self.b[self.p..self.p + n];
+    /// The next `n` bytes, or `None` when the blob ends before them: the guest
+    /// chooses its length, so every read is checked against what is left.
+    fn take(&mut self, n: usize) -> Option<&[u8]> {
+        let s = self.b.get(self.p..)?.get(..n)?;
         self.p += n;
-        s
+        Some(s)
     }
-    fn i32(&mut self) -> i32 {
-        i32::from_le_bytes(self.take(4).try_into().unwrap())
+    fn i32(&mut self) -> Option<i32> {
+        Some(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn u64(&mut self) -> u64 {
-        u64::from_le_bytes(self.take(8).try_into().unwrap())
+    /// An array of `n` i32s. `n` is the guest's too: the blob must hold that
+    /// many before anything is allocated for them.
+    fn i32s(&mut self, n: usize) -> Option<Vec<c_int>> {
+        let bytes = self.take(n.checked_mul(4)?)?;
+        let elems = bytes.as_chunks::<4>().0;
+        Some(elems.iter().map(|e| i32::from_le_bytes(*e)).collect())
     }
-    fn f32(&mut self) -> f32 {
-        f32::from_le_bytes(self.take(4).try_into().unwrap())
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
-    fn f64(&mut self) -> f64 {
-        f64::from_le_bytes(self.take(8).try_into().unwrap())
+    fn f32(&mut self) -> Option<f32> {
+        Some(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn ptr(&mut self, kind: VhKind) -> *mut c_void {
-        vh_resolve(self.vh, self.u64(), kind) as *mut c_void
+    fn f64(&mut self) -> Option<f64> {
+        Some(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn ptr(&mut self, kind: VhKind) -> Option<*mut c_void> {
+        Some(vh_resolve(self.vh, self.u64()?, kind) as *mut c_void)
     }
     /// A device pointer: fork-isolation translated like the generated
     /// dispatch's `DevPtr` args, never looked up as a handle.
-    fn dptr(&mut self) -> *mut c_void {
-        dptr_resolve(self.u64()) as *mut c_void
+    fn dptr(&mut self) -> Option<*mut c_void> {
+        Some(dptr_resolve(self.u64()?) as *mut c_void)
     }
 }
 
@@ -3933,42 +4647,50 @@ impl CudnnBn {
 
     fn dispatch(&self, func: u16, args: &[u8], vh: &VhTable) -> (i32, Vec<u8>) {
         let mut c = Cur { b: args, p: 0, vh };
-        match func {
+        // `None`: the blob ended before the arguments of the call it names.
+        self.call(func, &mut c)
+            .unwrap_or((CUDA_ERROR_INVALID_VALUE, Vec::new()))
+    }
+
+    /// Unpack one call's arguments from `c` and make it. `None` when the blob
+    /// is too short for them; the library is not called then.
+    fn call(&self, func: u16, c: &mut Cur<'_>) -> Option<(i32, Vec<u8>)> {
+        let reply = match func {
             0 => {
                 // set_nd(desc, dataType, nbDims, dimA[], strideA[])
-                let desc = c.ptr(VhKind::CudnnTensor);
-                let dtype = c.i32();
-                let nb = c.i32();
+                let desc = c.ptr(VhKind::CudnnTensor)?;
+                let dtype = c.i32()?;
+                let nb = c.i32()?;
                 let n = nb.max(0) as usize;
-                let dims: Vec<c_int> = (0..n).map(|_| c.i32()).collect();
-                let strides: Vec<c_int> = (0..n).map(|_| c.i32()).collect();
+                let dims = c.i32s(n)?;
+                let strides = c.i32s(n)?;
                 let st = unsafe { (self.set_nd)(desc, dtype, nb, dims.as_ptr(), strides.as_ptr()) };
                 (st, Vec::new())
             }
             1 => {
-                let derived = c.ptr(VhKind::CudnnTensor);
-                let xdesc = c.ptr(VhKind::CudnnTensor);
-                let mode = c.i32();
+                let derived = c.ptr(VhKind::CudnnTensor)?;
+                let xdesc = c.ptr(VhKind::CudnnTensor)?;
+                let mode = c.i32()?;
                 (
                     unsafe { (self.derive_bn)(derived, xdesc, mode) },
                     Vec::new(),
                 )
             }
             2 => {
-                let handle = c.ptr(VhKind::CudnnHandle);
-                let mode = c.i32();
-                let alpha = c.f32();
-                let beta = c.f32();
-                let xdesc = c.ptr(VhKind::CudnnTensor);
-                let x = c.dptr();
-                let ydesc = c.ptr(VhKind::CudnnTensor);
-                let y = c.dptr();
-                let bndesc = c.ptr(VhKind::CudnnTensor);
-                let scale = c.dptr();
-                let bias = c.dptr();
-                let mean = c.dptr();
-                let var = c.dptr();
-                let eps = c.f64();
+                let handle = c.ptr(VhKind::CudnnHandle)?;
+                let mode = c.i32()?;
+                let alpha = c.f32()?;
+                let beta = c.f32()?;
+                let xdesc = c.ptr(VhKind::CudnnTensor)?;
+                let x = c.dptr()?;
+                let ydesc = c.ptr(VhKind::CudnnTensor)?;
+                let y = c.dptr()?;
+                let bndesc = c.ptr(VhKind::CudnnTensor)?;
+                let scale = c.dptr()?;
+                let bias = c.dptr()?;
+                let mean = c.dptr()?;
+                let var = c.dptr()?;
+                let eps = c.f64()?;
                 let st = unsafe {
                     (self.fwd_infer)(
                         handle,
@@ -3990,31 +4712,31 @@ impl CudnnBn {
                 (st, Vec::new())
             }
             3 => {
-                let handle = c.ptr(VhKind::CudnnHandle);
-                let mode = c.i32();
-                let bn_ops = c.i32();
-                let alpha = c.f32();
-                let beta = c.f32();
-                let xdesc = c.ptr(VhKind::CudnnTensor);
-                let x = c.dptr();
-                let zdesc = c.ptr(VhKind::CudnnTensor);
-                let z = c.dptr();
-                let ydesc = c.ptr(VhKind::CudnnTensor);
-                let y = c.dptr();
-                let bndesc = c.ptr(VhKind::CudnnTensor);
-                let scale = c.dptr();
-                let bias = c.dptr();
-                let factor = c.f64();
-                let run_mean = c.dptr();
-                let run_var = c.dptr();
-                let eps = c.f64();
-                let save_mean = c.dptr();
-                let save_ivar = c.dptr();
-                let act = c.ptr(VhKind::CudnnActivation);
-                let ws = c.dptr();
-                let ws_sz = c.u64() as usize;
-                let rs = c.dptr();
-                let rs_sz = c.u64() as usize;
+                let handle = c.ptr(VhKind::CudnnHandle)?;
+                let mode = c.i32()?;
+                let bn_ops = c.i32()?;
+                let alpha = c.f32()?;
+                let beta = c.f32()?;
+                let xdesc = c.ptr(VhKind::CudnnTensor)?;
+                let x = c.dptr()?;
+                let zdesc = c.ptr(VhKind::CudnnTensor)?;
+                let z = c.dptr()?;
+                let ydesc = c.ptr(VhKind::CudnnTensor)?;
+                let y = c.dptr()?;
+                let bndesc = c.ptr(VhKind::CudnnTensor)?;
+                let scale = c.dptr()?;
+                let bias = c.dptr()?;
+                let factor = c.f64()?;
+                let run_mean = c.dptr()?;
+                let run_var = c.dptr()?;
+                let eps = c.f64()?;
+                let save_mean = c.dptr()?;
+                let save_ivar = c.dptr()?;
+                let act = c.ptr(VhKind::CudnnActivation)?;
+                let ws = c.dptr()?;
+                let ws_sz = c.u64()? as usize;
+                let rs = c.dptr()?;
+                let rs_sz = c.u64()? as usize;
                 let st = unsafe {
                     (self.fwd_train_ex)(
                         handle,
@@ -4047,36 +4769,36 @@ impl CudnnBn {
                 (st, Vec::new())
             }
             4 => {
-                let handle = c.ptr(VhKind::CudnnHandle);
-                let mode = c.i32();
-                let bn_ops = c.i32();
-                let alpha_d = c.f32();
-                let beta_d = c.f32();
-                let alpha_p = c.f32();
-                let beta_p = c.f32();
-                let xdesc = c.ptr(VhKind::CudnnTensor);
-                let x = c.dptr();
-                let ydesc = c.ptr(VhKind::CudnnTensor);
-                let y = c.dptr();
-                let dydesc = c.ptr(VhKind::CudnnTensor);
-                let dy = c.dptr();
-                let dzdesc = c.ptr(VhKind::CudnnTensor);
-                let dz = c.dptr();
-                let dxdesc = c.ptr(VhKind::CudnnTensor);
-                let dx = c.dptr();
-                let dbndesc = c.ptr(VhKind::CudnnTensor);
-                let scale = c.dptr();
-                let bias = c.dptr();
-                let dscale = c.dptr();
-                let dbias = c.dptr();
-                let eps = c.f64();
-                let save_mean = c.dptr();
-                let save_ivar = c.dptr();
-                let act = c.ptr(VhKind::CudnnActivation);
-                let ws = c.dptr();
-                let ws_sz = c.u64() as usize;
-                let rs = c.dptr();
-                let rs_sz = c.u64() as usize;
+                let handle = c.ptr(VhKind::CudnnHandle)?;
+                let mode = c.i32()?;
+                let bn_ops = c.i32()?;
+                let alpha_d = c.f32()?;
+                let beta_d = c.f32()?;
+                let alpha_p = c.f32()?;
+                let beta_p = c.f32()?;
+                let xdesc = c.ptr(VhKind::CudnnTensor)?;
+                let x = c.dptr()?;
+                let ydesc = c.ptr(VhKind::CudnnTensor)?;
+                let y = c.dptr()?;
+                let dydesc = c.ptr(VhKind::CudnnTensor)?;
+                let dy = c.dptr()?;
+                let dzdesc = c.ptr(VhKind::CudnnTensor)?;
+                let dz = c.dptr()?;
+                let dxdesc = c.ptr(VhKind::CudnnTensor)?;
+                let dx = c.dptr()?;
+                let dbndesc = c.ptr(VhKind::CudnnTensor)?;
+                let scale = c.dptr()?;
+                let bias = c.dptr()?;
+                let dscale = c.dptr()?;
+                let dbias = c.dptr()?;
+                let eps = c.f64()?;
+                let save_mean = c.dptr()?;
+                let save_ivar = c.dptr()?;
+                let act = c.ptr(VhKind::CudnnActivation)?;
+                let ws = c.dptr()?;
+                let ws_sz = c.u64()? as usize;
+                let rs = c.dptr()?;
+                let rs_sz = c.u64()? as usize;
                 let st = unsafe {
                     (self.bwd_ex)(
                         handle,
@@ -4114,14 +4836,14 @@ impl CudnnBn {
                 (st, Vec::new())
             }
             5 => {
-                let handle = c.ptr(VhKind::CudnnHandle);
-                let mode = c.i32();
-                let bn_ops = c.i32();
-                let xdesc = c.ptr(VhKind::CudnnTensor);
-                let zdesc = c.ptr(VhKind::CudnnTensor);
-                let ydesc = c.ptr(VhKind::CudnnTensor);
-                let bndesc = c.ptr(VhKind::CudnnTensor);
-                let act = c.ptr(VhKind::CudnnActivation);
+                let handle = c.ptr(VhKind::CudnnHandle)?;
+                let mode = c.i32()?;
+                let bn_ops = c.i32()?;
+                let xdesc = c.ptr(VhKind::CudnnTensor)?;
+                let zdesc = c.ptr(VhKind::CudnnTensor)?;
+                let ydesc = c.ptr(VhKind::CudnnTensor)?;
+                let bndesc = c.ptr(VhKind::CudnnTensor)?;
+                let act = c.ptr(VhKind::CudnnActivation)?;
                 let mut size: usize = 0;
                 let st = unsafe {
                     (self.ws_train)(
@@ -4131,16 +4853,16 @@ impl CudnnBn {
                 (st, (size as u64).to_le_bytes().to_vec())
             }
             6 => {
-                let handle = c.ptr(VhKind::CudnnHandle);
-                let mode = c.i32();
-                let bn_ops = c.i32();
-                let xdesc = c.ptr(VhKind::CudnnTensor);
-                let ydesc = c.ptr(VhKind::CudnnTensor);
-                let dydesc = c.ptr(VhKind::CudnnTensor);
-                let dzdesc = c.ptr(VhKind::CudnnTensor);
-                let dxdesc = c.ptr(VhKind::CudnnTensor);
-                let bndesc = c.ptr(VhKind::CudnnTensor);
-                let act = c.ptr(VhKind::CudnnActivation);
+                let handle = c.ptr(VhKind::CudnnHandle)?;
+                let mode = c.i32()?;
+                let bn_ops = c.i32()?;
+                let xdesc = c.ptr(VhKind::CudnnTensor)?;
+                let ydesc = c.ptr(VhKind::CudnnTensor)?;
+                let dydesc = c.ptr(VhKind::CudnnTensor)?;
+                let dzdesc = c.ptr(VhKind::CudnnTensor)?;
+                let dxdesc = c.ptr(VhKind::CudnnTensor)?;
+                let bndesc = c.ptr(VhKind::CudnnTensor)?;
+                let act = c.ptr(VhKind::CudnnActivation)?;
                 let mut size: usize = 0;
                 let st = unsafe {
                     (self.ws_bwd)(
@@ -4151,27 +4873,30 @@ impl CudnnBn {
                 (st, (size as u64).to_le_bytes().to_vec())
             }
             7 => {
-                let handle = c.ptr(VhKind::CudnnHandle);
-                let mode = c.i32();
-                let bn_ops = c.i32();
-                let act = c.ptr(VhKind::CudnnActivation);
-                let xdesc = c.ptr(VhKind::CudnnTensor);
+                let handle = c.ptr(VhKind::CudnnHandle)?;
+                let mode = c.i32()?;
+                let bn_ops = c.i32()?;
+                let act = c.ptr(VhKind::CudnnActivation)?;
+                let xdesc = c.ptr(VhKind::CudnnTensor)?;
                 let mut size: usize = 0;
                 let st = unsafe { (self.reserve)(handle, mode, bn_ops, act, xdesc, &mut size) };
                 (st, (size as u64).to_le_bytes().to_vec())
             }
             _ => (super::CUDA_ERROR_NOT_FOUND, Vec::new()),
-        }
+        };
+        Some(reply)
     }
 }
 
-impl Drop for GpuBackend {
-    fn drop(&mut self) {
+impl GpuBackend {
+    /// Give back what this backend holds inside the connection's CUDA contexts.
+    /// Runs at [`Backend::end_session`], ahead of the destroy of the contexts
+    /// the session created, and again at drop, where nothing is left to do.
+    fn release_context_state(&mut self) {
         if let Some(unload) = self.library_unload {
-            for library in self.live_cuda_libraries.drain() {
-                if let Some(module) = self.cuda_library_modules.remove(&library) {
-                    super::worker_handle_take(&super::LIBRARY_MODULES, module);
-                }
+            for library in std::mem::take(&mut self.live_cuda_libraries) {
+                self.retire_library(library);
+                RetiredFunctions::of(|owner| owner.library == library);
                 // SAFETY: these handles were returned by cuLibraryLoadData in
                 // this backend and have not been unloaded successfully yet.
                 unsafe {
@@ -4180,29 +4905,32 @@ impl Drop for GpuBackend {
             }
         }
         // Release any guest-RAM pins this backend took so the next connection can
-        // re-register them. Safe to call at drop: the context is still alive.
+        // re-register them. Safe to call here: the context is still alive.
         if let Some(unreg) = self.mem_host_unregister {
-            for &(hva, _) in &self.registered {
+            for (hva, _) in self.registered.drain(..) {
                 // SAFETY: we registered exactly this host range earlier.
                 unsafe {
                     unreg(hva as *mut c_void);
                 }
             }
         }
+        self.staging.release(self.mem_host_unregister);
+    }
+}
+
+impl Drop for GpuBackend {
+    fn drop(&mut self) {
+        self.release_library_objects();
+        self.release_context_state();
         for (address, len) in self.mapped_host_files.drain(..) {
+            MAPPED_HOST_FILES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(unix)]
             if let (Ok(address), Ok(len)) = (usize::try_from(address), usize::try_from(len)) {
+                super::GuestFileMap::release_at(address);
                 unsafe { libc::munmap(address as *mut c_void, len) };
             }
             #[cfg(not(unix))]
             let _ = (address, len);
-        }
-        let (addr, _) = self.staging;
-        if addr != 0 {
-            if let Some(free) = self.mem_free_host {
-                // SAFETY: `addr` came from cuMemAllocHost and is freed once.
-                unsafe { free(addr as *mut c_void) };
-            }
         }
     }
 }
@@ -4336,7 +5064,9 @@ impl GpuBackend {
             .position(|&(candidate, candidate_len)| candidate == address && candidate_len == len)
         {
             self.mapped_host_files.swap_remove(index);
+            MAPPED_HOST_FILES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             if let (Ok(address), Ok(len)) = (usize::try_from(address), usize::try_from(len)) {
+                super::GuestFileMap::release_at(address);
                 unsafe { libc::munmap(address as *mut c_void, len) };
             }
         }
@@ -4458,29 +5188,11 @@ impl GpuBackend {
     }
 
     /// A pinned host staging buffer of at least `size` bytes, grown on demand and
-    /// reused across transfers. `None` if the driver lacks `cuMemAllocHost` or the
-    /// allocation fails (the caller then DMAs each segment directly).
+    /// reused across transfers. `None` if it cannot be mapped (the caller then
+    /// DMAs each segment directly).
     fn ensure_staging(&mut self, size: usize) -> Option<*mut u8> {
-        let (addr, cap) = self.staging;
-        if addr != 0 && cap >= size {
-            return Some(addr as *mut u8);
-        }
-        let alloc = self.mem_host_alloc?;
-        if addr != 0 {
-            if let Some(free) = self.mem_free_host {
-                // SAFETY: `addr` came from a prior cuMemAllocHost.
-                unsafe { free(addr as *mut c_void) };
-            }
-            self.staging = (0, 0);
-        }
-        let mut p: *mut c_void = std::ptr::null_mut();
-        // SAFETY: valid out-pointer; a current context exists during a transfer.
-        let rc = unsafe { alloc(&mut p, size) };
-        if rc != 0 || p.is_null() {
-            return None;
-        }
-        self.staging = (p as usize, size);
-        Some(p as *mut u8)
+        self.staging
+            .ensure(size, self.mem_host_register, self.mem_host_unregister)
     }
 
     /// Translate a guest-physical range `[gpa, gpa+len)` to a host pointer into
@@ -4516,9 +5228,54 @@ impl GpuBackend {
         Ok(self.cublas.as_ref().unwrap())
     }
 
+    /// Destroy the library objects of a session that is over, as its guest
+    /// would have: they hold device memory (a cuBLAS handle's workspace) that
+    /// would otherwise stay with this process. One another session still names
+    /// is only forgotten. Descriptors go first, then what they point at.
+    fn destroy_library_objects(&mut self, handles: Handles) {
+        let _serial = handles.serial.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = handles.table;
+        let mut objects: Vec<_> = objects_in(&table).into_iter().collect();
+        objects.sort_by_key(|&(_, kind)| match kind {
+            VhKind::CudnnBackendDescriptor => 0,
+            VhKind::CublasHandle | VhKind::CublasLtHandle | VhKind::CudnnHandle => 2,
+            _ => 1,
+        });
+        let streams = std::collections::HashMap::new();
+        for (real, kind) in objects {
+            let Some((lib, func)) = destroy_call(kind) else {
+                continue;
+            };
+            // Named by its real pointer, which every table of it has: a create
+            // records it, and an alias or a handoff copies the entry with it.
+            table.insert(real, (kind, real));
+            let _ = self.lib_call_on(&mut table, lib, func, &real.to_le_bytes(), &streams);
+        }
+    }
+
     /// Dispatch a generic `LibCall` to the code-generated handler for `lib`.
     fn gen_lib_call(
         &mut self,
+        lib: u8,
+        func: u16,
+        args: &[u8],
+        streams: &std::collections::HashMap<u64, u64>,
+    ) -> CuResult<(i32, Vec<u8>)> {
+        // Held across the call by every session that can name the same
+        // library objects (see `LineageLock`). It guards no data, so a
+        // session that panicked inside a call does not stop the others.
+        let serial = self.vhandles.lock().unwrap().serial.clone();
+        let _serial = serial.lock().unwrap_or_else(|e| e.into_inner());
+        let vhandles = self.vhandles.clone();
+        let mut vh = vhandles.lock().unwrap();
+        self.lib_call_on(&mut vh.table, lib, func, args, streams)
+    }
+
+    /// [`Self::gen_lib_call`] with its handles in `table`, whose
+    /// [`LineageLock`] the caller holds.
+    fn lib_call_on(
+        &mut self,
+        table: &mut VhTable,
         lib: u8,
         func: u16,
         args: &[u8],
@@ -4598,12 +5355,11 @@ impl GpuBackend {
                         }
                     }
                 }
-                let mut vh = self.vhandles.lock().unwrap();
                 Ok(self
                     .cublas_gen
                     .as_ref()
                     .unwrap()
-                    .dispatch(func, args, &mut vh, streams))
+                    .dispatch(func, args, table, streams))
             }
             LIB_CUDNN => {
                 if self.cudnn_gen.is_none() {
@@ -4615,12 +5371,11 @@ impl GpuBackend {
                         }
                     }
                 }
-                let mut vh = self.vhandles.lock().unwrap();
                 Ok(self
                     .cudnn_gen
                     .as_ref()
                     .unwrap()
-                    .dispatch(func, args, &mut vh, streams))
+                    .dispatch(func, args, table, streams))
             }
             LIB_CUDNN_BACKEND => {
                 if self.cudnn_backend.is_none() {
@@ -4632,12 +5387,11 @@ impl GpuBackend {
                         }
                     }
                 }
-                let mut vh = self.vhandles.lock().unwrap();
                 Ok(self
                     .cudnn_backend
                     .as_ref()
                     .unwrap()
-                    .dispatch(func, args, &mut vh))
+                    .dispatch(func, args, table))
             }
             LIB_CUBLASLT => {
                 if self.cublaslt.is_none() {
@@ -4649,12 +5403,11 @@ impl GpuBackend {
                         }
                     }
                 }
-                let mut vh = self.vhandles.lock().unwrap();
                 Ok(self
                     .cublaslt
                     .as_ref()
                     .unwrap()
-                    .dispatch(func, args, &mut vh, streams))
+                    .dispatch(func, args, table, streams))
             }
             LIB_CUDNN_BN => {
                 if self.cudnn_bn.is_none() {
@@ -4666,8 +5419,7 @@ impl GpuBackend {
                         }
                     }
                 }
-                let vh = self.vhandles.lock().unwrap();
-                Ok(self.cudnn_bn.as_ref().unwrap().dispatch(func, args, &vh))
+                Ok(self.cudnn_bn.as_ref().unwrap().dispatch(func, args, table))
             }
             _ => Err(super::CUDA_ERROR_NOT_FOUND),
         }
@@ -4723,6 +5475,64 @@ fn zc_trace_segments(dir: &str, segments: &[(u64, u64)]) {
 #[allow(clippy::unnecessary_cast)]
 fn is_tmpfs(stat: &libc::statfs, magic: libc::c_long) -> bool {
     stat.f_type as i64 == magic as i64
+}
+
+#[cfg(test)]
+mod library_builds_tests {
+    use super::LibraryBuilds;
+
+    // Images are kept in host memory until their build is completed or
+    // cancelled, so the byte budget is one per connection: a second build
+    // does not get its own 2 GiB on top of a full first one.
+    #[test]
+    fn byte_budget_is_shared_by_every_open_build() {
+        let mut builds = LibraryBuilds::default();
+        let first = builds.open(2).unwrap();
+        assert!(builds.add_image(first, b"x".to_vec()));
+        // Fill the budget with a zeroed image placed straight into the table:
+        // never copied or read, so the test does not touch 2 GiB.
+        let filler = vec![0u8; LibraryBuilds::MAX_BYTES - 1];
+        builds.builds.get_mut(&first).unwrap().1.push(filler);
+        assert!(
+            !builds.add_image(first, b"x".to_vec()),
+            "the budget is full"
+        );
+
+        let second = builds.open(2).unwrap();
+        assert!(
+            !builds.add_image(second, b"x".to_vec()),
+            "another build on the same connection shares the budget"
+        );
+
+        // Completing or cancelling a build returns its bytes to the budget.
+        assert_eq!(builds.take(first).map(|(_, images)| images.len()), Some(2));
+        assert!(builds.add_image(second, b"x".to_vec()));
+        assert!(builds.take(second).is_some());
+        assert!(builds.take(second).is_none(), "a build closes once");
+    }
+
+    #[test]
+    fn open_builds_are_bounded() {
+        let mut builds = LibraryBuilds::default();
+        let open: Vec<u64> = (0..LibraryBuilds::MAX_OPEN)
+            .map(|_| builds.open(0).expect("within the bound"))
+            .collect();
+        assert!(builds.open(0).is_none(), "one build too many");
+        assert!(builds.take(open[0]).is_some());
+        assert!(builds.open(0).is_some(), "closing one frees a slot");
+    }
+
+    #[test]
+    fn rejects_unknown_builds_empty_images_and_too_many_images() {
+        let mut builds = LibraryBuilds::default();
+        let build = builds.open(2).unwrap();
+        assert!(!builds.add_image(build + 1, b"x".to_vec()));
+        assert!(!builds.add_image(build, b"".to_vec()));
+        for _ in 0..LibraryBuilds::MAX_IMAGES {
+            assert!(builds.add_image(build, b"x".to_vec()));
+        }
+        assert!(!builds.add_image(build, b"x".to_vec()));
+    }
 }
 
 #[cfg(test)]
@@ -4798,17 +5608,177 @@ mod gpa_segment_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod staging_buffer_tests {
+    use super::{CuResultCode, StagingBuffer};
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::os::raw::c_uint;
+
+    thread_local! {
+        /// The driver as these tests need it: what is pinned, and every
+        /// `cuMemHostUnregister` it was asked for. Each test starts it afresh.
+        static PINNED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+        static UNREGISTERED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn register(p: *mut c_void, len: usize, flags: c_uint) -> CuResultCode {
+        assert_eq!(flags, 1, "CU_MEMHOSTREGISTER_PORTABLE");
+        PINNED.with_borrow_mut(|pinned| pinned.push((p as usize, len)));
+        0
+    }
+
+    unsafe extern "C" fn unregister(p: *mut c_void) -> CuResultCode {
+        UNREGISTERED.with_borrow_mut(|calls| calls.push(p as usize));
+        PINNED.with_borrow_mut(|pinned| {
+            match pinned.iter().position(|&(addr, _)| addr == p as usize) {
+                Some(index) => {
+                    pinned.swap_remove(index);
+                    0
+                }
+                None => 713, // CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED
+            }
+        })
+    }
+
+    fn fresh_driver() {
+        PINNED.take();
+        UNREGISTERED.take();
+    }
+
+    /// What `cuCtxDestroy` does to the context's pinned host memory.
+    fn destroy_context() {
+        PINNED.take();
+    }
+
+    fn pinned() -> Vec<(usize, usize)> {
+        PINNED.with_borrow(Vec::clone)
+    }
+
+    fn unregistered() -> Vec<usize> {
+        UNREGISTERED.with_borrow(Vec::clone)
+    }
+
+    fn fill(p: *mut u8, len: usize) {
+        // SAFETY: the caller passes a buffer `ensure` returned for `len` bytes.
+        unsafe { std::ptr::write_bytes(p, 0x42, len) };
+    }
+
+    // The guest can destroy the context a transfer staged in and transfer
+    // again. The buffer was driver memory of that context, freed with it, and
+    // the next transfer copied guest RAM to the stale address.
+    #[test]
+    fn the_buffer_outlives_the_context_it_was_pinned_in() {
+        fresh_driver();
+        let mut staging = StagingBuffer::default();
+        let p = staging
+            .ensure(17 * 4096, Some(register), Some(unregister))
+            .unwrap();
+        fill(p, 17 * 4096);
+        assert_eq!(pinned(), [(p as usize, staging.cap)]);
+
+        destroy_context();
+        assert_eq!(
+            staging.ensure(17 * 4096, Some(register), Some(unregister)),
+            Some(p),
+            "still this backend's mapping"
+        );
+        fill(p, 17 * 4096);
+
+        // Growing it drops the old mapping (whose pin is gone: the failure is
+        // ignored) and pins the new one.
+        let q = staging
+            .ensure(1 << 20, Some(register), Some(unregister))
+            .unwrap();
+        fill(q, 1 << 20);
+        assert_eq!(unregistered(), [p as usize]);
+        assert_eq!(pinned(), [(q as usize, staging.cap)]);
+
+        staging.release(Some(unregister));
+        assert_eq!(unregistered(), [p as usize, q as usize]);
+        assert!(pinned().is_empty());
+        assert_eq!((staging.addr, staging.cap), (0, 0));
+    }
+
+    #[test]
+    fn a_buffer_the_driver_cannot_pin_is_still_used() {
+        unsafe extern "C" fn refuse(_: *mut c_void, _: usize, _: c_uint) -> CuResultCode {
+            1 // CUDA_ERROR_INVALID_VALUE
+        }
+        fresh_driver();
+        for register in [None, Some(refuse as unsafe extern "C" fn(_, _, _) -> _)] {
+            let mut staging = StagingBuffer::default();
+            let p = staging
+                .ensure(4096 + 1, register, Some(unregister))
+                .unwrap();
+            assert!(staging.cap > 4096 && staging.cap % 4096 == 0, "whole pages");
+            fill(p, staging.cap);
+            assert_eq!(staging.ensure(1, register, Some(unregister)), Some(p));
+            staging.release(Some(unregister));
+        }
+        assert!(
+            unregistered().is_empty(),
+            "nothing was pinned, so nothing is unregistered"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod host_file_mapping_tests {
+    use super::{reserve_host_file_mapping, MAX_HOST_ALLOCATIONS, MAX_PROCESS_HOST_ALLOCATIONS};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // A guest may ask for the same file to be mapped again and again: its
+    // connection is refused at its own cap until it frees a mapping.
+    #[test]
+    fn a_connection_is_refused_past_its_own_cap() {
+        let live = AtomicUsize::new(0);
+        for held in 0..MAX_HOST_ALLOCATIONS {
+            assert!(reserve_host_file_mapping(&live, held));
+        }
+        assert!(!reserve_host_file_mapping(&live, MAX_HOST_ALLOCATIONS));
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            MAX_HOST_ALLOCATIONS,
+            "a refusal counts nothing"
+        );
+        live.fetch_sub(1, Ordering::Relaxed);
+        assert!(reserve_host_file_mapping(&live, MAX_HOST_ALLOCATIONS - 1));
+    }
+
+    // Connections each below their own cap are refused together at the
+    // process's, whichever of them holds the mappings.
+    #[test]
+    fn connections_together_are_refused_past_the_process_cap() {
+        let live = AtomicUsize::new(MAX_PROCESS_HOST_ALLOCATIONS - 1);
+        assert!(reserve_host_file_mapping(&live, 0));
+        assert!(!reserve_host_file_mapping(&live, 0));
+        assert_eq!(live.load(Ordering::Relaxed), MAX_PROCESS_HOST_ALLOCATIONS);
+        live.fetch_sub(1, Ordering::Relaxed);
+        assert!(reserve_host_file_mapping(&live, 0));
+    }
+}
+
 #[cfg(test)]
 mod handoff_tests {
-    use super::{handoff_register, VhKind, VhTable};
+    use super::{Handles, VhKind, VhMap};
     use std::sync::{Arc, Mutex};
 
     const K: VhKind = VhKind::CudnnTensor;
 
-    fn map(pairs: &[(u64, u64)]) -> Arc<Mutex<VhTable>> {
-        Arc::new(Mutex::new(
-            pairs.iter().map(|&(id, real)| (id, (K, real))).collect(),
-        ))
+    fn map(pairs: &[(u64, u64)]) -> Arc<VhMap> {
+        Arc::new(Mutex::new(Handles {
+            table: pairs.iter().map(|&(id, real)| (id, (K, real))).collect(),
+            ..Default::default()
+        }))
+    }
+
+    fn handoff_register(dst: &Arc<VhMap>, resume_token: u64) -> u64 {
+        super::handoff_register(dst, resume_token).0
+    }
+
+    fn same_serial(a: &VhMap, b: &VhMap) -> bool {
+        Arc::ptr_eq(&a.lock().unwrap().serial, &b.lock().unwrap().serial)
     }
 
     // A fork clone (fresh, empty handle map) resuming its parent's token adopts
@@ -4821,21 +5791,29 @@ mod handoff_tests {
         let parent = map(&[]);
         let ptoken = handoff_register(&parent, 0);
         assert_ne!(ptoken, 0, "a session gets a non-zero lineage token");
-        parent.lock().unwrap().insert(1 << 63, (K, 0xdead_beef));
+        parent
+            .lock()
+            .unwrap()
+            .table
+            .insert(1 << 63, (K, 0xdead_beef));
 
         let clone = map(&[]);
         let ctoken = handoff_register(&clone, ptoken);
         assert_ne!(ctoken, ptoken, "the clone gets its own token");
         assert_eq!(
-            clone.lock().unwrap().get(&(1 << 63)).copied(),
+            clone.lock().unwrap().table.get(&(1 << 63)).copied(),
             Some((K, 0xdead_beef)),
             "clone adopted the parent's descriptor"
         );
 
         // The clone's own later descriptors do not leak back into the parent.
-        clone.lock().unwrap().insert((1 << 63) | 2, (K, 0x1234));
+        clone
+            .lock()
+            .unwrap()
+            .table
+            .insert((1 << 63) | 2, (K, 0x1234));
         assert!(
-            !parent.lock().unwrap().contains_key(&((1 << 63) | 2)),
+            !parent.lock().unwrap().table.contains_key(&((1 << 63) | 2)),
             "clone and parent maps are independent copies"
         );
     }
@@ -4852,33 +5830,82 @@ mod handoff_tests {
         handoff_register(&clone, ptoken);
 
         assert_eq!(
-            vh_retire(&mut parent.lock().unwrap(), id, K),
+            vh_retire(&mut parent.lock().unwrap().table, id, K),
             None,
             "not freed: the clone still names it"
         );
         assert_eq!(
-            vh_resolve(&parent.lock().unwrap(), id, K),
+            vh_resolve(&parent.lock().unwrap().table, id, K),
             0,
             "forgotten by the parent"
         );
         assert_eq!(
-            vh_resolve(&clone.lock().unwrap(), id, K),
+            vh_resolve(&clone.lock().unwrap().table, id, K),
             real,
             "still the clone's"
         );
         assert_eq!(
-            vh_retire(&mut clone.lock().unwrap(), id, K),
-            None,
-            "no second free either"
+            vh_retire(&mut clone.lock().unwrap().table, id, K),
+            Some(real),
+            "freed with the last session that names it"
         );
 
         // An object created after the handoff is the creator's alone.
         let (own, own_id) = (0x7f00_dead_2000, VHANDLE_TAG | 0x1235);
-        parent.lock().unwrap().insert(own_id, (K, own));
-        assert_eq!(vh_retire(&mut parent.lock().unwrap(), own_id, K), Some(own));
-        assert_eq!(vh_resolve(&parent.lock().unwrap(), own_id, K), 0);
+        parent.lock().unwrap().table.insert(own_id, (K, own));
+        assert_eq!(
+            vh_retire(&mut parent.lock().unwrap().table, own_id, K),
+            Some(own)
+        );
+        assert_eq!(vh_resolve(&parent.lock().unwrap().table, own_id, K), 0);
         // An unmapped id still reaches the library as NULL (its error reply).
-        assert_eq!(vh_retire(&mut parent.lock().unwrap(), own_id, K), Some(0));
+        assert_eq!(
+            vh_retire(&mut parent.lock().unwrap().table, own_id, K),
+            Some(0)
+        );
+    }
+
+    // A second Init replaces the session's own objects with the resumed ones;
+    // the caller gets them back to destroy.
+    #[test]
+    fn a_handoff_returns_the_table_it_replaces() {
+        let parent = map(&[(super::VHANDLE_TAG | 0x1240, 0x7f00_dead_5000)]);
+        let ptoken = handoff_register(&parent, 0);
+        let own = [(super::VHANDLE_TAG | 0x1241, 0x7f00_dead_6000)];
+        let session = map(&own);
+        let (token, replaced) = super::handoff_register(&session, ptoken);
+        assert_eq!(replaced.unwrap().table, map(&own).lock().unwrap().table);
+        // Resuming itself, or nothing, replaces nothing.
+        assert!(super::handoff_register(&session, token).1.is_none());
+        assert!(super::handoff_register(&session, 0).1.is_none());
+    }
+
+    // Every kind a forwarded call creates is destroyed by the function the
+    // generated and hand-written dispatchers have under that number.
+    #[test]
+    fn each_kind_is_destroyed_by_its_own_function() {
+        let arm = |source: &str, func: u16| {
+            let start = source.find(&format!("\n            {func} => {{")).unwrap();
+            source[start..].lines().take(9).collect::<String>()
+        };
+        for (kind, destroy) in [
+            (VhKind::CublasHandle, "cublasDestroy_v2"),
+            (VhKind::CudnnHandle, "cudnnDestroy)"),
+            (VhKind::CudnnTensor, "cudnnDestroyTensorDescriptor"),
+            (VhKind::CudnnFilter, "cudnnDestroyFilterDescriptor"),
+            (
+                VhKind::CudnnConvolution,
+                "cudnnDestroyConvolutionDescriptor",
+            ),
+        ] {
+            let (lib, func) = super::destroy_call(kind).unwrap();
+            let source = match lib {
+                super::LIB_CUBLAS => include_str!("../generated/cublas_host.rs"),
+                _ => include_str!("../generated/cudnn_host.rs"),
+            };
+            assert!(arm(source, func).contains(destroy), "{kind:?}");
+        }
+        assert_eq!(super::destroy_call(VhKind::CudnnActivation), None);
     }
 
     // Resuming a token whose session has closed (its map dropped) is not an
@@ -4894,9 +5921,62 @@ mod handoff_tests {
         let t = handoff_register(&clone, dead_token);
         assert_ne!(t, 0);
         assert!(
-            clone.lock().unwrap().is_empty(),
+            clone.lock().unwrap().table.is_empty(),
             "no parent to adopt → empty map, no panic"
         );
+    }
+
+    // The parent keeps serving, so from the handoff on two sessions' threads
+    // can name one library object. They must then hold ONE lock across their
+    // library calls: the library itself does not order them.
+    #[test]
+    fn sessions_sharing_objects_share_the_library_call_lock() {
+        let parent = map(&[(1 << 63, 0x7f00_dead_3000)]);
+        let ptoken = handoff_register(&parent, 0);
+        let clone = map(&[]);
+        let ctoken = handoff_register(&clone, ptoken);
+        assert!(same_serial(&parent, &clone), "clone serialises with parent");
+
+        // The lock follows the objects down the lineage ...
+        let grandchild = map(&[]);
+        handoff_register(&grandchild, ctoken);
+        assert!(same_serial(&parent, &grandchild));
+
+        // ... and nowhere else: a fresh session, or one resuming a token that
+        // gave it nothing, shares no object and waits for nobody.
+        let unrelated = map(&[]);
+        handoff_register(&unrelated, 0);
+        assert!(!same_serial(&parent, &unrelated));
+        let dead_token = handoff_register(&map(&[]), 0);
+        let orphan = map(&[]);
+        handoff_register(&orphan, dead_token);
+        assert!(!same_serial(&parent, &orphan));
+    }
+
+    // A session that resumes another after its own first Init keeps its first
+    // token. Whoever resumes THAT token is handed the adopted objects, so it
+    // must be handed the lock they are used under too, not the one the
+    // session had when the token was minted.
+    #[test]
+    fn an_earlier_token_hands_off_the_lock_the_objects_are_used_under() {
+        let (real, id) = (0x7f00_dead_4000, super::VHANDLE_TAG | 0x1236);
+        let parent = map(&[(id, real)]);
+        let ptoken = handoff_register(&parent, 0);
+
+        let middle = map(&[]);
+        let first_token = handoff_register(&middle, 0);
+        assert!(!same_serial(&parent, &middle));
+        handoff_register(&middle, ptoken);
+        assert!(same_serial(&parent, &middle));
+
+        let late = map(&[]);
+        handoff_register(&late, first_token);
+        assert_eq!(
+            late.lock().unwrap().table.get(&id).copied(),
+            Some((K, real)),
+            "the earlier token names the parent's object now"
+        );
+        assert!(same_serial(&parent, &late));
     }
 }
 
@@ -4945,8 +6025,194 @@ mod vh_tests {
 }
 
 #[cfg(test)]
+mod hold_tests {
+    use super::{vh_hold, vh_record, vh_release, vh_resolve, vh_retire, VhKind, VhTable};
+
+    const H: VhKind = VhKind::CudnnHandle;
+    const D: VhKind = VhKind::CudnnBackendDescriptor;
+
+    // The holds are process-wide, like the addresses: each test has its own.
+    fn table(objects: &[(VhKind, u64)]) -> VhTable {
+        let mut vh = VhTable::new();
+        for &(kind, real) in objects {
+            vh_record(&mut vh, kind, real);
+        }
+        vh
+    }
+
+    // A cuDNN handle set on a descriptor is not freed by its destroy while
+    // the descriptor lives: the guest loses the name, the library keeps the
+    // object until the last descriptor holding it is freed.
+    #[test]
+    fn a_held_object_is_freed_with_its_last_holder() {
+        let (handle, graph, plan) = (0x7f00_0001_1000, 0x7f00_0001_2000, 0x7f00_0001_3000);
+        let mut vh = table(&[(H, handle), (D, graph), (D, plan)]);
+        vh_hold(graph, handle);
+        vh_hold(graph, handle);
+        vh_hold(plan, handle);
+
+        assert_eq!(vh_retire(&mut vh, handle, H), None, "held: not freed");
+        assert_eq!(vh_resolve(&vh, handle, H), 0, "but no longer named");
+        assert_eq!(vh_retire(&mut vh, graph, D), Some(graph));
+        assert_eq!(vh_release(graph), [], "the plan still holds the handle");
+        assert_eq!(vh_retire(&mut vh, plan, D), Some(plan));
+        assert_eq!(vh_release(plan), [(H, handle)]);
+        assert_eq!(vh_release(plan), [], "freed once");
+    }
+
+    // Destroyed in the order a C program uses, nothing is deferred.
+    #[test]
+    fn a_released_object_is_freed_by_its_own_destroy() {
+        let (handle, graph) = (0x7f00_0002_1000, 0x7f00_0002_2000);
+        let mut vh = table(&[(H, handle), (D, graph)]);
+        vh_hold(graph, handle);
+        vh_hold(graph, graph);
+        vh_hold(graph, 0);
+        vh_hold(0, handle);
+
+        assert_eq!(vh_retire(&mut vh, graph, D), Some(graph));
+        assert_eq!(vh_release(graph), []);
+        assert_eq!(vh_retire(&mut vh, handle, H), Some(handle));
+    }
+
+    // A held descriptor keeps what it holds until it is freed itself, and is
+    // freed before it.
+    #[test]
+    fn a_held_descriptor_still_holds() {
+        let (handle, op, graph) = (0x7f00_0003_1000, 0x7f00_0003_2000, 0x7f00_0003_3000);
+        let mut vh = table(&[(H, handle), (D, op), (D, graph)]);
+        vh_hold(op, handle);
+        vh_hold(graph, op);
+
+        assert_eq!(vh_retire(&mut vh, op, D), None);
+        assert_eq!(vh_retire(&mut vh, handle, H), None);
+        assert_eq!(vh_retire(&mut vh, graph, D), Some(graph));
+        assert_eq!(vh_release(graph), [(D, op), (H, handle)]);
+    }
+
+    // The guest's calls against a library that records what it is asked to
+    // free: a handle set on an operation graph and destroyed first is still
+    // there when the graph is finalized, and is freed after the graph.
+    #[cfg(unix)]
+    #[test]
+    fn a_handle_destroyed_before_its_graph_is_freed_after_it() {
+        use super::{c_int, c_void, CudnnBackend, VHANDLE_TAG};
+
+        const HANDLE: u64 = 0x7f00_0004_1000;
+        const GRAPH: u64 = 0x7f00_0004_2000;
+        static CALLS: std::sync::Mutex<Vec<(&str, u64)>> = std::sync::Mutex::new(Vec::new());
+        fn called(what: &'static str, object: *mut c_void) -> c_int {
+            CALLS.lock().unwrap().push((what, object as u64));
+            0
+        }
+        unsafe extern "C" fn create(_: c_int, desc: *mut *mut c_void) -> c_int {
+            unsafe { *desc = GRAPH as *mut c_void };
+            0
+        }
+        unsafe extern "C" fn destroy(desc: *mut c_void) -> c_int {
+            called("destroy descriptor", desc)
+        }
+        unsafe extern "C" fn destroy_handle(handle: *mut c_void) -> c_int {
+            called("destroy handle", handle)
+        }
+        unsafe extern "C" fn set_attr(
+            _: *mut c_void,
+            _: c_int,
+            _: c_int,
+            _: i64,
+            elems: *const c_void,
+        ) -> c_int {
+            let first = unsafe { elems.cast::<*mut c_void>().read_unaligned() };
+            called("set", first)
+        }
+        unsafe extern "C" fn get_attr(
+            _: *mut c_void,
+            _: c_int,
+            _: c_int,
+            _: i64,
+            _: *mut i64,
+            _: *mut c_void,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn finalize(desc: *mut c_void) -> c_int {
+            called("finalize", desc)
+        }
+        unsafe extern "C" fn execute(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> c_int {
+            0
+        }
+        let cudnn = CudnnBackend {
+            _lib: libloading::os::unix::Library::this().into(),
+            create,
+            destroy,
+            destroy_handle,
+            set_attr,
+            get_attr,
+            finalize,
+            execute,
+        };
+
+        let (handle, graph) = (VHANDLE_TAG | 1, VHANDLE_TAG | 2);
+        let mut vh = table(&[(H, HANDLE)]);
+        vh.insert(handle, (H, HANDLE));
+        // cudnnBackendCreateDescriptor(OPERATIONGRAPH) as `graph`.
+        let mut args = 15i32.to_le_bytes().to_vec();
+        args.extend(graph.to_le_bytes());
+        assert_eq!(cudnn.dispatch(0, &args, &mut vh).0, 0);
+        // cudnnBackendSetAttribute(graph, OPERATIONGRAPH_HANDLE, HANDLE, 1, [handle]).
+        let mut args = graph.to_le_bytes().to_vec();
+        args.extend(800i32.to_le_bytes());
+        args.extend(0i32.to_le_bytes());
+        args.extend(1i64.to_le_bytes());
+        args.extend(handle.to_le_bytes());
+        assert_eq!(cudnn.dispatch(2, &args, &mut vh).0, 0);
+        // cudnnDestroy(handle), as the generated cuDNN dispatch starts it.
+        assert_eq!(vh_retire(&mut vh, handle, H), None, "the graph holds it");
+        assert_eq!(cudnn.dispatch(4, &graph.to_le_bytes(), &mut vh).0, 0);
+        assert_eq!(cudnn.dispatch(1, &graph.to_le_bytes(), &mut vh).0, 0);
+        assert_eq!(
+            *CALLS.lock().unwrap(),
+            [
+                ("set", HANDLE),
+                ("finalize", GRAPH),
+                ("destroy descriptor", GRAPH),
+                ("destroy handle", HANDLE),
+            ]
+        );
+        assert!(vh.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod cudnn_attr_bytes_tests {
-    use super::cudnn_attr_bytes;
+    use super::{
+        cudnn_attr_bytes, cudnn_sets_by_value, CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION,
+        CUDNN_ATTR_TENSOR_IS_BY_VALUE,
+    };
+
+    // The variant-pack pointer of a by-value tensor is host memory cuDNN reads
+    // on the CPU, and the guest chooses that pointer: the flag must not be set,
+    // whatever element type and count the guest claims for it.
+    #[test]
+    fn refuses_making_a_tensor_by_value() {
+        assert!(cudnn_sets_by_value(CUDNN_ATTR_TENSOR_IS_BY_VALUE, &[1]));
+        assert!(cudnn_sets_by_value(CUDNN_ATTR_TENSOR_IS_BY_VALUE, &[2]));
+        assert!(cudnn_sets_by_value(
+            CUDNN_ATTR_TENSOR_IS_BY_VALUE,
+            &[0, 0, 0, 1]
+        ));
+        // A serialized plan would bring by-value tensors of its own.
+        assert!(cudnn_sets_by_value(
+            CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION,
+            b"{}"
+        ));
+        // Clearing the flag, and every other attribute, forwards.
+        assert!(!cudnn_sets_by_value(CUDNN_ATTR_TENSOR_IS_BY_VALUE, &[0]));
+        assert!(!cudnn_sets_by_value(CUDNN_ATTR_TENSOR_IS_BY_VALUE, &[]));
+        assert!(!cudnn_sets_by_value(401, &[0; 8])); // EXECUTION_PLAN_ENGINE_CONFIG
+        assert!(!cudnn_sets_by_value(907, &[1])); // TENSOR_IS_VIRTUAL
+        assert!(!cudnn_sets_by_value(1001, &[1, 0, 0, 0, 0, 0, 0, 0])); // VARIANT_PACK_DATA_POINTERS
+    }
 
     #[test]
     fn sizes_an_attribute_array() {
@@ -5047,5 +6313,348 @@ mod launch_and_scale_tests {
         // 1 + 2^-11 is halfway between 1.0 and the next half: ties to even.
         assert_eq!(f32_to_f16(1.0 + 1.0 / 2048.0), 0x3c00);
         assert_eq!(f32_to_f16(1.0 + 3.0 / 2048.0), 0x3c02);
+    }
+}
+
+#[cfg(test)]
+mod module_image_tests {
+    use super::{checked_module_image, CUDA_ERROR_INVALID_IMAGE};
+
+    const GLOBALS: &[u8] = b"GLOBALS!";
+
+    /// An ELF64 cubin: header, one section header, then the section's 8 bytes
+    /// at offset 128. The section claims `size` bytes at `offset`.
+    fn cubin(section_type: u32, offset: u64, size: u64) -> Vec<u8> {
+        let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+        elf.resize(0x28, 0);
+        elf.extend_from_slice(&64u64.to_le_bytes()); // e_shoff
+        elf.resize(0x3a, 0);
+        elf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf.extend_from_slice(&1u16.to_le_bytes()); // e_shnum
+        elf.resize(64 + 4, 0);
+        elf.extend_from_slice(&section_type.to_le_bytes());
+        elf.resize(64 + 24, 0);
+        elf.extend_from_slice(&offset.to_le_bytes());
+        elf.extend_from_slice(&size.to_le_bytes());
+        elf.resize(128, 0);
+        elf.extend_from_slice(GLOBALS);
+        elf
+    }
+
+    /// A fatbin container holding `entries` back to back.
+    fn fatbin(entries: &[Vec<u8>]) -> Vec<u8> {
+        let body = entries.concat();
+        let mut fat = 0xba55_ed50_u32.to_le_bytes().to_vec();
+        fat.extend_from_slice(&1u16.to_le_bytes());
+        fat.extend_from_slice(&16u16.to_le_bytes());
+        fat.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        fat.extend_from_slice(&body);
+        fat
+    }
+
+    /// A fatbin entry: a 64-byte header claiming `size` payload bytes, then
+    /// `payload`.
+    fn entry(size: u64, payload: &[u8]) -> Vec<u8> {
+        let mut entry = 2u16.to_le_bytes().to_vec(); // an ELF entry
+        entry.extend_from_slice(&0x101u16.to_le_bytes());
+        entry.extend_from_slice(&64u32.to_le_bytes());
+        entry.extend_from_slice(&size.to_le_bytes());
+        entry.resize(64, 0);
+        entry.extend_from_slice(payload);
+        entry
+    }
+
+    fn refused(image: &[u8]) -> bool {
+        checked_module_image(image) == Err(CUDA_ERROR_INVALID_IMAGE)
+    }
+
+    #[test]
+    fn text_is_terminated() {
+        let ptx = b"// PTX\n.version 7.0\n";
+        let image = checked_module_image(ptx).unwrap();
+        assert_eq!(image[..ptx.len()], ptx[..]);
+        assert_eq!(image[ptx.len()..], [0; 16]);
+        assert_eq!(checked_module_image(b""), Ok(vec![0; 16]));
+    }
+
+    // A wrapper's fields are pointers: the guest would be naming host addresses.
+    #[test]
+    fn refuses_the_formats_that_hold_pointers() {
+        let mut wrapper = 0x4662_43b1_u32.to_le_bytes().to_vec();
+        wrapper.extend_from_slice(&[1, 0, 0, 0]);
+        wrapper.extend_from_slice(&0x7f00_0000_0000_u64.to_le_bytes());
+        wrapper.extend_from_slice(&[0; 8]);
+        assert!(refused(&wrapper));
+        assert!(refused(&0x1ee5_5a01_u64.to_le_bytes()));
+    }
+
+    #[test]
+    fn accepts_a_cubin_whose_contents_are_inside_it() {
+        let image = cubin(1, 128, 8);
+        assert_eq!(
+            checked_module_image(&image).unwrap()[..image.len()],
+            image[..]
+        );
+        // SHT_NOBITS occupies no bytes of the file, and neither does an empty
+        // section.
+        assert!(!refused(&cubin(8, 1 << 40, 1 << 20)));
+        assert!(!refused(&cubin(1, 1 << 40, 0)));
+    }
+
+    // The 4 KiB in front of the image, and the bytes behind it.
+    #[test]
+    fn refuses_a_cubin_section_outside_the_image() {
+        assert!(refused(&cubin(1, u64::MAX - 4095, 4096)));
+        assert!(refused(&cubin(1, 128, 9)));
+        assert!(refused(&cubin(1, 136, 4096)));
+        assert!(refused(&cubin(1, u64::MAX, 2)));
+    }
+
+    #[test]
+    fn refuses_cubin_tables_outside_the_image() {
+        let honest = cubin(1, 128, 8);
+        let patched = |at: usize, bytes: &[u8]| {
+            let mut image = honest.clone();
+            image[at..at + bytes.len()].copy_from_slice(bytes);
+            image
+        };
+        assert!(refused(&patched(0x28, &(1u64 << 32).to_le_bytes()))); // e_shoff
+        assert!(refused(&patched(0x3c, &3u16.to_le_bytes()))); // e_shnum
+        assert!(refused(&patched(0x3a, &8u16.to_le_bytes()))); // e_shentsize
+        assert!(refused(&patched(0x3c, &0u16.to_le_bytes()))); // extended e_shnum
+        assert!(refused(&patched(0x3e, &1u16.to_le_bytes()))); // e_shstrndx
+        assert!(refused(&patched(4, &[1]))); // ELFCLASS32
+        assert!(refused(&honest[..0x3e])); // cut inside the ELF header
+
+        // One program header in place of the section's bytes, then the same
+        // header naming a segment that runs past the end.
+        let mut segment = patched(0x20, &128u64.to_le_bytes()); // e_phoff
+        segment[0x36..0x3a].copy_from_slice(&[56, 0, 1, 0]); // e_phentsize, e_phnum
+        segment.resize(128 + 56, 0);
+        segment[128 + 8..128 + 16].copy_from_slice(&128u64.to_le_bytes()); // p_offset
+        segment[128 + 32..128 + 40].copy_from_slice(&56u64.to_le_bytes()); // p_filesz
+        assert!(!refused(&segment));
+        segment[128 + 32..128 + 40].copy_from_slice(&57u64.to_le_bytes());
+        assert!(refused(&segment));
+    }
+
+    #[test]
+    fn accepts_fatbins_that_stay_inside_the_image() {
+        let honest = cubin(1, 128, 8);
+        let one = fatbin(&[entry(honest.len() as u64, &honest), entry(4, b"ptx\0")]);
+        assert!(!refused(&one));
+        assert!(!refused(&fatbin(&[])));
+        // Containers chained back to back, as nvcc emits them.
+        assert!(!refused(&[one.clone(), one].concat()));
+    }
+
+    #[test]
+    fn refuses_fatbins_that_reach_outside_the_image() {
+        let honest = cubin(1, 128, 8);
+        let one = fatbin(&[entry(honest.len() as u64, &honest)]);
+
+        let mut long = one.clone();
+        long[8..16].copy_from_slice(&(one.len() as u64 - 15).to_le_bytes()); // fatSize
+        assert!(refused(&long));
+        let mut wrapped = one.clone();
+        wrapped[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(refused(&wrapped));
+        assert!(refused(&one[..12])); // cut inside the container header
+
+        // An entry longer than its container, and one with no room for a header.
+        assert!(refused(&fatbin(&[entry(honest.len() as u64 + 1, &honest)])));
+        assert!(refused(&fatbin(&[entry(0, &[]), vec![0; 63]])));
+        // More compressed bytes than the entry holds.
+        let mut compressed = entry(8, &[0; 8]);
+        compressed[16..20].copy_from_slice(&9u32.to_le_bytes());
+        assert!(refused(&fatbin(&[compressed])));
+
+        // A cubin stored in an entry is held to the entry's bytes.
+        let outside = cubin(1, u64::MAX - 4095, 4096);
+        assert!(refused(&fatbin(&[entry(outside.len() as u64, &outside)])));
+        let next = cubin(1, 128, 8 + 64);
+        assert!(refused(&fatbin(&[
+            entry(next.len() as u64, &next),
+            entry(0, &[])
+        ])));
+
+        // A second container chained behind a good one is checked too.
+        assert!(refused(&[one.clone(), long].concat()));
+    }
+}
+
+// The guest chooses the length of a `LibCall` argument blob. The hand-written
+// forwarders must refuse one too short for the call it names: a read past its
+// end would panic the thread serving the connection.
+#[cfg(all(test, unix))]
+mod short_lib_call_tests {
+    use super::{CublasLt, CudnnBackend, Cur, VhTable, CUDA_ERROR_INVALID_VALUE};
+    use libloading::Library;
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::os::raw::c_int;
+
+    /// What the stand-in library entry points return: the call got through.
+    const REACHED: c_int = 77;
+    /// Longer than any forwarder's fixed arguments (cublasLtMatmul: 208).
+    const LONGEST: usize = 256;
+
+    type P = *mut c_void;
+    type C = *const c_void;
+
+    // Stand-ins for the library: blobs are all zero, so every handle and
+    // pointer reaching them is NULL and they touch nothing.
+    unsafe extern "C" fn out_handle(_: *mut P) -> c_int {
+        REACHED
+    }
+    unsafe extern "C" fn destroy(_: P) -> c_int {
+        REACHED
+    }
+    unsafe extern "C" fn lt_set_attr(_: P, _: c_int, _: C, _: usize) -> c_int {
+        REACHED
+    }
+    unsafe extern "C" fn lt_desc_create(_: *mut P, _: c_int, _: c_int) -> c_int {
+        REACHED
+    }
+    unsafe extern "C" fn lt_layout_create(_: *mut P, _: c_int, _: u64, _: u64, _: i64) -> c_int {
+        REACHED
+    }
+    #[rustfmt::skip]
+    unsafe extern "C" fn lt_heuristic(
+        _: P, _: P, _: P, _: P, _: P, _: P, _: P, _: c_int, _: P, _: *mut c_int,
+    ) -> c_int {
+        REACHED
+    }
+    #[rustfmt::skip]
+    unsafe extern "C" fn lt_matmul(
+        _: P, _: P, _: C, _: C, _: P, _: C, _: P, _: C, _: C, _: P, _: P, _: P, _: C, _: P,
+        _: usize, _: P,
+    ) -> c_int {
+        REACHED
+    }
+    unsafe extern "C" fn dnn_create(_: c_int, _: *mut P) -> c_int {
+        REACHED
+    }
+    unsafe extern "C" fn dnn_set_attr(_: P, _: c_int, _: c_int, _: i64, _: C) -> c_int {
+        REACHED
+    }
+    unsafe extern "C" fn dnn_get_attr(
+        _: P,
+        _: c_int,
+        _: c_int,
+        _: i64,
+        _: *mut i64,
+        _: P,
+    ) -> c_int {
+        REACHED
+    }
+    unsafe extern "C" fn dnn_execute(_: P, _: P, _: P) -> c_int {
+        REACHED
+    }
+
+    /// The forwarders keep their library loaded; the test process stands in.
+    fn this_process() -> Library {
+        libloading::os::unix::Library::this().into()
+    }
+
+    /// Send `call` an all-zero blob of every length up to [`LONGEST`]: each
+    /// must be refused or reach the library, and none may panic. Returns the
+    /// shortest length that got through.
+    fn shortest_accepted(call: impl Fn(&[u8]) -> i32) -> usize {
+        let zeros = [0u8; LONGEST];
+        let accepted = (0..=LONGEST)
+            .find(|&len| call(&zeros[..len]) == REACHED)
+            .expect("a full-length blob reaches the library");
+        for len in 0..=LONGEST {
+            let expected = if len < accepted {
+                CUDA_ERROR_INVALID_VALUE
+            } else {
+                REACHED
+            };
+            assert_eq!(call(&zeros[..len]), expected, "blob of {len} bytes");
+        }
+        accepted
+    }
+
+    #[test]
+    fn cublaslt_refuses_a_blob_shorter_than_its_arguments() {
+        let lt = CublasLt {
+            _lib: this_process(),
+            matmul: lt_matmul,
+            algo_get_heuristic: lt_heuristic,
+            desc_create: lt_desc_create,
+            desc_destroy: destroy,
+            desc_set_attr: lt_set_attr,
+            layout_create: lt_layout_create,
+            layout_destroy: destroy,
+            layout_set_attr: lt_set_attr,
+            pref_create: out_handle,
+            pref_destroy: destroy,
+            pref_set_attr: lt_set_attr,
+            lt_create: out_handle,
+            lt_destroy: destroy,
+        };
+        let streams = HashMap::new();
+        let accepted: Vec<usize> = (0..=12)
+            .map(|func| {
+                shortest_accepted(|args| lt.dispatch(func, args, &mut VhTable::new(), &streams).0)
+            })
+            .collect();
+        assert_eq!(accepted, [8, 8, 12, 28, 8, 12, 0, 8, 12, 60, 208, 0, 8]);
+    }
+
+    #[test]
+    fn cudnn_backend_refuses_a_blob_shorter_than_its_arguments() {
+        let backend = CudnnBackend {
+            _lib: this_process(),
+            create: dnn_create,
+            destroy,
+            destroy_handle: destroy,
+            set_attr: dnn_set_attr,
+            get_attr: dnn_get_attr,
+            finalize: destroy,
+            execute: dnn_execute,
+        };
+        let accepted: Vec<usize> = (0..=5)
+            .map(|func| {
+                shortest_accepted(|args| backend.dispatch(func, args, &mut VhTable::new()).0)
+            })
+            .collect();
+        assert_eq!(accepted, [4, 8, 24, 24, 8, 24]);
+    }
+
+    fn cursor<'a>(b: &'a [u8], vh: &'a VhTable) -> Cur<'a> {
+        Cur { b, p: 0, vh }
+    }
+
+    // The batch-norm forwarder reads its blob through `Cur`.
+    #[test]
+    fn batchnorm_cursor_stops_at_the_end_of_the_blob() {
+        let vh = VhTable::new();
+        let mut c = cursor(&[1, 0, 0, 0, 2, 0, 0, 0, 3, 0], &vh);
+        assert_eq!(c.i32(), Some(1));
+        assert_eq!(c.u64(), None, "six bytes left");
+        assert_eq!(c.f64(), None);
+        assert!(c.dptr().is_none());
+        assert_eq!(c.i32(), Some(2), "a refused read consumes nothing");
+        assert_eq!(c.f32(), None, "two bytes left");
+        assert_eq!(c.take(2), Some(&[3, 0][..]));
+        assert_eq!(c.take(0), Some(&[][..]));
+        assert_eq!(c.take(1), None);
+        assert_eq!(cursor(&[], &vh).i32(), None, "an empty blob");
+    }
+
+    // cudnnSetTensorNdDescriptor's dimension count comes from the guest: the
+    // dim and stride arrays must be in the blob, however many it claims.
+    #[test]
+    fn batchnorm_cursor_bounds_a_guest_chosen_element_count() {
+        let vh = VhTable::new();
+        let mut c = cursor(&[7, 0, 0, 0, 8, 0, 0, 0, 9, 0, 0, 0], &vh);
+        assert_eq!(c.i32s(2), Some(vec![7, 8]));
+        assert_eq!(c.i32s(2), None, "one element left");
+        assert_eq!(c.i32s(i32::MAX as usize), None);
+        assert_eq!(c.i32s(usize::MAX), None, "a byte count that wraps");
+        assert_eq!(c.i32s(1), Some(vec![9]));
+        assert_eq!(c.i32s(0), Some(Vec::new()));
     }
 }

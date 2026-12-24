@@ -40,12 +40,20 @@ use super::{KrunFunctions, PortMapping, VmResources};
 /// a host resolves to many IPs across many refresh cycles.
 const EGRESS_CIDR_CAP: usize = 512;
 
-/// Stable tmpfs directory used by one VM's CUDA file-ring transport.
-///
-/// The path is derived from the full per-VM runtime directory rather than its
-/// basename. This avoids collisions when two independent smolvm homes contain
-/// a machine with the same name. A stable path lets the lifecycle manager
-/// reclaim it after a signal-terminated VMM, where Rust destructors do not run.
+/// Most that one VM's CUDA ring share holds: what its DAX aperture maps at
+/// once. The guest writes the share as it likes, so this is the host memory a
+/// CUDA machine can take on top of its own, whatever `/dev/shm` has free.
+#[cfg(target_os = "linux")]
+const CUDA_RING_TMPFS_BYTES: u64 = super::virtiofs::CUDA_RING_DAX_WINDOW;
+
+/// Most files the ring share holds. Each one pins kernel memory that the byte
+/// limit does not count.
+#[cfg(target_os = "linux")]
+const CUDA_RING_TMPFS_INODES: u64 = 16 * 1024;
+
+/// Where older versions kept one VM's CUDA ring files in host memory. Only
+/// cleanup still uses it: the ring is now on a tmpfs of the VM's own
+/// ([`CudaRing`]), which goes with the VMM.
 #[cfg(target_os = "linux")]
 pub(crate) fn cuda_ring_tmpfs_path(vm_runtime_dir: &Path) -> PathBuf {
     use sha2::{Digest, Sha256};
@@ -96,29 +104,125 @@ pub(crate) fn cleanup_cuda_ring_dir(vm_runtime_dir: &Path) -> std::io::Result<()
     remove_owned_directory(&vm_runtime_dir.join("cuda-ring"))
 }
 
-#[cfg(target_os = "linux")]
-struct CudaRingDirGuard {
-    path: PathBuf,
+/// The host side of a CUDA machine's DAX ring mount (`/opt/smolvm-ring`): the
+/// directory the guest shim and the CUDA daemon both map for the file-backed
+/// ring transport and for mapped host allocations.
+pub struct CudaRing {
+    /// What the guest is given.
+    share: PathBuf,
+    /// Where the daemon opens the same files. `None` when the guest is given
+    /// an empty read-only directory in place of a ring.
+    daemon_path: Option<PathBuf>,
+    /// The ring's filesystem. It goes with this process, however that ends, so
+    /// nothing of the guest's is left in host memory for a later cleanup.
+    #[cfg(target_os = "linux")]
+    _tmpfs: Option<(crate::process::PrivateTmpfs, std::fs::File)>,
 }
 
-#[cfg(target_os = "linux")]
-impl Drop for CudaRingDirGuard {
-    fn drop(&mut self) {
-        if let Err(error) = remove_owned_directory(&self.path) {
+impl CudaRing {
+    /// Make the ring of the VM whose runtime directory is `vm_runtime_dir` and
+    /// that has `mounts` mounts of its own. `None` for a VM without a ring
+    /// device. Opt out with `SMOLVM_CUDA_FILE_RING=0`.
+    ///
+    /// On Linux this runs before the VMM is confined, which would keep it from
+    /// making the tmpfs. A branch is confined differently from its source, and
+    /// a guest restored from a snapshot expects the devices it was saved with,
+    /// so whether there is a device never depends on whether a tmpfs could be
+    /// made: without one the guest gets a directory it cannot write, and the
+    /// CUDA client uses its socket transport.
+    pub fn prepare(vm_runtime_dir: &Path, mounts: usize) -> Option<Self> {
+        // Device-slot budget: libkrun EINVALs the VM config once the virtio
+        // device count crosses its table size (measured: 4 user mounts + the
+        // ring device fails; either alone boots). Skip the ring mount rather
+        // than brick the boot — such machines simply stay on socket transport.
+        if mounts > 3 {
             tracing::warn!(
-                %error,
-                path = %self.path.display(),
-                "failed to clean CUDA tmpfs ring directory"
+                mounts,
+                "skipping CUDA ring mount: virtio device budget exhausted (clone rings unavailable; socket transport)"
             );
+            return None;
+        }
+        if std::env::var("SMOLVM_CUDA_FILE_RING").as_deref() == Ok("0") {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match Self::on_private_tmpfs() {
+                Ok(ring) => return Some(ring),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "CUDA ring tmpfs unavailable; using socket transport, and mapped host allocations the contiguous-memory fallback"
+                ),
+            }
+            let share = vm_runtime_dir.join("cuda-ring");
+            if let Err(error) = create_owned_directory(&share) {
+                tracing::warn!(%error, path = %share.display(), "CUDA ring directory unavailable");
+                return None;
+            }
+            Some(Self {
+                share,
+                daemon_path: None,
+                _tmpfs: None,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let share = vm_runtime_dir.join("cuda-ring");
+            std::fs::create_dir_all(&share).ok()?;
+            Some(Self {
+                daemon_path: Some(share.clone()),
+                share,
+            })
         }
     }
-}
 
-#[cfg(target_os = "linux")]
-fn create_cuda_ring_dir(vm_runtime_dir: &Path) -> std::io::Result<CudaRingDirGuard> {
-    let path = cuda_ring_tmpfs_path(vm_runtime_dir);
-    create_owned_directory(&path)?;
-    Ok(CudaRingDirGuard { path })
+    /// A ring on a tmpfs of the VM's own, so that what the guest stores in it
+    /// is bounded by [`CUDA_RING_TMPFS_BYTES`] and not by what the host has
+    /// left: a plain directory, in `/dev/shm` or on the data disk, cannot be
+    /// given a limit. It has to be a tmpfs because the NVIDIA driver registers
+    /// (`cuMemHostRegister`) no mapping of an ordinary disk file.
+    ///
+    /// The tmpfs is mounted nowhere (`process::private_tmpfs`). The daemon
+    /// reaches it through its holder. This process keeps a descriptor of its
+    /// own, because once confined by Landlock it may not look into another
+    /// process.
+    #[cfg(target_os = "linux")]
+    fn on_private_tmpfs() -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let tmpfs = crate::process::private_tmpfs(CUDA_RING_TMPFS_BYTES, CUDA_RING_TMPFS_INODES)?;
+        // A directory inside it, so that neither path ends in a link.
+        let daemon_path = tmpfs.path.join("ring");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&daemon_path)?;
+        let root = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&tmpfs.path)?;
+        Ok(Self {
+            share: PathBuf::from(format!("/proc/self/fd/{}/ring", root.as_raw_fd())),
+            daemon_path: Some(daemon_path),
+            _tmpfs: Some((tmpfs, root)),
+        })
+    }
+
+    /// The directory the VMM needs read and write access to.
+    pub fn share(&self) -> &Path {
+        &self.share
+    }
+
+    fn guest_mount(&self) -> HostMount {
+        HostMount {
+            source: self.share.clone(),
+            target: PathBuf::from("/opt/smolvm-ring"),
+            read_only: self.daemon_path.is_none(),
+            staged: false,
+            recorded_ownership: false,
+            owner: None,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -775,6 +879,8 @@ pub struct LaunchConfig<'a> {
     /// the calls on the NVIDIA GPU. Resolved at the boot-config boundary (the
     /// subprocess reads `SMOLVM_CUDA_SOCK`) so the launcher stays policy-free.
     pub cuda_socket: Option<&'a Path>,
+    /// The machine's CUDA ring, made with [`CudaRing::prepare`].
+    pub cuda_ring: Option<&'a CudaRing>,
     /// Host-side Docker socket to expose. When set, libkrun listens on this
     /// path and the guest proxies connections to its in-guest dockerd socket,
     /// so a host client reaches the daemon at `DOCKER_HOST=unix://<this path>`.
@@ -864,6 +970,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         ssh_agent_socket,
         dns_filter_socket: _,
         cuda_socket,
+        cuda_ring,
         docker_socket,
         workload_log_socket,
         auto_ports,
@@ -925,81 +1032,13 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         ));
     }
 
-    // CUDA machines get an implicit dax RING mount: a per-machine host dir the
-    // guest shim and the CUDA daemon both mmap for the file-backed clone-ring
-    // transport and mapped host allocations. On Linux, tmpfs backing is
-    // required for NVIDIA cuMemHostRegister; an ordinary disk file is rejected
-    // by the driver. Linux uses a deterministic, per-machine tmpfs directory so
-    // AgentManager can reclaim it even when the VMM is terminated by a signal
-    // and this process's destructors do not run. Other platforms retain a
-    // per-VM directory used by file rings. The guest sees either at
-    // /opt/smolvm-ring.
-    // Opt out with SMOLVM_CUDA_FILE_RING=0.
+    // CUDA machines get an implicit DAX ring mount (see `CudaRing`).
     let mut mounts_vec: Vec<crate::data::storage::HostMount> = mounts.to_vec();
-    #[cfg(target_os = "linux")]
-    let mut _cuda_ring_guard: Option<CudaRingDirGuard> = None;
     if cuda_socket.is_some() {
-        // Device-slot budget: libkrun EINVALs the VM config once the virtio
-        // device count crosses its table size (measured: 4 user mounts + the
-        // ring device fails; either alone boots). Skip the ring mount rather
-        // than brick the boot — such machines simply stay on socket transport.
-        if mounts_vec.len() > 3 {
-            tracing::warn!(
-                mounts = mounts_vec.len(),
-                "skipping CUDA ring mount: virtio device budget exhausted (clone rings unavailable; socket transport)"
-            );
-        } else if std::env::var("SMOLVM_CUDA_FILE_RING").as_deref() != Ok("0") {
-            let vm_runtime_dir = vsock_socket.parent().unwrap_or_else(|| Path::new("."));
-            let fallback_ring_dir = vm_runtime_dir.join("cuda-ring");
-            #[cfg(target_os = "linux")]
-            let ring_dir = match create_cuda_ring_dir(vm_runtime_dir) {
-                Ok(guard) => {
-                    let path = guard.path.clone();
-                    _cuda_ring_guard = Some(guard);
-                    Some(path)
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "CUDA tmpfs ring unavailable; mapped host allocations will use the contiguous-memory fallback"
-                    );
-                    match create_owned_directory(&fallback_ring_dir) {
-                        Ok(()) => Some(fallback_ring_dir.clone()),
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                path = %fallback_ring_dir.display(),
-                                "CUDA fallback ring directory unavailable; using socket transport"
-                            );
-                            None
-                        }
-                    }
-                }
-            };
-            #[cfg(not(target_os = "linux"))]
-            let ring_dir = Some(fallback_ring_dir);
-            if let Some(dir) = ring_dir {
-                #[cfg(target_os = "linux")]
-                let directory_ready = true;
-                #[cfg(not(target_os = "linux"))]
-                let directory_ready = std::fs::create_dir_all(&dir).is_ok();
-                if directory_ready {
-                    // SAFETY-free env set: single-threaded launch path, before
-                    // the proxy threads spawn (they read these lazily anyway).
-                    unsafe {
-                        std::env::set_var("SMOLVM_CUDA_RING_HOST_DIR", &dir);
-                    }
-                    mounts_vec.push(crate::data::storage::HostMount {
-                        source: dir,
-                        target: std::path::PathBuf::from("/opt/smolvm-ring"),
-                        read_only: false,
-                        staged: false,
-                        recorded_ownership: false,
-                        owner: None,
-                    });
-                }
-            }
-        }
+        mounts_vec.extend(cuda_ring.map(CudaRing::guest_mount));
+        crate::cuda_host::ring_host_dir_decided(
+            cuda_ring.and_then(|ring| ring.daemon_path.as_deref()),
+        );
     }
     // Only the public CA is exposed; the signing key stays in the parent dir.
     if let Some(credentials) = credentials {
@@ -3948,6 +3987,54 @@ mod tests {
             cuda_ring_tmpfs_path(Path::new("/tmp/home-b/vms/deadbeef"))
         );
         assert_eq!(first.parent(), Some(Path::new("/dev/shm")));
+    }
+
+    /// The guest fills its ring share as it likes, so the share has to be a
+    /// filesystem with a limit of its own rather than a directory of the
+    /// host's `/dev/shm`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cuda_ring_is_a_tmpfs_with_a_limit_of_its_own() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ring = CudaRing::prepare(tmp.path(), 3).unwrap();
+        // A host that lets this user mount nothing.
+        let Some(daemon_path) = ring.daemon_path.clone() else {
+            eprintln!("skipping cuda_ring_is_a_tmpfs_with_a_limit_of_its_own: no tmpfs");
+            assert!(ring.guest_mount().read_only);
+            return;
+        };
+        assert!(!ring.guest_mount().read_only);
+        assert!(ring.share.symlink_metadata().unwrap().is_dir());
+        assert_ne!(
+            ring.share.metadata().unwrap().dev(),
+            fs::metadata("/dev/shm").unwrap().dev()
+        );
+
+        let share = CString::new(ring.share.as_os_str().as_bytes()).unwrap();
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statfs(share.as_ptr(), &mut stat) }, 0);
+        assert_eq!(
+            stat.f_blocks as u64 * stat.f_bsize as u64,
+            CUDA_RING_TMPFS_BYTES
+        );
+        assert_eq!(stat.f_files as u64, CUDA_RING_TMPFS_INODES);
+
+        // What the guest writes is what the daemon opens, and it goes with
+        // the ring.
+        fs::write(ring.share.join("ring-1.bin"), b"ring").unwrap();
+        assert_eq!(fs::read(daemon_path.join("ring-1.bin")).unwrap(), b"ring");
+        drop(ring);
+        assert!(!daemon_path.exists());
+    }
+
+    /// Past the device budget there is no ring device at all.
+    #[test]
+    fn cuda_ring_stays_within_the_device_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(CudaRing::prepare(tmp.path(), 4).is_none());
     }
 
     #[cfg(target_os = "linux")]

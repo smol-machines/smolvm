@@ -145,6 +145,11 @@ enum Commands {
         run_as_gid: Option<u32>,
     },
 
+    /// Internal: hold a machine's private tmpfs until the VMM at the other
+    /// end of stdin is gone (not for direct use)
+    #[command(name = "_tmpfs-holder", hide = true)]
+    TmpfsHolder,
+
     /// Internal: clean up an ephemeral VM after its command exits (not for direct use)
     #[command(name = "_cleanup-ephemeral", hide = true)]
     CleanupEphemeral {
@@ -263,6 +268,7 @@ fn run_cli() {
             | Some("_cuda-clone-worker")
             | Some("_cuda-mps-supervisor")
             | Some("_video-encoder")
+            | Some("_tmpfs-holder")
     );
     if !internal {
         if let Some(mode) = smolvm_pack::detect_packed_mode() {
@@ -351,6 +357,10 @@ fn run_cli() {
             run_as_uid.zip(run_as_gid),
         )
         .map_err(smolvm::Error::Io),
+        Commands::TmpfsHolder => {
+            smolvm::process::hold_until_stdin_closes();
+            Ok(())
+        }
         Commands::CleanupEphemeral {
             vm_name,
             pid,
@@ -515,6 +525,7 @@ mod tests {
                 "_cuda-clone-worker",
                 "_cuda-mps-supervisor",
                 "_video-encoder",
+                "_tmpfs-holder",
                 "_cleanup-ephemeral",
             ] {
                 assert!(

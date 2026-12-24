@@ -499,9 +499,15 @@ pub(crate) fn cleanup_dead_vm_runtime_at(
 ) -> Result<()> {
     // What the VMM left running goes before anything of it is reclaimed.
     sweep_machine_leftovers(name, db, runtime);
+    // Best effort, as it is for a running manager: the tmpfs ring's name is
+    // predictable and lives in a directory every uid can write, and the
+    // fallback ring is the machine's own to create. What cleanup refuses to
+    // remove there must not decide a stop, or a deletion that removes the
+    // machine's directory whole anyway.
     #[cfg(target_os = "linux")]
-    launcher::cleanup_cuda_ring_dir(runtime)
-        .map_err(|error| Error::agent("clean CUDA ring directory", error.to_string()))?;
+    if let Err(error) = launcher::cleanup_cuda_ring_dir(runtime) {
+        tracing::warn!(%name, %error, "failed to clean CUDA ring directory");
+    }
 
     if db.dependent_clones(name)?.is_empty() {
         crate::agent::fork::discard_retained_snapshots_at(db, name, &runtime.join("s"))?;
@@ -8352,6 +8358,28 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(features.packed_layers_dir.is_none());
+    }
+
+    /// The tmpfs ring's name is anyone's to take in `/dev/shm`. An entry
+    /// cleanup refuses to remove there is left alone, and the rest of the
+    /// machine's teardown still runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_squatted_cuda_ring_name_does_not_fail_runtime_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::db::SmolvmDb::open_at(&temp.path().join("smolvm.db")).unwrap();
+        let runtime = temp.path().join("machine");
+        std::fs::create_dir_all(runtime.join("s")).unwrap();
+        let squatted = launcher::cuda_ring_tmpfs_path(&runtime);
+        std::fs::write(&squatted, b"not a ring").unwrap();
+
+        let result = cleanup_dead_vm_runtime_at("squatted", &db, &runtime);
+        let left_alone = std::fs::read(&squatted);
+        std::fs::remove_file(&squatted).unwrap();
+
+        result.unwrap();
+        assert_eq!(left_alone.unwrap(), b"not a ring");
+        assert!(!runtime.join("s").exists());
     }
 }
 
