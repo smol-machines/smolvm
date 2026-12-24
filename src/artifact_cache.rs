@@ -277,7 +277,16 @@ fn read_lease_from_machine_dir(
     // What the lease names is handed on: to a fork clone or an export helper
     // as its own pack, to a COW disk as its backing. So it is read only from
     // a pointer smolvm published, never from one the machine's user put there.
-    let Some(shared_dir) = read_leased_shared_dir(machine_dir, shared_root, true)? else {
+    read_lease(machine_dir, shared_root, true)
+}
+
+/// The lease in `machine_dir`; `published` as in [`read_leased_shared_dir`].
+fn read_lease(
+    machine_dir: &Path,
+    shared_root: &Path,
+    published: bool,
+) -> io::Result<Option<SharedPackLease>> {
+    let Some(shared_dir) = read_leased_shared_dir(machine_dir, shared_root, published)? else {
         return Ok(None);
     };
     let artifact_sha256 = read_artifact_digest(&shared_dir)?;
@@ -573,6 +582,66 @@ pub fn open_prepared_checkpoint(reference: &str) -> io::Result<PreparedCheckpoin
     Ok(PreparedCheckpoint { path, _lock: lock })
 }
 
+/// Publish a machine's pointer again as a file this process keeps
+/// ([`read_leased_shared_dir`]) when what it names is proved to be the
+/// machine's own pack: an extraction recorded as that of the digest `sidecar`,
+/// the registry blob in the machine's record, is named by. Needs neither the
+/// blob, which may be evicted by now, nor another extraction. Returns whether
+/// it published the pointer.
+pub(crate) fn republish_proved_lease(
+    machine_layers_dir: &Path,
+    sidecar: &Path,
+) -> io::Result<bool> {
+    republish_proved_lease_in(
+        &vm_cache_root(),
+        &shared_pack_cache_root(),
+        machine_layers_dir,
+        sidecar,
+    )
+}
+
+fn republish_proved_lease_in(
+    vm_root: &Path,
+    shared_root: &Path,
+    machine_layers_dir: &Path,
+    sidecar: &Path,
+) -> io::Result<bool> {
+    let Some(digest) = sidecar
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("sha256_"))
+    else {
+        return Ok(false);
+    };
+    let _lock = lock_artifact_cache(vm_root, false)?;
+    let machine_dir = machine_layers_dir.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "machine pack dir has no parent",
+        )
+    })?;
+    let Some(shared_dir) = read_leased_shared_dir(machine_dir, shared_root, false)? else {
+        return Ok(false);
+    };
+    if read_artifact_digest(&shared_dir)? != digest {
+        return Ok(false);
+    }
+    atomic_publish_pointer(&shared_pack_pointer_path(machine_layers_dir), &shared_dir)?;
+    Ok(true)
+}
+
+/// What a fork clone or an export helper does with the lease it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseUse {
+    /// The extraction is mounted into it, so only a pointer smolvm published
+    /// and kept is copied.
+    Mount,
+    /// It has no pack of its own to mount (its machine came from a
+    /// checkpoint): the lease only keeps the extraction from being pruned, as
+    /// the source's own does whoever wrote it.
+    Retain,
+}
+
 /// Copy a golden machine's shared artifact lease to a fork clone atomically.
 ///
 /// Returns `None` when the golden uses a private extraction rather than the
@@ -580,10 +649,17 @@ pub fn open_prepared_checkpoint(reference: &str) -> io::Result<PreparedCheckpoin
 pub fn copy_shared_pack_lease(
     golden_layers_dir: &Path,
     clone_layers_dir: &Path,
+    lease_use: LeaseUse,
 ) -> io::Result<Option<SharedPackLease>> {
     let vm_root = vm_cache_root();
     let shared_root = shared_pack_cache_root();
-    copy_shared_pack_lease_in(&vm_root, &shared_root, golden_layers_dir, clone_layers_dir)
+    copy_shared_pack_lease_in(
+        &vm_root,
+        &shared_root,
+        golden_layers_dir,
+        clone_layers_dir,
+        lease_use,
+    )
 }
 
 fn copy_shared_pack_lease_in(
@@ -591,12 +667,14 @@ fn copy_shared_pack_lease_in(
     shared_root: &Path,
     golden_layers_dir: &Path,
     clone_layers_dir: &Path,
+    lease_use: LeaseUse,
 ) -> io::Result<Option<SharedPackLease>> {
     let _lock = lock_artifact_cache(vm_root, false)?;
     let golden_machine_dir = golden_layers_dir.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "golden pack dir has no parent")
     })?;
-    let Some(lease) = read_lease_from_machine_dir(golden_machine_dir, shared_root)? else {
+    let published = lease_use == LeaseUse::Mount;
+    let Some(lease) = read_lease(golden_machine_dir, shared_root, published)? else {
         return Ok(None);
     };
     fs::create_dir_all(clone_layers_dir)?;
@@ -1940,6 +2018,7 @@ mod tests {
                 &root.join("_shared"),
                 &source.join("pack"),
                 &child.join("pack"),
+                LeaseUse::Mount,
             )
             .unwrap();
             assert_eq!(linked.unwrap().shared_dir, leased.canonicalize().unwrap());
@@ -2359,6 +2438,7 @@ mod tests {
             &shared_root,
             &golden.join("pack"),
             &clone.join("pack"),
+            LeaseUse::Mount,
         )
         .unwrap()
         .unwrap();
@@ -2414,6 +2494,7 @@ mod tests {
                 &shared_root,
                 &golden.join("pack"),
                 &clone.join("pack"),
+                LeaseUse::Mount,
             )
             .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -2429,6 +2510,44 @@ mod tests {
         fs::write(&pointer, format!("{}\n", other.display())).unwrap();
         fs::set_permissions(&pointer, fs::Permissions::from_mode(0o600)).unwrap();
         refused();
+    }
+
+    /// A machine an engine before 1.45.5 started has given its pointer to its
+    /// user. Its branches get their lease all the same: from the pack its
+    /// record names, though that blob is gone, or, with no pack recorded, one
+    /// that only retains the extraction. Another machine's pack is no proof.
+    #[test]
+    #[ignore = "requires root to hand the pointer to a machine's user"]
+    fn a_machine_an_earlier_engine_started_can_be_branched() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        let shared_root = root.join("_shared");
+        let (own, _) = install_artifact(&root, "deadbeef", DIGEST_A);
+        let golden = machine_dir(&root, "01");
+        let layers = golden.join("pack");
+        publish_test_lease(&golden, &own);
+        crate::process::chown_tree(&golden, 2_000_000, 2_000_000).unwrap();
+        let blob = |digest: &str| temp.path().join(format!("sha256_{digest}"));
+        let branch = |suffix: &str, lease_use| {
+            let clone = machine_dir(&root, suffix).join("pack");
+            copy_shared_pack_lease_in(&root, &shared_root, &layers, &clone, lease_use)
+        };
+        let republish = |sidecar: &Path| {
+            republish_proved_lease_in(&root, &shared_root, &layers, sidecar).unwrap()
+        };
+
+        branch("02", LeaseUse::Mount).unwrap_err();
+        let retained = branch("03", LeaseUse::Retain).unwrap().unwrap();
+        assert_eq!(retained.shared_dir, own.canonicalize().unwrap());
+
+        assert!(!republish(&blob(DIGEST_B)));
+        assert!(!republish(&temp.path().join("app.smolmachine")));
+        branch("02", LeaseUse::Mount).unwrap_err();
+
+        assert!(republish(&blob(DIGEST_A)));
+        let mounted = branch("02", LeaseUse::Mount).unwrap().unwrap();
+        assert_eq!(mounted, retained);
     }
 
     #[test]

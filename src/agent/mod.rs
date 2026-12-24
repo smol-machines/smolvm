@@ -106,6 +106,8 @@ pub use client::{
 };
 pub use fsnotify_watch::FsNotifyWatcher;
 pub use krun::{host_layers_supported, KrunFunctions};
+#[cfg(target_os = "linux")]
+pub(crate) use launcher::reclaim_shared_pack_pointer;
 pub(crate) use launcher::shared_layers_populated;
 pub use launcher::{
     create_disk_overlays, find_lib_dir, launch_agent_vm, validate_external_interceptor,
