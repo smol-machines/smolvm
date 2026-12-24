@@ -232,7 +232,12 @@ fn read_artifact_digest(shared_dir: &Path) -> io::Result<String> {
     smolvm_pack::extract::read_shared_artifact_sha256(shared_dir)
 }
 
-fn atomic_publish_pointer(pointer: &Path, shared_dir: &Path) -> io::Result<()> {
+/// Publish `pointer` naming `shared_dir`, as a file this process keeps to
+/// itself ([`crate::nofollow::read_kept_file`]): its own, read-only and closed
+/// to everyone else, and never handed to the owner of the machine directory
+/// it sits in, who can put no other file at the name that is followed
+/// ([`crate::agent::read_shared_pack_pointer`]).
+pub(crate) fn atomic_publish_pointer(pointer: &Path, shared_dir: &Path) -> io::Result<()> {
     let parent = pointer.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -249,8 +254,10 @@ fn atomic_publish_pointer(pointer: &Path, shared_dir: &Path) -> io::Result<()> {
         let mut file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .mode(0o600)
+            .mode(crate::nofollow::KEPT_FILE_MODE)
             .open(&temp)?;
+        // its final mode whatever the umask was
+        file.set_permissions(fs::Permissions::from_mode(crate::nofollow::KEPT_FILE_MODE))?;
         writeln!(file, "{}", shared_dir.display())?;
         file.sync_all()?;
         fs::rename(&temp, pointer)?;
@@ -267,7 +274,10 @@ fn read_lease_from_machine_dir(
     machine_dir: &Path,
     shared_root: &Path,
 ) -> io::Result<Option<SharedPackLease>> {
-    let Some(shared_dir) = read_leased_shared_dir(machine_dir, shared_root)? else {
+    // What the lease names is handed on: to a fork clone or an export helper
+    // as its own pack, to a COW disk as its backing. So it is read only from
+    // a pointer smolvm published, never from one the machine's user put there.
+    let Some(shared_dir) = read_leased_shared_dir(machine_dir, shared_root, true)? else {
         return Ok(None);
     };
     let artifact_sha256 = read_artifact_digest(&shared_dir)?;
@@ -278,11 +288,26 @@ fn read_lease_from_machine_dir(
 }
 
 /// The shared extraction a machine directory's pointer names, if it has one.
-fn read_leased_shared_dir(machine_dir: &Path, shared_root: &Path) -> io::Result<Option<PathBuf>> {
+///
+/// `published` refuses a pointer that is not the file smolvm published and
+/// kept ([`crate::nofollow::read_kept_file`]): one the machine's user wrote,
+/// or moved to the name, could name any other machine's extraction
+/// ([`crate::agent::read_shared_pack_pointer`]). Pruning reads without it:
+/// there a pointer only ever keeps an extraction from being removed.
+fn read_leased_shared_dir(
+    machine_dir: &Path,
+    shared_root: &Path,
+    published: bool,
+) -> io::Result<Option<PathBuf>> {
     let pointer = machine_dir.join(SHARED_PACK_POINTER);
     // In a directory the machine's user owns: read in one open that follows
     // no link, never blocks on a FIFO and stops at a pointer's size.
-    let raw = match crate::nofollow::read_file(&pointer, 4096) {
+    let read = if published {
+        crate::nofollow::read_kept_file
+    } else {
+        crate::nofollow::read_file
+    };
+    let raw = match read(&pointer, 4096) {
         Ok(raw) => raw,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -699,7 +724,7 @@ fn collect_machine_leases(
         // one extracted before artifact digests were recorded is protected by
         // its path alone. Neither may abort the scan: every caller is a cleanup
         // that would otherwise never run again on this host.
-        let shared_dir = match read_leased_shared_dir(&entry.path(), shared_root) {
+        let shared_dir = match read_leased_shared_dir(&entry.path(), shared_root, false) {
             Ok(Some(shared_dir)) => shared_dir,
             Ok(None) => continue,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -2343,6 +2368,67 @@ mod tests {
                 .unwrap(),
             lease
         );
+    }
+
+    /// A pointer is published read-only to this user alone whatever the
+    /// umask, and a later lease replaces it all the same.
+    #[test]
+    fn a_pointer_is_published_as_a_kept_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        let shared_root = root.join("_shared");
+        let (first, _) = install_artifact(&root, "deadbeef", DIGEST_A);
+        let (second, _) = install_artifact(&root, "cafef00d", DIGEST_B);
+        let machine = machine_dir(&root, "01");
+        for shared in [&first, &second] {
+            publish_test_lease(&machine, shared);
+            let pointer = fs::metadata(machine.join(SHARED_PACK_POINTER)).unwrap();
+            assert_eq!(pointer.mode() & 0o7777, crate::nofollow::KEPT_FILE_MODE);
+            assert_eq!(
+                read_leased_shared_dir(&machine, &shared_root, true).unwrap(),
+                Some(shared.canonicalize().unwrap())
+            );
+        }
+    }
+
+    /// A pointer the machine's user owns, or one of root's other files in
+    /// the machine's directory that user moved to the name, may name any
+    /// machine's extraction: it is no lease to copy to a clone, and still
+    /// keeps what it names from being pruned.
+    #[test]
+    #[ignore = "requires root to hand the pointer to a machine's user"]
+    fn a_pointer_the_machines_user_put_there_is_no_lease_to_copy() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        let shared_root = root.join("_shared");
+        let (other, _) = install_artifact(&root, "deadbeef", DIGEST_A);
+        let golden = machine_dir(&root, "01");
+        let clone = machine_dir(&root, "02");
+        publish_test_lease(&golden, &other);
+        // as an earlier engine's uid drop left it, or as that user rewrote it
+        crate::process::chown_tree(&golden, 2_000_000, 2_000_000).unwrap();
+        let refused = || {
+            let error = copy_shared_pack_lease_in(
+                &root,
+                &shared_root,
+                &golden.join("pack"),
+                &clone.join("pack"),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(!clone.join(SHARED_PACK_POINTER).exists());
+            let (_, retained) = collect_machine_leases(&root, &shared_root).unwrap();
+            assert!(retained.contains(&other.canonicalize().unwrap()));
+        };
+        refused();
+
+        // the log root opened for the VMM's stderr under umask 077
+        let pointer = golden.join(SHARED_PACK_POINTER);
+        fs::remove_file(&pointer).unwrap();
+        fs::write(&pointer, format!("{}\n", other.display())).unwrap();
+        fs::set_permissions(&pointer, fs::Permissions::from_mode(0o600)).unwrap();
+        refused();
     }
 
     #[test]

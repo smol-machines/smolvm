@@ -8226,7 +8226,7 @@ fn flatten_staged(
         (status = 200, description = "Egress updated", body = MachineInfo),
         (status = 400, description = "Invalid request", body = ApiErrorResponse),
         (status = 404, description = "Machine not found", body = ApiErrorResponse),
-        (status = 409, description = "Change needs the machine stopped", body = ApiErrorResponse),
+        (status = 409, description = "Change needs the machine stopped, or another change to the running machine's allow list held it too long", body = ApiErrorResponse),
         (status = 500, description = "Update failed", body = ApiErrorResponse)
     )
 )]
@@ -8305,12 +8305,23 @@ async fn egress_change_record(
     if !running {
         return Ok((record, false, None));
     }
-    let lock = crate::agent::lock_live_egress(name)?;
+    let lock = live_egress_lock(name).await?;
     let fresh = state
         .lookup_vm(name)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
     Ok((fresh, true, Some(lock)))
+}
+
+/// Take running machine `name`'s egress update lock off the async runtime: its VMM can hold the lock file, and a
+/// handler waiting for it on a runtime worker would keep that worker from every other request. A holder that keeps
+/// it too long is a 409.
+async fn live_egress_lock(name: &str) -> Result<std::fs::File, ApiError> {
+    let machine = name.to_string();
+    tokio::task::spawn_blocking(move || crate::agent::lock_live_egress(&machine))
+        .await
+        .map_err(|error| ApiError::internal(format!("egress update lock task failed: {error}")))?
+        .map_err(ApiError::from)
 }
 
 /// Apply an egress change to a running machine, then save it; a failed save
@@ -8405,7 +8416,7 @@ async fn commit_egress_change(
         (status = 200, description = "Policy replaced", body = MachineInfo),
         (status = 400, description = "Invalid policy, or `blocked` on a machine with credential bindings (they need outbound networking; remove them first)", body = ApiErrorResponse),
         (status = 404, description = "Machine not found", body = ApiErrorResponse),
-        (status = 409, description = "The change needs the machine stopped, or (`blocked`) another change to the machine's credential bindings held them too long", body = ApiErrorResponse),
+        (status = 409, description = "The change needs the machine stopped, or another change to the running machine's allow list or (`blocked`) to its credential bindings held them too long", body = ApiErrorResponse),
         (status = 500, description = "Update failed", body = ApiErrorResponse)
     )
 )]

@@ -221,7 +221,7 @@ pub fn create_disk_overlays(specs: &[DiskOverlaySpec]) -> Result<()> {
         // libkrun opens the base (and what its header names, an external data
         // file included) as this process: a base in a machine's directory must
         // be a chain smolvm attached.
-        crate::disk_grants::admit_chain(base, None, "disk overlay")?;
+        let admitted = crate::disk_grants::admit_chain(base, None, "disk overlay")?;
         let base_c = path_to_cstring(base)?;
         let failed = |rc: i32| {
             Error::agent(
@@ -254,7 +254,10 @@ pub fn create_disk_overlays(specs: &[DiskOverlaySpec]) -> Result<()> {
         staged
             .publish()
             .map_err(|e| Error::agent("create disk overlay", e.to_string()))?;
-        crate::disk_grants::record(overlay, base);
+        // The grant looks the base up by name again, where its machine may
+        // have left a link since the walk: only a file the walk admitted
+        // is recorded.
+        crate::disk_grants::record(overlay, base, &admitted);
     }
     Ok(())
 }
@@ -451,6 +454,46 @@ fn pack_has_image_layers(sidecar: &Path) -> bool {
         .unwrap_or(true)
 }
 
+/// Publish a machine's shared-pack pointer again, from the pack the machine
+/// was created from, when the file at its name is not one smolvm kept
+/// ([`super::read_shared_pack_pointer`]): an earlier engine handed the pointer
+/// to the machine's uid at the uid drop, or that uid put another file there.
+/// What that file names is not used: the entry is the one the sidecar in the
+/// machine's record selects. Best effort: once that pack is gone the pointer
+/// stays unfollowed.
+#[cfg(target_os = "linux")]
+fn reclaim_shared_pack_pointer(layers_cache_dir: &Path, sidecar: &Path) {
+    let pointer = super::shared_pack_pointer_path(layers_cache_dir);
+    match crate::nofollow::read_kept_file(&pointer, 4096) {
+        Ok(_) => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) if !smolvm_pack::extract::shared_extract_enabled() => return,
+        Err(_) => {}
+    }
+    let published = smolvm_pack::packer::read_footer_from_sidecar(sidecar)
+        .map_err(std::io::Error::other)
+        .and_then(|footer| {
+            crate::artifact_cache::materialize_shared_pack_lease(
+                sidecar,
+                &footer,
+                layers_cache_dir,
+                false,
+            )
+        });
+    match published {
+        Ok(lease) => tracing::info!(
+            pointer = %pointer.display(),
+            shared = %lease.shared_dir.display(),
+            "published the shared pack pointer again from the machine's pack"
+        ),
+        Err(error) => tracing::warn!(
+            pointer = %pointer.display(),
+            %error,
+            "could not publish the shared pack pointer again from the machine's pack"
+        ),
+    }
+}
+
 pub(crate) fn shared_layers_populated(layers: &Path) -> bool {
     std::fs::read_dir(layers)
         .map(|rd| rd.flatten().any(|e| e.path().is_dir()))
@@ -522,6 +565,11 @@ impl LaunchFeatures {
             return Ok(self);
         }
         let has_image_layers = pack_has_image_layers(Path::new(sidecar_path));
+        // A pointer the machine's uid holds (an earlier engine handed it over
+        // at the uid drop) or put there is not followed: publish it again
+        // from the machine's own pack before it is read.
+        #[cfg(target_os = "linux")]
+        reclaim_shared_pack_pointer(layers_cache_dir, Path::new(sidecar_path));
 
         // Shared pack store: if create extracted the pack into the node's shared
         // content-addressed store and dropped a pointer beside this machine, the
@@ -601,8 +649,11 @@ impl LaunchFeatures {
             // (pre-this-layout machine, or an interrupted create), OR the
             // extraction marker survived while the layer files themselves were
             // deleted (cache cleaners take the large files and leave the tiny
-            // marker). Extract from the source bundle, which must still be
-            // present in that case; force past the marker when it lies.
+            // marker), OR `layers` is no longer the extraction's own directory
+            // (the machine's user can leave a link at the name). Extract from
+            // the source bundle, which must still be present in that case;
+            // force past the marker when it lies: the old entry, a link
+            // included, is removed and never extracted or booted through.
             let sidecar = Path::new(sidecar_path);
             if !sidecar.exists() {
                 return Err(Error::agent(
@@ -3919,6 +3970,57 @@ mod tests {
         layers_cache_dir
     }
 
+    /// A file at the pointer's name that smolvm did not keep there (here a
+    /// link, which the machine's user could leave as easily as a file of its
+    /// own) is replaced by a pointer to the machine's own pack, whatever it
+    /// named. smolvm's own pointer and a machine without one are left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pointer_smolvm_did_not_keep_is_published_again_from_the_machines_pack() {
+        use smolvm_pack::{format::PackManifest, packer::Packer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let artifact = tmp.path().join("own.smolmachine");
+        let manifest = PackManifest::new(
+            "vm://source".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        Packer::new(manifest).pack_artifact(&artifact).unwrap();
+        let footer = smolvm_pack::packer::read_footer_from_sidecar(&artifact).unwrap();
+        let shared_root = tmp.path().join("_shared");
+        let other = shared_root.join("0ddba11a");
+        fs::create_dir_all(&other).unwrap();
+        let other = other.canonicalize().unwrap();
+        let cache = machine_with_pointer(tmp.path(), &other);
+        let pointer = super::super::shared_pack_pointer_path(&cache);
+
+        // smolvm's own pointer stays, wherever it points
+        reclaim_shared_pack_pointer(&cache, &artifact);
+        assert_eq!(
+            super::super::read_shared_pack_pointer(&cache),
+            Some(other.clone())
+        );
+
+        // no pointer: a machine with a private extraction keeps it
+        fs::remove_file(&pointer).unwrap();
+        reclaim_shared_pack_pointer(&cache, &artifact);
+        assert!(fs::symlink_metadata(&pointer).is_err());
+
+        let planted = tmp.path().join("planted");
+        fs::write(&planted, other.to_string_lossy().as_bytes()).unwrap();
+        std::os::unix::fs::symlink(&planted, &pointer).unwrap();
+        assert_eq!(super::super::read_shared_pack_pointer(&cache), None);
+        reclaim_shared_pack_pointer(&cache, &artifact);
+        let own = smolvm_pack::extract::shared_pack_dir(&shared_root, footer.checksum);
+        assert_eq!(
+            super::super::read_shared_pack_pointer(&cache),
+            Some(own.canonicalize().unwrap())
+        );
+        assert!(fs::symlink_metadata(&pointer).unwrap().is_file());
+    }
+
     // A VM-mode pack still needs its extracted disks, but no layer filesystem:
     // attaching the empty share can exhaust x86_64 virtio IRQs when the machine
     // also has host volumes. Check both shared and per-machine extraction paths.
@@ -3987,6 +4089,75 @@ mod tests {
         assert!(LaunchFeatures::default()
             .with_packed_layers_with_mode(&missing, Some(artifact_path), false)
             .is_err());
+    }
+
+    // The machine's user owns its data directory, so it can put the private
+    // extraction's `layers` aside and leave a link at the name. Booting over
+    // it would grant the VMM (Landlock) and share with the guest whatever host
+    // directory the link names: the start re-extracts the pack instead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_left_at_the_layers_directory_is_re_extracted_not_booted_over() {
+        use smolvm_pack::{assets::AssetCollector, format::PackManifest, packer::Packer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut layer = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_cksum();
+        layer
+            .append_data(&mut header, "hello", &b"world"[..])
+            .unwrap();
+        let mut collector = AssetCollector::new(tmp.path().join("staging")).unwrap();
+        collector
+            .add_layer("sha256:abc123def456", &layer.into_inner().unwrap())
+            .unwrap();
+        let artifact = tmp.path().join("image.smolmachine");
+        let manifest = PackManifest::new(
+            "test:latest".into(),
+            "sha256:test".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        Packer::new(manifest)
+            .with_assets(collector)
+            .pack_artifact(&artifact)
+            .unwrap();
+        let artifact_path = artifact.to_str().unwrap();
+
+        let cache = tmp.path().join("vm").join("pack");
+        let layers = cache.join("layers");
+        let features = LaunchFeatures::default()
+            .with_packed_layers(&cache, Some(artifact_path))
+            .unwrap();
+        assert_eq!(
+            features.packed_layers_dir.as_deref(),
+            Some(layers.as_path())
+        );
+
+        // A host directory the machine was never given, shaped enough like a
+        // layer cache (a subdirectory) to pass for one when listed by name.
+        let host = tmp.path().join("host");
+        fs::create_dir_all(host.join("archive")).unwrap();
+        fs::write(host.join("customers.csv"), b"host file").unwrap();
+        fs::rename(&layers, cache.join("layers.real")).unwrap();
+        std::os::unix::fs::symlink(&host, &layers).unwrap();
+        assert!(smolvm_pack::extract::is_extracted(&cache));
+
+        let features = LaunchFeatures::default()
+            .with_packed_layers(&cache, Some(artifact_path))
+            .unwrap();
+        assert_eq!(
+            features.packed_layers_dir.as_deref(),
+            Some(layers.as_path())
+        );
+        assert!(fs::symlink_metadata(&layers).unwrap().is_dir());
+        assert!(smolvm_pack::extract::cached_layers_usable(&cache));
+        // Nothing was extracted, changed or removed through the link.
+        assert_eq!(fs::read(host.join("customers.csv")).unwrap(), b"host file");
+        assert!(fs::read_dir(host.join("archive")).unwrap().next().is_none());
+        assert_eq!(fs::read_dir(&host).unwrap().count(), 2);
     }
 
     // Regression: the shared-store branch must present the `layers/` SUBDIR of the

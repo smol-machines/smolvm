@@ -175,7 +175,7 @@ fn set_owner(path: &Path, uid: u64, gid: u64) {
 /// ungated definition is dead code — which the cross build rejects under
 /// `-D warnings`. The non-Linux arm below still earns its place: macOS is unix.
 #[cfg(unix)]
-fn per_vm_uid_drop_active() -> bool {
+pub(crate) fn per_vm_uid_drop_active() -> bool {
     #[cfg(target_os = "linux")]
     {
         let is_root = unsafe { libc::geteuid() == 0 };
@@ -2430,8 +2430,16 @@ pub fn sync_extracted_memory(cache_dir: &Path) -> std::io::Result<()> {
 /// files but leaves the tiny marker produces a cache that passes `is_extracted`
 /// yet can neither boot nor export, and the marker then blocks the re-extract
 /// that would repair it. Callers that need the layers should require BOTH.
+///
+/// A machine's own extraction is in its data directory, which its user may
+/// control: `layers` counts only as a directory of the extraction itself. A
+/// link left at the name is no cache, whatever it names, so the re-extract
+/// replaces it instead of the machine booting over the directory it points at.
 pub fn cached_layers_usable(cache_dir: &Path) -> bool {
     let layers_dir = cache_dir.join("layers");
+    if !fs::symlink_metadata(&layers_dir).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
     let has_form =
         |id: &str| layers_dir.join(id).is_dir() || layers_dir.join(format!("{id}.tar")).is_file();
     if let Ok(contents) = crate::beneath::read_to_string(cache_dir, &["layers", LAYER_ORDER_FILE]) {
@@ -8162,6 +8170,29 @@ mod tests {
         // No order file, at least one layer entry: usable (legacy caches).
         fs::remove_file(layers.join("layer-order")).unwrap();
         assert!(cached_layers_usable(cache));
+    }
+
+    /// A link at `layers` is not the extraction's layers, whatever directory
+    /// it names and however much that one looks like a layer cache.
+    #[cfg(unix)]
+    #[test]
+    fn cached_layers_usable_refuses_a_link_at_the_layers_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let elsewhere = temp.path().join("elsewhere");
+        fs::create_dir_all(elsewhere.join("aaa")).unwrap();
+        fs::write(elsewhere.join("bbb.tar"), "x").unwrap();
+        let cache = temp.path().join("pack");
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join(EXTRACTION_MARKER), "").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, cache.join("layers")).unwrap();
+        assert!(is_extracted(&cache));
+        assert!(!cached_layers_usable(&cache));
+        fs::write(elsewhere.join("layer-order"), "aaa\nbbb\n").unwrap();
+        assert!(!cached_layers_usable(&cache));
+        // The same directory under the name itself is a cache again.
+        fs::remove_file(cache.join("layers")).unwrap();
+        fs::rename(&elsewhere, cache.join("layers")).unwrap();
+        assert!(cached_layers_usable(&cache));
     }
 
     #[test]

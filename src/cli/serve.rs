@@ -1026,6 +1026,21 @@ impl ServeStartCmd {
     ) -> Result<()> {
         let (socket_guard, listener) = bind_private_unix_socket(&path)?;
 
+        if smolvm::process::vm_uid_drop_active() && socket_dir_is_world_writable(&socket_guard.path)
+        {
+            eprintln!(
+                "WARNING: the API socket {} is in a directory every user can write, the VMMs of this server's machines included.",
+                socket_guard.path.display()
+            );
+            eprintln!(
+                "         Machines keep running while the server is restarted; a compromised VMM could take the socket's name then and receive what clients send."
+            );
+            eprintln!(
+                "         Listen on the default Unix socket, or on one in a directory only root can write."
+            );
+            tracing::warn!(path = %socket_guard.path.display(), "serving the API on a Unix socket in a world-writable directory under the per-VM uid drop");
+        }
+
         tracing::info!(path = %socket_guard.path.display(), "starting HTTP API server");
         println!(
             "smolvm API server listening on unix://{}",
@@ -1152,11 +1167,13 @@ fn check_listen_auth(
 fn default_listen_value() -> String {
     #[cfg(unix)]
     {
-        let path = smolvm_paths::runtime_dir()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("smolvm.sock")
-            .display()
-            .to_string();
+        let path = default_socket_dir(
+            smolvm_paths::runtime_dir(),
+            smolvm::process::vm_uid_drop_active(),
+        )
+        .join("smolvm.sock")
+        .display()
+        .to_string();
         format!("unix://{path}")
     }
 
@@ -1164,6 +1181,30 @@ fn default_listen_value() -> String {
     {
         String::from("127.0.0.1:8080")
     }
+}
+
+/// Directory of the default API socket: the user's runtime directory, or
+/// `/tmp` without one. Under the per-VM uid drop it is `/run/smolvm` instead.
+/// Every confined VMM may write in `/tmp` (its Landlock rules grant it), and
+/// machines outlive the server: between a stop, which removes the socket, and
+/// the next start, a VMM a guest escaped into could bind the name itself, keep
+/// the server from starting and receive what API clients send, other machines'
+/// secrets included. `/run` is root's alone.
+#[cfg(unix)]
+fn default_socket_dir(runtime_dir: Option<PathBuf>, vm_uid_drop: bool) -> PathBuf {
+    runtime_dir.unwrap_or_else(|| PathBuf::from(if vm_uid_drop { "/run/smolvm" } else { "/tmp" }))
+}
+
+/// Whether the directory of API socket `path` is one every user may create
+/// names in, as `/tmp` is: what [`default_socket_dir`] avoids, chosen with
+/// `--listen`.
+#[cfg(unix)]
+fn socket_dir_is_world_writable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    path.parent()
+        .and_then(|parent| std::fs::metadata(parent).ok())
+        .is_some_and(|metadata| metadata.mode() & 0o002 != 0)
 }
 
 // Bind under a private directory and publish only after tightening the socket
@@ -1207,7 +1248,14 @@ struct UnixSocketGuard {
 impl UnixSocketGuard {
     fn bind(path: &std::path::Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(smolvm::error::Error::Io)?;
+            // Never writable by another user, whatever the umask: whoever can
+            // write here can take the socket's name while the server is down.
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(parent)
+                .map_err(smolvm::error::Error::Io)?;
         }
 
         use std::os::unix::fs::FileTypeExt;
@@ -1903,6 +1951,42 @@ mod tests {
             exposure(&listen, false, false),
             super::ListenExposure::Local
         );
+    }
+
+    /// A VMM under its own uid may write in `/tmp`, and could take the
+    /// socket's name there while the server is restarted.
+    #[cfg(unix)]
+    #[test]
+    fn the_default_socket_is_outside_tmp_under_the_vm_uid_drop() {
+        use std::path::PathBuf;
+
+        assert_eq!(
+            super::default_socket_dir(None, true),
+            PathBuf::from("/run/smolvm")
+        );
+        assert_eq!(
+            super::default_socket_dir(None, false),
+            PathBuf::from("/tmp")
+        );
+        let runtime = PathBuf::from("/run/user/0");
+        for vm_uid_drop in [false, true] {
+            assert_eq!(
+                super::default_socket_dir(Some(runtime.clone()), vm_uid_drop),
+                runtime
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_in_a_world_writable_directory_is_told_apart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        assert!(!super::socket_dir_is_world_writable(&socket));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(super::socket_dir_is_world_writable(&socket));
     }
 
     #[cfg(unix)]

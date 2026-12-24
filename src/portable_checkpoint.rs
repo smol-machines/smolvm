@@ -5195,9 +5195,15 @@ pub fn materialize_pack_layers_with_options(
         std::fs::create_dir_all(&cache_dir)
             .map_err(|error| Error::agent("point at prepared checkpoint", error.to_string()))?;
         // Beside the machine's data, which its VMM may own: replaced, never
-        // written through a link at the name.
+        // written through a link at the name, and kept from that owner as a
+        // lease's pointer is (one handed to it would not be followed).
         let pointer = crate::agent::shared_pack_pointer_path(&cache_dir);
-        crate::nofollow::replace_file(&pointer, prepared.as_os_str().as_encoded_bytes(), 0o644)
+        #[cfg(target_os = "linux")]
+        let published = crate::artifact_cache::atomic_publish_pointer(&pointer, &prepared);
+        #[cfg(not(target_os = "linux"))]
+        let published =
+            crate::nofollow::replace_file(&pointer, prepared.as_os_str().as_encoded_bytes(), 0o644);
+        published
             .map_err(|error| Error::agent("point at prepared checkpoint", error.to_string()))?;
         return Ok(());
     }
@@ -8572,7 +8578,7 @@ fn install_with_input(
         // guest booted with, so the restored VM maps at least that much.
         if let Some(packed) = &checkpoint.packed_layers {
             crate::agent::virtiofs::record_snapshot_window(
-                &partial,
+                &staging,
                 packed
                     .dax_window_bytes
                     .unwrap_or(crate::agent::virtiofs::LEGACY_PACKED_LAYERS_DAX_WINDOW),

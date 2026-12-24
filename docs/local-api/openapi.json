@@ -2116,7 +2116,7 @@
             }
           },
           "409": {
-            "description": "Change needs the machine stopped",
+            "description": "Change needs the machine stopped, or another change to the running machine's allow list held it too long",
             "content": {
               "application/json": {
                 "schema": {
@@ -3069,7 +3069,7 @@
             }
           },
           "409": {
-            "description": "The change needs the machine stopped, or (`blocked`) another change to the machine's credential bindings held them too long",
+            "description": "The change needs the machine stopped, or another change to the running machine's allow list or (`blocked`) to its credential bindings held them too long",
             "content": {
               "application/json": {
                 "schema": {
@@ -7256,7 +7256,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Actual host disk consumed by this machine's data dir, in MiB (real blocks of\nthe sparse disk images, not provisioned capacity). An instantaneous gauge the\ncontrol integrates over time for active-disk billing. Omitted when the data\ndir can't be read.",
+            "description": "Actual host disk consumed by this machine's data dir, in MiB (real blocks of\nthe sparse disk images, not provisioned capacity). An instantaneous gauge the\ncontrol integrates over time for active-disk billing, measured at most every\n30 seconds. Omitted when the data dir can't be read or is still being\nmeasured for the first time.",
             "example": 256,
             "minimum": 0
           },

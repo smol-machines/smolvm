@@ -58,6 +58,13 @@ fn binding_subtrees(policy: &CredentialPolicy) -> Vec<String> {
 /// Largest CA file the host reads: a name, a host list, a key or a certificate bundle.
 const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Most bytes the host reads of the CAs added to one directory, all their files together. Whoever loads them (root
+/// under `serve`) holds every one in memory, and the directory belongs to the machine's own user under per-VM uid
+/// isolation, who could otherwise plant any number of them there, each file as long as [`MAX_CA_FILE_BYTES`] allows.
+/// The guest's bundle of their certificates, its recorded trust and the checkpoint document carrying them are each
+/// read back within as much.
+const MAX_EXTRA_CAS_BYTES: u64 = MAX_CA_FILE_BYTES;
+
 /// A CA directory's files as the host reaches them. The machine's data directory holding them belongs to the
 /// machine's own user under per-VM uid isolation, while the host (root under `serve`) still reads and writes them,
 /// so each is reached from that directory without following a link ([`crate::nofollow`]).
@@ -115,6 +122,33 @@ impl smolvm_credentials::ca::CaFiles for HostCaFiles {
 
     fn is_file(&self, path: &[&str]) -> bool {
         crate::nofollow::is_file(&self.base, &self.components(path))
+    }
+}
+
+/// The files of one added CA, read out of what is `left` of [`MAX_EXTRA_CAS_BYTES`] for all those of its directory: a
+/// file longer than that is an error, as one longer than [`MAX_CA_FILE_BYTES`] is.
+struct ExtraCaFiles<'a> {
+    files: HostCaFiles,
+    left: &'a std::cell::Cell<u64>,
+}
+
+impl smolvm_credentials::ca::CaFiles for ExtraCaFiles<'_> {
+    fn read(&self, path: &[&str]) -> std::io::Result<Vec<u8>> {
+        let bytes = crate::nofollow::read(
+            &self.files.base,
+            &self.files.components(path),
+            self.left.get().min(MAX_CA_FILE_BYTES),
+        )?;
+        self.left.set(self.left.get() - bytes.len() as u64);
+        Ok(bytes)
+    }
+
+    fn write(&self, path: &[&str], bytes: &[u8], mode: u32) -> std::io::Result<()> {
+        smolvm_credentials::ca::CaFiles::write(&self.files, path, bytes, mode)
+    }
+
+    fn is_file(&self, path: &[&str]) -> bool {
+        smolvm_credentials::ca::CaFiles::is_file(&self.files, path)
     }
 }
 
@@ -185,26 +219,52 @@ fn extra_dirs(files: &HostCaFiles) -> Vec<(u32, String)> {
     dirs
 }
 
-/// The CAs added to `ca_dir` for hosts its machine CA does not permit, oldest first.
+/// The CAs added to `ca_dir` for hosts its machine CA does not permit, oldest first: as many as
+/// [`MAX_EXTRA_CAS_BYTES`] holds.
 pub fn load_extra_cas(ca_dir: &Path, owner: &str) -> Vec<MachineCa> {
-    let files = HostCaFiles::at(ca_dir);
-    extra_dirs(&files)
+    read_extra_cas(&HostCaFiles::at(ca_dir), owner).0
+}
+
+/// [`load_extra_cas`] of `files`, with what the CAs left of [`MAX_EXTRA_CAS_BYTES`]. A CA that does not fit in what
+/// those before it left is skipped, as an unreadable one is.
+fn read_extra_cas(files: &HostCaFiles, owner: &str) -> (Vec<MachineCa>, u64) {
+    let left = std::cell::Cell::new(MAX_EXTRA_CAS_BYTES);
+    let cas = extra_dirs(files)
         .into_iter()
         .filter_map(|(_, dir)| {
-            MachineCa::load_from(&files.below(&[EXTRA_CA_DIR, &dir]), owner).ok()
+            let files = ExtraCaFiles {
+                files: files.below(&[EXTRA_CA_DIR, &dir]),
+                left: &left,
+            };
+            MachineCa::load_from(&files, owner).ok()
         })
-        .collect()
+        .collect();
+    (cas, left.get())
 }
 
 /// Save `ca` as the newest CA added to `files`, at the first index past every one taken (one whose CA is unreadable
 /// keeps its index too, so no CA is ever overwritten). Called under [`lock_ca_dir`], which keeps two adds from taking
-/// one index.
-fn save_extra_ca(files: &HostCaFiles, ca: &MachineCa) -> Result<()> {
+/// one index. Refused when `ca` does not fit in what the CAs [`read_extra_cas`] loaded `left` of
+/// [`MAX_EXTRA_CAS_BYTES`]: it would never be loaded again, and another be added for its hosts at every change.
+fn save_extra_ca(files: &HostCaFiles, ca: &MachineCa, left: &mut u64) -> Result<()> {
+    // its export holds all that its files do
+    let size = ca.export().len() as u64;
+    if size > *left {
+        return Err(Error::config(
+            "credentials",
+            format!(
+                "the CAs added for this machine's credential hosts would take more than the \
+                 {MAX_EXTRA_CAS_BYTES} bytes read of them: too many hosts were bound to it"
+            ),
+        ));
+    }
     let index = extra_dirs(files)
         .last()
         .map_or(0, |(index, _)| index.saturating_add(1));
     ca.save_to(&files.below(&[EXTRA_CA_DIR, &index.to_string()]))
-        .map_err(ca_err)
+        .map_err(ca_err)?;
+    *left -= size;
+    Ok(())
 }
 
 /// PEM certificates, one after another, as the guest's CA bundle holds them.
@@ -290,7 +350,7 @@ fn add_cas_for(
     MachineCa::record_permitted_if_missing_in(&files, &binding_subtrees(generated_for))
         .map_err(ca_err)?;
     let primary = MachineCa::load_from(&files, owner).map_err(ca_err)?;
-    let mut extras = load_extra_cas(ca_dir, owner);
+    let (mut extras, mut left) = read_extra_cas(&files, owner);
     let uncovered: Vec<String> = binding_subtrees(policy)
         .into_iter()
         .filter(|host| !primary.permits(host) && !extras.iter().any(|ca| ca.permits(host)))
@@ -298,7 +358,7 @@ fn add_cas_for(
     let added = !uncovered.is_empty();
     if added {
         let ca = MachineCa::generate(owner, &uncovered).map_err(ca_err)?;
-        save_extra_ca(&files, &ca)?;
+        save_extra_ca(&files, &ca, &mut left)?;
         extras.push(ca);
     }
     let set = CaSet {
@@ -566,13 +626,13 @@ pub fn import_cas(document: &str, ca_dir: &Path, generated_for: &CredentialPolic
             primary.with_permitted(recorded.unwrap_or_else(|| binding_subtrees(generated_for)));
     }
     primary.save_to(&files).map_err(ca_err)?;
-    let mut held = load_extra_cas(ca_dir, "");
+    let (mut held, mut left) = read_extra_cas(&files, "");
     for ca in extras {
         if !held
             .iter()
             .any(|h| h.certificate_pem() == ca.certificate_pem())
         {
-            save_extra_ca(&files, &ca)?;
+            save_extra_ca(&files, &ca, &mut left)?;
             held.push(ca);
         }
     }
@@ -2226,6 +2286,53 @@ mod tests {
         assert_eq!(extras.len(), 2);
         assert!(extras.iter().any(|ca| ca.permits("api.openai.com")));
         assert!(extras.iter().any(|ca| ca.permits("api.github.com")));
+    }
+
+    /// The CAs added to a directory are read within one allowance for them all, oldest first: those its owner planted
+    /// with files as long as one file may be (holes, which cost no disk) are not loaded, however many there are, and a
+    /// CA that would not be read back is not added.
+    #[test]
+    fn added_cas_are_read_within_one_allowance() {
+        let dir = ca_dir_for(&[("notion", "api.notion.com")]);
+        let first = policy(&[("notion", "api.notion.com")]);
+        let grown = policy(&[("notion", "api.notion.com"), ("gh", "api.github.com")]);
+        assert!(ensure_cas_for(dir.path(), "m", &grown, &first).unwrap());
+        let extra = dir.path().join(EXTRA_CA_DIR);
+        let read = |index: u32| -> u64 {
+            ["ca.name", "ca.pem", "ca.key", "ca.hosts"]
+                .iter()
+                .map(|file| extra.join(index.to_string()).join(file))
+                .map(|path| std::fs::metadata(path).unwrap().len())
+                .sum()
+        };
+        let plant = |index: u32| {
+            MachineCa::generate("m", &["api.planted.org".to_string()])
+                .unwrap()
+                .save(&extra.join(index.to_string()))
+                .unwrap();
+        };
+        let stretch_name = |index: u32, len: u64| {
+            let name = extra.join(index.to_string()).join("ca.name");
+            std::fs::File::create(name).unwrap().set_len(len).unwrap();
+        };
+        for index in 1..=8 {
+            plant(index);
+            stretch_name(index, MAX_CA_FILE_BYTES - 1);
+        }
+        let loaded = load_extra_cas(dir.path(), "m");
+        assert_eq!(loaded.len(), 1, "only the CA that fits");
+        assert!(loaded[0].permits("api.github.com"));
+
+        // one that fits leaves too little for another
+        plant(9);
+        stretch_name(9, MAX_EXTRA_CAS_BYTES - read(0) - read(9) - 64);
+        assert_eq!(load_extra_cas(dir.path(), "m").len(), 2);
+        let more = policy(&[("notion", "api.notion.com"), ("openai", "api.openai.com")]);
+        let refused = ensure_cas_for(dir.path(), "m", &more, &first)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("too many hosts"), "{refused}");
+        assert!(!extra.join("10").exists(), "nothing was added");
     }
 
     /// Changes racing on one CA directory (a golden and its branches share it; the CLI, an API server and embedders
