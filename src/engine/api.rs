@@ -463,13 +463,18 @@ async fn auth(body: Bytes) -> ApiResult<Json<serde_json::Value>> {
             .replace("index.docker.io", "docker.io")
     };
     // Check the credentials by asking the registry for a token, as a pull
-    // would; nothing is stored here (the docker CLI keeps them).
+    // would; nothing is stored here (the docker CLI keeps them). They are the
+    // registry's own, so the registry itself is asked, never a pull mirror
+    // configured for it.
     let auth = crate::registry::PullAuth::Basic {
         username: login.username,
         password: login.password,
     };
-    let probe = format!("{registry}/library/hello-world:latest");
-    match crate::image_store::authorized_digest(&probe, &auth).await {
+    let client = super::image_ops::upstream_client(&registry, &auth)?;
+    match client
+        .head_manifest_digest("library/hello-world", "latest")
+        .await
+    {
         Err(e)
             if e.to_string().contains("401")
                 || e.to_string().to_lowercase().contains("unauthorized") =>
@@ -1892,5 +1897,49 @@ mod event_tests {
                 .collect();
             assert_eq!(ids, ["first", "second", "last"]);
         }
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn login(registry: &MockServer) -> ApiResult<Json<serde_json::Value>> {
+        let body = serde_json::json!({
+            "username": "u",
+            "password": "p",
+            "serveraddress": registry.uri(),
+        });
+        auth(Bytes::from(body.to_string())).await
+    }
+
+    #[tokio::test]
+    async fn a_login_is_checked_with_the_registry_it_names() {
+        let probe =
+            || Mock::given(method("HEAD")).and(path("/v2/library/hello-world/manifests/latest"));
+        let refusing = MockServer::start().await;
+        probe()
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&refusing)
+            .await;
+        let refused = login(&refusing).await.expect_err("a refused login");
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+
+        let accepting = MockServer::start().await;
+        probe()
+            .respond_with(ResponseTemplate::new(200).insert_header(
+                "docker-content-digest",
+                format!("sha256:{}", "a".repeat(64)),
+            ))
+            .expect(1)
+            .mount(&accepting)
+            .await;
+        assert_eq!(
+            login(&accepting).await.unwrap().0["Status"],
+            "Login Succeeded"
+        );
     }
 }

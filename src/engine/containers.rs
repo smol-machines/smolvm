@@ -185,7 +185,9 @@ pub(crate) struct ContainerRecord {
     /// The image as the client named it.
     pub image: String,
     pub image_id: String,
-    /// The digest-pinned reference the machine runs.
+    /// The digest-pinned reference the machine runs. For a container in
+    /// another container's machine that could not pull it there, the `local:`
+    /// archive this host fetched it into (see [`guest_machine`]).
     pub pull_ref: String,
     pub machine: String,
     /// Published by the workload supervisor for other machines joining it.
@@ -571,6 +573,11 @@ pub(crate) async fn create(
     let mut config = effective_config(&req.config, &image, &id);
     let (path, args) = command_of(&req.config, &image)
         .ok_or_else(|| ApiError::bad_request("no command specified"))?;
+    // A container without a network is `--network none` however the client
+    // asked for it: the machine, the container's networks and a later
+    // `network connect` are all decided by that mode.
+    let mut req = req;
+    req.host_config.network_mode = super::network::create_mode(engine, &req);
     let host_config = req.host_config.clone();
     // `--network container:<id>`: the container runs in that container's
     // machine, so it shares its network, as with Docker.
@@ -1534,7 +1541,7 @@ async fn start_locked(engine: &Arc<Engine>, c: &Arc<Container>) -> ApiResult<boo
 
     // A container that shares another's network runs in its machine.
     if let Some(host) = record.network_host().map(str::to_string) {
-        let (socket, image_lease) = match guest_machine(engine, &record, &host).await {
+        let (socket, image_lease) = match guest_machine(engine, c, &host).await {
             Ok(prepared) => prepared,
             Err(e) => {
                 c.update(engine, |r| r.state.error = e.message.clone());
@@ -1542,6 +1549,8 @@ async fn start_locked(engine: &Arc<Engine>, c: &Arc<Container>) -> ApiResult<boo
                 return Err(e);
             }
         };
+        // Its image may be an archive this host fetched just now.
+        let record = c.record();
         return run_container(
             engine,
             c,
@@ -2319,15 +2328,53 @@ fn should_restart(record: &ContainerRecord, code: i64) -> bool {
     }
 }
 
+/// Pull `pull_ref`, a registry image, into the machine behind `socket`, which
+/// booted for another container's image. That image's command runs in the
+/// machine and can read what its agent is sent, so the pull goes without this
+/// host's saved registry logins. An image the machine cannot pull that way is
+/// fetched on this host instead, with the logins a pull uses: returns the
+/// `local:` archive it was fetched into, or `None` when the machine's image
+/// store holds the image.
+fn pull_into_joined_machine(
+    socket: &std::path::Path,
+    pull_ref: &str,
+    runtime: &tokio::runtime::Handle,
+) -> crate::Result<Option<String>> {
+    let mut client = crate::agent::AgentClient::connect_with_retry(socket)?;
+    client.withhold_registry_logins();
+    if client.query(pull_ref)?.is_some() {
+        return Ok(None);
+    }
+    let Err(refused) = client.pull_with_registry_config(pull_ref) else {
+        return Ok(None);
+    };
+    tracing::debug!(image = %pull_ref, error = %refused, "fetching on the host an image the joined machine could not pull");
+    let fetched = runtime
+        .block_on(crate::image_store::fetch_engine_archive(
+            pull_ref,
+            &crate::registry::PullAuth::FromConfig,
+        ))
+        .map_err(|e| {
+            crate::Error::agent(
+                "pull image",
+                format!("{refused}; fetching it on this host instead: {e}"),
+            )
+        })?;
+    Ok(Some(fetched.local))
+}
+
 /// Get a container that shares `host`'s network ready to run in `host`'s
 /// machine: `host` must be running; the container's host directories are
-/// added to the machine, and its image pulled there. Returns the machine's
+/// added to the machine, and its image pulled there or, when the machine
+/// cannot pull it without a registry login, fetched on this host and added as
+/// an archive, which the container boots from then on. Returns the machine's
 /// agent socket.
 pub(super) async fn guest_machine(
     engine: &Arc<Engine>,
-    record: &ContainerRecord,
+    c: &Arc<Container>,
     host: &str,
 ) -> ApiResult<(PathBuf, Option<super::image_share::Lease>)> {
+    let record = c.record();
     let host = engine
         .find_container(host)
         .ok_or_else(|| ApiError::no_such_container(host))?;
@@ -2350,8 +2397,9 @@ pub(super) async fn guest_machine(
         .map(|(i, s)| (record.guest_share_name(i), s.clone()))
         .collect();
     let pull_ref = record.pull_ref.clone();
-    let image_share = record.guest_image_share();
     let agent_socket = socket.clone();
+    let (e, container) = (engine.clone(), c.clone());
+    let runtime = tokio::runtime::Handle::current();
     let lease = tokio::task::spawn_blocking(
         move || -> crate::Result<Option<super::image_share::Lease>> {
             for (name, share) in &shares {
@@ -2359,27 +2407,32 @@ pub(super) async fn guest_machine(
                 let _ = crate::attach::remove_share(&machine, name, share.read_only);
                 crate::attach::add_share(&machine, name, &share.source, share.read_only)?;
             }
-            if crate::data::image_source::is_local_ref(&pull_ref) {
-                // A local image goes in as its archive, which the guest unpacks.
-                let dir = crate::data::image_source::packed_layers_dir_for_ref(&pull_ref)
-                    .ok_or_else(|| crate::Error::config("image", format!("{pull_ref} is gone")))?;
-                return super::image_share::Lease::acquire(
-                    &root,
-                    machine,
-                    &host_id,
-                    generation,
-                    owner,
-                    image_share,
-                    &dir,
-                )
-                .map(Some);
+            let pull_ref = if crate::data::image_source::is_local_ref(&pull_ref) {
+                pull_ref
             } else {
-                let mut client = crate::agent::AgentClient::connect_with_retry(&agent_socket)?;
-                if client.query(&pull_ref)?.is_none() {
-                    client.pull_with_registry_config(&pull_ref)?;
-                }
-            }
-            Ok(None)
+                let Some(fetched) = pull_into_joined_machine(&agent_socket, &pull_ref, &runtime)?
+                else {
+                    return Ok(None);
+                };
+                // Every later start, exec and copy boots the fetched archive.
+                container
+                    .update_durable(&e, |r| r.pull_ref = fetched.clone())
+                    .map_err(|error| crate::Error::config("image", error.message))?;
+                fetched
+            };
+            // A local image goes in as its archive, which the guest unpacks.
+            let dir = crate::data::image_source::packed_layers_dir_for_ref(&pull_ref)
+                .ok_or_else(|| crate::Error::config("image", format!("{pull_ref} is gone")))?;
+            super::image_share::Lease::acquire(
+                &root,
+                machine,
+                &host_id,
+                generation,
+                owner,
+                super::image_share::name(&pull_ref),
+                &dir,
+            )
+            .map(Some)
         },
     )
     .await
@@ -3891,6 +3944,234 @@ mod tests {
             .is_err());
         assert!(!container.record().execution_suspended);
         assert_eq!(container.record().state.status, "created");
+    }
+
+    /// The agent of a machine a container joins, behind `socket`: the image
+    /// is missing from its store and a pull gets `reply`. Yields the login
+    /// each pull carried.
+    fn joined_machine_agent(
+        socket: &std::path::Path,
+        reply: fn(String) -> smolvm_protocol::AgentResponse,
+    ) -> std::sync::mpsc::Receiver<Option<smolvm_protocol::RegistryAuth>> {
+        use smolvm_protocol::{AgentRequest, AgentResponse};
+        use std::io::{Read, Write};
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let (pulls, pulled) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut host, _) = listener.accept().unwrap();
+            let mut header = [0u8; 4];
+            while host.read_exact(&mut header).is_ok() {
+                let mut frame = vec![0; u32::from_be_bytes(header) as usize];
+                host.read_exact(&mut frame).unwrap();
+                let request = smolvm_protocol::binary_stream::decode_request(&frame).unwrap();
+                let reply = match request.body {
+                    AgentRequest::Query { .. } => AgentResponse::error(
+                        "image not found",
+                        smolvm_protocol::error_codes::NOT_FOUND,
+                    ),
+                    AgentRequest::Pull { image, auth, .. } => {
+                        pulls.send(auth).unwrap();
+                        reply(image)
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                };
+                host.write_all(&smolvm_protocol::encode_message(&reply).unwrap())
+                    .unwrap();
+            }
+        });
+        pulled
+    }
+
+    // The machine a container joins was booted for another image, whose
+    // command runs in it: the pull sent there must not carry the login this
+    // host saved for the joining image's registry.
+    #[test]
+    fn a_pull_into_another_containers_machine_carries_no_saved_login() {
+        // The saved login is found through this process's environment.
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("config.json"),
+            // alice:host-secret
+            r#"{"auths":{"private.example.invalid":{"auth":"YWxpY2U6aG9zdC1zZWNyZXQ="}}}"#,
+        )
+        .unwrap();
+        std::env::set_var("DOCKER_CONFIG", root.path());
+        std::env::set_var("HOME", root.path());
+        std::env::remove_var("SMOLVM_CONFIG");
+        assert_eq!(
+            crate::docker_config::credential_for("private.example.invalid")
+                .unwrap()
+                .secret,
+            "host-secret"
+        );
+
+        let socket = root.path().join("agent.sock");
+        let pulled = joined_machine_agent(&socket, |image| {
+            smolvm_protocol::AgentResponse::ok_with_data(serde_json::json!({
+                "reference": image, "digest": "", "size": 0, "created": null,
+                "architecture": "", "os": "", "layer_count": 0, "layers": []
+            }))
+        });
+        let engine = super::super::test_engine(root.path());
+        let container = |id: String, name: &str, network: String, status: &str| {
+            let record: ContainerRecord = serde_json::from_value(serde_json::json!({
+                "id": id, "name": name, "created": "", "image": "", "image_id": "",
+                "pull_ref": "private.example.invalid/team/app:1", "machine": "",
+                "agent_socket": socket, "config": {},
+                "host_config": {"NetworkMode": network}, "host_config_raw": {},
+                "networks": {}, "path": "sh", "args": [],
+                "state": {"status": status, "pid": 0, "exit_code": 0, "error": "",
+                    "started_at": "", "finished_at": "", "oom_killed": false},
+                "restart_count": 0, "ports": [], "mounts": []
+            }))
+            .unwrap();
+            let container = Container::from_record(record);
+            engine.containers.write().insert(id, container.clone());
+            container
+        };
+        let host = container("c".repeat(64), "sidecar", "bridge".into(), "running");
+        let joining = container(
+            "d".repeat(64),
+            "app",
+            format!("container:{}", host.id()),
+            "created",
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (reached, lease) = runtime
+            .block_on(guest_machine(&engine, &joining, &host.id()))
+            .unwrap();
+        assert_eq!(reached, socket);
+        assert!(lease.is_none());
+        let auth = pulled
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the image is pulled into the joined machine");
+        assert!(auth.is_none(), "the pull carried {auth:?}");
+        assert_eq!(
+            joining.record().pull_ref,
+            "private.example.invalid/team/app:1"
+        );
+    }
+
+    // An image the registry serves only to a login still reaches a joined
+    // machine: this host fetches it with the login, and the machine is sent
+    // none.
+    #[test]
+    fn an_image_a_joined_machine_cannot_pull_is_fetched_on_the_host() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        // The saved login and the archive cache are found through this
+        // process's environment.
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", root.path());
+        std::env::set_var("XDG_CACHE_HOME", root.path().join("cache"));
+        std::env::set_var("DOCKER_CONFIG", root.path().join("docker"));
+        std::env::set_var("SMOLVM_CONFIG", root.path().join("config.toml"));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        // A registry that serves the image to the saved login only.
+        let digest = |bytes: &[u8]| {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+        };
+        let layer = {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut entry = tar::Header::new_gnu();
+            entry.set_size(2);
+            entry.set_mode(0o644);
+            entry.set_cksum();
+            tar.append_data(&mut entry, "hello", &b"hi"[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        let config = serde_json::to_vec(&serde_json::json!({
+            "architecture": "amd64", "os": "linux", "config": {"Cmd": ["/hello"]},
+            "rootfs": {"type": "layers", "diff_ids": [digest(&layer)]}
+        }))
+        .unwrap();
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": digest(&config), "size": config.len()
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": digest(&layer), "size": layer.len()
+            }]
+        }))
+        .unwrap();
+        let server = runtime.block_on(async {
+            let server = MockServer::start().await;
+            for (endpoint, body, media_type) in [
+                (
+                    "manifests/1".to_string(),
+                    manifest,
+                    "application/vnd.oci.image.manifest.v1+json",
+                ),
+                (
+                    format!("blobs/{}", digest(&config)),
+                    config.clone(),
+                    "application/vnd.oci.image.config.v1+json",
+                ),
+                (
+                    format!("blobs/{}", digest(&layer)),
+                    layer.clone(),
+                    "application/vnd.oci.image.layer.v1.tar",
+                ),
+            ] {
+                Mock::given(method("GET"))
+                    .and(path(format!("/v2/team/app/{endpoint}")))
+                    .and(header("authorization", "Bearer host-secret"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .insert_header("content-type", media_type)
+                            .set_body_bytes(body),
+                    )
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+                .with_priority(5)
+                .mount(&server)
+                .await;
+            server
+        });
+        let registry = server.uri().strip_prefix("http://").unwrap().to_string();
+        std::fs::write(
+            root.path().join("config.toml"),
+            format!(
+                "[images.registries.\"{registry}\"]\nusername = \"token\"\npassword = \"host-secret\"\n"
+            ),
+        )
+        .unwrap();
+
+        // The joined machine gets no login, and the registry refuses it.
+        let socket = root.path().join("agent.sock");
+        let pulled = joined_machine_agent(&socket, |_| {
+            smolvm_protocol::AgentResponse::error(
+                "registry returned 401",
+                smolvm_protocol::error_codes::INTERNAL_ERROR,
+            )
+        });
+        let image = format!("{registry}/team/app:1");
+        let fetched = pull_into_joined_machine(&socket, &image, runtime.handle())
+            .unwrap()
+            .expect("the host fetches what the machine could not pull");
+        let auth = pulled.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(auth.is_none(), "the pull carried {auth:?}");
+        assert!(crate::data::image_source::archive_file_for_ref(&fetched)
+            .expect("a local archive")
+            .is_file());
     }
 
     #[test]

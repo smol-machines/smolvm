@@ -262,7 +262,7 @@ async fn open_files_machine(engine: &Arc<Engine>, c: &Arc<Container>) -> ApiResu
             image_lease: None,
         };
         (machine.socket, machine.image_lease) =
-            super::containers::guest_machine(engine, &record, &host).await?;
+            super::containers::guest_machine(engine, c, &host).await?;
         return Ok(machine);
     }
     // A machine still shutting down after its command exited must be down

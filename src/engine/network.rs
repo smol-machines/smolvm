@@ -452,6 +452,22 @@ fn mode_network(mode: &str) -> &str {
     }
 }
 
+/// A create request's `NetworkMode`, with every way of asking for no network
+/// as `none`: `Config.NetworkDisabled`, and the built-in `none` network named
+/// by its id. Create gives the machine of any other mode a network device.
+pub(crate) fn create_mode(engine: &Engine, req: &CreateRequest) -> String {
+    let mode = &req.host_config.network_mode;
+    if req.config.network_disabled
+        || engine
+            .networks
+            .find(mode)
+            .is_some_and(|n| n.driver == "null")
+    {
+        return "none".into();
+    }
+    mode.clone()
+}
+
 /// The networks a new container joins, keyed by network name.
 pub(crate) fn attach_at_create(
     engine: &Engine,
@@ -1680,6 +1696,61 @@ mod tests {
         .unwrap();
         engine.networks.remove(&engine.store, &network.id).unwrap();
         assert!(engine.networks.find(&network.id).is_none());
+    }
+
+    /// `Config.NetworkDisabled` and the `none` network's id are `--network
+    /// none`: whatever else the request names, the container joins nothing.
+    #[tokio::test]
+    async fn network_disabled_and_none_by_id_are_network_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = super::super::test_engine(dir.path());
+        engine
+            .networks
+            .create(
+                &engine.store,
+                NetworkCreateRequest {
+                    name: "other".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let none = engine.networks.find("none").unwrap().id;
+        let host = engine.networks.find("host").unwrap().id;
+        let at_create = |body: serde_json::Value| {
+            let mut req: CreateRequest = serde_json::from_value(body).unwrap();
+            req.host_config.network_mode = create_mode(&engine, &req);
+            let networks = attach_at_create(&engine, "", "job", &req).unwrap();
+            (
+                req.host_config.network_mode,
+                networks.into_keys().collect::<Vec<_>>(),
+            )
+        };
+        let other = serde_json::json!({"EndpointsConfig":{"other":{}}});
+        for body in [
+            serde_json::json!({"Image":"i","NetworkDisabled":true}),
+            serde_json::json!({"Image":"i","NetworkDisabled":true,"HostConfig":{"NetworkMode":"bridge"}}),
+            serde_json::json!({"Image":"i","NetworkDisabled":true,"HostConfig":{"NetworkMode":"host"}}),
+            serde_json::json!({"Image":"i","NetworkDisabled":true,"HostConfig":{"NetworkMode":"other"}}),
+            serde_json::json!({"Image":"i","NetworkDisabled":true,"HostConfig":{"NetworkMode":"container:web"}}),
+            serde_json::json!({"Image":"i","NetworkDisabled":true,"NetworkingConfig":other}),
+            serde_json::json!({"Image":"i","HostConfig":{"NetworkMode":"none"}}),
+            serde_json::json!({"Image":"i","HostConfig":{"NetworkMode":none}}),
+            serde_json::json!({"Image":"i","HostConfig":{"NetworkMode":&none[..12]}}),
+            serde_json::json!({"Image":"i","HostConfig":{"NetworkMode":none},"NetworkingConfig":other}),
+        ] {
+            assert_eq!(at_create(body.clone()), ("none".into(), vec![]), "{body}");
+        }
+        // Every other request keeps its mode and its networks.
+        for (mode, network) in [
+            ("", "bridge"),
+            ("default", "bridge"),
+            ("other", "other"),
+            ("host", "host"),
+            (host.as_str(), "host"),
+        ] {
+            let body = serde_json::json!({"Image":"i","HostConfig":{"NetworkMode":mode}});
+            assert_eq!(at_create(body), (mode.into(), vec![network.to_string()]));
+        }
     }
 
     #[test]

@@ -84,7 +84,10 @@ container. Restart policies, health checks (and so Compose's `depends_on: servic
 
 Images are pulled from the image's registry with the credentials in `~/.docker/config.json`,
 including credential helpers, or the ones a client sends (`X-Registry-Auth`). A
-`[images.registries."docker.io"] mirror` in the smolvm configuration applies to the engine too.
+`[images.registries."docker.io"] mirror` in the smolvm configuration applies to the engine too. A
+pull through a mirror sends it only the credentials saved for the mirror's own host, never the
+ones for the image's registry, saved or sent by the client. `docker login` checks a login with
+the registry itself, not its mirror.
 
 ## Moving images
 
@@ -152,8 +155,13 @@ engine connects those stacks with a switch:
 other container's machine, so it shares its network (loopback included) and its hostname, as with
 Docker, while keeping its own filesystem and mounts. The other container has to be running, and
 the container stops if it does. Such a container cannot publish ports or mount a Unix socket.
+Its image is pulled in the other container's machine without your registry credentials, which
+the other container could read there. An image that machine cannot pull without them is fetched
+on the host instead, as `docker save` fetches one, and the container boots from that archive.
 `--network host` is accepted with a warning and gives the container the default network: a
 container is a machine and cannot share the host's network.
+`--network none` gives the container's machine no network device. So does a create request with
+`NetworkDisabled` set, whatever network it names: the container is created with the `none` mode.
 
 ## The Docker socket inside a container
 
