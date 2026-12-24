@@ -69,7 +69,7 @@ pub fn prune_in_background() {
 pub use imp::{
     discard_unbooted_storage, ensure_image_seed, exit_by_signal, interruptible,
     prewarm_recent_seeds, revalidate_seed, seed_root, seed_storage, seed_storage_with_trust,
-    seedable_image, wants_seed, SEED_MACHINE_PREFIX,
+    seedable_image, shared_disk_of, wants_seed, SharedDisk, SEED_MACHINE_PREFIX,
 };
 
 /// Whether a seed can serve a pull for `platform`. A seed holds the image for
@@ -721,6 +721,7 @@ mod imp {
         let EnsuredSeed {
             root,
             key_dir,
+            digest,
             cache,
             built,
         } = ensure_seed(
@@ -740,6 +741,10 @@ mod imp {
                 "seed disappeared before overlay creation",
             ));
         };
+        // Before the machine's disk is on the seed: its first start reads this.
+        if may_share(image, auth) {
+            note_shared_disk(&key_dir, image, &digest, small_seed_gb(storage_gb));
+        }
         attach_seed_disk(name, &seed, format, storage_gb)?;
         // Recently used seeds are the last to be evicted.
         let _ =
@@ -764,6 +769,7 @@ mod imp {
         let EnsuredSeed {
             root,
             key_dir,
+            digest: _,
             cache,
             built,
         } = ensure_seed(exe, image, auth, digest_ttl, None, None, false, None, || {})?;
@@ -791,8 +797,104 @@ mod imp {
     struct EnsuredSeed {
         root: PathBuf,
         key_dir: PathBuf,
+        digest: String,
         cache: CacheLock,
         built: bool,
+    }
+
+    /// Beside a seed: the volume that holds the same disk in the host's volume
+    /// store, for machines whose storage disk is a volume, and its size.
+    const SHARED_DISK_FILE: &str = "shared-disk";
+
+    /// A seed's disk as a volume every host of the store can clone.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SharedDisk {
+        /// The volume's name in the store.
+        pub volume: String,
+        /// Its size, which is the seed's.
+        pub size_gib: u64,
+        /// The seed on this host it is made from.
+        pub seed: PathBuf,
+    }
+
+    /// Whether every account of a store may start from this image's disk: one
+    /// the host itself can pull. One pulled with a caller's own credentials, or
+    /// an archive a caller gave, is that caller's and stays on this host.
+    pub(super) fn may_share(image: &str, auth: &PullAuth) -> bool {
+        matches!(auth, PullAuth::FromConfig | PullAuth::Anonymous) && local_archive(image).is_none()
+    }
+
+    /// The volume that holds the disk of `image` at `digest`. The same on every
+    /// host that runs this version, unlike [`seed_key`], which is of the
+    /// template file on this one.
+    pub(super) fn shared_disk_name(image: &str, digest: &str, size_gib: u64) -> String {
+        let mut hash = Sha256::new();
+        for part in [
+            SEED_FORMAT,
+            env!("CARGO_PKG_VERSION"),
+            image,
+            digest,
+            std::env::consts::ARCH,
+            &size_gib.to_string(),
+        ] {
+            hash.update(part.as_bytes());
+            hash.update([0]);
+        }
+        let id = hex::encode(&hash.finalize()[..16]);
+        format!("{}.{id}", crate::mighty_volume::IMAGE_NAMESPACE)
+    }
+
+    pub(super) fn note_shared_disk(
+        key_dir: &Path,
+        image: &str,
+        digest: &str,
+        small_gb: Option<u64>,
+    ) {
+        let file = key_dir.join(SHARED_DISK_FILE);
+        if file.exists() {
+            return;
+        }
+        let size = small_gb.unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB);
+        let line = format!("{} {size}", shared_disk_name(image, digest, size));
+        if let Err(error) = crate::nofollow::replace_file(&file, line.as_bytes(), 0o600) {
+            tracing::debug!(%error, "could not note the image's shared disk");
+        }
+    }
+
+    /// The shared disk noted beside the seed at `seed`, if the image is one
+    /// that may be shared.
+    pub(super) fn noted_shared_disk(seed: &Path) -> Option<SharedDisk> {
+        let noted =
+            crate::nofollow::read_file(&seed.with_file_name(SHARED_DISK_FILE), 4096).ok()?;
+        let (volume, size) = std::str::from_utf8(&noted).ok()?.trim().split_once(' ')?;
+        Some(SharedDisk {
+            volume: volume.to_string(),
+            size_gib: size.parse().ok()?,
+            seed: seed.to_path_buf(),
+        })
+    }
+
+    /// The shared disk of the image a machine that has never started begins
+    /// from, if its storage disk is on a seed of this host.
+    pub fn shared_disk_of(vm_dir: &Path) -> Option<SharedDisk> {
+        let (_, seed) = seed_behind(&vm_dir.join(crate::storage::STORAGE_DISK_FILENAME))?;
+        if seed.parent()?.parent()? != seed_root() {
+            return None;
+        }
+        noted_shared_disk(&seed)
+    }
+
+    /// The storage disk at `base` and the seed it was made from: what a chain
+    /// is on, or what the marker beside a clone names.
+    fn seed_behind(base: &Path) -> Option<(PathBuf, PathBuf)> {
+        let qcow2 = base.with_extension(DiskFormat::Qcow2.extension());
+        if let Some(backing) = qcow2_backing(&qcow2) {
+            return Some((qcow2, backing));
+        }
+        let bytes = crate::nofollow::read_file(&source_marker(base), 4096).ok()?;
+        // SAFETY: written by `seed_storage` from an `OsStr` on this host.
+        let seed = unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(bytes) };
+        Some((base.to_path_buf(), PathBuf::from(seed)))
     }
 
     /// Make sure the seed for `image` at its current digest exists, building it
@@ -875,6 +977,7 @@ mod imp {
         Ok(EnsuredSeed {
             root,
             key_dir,
+            digest,
             cache,
             built,
         })
@@ -1041,19 +1144,8 @@ mod imp {
     ) -> Result<bool> {
         let dir = crate::agent::vm_data_dir(name);
         let base = dir.join(crate::storage::STORAGE_DISK_FILENAME);
-        let qcow2 = base.with_extension(DiskFormat::Qcow2.extension());
-        let (storage, backing) = match qcow2_backing(&qcow2) {
-            Some(backing) => (qcow2, backing),
-            None => match crate::nofollow::read_file(&source_marker(&base), 4096) {
-                // SAFETY: written by `seed_storage` from an `OsStr` on this host.
-                Ok(bytes) => (
-                    base.clone(),
-                    PathBuf::from(unsafe {
-                        std::ffi::OsString::from_encoded_bytes_unchecked(bytes)
-                    }),
-                ),
-                Err(_) => return Ok(false),
-            },
+        let Some((storage, backing)) = seed_behind(&base) else {
+            return Ok(false);
         };
         let root = seed_root();
         let Some(key_dir) = backing.parent() else {
@@ -1518,7 +1610,8 @@ mod imp {
         let scan_root = crate::agent::vm_cache_root()
             .parent()
             .map_or_else(crate::agent::vm_cache_root, Path::to_path_buf);
-        prune_with(root, max_bytes, keep, || backing_references(&scan_root));
+        let evicted = prune_with(root, max_bytes, keep, || backing_references(&scan_root));
+        crate::mighty_volume::delete_image_disks(&evicted);
     }
 
     /// Slack under the scan's start time for filesystems with coarse timestamps.
@@ -1536,31 +1629,34 @@ mod imp {
     /// may be missed by it, but attaching stamps the seed's mtime while the
     /// shared cache lock is held, and the eviction below runs under the exclusive
     /// lock, so every such attach has finished and stamped by then. Any seed used
-    /// since the scan started is kept.
+    /// since the scan started is kept. Returns the volumes that hold the disks of
+    /// the seeds that went, which go with them: another host that still has one
+    /// of those seeds stores its disk again.
     pub(super) fn prune_with(
         root: &Path,
         max_bytes: u64,
         keep: &Path,
         scan: impl FnOnce() -> std::io::Result<std::collections::HashSet<PathBuf>>,
-    ) {
+    ) -> Vec<String> {
+        let mut shared = Vec::new();
         // One pruner at a time: a second scan would find nothing the first misses.
         let Some(_pruning) = Lock::try_exclusive(&root.join(".prune.lock")) else {
-            return;
+            return shared;
         };
         remove_evicting(root);
         let total: u64 = cached_seeds(root).iter().map(|(_, bytes, _)| bytes).sum();
         if total <= max_bytes {
-            return;
+            return shared;
         }
         let scan_started = std::time::SystemTime::now()
             .checked_sub(SCAN_START_SLACK)
             .unwrap_or(std::time::UNIX_EPOCH);
         let Ok(referenced) = scan() else {
             // An incomplete scan cannot prove an old seed is unreferenced.
-            return;
+            return shared;
         };
         let Ok(_cache) = CacheLock::exclusive(root) else {
-            return;
+            return shared;
         };
         let mut seeds = cached_seeds(root);
         let mut total: u64 = seeds.iter().map(|(_, bytes, _)| bytes).sum();
@@ -1582,16 +1678,19 @@ mod imp {
                 continue;
             };
             nonce += 1;
+            let disk = noted_shared_disk(&seed);
             let evicting = root.join(format!(
                 "{EVICTING_PREFIX}{key}-{}-{nonce}",
                 std::process::id()
             ));
             if std::fs::rename(dir, &evicting).is_ok() {
                 total = total.saturating_sub(bytes);
+                shared.extend(disk.map(|disk| disk.volume));
                 let _ = std::fs::remove_dir_all(&evicting);
                 tracing::info!(seed = %seed.display(), "evicted image seed");
             }
         }
+        shared
     }
 
     /// Every seed in the cache with its allocated size and last use.
@@ -1881,16 +1980,48 @@ mod tests {
     }
 
     #[test]
+    fn only_an_image_the_host_can_pull_is_shared_under_one_name_everywhere() {
+        use crate::registry::PullAuth;
+        assert!(may_share("alpine", &PullAuth::FromConfig));
+        assert!(may_share("alpine", &PullAuth::Anonymous));
+        let own = PullAuth::Basic {
+            username: "u".into(),
+            password: "p".into(),
+        };
+        assert!(!may_share("alpine", &own));
+        assert!(!may_share("alpine", &PullAuth::Bearer("t".into())));
+        let name = shared_disk_name("alpine", "sha256:1", 20);
+        assert!(name.starts_with("imagedisk."));
+        assert_eq!(name, shared_disk_name("alpine", "sha256:1", 20));
+        assert_ne!(name, shared_disk_name("alpine", "sha256:2", 20));
+        assert_ne!(name, shared_disk_name("alpine", "sha256:1", 10));
+    }
+
+    #[test]
     fn prune_evicts_old_unreferenced_seeds_and_keeps_referenced_and_kept_ones() {
         let root = tempfile::tempdir().unwrap();
         let old = fake_seed(root.path(), "a".repeat(64).as_str(), 3600);
         let referenced = fake_seed(root.path(), "b".repeat(64).as_str(), 3600);
         let keep = fake_seed(root.path(), "c".repeat(64).as_str(), 3600);
         let canonical = referenced.canonicalize().unwrap();
-        prune_with(root.path(), 1, &keep, || {
+        for seed in [&old, &referenced, &keep] {
+            note_shared_disk(
+                seed.parent().unwrap(),
+                "alpine",
+                &seed.to_string_lossy(),
+                None,
+            );
+        }
+        let shared = noted_shared_disk(&old).unwrap();
+        let evicted = prune_with(root.path(), 1, &keep, || {
             Ok([canonical].into_iter().collect())
         });
         assert!(!old.exists(), "an old unreferenced seed is evicted");
+        assert_eq!(
+            evicted,
+            [shared.volume],
+            "and the volume that holds its disk with it"
+        );
         assert!(referenced.exists(), "a seed a disk backs onto is kept");
         assert!(keep.exists(), "the seed just built is kept");
     }

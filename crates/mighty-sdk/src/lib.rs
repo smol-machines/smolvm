@@ -648,6 +648,20 @@ impl Client {
         Self::acknowledged(self.volume(volume, Operation::Ensure(&size))?)
     }
 
+    /// Whether the store has a volume of this name. A daemon before 1.6.7 does
+    /// not know the question, which is an error.
+    pub fn exists(&self, volume: &str) -> io::Result<bool> {
+        let reply = self.request(
+            &format!("exists {}", name(volume)?),
+            Duration::from_secs(20),
+        )?;
+        match reply.trim() {
+            "ok yes" => Ok(true),
+            "ok no" => Ok(false),
+            _ => Err(io::Error::other(reply)),
+        }
+    }
+
     pub fn delete(&self, volume: &str) -> io::Result<()> {
         Self::acknowledged(self.volume(volume, Operation::Delete)?)
     }
