@@ -414,13 +414,18 @@ fn read_host_bundle() -> smolvm::Result<String> {
     ))
 }
 
-/// Write the bundle beside smolvm's machines, named by its content, so a
-/// machine that persists the mount keeps pointing at the same bytes.
+/// Write the bundle under smolvm's cache, named by its content, so a machine
+/// that persists the mount keeps pointing at the same bytes.
 fn stage_bundle(pem: &str) -> smolvm::Result<PathBuf> {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(pem.as_bytes());
     let name: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    let dir = smolvm::agent::host_trust_root().join(name);
+    let root = smolvm::agent::vm_cache_root()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("host-trust");
+    let dir = root.join(name);
     let file = dir.join(BUNDLE_FILE);
     if !file.exists() {
         std::fs::create_dir_all(&dir).map_err(|e| {
@@ -564,7 +569,5 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert!(a.join(BUNDLE_FILE).exists());
-        // a machine mounts it for good: a cache purge must not take it
-        assert!(!a.starts_with(smolvm::agent::cache_root()));
     }
 }

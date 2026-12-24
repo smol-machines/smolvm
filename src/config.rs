@@ -1425,7 +1425,7 @@ impl VmRecord {
                     .find(|(index, _, _)| *index == i)
                     .map(|&(_, uid, gid)| (uid, gid));
                 crate::data::storage::HostMount {
-                    source: crate::agent::current_mount_source(host),
+                    source: std::path::PathBuf::from(host),
                     target: std::path::PathBuf::from(guest),
                     read_only: *ro,
                     staged: false,
