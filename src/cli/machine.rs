@@ -3482,6 +3482,36 @@ mod tests {
             assert!(!r.launch_network_plan().outbound);
         }
     }
+
+    #[test]
+    fn disabling_the_network_keeps_a_bound_secret_out_of_the_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = smolvm::config::VmRecord::new("m".into(), 1, 512, Vec::new(), Vec::new(), true);
+        for var in ["GH_TOKEN", "DB_URL"] {
+            let path = dir.path().join(var);
+            std::fs::write(&path, format!("real {var}")).unwrap();
+            r.secret_refs
+                .insert(var.into(), smolvm::secrets::file_ref(path));
+        }
+        r.credential_policy = Some(smolvm::credentials::CredentialPolicy {
+            credentials: vec![smolvm::credentials::parse_credential_flag(
+                "gh=GH_TOKEN@api.github.com",
+            )
+            .unwrap()],
+        });
+        r.credential_placeholders
+            .insert("gh".into(), "SMOL_PLACEHOLDER_GH_1".into());
+
+        let changes = disable_network(&mut r);
+        assert!(r.credential_policy.is_none());
+        assert!(
+            changes.iter().any(|c| c.contains("GH_TOKEN")),
+            "{changes:?}"
+        );
+        let env = smolvm::secrets::record_env_with_secrets(&r).unwrap();
+        assert!(!env.iter().any(|(var, _)| var == "GH_TOKEN"));
+        assert!(env.contains(&("DB_URL".into(), "real DB_URL".into())));
+    }
     use clap::Parser;
 
     #[test]
@@ -8489,8 +8519,11 @@ fn disable_network(r: &mut smolvm::config::VmRecord) -> Vec<String> {
     }
     if r.credential_policy.is_some() {
         changes.push("  cleared credential bindings".to_string());
-        r.credential_policy = None;
-        r.credential_placeholders.clear();
+        for var in smolvm::credentials::clear_bindings(r) {
+            changes.push(format!(
+                "  withheld secret {var}: it fed a cleared binding, so the machine does not get its value"
+            ));
+        }
     }
     // virtio-net without networking or published ports is rejected
     // at launch, so a machine that keeps the backend could never

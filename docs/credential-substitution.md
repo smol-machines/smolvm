@@ -197,7 +197,8 @@ machine whose networking is off (after `machine update --no-net`, for example)
 is refused (400 over the API) rather than turning egress back on; enable
 networking first. Turning networking off (`PUT /api/v1/machines/{name}/network`
 with `blocked`) on a machine that has bindings is refused too; remove them
-first.
+first. `machine update --no-net` clears the bindings itself, and a `[secrets]`
+reference that fed one of them stays out of the guest: its variable is unset.
 
 Embedders resolve however they like: the engine asks a `CredentialResolver`
 with the machine name, binding name, destination host and port, method and
