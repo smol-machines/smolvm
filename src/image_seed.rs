@@ -76,34 +76,6 @@ pub fn serves_platform(platform: Option<&str>) -> bool {
         .is_none_or(|platform| platform.eq_ignore_ascii_case(crate::vm::rosetta::native_platform()))
 }
 
-/// Give a machine `link`, its own name for the seed `seed`, so evicting the
-/// seed cache cannot take its disk's base; false where it keeps naming the
-/// cache seed. Under the per-machine uid drop the seed is shared as an
-/// immutable backing no machine is handed ([`crate::process::share_immutable_backing`]).
-/// Otherwise a copy stands in when the cache sits on another filesystem.
-pub(crate) fn link_seed(seed: &std::path::Path, link: &std::path::Path) -> crate::Result<bool> {
-    #[cfg(target_os = "linux")]
-    if crate::process::vm_uid_drop_active() {
-        use std::os::unix::fs::MetadataExt;
-        let fail = |e: std::io::Error| crate::Error::config("image seed", e.to_string());
-        let input = crate::nofollow::open_file(seed, false).map_err(fail)?;
-        return match crate::process::share_immutable_backing(&input, seed, link) {
-            // A start racing this one linked it first. Anything else at the
-            // name, in a directory the machine's VMM may own, is not the seed.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let seed = input.metadata().map_err(fail)?;
-                let found = std::fs::symlink_metadata(link).map_err(fail)?;
-                Ok((seed.dev(), seed.ino()) == (found.dev(), found.ino()))
-            }
-            shared => shared.map_err(fail),
-        };
-    }
-    if !link.exists() && std::fs::hard_link(seed, link).is_err() {
-        crate::disk_utils::clone_or_copy_file(seed, link)?;
-    }
-    Ok(true)
-}
-
 /// The smolvm binary that builds seeds. The SDKs run inside `node` or `python`,
 /// so their own executable is not smolvm; they point `SMOLVM_BOOT_BINARY` at the
 /// smolvm they bundle. The CLI and the server build with themselves.
@@ -673,7 +645,7 @@ mod imp {
     /// resolution its own credentials performed. `FromConfig` is one
     /// fingerprint, so a `docker login` change inside the window is not
     /// noticed, same as any other credential change while the TTL runs.
-    pub(super) fn digest_cache_path(image: &str, auth: &PullAuth) -> PathBuf {
+    fn digest_cache_path(image: &str, auth: &PullAuth) -> PathBuf {
         let mut hash = Sha256::new();
         hash.update(image.as_bytes());
         hash.update([0]);
@@ -829,7 +801,6 @@ mod imp {
             key_dir,
             cache,
             built,
-            digest,
         } = ensure_seed(
             exe,
             image,
@@ -847,7 +818,7 @@ mod imp {
                 "seed disappeared before overlay creation",
             ));
         };
-        attach_seed_disk(name, &seed, format, storage_gb, &key_dir, &digest)?;
+        attach_seed_disk(name, &seed, format, storage_gb)?;
         // Recently used seeds are the last to be evicted.
         let _ =
             std::fs::File::open(&seed).and_then(|f| f.set_modified(std::time::SystemTime::now()));
@@ -873,7 +844,6 @@ mod imp {
             key_dir,
             cache,
             built,
-            digest: _,
         } = ensure_seed(exe, image, auth, digest_ttl, None, None, false, None, || {})?;
         // Prune takes the cache's exclusive lock: let go of the shared one.
         drop(cache);
@@ -901,9 +871,6 @@ mod imp {
         key_dir: PathBuf,
         cache: CacheLock,
         built: bool,
-        /// The authorized digest the seed is keyed on, recorded beside the
-        /// machine's own copy so revalidation never needs the cache seed.
-        digest: String,
     }
 
     /// Make sure the seed for `image` at its current digest exists, building it
@@ -988,7 +955,6 @@ mod imp {
             key_dir,
             cache,
             built,
-            digest,
         })
     }
 
@@ -998,13 +964,7 @@ mod imp {
         seed: &Path,
         format: DiskFormat,
         storage_gb: Option<u64>,
-        key_dir: &Path,
-        digest: &str,
     ) -> Result<()> {
-        let key = key_dir
-            .file_name()
-            .map(|k| k.to_string_lossy().into_owned())
-            .unwrap_or_default();
         let dir = crate::agent::ensure_vm_dir(name)
             .map_err(|e| Error::config("image seed", e.to_string()))?;
         let storage = dir
@@ -1025,7 +985,7 @@ mod imp {
         let size_bytes = storage_gb
             .unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB)
             .saturating_mul(crate::data::consts::BYTES_PER_GIB);
-        let created = attach(&staging, seed, format, &key).and_then(|()| {
+        let created = attach(&staging, seed, format).and_then(|()| {
             grow(&staging, format, size_bytes)?;
             // A clone keeps no link to its seed; record it for revalidation.
             if matches!(format, DiskFormat::Raw) {
@@ -1040,21 +1000,12 @@ mod imp {
         });
         if let Err(error) = created {
             let _ = std::fs::remove_file(staging);
-            // The base link stays: a concurrent start with the same key may
-            // have already built its overlay on that exact file. An orphan
-            // link costs nothing while the cache seed lives (same inode) and
-            // dies with the machine dir.
             return Err(error);
         }
         let published = std::fs::hard_link(&staging, &storage)
             .map_err(|e| Error::config("image seed", e.to_string()));
         let _ = std::fs::remove_file(staging);
-        // On a lost publish race the link stays too, for the same reason.
         published?;
-        if matches!(format, DiskFormat::Qcow2) {
-            std::fs::write(seed_digest_marker(&dir), digest)
-                .map_err(|e| Error::config("image seed", e.to_string()))?;
-        }
         if matches!(format, DiskFormat::Raw) {
             // A raw disk without its format marker counts as blank, and the
             // launcher would copy the empty template over the clone.
@@ -1182,64 +1133,6 @@ mod imp {
                 Err(_) => return Ok(false),
             },
         };
-        if backing.is_relative() {
-            // A machine-local chain. The digest marker says what it was
-            // authorized as. A chain the migration pinned has no marker, so
-            // fall back to comparing the link against the seed the newly
-            // authorized digest names: a hard link shares its inode, and a
-            // match backfills the marker for the day that seed is evicted.
-            let authorized = (|| -> Result<bool> {
-                let link = dir.join(&backing);
-                if !link.is_file() {
-                    return Ok(false);
-                }
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| Error::config("image seed", e.to_string()))?;
-                let digest = match crate::data::image_source::local_archive_hash(image) {
-                    Some(hash) => hash.to_string(),
-                    None => resolved_digest(image, auth, digest_ttl, || {
-                        rt.block_on(crate::image_store::authorized_reference_digest(image, auth))
-                    })?,
-                };
-                if let Ok(recorded) = std::fs::read_to_string(seed_digest_marker(&dir)) {
-                    return Ok(recorded.trim() == digest);
-                }
-                let template = storage_template();
-                let small_gb = small_seed_gb(
-                    crate::db::SmolvmDb::open()?
-                        .get_vm(name)?
-                        .and_then(|record| record.storage_gb),
-                );
-                let key_dir =
-                    seed_root().join(seed_key(image, &digest, template.as_deref(), small_gb)?);
-                let same = seed_disk(&key_dir).is_some_and(|(seed, _)| {
-                    match (std::fs::metadata(&seed), std::fs::metadata(&link)) {
-                        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-                        _ => false,
-                    }
-                });
-                if same {
-                    let _ = std::fs::write(seed_digest_marker(&dir), &digest);
-                }
-                Ok(same)
-            })();
-            return match authorized {
-                Ok(true) => Ok(true),
-                result => {
-                    // Only a fresh machine's storage overlay is passed here.
-                    // Do not leave unauthorized or stale image contents around.
-                    std::fs::remove_file(&storage)
-                        .map_err(|e| Error::config("image seed", e.to_string()))?;
-                    let _ = std::fs::remove_file(dir.join(&backing));
-                    let _ = std::fs::remove_file(seed_digest_marker(&dir));
-                    let _ = std::fs::remove_file(source_marker(&base));
-                    result?;
-                    Ok(false)
-                }
-            };
-        }
         let root = seed_root();
         let Some(key_dir) = backing.parent() else {
             return Ok(false);
@@ -1438,41 +1331,16 @@ mod imp {
         // the disk is taken only as that machine's own regular file, its chain
         // naming only what smolvm attached, and exactly that file is moved.
         let checked = checked_builder_disk(&builder, &disk, format)?;
-        match std::fs::rename(&disk, &staging) {
-            Ok(()) => {
-                *staged = Some((staging.clone(), seed));
-                let moved = crate::nofollow::open_file(&staging, false)
-                    .and_then(|file| file.metadata())
-                    .map_err(|e| Error::config("image seed", e.to_string()))?;
-                if (moved.dev(), moved.ino()) != checked {
-                    return Err(Error::config(
-                        "image seed",
-                        "the builder's storage disk changed while it was staged",
-                    ));
-                }
-            }
-            // The builder's disk is under the machine root and the seed under
-            // the cache, which may be another volume. Copy from the file that
-            // was checked, held open, rather than whatever is at its name.
-            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                let source = crate::nofollow::open_file(&disk, false)
-                    .map_err(|e| Error::config("image seed", e.to_string()))?;
-                let meta = source
-                    .metadata()
-                    .map_err(|e| Error::config("image seed", e.to_string()))?;
-                if (meta.dev(), meta.ino()) != checked {
-                    return Err(Error::config(
-                        "image seed",
-                        "the builder's storage disk changed while it was staged",
-                    ));
-                }
-                crate::disk_utils::sparse_copy_file(
-                    &crate::disk_utils::descriptor_path(&source, &disk),
-                    &staging,
-                )?;
-                *staged = Some((staging, seed));
-            }
-            Err(e) => return Err(Error::config("image seed", e.to_string())),
+        std::fs::rename(&disk, &staging).map_err(|e| Error::config("image seed", e.to_string()))?;
+        *staged = Some((staging.clone(), seed));
+        let moved = crate::nofollow::open_file(&staging, false)
+            .and_then(|file| file.metadata())
+            .map_err(|e| Error::config("image seed", e.to_string()))?;
+        if (moved.dev(), moved.ino()) != checked {
+            return Err(Error::config(
+                "image seed",
+                "the builder's storage disk changed while it was staged",
+            ));
         }
         Ok(())
     }
@@ -1612,82 +1480,20 @@ mod imp {
             .find(|(path, _)| path.is_file())
     }
 
-    #[cfg(test)]
-    pub(super) fn attach_for_test(
-        staging: &Path,
-        seed: &Path,
-        format: DiskFormat,
-        key: &str,
-        create_overlays: impl FnOnce(&[crate::agent::DiskOverlaySpec]) -> Result<()>,
-    ) -> Result<()> {
-        attach_with(staging, seed, format, key, create_overlays)
-    }
-
-    #[cfg(test)]
-    pub(super) fn seed_base_name_for_test(key: &str) -> String {
-        seed_base_name(key)
-    }
-
     /// Where a raw clone records the seed it came from.
-    /// Machine-local hard link of the seed a storage overlay backs onto.
-    fn seed_base_name(key: &str) -> String {
-        format!("storage.base.{}.qcow2", &key[..key.len().min(8)])
-    }
-
-    /// Marker recording the digest a machine-local seed chain was authorized
-    /// for when it was attached. Read by [`revalidate_seed`], which can no
-    /// longer compare against the evictable cache seed.
-    fn seed_digest_marker(dir: &Path) -> PathBuf {
-        dir.join("storage.seed-digest")
-    }
-
     fn source_marker(storage: &Path) -> PathBuf {
         storage.with_extension("seed")
     }
 
     /// Make `staging` a new machine's storage on `seed`: a qcow2 overlay on a
     /// template-overlay seed, a copy-on-write clone of a raw one.
-    fn attach(staging: &Path, seed: &Path, format: DiskFormat, key: &str) -> Result<()> {
-        attach_with(
-            staging,
-            seed,
-            format,
-            key,
-            crate::agent::create_disk_overlays,
-        )
-    }
-
-    /// [`attach`] with the qcow2 overlay made by `create_overlays`.
-    fn attach_with(
-        staging: &Path,
-        seed: &Path,
-        format: DiskFormat,
-        key: &str,
-        create_overlays: impl FnOnce(&[crate::agent::DiskOverlaySpec]) -> Result<()>,
-    ) -> Result<()> {
+    fn attach(staging: &Path, seed: &Path, format: DiskFormat) -> Result<()> {
         if matches!(format, DiskFormat::Qcow2) {
-            // Hard link the seed beside the overlay and back onto the link by
-            // a relative name. The chain then survives a cache purge, seed
-            // eviction, and the machine directory moving. The key suffix keeps
-            // concurrent starts racing a moved tag on their own links.
-            let dir = staging
-                .parent()
-                .ok_or_else(|| Error::config("image seed", "staging path has no parent"))?;
-            let base_name = seed_base_name(key);
-            let link = dir.join(&base_name);
-            if !super::link_seed(seed, &link)? {
-                // The VMM reads the cache seed through the idmapped seed mount.
-                return create_overlays(&[(
-                    staging.to_path_buf(),
-                    seed.to_path_buf(),
-                    DiskFormat::Qcow2,
-                )]);
-            }
-            // Created against the link's full path, which the overlay library
-            // opens relative to this process's directory otherwise, then
-            // renamed to the relative name the chain keeps.
-            create_overlays(&[(staging.to_path_buf(), link, DiskFormat::Qcow2)])?;
-            return crate::disk_utils::rewrite_qcow2_backing(staging, &base_name);
+            return crate::agent::create_disk_overlays(&[(
+                staging.to_path_buf(),
+                seed.to_path_buf(),
+                DiskFormat::Qcow2,
+            )]);
         }
         clone_raw(seed, staging)?;
         // The clone keeps the seed's read-only mode; the machine writes its disk.
@@ -1727,9 +1533,8 @@ mod imp {
         }
     }
 
-    /// An APFS clone, or across volumes (a cache on another disk) a copy of
-    /// only the seed's data extents. Never a full copy: that would write the
-    /// whole 20 GiB disk, far slower than the pull it replaces.
+    /// An APFS clone. Never a full copy: that would write the whole 20 GiB disk,
+    /// far slower than the pull it replaces.
     #[cfg(target_os = "macos")]
     fn clone_raw(seed: &Path, staging: &Path) -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
@@ -1738,16 +1543,13 @@ mod imp {
                 .map_err(|e| Error::config("image seed", e.to_string()))
         };
         let (src, dst) = (path(seed)?, path(staging)?);
-        if unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
-            return Ok(());
+        if unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) } != 0 {
+            return Err(Error::config(
+                "image seed",
+                format!("clone seed: {}", std::io::Error::last_os_error()),
+            ));
         }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EXDEV) {
-            return crate::disk_utils::sparse_copy_file(seed, staging)
-                .map(|_| ())
-                .map_err(|e| Error::config("image seed", e.to_string()));
-        }
-        Err(Error::config("image seed", format!("clone seed: {error}")))
+        Ok(())
     }
 
     /// A reflink where the filesystem has one, else a copy of only the seed's
@@ -1759,7 +1561,10 @@ mod imp {
 
     /// `~/.cache/smolvm/image-seeds`.
     pub fn seed_root() -> PathBuf {
-        crate::agent::cache_root().join("image-seeds")
+        crate::agent::vm_cache_root()
+            .parent()
+            .map(|root| root.join("image-seeds"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/smolvm-image-seeds"))
     }
 
     fn max_bytes() -> u64 {
@@ -1788,17 +1593,10 @@ mod imp {
     /// is only evicted when no disk image under smolvm's cache backs onto it: every
     /// machine, fork generation and paused disk that uses one keeps it.
     fn prune(root: &Path, max_bytes: u64, keep: &Path) {
-        // Machines live in the data root, but any not yet migrated (they were
-        // running at migration time) still sit under the cache root, so both
-        // are scanned.
-        let roots = [crate::agent::data_root(), crate::agent::cache_root()];
-        prune_with(root, max_bytes, keep, || {
-            let mut referenced = std::collections::HashSet::new();
-            for dir in roots.iter().filter(|dir| dir.is_dir()) {
-                referenced.extend(backing_references(dir)?);
-            }
-            Ok(referenced)
-        });
+        let scan_root = crate::agent::vm_cache_root()
+            .parent()
+            .map_or_else(crate::agent::vm_cache_root, Path::to_path_buf);
+        prune_with(root, max_bytes, keep, || backing_references(&scan_root));
     }
 
     /// Slack under the scan's start time for filesystems with coarse timestamps.
@@ -2305,105 +2103,6 @@ mod tests {
         assert_eq!(seedable.as_deref(), Some(image.as_str()));
     }
 
-    /// A qcow2 seed attaches from any working directory and leaves the chain
-    /// naming its link relatively, so the machine directory can still move.
-    #[test]
-    fn a_seed_attaches_from_any_directory_and_backs_onto_its_link_by_name() {
-        use crate::storage::DiskFormat;
-        let dir = tempfile::tempdir().unwrap();
-        let seed = dir.path().join("cache").join("storage.qcow2");
-        std::fs::create_dir_all(seed.parent().unwrap()).unwrap();
-        std::fs::write(&seed, b"seed").unwrap();
-        let machine = dir.path().join("vms").join("m");
-        std::fs::create_dir_all(&machine).unwrap();
-        let staging = machine.join("storage.qcow2");
-        let key = "0123456789abcdef";
-
-        attach_for_test(&staging, &seed, DiskFormat::Qcow2, key, overlay_header).unwrap();
-
-        let (backing, _, _) = crate::disk_utils::qcow2_backing_entry(&staging).unwrap();
-        assert_eq!(backing, PathBuf::from(seed_base_name_for_test(key)));
-        assert_eq!(
-            std::fs::read(machine.join(seed_base_name_for_test(key))).unwrap(),
-            b"seed"
-        );
-    }
-
-    /// Stands in for the overlay library: a qcow2 header naming the base.
-    fn overlay_header(specs: &[crate::agent::DiskOverlaySpec]) -> crate::Result<()> {
-        let (overlay, base, _) = &specs[0];
-        // The library opens the base it is handed from the process's working
-        // directory, which is not the machine's: a bare link name is not found
-        // there (the seed fell back to a guest pull).
-        assert!(base.is_absolute() && base.is_file(), "{}", base.display());
-        let base = base.to_str().unwrap().as_bytes();
-        let mut image = vec![0u8; 512 + base.len()];
-        image[..4].copy_from_slice(b"QFI\xfb");
-        image[8..16].copy_from_slice(&512u64.to_be_bytes());
-        image[16..20].copy_from_slice(&(base.len() as u32).to_be_bytes());
-        image[512..].copy_from_slice(base);
-        std::fs::write(overlay, image).unwrap();
-        Ok(())
-    }
-
-    /// Under the per-machine uid drop each machine links the seed as root's
-    /// read-only file: its VMM reads its own link, cannot write or chmod it,
-    /// cannot reach another machine's, and keeps its base when the cache's goes.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires root to exercise isolated VMM ownership"]
-    fn a_root_seed_is_linked_read_only_into_each_isolated_machine() {
-        use crate::storage::DiskFormat;
-        use std::os::unix::{
-            fs::{MetadataExt, PermissionsExt},
-            process::CommandExt,
-        };
-        assert!(crate::process::vm_uid_drop_active());
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
-        let key = "0123456789abcdef";
-        let seed = dir.path().join("cache").join(key).join("storage.qcow2");
-        std::fs::create_dir_all(seed.parent().unwrap()).unwrap();
-        std::fs::write(&seed, b"seed").unwrap();
-        std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o400)).unwrap();
-        let link = |uid: u32| {
-            dir.path()
-                .join(uid.to_string())
-                .join(seed_base_name_for_test(key))
-        };
-        for uid in [2_000_000, 2_000_001] {
-            let machine = dir.path().join(uid.to_string());
-            std::fs::create_dir(&machine).unwrap();
-            let staging = machine.join("storage.qcow2");
-            attach_for_test(&staging, &seed, DiskFormat::Qcow2, key, overlay_header).unwrap();
-            crate::process::chown_tree(&machine, uid, uid).unwrap();
-            std::fs::set_permissions(&machine, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let as_vmm = |script: &str, uid: u32| {
-            std::process::Command::new("/bin/sh")
-                .args(["-c", script, "--"])
-                .arg(link(uid))
-                .uid(2_000_000)
-                .gid(2_000_000)
-                .status()
-                .unwrap()
-                .success()
-        };
-
-        let linked = std::fs::metadata(link(2_000_000)).unwrap();
-        let shared = std::fs::metadata(&seed).unwrap().ino();
-        assert_eq!(
-            (linked.ino(), linked.uid(), linked.mode() & 0o7777),
-            (shared, 0, 0o444)
-        );
-        assert!(as_vmm("cat \"$1\" >/dev/null", 2_000_000));
-        assert!(!as_vmm("printf x >> \"$1\"", 2_000_000));
-        assert!(!as_vmm("chmod 600 \"$1\"", 2_000_000));
-        assert!(!as_vmm("cat \"$1\" >/dev/null", 2_000_001));
-        std::fs::remove_dir_all(seed.parent().unwrap()).unwrap();
-        assert_eq!(std::fs::read(link(2_000_001)).unwrap(), b"seed");
-    }
-
     #[test]
     fn a_seeded_disk_grows_to_the_requested_size_and_keeps_the_seed() {
         use crate::storage::DiskFormat;
@@ -2663,47 +2362,5 @@ mod tests {
         assert_eq!(fresh_cached_digest(body, "alpine", 300, 900), None);
         // Garbage reads as a miss, not an error.
         assert_eq!(fresh_cached_digest(b"not json", "alpine", 300, 1060), None);
-    }
-
-    /// A seed linked into the machine is reauthorized from a fresh cached
-    /// digest, as a seed in the cache is: the registry is not asked, so an
-    /// unreachable one cannot discard the overlay at start.
-    #[test]
-    fn a_machine_local_seed_revalidates_from_a_fresh_cached_digest() {
-        use crate::registry::PullAuth;
-        let name = format!("seed-local-revalidate-test-{}", std::process::id());
-        // No registry answers for this name.
-        let image = "registry.invalid/team/app:1";
-        let digest = format!("sha256:{}", "c".repeat(64));
-        let dir = crate::agent::vm_data_dir(&name);
-        std::fs::create_dir_all(&dir).unwrap();
-        let link = "storage.base.0123456789abcdef.qcow2";
-        std::fs::write(dir.join(link), b"seed").unwrap();
-        let mut overlay = vec![0u8; 512 + link.len()];
-        overlay[..4].copy_from_slice(b"QFI\xfb");
-        overlay[8..16].copy_from_slice(&512u64.to_be_bytes());
-        overlay[16..20].copy_from_slice(&(link.len() as u32).to_be_bytes());
-        overlay[512..].copy_from_slice(link.as_bytes());
-        let storage = dir
-            .join(crate::storage::STORAGE_DISK_FILENAME)
-            .with_extension("qcow2");
-        std::fs::write(&storage, overlay).unwrap();
-        std::fs::write(dir.join("storage.seed-digest"), &digest).unwrap();
-        let cache = digest_cache_path(image, &PullAuth::Anonymous);
-        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let entry =
-            serde_json::json!({ "image": image, "digest": digest, "resolved_at_unix": now });
-        std::fs::write(&cache, entry.to_string()).unwrap();
-
-        let kept = revalidate_seed(&name, image, &PullAuth::Anonymous, Some(300));
-        let overlay_kept = storage.exists();
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_file(&cache);
-        assert!(matches!(kept, Ok(true)), "{kept:?}");
-        assert!(overlay_kept);
     }
 }
