@@ -394,6 +394,13 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
         }
     }
 
+    // The stored checkpoint this machine's lazy disks read, looked up while
+    // this process can still read the store's record of it: the store is
+    // closed to the uid the VMM drops to, which is given this checkpoint alone,
+    // by the mount below and the Landlock grant after the drop.
+    #[cfg(target_os = "linux")]
+    let lazy_checkpoint = boot_lazy_checkpoint(&config);
+
     // Present private backing stores through idmapped mounts in this VMM's own
     // mount namespace before dropping its uid. A seed stays root-only on the
     // host; only the VMM using its overlay sees the mapped, read-only copy.
@@ -415,7 +422,7 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
                 }
             };
             let mut dirs = boot_seed_dirs(&backings);
-            dirs.extend(boot_lazy_checkpoint(&config));
+            dirs.extend(lazy_checkpoint.clone());
             dirs
         } else {
             Vec::new()
@@ -697,7 +704,7 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
         // the files read-only. (The fork-restore boot path skips Landlock
         // entirely; this covers the plain stop -> start path.)
         // Lazy disks read their checkpoint's index and objects from the store.
-        read_exec.extend(boot_lazy_checkpoint(&config));
+        read_exec.extend(lazy_checkpoint);
         read_exec.extend(boot_disk_backing_paths(
             &config.storage_disk_path,
             &config.overlay_disk_path,

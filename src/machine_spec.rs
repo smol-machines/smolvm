@@ -1431,6 +1431,19 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             // restored guest keeps the setting it ran with in its RAM, and the
             // caller (a control restoring a machine it created with it) says
             // so, so the record carries it as asked and later cold boots agree.
+            // The captured vCPUs resume with the virtualization extensions, so
+            // a restore cannot leave them out. The checkpoint's author having
+            // had them is not the user exposing this host's to the guest: the
+            // restore asks for them itself. The API asks the server's operator
+            // instead (`--allow-nested-virt`).
+            if checkpoint.nested_virt && !nested_virt && caller != Caller::Api {
+                return Err(Error::config(
+                    "create from a checkpoint",
+                    "this checkpoint was captured with nested virtualization, which exposes \
+                     this host's virtualization extensions to the guest; pass --nested to \
+                     restore it",
+                ));
+            }
             let nested_virt =
                 same_flag("nested virtualization", nested_virt, checkpoint.nested_virt)?;
             let cuda = same_flag("cuda", cuda, false)?;

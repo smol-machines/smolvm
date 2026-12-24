@@ -605,7 +605,10 @@ fn a_checkpoint_keeps_block_private_udp_ports_and_its_settings() {
     checkpoint.settings.health_cmd = Some(vec!["true".into()]);
     let record = resolve(
         SpecSource::from_manifest(&manifest),
-        CreateSpec::default(),
+        CreateSpec {
+            nested_virt: true,
+            ..Default::default()
+        },
         Caller::Embedded,
     )
     .unwrap()
@@ -616,6 +619,35 @@ fn a_checkpoint_keeps_block_private_udp_ports_and_its_settings() {
     assert_eq!(record.nested_virt, Some(true));
     assert_eq!(record.stop_signal.as_deref(), Some("SIGINT"));
     assert_eq!(record.health_cmd, Some(vec!["true".to_string()]));
+}
+
+// Nested virtualization exposes the host's virtualization extensions to the
+// guest, and a checkpoint is its author's: one captured with it restores only
+// when the restore asks for it too. The API's consent is its operator's, which
+// the handler checks on the resolved value.
+#[test]
+fn a_checkpoint_cannot_turn_on_nested_virtualization_by_itself() {
+    let mut manifest = checkpoint_manifest();
+    manifest.checkpoint.as_mut().unwrap().nested_virt = true;
+    let restore = |nested_virt, caller| {
+        resolve(
+            SpecSource::from_manifest(&manifest),
+            CreateSpec {
+                nested_virt,
+                ..Default::default()
+            },
+            caller,
+        )
+        .and_then(|resolved| resolved.to_record("m"))
+    };
+    for caller in [Caller::Cli, Caller::Embedded] {
+        let error = restore(false, caller).unwrap_err().to_string();
+        assert!(error.contains("--nested"), "{caller:?}: {error}");
+        let record = restore(true, caller).unwrap();
+        assert_eq!(record.nested_virt, Some(true), "{caller:?}");
+    }
+    let record = restore(false, Caller::Api).unwrap();
+    assert_eq!(record.nested_virt, Some(true));
 }
 
 // An artifact's `local-dir:` image names a directory on its author's host. A

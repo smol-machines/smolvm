@@ -120,9 +120,6 @@ fn unpack_within(archive: &Path, dir: &Path, limit: u64) -> std::io::Result<()> 
     });
     tar.set_preserve_permissions(false);
     std::fs::create_dir_all(dir)?;
-    // As `tar::Archive::unpack` does it: directories last and deepest first,
-    // so that a directory's mode does not keep its own entries out.
-    let mut directories = Vec::new();
     let mut unpacked = 0u64;
     for (count, entry) in tar.entries()?.enumerate() {
         let mut entry = entry?;
@@ -137,15 +134,12 @@ fn unpack_within(archive: &Path, dir: &Path, limit: u64) -> std::io::Result<()> 
         if unpacked > limit {
             return Err(over_limit(limit));
         }
-        if entry.header().entry_type().is_dir() {
-            directories.push(entry);
-        } else {
+        // Only files are read from the unpacked archive, and their directories
+        // are created on the way. A directory given the archive's mode could be
+        // one its owner cannot empty again.
+        if !entry.header().entry_type().is_dir() && !entry.path_bytes().ends_with(b"/") {
             entry.unpack_in(dir)?;
         }
-    }
-    directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
-    for mut directory in directories {
-        directory.unpack_in(dir)?;
     }
     Ok(())
 }

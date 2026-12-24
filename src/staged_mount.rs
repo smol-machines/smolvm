@@ -170,8 +170,16 @@ pub fn sync_mounts(mounts: &[HostMount], client: &mut AgentClient) -> Result<()>
 }
 
 fn sync_one(host_source: &Path, guest_target: &Path, client: &mut AgentClient) -> Result<()> {
-    let temporary = tempfile::Builder::new()
-        .prefix("smolvm-staged-sync-")
+    // The archive is the guest's copy of a host directory, and the temp directory
+    // is shared with every VMM on the host: keep it to this user.
+    let mut temporary = tempfile::Builder::new();
+    temporary.prefix("smolvm-staged-sync-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let temporary = temporary
         .tempdir()
         .map_err(|error| Error::agent("sync staged mount", error.to_string()))?;
     let archive_path = temporary.path().join("contents.tar");

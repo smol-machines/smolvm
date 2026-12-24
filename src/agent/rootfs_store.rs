@@ -195,7 +195,7 @@ impl Store {
         let staging = self.staging_dir(digest, "copy")?;
         let result = copy_tree(source, &staging).and_then(|()| self.publish(digest, &staging));
         if result.is_err() {
-            let _ = std::fs::remove_dir_all(&staging);
+            remove_tree(&staging);
         }
         result
     }
@@ -211,7 +211,7 @@ impl Store {
         // mismatch must not remove.
         let (actual, staged) = self.unpack_tar(tar)?;
         if actual != digest {
-            let _ = std::fs::remove_dir_all(&staged);
+            remove_tree(&staged);
             return Err(Error::agent(
                 "agent rootfs store",
                 format!(
@@ -238,7 +238,7 @@ impl Store {
     pub fn install_tar_unless(&self, tar: &Path, skip: Option<&str>) -> Result<String> {
         let (digest, staged) = self.unpack_tar(tar)?;
         if skip == Some(digest.as_str()) {
-            let _ = std::fs::remove_dir_all(&staged);
+            remove_tree(&staged);
         } else {
             self.publish_staged(&digest, staged)?;
         }
@@ -250,19 +250,25 @@ impl Store {
         let unpacked = self.staging_dir("unknown", "unpack")?;
         let result = (|| -> Result<String> {
             std::fs::create_dir(&unpacked)?;
-            let mut archive = tar::Archive::new(std::fs::File::open(tar)?);
+            // Guarded: the `tar` crate reads a long-name or PAX member whole
+            // before `unpack_within` sees an entry to check.
+            let mut archive = smolvm_pack::guarded_archive(std::fs::File::open(tar)?);
             archive.set_preserve_permissions(true);
             archive.set_overwrite(true);
-            archive
-                .unpack(&unpacked)
-                .map_err(|e| Error::agent("unpack agent rootfs", e.to_string()))?;
+            unpack_within(
+                &mut archive,
+                &unpacked,
+                smolvm_pack::extract::max_extract_entries(),
+                smolvm_pack::extract::max_extract_bytes(),
+            )
+            .map_err(|e| Error::agent("unpack agent rootfs", e.to_string()))?;
             smolvm_pack::assets::agent_rootfs_digest(&unpacked)
                 .map_err(|e| Error::agent("read agent rootfs", e.to_string()))
         })();
         match result {
             Ok(digest) => Ok((digest, unpacked)),
             Err(error) => {
-                let _ = std::fs::remove_dir_all(&unpacked);
+                remove_tree(&unpacked);
                 Err(error)
             }
         }
@@ -272,7 +278,7 @@ impl Store {
     fn publish_staged(&self, digest: &str, staged: PathBuf) -> Result<PathBuf> {
         let result = self.publish(digest, &staged);
         if result.is_err() {
-            let _ = std::fs::remove_dir_all(&staged);
+            remove_tree(&staged);
         }
         result
     }
@@ -289,7 +295,7 @@ impl Store {
         let staging = self
             .root
             .join(format!(".{label}-{}-{sequence}.{what}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&staging);
+        remove_tree(&staging);
         Ok(staging)
     }
 
@@ -300,7 +306,7 @@ impl Store {
             Ok(()) => Ok(destination),
             // another process installed the same digest meanwhile: theirs is as good
             Err(_) if self.installed(digest).is_some() => {
-                let _ = std::fs::remove_dir_all(staging);
+                remove_tree(staging);
                 Ok(destination)
             }
             Err(e) => Err(e.into()),
@@ -325,7 +331,7 @@ impl Store {
                     .and_then(|m| m.elapsed().ok())
                     .is_some_and(|age| age > std::time::Duration::from_secs(24 * 3600));
                 if stale {
-                    let _ = std::fs::remove_dir_all(entry.path());
+                    remove_tree(&entry.path());
                 }
                 continue;
             }
@@ -344,9 +350,80 @@ impl Store {
             if recent {
                 continue;
             }
-            let _ = std::fs::remove_dir_all(entry.path());
+            remove_tree(&entry.path());
         }
     }
+}
+
+/// Remove a tree of the store, staged or published. A rootfs keeps the
+/// directory modes its checkpoint archived (they are part of its digest), also
+/// those that keep its owner out. Missing is fine; any other failure is logged,
+/// since nothing else reclaims the tree.
+fn remove_tree(path: &Path) {
+    match crate::util::remove_dir_all_flat(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => tracing::warn!(
+            path = %path.display(),
+            %error,
+            "could not remove an agent rootfs tree from the store"
+        ),
+        _ => {}
+    }
+}
+
+/// Unpack `archive` into `dest` as [`tar::Archive::unpack`] does, under the
+/// ceilings every other artifact is unpacked under. The tar comes from a
+/// checkpoint someone else may have written, and its own size bounds neither
+/// what it unpacks to nor what hashing the tree then reads: a sparse entry
+/// stores nothing and names any length, and an empty one costs an inode for
+/// 512 bytes that compress to almost none. An entry is charged the length it
+/// is written at, holes included, as the pack extractor charges a guest tree.
+///
+/// Not the pack extractor itself, which keeps only the permission bits of a
+/// mode: the digest counts the sticky, setuid and setgid bits too (the
+/// installed rootfs has a sticky `/tmp`), and the tree must come out with the
+/// modes it was packed with.
+fn unpack_within<R: std::io::Read>(
+    archive: &mut tar::Archive<R>,
+    dest: &Path,
+    max_entries: u64,
+    max_bytes: u64,
+) -> std::io::Result<()> {
+    let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let dest = &dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf());
+    // Directories last, deepest first, so that one the owner cannot write
+    // does not keep its children out.
+    let mut directories = Vec::new();
+    let mut entries = 0_u64;
+    let mut bytes = 0_u64;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        entries += 1;
+        if entries > max_entries {
+            return Err(invalid(format!(
+                "agent rootfs tar exceeds max entry count ({max_entries}, SMOLVM_PACK_MAX_ENTRIES)"
+            )));
+        }
+        // `size()` is the length written (a sparse entry's logical length, or
+        // a PAX `size` record's); the header field is what the tar stores.
+        let stored = entry.header().entry_size().unwrap_or(0);
+        bytes = bytes.saturating_add(entry.size().max(stored));
+        if bytes > max_bytes {
+            return Err(invalid(format!(
+                "agent rootfs tar exceeds max total size ({max_bytes} bytes, \
+                 SMOLVM_PACK_MAX_EXTRACT_BYTES)"
+            )));
+        }
+        if entry.header().entry_type() == tar::EntryType::Directory {
+            directories.push(entry);
+        } else {
+            entry.unpack_in(dest)?;
+        }
+    }
+    directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut directory in directories {
+        directory.unpack_in(dest)?;
+    }
+    Ok(())
 }
 
 /// Copy a tree with its symlinks and permission bits.
@@ -508,6 +585,186 @@ mod tests {
         std::fs::remove_dir_all(source.join("d")).unwrap();
         let digest = smolvm_pack::assets::agent_rootfs_digest(&source).unwrap();
         assert!(store.install_from_dir(&digest, &source).unwrap().is_dir());
+    }
+
+    /// A tar holding `zeros`, a sparse entry that stores nothing and is `hole`
+    /// bytes long, and `dirs` empty directories.
+    fn tar_with_a_hole(dirs: usize, hole: u64) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.set_path("zeros").unwrap();
+        header.set_mode(0o644);
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::GNUSparse);
+        let gnu = header.as_gnu_mut().unwrap();
+        gnu.set_real_size(hole);
+        gnu.sparse[0].set_offset(hole);
+        gnu.sparse[0].set_length(0);
+        header.set_cksum();
+        let mut builder = tar::Builder::new(header.as_bytes().to_vec());
+        for i in 0..dirs {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_size(0);
+            builder
+                .append_data(&mut header, format!("d{i}"), std::io::empty())
+                .unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_carried_rootfs_is_unpacked_within_the_extraction_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let unpack = |name: &str, tar: &[u8], max_entries, max_bytes| {
+            let dest = temp.path().join(name);
+            std::fs::create_dir(&dest).unwrap();
+            unpack_within(&mut tar::Archive::new(tar), &dest, max_entries, max_bytes)
+                .map(|()| dest)
+                .map_err(|error| error.to_string())
+        };
+
+        // a hole is charged its length, though the tar stores none of it
+        let tar = tar_with_a_hole(2, 1 << 20);
+        let error = unpack("long", &tar, 100, (1 << 20) - 1).unwrap_err();
+        assert!(error.contains("max total size"), "{error}");
+        let error = unpack("many", &tar, 2, 1 << 20).unwrap_err();
+        assert!(error.contains("max entry count"), "{error}");
+        let dest = unpack("fits", &tar, 3, 1 << 20).unwrap();
+        assert_eq!(
+            std::fs::metadata(dest.join("zeros")).unwrap().len(),
+            1 << 20
+        );
+        assert!(dest.join("d1").is_dir());
+
+        // and the store refuses one over the host's limit, leaving nothing staged
+        let store = Store::at(temp.path().join("store"));
+        let tar_path = temp.path().join("agent-rootfs.tar");
+        let limit = smolvm_pack::extract::max_extract_bytes();
+        std::fs::write(&tar_path, tar_with_a_hole(0, limit.saturating_add(1))).unwrap();
+        let error = store.install_tar(&tar_path).unwrap_err().to_string();
+        assert!(error.contains("max total size"), "{error}");
+        assert_eq!(std::fs::read_dir(store.root()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_carried_rootfs_keeps_the_modes_its_digest_counts() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::at(temp.path().join("store"));
+        let source = temp.path().join("rootfs");
+        rootfs(&source, b"agent v1");
+        // as the installed rootfs has them: a sticky /tmp, and a directory
+        // its owner cannot write with a file in it
+        let set_mode = |path: &str, mode| {
+            std::fs::set_permissions(source.join(path), PermissionsExt::from_mode(mode)).unwrap()
+        };
+        std::fs::create_dir_all(source.join("tmp")).unwrap();
+        set_mode("tmp", 0o1777);
+        std::fs::create_dir_all(source.join("ro")).unwrap();
+        std::fs::write(source.join("ro/file"), b"x").unwrap();
+        let digest = smolvm_pack::assets::agent_rootfs_digest(&source).unwrap();
+        let tar_path = temp.path().join("agent-rootfs.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+        builder.follow_symlinks(false);
+        builder.append_dir_all(".", &source).unwrap();
+        builder.finish().unwrap();
+        set_mode("ro", 0o555);
+        let digest_read_only = smolvm_pack::assets::agent_rootfs_digest(&source).unwrap();
+        let tar_read_only = temp.path().join("read-only.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&tar_read_only).unwrap());
+        builder.follow_symlinks(false);
+        builder.append_dir_all(".", &source).unwrap();
+        builder.finish().unwrap();
+        set_mode("ro", 0o755);
+
+        let held = store.install_from_tar(&digest, &tar_path).unwrap();
+        let mode = std::fs::metadata(held.join("tmp")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o7777, 0o1777);
+        let held = store
+            .install_from_tar(&digest_read_only, &tar_read_only)
+            .unwrap();
+        assert_eq!(std::fs::read(held.join("ro/file")).unwrap(), b"x");
+        std::fs::set_permissions(held.join("ro"), PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_tree_with_a_directory_its_owner_may_not_write_is_still_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::at(temp.path().join("store"));
+        let source = temp.path().join("rootfs");
+        rootfs(&source, b"agent v1");
+        // archived read-only with a file in it: as it is, only root can empty it
+        std::fs::create_dir(source.join("ro")).unwrap();
+        std::fs::write(source.join("ro/file"), b"agent data").unwrap();
+        let mut deep = source.clone();
+        for _ in 0..=smolvm_pack::assets::MAX_ROOTFS_DEPTH {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let set_mode = |dir: &Path, mode: u32| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let archive = |name: &str| {
+            let tar_path = temp.path().join(name);
+            let mut builder = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+            builder.follow_symlinks(false);
+            set_mode(&source.join("ro"), 0o555);
+            let appended = builder.append_dir_all(".", &source);
+            set_mode(&source.join("ro"), 0o755);
+            appended.unwrap();
+            builder.finish().unwrap();
+            tar_path
+        };
+        let too_deep = archive("too-deep.tar");
+        std::fs::remove_dir_all(source.join("d")).unwrap();
+        let tar_path = archive("agent-rootfs.tar");
+        let left = || -> Vec<_> {
+            std::fs::read_dir(store.root())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect()
+        };
+
+        // a tree that cannot be hashed, and one refused for its digest
+        let error = store.install_tar(&too_deep).unwrap_err().to_string();
+        assert!(error.contains("nests deeper"), "{error}");
+        assert!(left().is_empty(), "{:?}", left());
+        let wrong = format!("sha256:{}", "0".repeat(64));
+        let error = store
+            .install_from_tar(&wrong, &tar_path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("has digest"), "{error}");
+        assert!(left().is_empty(), "{:?}", left());
+
+        // installed with the mode it carries, which its digest counts
+        let (digest, held) = store.install_tar(&tar_path).unwrap();
+        let mode = std::fs::metadata(held.join("ro")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o555);
+        // the host's own rootfs is the same tree: the unpacked copy is dropped
+        assert_eq!(
+            store.install_tar_unless(&tar_path, Some(&digest)).unwrap(),
+            digest
+        );
+        assert_eq!(left().len(), 1, "{:?}", left());
+
+        // pruned once nothing needs it, as is a staging tree a dead process
+        // left, here with a directory its owner may not even list
+        let stale = store.staging_dir("unknown", "unpack").unwrap();
+        std::fs::create_dir_all(stale.join("hidden")).unwrap();
+        std::fs::write(stale.join("hidden/file"), b"agent data").unwrap();
+        set_mode(&stale.join("hidden"), 0o000);
+        let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+        for tree in [&held, &stale] {
+            std::fs::File::open(tree)
+                .unwrap()
+                .set_modified(aged)
+                .unwrap();
+        }
+        store.prune(&HashSet::new(), None);
+        assert!(left().is_empty(), "{:?}", left());
     }
 
     #[test]

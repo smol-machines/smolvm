@@ -8602,6 +8602,22 @@ fn export_stub_path(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join("export")
 }
 
+/// The directory an export is staged in until its push ends, created under `root`.
+/// It holds the machine's whole `.smolmachine` (disks and environment), so it is
+/// mode 0700 like a checkpoint transfer and `root` is the staging root, never the
+/// shared temp directory: every VMM's Landlock set grants `/tmp`, and on a node
+/// without per-VM uids the mode alone keeps no VMM out.
+fn export_staging_dir_in(root: &std::path::Path) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("machine-export-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(root)
+}
+
 /// Export a stopped machine to a `.smolmachine` and push it directly to a
 /// registry.
 ///
@@ -8665,8 +8681,8 @@ pub async fn export_machine(
     // `pack create -o X` names the executable STUB and derives the sidecar as
     // X.smolmachine, rejecting an `-o` that already carries that extension. Stage both
     // inside a temp dir so the sidecar is cleaned up with the stub rather than left behind.
-    let tmp_dir =
-        tempfile::tempdir().map_err(|e| ApiError::internal(format!("create temp dir: {}", e)))?;
+    let tmp_dir = export_staging_dir_in(&checkpoint_transfer_root()?)
+        .map_err(|e| ApiError::internal(format!("create temp dir: {}", e)))?;
     let tmp_path = export_stub_path(tmp_dir.path());
     let exe =
         std::env::current_exe().map_err(|e| ApiError::internal(format!("current_exe: {}", e)))?;
@@ -8730,7 +8746,7 @@ pub async fn export_machine(
         .map_err(|e| ApiError::internal(format!("registry push failed: {}", e)))?;
 
     // The tempfile guard only removes the stub path; clean the sidecar too so
-    // exports don't accumulate multi-GB files in /tmp.
+    // exports don't accumulate multi-GB files in the staging root.
     let _ = std::fs::remove_file(&sidecar);
 
     // tmp drops here, deleting the stub.
@@ -9738,6 +9754,24 @@ mod tests {
             "the derived sidecar must be the .smolmachine artifact"
         );
         assert_ne!(stub, sidecar);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_is_staged_where_only_the_server_may_look() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The staged `.smolmachine` is the machine's disks and environment: it goes
+        // under the root it is given, not the temp directory every VMM may read,
+        // and no other uid may enter it.
+        let root = tempfile::tempdir().unwrap();
+        let dir = export_staging_dir_in(root.path()).unwrap();
+        assert_eq!(dir.path().parent(), Some(root.path()));
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", dir.path().display());
+        // An export the server died in is removed by the sweep of that root.
+        let name = dir.path().file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("machine-export-"), "{name}");
     }
 
     #[test]

@@ -15,6 +15,10 @@ use crate::header::bytes2path;
 use crate::other;
 use crate::{Archive, Header, PaxExtensions};
 
+/// Largest GNU long-name, long-link or PAX extended header member read into
+/// memory (the limit Go's `archive/tar` applies to the same members).
+const MAX_META_MEMBER_BYTES: u64 = 1024 * 1024;
+
 /// A read-only view into an entry of an archive.
 ///
 /// This structure is a window into a portion of a borrowed archive which can
@@ -295,6 +299,15 @@ impl<'a> EntryFields<'a> {
     }
 
     pub fn read_all(&mut self) -> io::Result<Vec<u8>> {
+        // Only metadata members are read whole, and their size comes from the
+        // archive: refuse one past any real path or attribute set before
+        // allocating for it.
+        if self.size > MAX_META_MEMBER_BYTES {
+            return Err(other(&format!(
+                "tar metadata member of {} bytes, over the {}-byte limit",
+                self.size, MAX_META_MEMBER_BYTES
+            )));
+        }
         // Preallocate some data but don't let ourselves get too crazy now.
         let cap = cmp::min(self.size, 128 * 1024);
         let mut v = Vec::with_capacity(cap as usize);
