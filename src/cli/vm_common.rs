@@ -1627,8 +1627,7 @@ fn teardown_fork_clone(db: &SmolvmDb, clone: &str) {
         manager.kill();
         manager.cleanup_data_dir();
     }
-    let _ = db.remove_vm(clone);
-    let _ = std::fs::remove_dir_all(vm_data_dir(clone));
+    smolvm::agent::fork::discard_clone(db, clone);
 }
 
 fn retain_failed_fork(

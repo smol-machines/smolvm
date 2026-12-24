@@ -6117,8 +6117,7 @@ async fn boot_prepared_fork_inner(
         if binding.is_none() {
             // A reconciler can reach this path without the request preflight.
             // Dispose of its prepared child before returning a binding error.
-            let _ = state.db().remove_vm(&clone);
-            let _ = std::fs::remove_dir_all(vm_data_dir(&clone));
+            crate::agent::fork::discard_clone(state.db(), &clone);
             return Err(ApiError::BadRequest(
                 "branch source interceptor binding is unavailable; rebind it before branching"
                     .into(),
@@ -6178,8 +6177,7 @@ async fn boot_prepared_fork_inner(
         if let Err(e) = manager.ensure_running_via_subprocess(mounts, ports, resources, features) {
             // Boot failed: roll back the clone registration so a failed fork
             // leaves nothing half-created.
-            let _ = db.remove_vm(&clone_b);
-            let _ = std::fs::remove_dir_all(vm_data_dir(&clone_b));
+            crate::agent::fork::discard_clone(&db, &clone_b);
             return Err(format!("failed to boot clone: {}", e).into());
         }
 
@@ -6193,7 +6191,7 @@ async fn boot_prepared_fork_inner(
         let teardown = || {
             manager.kill();
             manager.cleanup_data_dir();
-            let _ = db.remove_vm(&clone_b);
+            crate::agent::fork::discard_clone(&db, &clone_b);
         };
         crate::agent::fork::fail_closed_on_rejuvenation(
             crate::agent::fork::rejuvenate_clone_with(&clone_b, &record, keep_machine_id),
