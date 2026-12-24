@@ -1150,7 +1150,8 @@ fn is_benign_shutdown_error(error_str: &str) -> bool {
 
 /// Resolve credentials for the registry that will actually receive the pull.
 /// The login a pull sends. One the caller passed explicitly always goes; the
-/// host's saved ones are withheld from a machine whose image an artifact chose.
+/// host's saved ones are withheld from a machine whose image an artifact chose
+/// and from one that runs another container's image.
 fn pull_auth(
     withhold_saved: bool,
     config: &RegistryConfig,
@@ -1211,8 +1212,9 @@ pub struct AgentClient {
     /// Why command termination could not be confirmed after an output pipe closed.
     /// Staged files must remain in the VM until a caller can recover them.
     session_end_error: Option<String>,
-    /// Set for a machine whose image an artifact chose: its pulls go out
-    /// without this host's registry logins (see `VmRecord::image_from_artifact`).
+    /// Set for a machine whose image an artifact chose, or that runs another
+    /// container's image: its pulls go out without this host's registry
+    /// logins (see `VmRecord::image_from_artifact`).
     withhold_registry_logins: bool,
 }
 
@@ -1844,7 +1846,10 @@ impl AgentClient {
             let registry = extract_registry(image);
 
             // Apply mirror if configured
-            let img = if let Some(mirror) = registry_config.get_mirror(&registry) {
+            let mirror = registry_config
+                .get_mirror(&registry)
+                .filter(|mirror| *mirror != registry);
+            let img = if let Some(mirror) = mirror {
                 let mirrored = rewrite_image_registry(image, mirror);
                 tracing::debug!(
                     original = %image,
@@ -1859,12 +1864,13 @@ impl AgentClient {
 
             // Credentials must be scoped to the registry that receives the
             // request. A mirror is a different host and cannot inherit the
-            // upstream registry's saved token or Docker login credentials.
+            // upstream registry's saved token, Docker login credentials or
+            // the login the caller passed for it.
             let auth = pull_auth(
                 self.withhold_registry_logins,
                 &registry_config,
                 &img,
-                options.auth,
+                options.auth.filter(|_| mirror.is_none()),
             );
             (img, auth)
         } else {
@@ -1942,7 +1948,8 @@ impl AgentClient {
     }
 
     /// Pull without this host's saved registry logins, for a machine whose
-    /// image a pack or checkpoint chose.
+    /// image a pack or checkpoint chose, or one the Docker engine booted for
+    /// another container's image.
     pub fn withhold_registry_logins(&mut self) {
         self.withhold_registry_logins = true;
     }

@@ -1027,7 +1027,7 @@ async fn push_inner(
         })?;
         let work = temp_dir()?;
         let image = unpacked(&record, &work.path().join("image")).await?;
-        let client = push_client(&reference, &auth)?;
+        let client = upstream_client(&reference.domain, &auth)?;
         let repo = match reference.domain.as_str() {
             "docker.io" => reference.path.clone(),
             _ => reference.path.clone(),
@@ -1122,23 +1122,28 @@ fn push_error(reference: &ImageRef, e: impl std::fmt::Display) -> ApiError {
     ApiError::internal(format!("push {}: {e}", reference.full()))
 }
 
-/// A registry client for pushing to `reference`'s registry itself, never a
-/// pull mirror configured for it.
-fn push_client(
-    reference: &ImageRef,
+/// A registry client for the registry `domain` itself, never a pull mirror
+/// configured for it: a push, and the check of a login the client holds for
+/// that registry, go to the registry and nowhere else.
+pub(crate) fn upstream_client(
+    domain: &str,
     auth: &crate::registry::PullAuth,
 ) -> ApiResult<smolvm_registry::RegistryClient> {
-    let mut config = crate::SmolSettings::load()
+    let config = crate::SmolSettings::load()
         .map_err(|e| ApiError::internal(format!("settings: {e}")))?
         .images;
+    Ok(client_without_mirrors(config, domain, auth))
+}
+
+fn client_without_mirrors(
+    mut config: crate::registry::RegistryConfig,
+    domain: &str,
+    auth: &crate::registry::PullAuth,
+) -> smolvm_registry::RegistryClient {
     for entry in config.registries.values_mut() {
         entry.mirror = None;
     }
-    Ok(crate::registry::registry_client(
-        &reference.domain,
-        &config,
-        auth,
-    ))
+    crate::registry::registry_client(domain, &config, auth)
 }
 
 /// A layer ready to upload: compressed with gzip unless it already is.
@@ -1259,6 +1264,27 @@ mod tests {
             serde_json::json!(["/bin/sh", "-c", "/run.sh"])
         );
         assert!(apply_changes(&mut c, &["RUN true".into()]).is_err());
+    }
+
+    #[test]
+    fn a_push_or_login_check_never_goes_to_a_pull_mirror() {
+        let mut config = crate::registry::RegistryConfig::default();
+        config.registries.insert(
+            "origin.example.invalid".to_string(),
+            crate::registry::RegistryEntry {
+                mirror: Some("mirror.example.invalid".to_string()),
+                ..Default::default()
+            },
+        );
+        let auth = crate::registry::PullAuth::Basic {
+            username: "u".into(),
+            password: "p".into(),
+        };
+        let mirrored = crate::registry::registry_client("origin.example.invalid", &config, &auth);
+        assert_eq!(mirrored.base_url(), "https://mirror.example.invalid");
+        let client = client_without_mirrors(config, "origin.example.invalid", &auth);
+        assert_eq!(client.base_url(), "https://origin.example.invalid");
+        assert_eq!(client.basic_credentials(), Some(("u", "p")));
     }
 
     #[test]
