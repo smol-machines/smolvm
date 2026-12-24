@@ -600,6 +600,14 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
     let is_fork_clone = std::env::var_os("SMOLVM_SNAPSHOT_DIR")
         .is_some_and(|snapshot| !is_own_restore(std::path::Path::new(&snapshot), &config));
 
+    // Made before Landlock, which would refuse it, and after the uid drop, so
+    // that its files are this VMM's own.
+    let cuda_ring = config
+        .cuda
+        .then(|| config.vsock_socket.parent())
+        .flatten()
+        .and_then(|dir| crate::agent::CudaRing::prepare(dir, config.mounts.len()));
+
     // Confine the VMM's filesystem view via Landlock — BEFORE seccomp (whose
     // allowlist omits the landlock_* syscalls) and before libkrun loads. Granted:
     // read+exec on rootfs/libs/system dirs, read-write on this VM's own data dir
@@ -727,6 +735,8 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
                 read_write.push(m.source.clone());
             }
         }
+
+        read_write.extend(cuda_ring.as_ref().map(|ring| ring.share().to_path_buf()));
 
         // No per-machine file is made in the shared rootfs: every guest mounts
         // it as its root, so a file named after a machine would tell any guest
@@ -984,6 +994,7 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
         ssh_agent_socket: config.ssh_agent_socket.as_deref(),
         dns_filter_socket: None,
         cuda_socket: cuda_socket.as_deref(),
+        cuda_ring: cuda_ring.as_ref(),
         docker_socket: docker_socket.as_deref(),
         workload_log_socket: workload_log_socket.as_deref(),
         auto_ports: config.auto_ports.as_ref(),
