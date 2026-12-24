@@ -45,9 +45,16 @@ use std::time::{Duration, Instant};
 
 /// Max in-flight datagrams per direction before drops (UDP may drop).
 const CHANNEL_CAPACITY: usize = 256;
-/// Max concurrent (guest, destination) flows with live host sockets: one host
-/// socket each, the same budget as the TCP relay's table.
-const MAX_FLOWS: usize = 65_536;
+/// Max concurrent (guest, destination) flows with live host sockets. Each
+/// holds a host UDP port of its own, and a bound UDP port is lost to every
+/// other socket on the host (the TCP relay's connections share local ports
+/// between destinations). The guest picks both halves of the key, so the cap
+/// stays well under the host's ephemeral range.
+const MAX_FLOWS: usize = 4_096;
+/// The smallest default ephemeral port range among supported hosts: macOS and
+/// Windows use 49152-65535; Linux has 28,232 ports.
+const SMALLEST_EPHEMERAL_PORT_RANGE: usize = 16_384;
+const _: () = assert!(MAX_FLOWS <= SMALLEST_EPHEMERAL_PORT_RANGE / 4);
 /// Max destination-keyed smoltcp sockets in the poll loop. Each holds receive
 /// and send buffers; past [`FULL_BUFFER_DST_SOCKETS`] they are smaller.
 const MAX_DST_SOCKETS: usize = 8_192;
@@ -100,6 +107,15 @@ pub fn start_udp_relay(
     reply_wake: Arc<WakePipe>,
     shutdown: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> UdpRelayChannels {
+    start_udp_relay_with_flow_limit(reply_wake, shutdown, MAX_FLOWS)
+}
+
+/// [`start_udp_relay`] with the flow table capped at `max_flows`.
+fn start_udp_relay_with_flow_limit(
+    reply_wake: Arc<WakePipe>,
+    shutdown: Arc<dyn Fn() -> bool + Send + Sync>,
+    max_flows: usize,
+) -> UdpRelayChannels {
     let (to_relay_tx, to_relay_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let (from_relay_tx, from_relay_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let relay_thread_wake = WakePipe::new();
@@ -114,6 +130,7 @@ pub fn start_udp_relay(
                 thread_wake,
                 reply_wake,
                 shutdown,
+                max_flows,
             );
         });
 
@@ -138,6 +155,7 @@ fn run_udp_relay(
     wake: WakePipe,
     reply_wake: Arc<WakePipe>,
     shutdown: Arc<dyn Fn() -> bool + Send + Sync>,
+    max_flows: usize,
 ) {
     // Each flow's socket stays registered in the wake's poller under its own
     // key for the flow's whole life (re-armed after every event, deleted
@@ -167,11 +185,11 @@ fn run_udp_relay(
                 Ok(datagram) => {
                     let key = (datagram.guest, datagram.destination);
                     if !flows.contains_key(&key) {
-                        if flows.len() >= MAX_FLOWS {
+                        if flows.len() >= max_flows {
                             full.note(|dropped| {
                                 virtio_net_log!(
                                     "virtio-net: dropping UDP to new destinations: this machine already has {} UDP flows open, its limit; {} dropped since the last report",
-                                    MAX_FLOWS,
+                                    max_flows,
                                     dropped
                                 )
                             });
@@ -600,6 +618,53 @@ mod tests {
         assert_eq!(reply.guest, guest);
         assert_eq!(reply.destination, server_addr);
         assert_eq!(reply.payload, b"world");
+
+        stop.store(true, Ordering::Relaxed);
+        channels.relay_thread_wake.wake();
+    }
+
+    #[test]
+    fn relay_thread_opens_no_host_socket_past_the_flow_limit() {
+        const LIMIT: usize = 4;
+        let server = HostUdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let reply_wake = Arc::new(WakePipe::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let channels = start_udp_relay_with_flow_limit(
+            reply_wake,
+            Arc::new(move || stop_flag.load(Ordering::Relaxed)),
+            LIMIT,
+        );
+
+        // The guest picks its own source port, so every datagram here is a
+        // new flow to the same destination; an open flow keeps relaying.
+        let guest_ports = (40_000..40_000 + 3 * LIMIT as u16).chain([40_000]);
+        for port in guest_ports {
+            channels
+                .to_relay
+                .send(UdpDatagram {
+                    guest: SocketAddr::from(([100, 96, 0, 2], port)),
+                    destination: server_addr,
+                    payload: port.to_be_bytes().to_vec(),
+                })
+                .unwrap();
+        }
+        channels.relay_thread_wake.wake();
+
+        server
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let mut host_ports = std::collections::HashSet::new();
+        let mut relayed = Vec::new();
+        while let Ok((len, peer)) = server.recv_from(&mut buf) {
+            host_ports.insert(peer.port());
+            relayed.push(u16::from_be_bytes(buf[..len].try_into().unwrap()));
+        }
+        assert_eq!(host_ports.len(), LIMIT);
+        assert_eq!(relayed, [40_000, 40_001, 40_002, 40_003, 40_000]);
 
         stop.store(true, Ordering::Relaxed);
         channels.relay_thread_wake.wake();

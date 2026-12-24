@@ -43,9 +43,9 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -68,8 +68,18 @@ const TCP_SMALL_BUFFER_BYTES: usize = 16 * 1024;
 /// probe the guest this often: a guest that already forgot the socket answers
 /// with a reset, which frees the flow even if the remote never closes.
 const GUEST_CLOSED_KEEPALIVE: Duration = Duration::from_secs(60);
+/// How long the host side of a flow may outlive its guest side to hand the
+/// remote the guest bytes still queued for it (half a megabyte at most, so a
+/// remote that is reading has them long before). The relay table stopped
+/// counting the flow when the guest side went, so this is what bounds a remote
+/// that takes those bytes slowly or not at all: without it each such flow
+/// keeps its host socket and its queued payloads for as long as the remote
+/// stays connected.
+pub(crate) const GUEST_GONE_LINGER: Duration = Duration::from_secs(10);
 /// The shortest gap between two "relay table is full" warnings.
 const FULL_WARNING_INTERVAL: Duration = Duration::from_secs(10);
+/// Payloads a flow may queue each way between the poll loop and its relay.
+/// Their bytes are bounded separately, by the flow's [`QueueBudget`]s.
 const CHANNEL_CAPACITY: usize = 32;
 const RELAY_BUFFER_BYTES: usize = 16 * 1024;
 const CLOSE_RETRY_LIMIT: u16 = 64;
@@ -121,6 +131,10 @@ pub struct TcpRelayTable {
     used_published_ports: HashSet<u16>,
     next_published_port: u16,
     max_connections: usize,
+    /// Flows no longer in `connections` whose host socket is still open: they
+    /// count toward `max_connections`, or a guest could open and reset flows
+    /// to hold any number of host sockets.
+    outlived: Arc<AtomicIsize>,
     /// Outbound allow-list applied before opening a host connection for a
     /// guest-initiated flow. Inbound published-port connections bypass it.
     egress: EgressPolicy,
@@ -272,7 +286,7 @@ impl Drop for TrackedConnection {
         // The guest side is gone for good (closed or reset): let the relay
         // close the host socket now rather than wait on a remote that may
         // never close its side.
-        self.exit_state.guest_gone.store(true, Ordering::Release);
+        self.exit_state.mark_guest_gone();
         self.relay_waker.wake();
     }
 }
@@ -382,13 +396,66 @@ pub struct RelayExitState {
     /// Set by the relay when the host->guest channel was full, so the poll
     /// loop wakes it once it has drained that channel.
     host_blocked: Arc<AtomicBool>,
-    /// Set when the poll loop dropped the guest side of the flow (the guest
-    /// closed or reset it): the host side then has no one left to talk to.
-    guest_gone: Arc<AtomicBool>,
+    /// Set, to the time it happened, when the poll loop dropped the guest side
+    /// of the flow (the guest closed or reset it): the host side then has no
+    /// one left to talk to.
+    guest_gone: Arc<OnceLock<Instant>>,
+    /// Which sides of the flow are over, as [`GUEST_OVER`] and [`HOST_OVER`].
+    over: Arc<AtomicU8>,
+    /// The table's count of flows whose host side outlived their guest side.
+    outlived: Arc<AtomicIsize>,
     /// Where to report this flow to the poll loop, and whether it is already
     /// queued there.
     poll: Option<(Arc<PollQueue>, u64)>,
     queued: Arc<AtomicBool>,
+    /// Host bytes the relay read for the guest that the poll loop has not
+    /// taken off their channel yet.
+    to_guest: QueueBudget,
+    /// Guest bytes the poll loop read for the host that the relay has not
+    /// taken off their channel yet.
+    to_host: QueueBudget,
+}
+
+/// Bytes a flow has queued one way between the poll loop and its relay, and
+/// the most it may have there: what the guest-facing buffer on that side
+/// holds. The channel counts payloads, each as large as one read, so on its
+/// own it let a flow whose reader had stopped hold 32 reads, 2 MiB toward a
+/// guest, however small the flow's buffers. Beyond the budget the bytes stay
+/// where they already are bounded: in the host socket, or in the guest-facing
+/// socket, whose window then closes.
+#[derive(Clone, Debug)]
+struct QueueBudget {
+    queued: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl QueueBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            queued: Arc::new(AtomicUsize::new(0)),
+            limit,
+        }
+    }
+
+    /// Bytes the sending side may still queue.
+    fn room(&self) -> usize {
+        self.limit
+            .saturating_sub(self.queued.load(Ordering::SeqCst))
+    }
+
+    /// The sending side queued `bytes`.
+    fn add(&self, bytes: usize) {
+        self.queued.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// The receiving side took a payload of `bytes` off the channel.
+    fn release(&self, bytes: usize) {
+        let _ = self
+            .queued
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
+                Some(queued.saturating_sub(bytes))
+            });
+    }
 }
 
 /// Flows whose host relay made progress the poll loop should act on: data
@@ -430,18 +497,49 @@ impl RelayExitState {
         Self {
             inner: Arc::new(AtomicU8::new(RelayExitMode::Running as u8)),
             host_blocked: Arc::new(AtomicBool::new(false)),
-            guest_gone: Arc::new(AtomicBool::new(false)),
+            guest_gone: Arc::new(OnceLock::new()),
+            over: Arc::default(),
+            outlived: Arc::default(),
             poll: None,
             queued: Arc::new(AtomicBool::new(false)),
+            to_guest: QueueBudget::new(usize::MAX),
+            to_host: QueueBudget::new(usize::MAX),
         }
     }
 
-    /// State for flow `id`, which reports its progress through `queue`.
-    fn for_flow(queue: &Arc<PollQueue>, id: u64) -> Self {
+    /// State for flow `id`, which reports its progress through `queue`, queues
+    /// no more each way than its guest-facing buffers hold (`rx_bytes` toward
+    /// the host, `tx_bytes` toward the guest) and is counted in `outlived`
+    /// while its host side is open without a guest side.
+    fn for_flow(
+        queue: &Arc<PollQueue>,
+        id: u64,
+        rx_bytes: usize,
+        tx_bytes: usize,
+        outlived: &Arc<AtomicIsize>,
+    ) -> Self {
         Self {
             poll: Some((queue.clone(), id)),
+            to_guest: QueueBudget::new(tx_bytes),
+            to_host: QueueBudget::new(rx_bytes),
+            outlived: outlived.clone(),
             ..Self::new()
         }
+    }
+
+    /// Bytes the relay may read from the host for the guest now. When there
+    /// is no room for any, the poll loop is asked for a wake once it has
+    /// taken a payload.
+    fn host_data_room(&self) -> usize {
+        let room = self.to_guest.room();
+        if room > 0 {
+            return room;
+        }
+        // Look again after asking: room made between the look and the flag
+        // would otherwise never be noticed. Sequentially consistent here and in
+        // `QueueBudget`, so that one side always sees what the other wrote.
+        self.host_blocked.store(true, Ordering::SeqCst);
+        self.to_guest.room()
     }
 
     /// Tell the poll loop this flow has news for it, and wake it.
@@ -465,10 +563,29 @@ impl RelayExitState {
         }
     }
 
-    /// What dropping the poll loop's entry for the flow does.
-    #[cfg(test)]
+    /// The poll loop dropped its entry for the flow: the guest closed or reset
+    /// it, and nothing the host side does can reach it any more.
     pub(crate) fn mark_guest_gone(&self) {
-        self.guest_gone.store(true, Ordering::Release);
+        let _ = self.guest_gone.set(Instant::now());
+    }
+
+    /// As [`Self::mark_guest_gone`], but `ago` in the past.
+    #[cfg(test)]
+    pub(crate) fn mark_guest_gone_ago(&self, ago: Duration) {
+        let _ = self.guest_gone.set(Instant::now() - ago);
+    }
+
+    /// The poll loop dropped the guest side of the flow.
+    pub(crate) fn guest_gone(&self) -> bool {
+        self.guest_gone.get().is_some()
+    }
+
+    /// The guest side went [`GUEST_GONE_LINGER`] ago: whatever the host side
+    /// has not finished by now is given up.
+    pub(crate) fn guest_gone_lingered(&self) -> bool {
+        self.guest_gone
+            .get()
+            .is_some_and(|gone| gone.elapsed() >= GUEST_GONE_LINGER)
     }
 
     /// Set by the relay while the host->guest channel is full.
@@ -479,8 +596,27 @@ impl RelayExitState {
 
     pub(crate) fn store(&self, mode: RelayExitMode) {
         self.inner.store(mode as u8, Ordering::Relaxed);
+        if matches!(mode, RelayExitMode::Graceful | RelayExitMode::Abort)
+            && self.over.fetch_or(HOST_OVER, Ordering::AcqRel) == GUEST_OVER
+        {
+            self.outlived.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The table no longer holds the flow, whose relay was started: keep the
+    /// flow counted until that has ended too. The two may happen at once, so
+    /// the count can pass below zero on its way to the right value.
+    fn count_until_host_ends(&self) {
+        if self.over.fetch_or(GUEST_OVER, Ordering::AcqRel) == 0 {
+            self.outlived.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
+
+/// The poll loop dropped the flow.
+const GUEST_OVER: u8 = 1;
+/// The relay ended and with it the flow's host socket.
+const HOST_OVER: u8 = 2;
 
 impl TcpRelayTable {
     /// Create a new relay table.
@@ -500,6 +636,7 @@ impl TcpRelayTable {
             used_published_ports: HashSet::new(),
             next_published_port: PUBLISHED_PORT_START,
             max_connections: max_connections.unwrap_or(MAX_CONNECTIONS),
+            outlived: Arc::default(),
             egress,
             gateway_ips,
             host_service,
@@ -663,7 +800,8 @@ impl TcpRelayTable {
 
     /// Number of guest TCP flows currently occupying relay table entries.
     pub(crate) fn active_connections(&self) -> usize {
-        self.connections.len()
+        let outlived = self.outlived.load(Ordering::Relaxed).max(0);
+        self.connections.len() + outlived as usize
     }
 
     /// Maximum number of simultaneous guest TCP flows accepted by this table.
@@ -939,6 +1077,9 @@ impl TcpRelayTable {
         let Some(connection) = self.connections.remove(&id) else {
             return;
         };
+        if connection.relay_spawned {
+            connection.exit_state.count_until_host_ends();
+        }
         self.by_tuple.remove(&connection.key);
         self.touched.remove(&id);
         if let Some(port) = connection.reserved_published_port {
@@ -979,7 +1120,7 @@ impl TcpRelayTable {
     /// host relay thread --from_proxy channel--> smoltcp socket
     /// ```
     pub fn create_tcp_socket(&mut self, source: SocketAddr, destination: SocketAddr) -> bool {
-        if self.connections.len() >= self.max_connections {
+        if self.active_connections() >= self.max_connections {
             self.refuse_full("outbound");
             return false;
         }
@@ -1048,7 +1189,8 @@ impl TcpRelayTable {
         let (to_proxy_tx, to_proxy_rx, proxy_wake) = proxy_channel(waker);
         let relay_waker = proxy_wake.clone();
         let (from_proxy_tx, from_proxy_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
-        let exit_state = RelayExitState::for_flow(&self.poll_queue, id);
+        let exit_state =
+            RelayExitState::for_flow(&self.poll_queue, id, rx_bytes, tx_bytes, &self.outlived);
 
         let key = (source, destination);
         self.by_tuple.insert(key, id);
@@ -1109,7 +1251,7 @@ impl TcpRelayTable {
         destination: SocketAddr,
         host_stream: TcpStream,
     ) -> bool {
-        if self.connections.len() >= self.max_connections {
+        if self.active_connections() >= self.max_connections {
             self.refuse_full("published-port");
             return false;
         }
@@ -1157,7 +1299,8 @@ impl TcpRelayTable {
         let (to_proxy_tx, to_proxy_rx, proxy_wake) = proxy_channel(waker);
         let relay_waker = proxy_wake.clone();
         let (from_proxy_tx, from_proxy_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
-        let exit_state = RelayExitState::for_flow(&self.poll_queue, id);
+        let exit_state =
+            RelayExitState::for_flow(&self.poll_queue, id, rx_bytes, tx_bytes, &self.outlived);
 
         // The guest answers from its own endpoint to the gateway's.
         let key = (destination, source);
@@ -1198,6 +1341,12 @@ impl TcpRelayTable {
     }
 
     fn allocate_published_port(&mut self) -> Option<u16> {
+        // With the whole range taken there is nothing to find; a refusal must
+        // not cost the poll loop a walk over every port.
+        if self.used_published_ports.len() > usize::from(PUBLISHED_PORT_END - PUBLISHED_PORT_START)
+        {
+            return None;
+        }
         let start = self.next_published_port;
 
         loop {
@@ -1275,8 +1424,15 @@ fn relay_socket_data(
 
     flush_guest_data(connection);
     while connection.buffered_guest_data.is_none() && socket.can_recv() {
-        match socket.recv_slice(read_buffer) {
+        // What the relay has no room for stays in the socket, whose window
+        // closes on the guest; the relay reports each payload it takes.
+        let room = connection.exit_state.to_host.room().min(read_buffer.len());
+        if room == 0 {
+            break;
+        }
+        match socket.recv_slice(&mut read_buffer[..room]) {
             Ok(bytes_read) if bytes_read > 0 => {
+                connection.exit_state.to_host.add(bytes_read);
                 let payload = read_buffer[..bytes_read].to_vec();
                 if !send_guest_payload(connection, payload) {
                     break;
@@ -1339,10 +1495,28 @@ fn take_if_established(connection: &mut TrackedConnection) -> Option<NewTcpConne
 /// holding the flow for smoltcp's 10 s only ties up a table slot and its
 /// buffers. A late retransmitted FIN finds no socket and draws a reset, which
 /// the guest takes as closed.
+///
+/// In `TIME-WAIT` both ends have closed, but the relay may still have to take
+/// the guest's last bytes: the flow stays for them, at most until that state
+/// times out.
 fn flow_finished(connection: &TrackedConnection) -> bool {
     let socket = connection.set.get::<tcp::Socket>(connection.handle);
-    socket.state() == tcp::State::TimeWait
+    let guest_bytes_left = connection.relay_spawned
+        && connection.to_proxy.is_some()
+        && (socket.can_recv() || connection.buffered_guest_data.is_some())
+        && matches!(
+            connection.exit_state.load(),
+            RelayExitMode::Running | RelayExitMode::HalfClosed
+        );
+    (socket.state() == tcp::State::TimeWait && !guest_bytes_left)
         || (socket.state() == tcp::State::Closed && socket.remote_endpoint().is_none())
+}
+
+/// Have the host socket reset its connection when it closes, for a flow given
+/// up with guest bytes unsent: a clean end would pass the part that was sent
+/// for the whole.
+pub(crate) fn reset_on_close(stream: &TcpStream) {
+    let _ = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO));
 }
 
 /// Record that a published connection to `guest_port` was refused by the
@@ -1440,18 +1614,81 @@ fn run_tcp_relay(connection: NewTcpConnection, relay_wake: Arc<WakePipe>) {
 /// the host before anything else.
 pub(crate) type PendingGuestData = Option<(Vec<u8>, usize)>;
 
+/// The host side of a flow once [`open_relay_target`] is done with it.
+pub(crate) enum OpenedTarget {
+    /// Connected and ready to carry guest bytes.
+    Stream(TcpStream),
+    /// The decider allowed the flow; its origin is still to be dialed. The
+    /// guest chose that address and so how long it stays silent, which is why
+    /// the dial is left to the caller: the reactor makes it without holding a
+    /// thread and drops it when the guest leaves.
+    Dial(SocketAddr),
+}
+
+impl OpenedTarget {
+    /// The connected stream, dialing the origin here if that is still to do.
+    fn connect(self) -> io::Result<TcpStream> {
+        match self {
+            OpenedTarget::Stream(stream) => Ok(stream),
+            OpenedTarget::Dial(address) => {
+                TcpStream::connect_timeout(&address, INTERCEPT_VERDICT_TIMEOUT)
+            }
+        }
+    }
+}
+
+/// Wait for an interceptor or decider to answer on `stream` (or hang up), for
+/// at most `timeout`, and give up as soon as the guest side of the flow is
+/// gone. The answer can take as long as the destination the guest picked
+/// stays silent, and a guest that reset its flow meanwhile must not keep the
+/// waiting thread: it can open and reset flows far faster than they time out.
+fn await_answer(
+    stream: &TcpStream,
+    timeout: Duration,
+    exit_state: &RelayExitState,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if exit_state.guest_gone() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the guest closed the flow before its host side opened",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the interceptor or decider did not answer in time",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining.min(RELAY_WAIT_BACKSTOP)))?;
+        match stream.peek(&mut [0u8; 1]) {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Open the host side of a flow, blocking until it is usable: dial the
 /// destination, an interceptor, or a decider and then the route it chose.
-/// Returns the connected stream and any guest bytes already read that must
-/// reach it first. Guest bytes read here are shown to `opening` before they
-/// go anywhere.
+/// Returns the host side and any guest bytes already read that must reach it
+/// first. Guest bytes read here are shown to `opening` before they go
+/// anywhere.
 pub(crate) fn open_relay_target(
     relay_target: RelayTarget,
     from_smoltcp: &Receiver<Vec<u8>>,
     opening: &mut Option<OpeningWatch>,
     relay_wake: &WakePipe,
     exit_state: &RelayExitState,
-) -> io::Result<(TcpStream, PendingGuestData)> {
+) -> io::Result<(OpenedTarget, PendingGuestData)> {
     let mut pending_guest_data: Option<(Vec<u8>, usize)> = None;
     let stream = match relay_target {
         RelayTarget::Connect(destination) => TcpStream::connect(destination)?,
@@ -1475,7 +1712,7 @@ pub(crate) fn open_relay_target(
             endpoint.write_preamble(&mut stream, destination)?;
             // The interceptor dials the destination before answering; a
             // failure aborts the flow as a failed direct connect would.
-            stream.set_read_timeout(Some(INTERCEPT_VERDICT_TIMEOUT))?;
+            await_answer(&stream, INTERCEPT_VERDICT_TIMEOUT, exit_state)?;
             smolvm_protocol::intercept::read_verdict(&mut stream)?;
             stream.set_read_timeout(None)?;
             stream
@@ -1493,7 +1730,8 @@ pub(crate) fn open_relay_target(
             // inspect them before choosing a route. Server-speaks-first flows
             // continue after this bounded hold with an empty initial payload.
             let first = collect_initial_bytes(from_smoltcp, FIRST_PAYLOAD_HOLD);
-            if first.is_some() {
+            if let Some(first) = &first {
+                exit_state.to_host.release(first.len());
                 exit_state.notify(relay_wake);
             }
             // A decider that redirects the flow forwards these bytes itself,
@@ -1518,7 +1756,7 @@ pub(crate) fn open_relay_target(
                         .map_or_else(Vec::new, |bytes| bytes[..first_len].to_vec()),
                 }
                 .write_to(&mut broker, &binding.endpoint.token)?;
-                broker.set_read_timeout(Some(INTERCEPT_VERDICT_TIMEOUT))?;
+                await_answer(&broker, INTERCEPT_VERDICT_TIMEOUT, exit_state)?;
                 let decision = Decision::read_from(&mut broker)?;
                 broker.set_read_timeout(None)?;
                 broker.set_write_timeout(None)?;
@@ -1527,8 +1765,16 @@ pub(crate) fn open_relay_target(
             let (broker, decision) = match broker_result {
                 Ok(result) => result,
                 Err(error) => {
-                    let _ =
-                        audit.record_decision("tcp", "deny", &destination, "broker_unavailable");
+                    // A guest that left while the decider was thinking was
+                    // not denied anything.
+                    if !exit_state.guest_gone() {
+                        let _ = audit.record_decision(
+                            "tcp",
+                            "deny",
+                            &destination,
+                            "broker_unavailable",
+                        );
+                    }
                     return Err(error);
                 }
             };
@@ -1574,12 +1820,12 @@ pub(crate) fn open_relay_target(
                         pending_guest_data = Some((first, 0));
                     }
                     drop(broker);
-                    TcpStream::connect_timeout(&direct_address, INTERCEPT_VERDICT_TIMEOUT)?
+                    return Ok((OpenedTarget::Dial(direct_address), pending_guest_data));
                 }
             }
         }
     };
-    Ok((stream, pending_guest_data))
+    Ok((OpenedTarget::Stream(stream), pending_guest_data))
 }
 
 fn tcp_relay_loop(
@@ -1598,13 +1844,14 @@ fn tcp_relay_loop(
     } = connection;
     let mediated = relay_target.is_mediated();
     let mut opening = watch_opening.map(|egress| OpeningWatch::new(egress, destination));
-    let (stream, pending_guest_data) = open_relay_target(
+    let (opened, pending_guest_data) = open_relay_target(
         relay_target,
         &from_smoltcp,
         &mut opening,
         &relay_wake,
         exit_state,
     )?;
+    let stream = opened.connect()?;
     prepare_host_stream(&stream)?;
     let pump = RelayPump::new(
         stream,
@@ -1914,11 +2161,15 @@ impl RelayPump {
                 match self.to_smoltcp.try_send(data) {
                     Ok(()) => {
                         exit_state.host_blocked.store(false, Ordering::Release);
+                        exit_state.notify(relay_wake);
                     }
+                    // Nothing new for the poll loop, which was told of every
+                    // payload in the channel. Telling it again would have the
+                    // two wake each other for as long as the guest reads
+                    // nothing.
                     Err(TrySendError::Full(data)) => self.pending_host_data = Some(data),
                     Err(TrySendError::Disconnected(_)) => return false,
                 }
-                exit_state.notify(relay_wake);
                 true
             }
             Err(TrySendError::Disconnected(_)) => false,
@@ -1947,6 +2198,7 @@ impl RelayPump {
             if self.pending_guest_data.is_none() && !self.guest_channel_closed {
                 match self.from_smoltcp.try_recv() {
                     Ok(payload) => {
+                        exit_state.to_host.release(payload.len());
                         OpeningWatch::show(&mut self.opening, &payload)?;
                         self.pending_guest_data = Some((payload, 0));
                         // Consuming from the bounded guest->host channel may free
@@ -1995,8 +2247,19 @@ impl RelayPump {
             // for good (closed or reset): whatever the remote still sends has
             // no one to reach, so end the flow instead of waiting on a remote
             // that may never close its side.
-            if self.guest_write_closed && exit_state.guest_gone.load(Ordering::Acquire) {
+            if self.guest_write_closed && exit_state.guest_gone() {
                 return Ok(PumpOutcome::Finished(RelayExitMode::Graceful));
+            }
+            // The guest side is gone and its last bytes are still queued: the
+            // remote gets a bounded time to take them, or a remote that stops
+            // reading would hold the flow, which the relay table no longer
+            // counts, for as long as it cared to.
+            if exit_state.guest_gone_lingered() {
+                reset_on_close(&self.stream);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "remote did not take the guest's last bytes after the guest closed",
+                ));
             }
             // Both directions are done: the host stopped sending and the guest
             // stopped sending and was fully flushed. The poll loop tears the
@@ -2021,8 +2284,15 @@ impl RelayPump {
                     did_work = true;
                 }
             }
-            if !self.host_read_closed && self.pending_host_data.is_none() {
-                match (&self.stream).read(read_buffer) {
+            // What the poll loop has no room for stays in the host socket,
+            // whose buffer the kernel bounds.
+            let room = if self.host_read_closed || self.pending_host_data.is_some() {
+                0
+            } else {
+                exit_state.host_data_room().min(read_buffer.len())
+            };
+            if room > 0 {
+                match (&self.stream).read(&mut read_buffer[..room]) {
                     Ok(0) => {
                         self.host_read_closed = true;
                         exit_state.store(RelayExitMode::HalfClosed);
@@ -2030,6 +2300,7 @@ impl RelayPump {
                         did_work = true;
                     }
                     Ok(read) => {
+                        exit_state.to_guest.add(read);
                         if self
                             .opening
                             .as_mut()
@@ -2058,7 +2329,7 @@ impl RelayPump {
                 // room; write interest while a guest payload waits on a full
                 // host send buffer.
                 return Ok(PumpOutcome::Idle {
-                    read: !self.host_read_closed && self.pending_host_data.is_none(),
+                    read: room > 0,
                     write: self.pending_guest_data.is_some(),
                 });
             }
@@ -2126,7 +2397,7 @@ fn flush_proxy_data(socket: &mut tcp::Socket<'_>, connection: &mut TrackedConnec
     if connection
         .exit_state
         .host_blocked
-        .swap(false, Ordering::AcqRel)
+        .swap(false, Ordering::SeqCst)
     {
         connection.relay_waker.wake();
     }
@@ -2155,6 +2426,7 @@ fn flush_proxy_payloads(socket: &mut tcp::Socket<'_>, connection: &mut TrackedCo
     while connection.buffered_proxy_data.is_none() {
         match connection.from_proxy.try_recv() {
             Ok(payload) => {
+                connection.exit_state.to_guest.release(payload.len());
                 if socket.can_send() {
                     match socket.send_slice(&payload) {
                         Ok(written) if written < payload.len() => {
@@ -2247,6 +2519,29 @@ mod initial_bytes_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reset_flow_counts_until_its_host_side_ends() {
+        let count = Arc::new(AtomicIsize::new(0));
+        let queue = Arc::new(PollQueue::default());
+
+        // The guest side ends first: counted until the relay reports its end,
+        // which a half-close is not, and released once however often it does.
+        let state = RelayExitState::for_flow(&queue, 1, 1024, 1024, &count);
+        state.count_until_host_ends();
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        state.store(RelayExitMode::HalfClosed);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        state.store(RelayExitMode::Abort);
+        state.store(RelayExitMode::Graceful);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+
+        // The host side ended first: nothing is left to count.
+        let state = RelayExitState::for_flow(&queue, 2, 1024, 1024, &count);
+        state.store(RelayExitMode::Graceful);
+        state.count_until_host_ends();
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn a_static_allow_under_mediation_is_not_capped_but_a_flow_the_decider_decides_is() {
@@ -3242,6 +3537,46 @@ mod tests {
 
         assert_eq!(relay_exit, RelayExitMode::Graceful);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn tcp_relay_loop_gives_up_on_a_remote_that_never_takes_a_gone_guests_bytes() {
+        use std::net::TcpListener;
+
+        // A remote that accepts and then never reads.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = listener.local_addr().unwrap();
+
+        let (from_smoltcp_tx, from_smoltcp_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let (to_smoltcp_tx, _to_smoltcp_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let wake_pipe = Arc::new(WakePipe::new());
+        let exit_state = RelayExitState::new();
+
+        // More than the kernel's socket buffers take, then the guest side goes
+        // (a reset, say) and the poll loop drops its entry for the flow.
+        for _ in 0..CHANNEL_CAPACITY {
+            from_smoltcp_tx.send(vec![0u8; 1024 * 1024]).unwrap();
+        }
+        drop(from_smoltcp_tx);
+        exit_state.mark_guest_gone_ago(GUEST_GONE_LINGER);
+
+        let error = tcp_relay_loop(
+            NewTcpConnection {
+                destination: server_addr,
+                relay_target: RelayTarget::Connect(server_addr),
+                from_smoltcp: from_smoltcp_rx,
+                to_smoltcp: to_smoltcp_tx,
+                exit_state: exit_state.clone(),
+                proxy_wake: RelayWaker::standalone(),
+                watch_opening: None,
+            },
+            wake_pipe,
+            &exit_state,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(listener);
     }
 
     #[test]
@@ -4287,5 +4622,283 @@ mod tests {
         );
         assert!(table.unaccepted_guest_ports.contains(&8888));
         assert!(table.used_published_ports.is_empty());
+    }
+
+    /// One guest flow through a relay table on a reactor. The guest stand-in
+    /// dialed 192.0.2.10:443; the test says which host server its relay dials.
+    struct RelayedFlow {
+        link: TestLink,
+        interface: Interface,
+        guest: SocketSet<'static>,
+        client: SocketHandle,
+        table: TcpRelayTable,
+        relay_wake: Arc<WakePipe>,
+        id: u64,
+        opened: Instant,
+    }
+
+    impl RelayedFlow {
+        /// The guest's SYN is admitted after `earlier` flows took table
+        /// slots, so past [`FULL_BUFFER_CONNECTIONS`] of them it gets the
+        /// small buffers.
+        fn open(earlier: usize) -> Self {
+            use smoltcp::wire::IpAddress;
+            let mut link = TestLink {
+                queue: Default::default(),
+            };
+            let mut interface = test_interface(&mut link);
+            let relay_wake = Arc::new(WakePipe::new());
+            let reactor = RelayReactor::start(relay_wake.clone(), Arc::new(|| false)).unwrap();
+            let mut table = TcpRelayTable::new(None, EgressPolicy::unrestricted(), vec![], None)
+                .with_reactor(reactor);
+            let gateway = IpAddr::V4(Ipv4Addr::new(100, 96, 0, 1));
+            let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 443);
+            for port in 0..earlier as u16 {
+                assert!(
+                    table.create_tcp_socket(SocketAddr::new(gateway, 10_000 + port), destination)
+                );
+            }
+            let source = SocketAddr::new(gateway, 40_000);
+            assert!(table.create_tcp_socket(source, destination));
+            let id = table.flow_for(source, destination).unwrap();
+            let mut guest = SocketSet::new(vec![]);
+            let client = guest.add(tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+            ));
+            guest
+                .get_mut::<tcp::Socket>(client)
+                .connect(
+                    interface.context(),
+                    (IpAddress::v4(192, 0, 2, 10), 443),
+                    40_000,
+                )
+                .unwrap();
+            Self {
+                link,
+                interface,
+                guest,
+                client,
+                table,
+                relay_wake,
+                id,
+                opened: Instant::now(),
+            }
+        }
+
+        fn client(&mut self) -> &mut tcp::Socket<'static> {
+            self.guest.get_mut(self.client)
+        }
+
+        fn tracked(&self) -> &TrackedConnection {
+            &self.table.connections[&self.id]
+        }
+
+        /// The flow's guest-facing socket in the table.
+        fn socket(&self) -> &tcp::Socket<'static> {
+            self.tracked().set.get(self.tracked().handle)
+        }
+
+        /// One pass of the poll loop. Returns the flow once the guest has
+        /// finished opening it, for the test to start its relay or not.
+        fn poll(&mut self) -> Option<NewTcpConnection> {
+            let now_ms = self.opened.elapsed().as_millis() as i64;
+            let established = poll_round(
+                &mut self.table,
+                &mut self.interface,
+                &mut self.link,
+                &mut self.guest,
+                now_ms,
+            );
+            thread::sleep(Duration::from_millis(1));
+            established.into_iter().next()
+        }
+
+        /// Poll until `done`, relaying the flow to `server` once it is open.
+        fn relay_until(&mut self, server: SocketAddr, mut done: impl FnMut(&mut Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(self) {
+                assert!(Instant::now() < deadline, "the flow stalled");
+                if let Some(mut connection) = self.poll() {
+                    connection.relay_target = RelayTarget::Connect(server);
+                    self.table
+                        .start_relay(connection, self.relay_wake.clone())
+                        .unwrap();
+                }
+            }
+        }
+
+        /// Poll for `time` more, for a relay to queue whatever it will.
+        fn settle(&mut self, time: Duration) {
+            let until = Instant::now() + time;
+            while Instant::now() < until {
+                assert!(self.poll().is_none());
+            }
+        }
+    }
+
+    /// A host server that sends `total` bytes on its one connection as fast
+    /// as they are taken, then closes.
+    fn sending_server(total: usize) -> SocketAddr {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(&vec![7u8; total]);
+        });
+        address
+    }
+
+    #[test]
+    fn a_guest_that_stops_reading_queues_no_more_host_bytes_than_its_send_buffer() {
+        for earlier in [0, FULL_BUFFER_CONNECTIONS] {
+            let server = sending_server(8 * 1024 * 1024);
+            let mut flow = RelayedFlow::open(earlier);
+            // The guest reads nothing: its window closes, the flow's send
+            // buffer fills, and the poll loop is left holding a payload.
+            flow.relay_until(server, |flow| flow.tracked().buffered_proxy_data.is_some());
+            flow.settle(Duration::from_millis(300));
+            let send_buffer = flow.socket().send_capacity();
+            let queued: usize = flow
+                .tracked()
+                .from_proxy
+                .try_iter()
+                .map(|payload| payload.len())
+                .sum();
+            assert!(
+                queued <= send_buffer,
+                "{queued} host bytes queued toward a guest whose send buffer is {send_buffer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guest_that_reads_again_gets_every_host_byte() {
+        let total = 2 * 1024 * 1024;
+        let server = sending_server(total);
+        let mut flow = RelayedFlow::open(FULL_BUFFER_CONNECTIONS);
+        flow.relay_until(server, |flow| flow.tracked().buffered_proxy_data.is_some());
+        flow.settle(Duration::from_millis(100));
+        let mut received = 0;
+        let mut buffer = [0u8; 16 * 1024];
+        flow.relay_until(server, |flow| {
+            while let Ok(read @ 1..) = flow.client().recv_slice(&mut buffer) {
+                received += read;
+            }
+            received == total
+        });
+    }
+
+    #[test]
+    fn a_host_that_stops_reading_queues_no_more_guest_bytes_than_the_receive_buffer() {
+        for earlier in [0, FULL_BUFFER_CONNECTIONS] {
+            let mut flow = RelayedFlow::open(earlier);
+            // The relay is never started, as if its host socket took nothing:
+            // the guest sends until the flow's receive window closes on it.
+            let mut relay = None;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut last_sent = Instant::now();
+            while relay.is_none() || last_sent.elapsed() < Duration::from_millis(300) {
+                assert!(Instant::now() < deadline, "the guest never opened the flow");
+                if flow.client().can_send() {
+                    flow.client().send_slice(&[7u8; 16 * 1024]).unwrap();
+                    last_sent = Instant::now();
+                }
+                relay = flow.poll().or(relay);
+            }
+            let receive_buffer = flow.socket().recv_capacity();
+            let queued: usize = relay
+                .unwrap()
+                .from_smoltcp
+                .try_iter()
+                .map(|payload| payload.len())
+                .sum();
+            assert!(
+                queued <= receive_buffer,
+                "{queued} guest bytes queued toward a host behind a {receive_buffer}-byte receive buffer"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_that_reads_again_gets_every_guest_byte() {
+        let total = 2 * 1024 * 1024;
+        let (received_tx, received_rx) = mpsc::channel();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // A small receive buffer, so the relay's writes soon find the host
+        // socket full while the server is not reading.
+        socket2::SockRef::from(&listener)
+            .set_recv_buffer_size(64 * 1024)
+            .unwrap();
+        let server = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(300));
+            let mut received = Vec::new();
+            let _ = stream.read_to_end(&mut received);
+            let _ = received_tx.send(received.len());
+        });
+        let mut flow = RelayedFlow::open(FULL_BUFFER_CONNECTIONS);
+        let mut sent = 0;
+        let mut received = None;
+        flow.relay_until(server, |flow| {
+            if sent < total && flow.client().can_send() {
+                let chunk = [7u8; 16 * 1024];
+                sent += flow
+                    .client()
+                    .send_slice(&chunk[..chunk.len().min(total - sent)])
+                    .unwrap();
+                if sent == total {
+                    flow.client().close();
+                }
+            }
+            received = received_rx.try_recv().ok();
+            received.is_some()
+        });
+        assert_eq!(received, Some(total));
+    }
+
+    #[test]
+    fn a_host_that_finished_sending_and_reads_slowly_gets_every_guest_byte() {
+        // More than the host's socket buffers take in.
+        let total = 8 * 1024 * 1024;
+        let (received_tx, received_rx) = mpsc::channel();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket2::SockRef::from(&listener)
+            .set_recv_buffer_size(16 * 1024)
+            .unwrap();
+        let server = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Closing first leaves the guest-facing socket in TIME-WAIT as soon
+            // as the guest closes, with its last bytes still on their way here.
+            stream.shutdown(Shutdown::Write).unwrap();
+            thread::sleep(Duration::from_millis(500));
+            let mut received = 0;
+            let mut buffer = [0u8; 16 * 1024];
+            while let Ok(read @ 1..) = stream.read(&mut buffer) {
+                received += read;
+                thread::sleep(Duration::from_millis(1));
+            }
+            let _ = received_tx.send(received);
+        });
+        let mut flow = RelayedFlow::open(0);
+        let mut sent = 0;
+        let mut received = None;
+        flow.relay_until(server, |flow| {
+            if sent < total && flow.client().can_send() {
+                let chunk = [7u8; 16 * 1024];
+                sent += flow
+                    .client()
+                    .send_slice(&chunk[..chunk.len().min(total - sent)])
+                    .unwrap();
+                if sent == total {
+                    flow.client().close();
+                }
+            }
+            received = received_rx.try_recv().ok();
+            received.is_some()
+        });
+        assert_eq!(received, Some(total));
     }
 }

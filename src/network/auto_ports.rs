@@ -22,6 +22,9 @@
 //! - Declared ports win. A guest port already published with `-p`, or whose
 //!   host port a `-p` mapping uses, is left to that mapping; excluded ports
 //!   (`--auto-ports-exclude`) are never published.
+//! - At most [`MAX_AUTO_PORTS`] at once. The guest decides what it reports,
+//!   and every host listener takes its port from the host's outgoing
+//!   connections; past the limit a port waits until a published one closes.
 //!
 //! What is published is written to [`AUTO_PORTS_FILE`] beside the socket, so
 //! `machine status` and `machine ls --json` can show it while the machine runs.
@@ -44,6 +47,15 @@ pub const AUTO_PORTS_FILE: &str = "auto-ports.json";
 
 /// The lowest port published automatically; see the module docs.
 pub const MIN_AUTO_PORT: u16 = 1024;
+
+/// The most ports published automatically at once. A listener keeps its port
+/// out of the kernel's choice for outgoing connections and `bind(0)`, on
+/// every address and not only the loopback it is bound to, and the guest
+/// decides how many it reports: a report naming the ephemeral range would
+/// leave the host unable to connect out. Well above what dev servers, Compose
+/// and Testcontainers open, and a fraction of the smallest ephemeral range
+/// (16 384 ports on macOS, 28 232 on Linux); `-p` publishes more.
+pub const MAX_AUTO_PORTS: usize = 1024;
 
 /// How a skip reason for a host port that could not be bound starts.
 const UNAVAILABLE: &str = "host port unavailable";
@@ -97,6 +109,9 @@ pub struct AutoPortsState {
     pub published: Vec<u16>,
     /// Reported ports left unpublished, and why.
     pub skipped: Vec<SkippedPort>,
+    /// Reported ports left unpublished because [`MAX_AUTO_PORTS`] are
+    /// published already. A count and not a list: the guest sets how many.
+    pub over_limit: usize,
 }
 
 /// A listening guest port auto ports did not publish.
@@ -140,6 +155,7 @@ pub struct AutoPublisher<P> {
     declared: Box<dyn Fn() -> Vec<(u16, u16)> + Send>,
     published: BTreeSet<u16>,
     skipped: BTreeMap<u16, String>,
+    over_limit: usize,
 }
 
 impl<P: PublishPorts> AutoPublisher<P> {
@@ -156,6 +172,7 @@ impl<P: PublishPorts> AutoPublisher<P> {
             declared: Box::new(declared),
             published: BTreeSet::new(),
             skipped: BTreeMap::new(),
+            over_limit: 0,
         }
     }
 
@@ -202,9 +219,15 @@ impl<P: PublishPorts> AutoPublisher<P> {
         }
 
         // Then add each new port on its own, so one taken host port does not
-        // keep the others from being published.
+        // keep the others from being published. Lowest first and only up to
+        // the limit, so what is published already keeps its place.
         let new: Vec<u16> = wanted.difference(&kept).copied().collect();
+        let mut over_limit = 0;
         for port in new {
+            if kept.len() >= MAX_AUTO_PORTS {
+                over_limit += 1;
+                continue;
+            }
             let mut next = kept.clone();
             next.insert(port);
             match self.publish.replace(&mappings(&next)) {
@@ -230,8 +253,15 @@ impl<P: PublishPorts> AutoPublisher<P> {
                 tracing::info!(port, reason = %reason, "auto ports: not published");
             }
         }
+        if over_limit > 0 && self.over_limit == 0 && guest_driven_warning_allowed() {
+            tracing::warn!(
+                over_limit,
+                "auto ports: {MAX_AUTO_PORTS} ports are published, the limit; the rest wait"
+            );
+        }
         self.published = kept;
         self.skipped = skipped;
+        self.over_limit = over_limit;
         self.state()
     }
 
@@ -247,6 +277,7 @@ impl<P: PublishPorts> AutoPublisher<P> {
                     reason: reason.clone(),
                 })
                 .collect(),
+            over_limit: self.over_limit,
         }
     }
 }
@@ -495,6 +526,53 @@ mod tests {
         let state = auto.apply(&set(&[5000, 8000]));
         assert_eq!(state.published, [5000, 8000]);
         assert!(state.skipped.is_empty());
+    }
+
+    /// The guest names what it listens on, so it must not be able to take
+    /// every port the host connects out from: Linux's ephemeral range here.
+    #[test]
+    fn a_report_publishes_no_more_than_the_limit() {
+        let host = Arc::new(FakeHost::default());
+        let mut auto = publisher(&host, &[], Vec::new());
+        let ephemeral: BTreeSet<u16> = (32768..=60999).collect();
+
+        let state = auto.apply(&ephemeral);
+        let lowest: Vec<u16> = ephemeral.iter().copied().take(MAX_AUTO_PORTS).collect();
+        assert_eq!(state.published, lowest, "the lowest ports, up to the limit");
+        assert_eq!(*host.live.lock().unwrap(), lowest);
+        assert_eq!(state.over_limit, ephemeral.len() - MAX_AUTO_PORTS);
+        assert!(state.skipped.is_empty(), "counted, not listed one by one");
+
+        // The same report again changes nothing and binds nothing.
+        let calls = *host.calls.lock().unwrap();
+        assert_eq!(auto.apply(&ephemeral), state);
+        assert_eq!(*host.calls.lock().unwrap(), calls);
+    }
+
+    #[test]
+    fn a_port_over_the_limit_is_published_once_another_closes() {
+        let host = Arc::new(FakeHost::default());
+        let mut auto = publisher(&host, &[], Vec::new());
+        let first = 20_000u16;
+        let last = first + MAX_AUTO_PORTS as u16;
+        let mut listening: BTreeSet<u16> = (first..=last).collect();
+
+        // A port below the published ones does not push any of them out.
+        let state = auto.apply(&listening);
+        assert_eq!(state.published.len(), MAX_AUTO_PORTS);
+        assert_eq!(state.over_limit, 1);
+        listening.insert(3000);
+        let state = auto.apply(&listening);
+        assert_eq!(state.published.len(), MAX_AUTO_PORTS);
+        assert!(!state.published.contains(&3000) && !state.published.contains(&last));
+        assert_eq!(state.over_limit, 2);
+
+        listening.remove(&first);
+        listening.remove(&(first + 1));
+        let state = auto.apply(&listening);
+        assert_eq!(state.published.len(), MAX_AUTO_PORTS);
+        assert!(state.published.contains(&3000) && state.published.contains(&last));
+        assert_eq!(state.over_limit, 0);
     }
 
     #[test]
