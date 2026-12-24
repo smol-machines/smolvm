@@ -1817,7 +1817,7 @@ fn start_vm_named_with_db(
     options: StartOptions,
 ) -> smolvm::Result<()> {
     let _admission = db.admit_workload_mutation(Some(name), &[])?;
-    let startup_lock = smolvm::agent::fork::lock_fork_source(name)?;
+    let startup_lock = smolvm::agent::fork::lock_fork_source_to_start(name)?;
     let stop_after_workload = start_vm_named_locked(
         db,
         name,
@@ -2780,7 +2780,7 @@ pub fn stop_vm_named_with_timeout(
 pub fn force_stop_vm_named(name: &str, pid: Option<i32>) -> smolvm::Result<()> {
     let db = SmolvmDb::open()?;
     let _admission = db.admit_workload_mutation(Some(name), &[])?;
-    let _fork = smolvm::agent::fork::lock_fork_source(name)?;
+    let _fork = smolvm::agent::fork::lock_fork_source_by_force(name, || true)?;
     let record = db
         .get_vm(name)?
         .ok_or_else(|| smolvm::Error::vm_not_found(name))?;
@@ -3008,8 +3008,16 @@ fn ensure_fork_base_delete_is_safe(
 
 /// Delete a named machine configuration.
 pub fn delete_vm(name: &str, force: bool, options: DeleteVmOptions) -> smolvm::Result<()> {
-    let _admission = SmolvmDb::open()?.admit_machine_deletion(name)?;
-    let fork_source_lock = smolvm::agent::fork::lock_fork_source(name)?;
+    let lock_db = SmolvmDb::open()?;
+    let _admission = lock_db.admit_machine_deletion(name)?;
+    let fork_source_lock = if force {
+        smolvm::agent::fork::lock_fork_source_by_force(
+            name,
+            || matches!(lock_db.dependent_clones(name), Ok(clones) if clones.is_empty() || options.cascade),
+        )?
+    } else {
+        smolvm::agent::fork::lock_fork_source(name)?
+    };
     let config = SmolvmConfig::load()?;
 
     // Check if exists

@@ -766,7 +766,7 @@ impl EmbeddedRuntime {
     ) -> Result<()> {
         let _admission = self.db.admit_workload_mutation(Some(name), &[])?;
         self.with_name_lock(name, || {
-            let startup_lock = crate::agent::fork::lock_fork_source(name)?;
+            let startup_lock = crate::agent::fork::lock_fork_source_to_start(name)?;
             if control::get_record(&self.db, name)?
                 .paused_checkpoint
                 .is_some()

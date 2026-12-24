@@ -4414,12 +4414,17 @@ async fn start_machine_transaction(
     // below so the "is it running?" decision and the launch happen under one held
     // lock; it is the outermost lock (the entry mutex is taken later, inside the
     // spawn_blocking). Linux: the guarded detach/mount are no-ops.
-    let lifecycle = state.lifecycle_lock(&name);
-    let _guard = lifecycle.lock().await;
+    let _guard = state.lock_lifecycle_to_start(&name).await;
     // Cross-process serialization with CLI/API fork preparation. Lifecycle
     // locks cover this server instance; the flock also prevents a direct CLI
     // fork from racing a restart and binding to a superseded VMM identity.
-    let _source_lock = acquire_fork_source_lock(name.clone()).await?;
+    let _source_lock = {
+        let name = name.clone();
+        tokio::task::spawn_blocking(move || crate::agent::fork::lock_fork_source_to_start(&name))
+            .await
+            .map_err(|error| ApiError::internal(format!("start lock task failed: {error}")))?
+            .map_err(classify_fork_error)?
+    };
 
     // Get VM record from database (off the reactor)
     let mut record = state
@@ -6761,8 +6766,7 @@ async fn stop_machine_transaction(
     // it, stop could decide "running" off a snapshot a concurrent start has
     // already superseded, then detach a volume that start just mounted. Outermost
     // lock; the entry mutex is not taken here. Linux: detach is a no-op.
-    let lifecycle = state.lifecycle_lock(&name);
-    let _guard = lifecycle.lock().await;
+    let _guard = state.lock_lifecycle_to_end(&name).await;
     // Cross-process serialization with CLI/API fork preparation. Lifecycle
     // locks cover this server instance; the flock also prevents a direct CLI
     // fork from racing source shutdown between checkpoint and clone commit.
@@ -7169,6 +7173,38 @@ fn remove_machine_data_and_record(
     Ok(())
 }
 
+/// Ends a start of a machine that a forced delete waits behind, for as long as
+/// it is kept: the start may be waiting on a guest that never answers. A
+/// machine that other machines were branched from is left alone, as its delete
+/// is refused.
+struct EndStart(tokio::task::JoinHandle<()>);
+
+impl EndStart {
+    fn after_patience(state: &Arc<ApiState>, name: &str) -> Self {
+        let (state, name) = (state.clone(), name.to_string());
+        Self(tokio::spawn(async move {
+            tokio::time::sleep(crate::agent::fork::START_PATIENCE).await;
+            loop {
+                let (state, name) = (state.clone(), name.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    if matches!(state.db().dependent_clones(&name), Ok(clones) if clones.is_empty())
+                    {
+                        crate::agent::fork::end_start_in_progress(&name);
+                    }
+                })
+                .await;
+                tokio::time::sleep(crate::agent::fork::START_END_RETRY).await;
+            }
+        }))
+    }
+}
+
+impl Drop for EndStart {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn delete_one_transaction(
     state: Arc<ApiState>,
     name: String,
@@ -7183,9 +7219,10 @@ async fn delete_one_transaction(
     // read so the existence check, shutdown, detach, and removal all happen under
     // one held lock. Outermost lock; the entry mutex is not taken here. Linux:
     // detach is a no-op.
-    let lifecycle = state.lifecycle_lock(&name);
-    let _guard = lifecycle.lock().await;
+    let ending = force.then(|| EndStart::after_patience(&state, &name));
+    let _guard = state.lock_lifecycle_to_end(&name).await;
     let _source_lock = acquire_fork_source_lock(name.clone()).await?;
+    drop(ending);
 
     // Check if VM exists and get its state (off the reactor)
     let record = state

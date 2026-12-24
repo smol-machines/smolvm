@@ -431,7 +431,7 @@ where
             match plan {
                 Plan::Image(config) => {
                     if client.query(&config.image)?.is_none() {
-                        client.pull_with_registry_config(&config.image)?;
+                        client.pull_for_command(&config.image, config.timeout)?;
                     }
                     client.run_session_io(*config, input, on_started, on_output)
                 }

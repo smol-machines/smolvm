@@ -404,15 +404,51 @@ mod write_backpressure_tests {
     }
 }
 
-/// Read timeout for image pull operations (10 minutes).
-/// Image pulls can take a long time for large images over slow connections.
+/// Maximum silence during an image pull (10 minutes). Large images can take a
+/// long time over slow connections; the agent reports progress meanwhile, and
+/// [`image_pull_limit`] bounds the whole pull.
 pub(crate) const IMAGE_PULL_TIMEOUT_SECS: u64 = 600;
+
+/// Longest an image pull or a detached start may take in all (1 hour). Progress
+/// comes from the guest, so it may show that work goes on but not decide for
+/// how long the host waits: a start holds its machine's locks throughout.
+const GUEST_OPERATION_LIMIT_SECS: u64 = 60 * 60;
+
+/// The total limit of an image pull, honoring `SMOLVM_PULL_TIMEOUT_SECS`
+/// (seconds, must be > 0).
+fn image_pull_limit() -> Duration {
+    let secs = std::env::var("SMOLVM_PULL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(GUEST_OPERATION_LIMIT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Shortest time a pull gets when a command with a timeout needs its image
+/// first: a short timeout is meant for the command, not for the download.
+const MIN_EXEC_PULL_SECS: u64 = 30;
+
+/// How long past its timeout a streamed command may take to end: the guest
+/// kills it, waits for its output pipes and sends what they held.
+#[cfg(not(test))]
+const STREAMED_END_GRACE: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const STREAMED_END_GRACE: Duration = Duration::from_secs(1);
+
+/// Longest the guest may take to sync and install an upload of `bytes` once it
+/// has all of it: past the 600 s the agent allows itself to unpack one into a
+/// container, and longer for a large one (4 MiB/s).
+fn upload_finish_limit(bytes: u64) -> Duration {
+    Duration::from_secs(900 + bytes / (4 << 20))
+}
 
 /// Maximum silence while starting a detached container.
 ///
 /// Archive flattening may take arbitrarily long, but the agent streams progress
 /// while work is advancing. Each progress response starts a fresh socket read,
-/// so this remains an inactivity timeout rather than a total operation limit.
+/// so this is an inactivity timeout; [`GUEST_OPERATION_LIMIT_SECS`], or this
+/// window when it is set longer, is the total limit.
 const DETACHED_START_TIMEOUT_SECS: u64 = 600;
 
 /// Resolve the detached-start read window, honoring `SMOLVM_START_TIMEOUT_SECS`
@@ -1201,6 +1237,12 @@ pub struct AgentClient {
     trace_id: Option<String>,
     /// Filesystem this connection's file requests act on; see [`Self::use_target`].
     file_target: Option<WorkloadTarget>,
+    /// When the operation in progress must have ended, whatever the guest
+    /// sends until then; see [`Self::within`].
+    deadline: Option<Instant>,
+    /// Set once a reply may be outstanding or half read: what the socket still
+    /// holds, which closing it does not discard, answers nothing asked later.
+    out_of_step: bool,
     /// The agent's advertised capabilities, read once per connection.
     capabilities: Option<Vec<String>>,
     /// Cumulative output ceiling of a streaming exec on this connection; see
@@ -1216,6 +1258,14 @@ pub struct AgentClient {
     /// container's image: its pulls go out without this host's registry
     /// logins (see `VmRecord::image_from_artifact`).
     withhold_registry_logins: bool,
+}
+
+/// The earlier of two deadlines, where `None` is no deadline.
+fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 fn stalled_read_error(bytes_read: usize, propagate_initial_wouldblock: bool) -> std::io::Error {
@@ -1451,6 +1501,8 @@ impl AgentClient {
             stream,
             trace_id: None,
             file_target: None,
+            deadline: None,
+            out_of_step: false,
             capabilities: None,
             binary_stream: Arc::new(AtomicBool::new(false)),
             streaming_output_cap: Some(MAX_STREAMING_EXEC_OUTPUT),
@@ -1471,6 +1523,24 @@ impl AgentClient {
     ///
     /// This is a helper to ensure timeout failures are always handled properly,
     /// preventing indefinite hangs on read operations.
+    /// Run `work`, giving the guest `limit` in all for whatever `work` waits
+    /// on. The read timeout bounds one silence and starts again with every
+    /// frame, so a guest that keeps sending progress would otherwise hold the
+    /// caller, its thread and its locks for as long as it liked. A limit
+    /// already in force is never extended. Once it passes, the connection is
+    /// closed: the reply still outstanding could be taken for another's.
+    pub fn within<T>(
+        &mut self,
+        limit: Duration,
+        work: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let outer = self.deadline;
+        self.deadline = earlier(outer, Instant::now().checked_add(limit));
+        let result = work(self);
+        self.deadline = outer;
+        result
+    }
+
     fn set_read_timeout(&self, timeout: Duration) -> Result<()> {
         self.stream.set_read_timeout(Some(timeout)).map_err(|e| {
             Error::agent(
@@ -1641,6 +1711,8 @@ impl AgentClient {
             stream,
             trace_id: None,
             file_target: None,
+            deadline: None,
+            out_of_step: false,
             capabilities: None,
             binary_stream: Arc::new(AtomicBool::new(false)),
             streaming_output_cap: Some(MAX_STREAMING_EXEC_OUTPUT),
@@ -1927,6 +1999,16 @@ impl AgentClient {
     fn pull_image_internal<F: FnMut(usize, usize, &str)>(
         &mut self,
         request: AgentRequest,
+        progress: Option<F>,
+    ) -> Result<ImageInfo> {
+        self.within(image_pull_limit(), |client| {
+            client.pull_image_until_done(request, progress)
+        })
+    }
+
+    fn pull_image_until_done<F: FnMut(usize, usize, &str)>(
+        &mut self,
+        request: AgentRequest,
         mut progress: Option<F>,
     ) -> Result<ImageInfo> {
         // Use a long timeout for pull - large images can take minutes to download/extract.
@@ -1995,6 +2077,23 @@ impl AgentClient {
     /// Shorthand for `pull(image, PullOptions::new().use_registry_config(true))`.
     pub fn pull_with_registry_config(&mut self, image: &str) -> Result<ImageInfo> {
         self.pull(image, PullOptions::new().use_registry_config(true))
+    }
+
+    /// Pull the image a command needs first. A command with a timeout does not
+    /// wait on the pull much longer than on itself; the guest goes on pulling,
+    /// so a later command finds the image.
+    pub fn pull_for_command(
+        &mut self,
+        image: &str,
+        timeout: Option<Duration>,
+    ) -> Result<ImageInfo> {
+        match timeout {
+            Some(timeout) => {
+                let limit = timeout.max(Duration::from_secs(MIN_EXEC_PULL_SECS));
+                self.within(limit, |client| client.pull_with_registry_config(image))
+            }
+            None => self.pull_with_registry_config(image),
+        }
     }
 
     /// Pull an OCI image with registry config and progress callback.
@@ -3213,7 +3312,7 @@ impl AgentClient {
             stop_timeout_secs: None,
         })?;
 
-        self.collect_with_streaming_stdin(stdin_data, "run streaming", on_event)
+        self.collect_with_streaming_stdin(stdin_data, "run streaming", config.timeout, on_event)
     }
 
     /// Run a command interactively with streaming I/O.
@@ -3271,6 +3370,11 @@ impl AgentClient {
     /// Requires `config.persistent_overlay_id` to be set — detached containers
     /// only make sense when there is a persistent overlay to associate with.
     pub fn run_container_detached(&mut self, config: RunConfig) -> Result<String> {
+        let limit = detached_start_timeout().max(Duration::from_secs(GUEST_OPERATION_LIMIT_SECS));
+        self.within(limit, |client| client.start_detached_until_done(config))
+    }
+
+    fn start_detached_until_done(&mut self, config: RunConfig) -> Result<String> {
         // Container startup involves overlay setup, a one-time flatten of a local
         // image archive into guest storage, and crun init, which can far exceed
         // the default 30s read timeout on first run (cold overlay, cold image).
@@ -3920,9 +4024,9 @@ impl AgentClient {
             )?;
             // The last chunk syncs and installs the file, which the agent
             // reports as progress while it lasts; each frame restarts the
-            // read timeout.
-            while done && matches!(resp, AgentResponse::Progress { .. }) {
-                resp = self.receive()?;
+            // read timeout, but not the limit on the whole wait.
+            if done {
+                resp = self.receive_upload_result(resp, total_size)?;
             }
             expect_ok(resp, "stream write chunk")?;
             on_progress(bytes_sent);
@@ -3932,6 +4036,21 @@ impl AgentClient {
             }
         }
         Ok(())
+    }
+
+    /// The final answer to an upload of `bytes` whose first reply to the last
+    /// chunk was `response`, past the progress sent while it is installed.
+    fn receive_upload_result(
+        &mut self,
+        mut response: AgentResponse,
+        bytes: u64,
+    ) -> Result<AgentResponse> {
+        self.within(upload_finish_limit(bytes), |client| {
+            while matches!(response, AgentResponse::Progress { .. }) {
+                response = client.receive()?;
+            }
+            Ok(response)
+        })
     }
 
     /// Read a file from the VM.
@@ -4295,13 +4414,14 @@ impl AgentClient {
             stdin_data: None,
         })?;
 
-        self.collect_with_streaming_stdin(stdin_data, "streaming exec", on_event)
+        self.collect_with_streaming_stdin(stdin_data, "streaming exec", timeout, on_event)
     }
 
     fn collect_with_streaming_stdin<F>(
         &mut self,
         stdin_data: Option<Vec<u8>>,
         op: &str,
+        timeout: Option<Duration>,
         on_event: F,
     ) -> Result<()>
     where
@@ -4309,7 +4429,7 @@ impl AgentClient {
     {
         let Some(data) = stdin_data.filter(|data| !data.is_empty()) else {
             self.send_streaming_stdin(None)?;
-            return collect_exec_events(self, op, on_event);
+            return collect_exec_events(self, op, timeout, on_event);
         };
 
         // Write stdin on a separate handle while draining stdout/stderr on
@@ -4320,6 +4440,8 @@ impl AgentClient {
             stream: self.stream.try_clone()?,
             trace_id: self.trace_id.clone(),
             file_target: self.file_target.clone(),
+            deadline: None,
+            out_of_step: false,
             capabilities: self.capabilities.clone(),
             streaming_output_cap: self.streaming_output_cap,
             reader_gone: self.reader_gone,
@@ -4338,7 +4460,7 @@ impl AgentClient {
             });
             let mut exited = false;
             let mut on_event = on_event;
-            let result = collect_exec_events(self, op, |event| {
+            let result = collect_exec_events(self, op, timeout, |event| {
                 if matches!(event, ExecEvent::Exit(_)) {
                     exited = true;
                 }
@@ -4572,18 +4694,56 @@ impl AgentClient {
         self.decode_response(&body)
     }
 
+    /// The error of an operation that outlived its limit (see
+    /// [`Self::within`]), closing the connection it was read from.
+    fn close_past_deadline(&mut self) -> Error {
+        self.out_of_step = true;
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out: the machine did not finish in the time allowed",
+        )
+        .into()
+    }
+
     fn receive_body(&mut self, max_frame: u32) -> Result<Vec<u8>> {
+        if self.out_of_step {
+            return Err(Error::agent(
+                "receive response",
+                "the connection was closed by an earlier failure",
+            ));
+        }
         // Check if a read timeout is set — if so, WouldBlock before any data
         // means a real timeout and should be propagated. If no timeout (interactive
         // sessions), WouldBlock is always a spurious macOS vsock EAGAIN.
-        let window = self.stream.read_timeout().ok().flatten();
+        let mut window = self.stream.read_timeout().ok().flatten();
+        let mut deadline_ends_wait = false;
+        let left = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
+        if let Some(deadline) = self.deadline {
+            let left = left(deadline);
+            if left.is_zero() {
+                return Err(self.close_past_deadline());
+            }
+            // Settled here, not by the clock afterwards: a wait counted in whole
+            // milliseconds can end just before the deadline.
+            deadline_ends_wait = window.is_none_or(|window| left <= window);
+            window = Some(window.map_or(left, |window| window.min(left)));
+        }
         let has_timeout = window.is_some();
 
         let mut header = [0u8; 4];
         if let Err(e) = self.read_exact_retry(&mut header, has_timeout, window) {
+            let timed_out = matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            );
+            if timed_out && deadline_ends_wait {
+                return Err(self.close_past_deadline());
+            }
             // Anything but "nothing arrived" may have consumed part of the
             // header: the stream is desynchronized, so no later read may use it.
             if e.kind() != std::io::ErrorKind::WouldBlock {
+                self.out_of_step = true;
                 let _ = self.stream.shutdown(std::net::Shutdown::Read);
             }
             return Err(e.into());
@@ -4595,6 +4755,7 @@ impl AgentClient {
             // Header consumed but body not read — stream is desynchronized.
             // Shut down the read half so all future reads fail immediately
             // rather than interpreting body bytes as a frame header.
+            self.out_of_step = true;
             let _ = self.stream.shutdown(std::net::Shutdown::Read);
             return Err(Error::agent(
                 "validate frame",
@@ -4603,12 +4764,16 @@ impl AgentClient {
         }
 
         let mut buf = vec![0u8; len];
-        let body_window = window.map_or(MID_FRAME_READ_LIMIT, |w| w.max(MIN_FRAME_BODY_WINDOW));
+        let mut body_window = window.map_or(MID_FRAME_READ_LIMIT, |w| w.max(MIN_FRAME_BODY_WINDOW));
+        if let Some(deadline) = self.deadline {
+            body_window = body_window.min(left(deadline));
+        }
         // Always retry body reads — header is already consumed so we can't
         // propagate an error without corrupting the stream.
         if let Err(e) = self.read_exact_retry(&mut buf, false, Some(body_window)) {
             // Body read failed — stream is desynchronized. Shut down the
             // read half so future reads fail cleanly.
+            self.out_of_step = true;
             let _ = self.stream.shutdown(std::net::Shutdown::Read);
             return Err(e.into());
         }
@@ -4656,12 +4821,40 @@ impl AgentClient {
 /// unaffected by this cap.
 const MAX_STREAMING_EXEC_OUTPUT: usize = 11 * 1024 * 1024;
 
-fn collect_exec_events<F>(client: &mut AgentClient, op: &str, on_event: F) -> Result<()>
+/// Collect a streamed command's events. One with a `timeout` ends by then, plus
+/// [`STREAMED_END_GRACE`], whatever frames the guest keeps sending. Time spent
+/// in `on_event` is the reader's, not the guest's, and is not counted.
+fn collect_exec_events<F>(
+    client: &mut AgentClient,
+    op: &str,
+    timeout: Option<Duration>,
+    mut on_event: F,
+) -> Result<()>
 where
     F: FnMut(ExecEvent),
 {
     let cap = client.streaming_output_cap;
-    collect_exec_events_inner(|| client.receive(), op, cap, on_event)
+    let outer = client.deadline;
+    let ends = timeout
+        .and_then(|timeout| timeout.checked_add(STREAMED_END_GRACE))
+        .and_then(|limit| Instant::now().checked_add(limit));
+    let handling = std::cell::Cell::new(Duration::ZERO);
+    let result = collect_exec_events_inner(
+        || {
+            let ends = ends.and_then(|ends| ends.checked_add(handling.get()));
+            client.deadline = earlier(outer, ends);
+            client.receive()
+        },
+        op,
+        cap,
+        |event| {
+            let started = Instant::now();
+            on_event(event);
+            handling.set(handling.get() + started.elapsed());
+        },
+    );
+    client.deadline = outer;
+    result
 }
 
 /// Cap-parameterized core of [`collect_exec_events`], pulling responses from a
@@ -5731,6 +5924,134 @@ mod run_container_detached_tests {
 
         assert_eq!(id, "container-123");
         server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod operation_limit_tests {
+    //! A guest that answers every request with progress, or output, and never
+    //! with a result, against each operation that waits past such frames.
+    use super::*;
+    use smolvm_protocol::encode_message;
+
+    const LIMIT: Duration = Duration::from_millis(400);
+
+    fn progress() -> AgentResponse {
+        AgentResponse::Progress {
+            message: "still at it".into(),
+            percent: None,
+            layer: None,
+        }
+    }
+
+    /// A client of a guest that sends `frame` every 20 ms for as long as the
+    /// connection is open, once it has sent `first`.
+    fn dripping(first: Vec<AgentResponse>, frame: AgentResponse) -> AgentClient {
+        let (ours, theirs) = UdsStream::pair().unwrap();
+        let mut requests = theirs.try_clone().unwrap();
+        std::thread::spawn(move || std::io::copy(&mut requests, &mut std::io::sink()));
+        std::thread::spawn(move || {
+            let mut theirs = theirs;
+            let mut frames = first.into_iter();
+            while theirs
+                .write_all(&encode_message(&frames.next().unwrap_or(frame.clone())).unwrap())
+                .is_ok()
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        AgentClient::from_stream(ours)
+    }
+
+    /// Run `work` against the dripping guest: it must fail as timed out soon
+    /// after `LIMIT`, and leave a connection nothing more can be read from.
+    fn ends<T>(mut client: AgentClient, work: impl FnOnce(&mut AgentClient) -> Result<T>) {
+        let started = Instant::now();
+        let error = client
+            .within(LIMIT, work)
+            .err()
+            .expect("no result was sent");
+        let took = started.elapsed();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        // The wait is counted in whole milliseconds.
+        assert!(took >= LIMIT * 9 / 10 && took < LIMIT * 10, "took {took:?}");
+        assert!(
+            client.deadline.is_none(),
+            "the limit ends with the operation"
+        );
+        assert!(client.receive().is_err(), "a late reply must not be read");
+    }
+
+    #[test]
+    fn progress_does_not_extend_a_pull() {
+        ends(dripping(vec![], progress()), |c| {
+            c.pull("app", PullOptions::new())
+        });
+    }
+
+    #[test]
+    fn progress_does_not_extend_a_detached_start() {
+        ends(dripping(vec![], progress()), |c| {
+            c.run_container_detached(RunConfig::new("app", vec![]))
+        });
+    }
+
+    #[test]
+    fn progress_does_not_extend_an_upload() {
+        let ok = AgentResponse::Ok { data: None };
+        ends(dripping(vec![ok], progress()), |c| {
+            c.receive()?;
+            let first = c.receive()?;
+            c.receive_upload_result(first, 1)
+        });
+    }
+
+    #[test]
+    fn a_limit_inside_another_does_not_extend_it() {
+        ends(dripping(vec![], progress()), |c| {
+            c.within(LIMIT * 100, |c| c.pull("app", PullOptions::new()))
+        });
+    }
+
+    /// The command's own timeout ends a stream, whether the guest sends
+    /// progress or output, empty or not; time the reader takes is not counted.
+    #[test]
+    fn frames_do_not_extend_a_streamed_command_past_its_timeout() {
+        let output = |data: &[u8]| AgentResponse::Stdout {
+            data: data.to_vec(),
+        };
+        for frame in [progress(), output(b""), output(b"x")] {
+            let mut client = dripping(vec![AgentResponse::Started], frame);
+            let started = Instant::now();
+            let mut last = None;
+            let _ = client.vm_exec_streaming_with(
+                vec!["true".into()],
+                vec![],
+                None,
+                Some(LIMIT),
+                |event| last = Some(event),
+            );
+            let took = started.elapsed();
+            assert!(took >= STREAMED_END_GRACE, "took {took:?}");
+            assert!(took < (LIMIT + STREAMED_END_GRACE) * 5, "took {took:?}");
+        }
+
+        let mut frames = vec![AgentResponse::Started];
+        frames.extend(vec![output(b"x"); 4]);
+        frames.push(AgentResponse::Exited {
+            exit_code: 7,
+            oom: false,
+        });
+        let mut code = None;
+        dripping(frames, progress())
+            .vm_exec_streaming_with(vec!["true".into()], vec![], None, Some(LIMIT), |event| {
+                match event {
+                    ExecEvent::Exit(status) => code = Some(status),
+                    _ => std::thread::sleep(Duration::from_millis(500)),
+                }
+            })
+            .unwrap();
+        assert_eq!(code, Some(7), "a slow reader lost the command's exit");
     }
 }
 

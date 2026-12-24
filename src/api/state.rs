@@ -108,6 +108,9 @@ pub struct ApiState {
     /// deleted name is negligible, and never removing avoids handing two callers
     /// different mutexes for the same name (which would defeat the exclusion).
     lifecycle_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// How many stops and deletes of each machine wait for its lifecycle lock;
+    /// see [`ApiState::lock_lifecycle_to_end`].
+    ending: Arc<RwLock<HashMap<String, usize>>>,
     /// Branch requests waiting for their source, by source name. Whoever next
     /// holds a source serves every compatible request queued by then in one
     /// transaction, so their children boot together (see `branch_machine`).
@@ -365,6 +368,7 @@ impl ApiState {
             machines: RwLock::new(BTreeMap::new()),
             reserved_names: RwLock::new(HashSet::new()),
             lifecycle_locks: RwLock::new(HashMap::new()),
+            ending: Arc::default(),
             branch_queues: parking_lot::Mutex::new(HashMap::new()),
             exec_sessions: Default::default(),
             db,
@@ -390,6 +394,7 @@ impl ApiState {
             machines: RwLock::new(BTreeMap::new()),
             reserved_names: RwLock::new(HashSet::new()),
             lifecycle_locks: RwLock::new(HashMap::new()),
+            ending: Arc::default(),
             branch_queues: parking_lot::Mutex::new(HashMap::new()),
             exec_sessions: Default::default(),
             db,
@@ -910,6 +915,41 @@ impl ApiState {
             *queue = rest;
         }
         batch
+    }
+
+    /// The lifecycle lock for a stop or delete, ahead of every start queued for
+    /// it. Each command on a machine takes the lock to see that it runs, and
+    /// one whose guest is slow to answer holds it for seconds: hundreds of
+    /// queued commands kept a delete waiting for many minutes.
+    pub async fn lock_lifecycle_to_end(&self, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        struct Waiting(Arc<RwLock<HashMap<String, usize>>>, String);
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                let mut ending = self.0.write();
+                if let Some(waiting) = ending.get_mut(&self.1) {
+                    *waiting -= 1;
+                    if *waiting == 0 {
+                        ending.remove(&self.1);
+                    }
+                }
+            }
+        }
+        *self.ending.write().entry(name.to_string()).or_default() += 1;
+        let _waiting = Waiting(self.ending.clone(), name.to_string());
+        self.lifecycle_lock(name).lock_owned().await
+    }
+
+    /// The lifecycle lock for a start. While a stop or delete waits for it, a
+    /// start whose turn comes gives it up and queues again, behind them.
+    pub async fn lock_lifecycle_to_start(&self, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        loop {
+            let guard = self.lifecycle_lock(name).lock_owned().await;
+            if !self.ending.read().contains_key(name) {
+                return guard;
+            }
+            drop(guard);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// Get the per-machine lifecycle lock for `name`, creating it on first use.
@@ -1737,11 +1777,10 @@ async fn ensure_running_and_persist_owned(
     // spawn_blocking takes the entry mutex, preserving the lifecycle → entry order;
     // released before the caller's actual exec/file/image op, which neither mounts
     // nor detaches. On Linux the guarded mount is a no-op, so this is harmless.
-    let lifecycle = state.lifecycle_lock(name);
-    let _guard = lifecycle.lock().await;
+    let _guard = state.lock_lifecycle_to_start(name).await;
     let source = name.to_string();
     let _source_lock =
-        tokio::task::spawn_blocking(move || crate::agent::fork::lock_fork_source(&source))
+        tokio::task::spawn_blocking(move || crate::agent::fork::lock_fork_source_to_start(&source))
             .await
             .map_err(|error| crate::Error::agent("start operation lock", error.to_string()))??;
 
@@ -2704,6 +2743,42 @@ mod tests {
             state.remove_machine("remove-test-m1"),
             Err(ApiError::NotFound(_))
         ));
+    }
+
+    /// A stop or delete gets the lifecycle lock before the starts that were
+    /// queued for it earlier, and those still get it afterwards.
+    #[tokio::test]
+    async fn a_stop_goes_ahead_of_queued_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let db = SmolvmDb::open_at(&root.path().join("machines.db")).unwrap();
+        let state = Arc::new(ApiState::with_db(db));
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let holder = state.lock_lifecycle_to_start("busy").await;
+        let mut tasks = Vec::new();
+        for _ in 0..50 {
+            let (state, order) = (state.clone(), order.clone());
+            tasks.push(tokio::spawn(async move {
+                let _guard = state.lock_lifecycle_to_start("busy").await;
+                order.lock().push("start");
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (stopper, stopped) = (state.clone(), order.clone());
+        tasks.push(tokio::spawn(async move {
+            let _guard = stopper.lock_lifecycle_to_end("busy").await;
+            stopped.lock().push("stop");
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(holder);
+        for task in tasks {
+            tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .expect("a queued start was forgotten")
+                .unwrap();
+        }
+        assert_eq!(order.lock().first(), Some(&"stop"));
+        assert_eq!(order.lock().len(), 51);
+        assert!(state.ending.read().is_empty());
     }
 
     // REGRESSION (runtime-wedge): the supervisor's liveness probe must NEVER
