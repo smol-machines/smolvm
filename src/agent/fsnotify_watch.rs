@@ -736,6 +736,9 @@ mod tests {
         );
         // The guest may have read `late` already; the walk has not reached it.
         std::fs::write(source.join("late"), b"after").unwrap();
+        // Linux stamps a file with its last clock tick, which can fall before a
+        // start read moments earlier.
+        std::thread::sleep(Duration::from_millis(100));
         std::fs::write(source.join("made"), b"new").unwrap();
         let has_creation_time = std::fs::metadata(source.join("made"))
             .unwrap()
