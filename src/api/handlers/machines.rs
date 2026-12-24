@@ -3183,6 +3183,8 @@ async fn create_machine_to_end(
     // Where a pack came from, kept on the machine so a live checkpoint of it can
     // name the pack for a host that has to fetch it.
     let mut pack_registry_ref: Option<String> = None;
+    // The caller named an image and its registry answered with a pack.
+    let mut image_reference = false;
     if let Some(ref registry_ref) = req.registry_ref.clone() {
         let pulled_path = pull_from_registry(
             registry_ref,
@@ -3213,6 +3215,7 @@ async fn create_machine_to_end(
             req.from = Some(sidecar.to_string_lossy().into_owned());
             req.image = None;
             pack_registry_ref = Some(image);
+            image_reference = true;
         }
     }
 
@@ -3454,6 +3457,9 @@ async fn create_machine_to_end(
     // Every option against what the source supplies or fixes, by the rules
     // every creation path uses. Refusals happen here, before any disk work.
     let source = match manifest.as_ref() {
+        Some(manifest) if image_reference => {
+            crate::machine_spec::SpecSource::ImageReference(manifest)
+        }
         Some(manifest) => crate::machine_spec::SpecSource::from_manifest(manifest),
         None => crate::machine_spec::SpecSource::from_image(req.image.as_deref()),
     };

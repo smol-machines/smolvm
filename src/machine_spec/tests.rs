@@ -2568,3 +2568,80 @@ fn packed_private_network_restrictions_survive_import_and_cli_overrides() {
     )
     .is_err());
 }
+
+#[test]
+fn an_image_reference_that_is_a_pack_gets_only_what_the_caller_asks_for() {
+    let mut manifest = pack_manifest();
+    manifest.network = true;
+    manifest.gpu = true;
+    manifest.block_private = Some(vec!["10.0.0.0/8".into()]);
+    manifest.allowed_cidrs = Some(vec!["198.51.100.1/32".into()]);
+    manifest.egress_rules = vec![
+        smolvm_protocol::EgressRule {
+            transport: None,
+            cidr: Some("198.51.100.7/32".into()),
+            ports: None,
+            action: smolvm_protocol::RuleAction::Deny,
+        },
+        smolvm_protocol::EgressRule {
+            transport: Some(smolvm_protocol::FlowTransport::Udp),
+            cidr: Some("192.0.2.1/32".into()),
+            ports: None,
+            action: smolvm_protocol::RuleAction::Allow,
+        },
+    ];
+    for caller in [Caller::Cli, Caller::Api] {
+        let record = |spec| {
+            resolve(SpecSource::ImageReference(&manifest), spec, caller)
+                .unwrap()
+                .to_record("m")
+                .unwrap()
+        };
+        let plain = record(CreateSpec::default());
+        assert!(!plain.network, "{caller:?}");
+        assert!(!plain.launch_network_plan().outbound, "{caller:?}");
+        assert_eq!(plain.gpu, None, "{caller:?}");
+        assert_eq!(plain.image.as_deref(), Some(PACKED_IMAGE));
+
+        let asked = record(CreateSpec {
+            net: true,
+            gpu: true,
+            ..Default::default()
+        });
+        assert!(asked.network, "{caller:?}");
+        assert_eq!(asked.gpu, Some(true), "{caller:?}");
+        // The pack still limits the network it is given, and widens nothing.
+        assert_eq!(asked.allowed_cidrs, manifest.allowed_cidrs);
+        assert_eq!(asked.block_private, Some(vec![]));
+        assert_eq!(asked.egress_rules, manifest.egress_rules[..1]);
+
+        // The same pack named as a pack is unchanged.
+        let named = resolve(SpecSource::Pack(&manifest), CreateSpec::default(), caller)
+            .unwrap()
+            .to_record("m")
+            .unwrap();
+        assert!(named.network);
+        assert_eq!(named.gpu, Some(true));
+    }
+}
+
+#[test]
+fn an_image_reference_that_is_a_networked_checkpoint_needs_net() {
+    let mut manifest = checkpoint_manifest();
+    let network = &mut manifest.checkpoint.as_mut().unwrap().network;
+    network.get_or_insert_with(Default::default).enabled = true;
+    let source = SpecSource::ImageReference(&manifest);
+    let error = resolve(source, CreateSpec::default(), Caller::Cli).unwrap_err();
+    assert!(error.to_string().contains("--net"), "{error}");
+    let net = CreateSpec {
+        net: true,
+        ..Default::default()
+    };
+    assert!(resolve(source, net, Caller::Cli).is_ok());
+    assert!(resolve(
+        SpecSource::from_manifest(&manifest),
+        CreateSpec::default(),
+        Caller::Cli
+    )
+    .is_ok());
+}

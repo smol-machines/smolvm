@@ -4481,6 +4481,10 @@ impl RestoredHostImage {
 /// device and keys its flattened image on the archive's size and time, so the
 /// restore needs the same image at the same size and time. Returns `None` when
 /// the checkpoint has no host-fetched image.
+///
+/// The checkpoint names the reference, so `auth` is a login the caller passed
+/// for this restore and never `PullAuth::FromConfig`: this host's saved logins
+/// are not the file's to use (see `VmRecord::image_from_artifact`).
 pub async fn fetch_checkpoint_host_image(
     checkpoint: &PortableCheckpointManifest,
     auth: &crate::registry::PullAuth,
@@ -4508,8 +4512,15 @@ pub async fn fetch_checkpoint_host_image(
             Error::agent(
                 "restore checkpoint",
                 format!(
-                    "fetch {} for the restored machine's image: {error}",
-                    host.reference
+                    "fetch {} for the restored machine's image: {error}{}",
+                    host.reference,
+                    match auth {
+                        crate::registry::PullAuth::Anonymous =>
+                            ". This older checkpoint does not carry its image, and a checkpoint \
+                             cannot use the registry logins saved on this host; if the image is \
+                             private, take a new checkpoint of the machine, which carries it",
+                        _ => "",
+                    }
                 ),
             )
         })?;
@@ -4520,7 +4531,8 @@ pub async fn fetch_checkpoint_host_image(
         .map(Some)
 }
 
-/// [`fetch_checkpoint_host_image`] for a synchronous caller.
+/// [`fetch_checkpoint_host_image`] for a synchronous caller, who has no login
+/// to pass: the image is fetched as anyone could fetch it.
 pub fn fetch_checkpoint_host_image_blocking(
     checkpoint: &PortableCheckpointManifest,
 ) -> Result<Option<RestoredHostImage>> {
@@ -4533,7 +4545,10 @@ pub fn fetch_checkpoint_host_image_blocking(
         .map_err(|error| Error::agent("restore checkpoint", error.to_string()))?
         .block_on(fetch_checkpoint_host_image(
             checkpoint,
-            &crate::registry::PullAuth::FromConfig,
+            // The file chose the reference and its guest gets the image: a
+            // login saved on this host would fetch a private image for
+            // whoever wrote the file.
+            &crate::registry::PullAuth::Anonymous,
         ))
 }
 
@@ -13434,6 +13449,98 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("integrity"));
+    }
+
+    // A checkpoint without an archive names the registry image the host fetches
+    // for its guest. The file's author picks that reference, so a login saved
+    // on this host must not be what fetches it.
+    #[test]
+    fn a_checkpoint_named_image_is_fetched_without_this_hosts_registry_login() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const CHILD: &str = "SMOLVM_TEST_CHECKPOINT_IMAGE_LOGIN";
+        if std::env::var_os(CHILD).is_none() {
+            let isolated = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "portable_checkpoint::tests::a_checkpoint_named_image_is_fetched_without_this_hosts_registry_login",
+                    "--nocapture",
+                ])
+                .env(CHILD, isolated.path().join("config.toml"))
+                .env("SMOLVM_CONFIG", isolated.path().join("config.toml"))
+                .env("SMOLVM_DATA_DIR", isolated.path())
+                .env("HOME", isolated.path())
+                .env("XDG_CACHE_HOME", isolated.path().join("cache"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(MockServer::start());
+        // A private registry: the image is there for the saved login only.
+        let manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[]}"#;
+        runtime.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/v2/team/private/manifests/v1"))
+                .and(header("authorization", "Bearer host-secret"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                        .set_body_bytes(manifest.to_vec()),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+                .with_priority(5)
+                .mount(&server)
+                .await;
+        });
+        let registry = server.uri().strip_prefix("http://").unwrap().to_string();
+        std::fs::write(
+            std::env::var_os(CHILD).unwrap(),
+            format!(
+                "[images.registries.\"{registry}\"]\nusername = \"token\"\npassword = \"host-secret\"\n[machines.registries.\"{registry}\"]\n"
+            ),
+        )
+        .unwrap();
+        let reference = format!("{registry}/team/private:v1");
+
+        let mut checkpoint = minimal_checkpoint_manifest();
+        checkpoint.host_image = Some(CheckpointHostImage {
+            reference: reference.clone(),
+            config_digest: format!("sha256:{}", "0".repeat(64)),
+            archive_size: 1,
+            archive_mtime: 1,
+            archive: None,
+        });
+        let error = fetch_checkpoint_host_image_blocking(&checkpoint)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("for the restored machine's image"),
+            "{error}"
+        );
+        let requests = runtime.block_on(server.received_requests()).unwrap();
+        assert!(!requests.is_empty(), "the registry was never asked");
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.headers.contains_key("authorization")),
+            "the checkpoint's image was requested with this host's login"
+        );
+
+        // The same login does open the image to a pull this host's user asks for.
+        runtime
+            .block_on(crate::image_store::authorized_digest(
+                &reference,
+                &crate::registry::PullAuth::FromConfig,
+            ))
+            .expect("the saved login is the one the registry accepts");
     }
 
     #[test]

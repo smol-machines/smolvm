@@ -402,6 +402,24 @@ impl ValidatedManifestEgress {
             .retain(|rule| rule.action == smolvm_protocol::RuleAction::Deny);
     }
 
+    /// What is left of a pack's policy when the caller named an image and the
+    /// registry answered with a pack: its restrictions on a network the caller
+    /// asked for, and nothing without one. An image can grant nothing, so
+    /// neither can the pack.
+    pub fn for_image_reference(mut self, network_requested: bool) -> Self {
+        if !network_requested {
+            return Self {
+                block_private: None,
+                enforce_sni: false,
+                allowed_cidrs: None,
+                dns_filter_hosts: None,
+                egress_rules: Vec::new(),
+            };
+        }
+        self.remove_inherited_grants();
+        self
+    }
+
     /// Layer CLI policy over an artifact: replace an explicit allow list as a
     /// unit, retain inherited restrictions, and put new denies before allows.
     pub fn with_cli_overrides(
