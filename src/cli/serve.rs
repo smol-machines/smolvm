@@ -624,7 +624,7 @@ impl ServeStartCmd {
             println!("Local images enabled from {}", dir.display());
             state.set_local_image_dir(Some(dir));
         }
-        smolvm::image_seed::set_api_digest_ttl(self.seed_digest_ttl);
+        smolvm::image_seed::set_digest_ttl(self.seed_digest_ttl);
         smolvm::image_seed::prune_in_background();
         if let Some(path) = &self.egress_watchlist {
             smolvm::agent::egress_watchlist::enable(path.clone())

@@ -1994,6 +1994,7 @@ fn start_vm_named_locked(
             name,
             record,
             &smolvm::registry::PullAuth::FromConfig,
+            seed_digest_ttl,
             print_image_download_notice,
         )?;
     }
