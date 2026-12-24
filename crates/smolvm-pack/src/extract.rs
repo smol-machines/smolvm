@@ -1085,101 +1085,6 @@ fn safe_unpack_with_limits<R: Read>(
     safe_unpack_with_policy(archive, dest, limits, false, false)
 }
 
-// Both operations must succeed before returning the input to the installer. Do not join writeback
-// before verification: that merely moves the same wait earlier in import.
-fn overlap_checkpoint_writeback<T>(
-    flush: impl FnOnce() -> std::io::Result<()> + Send,
-    verify: impl FnOnce() -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("checkpoint-fsync".into())
-            .spawn_scoped(scope, flush)?;
-        let verified = verify();
-        worker
-            .join()
-            .map_err(|_| std::io::Error::other("checkpoint writeback worker failed"))??;
-        verified
-    })
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod checkpoint_writeback_tests {
-    use super::*;
-
-    #[test]
-    fn writeback_preserves_bytes_and_final_sync() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("memory.bin");
-        let mut file = File::create(&path).unwrap();
-        let data = vec![0x71; 1024 * 1024];
-        for _ in 0..16 {
-            file.write_all(&data).unwrap();
-        }
-        overlap_checkpoint_writeback(|| File::open(&path)?.sync_all(), || Ok(())).unwrap();
-        file.sync_all().unwrap();
-        assert_eq!(fs::read(&path).unwrap(), data.repeat(16));
-    }
-
-    #[test]
-    fn missing_input_does_not_create_a_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("absent");
-        assert!(overlap_checkpoint_writeback(|| File::open(&path)?.sync_all(), || Ok(())).is_err());
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn verification_overlaps_flush_and_waits_for_completion() {
-        let (started, wait_started) = std::sync::mpsc::channel();
-        let (release, wait_release) = std::sync::mpsc::channel();
-        let complete = std::sync::atomic::AtomicBool::new(false);
-        let complete_ref = &complete;
-        overlap_checkpoint_writeback(
-            move || {
-                started.send(()).unwrap();
-                wait_release
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .unwrap();
-                complete_ref.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
-            },
-            || {
-                wait_started
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .unwrap();
-                release.send(()).unwrap();
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(complete.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[test]
-    fn failed_verification_still_joins_writeback() {
-        let complete = std::sync::atomic::AtomicBool::new(false);
-        let result: std::io::Result<()> = overlap_checkpoint_writeback(
-            || {
-                complete.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
-            },
-            || Err(std::io::Error::other("invalid digest")),
-        );
-        assert!(result.is_err());
-        assert!(complete.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[test]
-    fn successful_verification_does_not_hide_writeback_failure() {
-        let result = overlap_checkpoint_writeback(
-            || Err(std::io::Error::other("writeback failed")),
-            || Ok("verified"),
-        );
-        assert_eq!(result.unwrap_err().to_string(), "writeback failed");
-    }
-}
-
 fn safe_unpack_with_policy<R: Read>(
     archive: &mut tar::Archive<R>,
     dest: &Path,
@@ -1309,6 +1214,22 @@ fn safe_unpack_skipping<R: Read>(
             .any(|skip| normalize_path(&entry_path).starts_with(skip))
         {
             continue;
+        }
+        // The directory a pack's or checkpoint's own files unpack into is also
+        // where smolvm records that the extraction finished, and which artifact
+        // it holds. An archive that carried those records itself could leave a
+        // refused or half-unpacked tree that reads as a finished extraction of
+        // whatever artifact it names; smolvm never packs either. A guest tree
+        // is not read for them and may hold any name.
+        if !guest_tree && names_extraction_record(&entry_path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "tar entry '{}' is not allowed among a pack's or checkpoint's own files: \
+                     the name is reserved for smolvm's own extraction records",
+                    entry_path.display()
+                ),
+            ));
         }
         // A file or directory whose name Windows would refuse, or store under
         // another name, is an error here rather than a wrong tree later. Links
@@ -2093,6 +2014,26 @@ pub fn is_extracted(cache_dir: &Path) -> bool {
 /// and the identity of the file it was read from.
 const EXTRACTED_FROM: &str = ".extracted-from-sha256";
 
+/// Whether a tar entry would land on, or under, one of the records smolvm
+/// keeps at the top of an extraction: its completion marker, and the artifact
+/// it was extracted from. Names are compared as the default macOS and Windows
+/// filesystems take two for the same one: with case folded, and without the
+/// trailing dots and spaces Win32 drops.
+fn names_extraction_record(entry_path: &Path) -> bool {
+    normalize_path(entry_path)
+        .components()
+        .find_map(|component| match component {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().to_uppercase()),
+            _ => None,
+        })
+        .is_some_and(|top| {
+            let top = top.trim_end_matches(['.', ' ']);
+            [EXTRACTION_MARKER, EXTRACTED_FROM]
+                .iter()
+                .any(|record| top == record.to_uppercase())
+        })
+}
+
 /// The identity of a file as the filesystem reports it: a file replaced,
 /// copied, rewritten or touched gets a new one (`ctime` cannot be set back).
 pub fn file_identity(path: &Path) -> std::io::Result<String> {
@@ -2257,20 +2198,67 @@ pub fn clear_for_extraction(cache_dir: &Path) -> std::io::Result<()> {
     if cache_dir.try_exists()? {
         // Stopping the daemon deliberately keeps its writable disks. A
         // cache miss (even a forced one) must never act as a data reset.
-        let daemon = cache_dir.join("daemon");
-        for disk in ["storage.ext4", "overlay.raw"] {
-            let path = daemon.join(disk);
-            if path.try_exists()? {
-                return Err(std::io::Error::other(format!(
-                    "cannot replace this extraction while it holds a persistent disk at {}. Back up and move the daemon directory first.",
-                    path.display()
-                )));
-            }
+        if let Some(path) = persistent_daemon_disk(cache_dir)? {
+            return Err(std::io::Error::other(format!(
+                "cannot replace this extraction while it holds a persistent disk at {}. Back up and move the daemon directory first.",
+                path.display()
+            )));
         }
         force_detach_layers_volume(cache_dir);
-        fs::remove_dir_all(cache_dir)?;
+        remove_extraction(cache_dir)?;
     }
     Ok(())
+}
+
+/// A packed app's writable disk kept in its cache entry, if there is one.
+fn persistent_daemon_disk(cache_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    for disk in ["storage.ext4", "overlay.raw"] {
+        let path = cache_dir.join("daemon").join(disk);
+        if path.try_exists()? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// Remove the tree an extraction left at `cache_dir`. The archive chose the
+/// modes of its directories, and one its owner may not write or search cannot
+/// be emptied: those get their owner's access back before a second try.
+fn remove_extraction(cache_dir: &Path) -> std::io::Result<()> {
+    let removed = match fs::remove_dir_all(cache_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    };
+    // Modes do not stop root, whose removal failed for another reason, and a
+    // machine's own process may be renaming what a mode change names.
+    #[cfg(unix)]
+    if removed.is_err() && unsafe { libc::geteuid() } != 0 {
+        restore_owner_access(cache_dir);
+        return fs::remove_dir_all(cache_dir);
+    }
+    removed
+}
+
+/// Give the owner access to every directory of the tree at `root`.
+#[cfg(unix)]
+fn restore_owner_access(root: &Path) {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        // The directory itself, never what a link in its place names.
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        set_mode(&dir, 0o700);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        pending.extend(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path()),
+        );
+    }
 }
 
 /// SHA-256 of a whole file, lowercase hex.
@@ -2731,6 +2719,7 @@ pub fn extract_sidecar(
             agent_version: None,
             digest_out: None,
             defer_memory_sync: None,
+            shared: false,
         },
     )
 }
@@ -2874,6 +2863,7 @@ pub fn extract_sidecar_for_agent(
             agent_version,
             digest_out: None,
             defer_memory_sync: None,
+            shared: false,
         },
     )
 }
@@ -2902,6 +2892,7 @@ pub fn extract_sidecar_for_agent_hashed(
             agent_version,
             digest_out: cfg!(unix).then_some(&mut observed),
             defer_memory_sync: None,
+            shared: false,
         },
     )?;
     Ok(observed.and_then(|mut proof| proof.digest_for(sidecar_path)))
@@ -2913,6 +2904,9 @@ struct ExtractContext<'a> {
     /// Set when a new extraction leaves its checkpoint RAM for a later
     /// write-back instead of syncing it; the marker is written first.
     defer_memory_sync: Option<&'a mut bool>,
+    /// The entry is in the shared store, where any artifact with this footer
+    /// checksum lands: its recorded SHA-256 decides whose it is.
+    shared: bool,
 }
 
 /// Core of [`extract_sidecar`]. `cap_cache` runs the LRU size-cap on
@@ -2938,8 +2932,9 @@ fn extract_sidecar_capped(
 ) -> std::io::Result<()> {
     let ExtractContext {
         agent_version,
-        digest_out,
+        mut digest_out,
         defer_memory_sync,
+        shared,
     } = context;
     if !sidecar_path.exists() {
         return Err(std::io::Error::new(
@@ -2963,6 +2958,23 @@ fn extract_sidecar_capped(
     let lock_file = crate::beneath::open_lock(&lock_path)?;
 
     lock_file_exclusive(&lock_file)?;
+
+    if shared && cache_dir.try_exists()? {
+        if shared_artifact_sha256_path(cache_dir).try_exists()? {
+            // Before anything below repairs the entry in place: another
+            // artifact must not be unpacked over this one's files.
+            ensure_shared_artifact_sha256_with_observed(
+                sidecar_path,
+                cache_dir,
+                digest_out.as_deref_mut().and_then(Option::as_mut),
+            )?;
+        } else {
+            // The digest is recorded before this lock is released, so a tree
+            // without one was left part-way, by an artifact nobody can name
+            // now. Unpacking over it would keep files that are not ours.
+            clear_for_extraction(cache_dir)?;
+        }
+    }
 
     // An entry whose image layers were removed after it was marked extracted
     // (a cache cleaner, or an older engine's size eviction) can't boot, and its
@@ -3035,21 +3047,38 @@ fn extract_sidecar_capped(
             Err(error) => return Err(error),
         },
     }
+    let known_digest = digest_out.as_ref().is_some_and(|digest| digest.is_some());
     let result = extract_sidecar_inner(
         sidecar_path,
         cache_dir,
         footer,
         debug,
         agent_version,
-        digest_out,
-    );
+        digest_out.as_deref_mut().filter(|_| !known_digest),
+    )
+    .and_then(|()| {
+        if shared {
+            ensure_shared_artifact_sha256_with_observed(
+                sidecar_path,
+                cache_dir,
+                digest_out.and_then(Option::as_mut),
+            )?;
+        }
+        Ok(())
+    });
 
     // If extraction failed mid-stream, partially extracted files remain on
-    // disk without a completion marker. Subsequent retries hit the same
-    // error at the same tar entry, never completing. Clean up the partial
-    // directory so the next attempt starts fresh.
-    if result.is_err() && cache_dir.exists() && !is_extracted(cache_dir) {
-        let _ = fs::remove_dir_all(cache_dir);
+    // disk. Subsequent retries hit the same error at the same tar entry,
+    // never completing. Clean up the partial directory so the next attempt
+    // starts fresh. Whatever marker it holds is not believed: past the
+    // cache-hit return above the entry is this call's, and this call failed.
+    // The marker goes first, in case the removal stops part-way.
+    // A packed app's own disks are never part of what failed.
+    if result.is_err() && cache_dir.exists() {
+        let _ = invalidate_extraction(cache_dir);
+        if matches!(persistent_daemon_disk(cache_dir), Ok(None)) {
+            let _ = remove_extraction(cache_dir);
+        }
     }
 
     // After a successful new extraction (cache miss — the early-return above
@@ -3250,15 +3279,16 @@ pub fn extract_sidecar_shared_with_options(
     options: SharedExtractOptions,
 ) -> std::io::Result<PathBuf> {
     let shared_dir = shared_pack_dir(shared_root, footer.checksum);
-    let was_extracted = is_extracted(&shared_dir);
+    // An entry no digest vouches for is extracted again below.
+    let was_extracted =
+        shared_artifact_sha256_path(&shared_dir).exists() && is_extracted(&shared_dir);
     let checkpoint = cfg!(target_os = "linux")
         && std::env::var_os("SMOLVM_DISABLE_CHECKPOINT_WRITEBACK").is_none()
         && crate::packer::read_manifest_from_sidecar(sidecar_path)
             .is_ok_and(|m| m.checkpoint.is_some());
     let defer = checkpoint && options.defer_memory_sync && host_boot_id().is_some();
     let mut deferred = false;
-    let capture_digest = cfg!(unix) && options.digest.is_none();
-    let mut observed_digest = options.digest;
+    let mut digest = options.digest;
     // cap_cache=false: never perform blind automatic LRU eviction here. Shared
     // entries are maintained explicitly by `smolvm pack prune`, which treats
     // each machine's `.pack-shared` pointer as a durable lease and therefore
@@ -3272,37 +3302,15 @@ pub fn extract_sidecar_shared_with_options(
         false,
         ExtractContext {
             agent_version: None,
-            digest_out: capture_digest.then_some(&mut observed_digest),
+            digest_out: (cfg!(unix) || digest.is_some()).then_some(&mut digest),
             defer_memory_sync: defer.then_some(&mut deferred),
+            shared: true,
         },
     )?;
     // With deferral requested, whoever extracted the entry owns its
     // write-back: this call when it extracted, otherwise the other extractor.
-    let overlap = checkpoint && !was_extracted && !defer;
-    if deferred {
-        ensure_shared_artifact_sha256_with_observed(
-            sidecar_path,
-            &shared_dir,
-            observed_digest.as_mut(),
-        )?;
-    } else if overlap {
-        let memory = shared_dir.join("checkpoint/memory.bin");
-        overlap_checkpoint_writeback(
-            || File::open(&memory)?.sync_all(),
-            || {
-                ensure_shared_artifact_sha256_with_observed(
-                    sidecar_path,
-                    &shared_dir,
-                    observed_digest.as_mut(),
-                )
-            },
-        )?;
-    } else {
-        ensure_shared_artifact_sha256_with_observed(
-            sidecar_path,
-            &shared_dir,
-            observed_digest.as_mut(),
-        )?;
+    if checkpoint && !was_extracted && !defer {
+        File::open(shared_dir.join("checkpoint/memory.bin"))?.sync_all()?;
     }
     // Lock down the store so a dropped per-VM uid can't read the shared copy
     // directly (it must go through its idmapped mount). Best-effort: traversal
@@ -5695,9 +5703,6 @@ fn post_process_extraction(
         }
     }
 
-    // Write marker file
-    crate::beneath::write(cache_dir, &[EXTRACTION_MARKER], b"")?;
-
     // Make libraries executable (they need to be loadable).
     let lib_dir = cache_dir.join("lib");
     if lib_dir.exists() {
@@ -5720,6 +5725,10 @@ fn post_process_extraction(
             }
         }
     }
+
+    // Write marker file, last: a step that fails above (a pack whose `lib` is
+    // not a directory) must not leave an entry that claims to be whole.
+    crate::beneath::write(cache_dir, &[EXTRACTION_MARKER], b"")?;
 
     Ok(())
 }
@@ -7981,6 +7990,57 @@ mod tests {
         }
     }
 
+    // The completion marker and the record of the artifact an extraction came
+    // from are smolvm's to write: an archive that names either among a pack's
+    // or checkpoint's own files is refused before anything lands, under any
+    // spelling that reaches the same name. A guest tree, and a directory
+    // below the top, are not read for them.
+    #[test]
+    fn pack_level_unpack_refuses_smolvm_extraction_records() {
+        for name in [
+            EXTRACTION_MARKER,
+            EXTRACTED_FROM,
+            ".smolvm-extracted/inside",
+            ".SMOLVM-Extracted",
+            ".extracted-from-\u{17f}ha256",
+            ".smolvm-extracted. .",
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let dest = temp_dir.path().join("dest");
+            fs::create_dir(&dest).unwrap();
+            let tar = layer_tar_with(temp_dir.path(), &["lib/kept", name]);
+            let mut archive = tar::Archive::new(File::open(&tar).unwrap());
+            let error = safe_unpack(&mut archive, &dest).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{name}");
+            assert!(error.to_string().contains("reserved"), "{name}: {error}");
+            let landed: Vec<_> = fs::read_dir(&dest)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(landed, ["lib"], "{name} not created");
+        }
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let tar = layer_tar_with(temp_dir.path(), &["layers/.smolvm-extracted"]);
+        let mut archive = tar::Archive::new(File::open(&tar).unwrap());
+        safe_unpack(&mut archive, &dest).unwrap();
+        assert!(dest.join("layers").join(EXTRACTION_MARKER).is_file());
+
+        let tar = layer_tar_with(temp_dir.path(), &[EXTRACTION_MARKER, EXTRACTED_FROM]);
+        let mut archive = tar::Archive::new(File::open(&tar).unwrap());
+        safe_unpack_guest_tree(
+            &mut archive,
+            &dest,
+            &SafeUnpackLimits::from_env(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(dest.join(EXTRACTION_MARKER).is_file() && dest.join(EXTRACTED_FROM).is_file());
+    }
+
     /// The version that shipped in the pack this was written for. A regression
     /// here is not cosmetic: crediting an old pack with staging support hands
     /// its agent an empty `/packed_layers` and the machine never boots.
@@ -9685,6 +9745,61 @@ mod tests {
         assert!(reuse(later()));
         assert!(reuse(later()));
         assert_eq!(hashed.get(), 2, "known by its new identity, not read again");
+    }
+
+    /// A pack cannot vouch for its own extraction. One that carries the
+    /// completion marker and a trusted artifact's digest is refused, and what
+    /// it had unpacked goes with it, so there is no entry for that artifact to
+    /// reuse; nor does a pack leave one that fails only once its files are in
+    /// place.
+    #[test]
+    fn a_failed_extraction_leaves_no_entry_for_another_artifact() {
+        let temp = tempfile::tempdir().unwrap();
+        let trusted = temp.path().join("trusted.smolmachine");
+        fs::write(&trusted, b"trusted pack").unwrap();
+        let digest = format!("{}\n", file_sha256(&trusted).unwrap());
+        let cache = temp.path().join("deadbeef");
+        let reusable = || {
+            extracted_from(&cache, &trusted, || file_sha256(&trusted))
+                .unwrap()
+                .0
+        };
+        let regular = |builder: &mut tar::Builder<Vec<u8>>, name: &str, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, data).unwrap();
+        };
+
+        let mut builder = tar::Builder::new(Vec::new());
+        regular(&mut builder, "lib/libkrunfw.so.5", b"another pack's");
+        regular(&mut builder, EXTRACTION_MARKER, b"");
+        regular(&mut builder, EXTRACTED_FROM, digest.as_bytes());
+        // Refused on its own account, and last: no later step would have
+        // replaced the records above.
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        builder
+            .append_link(&mut link, "refused", "anything")
+            .unwrap();
+        let (colliding, footer) = checkpoint_file(temp.path(), &builder.into_inner().unwrap(), b"");
+        extract_sidecar(&colliding, &cache, &footer, true, false).unwrap_err();
+        assert!(!cache.exists(), "a refused pack's files are not kept");
+        assert!(!reusable());
+
+        // Unpacks whole, and fails after: `lib` is where the libraries go.
+        #[cfg(unix)]
+        {
+            let mut builder = tar::Builder::new(Vec::new());
+            regular(&mut builder, "lib", b"not a directory");
+            let (colliding, footer) =
+                checkpoint_file(temp.path(), &builder.into_inner().unwrap(), b"");
+            extract_sidecar(&colliding, &cache, &footer, true, false).unwrap_err();
+            assert!(!cache.exists(), "a failed extraction is not kept");
+            assert!(!reusable());
+        }
     }
 
     #[test]
@@ -12780,5 +12895,196 @@ mod sparse_copy_differential_tests {
 
         sparse_copy(&src, &dst).expect("copy");
         assert!(files_equal(&dst, &src));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod shared_identity_tests {
+    use super::*;
+
+    enum Member<'a> {
+        Regular(&'a str, &'a [u8]),
+        Dir(&'a str, u32),
+        /// Refused among a pack's own files.
+        Link(&'a str),
+    }
+    use Member::*;
+
+    /// A pack with these members, listing `layer` in its manifest, and the
+    /// footer checksum every pack here shares: anyone can pick a CRC-32.
+    fn pack(path: &Path, members: &[Member], layer: Option<&str>) -> PackFooter {
+        let encoder = zstd::stream::Encoder::new(fs::File::create(path).unwrap(), 1).unwrap();
+        let mut tar = tar::Builder::new(encoder);
+        for member in members {
+            let mut header = tar::Header::new_gnu();
+            match member {
+                Regular(name, data) => {
+                    header.set_mode(0o644);
+                    header.set_size(data.len() as u64);
+                    tar.append_data(&mut header, name, *data).unwrap();
+                }
+                Dir(name, mode) => {
+                    header.set_entry_type(tar::EntryType::Directory);
+                    header.set_mode(*mode);
+                    header.set_size(0);
+                    tar.append_data(&mut header, name, &[][..]).unwrap();
+                }
+                Link(name) => {
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    header.set_size(0);
+                    tar.append_link(&mut header, name, "anything").unwrap();
+                }
+            }
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        let mut manifest = crate::format::PackManifest::new(
+            "image".into(),
+            "sha256:0".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        if let Some(path) = layer {
+            manifest.assets.layers.push(crate::format::LayerEntry {
+                digest: "sha256:1".into(),
+                path: path.into(),
+                size: 1,
+            });
+        }
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let assets_size = fs::metadata(path).unwrap().len();
+        let footer = PackFooter {
+            stub_size: 0,
+            assets_offset: 0,
+            assets_size,
+            manifest_offset: assets_size,
+            manifest_size: manifest.len() as u64,
+            checksum: 0x0bad_c0de,
+        };
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(&manifest).unwrap();
+        file.write_all(&footer.to_bytes()).unwrap();
+        footer
+    }
+
+    struct Store {
+        temp: tempfile::TempDir,
+    }
+
+    impl Store {
+        fn new() -> Self {
+            Self {
+                temp: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn extract(&self, name: &str, members: &[Member]) -> std::io::Result<PathBuf> {
+            self.extract_with_layer(name, members, None)
+        }
+
+        fn extract_with_layer(
+            &self,
+            name: &str,
+            members: &[Member],
+            layer: Option<&str>,
+        ) -> std::io::Result<PathBuf> {
+            let sidecar = self.temp.path().join(name);
+            // The same file every time: a manifest records when it was made.
+            let footer = if sidecar.exists() {
+                crate::packer::read_footer_from_sidecar(&sidecar).unwrap()
+            } else {
+                pack(&sidecar, members, layer)
+            };
+            extract_sidecar_shared(&sidecar, &self.root(), &footer, false)
+        }
+
+        fn root(&self) -> PathBuf {
+            self.temp.path().join("shared")
+        }
+
+        fn trusted(&self) -> String {
+            let dir = self
+                .extract("trusted", &[Regular("overlay.raw", b"trusted")])
+                .unwrap();
+            assert!(!dir.join("planted").exists());
+            fs::read_to_string(dir.join("overlay.raw")).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_refused_pack_leaves_nothing_for_the_next_one() {
+        for members in [
+            // Claims to be whole, then fails.
+            vec![
+                Regular("overlay.raw", b"other"),
+                Regular("planted", b"x"),
+                Regular(EXTRACTION_MARKER, b""),
+                Link("refused"),
+            ],
+            // Fails once its files are all in place.
+            vec![
+                Regular("overlay.raw", b"other"),
+                Regular("lib", b"not a directory"),
+            ],
+            // Leaves directories its owner may not empty.
+            vec![
+                Dir("planted", 0o755),
+                Regular("planted/file", b"x"),
+                Dir("planted", 0o555),
+                Regular("overlay.raw", b"other"),
+                Regular("lib", b"not a directory"),
+            ],
+        ] {
+            let store = Store::new();
+            store.extract("other", &members).unwrap_err();
+            assert_eq!(store.trusted(), "trusted");
+        }
+    }
+
+    #[test]
+    fn a_tree_without_a_recorded_artifact_is_not_reused() {
+        for complete in [false, true] {
+            let store = Store::new();
+            let dir = shared_pack_dir(&store.root(), 0x0bad_c0de);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("overlay.raw"), b"other").unwrap();
+            fs::write(dir.join("planted"), b"x").unwrap();
+            if complete {
+                mark_extracted(&dir).unwrap();
+            }
+            assert_eq!(store.trusted(), "trusted");
+        }
+    }
+
+    /// A pack listing a layer the entry lacks would have the entry repaired by
+    /// extracting again: not from a different artifact.
+    #[test]
+    fn another_pack_cannot_repair_an_entry_with_its_own_files() {
+        let store = Store::new();
+        assert_eq!(store.trusted(), "trusted");
+        let error = store
+            .extract_with_layer(
+                "other",
+                &[Regular("overlay.raw", b"other"), Regular("planted", b"x")],
+                Some("layers/aaaa.tar"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("collision"), "{error}");
+        assert_eq!(store.trusted(), "trusted");
+    }
+
+    #[test]
+    fn a_failed_extraction_keeps_a_packed_apps_disks() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("entry");
+        fs::create_dir_all(cache.join("daemon")).unwrap();
+        fs::write(cache.join("daemon/storage.ext4"), b"saved").unwrap();
+        let sidecar = temp.path().join("pack");
+        let footer = pack(&sidecar, &[Link("refused")], None);
+        extract_sidecar(&sidecar, &cache, &footer, false, false).unwrap_err();
+        assert!(!is_extracted(&cache));
+        assert_eq!(
+            fs::read(cache.join("daemon/storage.ext4")).unwrap(),
+            b"saved"
+        );
     }
 }
