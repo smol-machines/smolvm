@@ -699,8 +699,8 @@ impl EmbeddedRuntime {
 
     /// Reclaim shim-managed sandbox VMs whose process is gone (node reboot or a
     /// shim crash left the record + disks behind). See
-    /// [`control::reconcile_runtime_machines`]. Returns the count reclaimed.
-    pub fn reconcile_runtime_machines(&self) -> Result<usize> {
+    /// [`control::reconcile_runtime_machines`]. Returns the names reclaimed.
+    pub fn reconcile_runtime_machines(&self) -> Result<Vec<String>> {
         control::reconcile_runtime_machines(&self.db)
     }
 

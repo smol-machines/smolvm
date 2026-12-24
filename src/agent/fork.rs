@@ -2142,9 +2142,15 @@ fn verify_rotated_layer(file: &File, dest: &Path) -> Result<()> {
 }
 
 /// Open a disk layer to read its header: never through a link at its name,
-/// never blocking on a FIFO, only a regular file.
+/// never blocking on a FIFO, only a regular file. A layer's header names the
+/// next one, and its VMM may have written any path there, so what is at the
+/// name is looked at before it is opened: opening a device can itself have
+/// an effect.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_disk_header(path: &Path) -> std::io::Result<File> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     let file = crate::nofollow::open_file(path, false)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
@@ -3968,7 +3974,15 @@ pub(crate) fn prepare_forks_reusing(
                     )
                 })
         {
-            if let Err(error) = super::virtiofs::record_snapshot_window(&snapshot_dir, window) {
+            // The generation is the VMM's by now, and so is the machine
+            // directory above its index: it is entered from there without
+            // following a link, as everything else in it is.
+            let recorded = match snapshot_parts(&snapshot_dir) {
+                Some((machine, root, id)) => crate::nofollow::pin_dir(machine, &[root, id], false),
+                None => crate::nofollow::pin_dir(&snapshot_dir, &[], false),
+            }
+            .and_then(|held| super::virtiofs::record_snapshot_window(&held, window));
+            if let Err(error) = recorded {
                 tracing::warn!(%golden, %error, "could not record the snapshot DAX window; clones use the legacy window");
             }
         }
@@ -6295,6 +6309,21 @@ tmpfs /tmp tmpfs rw 0 0
             .unwrap_err()
             .to_string()
             .contains("cycle"));
+    }
+
+    /// A layer's VMM can name a terminal it holds as the layer's backing. The
+    /// server that measures the chain refuses it without taking it as its
+    /// controlling terminal, which the VMM could then hang up to kill it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_named_as_a_backing_is_refused_and_never_the_controlling_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let top = temp.path().join("storage.qcow2");
+        assert!(!crate::nofollow::takes_controlling_terminal(|terminal| {
+            write_test_qcow2(&top, Some(terminal.to_str().unwrap()));
+            assert!(qcow2_backing_depth(&top).is_err());
+            assert!(open_disk_header(terminal).is_err());
+        }));
     }
 
     #[cfg(target_os = "linux")]

@@ -5,11 +5,18 @@
 
 use crate::data::consts::BYTES_PER_MIB;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek};
 use std::path::Path;
 
 /// Maximum log file size before rotation (10 MB).
 pub(crate) const MAX_LOG_SIZE: u64 = 10 * BYTES_PER_MIB;
+
+/// Most that one rotation copies out of a live log: its tail. A log is
+/// checked at intervals, so it passes [`MAX_LOG_SIZE`] by what its writer
+/// managed in between. Beyond that its length is whatever its owner set (the
+/// VM's uid under a root server, and a hole costs it nothing), and neither
+/// the space nor the time a rotation takes may be the owner's choice.
+const MAX_ROTATED_SIZE: u64 = 2 * MAX_LOG_SIZE;
 
 /// Maximum number of rotated log files to keep.
 pub(crate) const MAX_LOG_FILES: usize = 3;
@@ -102,6 +109,9 @@ fn rotate_if_larger_than(log_path: &Path, limit: u64) -> io::Result<bool> {
 /// the copy and the truncate are lost. We minimise that window by truncating
 /// immediately after the copy; under active writing a tiny loss is the accepted
 /// copy-truncate semantics.
+///
+/// The copy is the live log's last [`MAX_ROTATED_SIZE`] bytes at most; what
+/// a longer log held before them is dropped with the truncate.
 pub fn rotate(log_path: &Path) -> io::Result<()> {
     // The log's directory may belong to a less privileged uid than the
     // caller (the VM's, under a root server), so no name in it is followed:
@@ -133,7 +143,11 @@ pub fn rotate(log_path: &Path) -> io::Result<()> {
         options.mode(0o600);
     }
     let mut rotated = options.open(&first_rotated)?;
-    io::copy(&mut live, &mut rotated)?;
+    // The length is the file owner's to set, so it only says where the tail
+    // starts: the copy itself is capped, whatever the file holds by then.
+    let skipped = live.metadata()?.len().saturating_sub(MAX_ROTATED_SIZE);
+    live.seek(io::SeekFrom::Start(skipped))?;
+    io::copy(&mut (&live).take(MAX_ROTATED_SIZE), &mut rotated)?;
     live.set_len(0)?;
 
     Ok(())
@@ -298,6 +312,41 @@ mod tests {
         std::os::unix::fs::symlink(&target, &log).unwrap();
         cleanup_logs(&log).unwrap();
         assert!(target.exists());
+    }
+
+    #[test]
+    fn test_rotation_copies_a_bounded_tail_of_an_oversized_log() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("agent-console.log");
+        // A length its owner chose and never wrote: one `ftruncate` by the
+        // VM's uid, with a real line at either end.
+        let mut file = fs::File::create(&log).unwrap();
+        file.write_all(b"first line\n").unwrap();
+        file.set_len(4 * MAX_ROTATED_SIZE).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(b"last line\n").unwrap();
+        drop(file);
+
+        assert!(rotate_if_needed(&log).unwrap());
+        let rotated = fs::read(dir.path().join("agent-console.log.1")).unwrap();
+        assert_eq!(rotated.len() as u64, MAX_ROTATED_SIZE);
+        assert!(rotated.ends_with(b"last line\n"));
+        assert_eq!(fs::metadata(&log).unwrap().len(), 0);
+
+        // A log within the cap is still copied whole.
+        fs::write(&log, b"whole log\n").unwrap();
+        rotate(&log).unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("agent-console.log.1")).unwrap(),
+            b"whole log\n"
+        );
+        assert_eq!(
+            fs::metadata(dir.path().join("agent-console.log.2"))
+                .unwrap()
+                .len(),
+            MAX_ROTATED_SIZE
+        );
     }
     use std::io::Write;
     use tempfile::TempDir;

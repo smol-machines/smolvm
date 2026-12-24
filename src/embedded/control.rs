@@ -1026,9 +1026,10 @@ pub(crate) fn delete_vm_locked(db: &SmolvmDb, name: &str) -> Result<()> {
 /// alive, and only via [`delete_vm`] (DB record + disk images, never a signal) —
 /// so a reused pid is never harmed and a user's CLI/SDK machine is never touched.
 /// The liveness check is start-time verified, so a pid reused by an unrelated
-/// process reads as not-alive. Best-effort; returns the count reclaimed.
-pub fn reconcile_runtime_machines(db: &SmolvmDb) -> Result<usize> {
-    let mut reclaimed = 0;
+/// process reads as not-alive. Best-effort; returns the names reclaimed, so
+/// the caller can remove what it kept for them.
+pub fn reconcile_runtime_machines(db: &SmolvmDb) -> Result<Vec<String>> {
+    let mut reclaimed = Vec::new();
     for (name, record) in db.list_vms()? {
         if record.runtime_managed
             && record.state == RecordState::Running
@@ -1036,8 +1037,8 @@ pub fn reconcile_runtime_machines(db: &SmolvmDb) -> Result<usize> {
         {
             match delete_vm(db, &name) {
                 Ok(()) => {
-                    reclaimed += 1;
                     tracing::info!(machine = %name, "reconcile: reclaimed stale sandbox VM (record + disks)");
+                    reclaimed.push(name);
                 }
                 Err(e) => {
                     tracing::warn!(machine = %name, error = %e, "reconcile: failed to reclaim stale sandbox VM")
@@ -1225,7 +1226,7 @@ mod tests {
 
         let reclaimed = reconcile_runtime_machines(&db).unwrap();
 
-        assert_eq!(reclaimed, 1);
+        assert_eq!(reclaimed, ["sandbox-stale"]);
         assert!(
             db.get_vm("sandbox-stale").unwrap().is_none(),
             "dead sandbox reclaimed"

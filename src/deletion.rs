@@ -160,7 +160,9 @@ fn remove_data_dir(name: &str, runtime: &Path) -> Result<()> {
         Err(error) => return Err(Error::storage("inspect machine data", error.to_string())),
     }
     for attempt in 1..=6 {
-        match std::fs::remove_dir_all(runtime) {
+        // Not `std::fs::remove_dir_all`, which recurses once per level: the
+        // machine's own user chose how deep this tree is.
+        match crate::util::remove_dir_all_flat(runtime) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempt < 6 => {

@@ -154,9 +154,16 @@ pub(crate) fn running_window(vm_dir: &Path, pid: u32, pid_start_time: u64) -> Op
 
 /// Record, in a snapshot or installed checkpoint, the window its guest booted
 /// with. Without the file the snapshot restores with the legacy window.
-pub(crate) fn record_snapshot_window(snapshot_dir: &Path, window: u64) -> std::io::Result<()> {
+///
+/// A snapshot lies in a machine's directory, which may be a VMM's: it is
+/// taken held open ([`crate::nofollow::PinnedDir`]), so the record lands in
+/// that very directory and not where a link left on the way to it points.
+pub(crate) fn record_snapshot_window(
+    snapshot: &crate::nofollow::PinnedDir,
+    window: u64,
+) -> std::io::Result<()> {
     atomic_write(
-        &snapshot_dir.join(PACKED_LAYERS_WINDOW_FILE),
+        &snapshot.join(PACKED_LAYERS_WINDOW_FILE),
         format!("{window}\n").as_bytes(),
     )
 }
@@ -226,7 +233,8 @@ mod tests {
             super::packed_layers_window_for_launch(Some(dir.path())),
             super::LEGACY_PACKED_LAYERS_DAX_WINDOW
         );
-        super::record_snapshot_window(dir.path(), super::PACKED_LAYERS_DAX_WINDOW).unwrap();
+        let held = crate::nofollow::pin_dir(dir.path(), &[], false).unwrap();
+        super::record_snapshot_window(&held, super::PACKED_LAYERS_DAX_WINDOW).unwrap();
         assert_eq!(
             super::packed_layers_window_for_launch(Some(dir.path())),
             super::PACKED_LAYERS_DAX_WINDOW
@@ -249,6 +257,30 @@ mod tests {
     }
 
     use super::*;
+
+    /// A VMM owns its machine's directory and can swap a snapshot's path for
+    /// a link to another machine's restore while root records the window.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_snapshot_window_is_recorded_in_the_held_snapshot_not_through_a_link() {
+        let machine = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(machine.path().join("s/id")).unwrap();
+        let held = crate::nofollow::pin_dir(machine.path(), &["s", "id"], false).unwrap();
+        std::fs::rename(machine.path().join("s"), machine.path().join("moved")).unwrap();
+        std::fs::create_dir(machine.path().join("s")).unwrap();
+        std::os::unix::fs::symlink(other.path(), machine.path().join("s/id")).unwrap();
+
+        record_snapshot_window(&held, PACKED_LAYERS_DAX_WINDOW).unwrap();
+        assert!(!other.path().join(PACKED_LAYERS_WINDOW_FILE).exists());
+        assert!(machine
+            .path()
+            .join("moved/id")
+            .join(PACKED_LAYERS_WINDOW_FILE)
+            .is_file());
+        // and a snapshot that is a link already is never held
+        assert!(crate::nofollow::pin_dir(machine.path(), &["s", "id"], false).is_err());
+    }
 
     #[test]
     fn dax_windows_follow_architecture_support() {

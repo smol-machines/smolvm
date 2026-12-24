@@ -629,7 +629,18 @@ impl ApiState {
                     match self.db.remove_vm(&name) {
                         Ok(Some(_)) => {
                             let dir = crate::agent::vm_data_dir(&name);
-                            if let Err(error) = std::fs::remove_dir_all(&dir) {
+                            // As a delete does: what the dead VMM left running
+                            // as the machine's uid goes, and the uid is
+                            // released, before the directory whose owner names
+                            // that uid. A machine created under the name later
+                            // must not be handed a uid something still runs as.
+                            if let Err(error) =
+                                crate::agent::cleanup_dead_vm_runtime_at(&name, &self.db, &dir)
+                            {
+                                tracing::warn!(machine = %name, error = %error, "failed to clean dead machine runtime state");
+                            }
+                            crate::process::free_vm_uid(&crate::agent::vm_uid_registry_dir(), &dir);
+                            if let Err(error) = crate::util::remove_dir_all_flat(&dir) {
                                 if error.kind() != std::io::ErrorKind::NotFound {
                                     tracing::warn!(machine = %name, error = %error, "failed to remove dead machine data dir");
                                 }
@@ -2801,6 +2812,39 @@ mod tests {
         // Name should be available for reuse
         let token = SmolvmDb::create_reservation_token();
         assert!(state.reserve_machine_name("dead-machine", &token).is_ok());
+    }
+
+    /// A dead ephemeral machine removed at startup gives its per-VM uid back
+    /// with its data dir. Left registered to the name, the uid would go to the
+    /// next machine of that name with no check that nothing still runs as it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_load_persisted_machines_releases_a_dead_ephemeral_machines_uid() {
+        let (_dir, state) = temp_api_state();
+
+        let mut record = VmRecord::new("dead-uid-machine".into(), 1, 512, vec![], vec![], false);
+        record.pid = Some(i32::MAX);
+        record.state = RecordState::Running;
+        record.ephemeral = true;
+        state.db.insert_vm("dead-uid-machine", &record).unwrap();
+
+        // The machine's uid as the allocator records it: a marker in the
+        // registry naming the data dir, and the dir's own cache of the uid.
+        let data_dir = crate::agent::vm_data_dir("dead-uid-machine");
+        let registry = crate::agent::vm_uid_registry_dir();
+        let marker = registry.join("101999901");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::write(data_dir.join(".vm-uid"), b"101999901").unwrap();
+        std::fs::write(&marker, data_dir.file_name().unwrap().as_encoded_bytes()).unwrap();
+
+        assert!(state.load_persisted_machines().is_empty());
+
+        assert!(!data_dir.exists());
+        assert!(
+            !marker.exists(),
+            "dead machine's uid should be released with its data dir"
+        );
     }
 
     #[test]

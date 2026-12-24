@@ -1815,8 +1815,9 @@ pub struct MachineInfo {
     pub shared_memory_mapped_mb: Option<u64>,
     /// Actual host disk consumed by this machine's data dir, in MiB (real blocks of
     /// the sparse disk images, not provisioned capacity). An instantaneous gauge the
-    /// control integrates over time for active-disk billing. Omitted when the data
-    /// dir can't be read.
+    /// control integrates over time for active-disk billing, measured at most every
+    /// 30 seconds. Omitted when the data dir can't be read or is still being
+    /// measured for the first time.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(example = 256)]
     pub disk_used_mb: Option<u64>,

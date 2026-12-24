@@ -268,7 +268,8 @@ pub(crate) fn open_disk_nonblocking(path: &Path) -> std::io::Result<std::fs::Fil
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        // O_NOCTTY: a chain may name a terminal, which must not become ours
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
@@ -850,7 +851,7 @@ fn open_copy_source(src: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let source = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(src)?;
     if !source.metadata()?.is_file() {
         return Err(std::io::Error::new(
@@ -1059,6 +1060,19 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert!(clone_or_copy_file(&src, &dir.path().join("copy")).is_err());
         assert!(open_disk_nonblocking(&src).is_err());
+    }
+
+    /// A copy's source or an inspected disk that a VMM made a terminal it
+    /// holds is refused, and never becomes this process's controlling
+    /// terminal, which the VMM could then hang up to kill a server.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_source_never_becomes_the_controlling_terminal() {
+        assert!(!crate::nofollow::takes_controlling_terminal(|terminal| {
+            assert!(open_copy_source(terminal).is_err());
+            assert!(open_disk_nonblocking(terminal).is_err());
+            assert!(open_disk(terminal, false).is_err());
+        }));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

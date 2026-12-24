@@ -560,6 +560,15 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
             eprintln!("[vm-access] refusing to boot: {e}");
             crate::process::exit_child(1);
         }
+        // The startup log was created as root (by the launcher, as this
+        // process's stderr), so it is root's in a directory that is `uid`'s.
+        // The size cap started below runs as `uid` and has to open the log to
+        // rotate it: hand it over now, or the cap fails on every pass and the
+        // guest grows the log without bound.
+        if let Err(e) = crate::process::give_log(&config.startup_error_log, uid, gid) {
+            eprintln!("[uid-drop] cannot hand over the startup log, refusing to boot: {e}");
+            crate::process::exit_child(1);
+        }
         if let Err(e) = crate::process::drop_privileges(uid, gid) {
             eprintln!("[uid-drop] failed, refusing to boot over-privileged: {e}");
             crate::process::exit_child(1);

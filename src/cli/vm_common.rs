@@ -4492,11 +4492,30 @@ pub fn cleanup_orphaned_ephemeral_vms_bounded(limit: usize) {
     let now = smolvm::util::current_timestamp();
     for name in orphaned_ephemeral_names(&vms, smolvm::process::is_alive, now, limit) {
         tracing::debug!(name = %name, "cleaning up orphaned ephemeral VM");
-        let _ = db.remove_vm(name);
-        let dir = smolvm::agent::vm_data_dir(name);
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+        remove_orphaned_ephemeral_vm(&db, name);
+    }
+}
+
+/// Remove one orphaned ephemeral VM: its record, then its data directory the
+/// way a delete removes one. Under per-VM uid isolation the directory's owner
+/// is what names the machine's uid, so whatever its dead VMM left running as
+/// that uid is killed, and the uid released, while the directory still exists.
+/// Removing it first would leave nothing a later start could sweep by, and the
+/// uid registered to the name: the next machine of that name would be handed
+/// the uid those processes still run as.
+fn remove_orphaned_ephemeral_vm(db: &SmolvmDb, name: &str) {
+    // Refused, or gone since the listing: the machine is another process's now,
+    // and so are its processes and its directory.
+    if !matches!(db.remove_vm(name), Ok(Some(_))) {
+        return;
+    }
+    if let Err(e) = smolvm::agent::cleanup_dead_vm_runtime(name) {
+        tracing::warn!(error = %e, name, "failed to clean orphaned ephemeral VM runtime state");
+    }
+    let dir = smolvm::agent::vm_data_dir(name);
+    smolvm::process::free_vm_uid(&smolvm::agent::vm_uid_registry_dir(), &dir);
+    if dir.exists() {
+        let _ = smolvm::util::remove_dir_all_flat(&dir);
     }
 }
 
@@ -4794,6 +4813,54 @@ mod init_runner_tests {
             ),
             vec!["starting"]
         );
+    }
+
+    // An orphan's per-VM uid goes back to the allocator with its data dir.
+    // Left registered to the name, it went to the next machine of that name
+    // unchecked, along with whatever the dead VMM had left running as it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_orphaned_ephemeral_vm_gives_its_uid_back() {
+        use smolvm::config::VmRecord;
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = SmolvmDb::open_at(&db_dir.path().join("test.db")).unwrap();
+        let name = format!("orphan-uid-{}", SmolvmDb::create_reservation_token());
+        let mut record = VmRecord::new(name.clone(), 1, 256, vec![], vec![], false);
+        record.ephemeral = true;
+        record.pid = Some(i32::MAX);
+        db.insert_vm(&name, &record).unwrap();
+
+        // The uid as the allocator records it: a registry marker naming the
+        // data dir, and the dir's own cache of the uid.
+        let data = smolvm::agent::vm_data_dir(&name);
+        let registry = smolvm::agent::vm_uid_registry_dir();
+        let marker = registry.join("101999902");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::write(data.join(".vm-uid"), b"101999902").unwrap();
+        std::fs::write(&marker, data.file_name().unwrap().as_encoded_bytes()).unwrap();
+
+        remove_orphaned_ephemeral_vm(&db, &name);
+
+        assert!(db.get_vm(&name).unwrap().is_none());
+        assert!(!data.exists(), "{} was left behind", data.display());
+        assert!(!marker.exists(), "the orphan's uid is still registered");
+    }
+
+    // A record gone since the listing is another process's: neither its
+    // processes nor its data dir are this sweep's to take.
+    #[test]
+    fn a_record_removed_meanwhile_keeps_its_data() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = SmolvmDb::open_at(&db_dir.path().join("test.db")).unwrap();
+        let name = format!("orphan-gone-{}", SmolvmDb::create_reservation_token());
+        let data = smolvm::agent::vm_data_dir(&name);
+        std::fs::create_dir_all(&data).unwrap();
+
+        remove_orphaned_ephemeral_vm(&db, &name);
+
+        assert!(data.exists());
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     fn sample_image_info(env: Vec<&str>, workdir: Option<&str>, user: Option<&str>) -> ImageInfo {

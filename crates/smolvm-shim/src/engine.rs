@@ -38,16 +38,7 @@ use smolvm::network::NetworkBackend;
 use smolvm_protocol::{AgentRequest, AgentResponse};
 
 use crate::backend::{ExitInfo, ExitWatch, PodBackend, ProcessSpec, Stdio};
-
-/// Nominal guest target recorded on the sandbox's single [`HostMount`]
-/// (host side: `<bundle>/podshare`). `HostMount` targets only take effect for
-/// container `Run` mount tuples, which the pod datapath doesn't use — the
-/// actual guest mount is performed by [`mount_pod_share_in_guest`] at
-/// [`POD_SHARE_GUEST_MOUNT`].
-/// Host root for pod shares — a dedicated, non-protected location (the OCI
-/// bundle lives under /run/containerd, which the engine's mount validation
-/// rejects). One `<id>/podshare` subdir per sandbox.
-const POD_SHARE_HOST_ROOT: &str = "/var/lib/containerd-shim-smolvm";
+use smolvm::process::POD_SHARE_HOST_ROOT;
 
 /// Reap the sandbox's host share after its VM has been deleted. The sandbox id
 /// must be one path component: containerd supplies it, but it must never be
@@ -138,6 +129,11 @@ pub(crate) fn remove_sandbox_share(id: &str) -> std::io::Result<()> {
     remove_sandbox_share_at(Path::new(POD_SHARE_HOST_ROOT), id)
 }
 
+/// Nominal guest target recorded on the sandbox's single [`HostMount`]
+/// (host side: `<bundle>/podshare`). `HostMount` targets only take effect for
+/// container `Run` mount tuples, which the pod datapath doesn't use — the
+/// actual guest mount is performed by [`mount_pod_share_in_guest`] at
+/// [`POD_SHARE_GUEST_MOUNT`].
 const POD_SHARE_GUEST_PATH: &str = "/podshare";
 
 /// Where the agent's pod handlers resolve `PodCreate.rootfs_rel` from:
@@ -355,8 +351,18 @@ impl EnginePodBackend {
         static RECONCILED: std::sync::Once = std::sync::Once::new();
         RECONCILED.call_once(|| match smolvm::embedded::runtime() {
             Ok(rt) => match rt.reconcile_runtime_machines() {
-                Ok(n) if n > 0 => log::info!("reclaimed {n} stale sandbox VM(s) at startup"),
-                Ok(_) => {}
+                Ok(names) => {
+                    // The share holds copies of the pod's volumes, Secrets
+                    // among them, and containerd never asks for its removal.
+                    for name in &names {
+                        if let Err(e) = remove_sandbox_share(name) {
+                            log::warn!("remove share of stale sandbox {name}: {e}");
+                        }
+                    }
+                    if !names.is_empty() {
+                        log::info!("reclaimed {} stale sandbox VM(s) at startup", names.len());
+                    }
+                }
                 Err(e) => log::warn!("startup sandbox reconcile failed: {e}"),
             },
             Err(e) => log::warn!("startup sandbox reconcile: runtime unavailable: {e}"),
