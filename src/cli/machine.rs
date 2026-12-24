@@ -1939,6 +1939,7 @@ impl RunCmd {
                 // `--from` rejects the egress flags at parse time
                 // (`conflicts_with_all`), so there is no policy to carry.
                 egress: None,
+                gpu_override: None,
                 // `--from` conflicts with `--secret-env`/`--secret-file` at parse
                 // time, so there are never CLI secret refs to forward here.
                 secret_refs: Default::default(),
@@ -2045,17 +2046,18 @@ impl RunCmd {
                     debug: false,
                     cuda: params.cuda,
                     auto_graph: self.auto_graph,
-                    // A user-supplied artifact's manifest keeps deciding the
-                    // network default (no override), but any allow-list / DNS
-                    // filter from the flags or Smolfile must still be enforced.
+                    // The user named an image, so the network and the GPU are
+                    // on only when the flags or the Smolfile ask for them.
                     egress: Some(crate::cli::pack_run::ResolvedEgressPolicy {
-                        network_override: None,
+                        network_override: Some(params.net),
+                        image_reference: true,
                         allowed_cidrs: params.allowed_cidrs.clone(),
                         dns_filter_hosts: params.dns_filter_hosts.clone(),
                         block_private: params.block_private.clone(),
                         enforce_sni: params.enforce_sni,
                         egress_rules: params.egress_rules.clone(),
                     }),
+                    gpu_override: Some(self.gpu || params.gpu),
                     secret_refs: params.secret_refs.clone(),
                 }
                 .run();
@@ -2216,12 +2218,14 @@ impl RunCmd {
                 // unrestricted egress no matter what the caller asked for.
                 egress: Some(crate::cli::pack_run::ResolvedEgressPolicy {
                     network_override: Some(params.net),
+                    image_reference: false,
                     allowed_cidrs: params.allowed_cidrs.clone(),
                     dns_filter_hosts: params.dns_filter_hosts.clone(),
                     block_private: params.block_private.clone(),
                     enforce_sni: params.enforce_sni,
                     egress_rules: params.egress_rules.clone(),
                 }),
+                gpu_override: None,
                 secret_refs: params.secret_refs.clone(),
             }
             .run();
@@ -6400,7 +6404,7 @@ impl CreateCmd {
                      root filesystem; remove one of them",
                 ));
             }
-            return self.run_from_smolmachine(sidecar_path, spec, caller);
+            return self.run_from_smolmachine(sidecar_path, false, spec, caller);
         }
 
         // A registry --image can name a smolmachine PACK artifact (e.g.
@@ -6408,11 +6412,11 @@ impl CreateCmd {
         // full .smolmachine sidecar — not an OCI filesystem layer the in-guest
         // puller could unpack (its multi-GiB storage.ext4 would fill the guest
         // disk). Probe the manifest on the host and, if so, pull the sidecar
-        // and continue exactly as `--from`; a failed probe falls back to the
-        // normal in-guest pull.
+        // and continue as `--from`, except that the pack turns on no network or
+        // GPU; a failed probe falls back to the normal in-guest pull.
         if let Some(img) = image.as_deref() {
             if let Some(sidecar) = smolvm::data::pack_ref::resolve_pack_ref_blocking(img)? {
-                return self.run_from_smolmachine(&sidecar, spec, caller);
+                return self.run_from_smolmachine(&sidecar, true, spec, caller);
             }
         }
 
@@ -6822,10 +6826,12 @@ impl CreateCmd {
     }
 
     /// Create a machine from a .smolmachine artifact: a pack, or a live
-    /// checkpoint to restore.
+    /// checkpoint to restore. `image_reference` is set when the user named an
+    /// image and its registry answered with the artifact.
     fn run_from_smolmachine(
         &self,
         sidecar_path: &std::path::Path,
+        image_reference: bool,
         spec: smolvm::machine_spec::CreateSpec,
         caller: smolvm::machine_spec::Caller,
     ) -> smolvm::Result<smolvm::VmRecord> {
@@ -6891,7 +6897,11 @@ impl CreateCmd {
         // what the artifact supplies or fixes: one set of rules for every
         // creation path. Refusals happen here, before any disk work.
         let resolved = smolvm::machine_spec::resolve(
-            smolvm::machine_spec::SpecSource::from_manifest(&manifest),
+            if image_reference {
+                smolvm::machine_spec::SpecSource::ImageReference(&manifest)
+            } else {
+                smolvm::machine_spec::SpecSource::from_manifest(&manifest)
+            },
             self.artifact_spec(spec),
             caller,
         )?;

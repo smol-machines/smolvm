@@ -20,6 +20,11 @@
 //!   `cuda`) is on when either side turns it on. A packed secret reference must
 //!   be bound by an explicit one of the same name, because a pack is untrusted
 //!   and may not choose where on this host a value is read from.
+//! - **An image reference a registry answered with a pack.** The caller named
+//!   an image, which cannot ask for a network or a GPU, so the pack cannot
+//!   either: both are on only when the caller asks. The rest is as for a pack,
+//!   whose restrictions (never its exceptions) hold on the caller's network. A
+//!   live checkpoint that was captured with a network is refused without one.
 //! - **A live checkpoint.** The guest resumes with the CPUs, memory, disks,
 //!   devices, network and workload it was captured with, so the checkpoint
 //!   fixes them. An explicit option that asks for anything different is
@@ -442,6 +447,8 @@ pub enum SpecSource<'a> {
     Pack(&'a PackManifest),
     /// A live checkpoint: a `.smolmachine` whose manifest carries one.
     Checkpoint(&'a PackManifest, &'a PortableCheckpointManifest),
+    /// A `.smolmachine` a registry answered an image reference with.
+    ImageReference(&'a PackManifest),
 }
 
 impl<'a> SpecSource<'a> {
@@ -1095,7 +1102,13 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             ..Default::default()
         };
 
+    let network_requested = net || implied_net;
+    let (source, image_reference) = match source {
+        SpecSource::ImageReference(manifest) => (SpecSource::from_manifest(manifest), true),
+        source => (source, false),
+    };
     let mut resolved = match source {
+        SpecSource::ImageReference(_) => unreachable!("resolved to what its manifest describes"),
         SpecSource::Bare | SpecSource::Image(_) => {
             if keep_identity {
                 return Err(Error::config(
@@ -1187,7 +1200,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                     "keeping a checkpoint's identity needs a checkpoint to restore",
                 ));
             }
-            let pack = PackDefaults::of(manifest);
+            let mut pack = PackDefaults::of(manifest);
             // A pack's local image is where its author built it. It is only a
             // label when the pack ships the layers; with none, a start would
             // share that host path as the guest's root filesystem.
@@ -1195,6 +1208,21 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 refuse_artifact_local_dir(pack.image.as_deref())?;
             }
             let mut packed_egress = crate::pack_export::validated_manifest_egress(manifest)?;
+            if image_reference {
+                if pack.net && !network_requested {
+                    tracing::warn!(
+                        "this image is a pack that asks for networking; pass --net to give it a network"
+                    );
+                }
+                if pack.gpu && !gpu {
+                    tracing::warn!(
+                        "this image is a pack that asks for a GPU; pass --gpu to give it one"
+                    );
+                }
+                pack.net = false;
+                pack.gpu = false;
+                packed_egress = packed_egress.for_image_reference(network_requested);
+            }
             // CLI flags are merged by with_cli_overrides below.
             if egress.is_some() || (caller != Caller::Cli && replaces_policy) {
                 packed_egress.remove_inherited_grants();
@@ -1333,6 +1361,13 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             crate::portable_checkpoint::validate_compatibility(checkpoint)?;
             let pack = PackDefaults::of(manifest);
             let captured_net = checkpoint.network.clone().unwrap_or_default();
+            if image_reference && captured_net.enabled && !network_requested {
+                return Err(Error::config(
+                    "restore checkpoint",
+                    "this image is a live checkpoint that was captured with a network; \
+                     pass --net to restore it with one",
+                ));
+            }
             let workload = checkpoint.workload.as_ref();
             refuse_artifact_local_dir(workload.map(|workload| workload.image.as_str()))?;
 

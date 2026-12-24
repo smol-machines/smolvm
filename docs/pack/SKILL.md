@@ -216,6 +216,10 @@ Full detail with the evidence in `references/traps.md`. The ones that cost the m
   its egress policy, host ports, labels, environment, stop, health and restart settings can be set.
   The same rules apply to the serve API and to the SDKs' `.smolmachine` images. Before v1.34 several
   flags were dropped on `--from` without an error.
+- **A pack reached through `--image` turns on neither network nor GPU.** When a registry answers an
+  image reference with a pack, `machine run`, `machine create` and the API give it a network or a GPU
+  only when the caller asks (`--net`, `--gpu`); its own egress restrictions then still hold. `--from`
+  and `registryRef` name a pack, and keep its defaults.
 - **From v1.29.0 smolvm copies the installed agent rootfs into a `SMOLVM_DATA_DIR` root itself**
   when it starts; before v1.29.0 the variable moved where the rootfs was looked up and the
   installer did not write it there, so an isolated root needed the rootfs copied in first.
