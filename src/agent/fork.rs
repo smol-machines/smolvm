@@ -4380,6 +4380,15 @@ fn prepare_clone_from_snapshot(
         #[cfg(target_os = "linux")]
         {
             let clone_layers = crate::agent::machine_layers_cache_dir(clone);
+            // A source an earlier engine started still has the pointer that
+            // engine handed to the source's uid, which is not followed: it is
+            // published again here, as the source has no start to do it at.
+            if let Some(pack) = &golden_rec.source_smolmachine {
+                crate::agent::launcher::reclaim_shared_pack_pointer(
+                    &golden_layers,
+                    Path::new(pack),
+                );
+            }
             let copied_shared_lease =
                 crate::artifact_cache::copy_shared_pack_lease(&golden_layers, &clone_layers)
                     .map_err(|e| Error::agent("copy shared pack lease", e.to_string()))?;

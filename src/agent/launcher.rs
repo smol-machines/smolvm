@@ -462,7 +462,7 @@ fn pack_has_image_layers(sidecar: &Path) -> bool {
 /// machine's record selects. Best effort: once that pack is gone the pointer
 /// stays unfollowed.
 #[cfg(target_os = "linux")]
-fn reclaim_shared_pack_pointer(layers_cache_dir: &Path, sidecar: &Path) {
+pub(crate) fn reclaim_shared_pack_pointer(layers_cache_dir: &Path, sidecar: &Path) {
     let pointer = super::shared_pack_pointer_path(layers_cache_dir);
     match crate::nofollow::read_kept_file(&pointer, 4096) {
         Ok(_) => return,
@@ -554,6 +554,12 @@ impl LaunchFeatures {
         let Some(sidecar_path) = source_smolmachine else {
             return Ok(self);
         };
+        // A pointer the machine's uid holds (an earlier engine handed it over
+        // at the uid drop) or put there is not followed: publish it again
+        // from the machine's own pack before it is read. A VM-mode machine
+        // mounts no layers, but its branches copy the pointer.
+        #[cfg(target_os = "linux")]
+        reclaim_shared_pack_pointer(layers_cache_dir, Path::new(sidecar_path));
         // A VM-mode machine has already seeded its overlay and storage disks
         // from the bundle during create. None of its boot devices uses the
         // extraction cache, which may be evicted along with the original bundle.
@@ -565,12 +571,6 @@ impl LaunchFeatures {
             return Ok(self);
         }
         let has_image_layers = pack_has_image_layers(Path::new(sidecar_path));
-        // A pointer the machine's uid holds (an earlier engine handed it over
-        // at the uid drop) or put there is not followed: publish it again
-        // from the machine's own pack before it is read.
-        #[cfg(target_os = "linux")]
-        reclaim_shared_pack_pointer(layers_cache_dir, Path::new(sidecar_path));
-
         // Shared pack store: if create extracted the pack into the node's shared
         // content-addressed store and dropped a pointer beside this machine, the
         // per-machine `pack` dir is an empty mountpoint. Point `packed_layers_dir`
@@ -4018,6 +4018,14 @@ mod tests {
             super::super::read_shared_pack_pointer(&cache),
             Some(own.canonicalize().unwrap())
         );
+        assert!(fs::symlink_metadata(&pointer).unwrap().is_file());
+
+        // a VM-mode machine's start does the same, though it mounts no layers
+        fs::remove_file(&pointer).unwrap();
+        std::os::unix::fs::symlink(&planted, &pointer).unwrap();
+        LaunchFeatures::default()
+            .with_packed_layers_with_mode(&cache, artifact.to_str(), true)
+            .unwrap();
         assert!(fs::symlink_metadata(&pointer).unwrap().is_file());
     }
 
