@@ -364,33 +364,12 @@ impl Supervisor {
         let mounts = record.host_mounts();
         let ports = record.port_mappings();
         let resources = record.vm_resources();
-        let source_smolmachine = record.packed_layer_source().map(str::to_owned);
-        let dns_filter_hosts = record.dns_filter_hosts.clone();
-        let cuda_fork_pool_size = record.cuda_fork_pool_size;
-        let cuda_vram_limit_mib = record.cuda_vram_limit_mib;
-        let forkable = record.forkable_on_start();
-        let external_interceptor_required = record.external_interceptor_required;
-        let name_for_features = name.to_string();
 
         let entry_clone = entry.clone();
         let start_result = tokio::task::spawn_blocking(move || {
             let mut entry = entry_clone.lock();
             entry.manager = crate::agent::AgentManager::for_vm_record(&launch_record)?;
-            // Wire pre-extracted layers if this machine was created from a .smolmachine.
-            let mut features = crate::api::state::build_launch_features(
-                Some(&name_for_features),
-                source_smolmachine.as_deref(),
-                entry.packed_image_on_storage,
-                entry.image.as_deref(),
-                dns_filter_hosts,
-                entry.credentials.clone(),
-            )?;
-            features.cuda_fork_pool_size = cuda_fork_pool_size;
-            features.cuda_vram_limit_mib = cuda_vram_limit_mib;
-            features.forkable = forkable;
-            if external_interceptor_required {
-                features.external_interceptor = entry.external_interceptor;
-            }
+            let features = restart_features(&mut entry, &launch_record)?;
             entry
                 .manager
                 .ensure_running_via_subprocess(mounts, ports, resources, features)
@@ -451,6 +430,34 @@ impl Supervisor {
 // Tests for should_restart and backoff_duration live in src/config.rs
 // since the logic now lives on RestartConfig directly.
 
+/// What an automatic restart of `record`'s machine launches with.
+///
+/// Credential bindings come from the record, and the entry is brought in step
+/// with it: `smolvm machine credentials` changes the record without telling
+/// this server, so the entry may still hold a binding that was removed.
+fn restart_features(
+    entry: &mut crate::api::state::MachineEntry,
+    record: &VmRecord,
+) -> crate::Result<crate::agent::LaunchFeatures> {
+    entry.credentials = crate::credentials::CredentialLaunch::for_record(&record.name, record);
+    // Wire pre-extracted layers if this machine was created from a .smolmachine.
+    let mut features = crate::api::state::build_launch_features(
+        Some(&record.name),
+        record.packed_layer_source(),
+        entry.packed_image_on_storage,
+        entry.image.as_deref(),
+        record.dns_filter_hosts.clone(),
+        entry.credentials.clone(),
+    )?;
+    features.cuda_fork_pool_size = record.cuda_fork_pool_size;
+    features.cuda_vram_limit_mib = record.cuda_vram_limit_mib;
+    features.forkable = record.forkable_on_start();
+    if record.external_interceptor_required {
+        features.external_interceptor = entry.external_interceptor;
+    }
+    Ok(features)
+}
+
 #[cfg(test)]
 mod restart_timing_tests {
     use super::{
@@ -460,6 +467,41 @@ mod restart_timing_tests {
     use std::time::Duration;
     use tokio::sync::watch;
     use tokio::time::Instant;
+
+    #[test]
+    fn a_restart_uses_the_bindings_in_the_record_not_the_cached_ones() {
+        let name = format!("restart-bindings-{:032x}", rand::random::<u128>());
+        let policy = |spec: &str| smolvm_protocol::CredentialPolicy {
+            credentials: vec![crate::credentials::parse_credential_flag(spec).unwrap()],
+        };
+        let hosts = |features: &crate::agent::LaunchFeatures| -> Vec<String> {
+            let launch = features.credentials.as_ref().unwrap();
+            launch.policy.credentials[0].allowed_hosts.clone()
+        };
+        let mut record = VmRecord::new(name.clone(), 1, 128, vec![], vec![], true);
+        record.credential_policy = Some(policy("deploy=DEPLOY_AUTH@api.vendor.test"));
+        let mut entry = crate::api::handlers::machines::machine_entry_from_record(
+            &record,
+            crate::agent::AgentManager::for_vm(&name).unwrap(),
+        );
+        assert_eq!(
+            hosts(&super::restart_features(&mut entry, &record).unwrap()),
+            ["api.vendor.test"]
+        );
+
+        record.credential_policy = Some(policy("deploy=DEPLOY_AUTH@other.vendor.test"));
+        assert_eq!(
+            hosts(&super::restart_features(&mut entry, &record).unwrap()),
+            ["other.vendor.test"]
+        );
+
+        record.credential_policy = None;
+        assert!(super::restart_features(&mut entry, &record)
+            .unwrap()
+            .credentials
+            .is_none());
+        assert!(entry.credentials.is_none());
+    }
 
     #[test]
     fn stale_supervisor_observation_cannot_rewrite_a_new_execution() {

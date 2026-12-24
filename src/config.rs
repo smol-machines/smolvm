@@ -873,7 +873,8 @@ pub struct VmRecord {
     pub credentials_supplied_bindings: std::collections::BTreeSet<String>,
 
     /// Variables that backed a binding when an HTTP API caller or embedder
-    /// changed the bindings. A secret reference under one of these names is
+    /// changed the bindings, or when `machine update --no-net` cleared them.
+    /// A secret reference under one of these names is
     /// never handed to the workload as plaintext, even once no binding names
     /// it: unbinding a variable must not turn the operator's secret into
     /// readable environment.

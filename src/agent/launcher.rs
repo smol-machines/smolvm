@@ -732,11 +732,9 @@ pub struct LaunchConfig<'a> {
     /// `resources.cache_disk` is set. Attached right after the managed disks
     /// with block id `cache`, the id a branch pivots it by.
     pub cache_disk_layer: Option<&'a Path>,
-    /// Whether DNS filtering was configured for this launch, even if the
-    /// host-side proxy socket could not be created.
-    pub dns_filter_enabled: bool,
-    /// Hostnames to periodically re-resolve for the live egress policy.
-    /// When set, a background thread re-resolves these every 5 minutes and
+    /// The hostnames this launch may reach. An empty list is a policy too: it
+    /// allows none, so it still selects the backend that enforces it.
+    /// When it names any, a background thread re-resolves these every 5 minutes and
     /// atomically replaces the CIDR list via the Arc handle obtained from
     /// libkrun. This keeps the egress allow-list accurate for long-running VMs
     /// hitting CDN-backed hosts whose IPs rotate.
@@ -806,7 +804,6 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         packed_layers_dax_window,
         extra_disks,
         cache_disk_layer,
-        dns_filter_enabled,
         egress_refresh_hosts,
         egress_telemetry,
         pod_net,
@@ -1250,7 +1247,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
 
         let network_plan = select_network_plan(
             resources,
-            *dns_filter_enabled,
+            egress_refresh_hosts.as_deref(),
             port_mappings.len(),
             credentials.is_some() || external_interceptor.is_some(),
         );
@@ -3141,12 +3138,10 @@ fn refuse_policy_on_pod_network(
 
 fn select_network_plan(
     resources: &VmResources,
-    dns_filter_enabled: bool,
+    dns_filter_hosts: Option<&[String]>,
     port_count: usize,
     has_credentials: bool,
 ) -> crate::network::LaunchNetworkPlan {
-    let dns_filter_placeholder = [String::from("configured")];
-    let dns_filter_hosts = dns_filter_enabled.then_some(dns_filter_placeholder.as_slice());
     crate::network::plan_launch_network_with(
         resources,
         dns_filter_hosts,
@@ -3765,6 +3760,20 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_allow_host_list_selects_the_backend_that_enforces_it() {
+        let resources = VmResources {
+            network: true,
+            ..VmResources::default()
+        };
+        for hosts in [vec![], vec!["example.com".to_string()]] {
+            assert_eq!(
+                select_network_plan(&resources, Some(&hosts), 0, false).backend,
+                crate::network::EffectiveNetworkBackend::VirtioNet
+            );
+        }
+    }
+
+    #[test]
     fn external_interceptor_requires_an_exclusive_host_binding() {
         let endpoint = smolvm_protocol::InterceptEndpoint {
             addr: "127.0.0.1:1234".parse().unwrap(),
@@ -3773,7 +3782,7 @@ mod tests {
         let resources = VmResources::default();
         assert!(validate_external_interceptor(&endpoint, &resources, false, false).is_ok());
         assert_eq!(
-            select_network_plan(&resources, false, 0, true).backend,
+            select_network_plan(&resources, None, 0, true).backend,
             crate::network::EffectiveNetworkBackend::VirtioNet
         );
         for addr in ["0.0.0.0:1234", "192.0.2.1:1234", "127.0.0.1:0"] {

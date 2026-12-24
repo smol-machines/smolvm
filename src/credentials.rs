@@ -1116,6 +1116,26 @@ fn provenance_after(
     (supplied, withheld)
 }
 
+/// Drop every binding of `record` for a change that names none of them (`machine update --no-net`), returning the
+/// variables this newly withholds. Turning networking off does not ask for a secret in the guest, so a reference that
+/// fed a binding stays out of the workload's environment, as after a change the operator did not make.
+pub fn clear_bindings(record: &mut VmRecord) -> BTreeSet<String> {
+    let (supplied, withheld) = provenance_after(
+        record,
+        &CredentialPolicy::default(),
+        BindingsChanger::Untrusted,
+    );
+    let before = std::mem::replace(&mut record.credential_withheld_variables, withheld);
+    record.credential_policy = None;
+    record.credential_placeholders.clear();
+    record.credentials_supplied_bindings = supplied;
+    record
+        .credential_withheld_variables
+        .difference(&before)
+        .cloned()
+        .collect()
+}
+
 /// Replace `name`'s credential bindings with the policy `build` makes from its record as it is under `lock`
 /// ([`plan_binding_change`]), saved for its next start and handed at once to the machine when it runs. A machine that
 /// booted without bindings runs no interceptor, so it takes them from its next start. Where each binding's values
