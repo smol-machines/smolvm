@@ -184,7 +184,8 @@ fn extract_domain_from_query(packet: &[u8]) -> Option<String> {
         }
 
         let label = std::str::from_utf8(&packet[pos..pos + label_len]).ok()?;
-        labels.push(label.to_string());
+        // A dot inside a label is not a separator between labels.
+        labels.push(smolvm_network::dns::escape_label(label));
         pos += label_len;
     }
 
@@ -258,6 +259,21 @@ mod tests {
             extract_domain_from_query(&query),
             Some("api.stripe.com".to_string())
         );
+    }
+
+    #[test]
+    fn test_extract_domain_dot_inside_label() {
+        // [db.prod][example][com] is a child of example.com, not db.prod.example.com.
+        let mut query = build_query("db_prod.example.com");
+        query[12 + 3] = b'.';
+        let domain = extract_domain_from_query(&query).unwrap();
+        assert_eq!(domain, "db\\046prod.example.com");
+        for entry in ["db.prod.example.com", "prod.example.com"] {
+            let filter = DnsFilter::new(vec![entry.into()], "1.1.1.1".into());
+            assert!(!filter.is_allowed(&domain), "{entry}");
+        }
+        let filter = DnsFilter::new(vec!["example.com".into()], "1.1.1.1".into());
+        assert!(filter.is_allowed(&domain));
     }
 
     #[test]

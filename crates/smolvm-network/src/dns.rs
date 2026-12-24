@@ -328,7 +328,7 @@ fn read_name(packet: &[u8], offset: usize) -> Option<(String, usize)> {
             return None;
         }
         let label = std::str::from_utf8(&packet[pos..pos + len]).ok()?;
-        labels.push(label.to_ascii_lowercase());
+        labels.push(escape_label(label).to_ascii_lowercase());
         pos += len;
         if !jumped {
             next_offset = pos;
@@ -336,6 +336,16 @@ fn read_name(packet: &[u8], offset: usize) -> Option<(String, usize)> {
     }
 
     Some((labels.join("."), next_offset))
+}
+
+/// One wire label as it is written in a dotted name. A label may hold any
+/// byte, so a `.` inside one is not a separator: it, and the `\` that escapes
+/// it, are written `\DDD` (RFC 1035 §5.1). The decimal form, not `\.`, keeps
+/// the dot out of the string the allow-host entries are matched against, so a
+/// joined name spells exactly one sequence of labels: the one the upstream
+/// resolver answers for.
+pub fn escape_label(label: &str) -> String {
+    label.replace('\\', "\\092").replace('.', "\\046")
 }
 
 fn read_u16(buf: &[u8], offset: usize) -> Option<u16> {
@@ -411,6 +421,39 @@ mod tests {
             question_name(&query_for("www.example.com")).as_deref(),
             Some("www.example.com")
         );
+    }
+
+    // `[db.prod][example][com]` is a child of example.com: a resolver answers
+    // it from example.com's zone (its wildcard, say), so it must not pass for
+    // db.prod.example.com or for a subdomain of prod.example.com.
+    #[test]
+    fn a_dot_inside_a_label_is_not_a_separator() {
+        let mut query = query_for("db_prod.example.com");
+        query[DNS_HEADER_LEN + 3] = b'.';
+        let name = question_name(&query).unwrap();
+        assert_eq!(name, "db\\046prod.example.com");
+        for entry in [
+            "db.prod.example.com",
+            "=db.prod.example.com",
+            "prod.example.com",
+            "*.prod.example.com",
+        ] {
+            assert!(!hostname_allowed(&name, &[entry.to_string()]), "{entry}");
+        }
+        assert!(hostname_allowed(&name, &["example.com".to_string()]));
+
+        // Nor is a label's last byte the root's trailing dot.
+        let mut query = query_for("db.prod.example.com_");
+        let last = query.len() - DNS_QUESTION_FIXED_LEN - 2;
+        query[last] = b'.';
+        let name = question_name(&query).unwrap();
+        assert_eq!(name, "db.prod.example.com\\046");
+        assert!(!hostname_allowed(&name, &["example.com".to_string()]));
+
+        // A label that already spells an escape stays distinct from the dot
+        // that escape stands for.
+        assert_eq!(escape_label("a\\046b"), "a\\092046b");
+        assert_eq!(escape_label("a.b"), "a\\046b");
     }
 
     #[test]
