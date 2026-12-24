@@ -631,6 +631,8 @@ impl ServeStartCmd {
         }
         smolvm::image_seed::set_digest_ttl(self.seed_digest_ttl);
         smolvm::image_seed::prune_in_background();
+        #[cfg(unix)]
+        smolvm::mighty_volume::store_image_disks_in_background();
         if let Some(path) = &self.egress_watchlist {
             smolvm::agent::egress_watchlist::enable(path.clone())
                 .map_err(|e| smolvm::error::Error::config("load egress watchlist", e))?;

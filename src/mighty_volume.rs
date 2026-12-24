@@ -397,6 +397,11 @@ fn stored_name(require: bool, namespace: Option<&str>, name: &str) -> Result<Str
         }
         return Ok(name.to_string());
     };
+    if namespace == IMAGE_NAMESPACE {
+        return Err(fail(format!(
+            "'{namespace}' is where the engine keeps the disks of images"
+        )));
+    }
     if !is_namespace(namespace) {
         return Err(fail(format!(
             "'{namespace}' is not a namespace (1 to 40 lower-case letters and digits)"
@@ -405,9 +410,11 @@ fn stored_name(require: bool, namespace: Option<&str>, name: &str) -> Result<Str
     Ok(format!("{namespace}.{name}"))
 }
 
-/// Whether `namespace` may be one: 1 to 40 lower-case letters and digits.
+/// Whether `namespace` may be one: 1 to 40 lower-case letters and digits, and
+/// not the engine's own.
 fn is_namespace(namespace: &str) -> bool {
     !namespace.is_empty()
+        && namespace != IMAGE_NAMESPACE
         && namespace.len() <= 40
         && namespace
             .chars()
@@ -759,6 +766,181 @@ fn fill_storage_disk_if_blank(vm_dir: &Path, device: &Path, filesystem: Filesyst
     format_if_blank(device, filesystem)
 }
 
+/// The namespace of the volumes that hold images' disks, ready to start from:
+/// the engine's own, which no caller can name a volume in. They are not
+/// encrypted with any account's key, so a volume of any account can be a clone
+/// of one, and hold only images the host itself can pull
+/// ([`crate::image_seed::SharedDisk`]).
+pub(crate) const IMAGE_NAMESPACE: &str = "imagedisk";
+
+/// The most images whose disks wait to be stored at once. One past it is
+/// stored when a later machine starts from it.
+const MOST_STORING: usize = 16;
+
+/// Whether this process stores images' disks: only one that lives on
+/// (`smolvm serve`), since it is done beside the starts and takes seconds.
+static STORES_IMAGE_DISKS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The image disks being stored or waiting to be.
+static STORING: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Store the disks of images that machines on volumes start from, beside the
+/// starts (`smolvm serve`).
+pub fn store_image_disks_in_background() {
+    STORES_IMAGE_DISKS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Make the storage volume of a machine that has never started a clone of its
+/// image's disk, where the store has that disk and does not have the volume.
+/// The machine then starts on its image with nothing copied, and the store
+/// keeps the image once for all of them. Returns the image's disk when the
+/// store lacks it. Best-effort: a volume this did not make is made and filled
+/// as before.
+fn clone_image_disk(
+    vm_dir: &Path,
+    volume: &StorageVolume,
+    image: impl FnOnce() -> Option<crate::image_seed::SharedDisk>,
+) -> Option<crate::image_seed::SharedDisk> {
+    // Once for a machine, and kept where the machine's own process cannot
+    // write: after its first start its disk file is not to be believed.
+    let tried = records_dir(vm_dir).join("image-disk");
+    if tried.exists() {
+        return None;
+    }
+    let image = image();
+    if let Err(error) = std::fs::write(&tried, b"") {
+        tracing::debug!(%error, "could not note the first start");
+        return None;
+    }
+    let image = image?;
+    let started = std::time::Instant::now();
+    match volume
+        .client()
+        .clone_volume(&image.volume, None, &volume.name)
+    {
+        Ok(()) => {
+            tracing::info!(
+                volume = %volume.name,
+                image = %image.volume,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "storage volume cloned from its image's disk"
+            );
+            None
+        }
+        Err(error) if lacks(&error, &image.volume) => Some(image),
+        Err(error) => {
+            tracing::debug!(volume = %volume.name, %error, "storage volume not cloned from its image's disk");
+            None
+        }
+    }
+}
+
+/// Whether the store answered that it has no volume `name`.
+fn lacks(error: &std::io::Error, name: &str) -> bool {
+    error
+        .to_string()
+        .contains(&format!("no volume named {name}"))
+}
+
+/// Store an image's disk on a thread of its own, one image at a time.
+fn store_image_disk_later(image: crate::image_seed::SharedDisk, daemon_dir: PathBuf) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let storing = || STORING.lock().unwrap_or_else(|e| e.into_inner());
+    if !STORES_IMAGE_DISKS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    {
+        let mut waiting = storing();
+        if waiting.len() >= MOST_STORING || !waiting.insert(image.volume.clone()) {
+            return;
+        }
+    }
+    let name = image.volume.clone();
+    let spawned = std::thread::Builder::new()
+        .name("store-image-disk".into())
+        .spawn(move || {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let started = std::time::Instant::now();
+            match store_image_disk(&image, &daemon_dir) {
+                Ok(()) => tracing::info!(
+                    image = %image.volume,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "stored an image's disk"
+                ),
+                Err(error) => {
+                    tracing::warn!(image = %image.volume, %error, "an image's disk was not stored; machines on volumes copy it");
+                }
+            }
+            storing().remove(&image.volume);
+        });
+    if spawned.is_err() {
+        storing().remove(&name);
+    }
+}
+
+/// Fill a volume of this host's own from the seed and only then give the disk
+/// its name, by a clone: a volume of that name is always whole, whatever ends
+/// this halfway and however many hosts store the same image at once.
+fn store_image_disk(image: &crate::image_seed::SharedDisk, daemon_dir: &Path) -> Result<()> {
+    use sha2::Digest;
+    let mut host = [0_u8; 256];
+    // SAFETY: the buffer is as large as the call is told.
+    if unsafe { libc::gethostname(host.as_mut_ptr().cast(), host.len()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let host = hex::encode(&sha2::Sha256::digest(host)[..4]);
+    let part = StorageVolume::new(
+        &format!("{}.{host}", image.volume),
+        Some(daemon_dir),
+        Some(image.size_gib),
+    )?;
+    let client = part.client();
+    // What an earlier attempt left.
+    client.delete(&part.name)?;
+    let stored = (|| -> Result<()> {
+        client.ensure(&part.name, part.size_gib)?;
+        let filled = part
+            .attach()
+            .and_then(|device| crate::agent::fork::copy_onto(&image.seed, &device));
+        let left = client.detach(&part.name);
+        filled?;
+        left?;
+        match client.clone_volume(&part.name, None, &image.volume) {
+            // Another host was first.
+            Err(error) if !error.to_string().contains("exists") => Err(error.into()),
+            _ => Ok(()),
+        }
+    })();
+    let removed = client.delete(&part.name);
+    stored?;
+    removed?;
+    // Evicted meanwhile: nothing here would delete the disk later.
+    if !image.seed.exists() {
+        client.delete(&image.volume)?;
+    }
+    Ok(())
+}
+
+/// Delete images' disks whose seeds this host evicted. The volumes cloned from
+/// one keep what they share with it.
+pub(crate) fn delete_image_disks(names: &[String]) {
+    if names.is_empty() || !STORES_IMAGE_DISKS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let dir = default_daemon_dir();
+    if !dir.join("ctl.sock").exists() {
+        return;
+    }
+    let client = Client::new(dir);
+    for name in names {
+        if let Err(error) = client.delete(name) {
+            tracing::warn!(image = %name, %error, "an evicted image's disk was not deleted from the store");
+        }
+    }
+}
+
 /// A volume mounted in the machine at a path: `-v NAME:/path[:ro]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
@@ -880,6 +1062,22 @@ pub fn storage_disk_device(vm_dir: &Path) -> Result<Option<PathBuf>> {
 /// Whether the machine's storage disk is a volume.
 pub fn storage_disk_on_volume(vm_dir: &Path) -> bool {
     recorded_mounts(vm_dir).is_ok_and(|mounts| mounts.iter().any(Mount::is_storage_disk))
+}
+
+/// Whether the storage disk among `mounts` is a volume the store has already,
+/// as a machine's is when it moves to this host. Its image is on it, so the
+/// host need not fetch one for it. `false` when the store cannot say.
+pub fn storage_disk_is_stored(mounts: &[Mount]) -> bool {
+    mounts
+        .iter()
+        .find(|mount| mount.is_storage_disk())
+        .is_some_and(|mount| {
+            mount
+                .volume
+                .client()
+                .exists(&mount.volume.name)
+                .unwrap_or(false)
+        })
 }
 
 /// Make the storage disk of the stopped machine in `vm_dir` `gib` large, when
@@ -1108,6 +1306,7 @@ fn prepare_mounts(vm_dir: &Path) -> Result<()> {
 }
 
 fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
+    let mut unstored = None;
     {
         let attached = if let Some(expected) = mount.volume.handoff {
             // SAFETY: geteuid has no preconditions.
@@ -1119,6 +1318,14 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
                 expected,
             )?
         } else {
+            // Also when the volume may be taken from another host: the control
+            // plane says so of every start, a machine's first among them, and
+            // a volume that is there already is not cloned over.
+            if mount.is_storage_disk() {
+                unstored = clone_image_disk(vm_dir, &mount.volume, || {
+                    crate::image_seed::shared_disk_of(vm_dir)
+                });
+            }
             mount
                 .volume
                 .client()
@@ -1171,6 +1378,9 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
                 )?;
             }
         }
+    }
+    if let Some(image) = unstored {
+        store_image_disk_later(image, mount.volume.daemon_dir.clone());
     }
     Ok(())
 }
@@ -2484,6 +2694,162 @@ mod tests {
         std::fs::write(left_file(&dir, "two"), "20 7").unwrap();
         verify_pause(&dir).unwrap();
         assert!(!pause_lost(&dir));
+    }
+
+    /// A volume daemon in `root` that keeps names and no data: what it was
+    /// asked, and the volumes it has. Every volume's device is `root/device`.
+    fn naming_daemon(
+        root: &Path,
+        has: &[&str],
+    ) -> std::sync::Arc<std::sync::Mutex<(Vec<String>, std::collections::BTreeSet<String>)>> {
+        let listener = std::os::unix::net::UnixListener::bind(root.join("ctl.sock")).unwrap();
+        let has: std::collections::BTreeSet<String> =
+            has.iter().map(|name| name.to_string()).collect();
+        let state = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), has)));
+        let (shared, root) = (state.clone(), root.to_path_buf());
+        std::thread::spawn(move || {
+            for peer in listener.incoming() {
+                let mut peer = peer.unwrap();
+                let mut line = String::new();
+                if BufReader::new(&peer).read_line(&mut line).unwrap_or(0) == 0 {
+                    continue; // reachability check
+                }
+                let words: Vec<_> = line.split_whitespace().collect();
+                let mut state = shared.lock().unwrap();
+                state.0.push(words[..words.len().min(3)].join(" "));
+                let answer = match (words[0], words[1]) {
+                    ("clone", from) if !state.1.contains(from) => {
+                        format!("error no volume named {from}")
+                    }
+                    ("clone", _) if !state.1.insert(words[2].to_string()) => {
+                        format!("error volume {} exists", words[2])
+                    }
+                    ("ensure", name) => {
+                        state.1.insert(name.to_string());
+                        "ok".to_string()
+                    }
+                    ("attach", name) => {
+                        std::fs::create_dir_all(root.join(name)).unwrap();
+                        let device = root.join("device");
+                        std::fs::write(root.join(name).join("dev"), device.to_str().unwrap())
+                            .unwrap();
+                        "ok".to_string()
+                    }
+                    ("exists", name) if state.1.contains(name) => "ok yes".to_string(),
+                    ("exists", _) => "ok no".to_string(),
+                    ("detach", _) => "{\"epoch\":1,\"generation\":1}".to_string(),
+                    ("delete", name) => {
+                        state.1.remove(name);
+                        "ok".to_string()
+                    }
+                    _ => "ok".to_string(),
+                };
+                let _ = writeln!(peer, "{answer}");
+            }
+        });
+        state
+    }
+
+    fn an_image(root: &Path) -> crate::image_seed::SharedDisk {
+        let seed = root.join("seed.raw");
+        std::fs::write(&seed, vec![7_u8; 3 << 20]).unwrap();
+        crate::image_seed::SharedDisk {
+            volume: format!("{IMAGE_NAMESPACE}.a1"),
+            size_gib: 20,
+            seed,
+        }
+    }
+
+    #[test]
+    fn an_images_disk_gets_its_name_only_once_it_is_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let image = an_image(root.path());
+        let daemon = naming_daemon(root.path(), &[]);
+        // Smaller than the disk: the copy fails.
+        std::fs::write(root.path().join("device"), vec![0_u8; 1 << 20]).unwrap();
+        assert!(store_image_disk(&image, root.path()).is_err());
+        assert!(daemon.lock().unwrap().1.is_empty(), "and nothing is left");
+        std::fs::write(root.path().join("device"), vec![0_u8; 4 << 20]).unwrap();
+        store_image_disk(&image, root.path()).unwrap();
+        let state = daemon.lock().unwrap();
+        assert!(state.1.iter().eq([&image.volume]), "{:?}", state.1);
+        let asked: Vec<_> = state.0.iter().rev().take(6).rev().collect();
+        let verbs: Vec<_> = asked.iter().map(|l| l.split(' ').next().unwrap()).collect();
+        assert_eq!(
+            verbs,
+            ["delete", "ensure", "attach", "detach", "clone", "delete"]
+        );
+        let device = std::fs::read(root.path().join("device")).unwrap();
+        assert!(device[..3 << 20].iter().all(|byte| *byte == 7));
+        drop(state);
+        // Another host was first: no error, and its disk stays.
+        store_image_disk(&image, root.path()).unwrap();
+        assert!(daemon.lock().unwrap().1.iter().eq([&image.volume]));
+    }
+
+    #[test]
+    fn a_new_machines_volume_is_cloned_from_its_image_once() {
+        let root = tempfile::tempdir().unwrap();
+        let image = an_image(root.path());
+        let daemon = naming_daemon(root.path(), &[&image.volume, "t1.old"]);
+        let volume = |name: &str| StorageVolume::new(name, Some(root.path()), Some(20)).unwrap();
+        let machine = |name: &str| {
+            let dir = root.path().join("vms").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            record_mounts(&dir, &mounted(&volume("t1.new"))).unwrap();
+            dir
+        };
+        let clone = |dir: &Path, name: &str, image: &crate::image_seed::SharedDisk| {
+            clone_image_disk(dir, &volume(name), || Some(image.clone()))
+        };
+        let has = |name: &str| daemon.lock().unwrap().1.contains(name);
+        let one = machine("one");
+        assert!(clone(&one, "t1.new", &image).is_none());
+        assert!(has("t1.new"));
+        // Not again: from its first start on, the machine's own process has
+        // had its directory, and what the disk there says it is on is not read.
+        assert!(clone_image_disk(&one, &volume("t1.other"), || unreachable!()).is_none());
+        assert!(!has("t1.other"));
+        // A volume that is there already is left as it is, and asks for nothing.
+        assert!(clone(&machine("two"), "t1.old", &image).is_none());
+        // An image the store lacks is one to store.
+        let lacking = crate::image_seed::SharedDisk {
+            volume: format!("{IMAGE_NAMESPACE}.b2"),
+            ..image.clone()
+        };
+        let three = machine("three");
+        assert_eq!(clone(&three, "t1.three", &lacking), Some(lacking));
+        assert!(!has("t1.three"));
+        // A machine whose disk is on no image is left alone.
+        let four = machine("four");
+        assert!(clone_image_disk(&four, &volume("t1.four"), || None).is_none());
+    }
+
+    #[test]
+    fn a_disk_the_store_has_is_told_from_one_it_lacks() {
+        let root = tempfile::tempdir().unwrap();
+        let stored = |name: &str| {
+            let volume = StorageVolume::new(name, Some(root.path()), Some(20)).unwrap();
+            storage_disk_is_stored(&[as_storage_disk(volume, 20).unwrap()])
+        };
+        assert!(!stored("t1.moved"), "no daemon to ask");
+        let _daemon = naming_daemon(root.path(), &["t1.moved"]);
+        assert!(stored("t1.moved"));
+        assert!(!stored("t1.new"));
+        // A volume mounted at a path says nothing about the machine's image.
+        let mounted = mounted(&StorageVolume::new("t1.moved", Some(root.path()), None).unwrap());
+        assert!(!storage_disk_is_stored(&mounted));
+    }
+
+    #[test]
+    fn no_caller_reaches_the_images_disks() {
+        for require in [true, false] {
+            assert!(stored_name(require, Some(IMAGE_NAMESPACE), "a1").is_err());
+        }
+        let name = format!("{IMAGE_NAMESPACE}.a1");
+        let named = |namespace| names_in_namespace(true, namespace, [name.as_str()].into_iter());
+        assert!(named(Some(IMAGE_NAMESPACE)).is_err() && named(Some("t1")).is_err());
+        assert!(key_of_stored(&name).is_none(), "and no key is made for it");
     }
 
     /// A volume daemon in `root` with one volume, "db", at commit 10 and let
