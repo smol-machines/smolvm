@@ -1019,7 +1019,6 @@ impl TcpRelayTable {
             let Some(connection) = self.connections.get_mut(&id) else {
                 continue;
             };
-            relay_flow_data(connection, &mut read_buffer);
             let established = take_if_established(connection);
             let outbound = connection.reserved_published_port.is_none();
             if let Some(mut new_connection) = established {
@@ -1047,6 +1046,10 @@ impl TcpRelayTable {
             let Some(connection) = self.connections.get_mut(&id) else {
                 continue;
             };
+            // After the flow is opened: what the guest sent along with its
+            // handshake ACK may already be acknowledged, and then neither the
+            // guest nor a timer brings this flow back for it.
+            relay_flow_data(connection, &mut read_buffer);
             loop {
                 if matches!(
                     interface.poll_egress(now, device, &mut connection.set),
@@ -4257,6 +4260,89 @@ mod tests {
             "guest never received the RST for the aborted connection"
         );
         assert!(!table.has_socket_for(&source, &destination));
+    }
+
+    /// The guest's handshake ACK and its whole first message reach the relay in
+    /// one pass, the message twice over with `retransmitted`. Returns the bytes
+    /// the relay was handed in the two simulated minutes that follow.
+    fn first_message_in_the_handshake_pass(bytes: usize, retransmitted: bool) -> usize {
+        use smoltcp::wire::IpAddress;
+        let mut link = TestLink {
+            queue: Default::default(),
+        };
+        let mut interface = test_interface(&mut link);
+        let mut guest = SocketSet::new(vec![]);
+        let mut table = TcpRelayTable::new(None, EgressPolicy::unrestricted(), vec![], None);
+        let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 443);
+        let source = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 96, 0, 1)), 40_000);
+        assert!(table.create_tcp_socket(source, destination));
+        let client = guest.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 8192]),
+            tcp::SocketBuffer::new(vec![0u8; 8192]),
+        ));
+        let socket = guest.get_mut::<tcp::Socket>(client);
+        socket.set_nagle_enabled(false);
+        socket
+            .connect(
+                interface.context(),
+                (IpAddress::v4(192, 0, 2, 10), 443),
+                40_000,
+            )
+            .unwrap();
+        let mut now_ms = 0;
+        while guest.get::<tcp::Socket>(client).state() != tcp::State::Established {
+            now_ms += 1;
+            assert!(now_ms < 5_000, "the guest never saw the SYN-ACK");
+            let opened = poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms);
+            assert!(opened.is_empty(), "the relay already has the guest's ACK");
+        }
+        let message = vec![7u8; bytes];
+        let socket = guest.get_mut::<tcp::Socket>(client);
+        assert_eq!(socket.send_slice(&message).unwrap(), bytes);
+        for send in 0..=i64::from(retransmitted) {
+            // Past the guest's retransmission timeout the second time.
+            now_ms += send * 2_000;
+            let now = smoltcp::time::Instant::from_millis(now_ms);
+            while !matches!(
+                interface.poll_egress(now, &mut link, &mut guest),
+                PollResult::None
+            ) {}
+        }
+
+        let mut opened = Vec::new();
+        let mut received = Vec::new();
+        let deadline = now_ms + 120_000;
+        while now_ms < deadline && received.len() < bytes {
+            opened.extend(poll_round(
+                &mut table,
+                &mut interface,
+                &mut link,
+                &mut guest,
+                now_ms,
+            ));
+            for connection in &opened {
+                received.extend(connection.from_smoltcp.try_iter().flatten());
+            }
+            now_ms += 1;
+        }
+        assert_eq!(opened.len(), 1);
+        assert_eq!(received, message[..received.len()]);
+        received.len()
+    }
+
+    #[test]
+    fn a_first_message_that_arrives_with_the_handshake_ack_reaches_the_relay() {
+        // One segment, which a delayed ACK would come back for, and two, which
+        // are acknowledged at once and leave no timer behind.
+        assert_eq!(first_message_in_the_handshake_pass(517, false), 517);
+        assert_eq!(first_message_in_the_handshake_pass(1_700, false), 1_700);
+    }
+
+    #[test]
+    fn a_first_message_retransmitted_before_the_handshake_pass_reaches_the_relay() {
+        // The duplicate is acknowledged at once, so one segment leaves no
+        // timer behind either.
+        assert_eq!(first_message_in_the_handshake_pass(517, true), 517);
     }
 
     #[test]
