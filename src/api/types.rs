@@ -2313,6 +2313,13 @@ pub struct ForkRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(example = 8)]
     pub siblings: Option<u32>,
+    /// Names for the clones the child gets of its source's volumes, by where
+    /// the source mounts each (`/` for the machine's own disk), in the source
+    /// volume's namespace. A volume named here is the caller's: deleting the
+    /// child leaves it in the store, so the child can move to another host
+    /// with it. A clone not named here is deleted with the child.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub volume_names: std::collections::BTreeMap<String, String>,
 }
 
 /// Preferred public name for [`ForkRequest`].

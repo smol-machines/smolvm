@@ -6806,6 +6806,16 @@
             "example": 8,
             "minimum": 0
           },
+          "volumeNames": {
+            "type": "object",
+            "description": "Names for the clones the child gets of its source's volumes, by where\nthe source mounts each (`/` for the machine's own disk), in the source\nvolume's namespace. A volume named here is the caller's: deleting the\nchild leaves it in the store, so the child can move to another host\nwith it. A clone not named here is deleted with the child.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "waitReady": {
             "type": "boolean",
             "description": "Wait for the workload's standard forkpoint before snapshotting, then\nrelease the clone only after identity and fork parameters are installed."
