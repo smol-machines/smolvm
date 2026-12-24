@@ -346,7 +346,7 @@ pub(crate) fn start_vm_with_interceptor(
     name: &str,
     interceptor: Option<smolvm_protocol::InterceptEndpoint>,
 ) -> Result<StartedVm> {
-    let startup_lock = crate::agent::fork::lock_fork_source(name)?;
+    let startup_lock = crate::agent::fork::lock_fork_source_to_start(name)?;
     let record = get_record(db, name)?;
     if record.paused_checkpoint.is_some() {
         return Err(Error::agent_conflict(
@@ -540,7 +540,7 @@ fn launch_from_record(record: &VmRecord, features: LaunchFeatures) -> Result<Sta
 /// `machine start --forkable`, surfaced for the embedded SDK.
 /// Start or reconnect to a forkable VM and retain the actual launch status.
 pub(crate) fn start_forkable_vm(db: &SmolvmDb, name: &str) -> Result<StartedVm> {
-    let startup_lock = crate::agent::fork::lock_fork_source(name)?;
+    let startup_lock = crate::agent::fork::lock_fork_source_to_start(name)?;
     let record = get_record(db, name)?;
     if record.paused_checkpoint.is_some() {
         return Err(Error::agent_conflict(
@@ -587,7 +587,7 @@ pub fn start_vm_with_netns(
     name: &str,
     netns: std::path::PathBuf,
 ) -> Result<VmHandle> {
-    let startup_lock = crate::agent::fork::lock_fork_source(name)?;
+    let startup_lock = crate::agent::fork::lock_fork_source_to_start(name)?;
     let record = get_record(db, name)?;
     if record.paused_checkpoint.is_some() {
         return Err(Error::agent_conflict(

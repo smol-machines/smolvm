@@ -2507,6 +2507,22 @@ pub(super) async fn release_guest_shares(engine: &Arc<Engine>, record: &Containe
     .await;
 }
 
+/// A machine's fork-source lock for removing its container. A forced remove
+/// ends a start that waits on its guest instead of waiting behind it.
+fn lock_to_remove(
+    engine: &Engine,
+    machine: &str,
+    force: bool,
+) -> crate::Result<crate::agent::fork::ForkSourceLock> {
+    if !force {
+        return crate::agent::fork::lock_fork_source(machine);
+    }
+    crate::agent::fork::lock_fork_source_by_force(
+        machine,
+        || matches!(engine.db.dependent_clones(machine), Ok(clones) if clones.is_empty()),
+    )
+}
+
 /// Stop the machine behind a container, whatever state it is in.
 pub(crate) async fn stop_machine(engine: &Arc<Engine>, machine: &str, timeout: Option<Duration>) {
     let e = engine.clone();
@@ -2816,7 +2832,7 @@ pub(crate) async fn remove(
         let deleted = if machine.is_empty() {
             None
         } else if let Some(record) = pending_exit {
-            let _source_lock = crate::agent::fork::lock_fork_source(&machine)?;
+            let _source_lock = lock_to_remove(&e, &machine, force)?;
             let vm = exit_cleanup::reviewed_machine(&e, &record).map_err(|error| {
                 crate::Error::agent_conflict("remove exited container", error.message)
             })?;
@@ -2825,7 +2841,7 @@ pub(crate) async fn remove(
             }
             vm
         } else {
-            let _source_lock = crate::agent::fork::lock_fork_source(&machine)?;
+            let _source_lock = lock_to_remove(&e, &machine, force)?;
             let vm = e.db.get_vm(&machine)?;
             if let Some(vm) = &vm {
                 crate::deletion::delete_machine_locked_with(&e.db, vm, None, true, false, force)?;

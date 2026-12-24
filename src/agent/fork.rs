@@ -169,6 +169,9 @@ const MAX_GENERATION_MANIFEST_BYTES: u64 = 64 * 1024;
 /// after one freezes it, the other remains blocked in the now-paused VM. The
 /// lock spans readiness, checkpointing, clone boot, and any rollback.
 pub struct ForkSourceLock {
+    /// Held for as long as the operation is a start, and released before the
+    /// lock itself; see [`lock_fork_source_to_start`].
+    _start: Option<File>,
     _file: File,
 }
 
@@ -194,7 +197,10 @@ impl ForkSourceLock {
         };
         lock_file_exclusive(&file)
             .map_err(|error| Error::agent("fork source lock", error.to_string()))?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _start: None,
+            _file: file,
+        })
     }
 
     fn try_acquire_at(path: &Path) -> Result<Option<Self>> {
@@ -217,7 +223,10 @@ impl ForkSourceLock {
                 .map_err(|error| Error::agent("fork source lock", error.to_string()))?,
         };
         match try_lock_file_exclusive(&file) {
-            Ok(()) => Ok(Some(Self { _file: file })),
+            Ok(()) => Ok(Some(Self {
+                _start: None,
+                _file: file,
+            })),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(Error::agent("fork source lock", error.to_string())),
         }
@@ -232,6 +241,101 @@ impl ForkSourceLock {
 pub fn lock_fork_source(source: &str) -> Result<ForkSourceLock> {
     validate_vm_name(source, "fork source").map_err(|error| Error::config("fork source", error))?;
     ForkSourceLock::acquire_at(&fork_source_lock_path(source))
+}
+
+/// [`lock_fork_source`] for a start, which waits on the guest it booted for as
+/// long as an image pull or a workload launch takes. Marking it as a start
+/// lets a forced stop or delete end it instead of queueing behind it
+/// ([`end_start_in_progress`]); a fork, a checkpoint or anything else holding
+/// the lock is never cut short. The mark is a lock file too, so it goes with
+/// the process that holds it.
+pub fn lock_fork_source_to_start(source: &str) -> Result<ForkSourceLock> {
+    let mut lock = lock_fork_source(source)?;
+    let mark = open_lock_file(&start_mark_path(source))?;
+    // Only an instant's check by a forced stop or delete is ever in the way.
+    mark.lock()
+        .map_err(|error| Error::agent("start operation lock", error.to_string()))?;
+    lock._start = Some(mark);
+    Ok(lock)
+}
+
+/// How long a forced stop or delete waits for a start to finish by itself.
+pub const START_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often it then looks for a start to end, until it has the locks: one
+/// that was still booting has no process to end yet.
+pub const START_END_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// [`lock_fork_source`] for a forced stop or delete: a start still holding the
+/// lock after [`START_PATIENCE`] is ended, if `may_end` agrees.
+pub fn lock_fork_source_by_force(
+    source: &str,
+    may_end: impl Fn() -> bool + Send,
+) -> Result<ForkSourceLock> {
+    std::thread::scope(|scope| {
+        let (locked, waiting) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            let mut wait = START_PATIENCE;
+            while waiting.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if may_end() {
+                    end_start_in_progress(source);
+                }
+                wait = START_END_RETRY;
+            }
+        });
+        // Queued on the lock rather than polling for it, so that a run of
+        // other short holders cannot keep it from ever being free.
+        let lock = lock_fork_source(source);
+        drop(locked);
+        lock
+    })
+}
+
+/// Kill the VMM of `source` if a start of it is in progress, which fails that
+/// start and frees its locks. The guest is what it waits on, and may never
+/// answer. Returns whether a process was killed.
+pub fn end_start_in_progress(source: &str) -> bool {
+    if !start_in_progress(&start_mark_path(source)) {
+        return false;
+    }
+    let dir = vm_data_dir(source);
+    let Some((pid, Some(start_time))) =
+        crate::process::read_machine_pid_file(&dir.join("agent.pid"))
+    else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    let killed = crate::process::kill_machine_named_pid(&dir, pid, start_time);
+    #[cfg(not(target_os = "linux"))]
+    let killed = crate::process::kill_verified(pid, Some(start_time));
+    if killed {
+        tracing::warn!(machine = %source, pid, "ended a start to stop its machine by force");
+    }
+    killed
+}
+
+/// Whether a start holds the mark at `path`. Shared, so that two forced
+/// operations looking at once do not take each other for a start.
+fn start_in_progress(path: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .is_ok_and(|mark| {
+            matches!(
+                mark.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        })
+}
+
+fn open_lock_file(path: &Path) -> Result<File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| Error::agent("start operation lock", error.to_string()))
 }
 
 /// Serialize pause/resume retries before taking the capture's source lock.
@@ -275,6 +379,12 @@ fn fork_source_lock_path(source: &str) -> PathBuf {
 /// machine's fork-source lock, for the same reason.
 fn saved_execution_lock_path(source: &str) -> PathBuf {
     fork_source_lock_path(source).with_extension("pause-operation.lock")
+}
+
+/// The mark of [`lock_fork_source_to_start`], beside the machine's
+/// fork-source lock.
+fn start_mark_path(source: &str) -> PathBuf {
+    fork_source_lock_path(source).with_extension("start-operation.lock")
 }
 
 #[cfg(unix)]
@@ -383,13 +493,15 @@ fn try_lock_file_exclusive(file: &File) -> std::io::Result<()> {
     }
 }
 
-/// The machine name a fork-source or pause-operation lock file belongs to, or
-/// `None` when the path is neither. The inverse of the names
-/// [`fork_source_lock_path`] and [`saved_execution_lock_path`] build.
+/// The machine name a fork-source, pause- or start-operation lock file belongs to, or
+/// `None` when the path is none of them. The inverse of the names
+/// [`fork_source_lock_path`], [`saved_execution_lock_path`] and
+/// [`start_mark_path`] build.
 fn fork_source_lock_owner(path: &Path) -> Option<String> {
     let file_name = path.file_name()?.to_str()?.strip_prefix('.')?;
     let source = file_name
         .strip_suffix(".fork-operation.pause-operation.lock")
+        .or_else(|| file_name.strip_suffix(".fork-operation.start-operation.lock"))
         .or_else(|| file_name.strip_suffix(".fork-operation.lock"))?;
     (!source.is_empty()).then(|| source.to_string())
 }
@@ -6749,6 +6861,54 @@ tmpfs /tmp tmpfs rw 0 0
         waiter.join().unwrap();
     }
 
+    /// A forced stop or delete ends a start that holds the lock, by killing the
+    /// process its machine booted, but nothing else that holds it, and not when
+    /// the delete is going to be refused.
+    #[test]
+    #[cfg(unix)]
+    fn only_a_start_is_ended_to_take_its_lock_by_force() {
+        let name = format!("forced-lock-{}", std::process::id());
+        let dir = vm_data_dir(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vmm = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let pid = vmm.id() as i32;
+        let started = crate::process::process_start_time(pid).unwrap();
+        std::fs::write(dir.join("agent.pid"), format!("{pid}\n{started}\n")).unwrap();
+
+        let fork = lock_fork_source(&name).unwrap();
+        assert!(!end_start_in_progress(&name), "a fork is never cut short");
+        drop(fork);
+        let start = lock_fork_source_to_start(&name).unwrap();
+        drop(start);
+        assert!(!end_start_in_progress(&name), "the mark goes with the lock");
+
+        let start = lock_fork_source_to_start(&name).unwrap();
+        let (kept, ended) = std::thread::scope(|scope| {
+            let refused = scope.spawn(|| drop(lock_fork_source_by_force(&name, || false)));
+            std::thread::sleep(START_PATIENCE + Duration::from_secs(1));
+            let kept = vmm.try_wait().unwrap().is_none();
+            let forced = scope.spawn(|| drop(lock_fork_source_by_force(&name, || true)));
+            let ended = std::time::Instant::now();
+            // The start waits on its guest, and fails once that is gone.
+            vmm.wait().unwrap();
+            let ended = ended.elapsed();
+            drop(start);
+            forced.join().unwrap();
+            refused.join().unwrap();
+            (kept, ended)
+        });
+        assert!(kept, "a start was ended for a delete that is refused");
+        assert!(ended >= START_PATIENCE, "ended after only {ended:?}");
+        assert!(ended < START_PATIENCE * 6, "ended after {ended:?}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(start_mark_path(&name));
+        let _ = std::fs::remove_file(fork_source_lock_path(&name));
+    }
+
     /// A lock file names its machine, and the sweep must recover that name the
     /// same way the path builds it -- including names containing dots, which the
     /// `.<name>.fork-operation.lock` shape makes ambiguous to a naive split.
@@ -6768,6 +6928,10 @@ tmpfs /tmp tmpfs rw 0 0
             );
             assert_eq!(
                 fork_source_lock_owner(&saved_execution_lock_path(source)).as_deref(),
+                Some(source)
+            );
+            assert_eq!(
+                fork_source_lock_owner(&start_mark_path(source)).as_deref(),
                 Some(source)
             );
         }

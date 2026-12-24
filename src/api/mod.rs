@@ -273,9 +273,9 @@ const API_REQUEST_TIMEOUT_SECS: u64 = 300;
 
 /// Timeout for creating a machine. Creating one from an image builds its image
 /// seed, which pulls the whole image inside the request, and a large image from
-/// a customer's own registry runs past [`API_REQUEST_TIMEOUT_SECS`]. Each image
-/// pull is already bounded at ten minutes (`IMAGE_PULL_TIMEOUT_SECS`), so this
-/// window sits above that and the pull, not the request, decides when it is
+/// a customer's own registry runs past [`API_REQUEST_TIMEOUT_SECS`]. An image
+/// pull that goes silent fails after ten minutes (`IMAGE_PULL_TIMEOUT_SECS`), so
+/// this window sits above that and the pull, not the request, decides when it is
 /// stuck. The control plane's create timeout matches it.
 const CREATE_REQUEST_TIMEOUT_SECS: u64 = 900;
 const _: () = assert!(
