@@ -1311,7 +1311,7 @@ pub struct EgressSignal {
     /// `stratum` for a miner's pool login.
     pub label: String,
     /// What matched: the name asked in a DNS question or a TLS ClientHello,
-    /// or `ip:port`.
+    /// or `ip:port` (the bare `ip` for an ICMP echo).
     pub dest: String,
     /// How many times it was recorded in the recent log. A repeat within a
     /// minute is recorded once, so this counts minutes with activity, roughly.

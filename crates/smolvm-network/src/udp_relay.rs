@@ -344,12 +344,6 @@ impl UdpSocketTable {
     /// Ensure a smoltcp UDP socket exists for `destination` so the staged guest
     /// datagram has somewhere to land. Returns false when the table is full or
     /// the bind fails (the caller drops the frame — UDP semantics).
-    /// Whether a socket for `destination` already exists, so a caller can tell
-    /// a new flow from the next datagram of an existing one.
-    pub fn has_socket(&self, destination: SocketAddr) -> bool {
-        self.sockets.contains_key(&destination)
-    }
-
     pub fn ensure_socket(&mut self, destination: SocketAddr, sockets: &mut SocketSet<'_>) -> bool {
         if self.sockets.contains_key(&destination) {
             self.last_active.insert(destination, Instant::now());
@@ -485,11 +479,18 @@ impl UdpSocketTable {
             .map(|(dst, _)| *dst)
             .collect();
         for destination in expired {
-            if let Some(handle) = self.sockets.remove(&destination) {
-                sockets.remove(handle);
-            }
-            self.last_active.remove(&destination);
+            self.remove_socket(destination, sockets);
         }
+    }
+
+    /// Remove the socket for `destination`, if there is one, for a destination
+    /// the guest may no longer reach: what the guest queued for it is dropped,
+    /// and so is every reply that arrives from it afterwards.
+    pub fn remove_socket(&mut self, destination: SocketAddr, sockets: &mut SocketSet<'_>) {
+        if let Some(handle) = self.sockets.remove(&destination) {
+            sockets.remove(handle);
+        }
+        self.last_active.remove(&destination);
     }
 }
 

@@ -381,6 +381,85 @@ fn a_ping_from_the_unspecified_address_is_dropped_not_a_gateway_panic() {
 }
 
 #[test]
+fn a_watchlist_entry_records_a_ping_and_a_block_entry_drops_it() {
+    use sha2::{Digest, Sha256};
+    let blocked = Ipv4Addr::new(203, 0, 113, 10);
+    let watched = Ipv4Addr::new(203, 0, 113, 11);
+    let other = Ipv4Addr::new(203, 0, 113, 12);
+    let hex = |ip: Ipv4Addr| -> String {
+        Sha256::digest(ip.to_string())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let watchlist = dir.path().join(crate::watchlist::EGRESS_WATCHLIST_FILE);
+    std::fs::write(
+        &watchlist,
+        format!(
+            "b1 ip-sha256:{} block\nw1 ip-sha256:{}\n",
+            hex(blocked),
+            hex(watched)
+        ),
+    )
+    .unwrap();
+    let signals = dir.path().join(crate::EGRESS_SIGNALS_LOG);
+    let denials = dir.path().join("denials");
+    let egress = EgressPolicy::unrestricted()
+        .with_denial_log(denials.clone())
+        .with_watchlist(watchlist, signals.clone());
+
+    let mut gateway = Gateway::new();
+    let (icmp4, icmp6) = add_icmp_raw_sockets(&mut gateway.sockets);
+    let (guest4, guest6) = (gateway.config.guest_ipv4, gateway.config.guest_ipv6);
+    let gateway_addrs = [
+        IpAddr::V4(gateway.config.gateway_ipv4),
+        IpAddr::V6(gateway.config.gateway_ipv6),
+    ];
+    let (to_relay, from_guest) = mpsc::sync_channel(16);
+    for (ethertype, ip) in [
+        (EthernetProtocol::Ipv4, echo_request_v4(guest4, blocked)),
+        // The same host, spelled as an IPv4-mapped IPv6 address.
+        (
+            EthernetProtocol::Ipv6,
+            echo_request_v6(guest6, blocked.to_ipv6_mapped()),
+        ),
+        (EthernetProtocol::Ipv4, echo_request_v4(guest4, watched)),
+        (EthernetProtocol::Ipv4, echo_request_v4(guest4, other)),
+    ] {
+        let frame = guest_frame(&gateway, ethertype, &ip);
+        gateway.ingress(frame);
+    }
+    for (handle, is_ipv6) in [(icmp4, false), (icmp6, true)] {
+        drain_icmp_echo(
+            &mut gateway.sockets,
+            handle,
+            is_ipv6,
+            &egress,
+            &gateway_addrs,
+            &to_relay,
+        );
+    }
+
+    let relayed: Vec<IpAddr> = from_guest.try_iter().map(|echo| echo.destination).collect();
+    assert_eq!(
+        relayed,
+        [IpAddr::V4(watched), IpAddr::V4(other)],
+        "a block entry keeps the echo from the relay"
+    );
+    let log = std::fs::read_to_string(&signals).unwrap();
+    for line in [
+        format!("egress watch b1 {blocked}\n"),
+        format!("egress watch b1 {}\n", blocked.to_ipv6_mapped()),
+        format!("egress watch w1 {watched}\n"),
+    ] {
+        assert!(log.contains(&line), "{log}");
+    }
+    assert!(!log.contains(&other.to_string()), "{log}");
+    assert!(!denials.exists(), "a block is not recorded as a denial");
+}
+
+#[test]
 fn a_raw_reply_to_the_unspecified_address_is_dropped_by_the_interface() {
     // Even a reply that reaches a raw socket addressed to 0.0.0.0 (or ::) is
     // dropped on egress rather than asserted against, and does not wedge the

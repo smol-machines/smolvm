@@ -55,8 +55,9 @@ on the pod network at L2. The shim checks every frame the guest sends and drops:
   take over another pod's MAC on the node's bridge or its IP in a neighbour's
   ARP cache;
 - anything to cloud metadata (`169.254.169.0/24`, `169.254.170.0/24`,
-  `100.100.100.200`), over any protocol and in every fragment. Other link-local
-  addresses, such as NodeLocal DNSCache's `169.254.20.10`, stay reachable;
+  `169.254.0.23`, `169.254.42.42`, `100.100.100.200`), over any protocol and in
+  every fragment. Other link-local addresses, such as NodeLocal DNSCache's
+  `169.254.20.10`, stay reachable;
 - IPv6, VLAN-tagged frames and every EtherType but IPv4 and ARP; IPv4 source
   routes; IP-in-IP, GRE and other tunnel protocols; headers that do not parse.
 

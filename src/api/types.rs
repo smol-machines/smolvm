@@ -1748,6 +1748,7 @@ pub struct MachineInfo {
     /// --egress-watchlist`), and stratum handshakes under the built-in label
     /// `stratum` (a miner logging in to its pool, whatever the pool), and
     /// `tls-unreadable` for a TLS opening whose server name cannot be read
+    /// and `dns-unreadable` for a DNS query whose question cannot be read
     /// while a watchlist is attached, grouped by label and destination, latest
     /// first. Omitted when there are none. Recorded by the host-side network stack the
     /// guest cannot reach, for virtio-net machines.

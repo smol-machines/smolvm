@@ -26,6 +26,14 @@
 //! 250 ms and later lookups nothing. A SERVFAIL or REFUSED answer is held back
 //! while an upstream that has not been asked yet can be tried.
 //!
+//! A query goes upstream under a transaction id drawn here, never the guest's.
+//! The id and the socket's port are all that tell the resolver's answer from
+//! one sent in its name, and the allow list learns addresses from that answer;
+//! the guest knows the id it chose, and so does anyone it tells. Each waiter
+//! gets the answer under its own id. A query the cache cannot read shares no
+//! exchange, so every copy in flight is one more port a forged answer can
+//! land on: only [`MAX_INFLIGHT_UNSHARED`] are, the rest go unanswered.
+//!
 //! The forwarder owns no thread: its caller polls [`Forwarder::sockets`] and
 //! calls [`Forwarder::service`].
 
@@ -50,6 +58,16 @@ pub const RESEND_AFTER: [Duration; 4] = [
 pub const SLOW_UPSTREAM_PENALTY: Duration = Duration::from_secs(30);
 /// Upstream exchanges in flight at once, at most.
 pub const MAX_INFLIGHT: usize = 256;
+/// Queries waiting on those exchanges, past which a query for a question
+/// already in flight is turned away instead of joining it. Each waiter costs
+/// a copy of the answer, up to [`DNS_MAX_MSG`], when its exchange ends, and
+/// the loopback listener takes whatever its peers send; the virtio-net
+/// gateway holds far fewer queries than this at once.
+pub const MAX_WAITING: usize = 4096;
+/// How many of them may be for queries the cache cannot read. Those are not
+/// coalesced and their answers are known by id alone, so each one is a port
+/// open to a forged answer; no resolver sends them in bursts.
+pub const MAX_INFLIGHT_UNSHARED: usize = 8;
 /// Largest DNS message accepted back.
 pub const DNS_MAX_MSG: usize = 4096;
 /// Receive buffer for the loopback listener.
@@ -61,9 +79,12 @@ const RCODE_REFUSED: u8 = 5;
 struct Exchange<W> {
     /// One unconnected socket per address family in use, created on demand.
     sockets: Vec<UdpSocket>,
-    /// The bytes sent upstream (the first waiter's query), resent on retry.
+    /// The bytes sent upstream, resent on retry: the first waiter's query
+    /// under an id of this exchange's own.
     query: Vec<u8>,
-    /// The first waiter's parsed question, when the query is cacheable.
+    /// The id the first waiter sent, put back on its answer.
+    guest_id: [u8; 2],
+    /// The question sent upstream, when the query is cacheable.
     parsed: Option<Query>,
     /// The first waiter is the one whose query was sent; the rest asked the
     /// same question while it was in flight.
@@ -152,6 +173,8 @@ pub struct Forwarder<W> {
     cache: DnsCache,
     exchanges: HashMap<u64, Exchange<W>>,
     by_key: HashMap<CacheKey, u64>,
+    /// Waiters held by `exchanges`, in all.
+    waiting: usize,
     next_slot: u64,
     recv_buf: Vec<u8>,
     /// Upstreams moved to the back of the order, until when.
@@ -164,6 +187,7 @@ impl<W> Default for Forwarder<W> {
             cache: DnsCache::new(),
             exchanges: HashMap::new(),
             by_key: HashMap::new(),
+            waiting: 0,
             next_slot: 0,
             recv_buf: vec![0u8; DNS_MAX_MSG],
             penalized: HashMap::new(),
@@ -177,8 +201,9 @@ impl<W> Forwarder<W> {
     }
 
     /// Take `query` for `waiter`, to be answered by `upstreams` (in order).
-    /// Returns the answer at once when it can (a cache hit, or a failure to
-    /// send); otherwise the answer comes out of a later [`Self::service`].
+    /// Returns the answer at once when it can (a cache hit, a failure to send,
+    /// or too much in flight already); otherwise the answer comes out of a
+    /// later [`Self::service`].
     pub fn submit(
         &mut self,
         waiter: W,
@@ -201,18 +226,36 @@ impl<W> Forwarder<W> {
                 .get(&parsed.key)
                 .and_then(|slot| self.exchanges.get_mut(slot))
             {
+                if self.waiting >= MAX_WAITING {
+                    return Some((waiter, None));
+                }
                 exchange.waiters.push((waiter, Some(parsed.clone())));
+                self.waiting += 1;
                 return None;
             }
         }
         if self.exchanges.len() >= MAX_INFLIGHT || query.len() < 2 {
             return Some((waiter, None));
         }
+        // A query the cache cannot read joins no exchange, so copies of one
+        // would each wait on a port of their own for the same answer.
+        if parsed.is_none() && self.unshared() >= MAX_INFLIGHT_UNSHARED {
+            return Some((waiter, None));
+        }
+        // The guest chose its id and can tell anyone, so an answer carrying
+        // it proves nothing about who sent it. Ask under an id known only
+        // here; without one to draw, do not ask.
+        let guest_id = [query[0], query[1]];
+        if getrandom::fill(&mut query[..2]).is_err() {
+            return Some((waiter, None));
+        }
         let mut exchange = Exchange {
             sockets: Vec::new(),
+            // The same question under the id sent, to match the answer to.
+            parsed: Query::parse(&query, upstreams),
             query,
-            waiters: vec![(waiter, parsed.clone())],
-            parsed,
+            guest_id,
+            waiters: vec![(waiter, parsed)],
             order: self.order(upstreams, now),
             sent_to: Vec::new(),
             resend_due: None,
@@ -232,8 +275,17 @@ impl<W> Forwarder<W> {
         if let Some(parsed) = &exchange.parsed {
             self.by_key.insert(parsed.key.clone(), slot);
         }
+        self.waiting += exchange.waiters.len();
         self.exchanges.insert(slot, exchange);
         None
+    }
+
+    /// Exchanges in flight for queries the cache cannot read.
+    fn unshared(&self) -> usize {
+        self.exchanges
+            .values()
+            .filter(|e| e.parsed.is_none())
+            .count()
     }
 
     /// `upstreams` in the order to try them now: the configured order, with
@@ -341,6 +393,7 @@ impl<W> Forwarder<W> {
 
     fn finish(&mut self, slot: u64) -> Exchange<W> {
         let exchange = self.exchanges.remove(&slot).expect("present");
+        self.waiting -= exchange.waiters.len();
         if let Some(parsed) = &exchange.parsed {
             self.by_key.remove(&parsed.key);
         }
@@ -349,12 +402,18 @@ impl<W> Forwarder<W> {
 }
 
 /// Answer every waiter of a finished exchange. `answer` is the upstream's
-/// reply to the first waiter; the others get it under their own id and
-/// question bytes.
+/// reply to the first waiter's query, under the id it was sent with: the
+/// first waiter gets it under the id it asked with, the others under their
+/// own id and question bytes.
 fn answer_all<W>(exchange: Exchange<W>, answer: Option<&[u8]>, out: &mut Vec<Answer<W>>) {
     for (index, (waiter, parsed)) in exchange.waiters.into_iter().enumerate() {
         let bytes = match (answer, parsed) {
-            (Some(answer), _) if index == 0 => Some(answer.to_vec()),
+            (Some(answer), _) if index == 0 => {
+                // An accepted answer is never shorter than its id.
+                let mut answer = answer.to_vec();
+                answer[..2].copy_from_slice(&exchange.guest_id);
+                Some(answer)
+            }
             (Some(answer), Some(parsed)) => parsed.adopt(answer),
             _ => None,
         };
@@ -649,6 +708,34 @@ mod tests {
     }
 
     #[test]
+    fn a_flood_of_one_name_holds_a_bounded_number_of_waiters() {
+        let r = resolver(Mode::DropFirst(0));
+        let mut f: Forwarder<usize> = Forwarder::new();
+        let now = Instant::now();
+        let q = query(1, "flood.example", 1, false);
+        for n in 0..MAX_WAITING {
+            assert!(f.submit(n, q.clone(), &[r.addr], now).is_none());
+        }
+        // One more is turned away, as a query past MAX_INFLIGHT is.
+        let over = f.submit(MAX_WAITING, q, &[r.addr], now);
+        assert!(matches!(over, Some((MAX_WAITING, None))));
+        // Another question still gets its exchange, but nobody joins it.
+        let other = query(2, "other.example", 1, false);
+        assert!(f.submit(0, other.clone(), &[r.addr], now).is_none());
+        assert!(matches!(
+            f.submit(1, other, &[r.addr], now),
+            Some((1, None))
+        ));
+        let answers = drain(&mut f, MAX_WAITING + 1, Duration::from_secs(2));
+        assert_eq!(answers.len(), MAX_WAITING + 1);
+        assert!(answers.iter().all(|(_, a)| a.is_some()));
+        // The finished exchanges gave their places back.
+        let again = query(3, "again.example", 1, false);
+        assert!(f.submit(0, again.clone(), &[r.addr], now).is_none());
+        assert!(f.submit(1, again, &[r.addr], now).is_none());
+    }
+
+    #[test]
     fn a_guest_never_gets_another_guests_dns_cookie_back() {
         let r = resolver(Mode::EchoOpt);
         let mut f: Forwarder<u16> = Forwarder::new();
@@ -892,6 +979,119 @@ mod tests {
             "by the new network's resolver"
         );
         halt.store(true, Ordering::Relaxed);
+    }
+
+    /// A query for `name` that the cache cannot read: a byte follows the
+    /// question.
+    fn unreadable(id: u16, name: &str) -> Vec<u8> {
+        let mut q = query(id, name, 1, false);
+        q.push(0);
+        q
+    }
+
+    #[test]
+    fn a_query_goes_upstream_under_an_id_the_guest_did_not_choose() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let mut f: Forwarder<usize> = Forwarder::new();
+        let guest_id = 0x5a17u16.to_be_bytes();
+        let queries = [
+            query(0x5a17, "a.example", 1, false),
+            query(0x5a17, "b.example", 1, true),
+            query(0x5a17, "c.example", 28, false),
+            unreadable(0x5a17, "d.example"),
+        ];
+        let mut sent_ids = Vec::new();
+        let mut buf = [0u8; 512];
+        for (waiter, q) in queries.iter().enumerate() {
+            assert!(f
+                .submit(waiter, q.clone(), &[addr], Instant::now())
+                .is_none());
+            let (len, host) = upstream.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[2..len], &q[2..], "nothing but the id is changed");
+            sent_ids.push([buf[0], buf[1]]);
+            let reply = answer(&buf[..len], &[(60, [10, 0, 0, 7])]);
+            upstream.send_to(&reply, host).unwrap();
+        }
+        // One drawn id in 65536 is the guest's own; four in a row are not.
+        assert!(sent_ids.iter().any(|id| *id != guest_id), "{sent_ids:?}");
+        let answers = drain(&mut f, queries.len(), Duration::from_secs(2));
+        assert_eq!(answers.len(), queries.len());
+        for (waiter, bytes) in answers {
+            let bytes = bytes.expect("answered");
+            assert_eq!(bytes[..2], guest_id, "the guest gets its own id back");
+            assert_eq!(
+                bytes[2..],
+                answer(&queries[waiter], &[(60, [10, 0, 0, 7])])[2..]
+            );
+        }
+        // So does a guest answered from the cache.
+        let hit = f.submit(9, queries[0].clone(), &[addr], Instant::now());
+        assert_eq!(
+            hit.expect("a cache hit").1.expect("answered")[..2],
+            guest_id
+        );
+    }
+
+    #[test]
+    fn only_the_id_sent_upstream_answers_an_exchange() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let mut buf = [0u8; 512];
+        for q in [
+            query(7, "spoof.example", 1, false),
+            unreadable(7, "spoof.example"),
+        ] {
+            let mut f: Forwarder<u16> = Forwarder::new();
+            f.submit(7, q, &[addr], Instant::now());
+            let (len, host) = upstream.recv_from(&mut buf).unwrap();
+            // A forger that writes the resolver's address into its packet
+            // and hits our port is the resolver, as far as the socket can
+            // tell. It knows the question, and the guest's id if the guest
+            // told it, but not the id drawn here.
+            let mut forged = answer(&buf[..len], &[(60, [6, 6, 6, 6])]);
+            forged[0] ^= 0x80;
+            upstream.send_to(&forged, host).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            let slots: Vec<u64> = f.sockets().map(|(slot, _)| slot).collect();
+            assert!(f.service(&slots, Instant::now()).is_empty());
+            let reply = answer(&buf[..len], &[(60, [10, 0, 0, 7])]);
+            upstream.send_to(&reply, host).unwrap();
+            let answers = drain(&mut f, 1, Duration::from_secs(2));
+            let bytes = answers[0].1.as_ref().expect("answered");
+            assert_eq!(bytes[..2], 7u16.to_be_bytes());
+            assert_eq!(bytes[bytes.len() - 4..], [10, 0, 0, 7]);
+        }
+    }
+
+    #[test]
+    fn queries_the_cache_cannot_read_hold_only_a_few_ports_open() {
+        let r = dead();
+        let mut f: Forwarder<usize> = Forwarder::new();
+        let now = Instant::now();
+        // The same question each time: nothing about it tells the copies
+        // apart, and each one forwarded waits on a socket of its own.
+        for waiter in 0..MAX_INFLIGHT {
+            let taken = f.submit(waiter, unreadable(7, "odd.example"), &[r.addr], now);
+            if waiter < MAX_INFLIGHT_UNSHARED {
+                assert!(taken.is_none());
+            } else {
+                assert!(matches!(taken, Some((_, None))), "left unanswered");
+            }
+        }
+        assert_eq!(f.sockets().count(), MAX_INFLIGHT_UNSHARED);
+        // Queries the cache reads are taken as before.
+        for waiter in 0..2 {
+            let plain = query(7, "plain.example", 1, false);
+            assert!(f.submit(waiter, plain, &[r.addr], now).is_none());
+        }
+        assert_eq!(f.sockets().count(), MAX_INFLIGHT_UNSHARED + 1);
     }
 
     #[test]
