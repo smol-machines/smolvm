@@ -4343,6 +4343,13 @@ impl AgentManager {
                 })
                 .collect();
         }
+        #[cfg(unix)]
+        let volume_paths: Vec<PathBuf> = volume_devices
+            .iter()
+            .map(|disk| disk.path.clone())
+            .collect();
+        #[cfg(not(unix))]
+        let volume_paths: Vec<PathBuf> = Vec::new();
         let extra_disks = {
             let mut __d = features.extra_disks;
             // `--disk` values recorded on the machine, re-attached on every start
@@ -4394,12 +4401,7 @@ impl AgentManager {
                 .clone()
                 .unwrap_or_else(|| self.vsock_socket.with_file_name("control.sock")),
         );
-        exclusive_paths.extend(
-            extra_disks
-                .iter()
-                .filter(|(_, read_only, _)| !read_only)
-                .map(|(path, _, _)| path.clone()),
-        );
+        exclusive_paths.extend(owned_extra_disks(&extra_disks, &volume_paths));
         // Own disks and runtime paths before formatting or clearing old files.
         // The same ticket becomes child ownership before the helper boots.
         let provisional = self.name().map(|name| {
@@ -6238,6 +6240,23 @@ impl AgentManager {
     }
 }
 
+/// The extra disks a launch owns until it has stopped: the writable ones, but
+/// none that is a volume's device. The kernel hands a device's number to the
+/// next volume as soon as this one is let go, which is before the machine that
+/// had it is done stopping: owned, a machine resuming on that number was
+/// refused as touching the disk of the one still pausing (2026-12-24). The
+/// volume store already attaches a volume to one machine at a time.
+fn owned_extra_disks(
+    disks: &[(PathBuf, bool, crate::data::disk::DiskFormat)],
+    volumes: &[PathBuf],
+) -> Vec<PathBuf> {
+    disks
+        .iter()
+        .filter(|(path, read_only, _)| !read_only && !volumes.contains(path))
+        .map(|(path, _, _)| path.clone())
+        .collect()
+}
+
 fn refuse_live_launch_pid(pid: crate::process::Pid) -> Result<()> {
     if let Some(held) = process::held_after_kill(pid) {
         // Its files and published ports stay open until the kernel lets it
@@ -6435,6 +6454,23 @@ pub(crate) fn vm_boot_executable() -> std::io::Result<PathBuf> {
 mod tests {
     /// A live replace keeps the ports this run picked itself, without
     /// publishing one twice when the configured set already names its host port.
+    #[test]
+    fn a_launch_does_not_own_the_reusable_device_of_a_volume() {
+        let disk = |path: &str, read_only| {
+            let format = crate::data::disk::DiskFormat::Raw;
+            (PathBuf::from(path), read_only, format)
+        };
+        let disks = [
+            disk("/data/extra.raw", false),
+            disk("/data/shared.raw", true),
+            disk("/dev/ublkb0", false),
+        ];
+        assert_eq!(
+            owned_extra_disks(&disks, &["/dev/ublkb0".into()]),
+            [PathBuf::from("/data/extra.raw")]
+        );
+    }
+
     #[test]
     fn a_live_replace_keeps_the_runs_own_ports() {
         let set = |ports: &[(u16, u16)], allocated: &[(u16, u16)]| -> Vec<(u16, u16)> {
