@@ -941,6 +941,25 @@ async fn container_resize(
     Ok(StatusCode::OK.into_response())
 }
 
+/// Run `work`, which writes log output for `tx`, on a blocking thread: a log
+/// is sent in large chunks as it is read, not loaded whole first. `None` once
+/// the log cannot be read or the client is gone.
+async fn send_log<T: Send + 'static>(
+    tx: &super::archive::transfer::Sender,
+    work: impl FnOnce(&mut super::archive::transfer::Writer) -> std::io::Result<T> + Send + 'static,
+) -> Option<T> {
+    let tx = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut out = super::archive::transfer::Writer::new(tx);
+        let done = work(&mut out)?;
+        std::io::Write::flush(&mut out)?;
+        Ok::<_, std::io::Error>(done)
+    })
+    .await
+    .ok()?
+    .ok()
+}
+
 async fn container_logs(
     State(engine): S,
     Path(id): Path<String>,
@@ -973,33 +992,21 @@ async fn container_logs(
     let path = super::logs::path(&engine.store, &record.id);
     let (tx, rx) = super::archive::transfer::channel();
     tokio::spawn(async move {
-        // The log is read on a blocking thread and sent in large chunks as it
-        // is read, not loaded whole first and sent one entry at a time.
-        let send_from = |offset: u64, query: super::logs::LogQuery| {
-            let (path, tx) = (path.clone(), tx.clone());
-            tokio::task::spawn_blocking(move || {
-                use std::io::Write;
-                let mut out = super::archive::transfer::Writer::new(tx);
-                let end = super::logs::stream_from(&path, offset, &query, tty, &mut out)?;
-                out.flush()?;
-                Ok::<_, std::io::Error>(end)
-            })
+        let first = {
+            let (path, query) = (path.clone(), query.clone());
+            move |out: &mut super::archive::transfer::Writer| {
+                if query.tail.is_none() {
+                    return super::logs::stream(&path, &query, tty, out);
+                }
+                let (entries, follower) = super::logs::read(&path, &query);
+                for e in &entries {
+                    std::io::Write::write_all(out, &super::logs::encode(e, &query, tty))?;
+                }
+                Ok(follower)
+            }
         };
-        let mut offset = if query.tail.is_some() {
-            let (entries, offset) = super::logs::read(&path, &query);
-            let mut batch = Vec::new();
-            for e in &entries {
-                batch.extend_from_slice(&super::logs::encode(e, &query, tty));
-            }
-            if !batch.is_empty() && tx.send(Ok(Bytes::from(batch))).await.is_err() {
-                return;
-            }
-            offset
-        } else {
-            match send_from(0, query.clone()).await {
-                Ok(Ok(offset)) => offset,
-                _ => return,
-            }
+        let Some(mut follower) = send_log(&tx, first).await else {
+            return;
         };
         if !follow || tx.is_closed() {
             return;
@@ -1007,16 +1014,26 @@ async fn container_logs(
         query.tail = None;
         loop {
             let notified = c.log_written.notified();
-            offset = match send_from(offset, query.clone()).await {
-                Ok(Ok(offset)) => offset,
-                _ => return,
+            // Looked at before reading, so that the last read has what the
+            // exit flushed.
+            let ended = !c.is_running() && c.record().state.status != "restarting";
+            let query = query.clone();
+            let read = send_log(&tx, move |out| {
+                let more = follower.stream(&query, tty, out)?;
+                Ok((follower, more))
+            });
+            let Some((next, more)) = read.await else {
+                return;
             };
+            follower = next;
             if tx.is_closed() {
                 return;
             }
-            if !c.is_running() && c.record().state.status != "restarting" {
-                // One last read for what the exit flushed.
-                let _ = send_from(offset, query.clone()).await;
+            if more {
+                // The log was rotated; the next file is waiting.
+                continue;
+            }
+            if ended {
                 return;
             }
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), notified).await;

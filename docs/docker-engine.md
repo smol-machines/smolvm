@@ -88,6 +88,14 @@ exited container to shut down once more and then ends it regardless, and `docker
 machine without the shutdown handshake (guest writes not yet synchronized are lost). A removed
 container leaves no machine, published port or mount behind.
 
+A container's output is kept on the host in Docker's `json-file` format, in
+`engine/containers/<id>/<id>-json.log`, and rotated as Docker rotates it: `--log-opt max-size`
+(`10m`, `1g`) is the size a file is rotated at and `--log-opt max-file` the number of files kept,
+one if only a size is given. A container that names no size does not get an unlimited log, as it
+would with Docker, since its workload could then fill the host's disk: its log is rotated at
+10 MiB and four files are kept. `docker logs` reads the rotated files too. There is no other log
+driver: the two options apply whichever one a container names.
+
 Images are pulled from the image's registry with the credentials in `~/.docker/config.json`,
 including credential helpers, or the ones a client sends (`X-Registry-Auth`). A
 `[images.registries."docker.io"] mirror` in the smolvm configuration applies to the engine too. A
@@ -111,7 +119,9 @@ the registry itself, not its mirror.
 A pulled image boots from its registry: each container's guest pulls it. Every other image (a
 loaded archive, an import, a commit, or a pull from a registry on this host, such as
 `localhost:5000`, which a guest cannot reach) is an archive in smolvm's local image cache, booted
-as `smolvm machine run --image ./image.tar` boots one.
+as `smolvm machine run --image ./image.tar` boots one. One `docker load` or `docker import` stores
+at most the image limit (8 GiB, raised with `SMOLVM_MAX_IMAGE_BYTES` in the engine's environment),
+counting every image of the archive unpacked.
 
 ## Storage
 

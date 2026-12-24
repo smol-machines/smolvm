@@ -49,17 +49,105 @@ impl ArchiveImage {
     }
 }
 
+/// Refuse `images` that [`register`] would store in more than `limit` bytes
+/// between them. Each image is stored as an archive of its own, so a layer
+/// that several of them list is stored once for each.
+fn check_stored_size(images: &[ArchiveImage], limit: u64) -> Result<(), String> {
+    let total = images
+        .iter()
+        .map(|image| (image.config.len() as u64).saturating_add(image.size() as u64))
+        .fold(0u64, u64::saturating_add);
+    if total > limit {
+        return Err(format!(
+            "the archive's images store as {total} bytes, over the {limit}-byte image limit. \
+             Raise it with the SMOLVM_MAX_IMAGE_BYTES env var if this is a legitimate large archive."
+        ));
+    }
+    Ok(())
+}
+
 fn io_error(context: &str) -> impl Fn(std::io::Error) -> ApiError + '_ {
     move |e| ApiError::internal(format!("{context}: {e}"))
 }
 
-/// Unpack `archive` (a tar, possibly gzip or zstd compressed) into `dir`.
+/// Most entries an image archive may hold. A `docker save` of a hundred
+/// images has a few thousand; every entry is a file on the host while the
+/// archive is unpacked, and a directory is kept in memory until the end.
+const MAX_ARCHIVE_ENTRIES: usize = 65_536;
+
+/// Most JSON read whole from one archive: its manifests, its indexes and the
+/// configs of all its images together.
+const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+
+fn over_limit(limit: u64) -> std::io::Error {
+    std::io::Error::other(format!(
+        "the archive unpacks to more than the {limit}-byte image limit"
+    ))
+}
+
+/// A reader that fails, rather than ends, past `limit` bytes. The limit on
+/// an upload counts compressed bytes, and a megabyte of gzip or zstd holds
+/// gigabytes of zeros.
+struct Capped<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        if self.read > self.limit {
+            return Err(over_limit(self.limit));
+        }
+        Ok(n)
+    }
+}
+
+/// Unpack `archive` (a tar, possibly gzip or zstd compressed) into `dir`,
+/// unless it unpacks to more than the image limit.
 pub(crate) fn unpack(archive: &Path, dir: &Path) -> std::io::Result<()> {
+    unpack_within(archive, dir, crate::data::image_source::max_archive_bytes())
+}
+
+fn unpack_within(archive: &Path, dir: &Path, limit: u64) -> std::io::Result<()> {
     let file = std::io::BufReader::new(std::fs::File::open(archive)?);
-    let reader = smolvm_oci_layer::decompress_layer_reader(file)?;
-    let mut tar = tar::Archive::new(reader);
+    let mut tar = tar::Archive::new(Capped {
+        inner: smolvm_oci_layer::decompress_layer_reader(file)?,
+        read: 0,
+        limit,
+    });
     tar.set_preserve_permissions(false);
-    tar.unpack(dir)
+    std::fs::create_dir_all(dir)?;
+    // As `tar::Archive::unpack` does it: directories last and deepest first,
+    // so that a directory's mode does not keep its own entries out.
+    let mut directories = Vec::new();
+    let mut unpacked = 0u64;
+    for (count, entry) in tar.entries()?.enumerate() {
+        let mut entry = entry?;
+        if count >= MAX_ARCHIVE_ENTRIES {
+            return Err(std::io::Error::other(format!(
+                "the archive holds more than {MAX_ARCHIVE_ENTRIES} entries"
+            )));
+        }
+        // Counted apart from the stream: a sparse entry unpacks to more than
+        // the stream holds of it.
+        unpacked = unpacked.saturating_add(entry.size());
+        if unpacked > limit {
+            return Err(over_limit(limit));
+        }
+        if entry.header().entry_type().is_dir() {
+            directories.push(entry);
+        } else {
+            entry.unpack_in(dir)?;
+        }
+    }
+    directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut directory in directories {
+        directory.unpack_in(dir)?;
+    }
+    Ok(())
 }
 
 /// How many image indexes may nest between `index.json` and an image
@@ -73,6 +161,18 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
     let root = dir
         .canonicalize()
         .map_err(|e| format!("resolve the image archive directory: {e}"))?;
+    // Documents are read whole, and every image's config and layer paths are
+    // kept: all of it counts toward one limit.
+    let metadata_left = std::cell::Cell::new(MAX_METADATA_BYTES);
+    let charge = |bytes: usize| -> std::io::Result<()> {
+        let left = metadata_left.get().checked_sub(bytes as u64);
+        metadata_left.set(left.ok_or_else(|| {
+            std::io::Error::other(format!(
+                "the archive's manifests and configs exceed {MAX_METADATA_BYTES} bytes"
+            ))
+        })?);
+        Ok(())
+    };
     let inside = |name: &str| -> Result<PathBuf, String> {
         let rel = Path::new(name.trim_start_matches('/'));
         if rel
@@ -96,7 +196,16 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
         if !path.is_file() {
             return Err(format!("archive entry is not a regular file: {name}"));
         }
+        charge(path.as_os_str().len()).map_err(|e| e.to_string())?;
         Ok(path)
+    };
+    let read = |path: PathBuf| -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(metadata_left.get() + 1)
+            .read_to_end(&mut bytes)?;
+        charge(bytes.len())?;
+        Ok(bytes)
     };
     // A present but invalid manifest must fail, rather than silently falling
     // back to an OCI index (which could hide an unsafe or broken link).
@@ -106,8 +215,8 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
         Err(e) => return Err(format!("read manifest.json metadata: {e}")),
     };
     if docker_manifest {
-        let bytes = std::fs::read(inside("manifest.json")?)
-            .map_err(|e| format!("read manifest.json: {e}"))?;
+        let bytes =
+            read(inside("manifest.json")?).map_err(|e| format!("read manifest.json: {e}"))?;
         let entries: Vec<serde_json::Value> =
             serde_json::from_slice(&bytes).map_err(|e| format!("manifest.json: {e}"))?;
         let mut out = Vec::new();
@@ -121,8 +230,7 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
                 .transpose()?
                 .unwrap_or_default();
             out.push(ArchiveImage {
-                config: std::fs::read(inside(config)?)
-                    .map_err(|e| format!("read config {config}: {e}"))?,
+                config: read(inside(config)?).map_err(|e| format!("read config {config}: {e}"))?,
                 layers,
                 repo_tags: entry["RepoTags"]
                     .as_array()
@@ -138,7 +246,7 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
         return Ok(out);
     }
     let index: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(inside("index.json")?)
+        &read(inside("index.json")?)
             .map_err(|_| "neither manifest.json nor index.json in the archive".to_string())?,
     )
     .map_err(|e| format!("index.json: {e}"))?;
@@ -166,7 +274,7 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
             .as_str()
             .ok_or("descriptor without digest")?;
         let doc: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(blob(digest)?).map_err(|e| format!("read {digest}: {e}"))?,
+            &read(blob(digest)?).map_err(|e| format!("read {digest}: {e}"))?,
         )
         .map_err(|e| format!("{digest}: {e}"))?;
         if let Some(manifests) = doc["manifests"].as_array() {
@@ -200,7 +308,7 @@ pub(crate) fn read_images(dir: &Path) -> Result<Vec<ArchiveImage>, String> {
             .transpose()?
             .unwrap_or_default();
         out.push(ArchiveImage {
-            config: std::fs::read(blob(config_digest)?)
+            config: read(blob(config_digest)?)
                 .map_err(|e| format!("read config {config_digest}: {e}"))?,
             layers,
             repo_tags: name.into_iter().collect(),
@@ -291,7 +399,8 @@ async fn unpacked(image: &ImageRecord, dir: &Path) -> ApiResult<ArchiveImage> {
     let archive = archive_of(image).await?;
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        unpack(&archive, &dir).map_err(io_error("unpack the image archive"))?;
+        // The host wrote this one, and held it to the limit of that day.
+        unpack_within(&archive, &dir, u64::MAX).map_err(io_error("unpack the image archive"))?;
         read_images(&dir)
             .map_err(ApiError::internal)?
             .into_iter()
@@ -457,6 +566,8 @@ pub(crate) async fn load(
             if images.is_empty() {
                 return Err(ApiError::bad_request("the archive holds no image"));
             }
+            check_stored_size(&images, crate::data::image_source::max_archive_bytes())
+                .map_err(ApiError::bad_request)?;
             images
                 .iter()
                 .map(|image| register(&e, image, &image.repo_tags, work.path()))
@@ -541,7 +652,11 @@ pub(crate) async fn import(
         let e = engine.clone();
         tokio::task::spawn_blocking(move || {
             let layer = work.path().join("layer.tar");
-            let diff_id = decompress_to(&upload, &layer)?;
+            let diff_id = decompress_to(
+                &upload,
+                &layer,
+                crate::data::image_source::max_archive_bytes(),
+            )?;
             let _ = std::fs::remove_file(&upload);
             let now = super::util::now_rfc3339();
             let mut image_config = serde_json::json!({
@@ -604,8 +719,16 @@ async fn download(url: &str, path: &Path) -> ApiResult<()> {
         .await
         .map_err(io_error("stage the download"))?;
     let mut stream = response.bytes_stream();
+    let mut total = 0u64;
+    let limit = crate::data::image_source::max_archive_bytes();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| ApiError::bad_request(format!("download {url}: {e}")))?;
+        total += chunk.len() as u64;
+        if total > limit {
+            return Err(ApiError::bad_request(format!(
+                "{url} is over the {limit}-byte image limit"
+            )));
+        }
         file.write_all(&chunk)
             .await
             .map_err(io_error("stage the download"))?;
@@ -616,11 +739,16 @@ async fn download(url: &str, path: &Path) -> ApiResult<()> {
 /// Decompress `from` (tar, gzip or zstd) into `to` as a layer, returning the
 /// SHA-256 of the plain tar: the layer's diff id. Entry names lose a leading
 /// `./` (`tar -C dir .` writes them so), as image layers name their files.
-fn decompress_to(from: &Path, to: &Path) -> ApiResult<String> {
-    let reader = smolvm_oci_layer::decompress_layer_reader(std::io::BufReader::new(
-        std::fs::File::open(from).map_err(io_error("open the upload"))?,
-    ))
-    .map_err(io_error("read the upload"))?;
+/// A layer of more than `limit` bytes is refused.
+fn decompress_to(from: &Path, to: &Path, limit: u64) -> ApiResult<String> {
+    let reader = Capped {
+        inner: smolvm_oci_layer::decompress_layer_reader(std::io::BufReader::new(
+            std::fs::File::open(from).map_err(io_error("open the upload"))?,
+        ))
+        .map_err(io_error("read the upload"))?,
+        read: 0,
+        limit,
+    };
     struct Hashing<W> {
         inner: W,
         hasher: Sha256,
@@ -644,8 +772,14 @@ fn decompress_to(from: &Path, to: &Path) -> ApiResult<String> {
     let bad = |e: std::io::Error| ApiError::bad_request(format!("read the upload: {e}"));
     let mut builder = tar::Builder::new(out);
     let mut archive = tar::Archive::new(reader);
+    let mut written = 0u64;
     for entry in archive.entries().map_err(bad)? {
         let mut entry = entry.map_err(bad)?;
+        // As in [`unpack_within`]: a sparse entry is written out in full.
+        written = written.saturating_add(entry.size());
+        if written > limit {
+            return Err(bad(over_limit(limit)));
+        }
         let path = layer_path(&entry.path().map_err(bad)?);
         let Some(path) = path else { continue };
         let mut header = entry.header().clone();
@@ -665,9 +799,17 @@ fn decompress_to(from: &Path, to: &Path) -> ApiResult<String> {
                     .append_link(&mut header, &path, &target)
                     .map_err(io_error("write the layer"))?;
             }
-            _ => builder
-                .append_data(&mut header, &path, &mut entry)
-                .map_err(io_error("write the layer"))?,
+            kind => {
+                if kind == tar::EntryType::GNUSparse {
+                    // Read back dense, so it is stored as the plain file it
+                    // now is.
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_size(entry.size());
+                }
+                builder
+                    .append_data(&mut header, &path, &mut entry)
+                    .map_err(io_error("write the layer"))?
+            }
         }
     }
     let mut out = builder.into_inner().map_err(io_error("write the layer"))?;
@@ -1318,6 +1460,148 @@ mod tests {
         assert_eq!(images[0].id(), image.id());
         assert_eq!(images[0].repo_tags, vec!["app:1".to_string()]);
         assert_eq!(std::fs::read(&images[0].layers[0]).unwrap(), b"layer bytes");
+    }
+
+    /// A gzip'd tar of one file of `len` zeros: a few kilobytes compressed.
+    fn zeros_archive(path: &Path, len: u64) {
+        let gz = flate2::write::GzEncoder::new(
+            std::fs::File::create(path).unwrap(),
+            flate2::Compression::default(),
+        );
+        let mut tar = tar::Builder::new(gz);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(len);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "layer.tar", std::io::repeat(0).take(len))
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn an_archive_that_unpacks_past_the_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("zeros.tar.gz");
+        zeros_archive(&archive, 1 << 20);
+        assert!(std::fs::metadata(&archive).unwrap().len() < 8 * 1024);
+        let error = unpack_within(&archive, &dir.path().join("over"), 64 * 1024).unwrap_err();
+        assert!(error.to_string().contains("image limit"), "{error}");
+        assert!(!dir.path().join("over/layer.tar").exists());
+        unpack_within(&archive, &dir.path().join("under"), 2 << 20).unwrap();
+        assert_eq!(
+            std::fs::metadata(dir.path().join("under/layer.tar"))
+                .unwrap()
+                .len(),
+            1 << 20
+        );
+
+        // The stream itself is cut off too, whatever its entries claim.
+        let mut capped = Capped {
+            inner: std::io::repeat(0).take(10),
+            read: 0,
+            limit: 9,
+        };
+        assert!(std::io::copy(&mut capped, &mut std::io::sink()).is_err());
+        capped = Capped {
+            inner: std::io::repeat(0).take(10),
+            read: 0,
+            limit: 10,
+        };
+        assert_eq!(
+            std::io::copy(&mut capped, &mut std::io::sink()).unwrap(),
+            10
+        );
+    }
+
+    #[test]
+    fn an_archive_of_too_many_entries_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("many.tar");
+        let mut tar = tar::Builder::new(std::io::BufWriter::new(
+            std::fs::File::create(&archive).unwrap(),
+        ));
+        for i in 0..=MAX_ARCHIVE_ENTRIES {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, format!("d{i}"), std::io::empty())
+                .unwrap();
+        }
+        tar.into_inner().unwrap().flush().unwrap();
+        let error = unpack(&archive, &dir.path().join("u")).unwrap_err();
+        assert!(error.to_string().contains("entries"), "{error}");
+    }
+
+    #[test]
+    fn images_that_share_a_layer_are_charged_for_it_each() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("layer.tar"), vec![0u8; 1000]).unwrap();
+        let manifest: Vec<_> = (0..4)
+            .map(|i| {
+                std::fs::write(
+                    dir.path().join(format!("{i}.json")),
+                    format!("{{\"n\":{i}}}"),
+                )
+                .unwrap();
+                serde_json::json!({"Config": format!("{i}.json"), "Layers": ["layer.tar"]})
+            })
+            .collect();
+        std::fs::write(
+            dir.path().join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let images = read_images(dir.path()).unwrap();
+        assert_eq!(images.len(), 4);
+        // Four archives are stored, each with the layer: 4 x (1000 + 7).
+        assert!(check_stored_size(&images, 4028).is_ok());
+        let error = check_stored_size(&images, 4027).unwrap_err();
+        assert!(error.contains("4028 bytes"), "{error}");
+        assert!(check_stored_size(&images[..1], 1007).is_ok());
+    }
+
+    #[test]
+    fn archive_metadata_is_read_within_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        docker_fixture(dir.path());
+        // Sparse on disk, and the whole limit with manifest.json still to count.
+        std::fs::File::create(dir.path().join("content/config.json"))
+            .unwrap()
+            .set_len(MAX_METADATA_BYTES)
+            .unwrap();
+        let error = read_images(dir.path()).unwrap_err();
+        assert!(error.contains("manifests and configs exceed"), "{error}");
+    }
+
+    #[test]
+    fn repeated_layer_names_count_toward_the_metadata_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = ["d".repeat(200), "e".repeat(200), "f".repeat(200)].join("/");
+        std::fs::create_dir_all(dir.path().join(&deep)).unwrap();
+        std::fs::write(dir.path().join(&deep).join("layer"), b"").unwrap();
+        std::os::unix::fs::symlink(format!("{deep}/layer"), dir.path().join("l")).unwrap();
+        std::fs::write(dir.path().join("c"), b"{}").unwrap();
+        let manifest = |layers: usize| {
+            let doc = serde_json::json!([{"Config": "c", "Layers": vec!["l"; layers]}]);
+            std::fs::write(dir.path().join("manifest.json"), doc.to_string()).unwrap();
+            read_images(dir.path())
+        };
+        assert_eq!(manifest(3).unwrap()[0].layers.len(), 3);
+        let error = manifest(MAX_METADATA_BYTES as usize / 600).unwrap_err();
+        assert!(error.contains("exceed"), "{error}");
+    }
+
+    #[test]
+    fn an_imported_layer_past_the_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let upload = dir.path().join("rootfs.tar.gz");
+        zeros_archive(&upload, 1 << 20);
+        let error = decompress_to(&upload, &dir.path().join("over.tar"), 64 * 1024).unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("image limit"), "{}", error.message);
+        decompress_to(&upload, &dir.path().join("layer.tar"), 2 << 20).unwrap();
     }
 
     #[test]

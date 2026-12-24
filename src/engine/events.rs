@@ -13,6 +13,14 @@ use super::filters::Filters;
 
 /// Events kept for clients that ask for `since` in the past.
 const HISTORY: usize = 2048;
+/// Bytes of event files kept. A container's events carry its labels, and the
+/// image chooses their size, so a count alone does not bound the directory.
+const HISTORY_BYTES: u64 = 64 * 1024 * 1024;
+/// A writer trims the shared directory on its first event and then once per
+/// this many events or bytes, whichever comes first, so the history stays
+/// bounded when no client reads `/events`.
+const PRUNE_INTERVAL: usize = 64;
+const PRUNE_BYTES: u64 = HISTORY_BYTES / 16;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -54,6 +62,10 @@ pub(crate) struct Actor {
 pub(crate) struct Events {
     root: Option<std::path::PathBuf>,
     history: parking_lot::Mutex<VecDeque<Event>>,
+    /// Events this writer has persisted, and their bytes since it last
+    /// pruned `root`; they pace its pruning.
+    persisted: std::sync::atomic::AtomicUsize,
+    unpruned: std::sync::atomic::AtomicU64,
     changed: watch::Sender<()>,
     watcher: parking_lot::Mutex<Weak<DirectoryWatch>>,
     #[cfg(test)]
@@ -116,6 +128,8 @@ impl Events {
         Self {
             root: None,
             history: parking_lot::Mutex::new(VecDeque::with_capacity(HISTORY)),
+            persisted: std::sync::atomic::AtomicUsize::new(0),
+            unpruned: std::sync::atomic::AtomicU64::new(0),
             changed,
             watcher: parking_lot::Mutex::new(Weak::new()),
             #[cfg(test)]
@@ -225,18 +239,29 @@ impl Events {
             let name = format!("{}-{}.json", event.time_nano, event.cursor);
             let path = root.join(name);
             let temp = path.with_extension("tmp");
+            let mut written = 0;
             if let Ok(bytes) = serde_json::to_vec(&event) {
+                written = bytes.len() as u64;
                 if std::fs::write(&temp, bytes).is_ok() {
                     let _ = std::fs::rename(temp, path);
                 }
             }
-        }
-        {
+            // A workload can publish events with no `/events` reader, and a
+            // supervisor never has one: the writer must bound the directory.
+            use std::sync::atomic::Ordering::Relaxed;
+            let persisted = self.persisted.fetch_add(1, Relaxed);
+            let unpruned = self.unpruned.fetch_add(written, Relaxed) + written;
+            if persisted.is_multiple_of(PRUNE_INTERVAL) || unpruned > PRUNE_BYTES {
+                self.unpruned.store(0, Relaxed);
+                prune(root, Some(HISTORY_BYTES));
+            }
+        } else {
+            // Persisted events are read from their files.
             let mut history = self.history.lock();
             if history.len() == HISTORY {
                 history.pop_front();
             }
-            history.push_back(event.clone());
+            history.push_back(event);
         }
         self.changed.send_replace(());
     }
@@ -256,20 +281,11 @@ impl Events {
             #[cfg(test)]
             self.history_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut paths: Vec<_> = std::fs::read_dir(root)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|s| s == "json"))
-                .collect();
-            paths.sort();
-            let excess = paths.len().saturating_sub(HISTORY);
-            for path in &paths[..excess] {
-                let _ = std::fs::remove_file(path);
-            }
+            // By count only: this runs on every notification, and the
+            // writers keep the bytes.
+            let paths = prune(root, None);
             let mut pending = Vec::new();
-            for path in &paths[excess..] {
+            for path in &paths {
                 let Some(cursor) = path.file_name().and_then(|name| name.to_str()) else {
                     continue;
                 };
@@ -318,6 +334,36 @@ impl Events {
             .cloned()
             .collect()
     }
+}
+
+/// Remove all but the newest `HISTORY` event files, and of those the ones
+/// older than the newest `budget` bytes, and return the rest, oldest first.
+/// Adapter and supervisors may run this concurrently on one directory.
+fn prune(root: &std::path::Path, budget: Option<u64>) -> Vec<std::path::PathBuf> {
+    let mut paths: Vec<_> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|s| s == "json"))
+        .collect();
+    paths.sort();
+    let mut excess = paths.len().saturating_sub(HISTORY);
+    if let Some(budget) = budget {
+        // The newest event stays whatever its size.
+        let mut bytes = 0u64;
+        for index in (excess..paths.len()).rev() {
+            bytes = bytes.saturating_add(paths[index].metadata().map_or(0, |m| m.len()));
+            if bytes > budget && index + 1 < paths.len() {
+                excess = index + 1;
+                break;
+            }
+        }
+    }
+    for path in paths.drain(..excess) {
+        let _ = std::fs::remove_file(path);
+    }
+    paths
 }
 
 #[cfg(test)]
@@ -481,6 +527,56 @@ mod persistence_tests {
         .await
         .expect("removed directory left an apparently healthy stream");
         assert!(events.subscribe().is_err());
+    }
+
+    #[test]
+    fn writers_bound_the_history_without_a_reader() {
+        let root = tempfile::tempdir().unwrap();
+        let files = || {
+            std::fs::read_dir(root.path().join("events"))
+                .unwrap()
+                .count()
+        };
+        // A supervisor only emits: nothing ever calls `pending` here.
+        let writer = Events::persistent(root.path()).unwrap();
+        for n in 0..HISTORY + 3 * PRUNE_INTERVAL {
+            writer.emit("container", "start", &n.to_string(), BTreeMap::new());
+            assert!(files() < HISTORY + PRUNE_INTERVAL);
+        }
+        // Another process prunes on its first event, however few it emits.
+        let other = Events::persistent(root.path()).unwrap();
+        other.emit("container", "die", "last", BTreeMap::new());
+        assert_eq!(files(), HISTORY);
+        let kept = other.since(0);
+        assert_eq!(kept.len(), HISTORY);
+        assert_eq!(kept[HISTORY - 1].actor.id, "last");
+    }
+
+    #[test]
+    fn writers_bound_the_bytes_of_history_without_a_reader() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = Events::persistent(root.path()).unwrap();
+        let seed = |name: &str| {
+            // Sparse: as large as the whole budget without writing it.
+            let path = root.path().join("events").join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(HISTORY_BYTES).unwrap();
+            path
+        };
+        // Every event of a container carries the labels its image chose.
+        let labels = BTreeMap::from([("description".to_string(), "x".repeat(1 << 20))]);
+        let old = seed("0-old.json");
+        writer.emit("container", "start", "one", labels.clone());
+        assert!(!old.exists());
+        // Far fewer than PRUNE_INTERVAL events, but more than PRUNE_BYTES.
+        let old = seed("1-old.json");
+        let burst = (PRUNE_BYTES >> 20) as usize + 1;
+        assert!(burst < PRUNE_INTERVAL);
+        for _ in 0..burst {
+            writer.emit("container", "health_status: healthy", "one", labels.clone());
+        }
+        assert!(!old.exists());
+        assert_eq!(writer.since(0).len(), 1 + burst);
     }
 
     #[test]

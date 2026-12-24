@@ -578,6 +578,7 @@ pub(crate) async fn create(
     // `network connect` are all decided by that mode.
     let mut req = req;
     req.host_config.network_mode = super::network::create_mode(engine, &req);
+    super::logs::Limits::of(&req.host_config.log_config).map_err(ApiError::bad_request)?;
     let host_config = req.host_config.clone();
     // `--network container:<id>`: the container runs in that container's
     // machine, so it shares its network, as with Docker.
@@ -1826,8 +1827,11 @@ fn supervise_container<'a>(
         let container = c.clone();
         let tty = record.config.tty;
         let log_path = super::logs::path(&engine.store, &record.id);
+        // Checked at create; a record that predates the check gets the default.
+        let log_limits =
+            super::logs::Limits::of(&record.host_config.log_config).unwrap_or_default();
         tokio::spawn(async move {
-            let mut log = super::logs::LogWriter::open(&log_path, tty).ok();
+            let mut log = super::logs::LogWriter::open(&log_path, tty, log_limits).ok();
             let alive = || {
                 crate::process::reap_vm_children();
                 pid > 0 && crate::process::is_our_process(pid as i32, process_started)
