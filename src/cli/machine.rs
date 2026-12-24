@@ -3065,6 +3065,7 @@ impl RunCmd {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     #[test]
     fn run_needs_host_fetch_matches_machine_start_for_no_net_and_egress_policies() {
