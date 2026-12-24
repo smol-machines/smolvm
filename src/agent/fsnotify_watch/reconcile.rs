@@ -73,6 +73,8 @@ impl<F: FnMut(Change) -> bool> Sink for Callback<F> {
 pub struct Snapshot {
     db: Connection,
     generation: i64,
+    /// When the guest's view of the tree began, once a baseline was taken.
+    started: Option<SystemTime>,
 }
 impl Snapshot {
     pub fn new() -> Result<Self, Error> {
@@ -81,7 +83,11 @@ impl Snapshot {
         let db = Connection::open("")?;
         db.execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;
             CREATE TABLE entries(path BLOB PRIMARY KEY, stamp BLOB NOT NULL, directory INTEGER NOT NULL, seen INTEGER NOT NULL) WITHOUT ROWID;")?;
-        Ok(Self { db, generation: 0 })
+        Ok(Self {
+            db,
+            generation: 0,
+            started: None,
+        })
     }
 
     #[cfg(test)]
@@ -118,13 +124,16 @@ impl Snapshot {
     /// reading it. An entry that changed at or after `unsettled_since` is
     /// recorded as unknown, so the next pass reports it: this walk may have
     /// reached it after an edit the guest never heard of, and its stamp alone
-    /// cannot tell the two apart.
+    /// cannot tell the two apart. One made after `started` is then reported as
+    /// created: this walk recorded its name before its own event was handled.
     pub fn baseline(
         &mut self,
         roots: &[PathBuf],
         stop: &AtomicBool,
         unsettled_since: SystemTime,
+        started: SystemTime,
     ) -> Result<(), Error> {
+        self.started = Some(started);
         self.walk(
             roots,
             stop,
@@ -146,6 +155,7 @@ impl Snapshot {
             .generation
             .checked_add(1)
             .ok_or_else(|| io::Error::other("notification snapshot generation exhausted"))?;
+        let started = self.started;
         let tx = self.db.transaction()?;
         let mut incomplete = None;
         {
@@ -179,10 +189,16 @@ impl Snapshot {
                 let changed = old.as_ref().is_none_or(|(old_stamp, old_dir)| {
                     old_stamp != &stamp || *old_dir != directory
                 });
+                // Known by name, but only from a baseline that found it changing.
+                let new_to_guest = || {
+                    let made = metadata.created().ok();
+                    old.as_ref().is_some_and(|(stamp, _)| stamp.is_empty())
+                        && started.is_some_and(|started| made.is_some_and(|at| at >= started))
+                };
                 if changed
                     && !emit.emit(Change::Present {
                         path,
-                        created: old.is_none(),
+                        created: old.is_none() || new_to_guest(),
                         directory,
                     })
                 {
@@ -378,7 +394,12 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut snapshot = Snapshot::new().unwrap();
         snapshot
-            .baseline(&[root.path().into()], &stop, SystemTime::now())
+            .baseline(
+                &[root.path().into()],
+                &stop,
+                SystemTime::now(),
+                SystemTime::now(),
+            )
             .unwrap();
         std::fs::remove_file(&known).unwrap();
         let never = root.path().join("never-recorded");
@@ -417,17 +438,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let old = root.path().join("old");
         let edited = root.path().join("edited");
+        let made = root.path().join("made");
         std::fs::write(&old, b"old").unwrap();
         std::fs::write(&edited, b"before").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         let since = SystemTime::now();
         std::thread::sleep(std::time::Duration::from_millis(100));
         std::fs::write(&edited, b"after").unwrap();
+        std::fs::write(&made, b"new").unwrap();
 
         let stop = AtomicBool::new(false);
         let mut snapshot = Snapshot::new().unwrap();
         snapshot
-            .baseline(&[root.path().into()], &stop, since)
+            .baseline(&[root.path().into()], &stop, since, since)
             .unwrap();
         let mut reported = Vec::new();
         snapshot
@@ -436,18 +459,41 @@ mod tests {
                 true
             })
             .unwrap();
+        // The walk is parallel, so its order is not fixed.
+        reported.sort_by_key(|change| format!("{change:?}"));
         assert_eq!(
             reported,
-            vec![Change::Present {
-                path: edited,
-                created: false,
-                directory: false,
-            }]
+            vec![
+                Change::Present {
+                    path: root.path().into(),
+                    created: false,
+                    directory: true,
+                },
+                Change::Present {
+                    path: edited,
+                    created: false,
+                    directory: false,
+                },
+                Change::Present {
+                    // A file system that keeps no creation time cannot say.
+                    created: std::fs::metadata(&made).unwrap().created().is_ok(),
+                    path: made.clone(),
+                    directory: false,
+                }
+            ]
         );
-        // Reported once: the next pass has the real stamp.
+        // Reported once: the next pass has the real stamp, and an edit of what
+        // was new is then an edit.
         snapshot
             .reconcile(&[root.path().into()], &stop, |c| {
                 panic!("reported again: {c:?}")
+            })
+            .unwrap();
+        std::fs::write(&made, b"edited since").unwrap();
+        snapshot
+            .reconcile(&[made], &stop, |c| {
+                assert!(matches!(c, Change::Present { created: false, .. }), "{c:?}");
+                true
             })
             .unwrap();
     }
