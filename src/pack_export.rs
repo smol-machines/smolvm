@@ -163,8 +163,7 @@ fn bare_storage_for_pack(vm_dir: &Path, staging_dir: &Path) -> crate::Result<Pat
     #[cfg(unix)]
     if let Some(copy) = crate::mighty_volume::StorageDiskCopy::of(vm_dir)? {
         let flat = staging_dir.join("storage-volume.raw");
-        copy_device_to_sparse_file(copy.device(), &flat)
-            .map_err(|e| Error::agent("collect storage", e.to_string()))?;
+        copy.write_to(&flat)?;
         return Ok(flat);
     }
     let (storage_disk, storage_fmt) = resolve_disk_image(vm_dir, STORAGE_DISK_FILENAME);
@@ -185,25 +184,32 @@ fn bare_storage_for_pack(vm_dir: &Path, staging_dir: &Path) -> crate::Result<Pat
 }
 
 /// Copy a block device into a file of its size, leaving what reads as zero
-/// unwritten so a mostly empty disk costs its data and not its size.
+/// unwritten so a mostly empty disk costs its data and not its size. With
+/// `written`, only those ranges are read: the rest is known to be zeros.
 #[cfg(unix)]
-fn copy_device_to_sparse_file(device: &Path, out: &Path) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
+pub(crate) fn copy_device_to_sparse_file(
+    device: &Path,
+    written: Option<&[std::ops::Range<u64>]>,
+    out: &Path,
+) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
     use std::os::unix::fs::FileExt;
     let mut from = std::fs::File::open(device)?;
     let size = from.seek(SeekFrom::End(0))?;
-    from.seek(SeekFrom::Start(0))?;
     let to = std::fs::File::create(out)?;
     to.set_len(size)?;
     let mut chunk = vec![0_u8; 1 << 20];
-    let mut at = 0;
-    while at < size {
-        let want = (size - at).min(chunk.len() as u64) as usize;
-        from.read_exact(&mut chunk[..want])?;
-        if chunk[..want].iter().any(|byte| *byte != 0) {
-            to.write_all_at(&chunk[..want], at)?;
+    let whole = 0..size;
+    for range in written.unwrap_or(std::slice::from_ref(&whole)) {
+        let (mut at, end) = (range.start, range.end.min(size));
+        while at < end {
+            let want = (end - at).min(chunk.len() as u64) as usize;
+            from.read_exact_at(&mut chunk[..want], at)?;
+            if chunk[..want].iter().any(|byte| *byte != 0) {
+                to.write_all_at(&chunk[..want], at)?;
+            }
+            at += want as u64;
         }
-        at += want as u64;
     }
     Ok(())
 }
@@ -1467,8 +1473,6 @@ mod cached_export_tests {
         unrelated.wait().unwrap();
     }
 
-    /// A never-started machine is refused before any helper boots, naming the
-    /// start that creates its disk and the stop the export needs after it.
     #[cfg(unix)]
     #[test]
     fn a_copied_disk_reads_as_the_device_and_leaves_zeros_unwritten() {
@@ -1480,11 +1484,24 @@ mod cached_export_tests {
         device.set_len((64 << 20) + 4096).unwrap();
         device.write_all_at(&[0xAB; 4096], 1024).unwrap();
         device.write_all_at(&[0xCD; 4096], 64 << 20).unwrap();
-        copy_device_to_sparse_file(&from, &to).unwrap();
-        assert!(std::fs::read(&from).unwrap() == std::fs::read(&to).unwrap());
-        assert!(std::fs::metadata(&to).unwrap().blocks() * 512 < 8 << 20);
+        // Read whole, and where it is known what was written: one range ends
+        // past the device, whose size is no multiple of the unit.
+        let written = [0..1 << 20, 64 << 20..96 << 20];
+        for known in [None, Some(&written[..])] {
+            copy_device_to_sparse_file(&from, known, &to).unwrap();
+            assert!(std::fs::read(&from).unwrap() == std::fs::read(&to).unwrap());
+            assert!(std::fs::metadata(&to).unwrap().blocks() * 512 < 8 << 20);
+        }
+        copy_device_to_sparse_file(&from, Some(&written[..1]), &to).unwrap();
+        let copied = std::fs::read(&to).unwrap();
+        assert!(
+            copied[1024] == 0xAB && copied[64 << 20] == 0,
+            "read no further than told"
+        );
     }
 
+    /// A never-started machine is refused before any helper boots, naming the
+    /// start that creates its disk and the stop the export needs after it.
     #[test]
     fn never_started_machine_hint_names_the_start_and_the_stop() {
         let vm_dir = tempfile::tempdir().unwrap();

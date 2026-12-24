@@ -143,8 +143,22 @@ static HEARD: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
 fn may_repeat(line: &str) -> bool {
     matches!(
         line.split(' ').next(),
-        Some("attach" | "detach" | "ensure" | "inspect" | "stats" | "check-store")
+        Some("attach" | "detach" | "ensure" | "inspect" | "stats" | "check-store" | "written")
     )
+}
+
+/// What `written` answers, `ok UNIT FIRST+COUNT ...` in units of UNIT bytes.
+fn written_ranges(reply: &str) -> Option<Vec<std::ops::Range<u64>>> {
+    let mut words = reply.strip_prefix("ok ")?.split(' ');
+    let unit: u64 = words.next()?.parse().ok().filter(|unit| *unit > 0)?;
+    words
+        .map(|run| {
+            let (first, count) = run.split_once('+')?;
+            let start = first.parse::<u64>().ok()?.checked_mul(unit)?;
+            let length = count.parse::<u64>().ok()?.checked_mul(unit)?;
+            Some(start..start.checked_add(length)?)
+        })
+        .collect()
 }
 
 /// Whether `error` is what a caller sees of a daemon that is not running, or
@@ -405,6 +419,24 @@ impl Client {
     pub fn snapshot(&self, volume: &str, snapshot: &str) -> io::Result<()> {
         let reply = self.volume(volume, Operation::Snapshot(snapshot))?;
         Self::acknowledged(reply)
+    }
+
+    /// Delete a snapshot. Clones made of it keep what they have.
+    pub fn delete_snapshot(&self, volume: &str, snapshot: &str) -> io::Result<()> {
+        self.ack(
+            &format!("snapshot-delete {} {}", name(volume)?, name(snapshot)?),
+            60,
+        )
+    }
+
+    /// The byte ranges, in order, outside which an attached volume reads as zeros.
+    /// Writes made meanwhile may be missed. A daemon before 1.6.5 does not know it.
+    pub fn written(&self, volume: &str) -> io::Result<Vec<std::ops::Range<u64>>> {
+        let reply = self.request(
+            &format!("written {}", name(volume)?),
+            Duration::from_secs(60),
+        )?;
+        written_ranges(&reply).ok_or_else(|| io::Error::other(reply))
     }
 
     pub fn usage_by_namespace(&self) -> io::Result<Vec<NamespaceUsage>> {
@@ -697,6 +729,22 @@ impl Client {
 mod tests {
     /// Work past the bound is refused at once, and room comes back as each
     /// piece ends.
+    #[test]
+    fn written_ranges_are_read_in_bytes_and_anything_else_is_refused() {
+        assert_eq!(written_ranges("ok 10 0+2 7+1"), Some(vec![0..20, 70..80]));
+        assert_eq!(written_ranges("ok 10"), Some(vec![]), "nothing was written");
+        for wrong in [
+            "ok",
+            "ok 0",
+            "ok 10 7",
+            "ok 10 7+x",
+            "error unknown command",
+            "",
+        ] {
+            assert_eq!(written_ranges(wrong), None, "{wrong}");
+        }
+    }
+
     #[test]
     fn work_past_the_bound_is_refused_and_room_returns() {
         use std::sync::atomic::AtomicUsize;

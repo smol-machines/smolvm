@@ -73,6 +73,7 @@ pub fn capture(
     name: &str,
     artifact: &Path,
     force_full: bool,
+    name_storage_volume: bool,
     release_source: impl FnOnce(),
 ) -> Result<IncrementalCapture> {
     let store = node_store();
@@ -97,8 +98,13 @@ pub fn capture(
         .unwrap_or_default();
     let output = published.join(format!("{name}-{nanos}.checkpoint"));
     let started = std::time::Instant::now();
-    let result =
-        crate::portable_checkpoint::capture_to_store(name, &output, &store, release_source)?;
+    let result = crate::portable_checkpoint::capture_to_store(
+        name,
+        &output,
+        &store,
+        name_storage_volume,
+        release_source,
+    )?;
     let store_elapsed = started.elapsed();
     let manifest = store::read_manifest(&output).map_err(io("read stored checkpoint"))?;
     let lineage = manifest
