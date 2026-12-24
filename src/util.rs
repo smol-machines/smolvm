@@ -238,7 +238,9 @@ pub fn parse_labels(raw: &[String]) -> crate::Result<std::collections::BTreeMap<
 /// subdirectory is first moved up into `path` itself under a fresh name, then
 /// emptied, so the walk never goes more than one level below `path`, holds at
 /// most two directories open and needs no path longer than one name. Symlinks
-/// are removed, never followed. A missing `path` is `NotFound`, as with `std`.
+/// are removed, never followed. A directory whose mode keeps its owner out, as
+/// one unpacked from somebody's archive can have, gets the owner's access back
+/// first, where `std` fails and leaves the tree. A missing `path` is `NotFound`, as with `std`.
 #[cfg(unix)]
 pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
     use std::ffi::{CStr, CString};
@@ -254,7 +256,35 @@ pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
         CString::new(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
     }
 
+    /// Give the owner full access to the directory `name` in `parent`.
+    fn restore_access(parent: libc::c_int, name: &CStr) -> bool {
+        // SAFETY: valid descriptor (or AT_FDCWD) and C string.
+        unsafe { libc::fchmodat(parent, name.as_ptr(), 0o700, 0) == 0 }
+    }
+
     fn open_dir_at(parent: libc::c_int, name: &CStr) -> io::Result<OwnedFd> {
+        let dir = match open_dir_as_is(parent, name) {
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && restore_access(parent, name) =>
+            {
+                open_dir_as_is(parent, name)?
+            }
+            opened => opened?,
+        };
+        // SAFETY: `stat` is plain old data filled in by fstat.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid descriptor and out pointer.
+        if unsafe { libc::fstat(dir.as_raw_fd(), &mut stat) } == 0 && stat.st_mode & 0o700 != 0o700
+        {
+            // Failure shows when an entry cannot be removed.
+            // SAFETY: valid descriptor.
+            unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) };
+        }
+        Ok(dir)
+    }
+
+    fn open_dir_as_is(parent: libc::c_int, name: &CStr) -> io::Result<OwnedFd> {
         // SAFETY: `name` is a valid C string; the returned descriptor is owned.
         let fd = unsafe {
             libc::openat(
@@ -400,6 +430,7 @@ pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
                         unlink_at(&child, &entry, 0)?;
                         continue;
                     }
+                    let mut opened_up = false;
                     loop {
                         moved += 1;
                         let fresh = cstr(format!(".smolvm-rm-{moved}").as_bytes())?;
@@ -416,6 +447,14 @@ pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
                             break;
                         }
                         let error = io::Error::last_os_error();
+                        // Moving a directory rewrites its `..`, so it has to be
+                        // writable itself.
+                        if error.kind() == io::ErrorKind::PermissionDenied
+                            && !std::mem::replace(&mut opened_up, true)
+                            && restore_access(child.as_raw_fd(), &entry)
+                        {
+                            continue;
+                        }
                         // The fresh name is taken by a non-empty directory
                         // (EEXIST on some systems) or by a file: try the next.
                         if !matches!(
@@ -433,6 +472,36 @@ pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
     }
     drop(root);
     std::fs::remove_dir(path)
+}
+
+/// A temporary directory that somebody else's archive is unpacked into. Its
+/// directories have the modes the archive gives them, which can keep
+/// [`tempfile::TempDir`] from removing them.
+pub struct ForeignTempDir(tempfile::TempDir);
+
+impl From<tempfile::TempDir> for ForeignTempDir {
+    fn from(directory: tempfile::TempDir) -> Self {
+        Self(directory)
+    }
+}
+
+impl ForeignTempDir {
+    /// Where the directory is.
+    pub fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+impl Drop for ForeignTempDir {
+    fn drop(&mut self) {
+        let path = self.0.path();
+        match remove_dir_all_flat(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = %path.display(), %error, "could not remove a temporary directory")
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Off Unix, `std`'s removal: its Windows implementation keeps its own list
@@ -514,6 +583,33 @@ mod remove_tree_tests {
         remove_dir_all_flat(&root).unwrap();
         assert!(!root.exists());
         assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    /// Run as a user modes apply to; root removes these anyway.
+    #[test]
+    fn directories_that_keep_their_owner_out_are_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let mut made = Vec::new();
+        for mode in [0o000, 0o500, 0o400, 0o300] {
+            for at in [format!("{mode:o}"), format!("a/b/{mode:o}")] {
+                let at = root.join(at);
+                std::fs::create_dir_all(at.join("in/ner")).unwrap();
+                std::fs::write(at.join("in/file"), b"x").unwrap();
+                made.push((at.join("in"), mode));
+                made.push((at, mode));
+            }
+        }
+        made.push((root.clone(), 0o500));
+        for (at, mode) in made {
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        drop(super::ForeignTempDir::from(
+            tempfile::tempdir_in(dir.path()).unwrap(),
+        ));
+        remove_dir_all_flat(&root).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

@@ -817,6 +817,208 @@ fn connect_control(path: &Path) -> std::result::Result<crate::platform::uds::Uds
         .map_err(|e| e.to_string())
 }
 
+/// How long a VMM may keep the host waiting for the RAM of its checkpoint
+/// stream beyond what the bytes it has sent allow.
+const MEMORY_STREAM_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+/// The slowest a VMM may send that RAM: every this many bytes received allow
+/// the host another second of waiting.
+const MEMORY_STREAM_MIN_BYTES_PER_SEC: u64 = 4 * 1024 * 1024;
+/// The most a VMM may keep the host waiting on one stream in all, and all it
+/// has to get its RAM ready to send: what a save command gets for its reply.
+const MEMORY_STREAM_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// How often a waiting read looks at the time.
+const MEMORY_STREAM_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A VMM's checkpoint RAM stream, read against an allowance for the whole
+/// stream rather than a timeout for each `recv`.
+///
+/// The machine's own user serves the stream, and the capture reads its RAM
+/// while holding resources every machine shares (a compression slot, a
+/// request thread). A timeout per `recv` let one byte every few minutes hold
+/// them for good. Only the time spent waiting on the VMM counts, so a slow
+/// disk or a queue for a compression slot on the host never fails a capture.
+///
+/// A VMM is silent while it completes its copy of the RAM and scans it for
+/// the sparse map, which takes as long as the RAM is large: until the capture
+/// sets `memory_due` the stream is held only to [`MEMORY_STREAM_MAX_WAIT`].
+/// From then on the VMM has nothing left to work out, and must keep sending.
+struct MemoryStream {
+    socket: crate::platform::uds::UdsStream,
+    /// Shared with the capture: what reads the RAM borrows the stream itself.
+    memory_due: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Time spent waiting on the VMM before its RAM was due.
+    preparing: std::time::Duration,
+    /// Time spent waiting on it since, and the bytes that came of it.
+    waited: std::time::Duration,
+    received: u64,
+}
+
+impl MemoryStream {
+    fn new(socket: crate::platform::uds::UdsStream) -> std::io::Result<Self> {
+        // Set once, before the request: Darwin rejects SO_RCVTIMEO after the
+        // peer closes, even with its reply still buffered.
+        socket.set_read_timeout(Some(MEMORY_STREAM_POLL))?;
+        Ok(Self {
+            socket,
+            memory_due: Default::default(),
+            preparing: std::time::Duration::ZERO,
+            waited: std::time::Duration::ZERO,
+            received: 0,
+        })
+    }
+
+    /// How long the VMM may have kept the host waiting for its RAM by now.
+    fn allowance(&self) -> std::time::Duration {
+        let earned =
+            std::time::Duration::from_secs(self.received / MEMORY_STREAM_MIN_BYTES_PER_SEC);
+        MEMORY_STREAM_GRACE
+            .saturating_add(earned)
+            .min(MEMORY_STREAM_MAX_WAIT.saturating_sub(self.preparing))
+    }
+}
+
+impl Read for MemoryStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let memory_due = self.memory_due.get();
+            let (waited, allowance) = if memory_due {
+                (self.waited, self.allowance())
+            } else {
+                (self.preparing, MEMORY_STREAM_MAX_WAIT)
+            };
+            if waited >= allowance {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the machine's checkpoint memory stream stalled",
+                ));
+            }
+            let started = std::time::Instant::now();
+            let read = self.socket.read(buffer);
+            if memory_due {
+                self.waited += started.elapsed();
+                self.received += *read.as_ref().unwrap_or(&0) as u64;
+            } else {
+                self.preparing += started.elapsed();
+            }
+            match read {
+                Ok(count) => return Ok(count),
+                // The poll interval passed with nothing to read.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod memory_stream_tests {
+    use super::*;
+    use crate::platform::uds::UdsStream;
+
+    /// A VMM that sends a byte now and then restarted the 30-minute timeout
+    /// of each `recv`, and held a host-wide compression slot for as long as
+    /// it liked.
+    #[test]
+    fn a_dripped_stream_fails_once_its_allowance_is_spent() {
+        let (host, mut vmm) = UdsStream::pair().unwrap();
+        let mut stream = MemoryStream::new(host).unwrap();
+        stream.memory_due.set(true);
+        stream.waited = MEMORY_STREAM_GRACE - std::time::Duration::from_secs(2);
+        let drip = std::thread::spawn(move || {
+            while vmm.write_all(b"x").is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        let started = std::time::Instant::now();
+        let error = stream.read_exact(&mut [0; 4096]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        drop(stream);
+        drip.join().unwrap();
+    }
+
+    #[test]
+    fn a_stream_earns_waiting_time_with_the_bytes_it_sends() {
+        let (host, mut vmm) = UdsStream::pair().unwrap();
+        let mut stream = MemoryStream::new(host).unwrap();
+        stream.memory_due.set(true);
+        assert_eq!(stream.allowance(), MEMORY_STREAM_GRACE);
+        let sent = 2 * MEMORY_STREAM_MIN_BYTES_PER_SEC as usize;
+        let sender = std::thread::spawn(move || {
+            vmm.write_all(&vec![7; sent]).unwrap();
+            vmm.write_all(b"OK\n").unwrap();
+        });
+        let mut memory = vec![0; sent];
+        stream.read_exact(&mut memory).unwrap();
+        assert!(memory.iter().all(|byte| *byte == 7));
+        assert_eq!(
+            stream.allowance(),
+            MEMORY_STREAM_GRACE + std::time::Duration::from_secs(2)
+        );
+        // The VMM's closing reply and end of stream still arrive.
+        let mut reply = String::new();
+        stream
+            .by_ref()
+            .take(4096)
+            .read_to_string(&mut reply)
+            .unwrap();
+        assert_eq!(reply, "OK\n");
+        sender.join().unwrap();
+        // However much arrives, the wait stays within a save command's.
+        stream.received = u64::MAX;
+        assert_eq!(stream.allowance(), MEMORY_STREAM_MAX_WAIT);
+    }
+
+    #[test]
+    fn a_silent_stream_fails_at_the_grace() {
+        let (host, _vmm) = UdsStream::pair().unwrap();
+        let mut stream = MemoryStream::new(host).unwrap();
+        stream.memory_due.set(true);
+        stream.waited = MEMORY_STREAM_GRACE - std::time::Duration::from_millis(1500);
+        let error = stream.read_exact(&mut [0; 16]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(stream.waited >= MEMORY_STREAM_GRACE);
+    }
+
+    /// A VMM copies its RAM and scans it for the sparse map before it sends
+    /// either, in silence and for as long as the RAM takes. Failing it at the
+    /// grace would refuse every large machine's checkpoint.
+    #[test]
+    fn a_vmm_preparing_its_memory_is_not_held_to_the_grace() {
+        let (host, mut vmm) = UdsStream::pair().unwrap();
+        let mut stream = MemoryStream::new(host).unwrap();
+        stream.preparing = 10 * MEMORY_STREAM_GRACE;
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            vmm.write_all(b"map").unwrap();
+        });
+        stream.read_exact(&mut [0; 3]).unwrap();
+        sender.join().unwrap();
+        assert!(stream.preparing > 10 * MEMORY_STREAM_GRACE);
+        // The grace starts when the RAM is due.
+        stream.memory_due.set(true);
+        assert_eq!(stream.waited, std::time::Duration::ZERO);
+        assert_eq!(stream.allowance(), MEMORY_STREAM_GRACE);
+        // What the preparation took still counts towards the most it may wait.
+        stream.preparing = MEMORY_STREAM_MAX_WAIT - std::time::Duration::from_secs(1);
+        assert_eq!(stream.allowance(), std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_vmm_that_never_has_its_memory_ready_fails_at_the_most_it_may_wait() {
+        let (host, _vmm) = UdsStream::pair().unwrap();
+        let mut stream = MemoryStream::new(host).unwrap();
+        stream.preparing = MEMORY_STREAM_MAX_WAIT - std::time::Duration::from_millis(1500);
+        let error = stream.read_exact(&mut [0; 16]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(stream.preparing >= MEMORY_STREAM_MAX_WAIT);
+    }
+}
+
 // FINISH_SAVE consumes and closes its output file before replying. Only use
 // this handoff after that reply, under the source lock. Taking ownership of the
 // inode prevents the isolated VMM uid from reopening it after publication.
@@ -1129,7 +1331,7 @@ pub fn resolve_generation(artifact: &Path, at: Option<&str>) -> Result<Option<St
 /// unpack it into a private directory checkpoint and return that directory;
 /// restore and export then treat it exactly like a stored checkpoint. `None`
 /// for directories and classic single-generation files.
-pub fn unpack_history_file(artifact: &Path) -> Result<Option<tempfile::TempDir>> {
+pub fn unpack_history_file(artifact: &Path) -> Result<Option<crate::util::ForeignTempDir>> {
     if !artifact.is_file() {
         return Ok(None);
     }
@@ -1140,7 +1342,9 @@ pub fn unpack_history_file(artifact: &Path) -> Result<Option<tempfile::TempDir>>
 
 /// [`unpack_history_file`] for a file whose checksum the caller has already
 /// verified, so the file is read only once more.
-pub fn unpack_verified_history_file(artifact: &Path) -> Result<Option<tempfile::TempDir>> {
+pub fn unpack_verified_history_file(
+    artifact: &Path,
+) -> Result<Option<crate::util::ForeignTempDir>> {
     let manifest = smolvm_pack::packer::read_manifest_from_sidecar(artifact)
         .map_err(|error| Error::agent("read checkpoint manifest", error.to_string()))?;
     let Some(checkpoint) = manifest.checkpoint.as_ref() else {
@@ -1154,10 +1358,11 @@ pub fn unpack_verified_history_file(artifact: &Path) -> Result<Option<tempfile::
     let root = crate::agent::vm_cache_root().join("checkpoint-unpack");
     std::fs::create_dir_all(&root)
         .map_err(|error| Error::agent("prepare checkpoint unpack", error.to_string()))?;
-    let directory = tempfile::Builder::new()
+    let directory: crate::util::ForeignTempDir = tempfile::Builder::new()
         .prefix(".unpack-")
         .tempdir_in(&root)
-        .map_err(|error| Error::agent("prepare checkpoint unpack", error.to_string()))?;
+        .map_err(|error| Error::agent("prepare checkpoint unpack", error.to_string()))?
+        .into();
     smolvm_pack::extract::unpack_checkpoint_history(artifact, &footer, directory.path())
         .map_err(|error| Error::agent("unpack checkpoint history", error.to_string()))?;
     if !directory.path().join("checkpoint.json").is_file() {
@@ -1166,6 +1371,8 @@ pub fn unpack_verified_history_file(artifact: &Path) -> Result<Option<tempfile::
             "the file's payload is not a checkpoint store",
         ));
     }
+    crate::checkpoint_store::check_import_entries(directory.path())
+        .map_err(|error| Error::agent("unpack checkpoint history", error.to_string()))?;
     crate::checkpoint_store::check_import_budget(directory.path())
         .map_err(|error| Error::agent("unpack checkpoint history", error.to_string()))?;
     Ok(Some(directory))
@@ -1791,9 +1998,10 @@ fn staging_root(options: &CaptureOptions) -> Result<PathBuf> {
 /// that died: no capture or transfer runs that long.
 const ABANDONED_SCRATCH_AGE: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 
-/// Delete the `checkpoint-staging-*` and `checkpoint-transfer-*` directories,
-/// and tmpfs RAM capture directories, that a capture killed midway left
-/// behind. A restart or a host reset used to leave them forever (~135 GB on a
+/// Delete the `checkpoint-staging-*`, `checkpoint-transfer-*` and
+/// `machine-export-*` directories, and tmpfs RAM capture directories, that a
+/// capture or a machine export killed midway left behind. A restart or a host
+/// reset used to leave them forever (~135 GB on a
 /// node after the 2026-11-09 and 11-10 resets). Only entries untouched for
 /// [`ABANDONED_SCRATCH_AGE`] go, so a capture another process is running now
 /// keeps its scratch. Returns how many were removed.
@@ -1805,7 +2013,11 @@ pub fn sweep_abandoned_checkpoint_scratch() -> usize {
     if let Some(root) = root {
         removed += sweep_abandoned_scratch_in(
             &root,
-            &["checkpoint-staging-", "checkpoint-transfer-"],
+            &[
+                "checkpoint-staging-",
+                "checkpoint-transfer-",
+                "machine-export-",
+            ],
             ABANDONED_SCRATCH_AGE,
         );
     }
@@ -2529,8 +2741,16 @@ fn capture_with_completion(
             let capture_root = store.join("staging");
             std::fs::create_dir_all(&capture_root)
                 .map_err(|e| Error::agent("create checkpoint staging", e.to_string()))?;
-            let directory = tempfile::Builder::new()
-                .prefix(".checkpoint-")
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".checkpoint-");
+            // Published as it is staged, and a stored checkpoint is the
+            // machine's RAM and disks: never another user's to read.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let directory = builder
                 .tempdir_in(capture_root)
                 .map_err(|e| Error::agent("stage stored checkpoint", e.to_string()))?;
             let writer = crate::checkpoint_store::Writer::new_with_options(
@@ -2948,18 +3168,21 @@ fn capture_with_completion(
     // changes alone.
     let resumed_base = resumed_base.filter(|_| prepared);
     let mut sparse_socket = if prepared && sparse_capable {
-        let mut stream = connect_control(&pause.control)
+        let stream = connect_control(&pause.control)
             .map_err(|e| Error::agent("connect sparse checkpoint stream", e))?;
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(30 * 60)))
+        let mut stream = MemoryStream::new(stream)
             .map_err(|e| Error::agent("configure sparse checkpoint stream", e.to_string()))?;
         match &resumed_base {
             Some((_, device, inode)) => writeln!(
-                stream,
+                stream.socket,
                 "FINISH_SAVE_DELTA {device} {inode} {}",
                 runtime_snapshot.display()
             ),
-            None => writeln!(stream, "FINISH_SAVE_SPARSE {}", runtime_snapshot.display()),
+            None => writeln!(
+                stream.socket,
+                "FINISH_SAVE_SPARSE {}",
+                runtime_snapshot.display()
+            ),
         }
         .map_err(|e| Error::agent("request sparse checkpoint stream", e.to_string()))?;
         Some(stream)
@@ -2967,10 +3190,15 @@ fn capture_with_completion(
         None
     };
     let mut streamed_memory = match sparse_socket.as_mut() {
-        Some(stream) => Some(
-            smolvm_pack::checkpoint_stream::CheckpointStream::read(stream, max_memory_image)
-                .map_err(|e| Error::agent("read sparse checkpoint boundary", e.to_string()))?,
-        ),
+        Some(stream) => {
+            let memory_due = stream.memory_due.clone();
+            let memory =
+                smolvm_pack::checkpoint_stream::CheckpointStream::read(stream, max_memory_image)
+                    .map_err(|e| Error::agent("read sparse checkpoint boundary", e.to_string()))?;
+            // The VMM has scanned its RAM to send that map: only the RAM follows.
+            memory_due.set(true);
+            Some(memory)
+        }
         None => None,
     };
     // Retention needs the unpacked RAM image the streamed path never writes, so
@@ -3042,15 +3270,25 @@ fn capture_with_completion(
             pause.prepared_save = None;
             Some(memory)
         } else if prepared {
-            let mut stream = connect_control(&pause.control)
+            let stream = connect_control(&pause.control)
                 .map_err(|e| Error::agent("connect checkpoint stream", e))?;
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(30 * 60)))
+            let mut stream = MemoryStream::new(stream)
                 .map_err(|e| Error::agent("configure checkpoint stream", e.to_string()))?;
-            writeln!(stream, "FINISH_SAVE_STREAM {}", runtime_snapshot.display())
-                .map_err(|e| Error::agent("request checkpoint stream", e.to_string()))?;
+            writeln!(
+                stream.socket,
+                "FINISH_SAVE_STREAM {}",
+                runtime_snapshot.display()
+            )
+            .map_err(|e| Error::agent("request checkpoint stream", e.to_string()))?;
+            // This stream has no map: the VMM sends nothing until its copy of
+            // the RAM is complete, and the RAM straight after its first byte.
+            let mut first = [0; 1];
+            stream
+                .read_exact(&mut first)
+                .map_err(|e| Error::agent("store checkpoint memory", e.to_string()))?;
+            stream.memory_due.set(true);
             let memory = writer
-                .ingest_memory(&mut stream, max_memory_image)
+                .ingest_memory(&mut first.as_slice().chain(&mut stream), max_memory_image)
                 .map_err(|e| Error::agent("store checkpoint memory", e.to_string()))?;
             let mut reply = String::new();
             stream

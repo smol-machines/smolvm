@@ -368,6 +368,11 @@ impl ServeStartCmd {
                 tracing::warn!(%error, "lazy RAM broker did not start; each restore keeps its own copy");
             }
         }
+        // A store from before its directories were closed to other users.
+        #[cfg(unix)]
+        if let Err(error) = smolvm::checkpoint_delta::secure_node_store() {
+            tracing::warn!(%error, "could not close the checkpoint store to other users");
+        }
         #[cfg(unix)]
         smolvm::checkpoint_delta::resume_interrupted_imports();
         #[cfg(not(unix))]

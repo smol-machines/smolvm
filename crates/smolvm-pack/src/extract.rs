@@ -1201,7 +1201,12 @@ fn safe_unpack_skipping<R: Read>(
     // and prevents extraction failures when a read-only directory appears
     // before its children in the tar stream (e.g., Fedora's mode-555
     // /usr/lib64/pm-utils/*.d directories).
-    let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    //
+    // Keyed by the directory, and filled only with directories that are on
+    // disk, so the archive cannot make this grow past the tree it writes: a
+    // name repeated, or one too long to create, adds nothing.
+    let mut deferred_dir_modes: std::collections::BTreeMap<PathBuf, u32> =
+        std::collections::BTreeMap::new();
     let mut symlink_owners = PendingSymlinkOwners::default();
 
     for entry_result in archive.entries()? {
@@ -1564,7 +1569,11 @@ fn safe_unpack_skipping<R: Read>(
         // Masked to the permission bits so a hostile header cannot carry setuid
         // or setgid through, nor sticky outside a carried agent rootfs, matching
         // the sparse path.
-        if entry_type == tar::EntryType::Directory {
+        //
+        // Only the mode is worked out here. It is queued further down, once the
+        // directory is on disk: an entry that ends up skipped has nothing to
+        // restore, and its name can be as long as a tar long-name member.
+        let deferred_dir_mode = if entry_type == tar::EntryType::Directory {
             let archived = entry.header().mode().unwrap_or(0o755);
             let mode = if host_disk {
                 0o700
@@ -1586,13 +1595,10 @@ fn safe_unpack_skipping<R: Read>(
             } else {
                 mode
             };
-            if mode != 0o755 {
-                deferred_dir_modes.push((
-                    resolve_in_root(dest, &entry_path, true)?,
-                    if owner_xattr { mode | 0o700 } else { mode },
-                ));
-            }
-        }
+            (mode != 0o755).then_some(if owner_xattr { mode | 0o700 } else { mode })
+        } else {
+            None
+        };
 
         let is_regular =
             entry_type == tar::EntryType::Regular || entry_type == tar::EntryType::GNUSparse;
@@ -1606,6 +1612,14 @@ fn safe_unpack_skipping<R: Read>(
         if entry_type == tar::EntryType::Directory
             && fs::symlink_metadata(&landed).is_ok_and(|m| m.file_type().is_symlink())
         {
+            // The directory the link leads to inside `dest` still takes the
+            // entry's mode.
+            if let Some(mode) = deferred_dir_mode {
+                let target = resolve_in_root(dest, &entry_path, true)?;
+                if fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+                    deferred_dir_modes.insert(target, mode);
+                }
+            }
             report.skipped += 1;
             continue;
         }
@@ -1728,6 +1742,9 @@ fn safe_unpack_skipping<R: Read>(
             // entries (children) can be created inside it. Final permissions
             // are applied after the loop.
             if entry_type == tar::EntryType::Directory && full_path.is_dir() {
+                if let Some(mode) = deferred_dir_mode {
+                    deferred_dir_modes.insert(full_path.clone(), mode);
+                }
                 set_mode(&full_path, 0o755);
             }
 
@@ -1797,6 +1814,7 @@ fn safe_unpack_skipping<R: Read>(
     // Deepest first: a tar lists a parent before its children, and restoring a
     // parent that drops the owner's execute bit (0o444, say) would make every
     // path beneath it untraversable, so the children's own restores would fail.
+    let mut deferred_dir_modes: Vec<(PathBuf, u32)> = deferred_dir_modes.into_iter().collect();
     deferred_dir_modes.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
     for (path, mode) in deferred_dir_modes {
         // A later entry may have put a link in its place: chmod follows links.
@@ -2531,7 +2549,8 @@ fn filesystem_capacity_bytes(path: &Path) -> Option<u64> {
 /// Maximum number of entries `safe_unpack` will extract from a single archive
 /// before erroring (inode-flood / entry-bomb guard). Override with
 /// `SMOLVM_PACK_MAX_ENTRIES`; default 2,000,000 — far above any real image tar.
-fn max_extract_entries() -> u64 {
+/// Public, like [`max_extract_bytes`], for unpackers outside this crate.
+pub fn max_extract_entries() -> u64 {
     const DEFAULT: u64 = 2_000_000;
     std::env::var("SMOLVM_PACK_MAX_ENTRIES")
         .ok()
@@ -5647,6 +5666,18 @@ fn post_process_extraction(
             }
         }
         if !pending.is_empty() {
+            // Each tar is unpacked under a budget of its own, so the byte limit
+            // has to hold for them together as well. The assets archive was
+            // charged for what it stores, but a hard link there stores nothing
+            // and still names the tar it points at as one more layer to unpack
+            // in full: one small pack could write any multiple of the limit.
+            let limit = max_extract_total_bytes();
+            if needed > limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("the packed image layers exceed max total size ({limit} bytes)"),
+                ));
+            }
             preflight_free_space(&extract_dir, needed, "the packed image layers")?;
         }
         for (tar, layer_dir) in &pending {
@@ -7618,6 +7649,36 @@ mod tests {
         assert!(msg.contains("is free on"), "got: {msg}");
     }
 
+    /// The byte limit holds for a pack's layers together, not only for each
+    /// tar. A hard link costs the assets archive nothing, so one stored tar
+    /// under many names used to be unpacked once per name, each time under a
+    /// fresh budget.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn layer_tars_are_held_to_the_byte_limit_together() {
+        let cache = tempfile::tempdir().unwrap();
+        let layers = cache.path().join("layers");
+        fs::create_dir(&layers).unwrap();
+        // One tar of just over half the limit (a hole past its end-of-archive
+        // blocks, so it costs this test no disk), named twice.
+        let tar = layers.join("aaaa.tar");
+        fs::write(&tar, tar_of(&[("file", b"data")])).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tar)
+            .unwrap()
+            .set_len(super::max_extract_total_bytes() / 2 + 1)
+            .unwrap();
+        fs::hard_link(&tar, layers.join("bbbb.tar")).unwrap();
+
+        let err = post_process_extraction(cache.path(), &[], false, false, false)
+            .expect_err("two names for one tar must not double what the limit allows");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceed max total size"), "{err}");
+        assert!(!layers.join("aaaa").exists() && !layers.join("bbbb").exists());
+        assert!(!is_extracted(cache.path()));
+    }
+
     /// Fault injection against a real full filesystem: the case that produced
     /// the bug. A tiny volume runs out of room part-way through the archive;
     /// the extraction must fail, keep nothing under the layer's name, and
@@ -9041,6 +9102,157 @@ mod tests {
         let mode = fs::metadata(&extracted).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o555, "read-only directory mode must be restored");
         assert!(extracted.join("child").exists());
+    }
+
+    /// A directory entry's mode is queued for restoring only once the directory
+    /// is on disk. Queued ahead of the unpack, a skipped entry's mode was kept
+    /// all the same: a name too long to create stayed in memory until the
+    /// archive ended (a megabyte per entry, for about a kilobyte of pack).
+    #[cfg(unix)]
+    #[test]
+    fn test_safe_unpack_queues_no_mode_for_a_skipped_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+
+        let dir_header = |mode: u32| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(mode);
+            header.set_cksum();
+            header
+        };
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_data(&mut dir_header(0o755), "keep/", std::io::empty())
+            .unwrap();
+        // One component over NAME_MAX: no filesystem creates it.
+        builder
+            .append_data(
+                &mut dir_header(0o700),
+                format!("{}/", "x".repeat(300)),
+                std::io::empty(),
+            )
+            .unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+
+        let mut archive = tar::Archive::new(tar_bytes.as_slice());
+        let report = safe_unpack(&mut archive, &dest).unwrap();
+        assert_eq!(
+            report,
+            UnpackReport {
+                entries: 1,
+                skipped: 1
+            }
+        );
+        let mode = fs::metadata(dest.join("keep"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "a skipped entry's mode must land nowhere");
+    }
+
+    /// A directory listed more than once, under whatever spelling, is queued
+    /// once and takes the last mode queued for it, as it did when every entry
+    /// was queued.
+    #[cfg(unix)]
+    #[test]
+    fn test_safe_unpack_restores_a_repeated_directory_to_its_last_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, mode) in [("data/", 0o700), ("./data/", 0o711), ("data/", 0o750)] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(mode);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, std::io::empty())
+                .unwrap();
+        }
+        let tar_bytes = builder.into_inner().unwrap();
+
+        let mut archive = tar::Archive::new(tar_bytes.as_slice());
+        safe_unpack(&mut archive, &dest).unwrap();
+
+        let mode = fs::metadata(dest.join("data"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o750);
+    }
+
+    /// A directory entry standing on a link is skipped, never unpacked through
+    /// it, and the directory the link names inside the layer still takes the
+    /// entry's mode.
+    #[cfg(unix)]
+    #[test]
+    fn test_safe_unpack_restores_the_mode_of_a_directory_entry_on_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut add = |name: &str, kind: tar::EntryType, mode: u32, target: Option<&str>| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            header.set_mode(mode);
+            if let Some(target) = target {
+                header.set_link_name(target).unwrap();
+            }
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, std::io::empty())
+                .unwrap();
+        };
+        add("real/", tar::EntryType::Directory, 0o755, None);
+        add("alias", tar::EntryType::Symlink, 0o777, Some("real"));
+        add("alias/", tar::EntryType::Directory, 0o700, None);
+        // Nothing is on disk where this link leads, so nothing is queued.
+        add("dangling", tar::EntryType::Symlink, 0o777, Some("missing"));
+        add("dangling/", tar::EntryType::Directory, 0o700, None);
+        let tar_bytes = builder.into_inner().unwrap();
+
+        let mut archive = tar::Archive::new(tar_bytes.as_slice());
+        let report = safe_unpack_guest_tree(
+            &mut archive,
+            &dest,
+            &SafeUnpackLimits::from_env(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            report,
+            UnpackReport {
+                entries: 3,
+                skipped: 2
+            }
+        );
+        assert!(fs::symlink_metadata(dest.join("alias"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!dest.join("missing").exists());
+        let mode = fs::metadata(dest.join("real"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[cfg(unix)]

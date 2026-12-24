@@ -26,6 +26,81 @@ fn published_dir(store: &Path) -> PathBuf {
     store.join("published")
 }
 
+/// The store's directories that only its owner enters: the object cache,
+/// lineage and staging of the checkpoint store, retention's pins, forget
+/// requests and trash, the lazy-disk records, and this module's own.
+#[cfg(unix)]
+const PRIVATE_DIRS: [&str; 9] = [
+    "objects",
+    "lineage",
+    "staging",
+    "pins",
+    "forget",
+    "trash",
+    "lazy-disks",
+    "materialized",
+    "restore-bases",
+];
+
+/// Create the node store, closed to every other user.
+///
+/// It sits in the VM cache root, which every machine's uid traverses on a
+/// node that gives each VMM its own, and it holds every machine's RAM and
+/// disks. A VMM reads the one checkpoint its lazy disks are served from,
+/// through an idmapped mount of that checkpoint's directory, which it reaches
+/// by path: so the store and `published` can be traversed but not listed,
+/// each published checkpoint is a 0700 directory of its own (like an image
+/// seed), and everything else in the store is 0700.
+fn create_node_store(store: &Path) -> std::io::Result<()> {
+    let published = published_dir(store);
+    std::fs::create_dir_all(&published)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for traversed in [store, published.as_path()] {
+            std::fs::set_permissions(traversed, std::fs::Permissions::from_mode(0o711))?;
+        }
+        // Made here, before whoever first writes to one makes it with the
+        // umask's mode.
+        for name in PRIVATE_DIRS {
+            let private = store.join(name);
+            std::fs::create_dir_all(&private)?;
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+/// Close a node store an earlier smolvm left open to every user: the
+/// checkpoints published in it and whatever else it holds. Called once at
+/// serve start; a node with no store yet is not given one.
+#[cfg(unix)]
+pub fn secure_node_store() -> std::io::Result<()> {
+    secure_store(&node_store())
+}
+
+#[cfg(unix)]
+fn secure_store(store: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !store.is_dir() {
+        return Ok(());
+    }
+    create_node_store(store)?;
+    let published = published_dir(store);
+    for dir in [store, published.as_path()] {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let (path, kind) = (entry.path(), entry.file_type()?);
+            if path == published || kind.is_symlink() {
+                continue;
+            }
+            let mode = if kind.is_dir() { 0o700 } else { 0o600 };
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    Ok(())
+}
+
 /// Where the materialized tree of checkpoint `id` is recorded.
 ///
 /// Lineage records written before ids were checked may name anything, so a
@@ -78,7 +153,7 @@ pub fn capture(
 ) -> Result<IncrementalCapture> {
     let store = node_store();
     let published = published_dir(&store);
-    std::fs::create_dir_all(&published).map_err(io("create checkpoint store"))?;
+    create_node_store(&store).map_err(io("create checkpoint store"))?;
     // The checkpoint this capture deltas against stays while it is read. The
     // caller holds the machine's lifecycle lock, so the head cannot move.
     let head = crate::db::SmolvmDb::open()
@@ -215,7 +290,7 @@ pub(crate) fn verified_tree_source(store: &Path, tree: &Path) -> Option<PathBuf>
         store::read_manifest(&source).ok()?.checkpoint?.lineage?.id
     };
     let bound = materialized_tree(store, &id, &source)?;
-    if bound.as_os_str() != tree.as_os_str() {
+    if bound.0.as_os_str() != tree.as_os_str() {
         return None;
     }
     let record = store::find_lineage(store, &id).ok()??;
@@ -223,32 +298,45 @@ pub(crate) fn verified_tree_source(store: &Path, tree: &Path) -> Option<PathBuf>
 }
 
 /// The materialized tree recorded for checkpoint `id`, if it is still the
-/// tree the record was written for. The tree lives at a path keyed by a
-/// CRC32 that a file can choose, and is evicted and re-extracted there by
-/// other restores; only the random token written into it at publication and
-/// repeated in the record ties the two together.
-fn materialized_tree(store: &Path, id: &str, source: &Path) -> Option<PathBuf> {
+/// tree the record was written for, and the token that says so. The tree
+/// lives at a path keyed by a CRC32 that a file can choose, and is evicted
+/// and re-extracted there by other restores; only the random token written
+/// into it at publication and repeated in the record ties the two together.
+/// Nothing keeps the tree there once this returns: whoever reads it checks
+/// the token again after the last read.
+fn materialized_tree(store: &Path, id: &str, source: &Path) -> Option<(PathBuf, String)> {
     let record = std::fs::read_to_string(materialized_record(store, id)?).ok()?;
     let mut lines = record.lines();
     let tree = PathBuf::from(lines.next()?.trim());
     let token = lines.next()?.trim();
-    if token.is_empty()
-        || !smolvm_pack::extract::is_extracted(&tree)
-        || lines.next()? != store::index_digest(source).ok()?
-    {
+    if lines.next()? != store::index_digest(source).ok()? {
         return None;
     }
-    let marker = crate::nofollow::read(&tree, &[MATERIALIZED_TOKEN], 64).ok()?;
-    (marker == token.as_bytes()).then_some(tree)
+    holds_materialized_token(&tree, token).then(|| (tree, token.to_owned()))
 }
 
-fn current_restore_base(entry: &Path, tree: &Path) -> bool {
-    let Ok(expected) = crate::nofollow::read(entry, &["tree-generation"], 64) else {
-        return false;
-    };
-    expected.len() == 32
-        && crate::nofollow::read(tree, &[MATERIALIZED_TOKEN], 64)
-            .is_ok_and(|actual| actual == expected)
+/// Whether `tree` is extracted and is the one `token` was written into.
+fn holds_materialized_token(tree: &Path, token: &str) -> bool {
+    read_materialized_token(tree).as_deref() == Some(token)
+}
+
+/// The token written into the extracted tree at `tree`, if it holds one.
+fn read_materialized_token(tree: &Path) -> Option<String> {
+    if !smolvm_pack::extract::is_extracted(tree) {
+        return None;
+    }
+    let token = crate::nofollow::read(tree, &[MATERIALIZED_TOKEN], 64).ok()?;
+    String::from_utf8(token)
+        .ok()
+        .filter(|token| !token.is_empty())
+}
+
+/// The token of the tree a restore base was taken from, if it is still the
+/// one extracted at `tree`.
+fn current_restore_base(entry: &Path, tree: &Path) -> Option<String> {
+    let expected = crate::nofollow::read(entry, &["tree-generation"], 64).ok()?;
+    let expected = String::from_utf8(expected).ok()?;
+    (expected.len() == 32 && holds_materialized_token(tree, &expected)).then_some(expected)
 }
 
 /// Write a fresh token into the tree at `partial`, replacing any file of that
@@ -278,10 +366,16 @@ pub fn known_files_for(store: &Path, parent: &str) -> store::KnownFiles {
     let Ok(Some(stored)) = held_checkpoint(store, parent) else {
         return store::KnownFiles::default();
     };
-    let Some(tree) = materialized_tree(store, parent, &stored) else {
+    let Some((tree, token)) = materialized_tree(store, parent, &stored) else {
         return store::KnownFiles::default();
     };
-    store::known_files(&stored, &tree).unwrap_or_default()
+    let known = store::known_files(&stored, &tree).unwrap_or_default();
+    // The tree may have been evicted and another extracted at its path while
+    // its inodes were read: those would be the other tree's files.
+    if !holds_materialized_token(&tree, &token) {
+        return store::KnownFiles::default();
+    }
+    known
 }
 
 /// Windows captures still reuse cached chunks; inode-based disk reuse needs
@@ -300,10 +394,11 @@ fn carried_index_digest(
 ) -> Result<String> {
     let staging_root = store.join("staging");
     std::fs::create_dir_all(&staging_root).map_err(io("create checkpoint staging"))?;
-    let staging = tempfile::Builder::new()
+    let staging: crate::util::ForeignTempDir = tempfile::Builder::new()
         .prefix(".index-")
         .tempdir_in(&staging_root)
-        .map_err(io("create checkpoint staging"))?;
+        .map_err(io("create checkpoint staging"))?
+        .into();
     smolvm_pack::extract::extract_checkpoint_sidecar(
         artifact,
         staging.path(),
@@ -377,7 +472,7 @@ fn import_with(artifact: &Path, streamed: bool) -> Result<Option<Imported>> {
         .map(|lineage| lineage.id.clone())
         .ok_or_else(|| Error::config("restore checkpoint", "chunked checkpoint has no id"))?;
     let store = node_store();
-    std::fs::create_dir_all(&store).map_err(io("create checkpoint store"))?;
+    create_node_store(&store).map_err(io("create checkpoint store"))?;
     // Pinned before it is looked up, so a forget either finished first or
     // waits for this restore.
     let pin = crate::checkpoint_retention::pin(&store, &id)
@@ -436,16 +531,25 @@ fn import_with(artifact: &Path, streamed: bool) -> Result<Option<Imported>> {
     }
     let staging_root = store.join("staging");
     std::fs::create_dir_all(&staging_root).map_err(io("create checkpoint staging"))?;
-    let staging = tempfile::Builder::new()
+    let staging: crate::util::ForeignTempDir = tempfile::Builder::new()
         .prefix(".import-")
         .tempdir_in(&staging_root)
-        .map_err(io("create checkpoint staging"))?;
+        .map_err(io("create checkpoint staging"))?
+        .into();
     let unpacked = staging.path().join("checkpoint");
     smolvm_pack::extract::unpack_checkpoint_history(artifact, &footer, &unpacked)
         .map_err(io("unpack checkpoint"))?;
+    // Published as unpacked below, so held to what the streamed import takes.
+    store::check_import_entries(&unpacked).map_err(io("unpack checkpoint"))?;
     store::check_import_budget(&unpacked).map_err(io("unpack checkpoint"))?;
     #[cfg(unix)]
-    own_unpacked_checkpoint(&unpacked).map_err(io("take ownership of checkpoint"))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        own_unpacked_checkpoint(&unpacked).map_err(io("take ownership of checkpoint"))?;
+        // Published under a directory other users traverse.
+        std::fs::set_permissions(&unpacked, std::fs::Permissions::from_mode(0o700))
+            .map_err(io("close checkpoint to other users"))?;
+    }
     let base_objects = match &base {
         Some((_, directory)) => {
             store::complete_from_base(&unpacked, directory).map_err(io("complete delta"))?
@@ -762,7 +866,7 @@ fn import_streamed(
         ));
         std::fs::create_dir_all(store.join("staging")).map_err(io("create checkpoint staging"))?;
         std::fs::rename(&directory, &stale).map_err(io("move aside an unfinished import"))?;
-        let _ = std::fs::remove_dir_all(&stale);
+        let _ = crate::util::remove_dir_all_flat(&stale);
     }
     let payload = std::fs::File::open(artifact)
         .map_err(io("open checkpoint"))?
@@ -935,6 +1039,36 @@ fn lock_shared_extraction(shared: &Path) -> Result<std::fs::File> {
     Ok(lock)
 }
 
+/// [`store::materialize_over_except`] over a base that nothing holds in place:
+/// the stored checkpoint, its tree, and the token the tree held when it was
+/// chosen.
+///
+/// No lease or cache lock covers the tree while it is read, so a trim may
+/// evict it and another checkpoint carrying its CRC32 be extracted at its
+/// path meanwhile; the files linked and the chunks copied from there would be
+/// that checkpoint's, under the names and hashes of this one's index. Only
+/// the token, still there after the last read, says every byte taken was the
+/// base's. Without it the build fails, as over any other unusable base.
+fn materialize_over_base(
+    directory: &Path,
+    output: &Path,
+    base: Option<&(PathBuf, PathBuf, String)>,
+    skip: &dyn Fn(&str) -> bool,
+) -> std::io::Result<store::MaterializeStats> {
+    let stats = store::materialize_over_except(
+        directory,
+        output,
+        base.map(|(stored, tree, _)| (stored.as_path(), tree.as_path())),
+        skip,
+    )?;
+    match base {
+        Some((_, tree, token)) if !holds_materialized_token(tree, token) => Err(
+            std::io::Error::other("the restore base was replaced while it was read"),
+        ),
+        _ => Ok(stats),
+    }
+}
+
 /// Make a chunked checkpoint file restorable through the ordinary extraction
 /// path: import it, then materialize its full payload into the shared
 /// extraction directory its footer names, reusing the closest held base's
@@ -1007,10 +1141,10 @@ pub fn prepare_restore_with_digest(
         let Some(id) = cursor else { break };
         let pinned =
             crate::checkpoint_retention::pin(&store, &id).map_err(io("pin checkpoint base"))?;
-        if let Some((stored, tree)) = held_checkpoint(&store, &id)?
+        if let Some((stored, (tree, token))) = held_checkpoint(&store, &id)?
             .and_then(|stored| materialized_tree(&store, &id, &stored).map(|tree| (stored, tree)))
         {
-            base_tree = Some((stored, tree));
+            base_tree = Some((stored, tree, token));
             _base_pin = pinned;
             break;
         }
@@ -1028,8 +1162,8 @@ pub fn prepare_restore_with_digest(
             smolvm_pack::extract::is_extracted,
         ) {
             Ok(Some((entry, tree, score))) => {
-                if current_restore_base(&entry, &tree) {
-                    base_tree = Some((entry, tree));
+                if let Some(token) = current_restore_base(&entry, &tree) {
+                    base_tree = Some((entry, tree, token));
                     similarity = Some(score);
                 }
             }
@@ -1042,7 +1176,7 @@ pub fn prepare_restore_with_digest(
         footer.checksum,
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&partial);
+    let _ = crate::util::remove_dir_all_flat(&partial);
     let started = std::time::Instant::now();
     // Lazy restores serve the machine's disks from the store as the guest
     // reads them, so the tree leaves them out.
@@ -1073,24 +1207,20 @@ pub fn prepare_restore_with_digest(
             return Err(io("clear checkpoint memory unsynced")(error));
         }
     }
-    let materialized = store::materialize_over_except(
-        &imported.directory,
-        &partial,
-        base_tree.as_ref().map(|(s, t)| (s.as_path(), t.as_path())),
-        &skip,
-    );
+    let materialized =
+        materialize_over_base(&imported.directory, &partial, base_tree.as_ref(), &skip);
     // A base is only a shortcut: if it fails, build the tree from the objects.
     let materialized = match materialized {
         Err(error) if base_tree.is_some() => {
             tracing::warn!(%error, "building over a restore base failed; materializing in full");
-            let _ = std::fs::remove_dir_all(&partial);
+            let _ = crate::util::remove_dir_all_flat(&partial);
             base_tree = None;
             store::materialize_over_except(&imported.directory, &partial, None, &skip)
         }
         other => other,
     };
     let stats = materialized.map_err(|error| {
-        let _ = std::fs::remove_dir_all(&partial);
+        let _ = crate::util::remove_dir_all_flat(&partial);
         Error::agent("materialize checkpoint", error.to_string())
     })?;
     #[cfg(unix)]
@@ -1109,25 +1239,25 @@ pub fn prepare_restore_with_digest(
             false => Ok(()),
         });
         if let Err(error) = recorded {
-            let _ = std::fs::remove_dir_all(&partial);
+            let _ = crate::util::remove_dir_all_flat(&partial);
             return Err(io("record the checkpoint a restore tree came from")(error));
         }
     }
     let token = write_materialized_token(&partial).map_err(|error| {
-        let _ = std::fs::remove_dir_all(&partial);
+        let _ = crate::util::remove_dir_all_flat(&partial);
         io("mark materialized checkpoint")(error)
     })?;
     if ram_in_tree && !defer_ram_sync {
         let flushed = std::fs::File::open(partial.join("checkpoint/memory.bin"))
             .and_then(|memory| memory.sync_all());
         if let Err(error) = flushed {
-            let _ = std::fs::remove_dir_all(&partial);
+            let _ = crate::util::remove_dir_all_flat(&partial);
             return Err(io("write checkpoint memory")(error));
         }
     }
     // The tree's paths are the checkpoint's: one may name the marker itself.
     smolvm_pack::extract::mark_extracted(&partial).map_err(|error| {
-        let _ = std::fs::remove_dir_all(&partial);
+        let _ = crate::util::remove_dir_all_flat(&partial);
         io("mark checkpoint extracted")(error)
     })?;
     #[cfg(unix)]
@@ -1145,7 +1275,7 @@ pub fn prepare_restore_with_digest(
         digest.as_mut(),
     )
     .map_err(|error| {
-        let _ = std::fs::remove_dir_all(&partial);
+        let _ = crate::util::remove_dir_all_flat(&partial);
         io("record materialized checkpoint")(error)
     })?;
     match std::fs::rename(&partial, &shared) {
@@ -1159,21 +1289,21 @@ pub fn prepare_restore_with_digest(
                 footer.checksum,
                 std::process::id()
             ));
-            let _ = std::fs::remove_dir_all(&stale);
+            let _ = crate::util::remove_dir_all_flat(&stale);
             let replaced =
                 std::fs::rename(&shared, &stale).and_then(|()| std::fs::rename(&partial, &shared));
             if let Err(retry) = replaced {
-                let _ = std::fs::remove_dir_all(&partial);
+                let _ = crate::util::remove_dir_all_flat(&partial);
                 return Err(io("publish materialized checkpoint")(std::io::Error::new(
                     retry.kind(),
                     format!("{error}; replacing the stale tree: {retry}"),
                 )));
             }
             tracing::warn!(tree = %shared.display(), "replaced a restore tree that was to be extracted again");
-            let _ = std::fs::remove_dir_all(&stale);
+            let _ = crate::util::remove_dir_all_flat(&stale);
         }
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&partial);
+            let _ = crate::util::remove_dir_all_flat(&partial);
             return Err(io("publish materialized checkpoint")(error));
         }
     }
@@ -1207,7 +1337,7 @@ pub fn prepare_restore_with_digest(
         delta_base = ?imported.base,
         already_held = imported.already_held,
         base_objects = imported.base_objects,
-        materialize_base = ?base_tree.as_ref().map(|(_, tree)| tree.display().to_string()),
+        materialize_base = ?base_tree.as_ref().map(|(_, tree, _)| tree.display().to_string()),
         base_similarity = ?similarity,
         linked_files = stats.linked_files,
         linked_bytes = stats.linked_bytes,
@@ -1231,6 +1361,55 @@ fn lazy_ram_arrives_later(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store sits where every machine's uid can traverse. A VMM reaches
+    /// its own checkpoint by path through the store and `published`; no other
+    /// user may list or read anything there, in a store this smolvm creates
+    /// or in one an earlier smolvm left open.
+    #[cfg(unix)]
+    #[test]
+    fn the_node_store_is_closed_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let open = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let root = tempfile::TempDir::new().unwrap();
+        let store = root.path().join("checkpoint-store");
+        secure_store(&store).unwrap();
+        assert!(!store.exists(), "a node without a store was given one");
+
+        create_node_store(&store).unwrap();
+        assert_eq!(mode(&store), 0o711);
+        assert_eq!(mode(&published_dir(&store)), 0o711);
+        for name in PRIVATE_DIRS {
+            assert_eq!(mode(&store.join(name)), 0o700, "{name}");
+        }
+
+        // What an earlier smolvm left.
+        let checkpoint = published_dir(&store).join("0123456789abcdef0123456789abcdef.checkpoint");
+        let lock = store.join(".lock");
+        std::fs::create_dir(&checkpoint).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        let opened = [
+            store.clone(),
+            published_dir(&store),
+            store.join("objects"),
+            store.join("lineage"),
+            checkpoint.clone(),
+        ];
+        for path in &opened {
+            open(path, 0o755);
+        }
+        open(&lock, 0o644);
+        secure_store(&store).unwrap();
+        assert_eq!(mode(&store), 0o711);
+        assert_eq!(mode(&published_dir(&store)), 0o711);
+        for path in &opened[2..] {
+            assert_eq!(mode(path), 0o700, "{}", path.display());
+        }
+        assert_eq!(mode(&lock), 0o600);
+    }
 
     /// A restore verifies the artifact while it is being imported, so the
     /// import's claim on it must not change the inode; once the request lets
@@ -1413,12 +1592,15 @@ mod tests {
         let digest = store::index_digest(&store).unwrap();
         let write_record =
             |body: String| std::fs::write(&record, format!("{body}{digest}\n")).unwrap();
-        assert!(!current_restore_base(&store, &tree));
+        assert!(current_restore_base(&store, &tree).is_none());
         std::fs::write(store.join("tree-generation"), &token).unwrap();
-        assert!(current_restore_base(&store, &tree));
+        assert!(current_restore_base(&store, &tree).is_some());
 
         write_record(format!("{}\n{token}\n", tree.display()));
-        assert_eq!(materialized_tree(&store, ID, &store), Some(tree.clone()));
+        assert_eq!(
+            materialized_tree(&store, ID, &store),
+            Some((tree.clone(), token.clone()))
+        );
 
         // A record from before tokens, or naming another token, is ignored.
         write_record(format!("{}\n", tree.display()));
@@ -1433,8 +1615,52 @@ mod tests {
         smolvm_pack::extract::mark_extracted(&tree).unwrap();
         assert_eq!(materialized_tree(&store, ID, &store), None);
         write_materialized_token(&tree).unwrap();
-        assert!(!current_restore_base(&store, &tree));
+        assert!(current_restore_base(&store, &tree).is_none());
         assert_eq!(materialized_tree(&store, ID, &store), None);
+    }
+
+    /// Nothing holds a base in place while a restore builds over it.
+    #[test]
+    fn a_base_replaced_while_it_is_read_is_not_built_over() {
+        let root = tempfile::TempDir::new().unwrap();
+        let stored = root.path().join("stored");
+        std::fs::create_dir(&stored).unwrap();
+        let mut writer = store::Writer::new(&root.path().join("cache"), &stored).unwrap();
+        let disk = writer
+            .ingest("disks/0", 7, 0o600, &mut &b"trusted"[..])
+            .unwrap();
+        let manifest = smolvm_pack::format::PackManifest::new(
+            "vm://test".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        writer.finish(&stored, manifest, vec![disk]).unwrap();
+        let tree = root.path().join("0000beef");
+        store::materialize_over(&stored, &tree, None).unwrap();
+        let token = write_materialized_token(&tree).unwrap();
+        smolvm_pack::extract::mark_extracted(&tree).unwrap();
+        let base = (stored.clone(), tree.clone(), token);
+
+        let kept = root.path().join("kept");
+        let stats = materialize_over_base(&stored, &kept, Some(&base), &|_| false).unwrap();
+        assert_eq!(stats.linked_files, 1);
+        assert_eq!(std::fs::read(kept.join("disks/0")).unwrap(), b"trusted");
+
+        // The tree evicted and another file's extracted at the same path,
+        // once the build has found the base's files there.
+        let replace = |_: &str| {
+            std::fs::remove_dir_all(&tree).unwrap();
+            std::fs::create_dir_all(tree.join("disks")).unwrap();
+            std::fs::write(tree.join("disks/0"), b"planted").unwrap();
+            write_materialized_token(&tree).unwrap();
+            smolvm_pack::extract::mark_extracted(&tree).unwrap();
+            false
+        };
+        let raced = root.path().join("raced");
+        let error = materialize_over_base(&stored, &raced, Some(&base), &replace).unwrap_err();
+        assert!(error.to_string().contains("replaced"), "{error}");
+        assert_eq!(std::fs::read(raced.join("disks/0")).unwrap(), b"planted");
     }
 
     #[test]

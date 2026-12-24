@@ -10,9 +10,11 @@ use crate::agent::{
     shared_pack_cache_root, shared_pack_pointer_path, vm_cache_root, SHARED_PACK_POINTER,
 };
 use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -736,39 +738,201 @@ fn write_back_in_progress(shared_dir: &Path) -> bool {
 }
 
 fn allocated_usage(path: &Path) -> io::Result<u64> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let mut bytes = metadata.blocks().saturating_mul(512);
-    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
-        for entry in read_own_dir(path, &metadata)? {
-            bytes = bytes.saturating_add(allocated_usage(&entry?.path())?);
-        }
-    }
+    let mut bytes = 0u64;
+    walk_tree(path, &mut |stat, _| {
+        bytes = bytes.saturating_add(allocated_bytes(stat));
+        Ok(())
+    })?;
     Ok(bytes)
 }
 
-/// List a directory of the cache, giving one this user owns back the owner's
-/// read and search bits when an artifact's mode took them away: a single
-/// mode-000 directory otherwise fails every size check, and with it every
-/// trim of the whole store. A VMM running as this user could not serve such a
-/// directory anyway.
-fn read_own_dir(path: &Path, metadata: &fs::Metadata) -> io::Result<fs::ReadDir> {
-    match fs::read_dir(path) {
-        Err(error)
-            if error.kind() == io::ErrorKind::PermissionDenied
-                && metadata.uid() == unsafe { libc::geteuid() } =>
-        {
-            fs::set_permissions(
-                path,
-                fs::Permissions::from_mode((metadata.mode() & 0o7777) | 0o700),
-            )?;
-            fs::read_dir(path)
+/// Visit `path` and, when it is a directory, everything below it: each entry
+/// with its `lstat`, a directory also with its open descriptor. No link is
+/// followed. A missing `path` has nothing to visit, and an entry that goes
+/// away during the walk is passed over.
+///
+/// An artifact decides how its extraction is nested, and through a link of
+/// its own it can unpack a file whose path from the root is longer than
+/// `PATH_MAX`. A walk that names each entry by its path cannot stat such a
+/// file, and one that recurses or keeps every level open is bounded by the
+/// stack or the descriptor limit; either failure used to end every trim and
+/// prune of the whole store. Here an entry is named relative to its
+/// directory's descriptor, only the directory being listed is open, and the
+/// way back up is its `..`, checked to be the directory the walk came from.
+fn walk_tree(
+    path: &Path,
+    visit: &mut dyn FnMut(&libc::stat, Option<&OwnedFd>) -> io::Result<()>,
+) -> io::Result<()> {
+    let root = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let stat = match stat_at(libc::AT_FDCWD, &root) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !is_dir(&stat) {
+        return visit(&stat, None);
+    }
+    let (mut dir, stat) = open_own_dir(libc::AT_FDCWD, &root)?;
+    visit(&stat, Some(&dir))?;
+    // For each directory from `path` down to `dir`: what identifies it, and
+    // the directories in it still to enter.
+    let mut levels = vec![(inode_id(&stat), visit_entries(&dir, visit)?)];
+    while let Some((_, pending)) = levels.last_mut() {
+        if let Some(name) = pending.pop() {
+            let (child, stat) = match open_own_dir(dir.as_raw_fd(), &name) {
+                Ok(opened) => opened,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            visit(&stat, Some(&child))?;
+            levels.push((inode_id(&stat), visit_entries(&child, visit)?));
+            dir = child;
+            continue;
+        }
+        levels.pop();
+        let Some((parent_id, _)) = levels.last() else {
+            break;
+        };
+        let parent = open_dir_at(dir.as_raw_fd(), c"..")?;
+        if inode_id(&stat_at(parent.as_raw_fd(), c".")?) != *parent_id {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "a directory below {} moved while it was walked",
+                    path.display()
+                ),
+            ));
+        }
+        dir = parent;
+    }
+    Ok(())
+}
+
+/// Visit what `dir` holds that is not a directory, and return the names of
+/// the directories in it.
+fn visit_entries(
+    dir: &OwnedFd,
+    visit: &mut dyn FnMut(&libc::stat, Option<&OwnedFd>) -> io::Result<()>,
+) -> io::Result<Vec<CString>> {
+    // The stream closes the descriptor it is given, so it gets a duplicate.
+    let stream_fd = dir.try_clone()?.into_raw_fd();
+    // SAFETY: a live directory descriptor, owned by the stream from here on.
+    let stream = unsafe { libc::fdopendir(stream_fd) };
+    if stream.is_null() {
+        let error = io::Error::last_os_error();
+        // SAFETY: fdopendir failed, so the duplicate is still ours to close.
+        unsafe { libc::close(stream_fd) };
+        return Err(error);
+    }
+    let mut dirs = Vec::new();
+    let result = loop {
+        // SAFETY: errno is thread-local; reset it to tell the end from an error.
+        unsafe { *libc::__errno_location() = 0 };
+        // SAFETY: `stream` is a live directory stream.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            break match error.raw_os_error() {
+                Some(0) => Ok(()),
+                _ => Err(error),
+            };
+        }
+        // SAFETY: readdir returned a live entry whose name is NUL-terminated
+        // and stays valid until the next call on this stream.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let stat = match stat_at(dir.as_raw_fd(), name) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => break Err(error),
+        };
+        if is_dir(&stat) {
+            dirs.push(name.to_owned());
+        } else if let Err(error) = visit(&stat, None) {
+            break Err(error);
+        }
+    };
+    // SAFETY: closes the stream and its duplicate descriptor exactly once.
+    unsafe { libc::closedir(stream) };
+    result.map(|()| dirs)
+}
+
+/// Open directory `name` in `parent` for [`walk_tree`], not following a link,
+/// with its `stat`. One this user owns is given back the owner's bits when
+/// an artifact's mode took the read or the search bit away: a single mode-000
+/// directory otherwise fails every size check, and with it every trim of the
+/// whole store. A VMM running as this user could not serve such a directory
+/// anyway.
+fn open_own_dir(parent: RawFd, name: &CStr) -> io::Result<(OwnedFd, libc::stat)> {
+    let open = || -> io::Result<(OwnedFd, libc::stat)> {
+        let dir = open_dir_at(parent, name)?;
+        // Through the directory rather than of its descriptor: what the walk
+        // does next, reaching the entries and `..`, takes the search bit too.
+        let stat = stat_at(dir.as_raw_fd(), c".")?;
+        Ok((dir, stat))
+    };
+    match open() {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let stat = stat_at(parent, name)?;
+            if !is_dir(&stat) || stat.st_uid != unsafe { libc::geteuid() } {
+                return Err(error);
+            }
+            let mode = (stat.st_mode & 0o7777) | 0o700;
+            // SAFETY: a NUL-terminated name; `parent` is a live directory
+            // descriptor or `AT_FDCWD`.
+            if unsafe { libc::fchmodat(parent, name.as_ptr(), mode, 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            open()
         }
         other => other,
     }
+}
+
+fn open_dir_at(parent: RawFd, name: &CStr) -> io::Result<OwnedFd> {
+    // SAFETY: a NUL-terminated name; `parent` is a live directory descriptor
+    // or `AT_FDCWD`.
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and is owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `lstat` of `name` in `parent`.
+fn stat_at(parent: RawFd, name: &CStr) -> io::Result<libc::stat> {
+    // SAFETY: plain data the call fills in.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated name, a buffer of the right type, and `parent`
+    // is a live directory descriptor or `AT_FDCWD`.
+    if unsafe { libc::fstatat(parent, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat)
+}
+
+fn is_dir(stat: &libc::stat) -> bool {
+    stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+#[allow(clippy::unnecessary_cast)] // the field types differ between platforms
+fn inode_id(stat: &libc::stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+fn allocated_bytes(stat: &libc::stat) -> u64 {
+    // st_blocks is in 512-byte units regardless of the fs block size.
+    (stat.st_blocks as u64).saturating_mul(512)
 }
 
 fn path_modified(path: &Path) -> io::Result<SystemTime> {
@@ -912,36 +1076,30 @@ fn validate_real_cache_root(path: &Path) -> io::Result<()> {
 }
 
 fn make_tree_owner_writable(path: &Path) -> io::Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if metadata.file_type().is_symlink() {
-        // `remove_dir_all` unlinks an in-tree symlink rather than traversing it.
-        // Do not chmod or recurse through artifact-owned links.
-        return Ok(());
-    }
-    if metadata.file_type().is_dir() {
-        let mode = metadata.permissions().mode();
-        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
-        for entry in fs::read_dir(path)? {
-            make_tree_owner_writable(&entry?.path())?;
+    // Directories only, and none behind an artifact-owned link: removal
+    // unlinks an in-tree symlink rather than traversing it.
+    walk_tree(path, &mut |stat, dir| {
+        let Some(dir) = dir else {
+            return Ok(());
+        };
+        // SAFETY: a live directory descriptor.
+        if unsafe { libc::fchmod(dir.as_raw_fd(), (stat.st_mode & 0o7777) | 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn remove_candidate(candidate: &CacheCandidate) -> io::Result<()> {
     for path in &candidate.cow_dirs {
         make_tree_owner_writable(path)?;
-        fs::remove_dir_all(path)?;
+        crate::util::remove_dir_all_flat(path)?;
     }
     for path in &candidate.shared_dirs {
         smolvm_pack::extract::force_detach_layers_volume(path);
         make_tree_owner_writable(path)?;
         smolvm_pack::extract::invalidate_extraction(path)?;
-        fs::remove_dir_all(path)?;
+        crate::util::remove_dir_all_flat(path)?;
     }
     for path in &candidate.metadata_files {
         match fs::remove_file(path) {
@@ -1294,44 +1452,28 @@ fn trim_unleased_shared_packs_with(
 /// Allocated bytes under `path` held only by this tree: a file also linked
 /// elsewhere frees nothing when the tree is removed, but one whose every
 /// name is inside the tree does, and counts once.
+#[allow(clippy::unnecessary_cast)] // the field types differ between platforms
 fn unshared_usage(path: &Path) -> io::Result<u64> {
     // (device, inode) -> (names found in the tree, links, allocated bytes)
     let mut linked: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
-    let mut bytes = unshared_usage_in(path, &mut linked)?;
+    let mut bytes = 0u64;
+    walk_tree(path, &mut |stat, dir| {
+        let own = allocated_bytes(stat);
+        let links = stat.st_nlink as u64;
+        if dir.is_none() && links > 1 {
+            let entry = linked.entry(inode_id(stat)).or_insert((0, links, own));
+            entry.0 += 1;
+        } else {
+            bytes = bytes.saturating_add(own);
+        }
+        Ok(())
+    })?;
     for (seen, links, allocated) in linked.into_values() {
         if seen >= links {
             bytes = bytes.saturating_add(allocated);
         }
     }
     Ok(bytes)
-}
-
-fn unshared_usage_in(
-    path: &Path,
-    linked: &mut HashMap<(u64, u64), (u64, u64, u64)>,
-) -> io::Result<u64> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let own = metadata.blocks().saturating_mul(512);
-    if metadata.file_type().is_dir() {
-        let mut bytes = own;
-        for entry in read_own_dir(path, &metadata)? {
-            bytes = bytes.saturating_add(unshared_usage_in(&entry?.path(), linked)?);
-        }
-        return Ok(bytes);
-    }
-    if metadata.nlink() > 1 {
-        let entry =
-            linked
-                .entry((metadata.dev(), metadata.ino()))
-                .or_insert((0, metadata.nlink(), own));
-        entry.0 += 1;
-        return Ok(0);
-    }
-    Ok(own)
 }
 
 /// How long a prune waits for the cache. A machine's create or restore holds
@@ -2053,11 +2195,113 @@ mod tests {
         // check and with it every trim of the store.
         let unreadable = shared_a.join("layers");
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        // Nor may one that can be listed but not searched: what is in it
+        // cannot be sized.
+        let unsearchable = shared_b.join("layers");
+        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o400)).unwrap();
 
         let report = prune_artifact_caches_in(&root, 0, false).unwrap();
         assert_eq!(report.entries.len(), 2);
         assert!(!shared_a.exists());
         assert!(!shared_b.exists());
+    }
+
+    #[test]
+    fn a_file_past_path_max_does_not_stop_the_trim_or_the_prune() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
+        // A directory almost `PATH_MAX` deep, a link to it beside it, and a
+        // file written through the link: the short path an unpack creates it
+        // by works, its path from the root does not.
+        fn install_file_past_path_max(dir: &Path) {
+            let mut deep = dir.to_path_buf();
+            while deep.as_os_str().len() < 3850 {
+                deep.push("d".repeat(200));
+            }
+            fs::create_dir_all(&deep).unwrap();
+            std::os::unix::fs::symlink(&deep, dir.join("s")).unwrap();
+            let name = "f".repeat(255);
+            fs::write(dir.join("s").join(&name), vec![1u8; 1 << 16]).unwrap();
+            assert_eq!(
+                fs::symlink_metadata(deep.join(&name))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ENAMETOOLONG)
+            );
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        for pass in ["trim", "prune"] {
+            let (shared_a, cow_a) = install_artifact(&root, "deadbeef", DIGEST_A);
+            let (shared_b, _) = install_artifact(&root, "cafebabe", DIGEST_B);
+            install_file_past_path_max(&shared_a.join("layers"));
+            assert!(allocated_usage(&shared_a).unwrap() >= 1 << 16, "{pass}");
+            assert!(unshared_usage(&shared_a).unwrap() >= 1 << 16, "{pass}");
+
+            let report = if pass == "trim" {
+                trim_unleased_shared_packs_in(&root, 0, u64::MAX)
+                    .unwrap()
+                    .unwrap()
+            } else {
+                prune_artifact_caches_in(&root, 0, false).unwrap()
+            };
+            assert_eq!(report.entries.len(), 2, "{pass}");
+            assert!(!shared_a.exists() && !cow_a.exists(), "{pass}");
+            assert!(!shared_b.exists(), "{pass}");
+        }
+    }
+
+    #[test]
+    fn a_tree_deeper_than_any_stack_is_walked_on_a_small_one() {
+        const DEPTH: usize = 5_000;
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        // One level at a time through descriptors, a file in each directory
+        // and the directories left read-only: no path could name the lower ones.
+        let mut dir = fs::File::open(&tree).unwrap();
+        for _ in 0..DEPTH {
+            // SAFETY: NUL-terminated names and a live directory descriptor; the
+            // new descriptor is owned by the `File` it is put in.
+            let next = unsafe {
+                let file = libc::openat(dir.as_raw_fd(), c"f".as_ptr(), libc::O_CREAT, 0o600);
+                assert!(file >= 0);
+                libc::close(file);
+                assert_eq!(libc::mkdirat(dir.as_raw_fd(), c"d".as_ptr(), 0o700), 0);
+                let next = libc::openat(dir.as_raw_fd(), c"d".as_ptr(), libc::O_DIRECTORY);
+                assert!(next >= 0);
+                fs::File::from_raw_fd(next)
+            };
+            dir.set_permissions(fs::Permissions::from_mode(0o500))
+                .unwrap();
+            dir = next;
+        }
+        drop(dir);
+
+        let walked = tree.clone();
+        let (dirs, files) = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let (mut dirs, mut files) = (0, 0);
+                walk_tree(&walked, &mut |_, dir| {
+                    *if dir.is_some() { &mut dirs } else { &mut files } += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(
+                    unshared_usage(&walked).unwrap(),
+                    allocated_usage(&walked).unwrap()
+                );
+                make_tree_owner_writable(&walked).unwrap();
+                (dirs, files)
+            })
+            .unwrap()
+            .join()
+            .expect("the walk must not overflow its stack");
+        assert_eq!((dirs, files), (DEPTH + 1, DEPTH));
+        crate::util::remove_dir_all_flat(&tree).unwrap();
+        assert!(!tree.exists());
     }
 
     #[test]
