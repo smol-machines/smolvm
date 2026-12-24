@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use smolvm_protocol::binary_stream::DirectoryResponse;
 use smolvm_protocol::{AgentRequest, AgentResponse, DirectoryEntry};
 
 use super::util::{ApiError, ApiResult};
@@ -52,19 +53,19 @@ fn validate_entries(entries: &[DirectoryEntry]) -> Result<(), String> {
     Ok(())
 }
 
-fn entries(reply: AgentResponse) -> ApiResult<Vec<DirectoryEntry>> {
+fn entries(reply: DirectoryResponse) -> ApiResult<Vec<DirectoryEntry>> {
     match reply {
-        AgentResponse::Ok { data: Some(data) } => {
-            let entries: Vec<DirectoryEntry> = serde_json::from_value(data["entries"].clone())
-                .map_err(|e| ApiError::internal(format!("read directory metadata: {e}")))?;
+        DirectoryResponse::Entries(entries) => {
             validate_entries(&entries).map_err(ApiError::internal)?;
             Ok(entries)
         }
-        AgentResponse::Error { message, code } => Err(if code.as_deref() == Some("NOT_FOUND") {
-            ApiError::not_found(message)
-        } else {
-            ApiError::internal(message)
-        }),
+        DirectoryResponse::Other(AgentResponse::Error { message, code }) => {
+            Err(if code.as_deref() == Some("NOT_FOUND") {
+                ApiError::not_found(message)
+            } else {
+                ApiError::internal(message)
+            })
+        }
         _ => Err(ApiError::internal(
             "The agent returned no directory metadata.",
         )),
@@ -90,7 +91,7 @@ pub(super) async fn list(
     let machine = super::archive::files_machine(&engine, &c).await?;
     let reply = tokio::time::timeout(
         Duration::from_secs(30),
-        super::runtime::request(
+        super::runtime::list_directory(
             &machine.socket,
             &AgentRequest::ListDirectory {
                 path: q.path.clone(),
@@ -288,23 +289,27 @@ mod tests {
 
     #[test]
     fn metadata_does_not_interpret_names_or_accept_invalid_children() {
-        let reply = |name: &str| AgentResponse::Ok {
-            data: Some(serde_json::json!({"entries":[{"name":name,"kind":"symlink","size":0}]})),
+        let reply = |name: &str| {
+            DirectoryResponse::Entries(vec![DirectoryEntry {
+                name: name.into(),
+                kind: "symlink".into(),
+                size: 0,
+            }])
         };
         let name = "a ; $(true)\n.txt";
         assert_eq!(entries(reply(name)).unwrap()[0].name, name);
         for name in ["", ".", "..", "a/b", "nul\0"] {
             assert!(entries(reply(name)).is_err());
         }
-        assert!(entries(AgentResponse::Ok {
+        assert!(entries(DirectoryResponse::Other(AgentResponse::Ok {
             data: Some(serde_json::json!({}))
-        })
+        }))
         .is_err());
         assert_eq!(
-            entries(AgentResponse::Error {
+            entries(DirectoryResponse::Other(AgentResponse::Error {
                 message: "missing".into(),
                 code: Some("NOT_FOUND".into())
-            })
+            }))
             .unwrap_err()
             .status,
             axum::http::StatusCode::NOT_FOUND
