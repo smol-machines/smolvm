@@ -2,6 +2,7 @@
 //! privileges. Never expose it to guests or forward arbitrary tenant commands.
 //! The node owns all object-store access and the VM's block I/O path.
 #![cfg(unix)]
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -107,19 +108,31 @@ fn gives_back(line: &str) -> bool {
     matches!(line.split(' ').next(), Some("detach" | "delete"))
 }
 
-/// How long a request waits for a daemon that is being restarted (an upgrade,
-/// a crash) before its failure is the caller's. A restart is over in half a
-/// second and a crash in a second and a half; without the wait, every machine
-/// made or started in that moment failed, and one stopped in it left its
-/// volume attached with nothing to release it. Counted from when the request
-/// is made, its turn included, so that a daemon that is really down holds each
-/// caller this long at most, however many there are.
+/// How long a daemon may be silent before a request takes it for down. One
+/// being restarted (an upgrade, a crash) is silent for a second or two;
+/// without the wait, every machine made or started in that moment failed, and
+/// one stopped in it left its volume attached with nothing to release it.
+/// Counted from when the request is made, its turn included, or from the last
+/// time the daemon was there for any request since (see [`HEARD`]): a daemon that is really down
+/// holds each caller this long at most, however many there are.
 pub const RESTART_WAIT: Duration = Duration::from_secs(10);
+
+/// The longest a request waits for a restart in all. A daemon told to stop
+/// first commits its volumes, for up to a minute when the store is slow, and
+/// answers [`STOPPING`] meanwhile: it is waited for past [`RESTART_WAIT`]. Its
+/// service ends a stop that takes longer than 90 seconds.
+pub const RESTART_LIMIT: Duration = Duration::from_secs(120);
 const RESTART_POLL: Duration = Duration::from_millis(50);
 
 /// What the daemon answers to an attach or a detach once it was told to stop.
 /// Nothing has been done.
 const STOPPING: &str = "error node stopping";
+
+/// When the daemon behind each socket was last there for this process: took a
+/// request, answered it, or died with it. Shared, so that a request whose turn
+/// comes late knows that the daemon was there a moment ago, and waits for the
+/// next one.
+static HEARD: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
 
 /// Whether a request that may have reached a daemon that then went away can be
 /// sent to the next one. The next daemon serves again what the last one was
@@ -190,11 +203,19 @@ impl Client {
     /// including an explicit error response for caller-specific handling.
     /// A daemon being restarted is waited for (see [`RESTART_WAIT`]).
     fn request(&self, line: &str, timeout: Duration) -> io::Result<String> {
-        self.request_within(line, timeout, RESTART_WAIT)
+        self.request_within(line, timeout, RESTART_WAIT, RESTART_LIMIT)
     }
 
-    fn request_within(&self, line: &str, timeout: Duration, wait: Duration) -> io::Result<String> {
-        let until = Instant::now() + wait;
+    /// Wait for a daemon until it was silent for `silence`, and for `limit` in
+    /// all from when it was first found restarting.
+    fn request_within(
+        &self,
+        line: &str,
+        timeout: Duration,
+        silence: Duration,
+        limit: Duration,
+    ) -> io::Result<String> {
+        let asked = Instant::now();
         if line.is_empty() || line.contains(['\r', '\n', '\0']) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -206,6 +227,7 @@ impl Client {
         } else {
             (None, Some(in_flight()?))
         };
+        let mut restart_began = None;
         loop {
             let mut sent = false;
             let answer = self.ask(line, timeout, &mut sent);
@@ -213,7 +235,16 @@ impl Client {
                 Ok(reply) => reply == STOPPING,
                 Err(error) => went_away(error) && (!sent || may_repeat(line)),
             };
-            if !restarting || Instant::now() >= until {
+            let heard = {
+                let mut heard = HEARD.lock().unwrap_or_else(PoisonError::into_inner);
+                // One that took the request and died was there until now.
+                if sent {
+                    heard.insert(self.socket.clone(), Instant::now());
+                }
+                heard.get(&self.socket).map_or(asked, |at| asked.max(*at))
+            };
+            let began = *restart_began.get_or_insert_with(Instant::now);
+            if !restarting || heard.elapsed() >= silence || began.elapsed() >= limit {
                 return answer;
             }
             std::thread::sleep(RESTART_POLL);
@@ -567,7 +598,12 @@ impl Client {
 
     pub fn collector_age(&self) -> io::Result<Option<u64>> {
         // Asked to learn whether the engine is up: not waited for.
-        let metrics = self.request_within("metrics", Duration::from_secs(10), Duration::ZERO)?;
+        let metrics = self.request_within(
+            "metrics",
+            Duration::from_secs(10),
+            Duration::ZERO,
+            Duration::ZERO,
+        )?;
         if metrics.starts_with("error ") {
             return Err(io::Error::other(metrics));
         }
@@ -744,6 +780,8 @@ mod tests {
     }
     /// What a stand-in daemon does with one connection.
     enum Turned {
+        /// Works on the request for this long and dies with it.
+        DiesAfter(Duration),
         /// Reads the request and goes away without a reply.
         Dies,
         Replies(&'static str),
@@ -772,8 +810,10 @@ mod tests {
                     let (stream, _) = listener.accept().unwrap();
                     let mut line = String::new();
                     BufReader::new(&stream).read_line(&mut line).unwrap();
-                    if let Turned::Replies(reply) = turned {
-                        writeln!(&stream, "{reply}").unwrap();
+                    match turned {
+                        Turned::Dies => {}
+                        Turned::DiesAfter(worked) => std::thread::sleep(worked),
+                        Turned::Replies(reply) => writeln!(&stream, "{reply}").unwrap(),
                     }
                     line.trim_end().to_owned()
                 })
@@ -834,13 +874,59 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_that_takes_long_to_stop_is_waited_for_while_it_says_so() {
+        // Stops for longer than it may be silent, and is then replaced.
+        let silence = Duration::from_millis(200);
+        let mut turns: Vec<_> = (0..12).map(|_| Turned::Replies(STOPPING)).collect();
+        turns.push(Turned::Replies("ok"));
+        let (root, daemon) = restarted("slow", Duration::ZERO, turns);
+        while !root.join("ctl.sock").exists() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let began = Instant::now();
+        let reply = Client::new(&root)
+            .request_within("detach v", Duration::from_secs(5), silence, RESTART_LIMIT)
+            .unwrap();
+        assert_eq!(reply, "ok");
+        assert!(began.elapsed() > silence * 2);
+        assert_eq!(daemon.join().unwrap().len(), 13);
+        std::fs::remove_dir_all(root).unwrap();
+
+        // One that dies with a request it worked on for longer than that was
+        // there all along: its successor is waited for.
+        let (root, daemon) = restarted(
+            "worked",
+            Duration::ZERO,
+            vec![Turned::DiesAfter(silence * 2), Turned::Replies("ok")],
+        );
+        std::thread::sleep(silence / 2);
+        let reply = Client::new(&root)
+            .request_within("detach v", Duration::from_secs(5), silence, silence)
+            .unwrap();
+        assert_eq!(reply, "ok");
+        daemon.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        // One that never finishes stopping is not waited for without end.
+        let turns = (0..200).map(|_| Turned::Replies(STOPPING)).collect();
+        let (root, _daemon) = restarted("stuck", Duration::ZERO, turns);
+        let began = Instant::now();
+        let reply = Client::new(&root)
+            .request_within("detach v", Duration::from_secs(5), silence, silence * 2)
+            .unwrap();
+        assert_eq!(reply, STOPPING);
+        assert!(began.elapsed() >= silence * 2 && began.elapsed() < Duration::from_secs(5));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_daemon_that_stays_down_is_an_error_once_the_wait_is_over() {
         let root = std::env::temp_dir().join(format!("mighty-gone-{}", std::process::id()));
         let client = Client::new(&root);
         let began = Instant::now();
         let wait = Duration::from_millis(200);
         assert!(client
-            .request_within("detach v", Duration::from_secs(5), wait)
+            .request_within("detach v", Duration::from_secs(5), wait, RESTART_LIMIT)
             .is_err());
         assert!(!client.reachable_within(wait).unwrap());
         assert!(began.elapsed() >= wait * 2 && began.elapsed() < Duration::from_secs(5));
