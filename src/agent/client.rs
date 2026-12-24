@@ -1247,6 +1247,38 @@ fn agent_error(op: &str, message: String, code: Option<&str>) -> Error {
     }
 }
 
+/// Longest error text taken from the agent: a frame holds up to 32 MiB, and an
+/// error is logged, wrapped and returned again on its way up.
+const MAX_AGENT_ERROR_BYTES: usize = 16 * 1024;
+
+/// Text the guest chose, fit to log and to print: cut at
+/// [`MAX_AGENT_ERROR_BYTES`], and with control characters other than line
+/// breaks and tabs escaped, so none reaches a terminal.
+fn bounded_agent_text(mut text: String) -> String {
+    if text.len() > MAX_AGENT_ERROR_BYTES {
+        let hidden = text.len();
+        let mut end = MAX_AGENT_ERROR_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str(&format!("… ({} bytes not shown)", hidden - end));
+    }
+    let unprintable = |c: char| c.is_control() && !matches!(c, '\n' | '\t' | '\r');
+    if !text.contains(unprintable) {
+        return text;
+    }
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unprintable(c) {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 /// Translate an agent error that is really a protocol-version skew.
 ///
 /// An agent replying `invalid request: unknown variant `X` …` is older than
@@ -1263,6 +1295,7 @@ fn agent_error(op: &str, message: String, code: Option<&str>) -> Error {
 /// shared match helpers and every inline `AgentResponse::Error` match
 /// (`branchpoint_*`, `pod_*`, …) all see the rewritten message.
 fn describe_agent_error(message: String) -> String {
+    let message = bounded_agent_text(message);
     let Some(rest) = message.strip_prefix("invalid request: unknown variant `") else {
         return message;
     };
@@ -1356,7 +1389,7 @@ fn branchpoint_outcome<T>(
         AgentResponse::Error { message, code } => Ok(Err(BranchpointFailure { code, message })),
         other => Err(Error::agent(
             "branchpoint",
-            format!("unexpected response: {other:?}"),
+            format!("unexpected response: {}", other.log_summary()),
         )),
     }
 }
@@ -2274,7 +2307,7 @@ impl AgentClient {
             }
             other => Err(Error::agent(
                 "attach mount",
-                format!("unexpected response: {other:?}"),
+                format!("unexpected response: {}", other.log_summary()),
             )),
         }
     }
@@ -2296,7 +2329,7 @@ impl AgentClient {
             }
             other => Err(Error::agent(
                 "detach mount",
-                format!("unexpected response: {other:?}"),
+                format!("unexpected response: {}", other.log_summary()),
             )),
         }
     }
@@ -2441,7 +2474,7 @@ impl AgentClient {
             AgentResponse::Error { message, .. } => Err(Error::agent("credential trust", message)),
             other => Err(Error::agent(
                 "credential trust",
-                format!("unexpected response: {other:?}"),
+                format!("unexpected response: {}", other.log_summary()),
             )),
         }
     }
@@ -2688,10 +2721,13 @@ impl AgentClient {
         }
         let mut body = vec![0; len];
         self.shutdown_read_until(&mut body, deadline)?;
-        let (response, binary) = smolvm_protocol::binary_stream::decode_response(&body)
-            .map_err(|error| Error::agent(op, error.to_string()))?;
+        let (mut response, binary) = smolvm_protocol::binary_stream::decode_response(&body)
+            .map_err(|error| Error::agent(op, bounded_agent_text(error.to_string())))?;
         if binary {
             self.binary_stream.store(true, Ordering::Release);
+        }
+        if let AgentResponse::Error { message, .. } = &mut response {
+            *message = bounded_agent_text(std::mem::take(message));
         }
         Ok(response)
     }
@@ -3645,7 +3681,7 @@ impl AgentClient {
             }
             other => Err(Error::agent(
                 "interactive control",
-                format!("unexpected response: {other:?}"),
+                format!("unexpected response: {}", other.log_summary()),
             )),
         }
     }
@@ -4582,7 +4618,7 @@ impl AgentClient {
 
     fn decode_response(&mut self, body: &[u8]) -> Result<AgentResponse> {
         let (mut resp, binary) = smolvm_protocol::binary_stream::decode_response(body)
-            .map_err(|e| Error::agent("deserialize response", e.to_string()))?;
+            .map_err(|e| Error::agent("deserialize response", bounded_agent_text(e.to_string())))?;
         if binary {
             self.binary_stream.store(true, Ordering::Release);
         }
@@ -5065,7 +5101,7 @@ where
             other => {
                 return Err(Error::agent(
                     "read file",
-                    format!("unexpected response: {:?}", other),
+                    format!("unexpected response: {}", other.log_summary()),
                 ));
             }
         }
@@ -6843,6 +6879,19 @@ mod flatten_version_tests {
 #[cfg(test)]
 mod agent_error_skew_tests {
     use super::describe_agent_error;
+
+    /// An error from the guest is cut and cannot drive a terminal, while an
+    /// ordinary multi-line one reads as it was written.
+    #[test]
+    fn agent_error_text_is_bounded_and_printable() {
+        use super::{bounded_agent_text, MAX_AGENT_ERROR_BYTES};
+        let honest = "mount failed:\n\tno such device";
+        assert_eq!(bounded_agent_text(honest.into()), honest);
+        assert_eq!(bounded_agent_text("a\x1b[2Jb".into()), "a\\u{1b}[2Jb");
+        let long = bounded_agent_text("\u{e9}".repeat(4 << 20));
+        assert!(long.len() < MAX_AGENT_ERROR_BYTES + 64, "{}", long.len());
+        assert!(long.ends_with(" bytes not shown)"));
+    }
 
     #[test]
     fn unknown_variant_becomes_a_version_mismatch_message() {

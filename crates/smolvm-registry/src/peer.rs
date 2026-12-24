@@ -128,7 +128,7 @@ pub(crate) async fn fetch_blob_from_peers(
     output: Option<&Path>,
     cache: &BlobCache,
 ) -> Option<PullResult> {
-    let partial_path = cache.blob_path_for(digest).with_extension("partial");
+    let partial_path = cache.partial_path(digest, "partial");
 
     for peer in peers {
         match fetch_one(client, peer, digest, expected_size, output, cache).await {

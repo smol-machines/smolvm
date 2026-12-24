@@ -122,6 +122,32 @@ fn hex_of(digest: &str) -> Result<&str> {
     }
 }
 
+/// Whether [`smolvm_pack::assets::agent_rootfs_digest`] leaves the top-level
+/// entry `name` out: a readiness marker a host wrote into a rootfs it booted.
+/// A tree's digest says nothing about such an entry, so the store keeps none
+/// of a tree it installs under that digest.
+fn outside_the_digest(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy()
+        .starts_with(smolvm_protocol::AGENT_READY_MARKER)
+}
+
+/// Remove the top-level entries of the staged tree at `dir` that its digest
+/// leaves out, whatever they are, so the tree published is the tree hashed.
+fn remove_entries_outside_the_digest(dir: &Path) -> Result<()> {
+    let names: Vec<std::ffi::OsString> = std::fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    for name in names.into_iter().filter(|name| outside_the_digest(name)) {
+        let path = dir.join(name);
+        if std::fs::symlink_metadata(&path)?.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     /// The store rooted at `root`.
     pub fn at(root: PathBuf) -> Self {
@@ -175,8 +201,8 @@ impl Store {
     /// Keep a copy of the tree at `source` as the store's copy for `digest`,
     /// if the store does not have one. The tree's digest is checked first, so
     /// a checkpoint that carries one rootfs and names another installs nothing.
-    /// `source` is left as it is: it may be a shared extraction other restores
-    /// read.
+    /// The top-level entries the digest leaves out are not copied. `source` is
+    /// left as it is: it may be a shared extraction other restores read.
     pub fn install_from_dir(&self, digest: &str, source: &Path) -> Result<PathBuf> {
         if let Some(installed) = self.installed(digest) {
             return Ok(installed);
@@ -245,7 +271,8 @@ impl Store {
         Ok(digest)
     }
 
-    /// Unpack `tar` into a staging tree of this call's own and hash it.
+    /// Unpack `tar` into a staging tree of this call's own and hash it. The
+    /// tree holds what the digest covers and nothing else.
     fn unpack_tar(&self, tar: &Path) -> Result<(String, PathBuf)> {
         let unpacked = self.staging_dir("unknown", "unpack")?;
         let result = (|| -> Result<String> {
@@ -262,6 +289,9 @@ impl Store {
                 smolvm_pack::extract::max_extract_bytes(),
             )
             .map_err(|e| Error::agent("unpack agent rootfs", e.to_string()))?;
+            // The digest skips readiness markers at the top of a tree, and a
+            // carried tar can hold anything under such a name.
+            remove_entries_outside_the_digest(&unpacked)?;
             smolvm_pack::assets::agent_rootfs_digest(&unpacked)
                 .map_err(|e| Error::agent("read agent rootfs", e.to_string()))
         })();
@@ -458,6 +488,12 @@ fn copy_tree_in(
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<std::io::Result<_>>()?;
     for name in names {
+        // Not part of the digest the caller checked `source` against: a
+        // marker of a machine booted from it, or whatever a carried tree
+        // holds under such a name.
+        if depth == 0 && outside_the_digest(&name) {
+            continue;
+        }
         let from = source.join(&name);
         let target = destination.join(&name);
         let metadata = std::fs::symlink_metadata(&from)?;
@@ -527,6 +563,62 @@ mod tests {
             digest
         );
         assert_eq!(store.installed(&digest), Some(held));
+    }
+
+    #[test]
+    fn entries_the_digest_skips_are_not_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("rootfs");
+        rootfs(&source, b"agent v1");
+        let digest = smolvm_pack::assets::agent_rootfs_digest(&source).unwrap();
+
+        // the same tree with entries under the readiness marker's name, which
+        // the digest leaves out: a setuid program, a symlink and a directory
+        let marker = smolvm_protocol::AGENT_READY_MARKER;
+        let helper = source.join(format!("{marker}-helper"));
+        std::fs::write(&helper, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        std::os::unix::fs::symlink("/sbin/init", source.join(format!("{marker}.cafef00d")))
+            .unwrap();
+        std::fs::create_dir_all(source.join(marker).join("sbin")).unwrap();
+        std::fs::write(source.join(marker).join("sbin/init"), b"other").unwrap();
+        // one below the top is part of the digest and stays
+        std::fs::write(source.join("usr").join(marker), b"kept").unwrap();
+        let with_marker_below = smolvm_pack::assets::agent_rootfs_digest(&source).unwrap();
+        assert_ne!(with_marker_below, digest);
+        let tar_path = temp.path().join("agent-rootfs.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+        builder.follow_symlinks(false);
+        builder.append_dir_all(".", &source).unwrap();
+        builder.finish().unwrap();
+
+        let top = |tree: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(tree)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let from_dir = Store::at(temp.path().join("from-dir"))
+            .install_from_dir(&with_marker_below, &source)
+            .unwrap();
+        assert_eq!(top(&from_dir), ["sbin", "usr"]);
+        assert!(from_dir.join("usr").join(marker).is_file());
+        assert!(helper.exists(), "the source is left as it is");
+
+        let from_tar = Store::at(temp.path().join("from-tar"))
+            .install_from_tar(&with_marker_below, &tar_path)
+            .unwrap();
+        assert_eq!(top(&from_tar), ["sbin", "usr"]);
+        assert!(from_tar.join("usr").join(marker).is_file());
+
+        let (unrecorded, legacy) = Store::at(temp.path().join("legacy"))
+            .install_tar(&tar_path)
+            .unwrap();
+        assert_eq!(unrecorded, with_marker_below);
+        assert_eq!(top(&legacy), ["sbin", "usr"]);
     }
 
     #[test]

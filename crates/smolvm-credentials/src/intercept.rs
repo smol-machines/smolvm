@@ -83,11 +83,6 @@ const SPLICE_END_WAIT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(2)
 };
-/// Largest compressed body decoded for scrubbing, from a server that ignored
-/// `Accept-Encoding: identity`.
-const ENCODED_LIMIT: usize = 64 * 1024 * 1024;
-/// Largest body such a decode may produce.
-const DECODED_LIMIT: u64 = 256 * 1024 * 1024;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Reply = Response<BoxBody<Bytes, BoxError>>;
@@ -1169,11 +1164,22 @@ impl State {
         }
 
         let (parts, body) = request.into_parts();
-        let target = parts
-            .uri
-            .path_and_query()
-            .map(|p| p.as_str().to_string())
-            .unwrap_or_else(|| "/".to_string());
+        let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        // `OPTIONS *` has no path, and the `*` would be read as part of the host name below.
+        if !target.starts_with('/') {
+            return Ok(text(
+                StatusCode::BAD_REQUEST,
+                "smolvm credentials: only origin-form HTTP/1.1 requests are forwarded",
+            ));
+        }
+        // The URL parser resolves dot segments, `%2e` ones too, and reads `\` as `/`. Parsed once, so the path
+        // the resolver decides on is the one the upstream is sent, not the guest's spelling of it.
+        let url =
+            reqwest::Url::parse(&format!("https://{authority}{target}")).context("upstream URL")?;
+        let target = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_string(),
+        };
         // What counts as a placeholder: one this machine minted, or a token in
         // the shape every placeholder has (refused below as unknown). Text
         // that only begins like one is the workload's data.
@@ -1416,7 +1422,7 @@ impl State {
         }
         let client = self.client_for(host, destination)?;
         let upstream = client
-            .request(parts.method, format!("https://{authority}{target}"))
+            .request(parts.method, url)
             .headers(headers)
             .body(body)
             .send()
@@ -1481,77 +1487,41 @@ impl State {
         if header_hits > 0 {
             tracing::warn!(machine = %self.machine, host, count = header_hits, "credential value removed from response headers");
         }
-        let body: BoxBody<Bytes, BoxError> = if let Some(encoding) = decode {
-            // The server compressed despite being asked not to: decode the
-            // whole body, scrub it, and send it uncompressed.
-            let compressed = match read_body_capped(
-                StreamBody::new(upstream.bytes_stream().map_ok(Frame::data)),
-                ENCODED_LIMIT,
-            )
-            .await
-            {
-                Ok(Some(body)) => body,
-                Ok(None) | Err(_) => {
-                    return Ok(text(
-                        StatusCode::BAD_GATEWAY,
-                        "smolvm credentials: the compressed response was too large to check for credentials",
-                    ))
-                }
-            };
-            let Ok(Ok(plain)) =
-                tokio::task::spawn_blocking(move || decode_body(&encoding, &compressed)).await
-            else {
-                return Ok(text(
-                    StatusCode::BAD_GATEWAY,
-                    "smolvm credentials: the compressed response could not be decoded to check it for credentials",
-                ));
-            };
-            // Values bound while the body was collected count too.
-            let scrubber = if self.secrets_epoch() != epoch {
-                self.scrubber_for(host, destination, method.as_str(), &target, &carried)
-                    .await?
-            } else {
-                scrubber
-            };
-            let (clean, hits) = match &scrubber {
-                Some(scrubber) => {
-                    let mut clean = Vec::with_capacity(plain.len());
-                    let (_, hits) = scrubber.scan(&plain, true, &mut clean);
-                    (clean, hits)
-                }
-                None => (plain, 0),
-            };
-            if hits > 0 {
-                tracing::warn!(machine = %self.machine, host, count = hits, "credential value removed from a response body");
-            }
-            response_headers.remove(header::CONTENT_ENCODING);
-            response_headers.insert(
-                header::CONTENT_LENGTH,
-                header::HeaderValue::from(clean.len()),
-            );
-            BodyExt::boxed(
-                Full::new(Bytes::from(clean))
-                    .map_err(|never: std::convert::Infallible| match never {}),
-            )
-        } else if has_body {
+        let body: BoxBody<Bytes, BoxError> = if has_body {
             // Scrubbing changes the length, so the body goes out chunked.
             response_headers.remove(header::CONTENT_LENGTH);
-            BodyExt::boxed(StreamBody::new(
-                scrubbed(
-                    upstream.bytes_stream(),
-                    scrubber,
-                    Rescrub {
-                        state: self.clone(),
-                        epoch,
-                        host: host.to_string(),
-                        destination,
-                        method: method.to_string(),
-                        path: target,
-                        carried,
-                    },
-                )
-                .map_ok(Frame::data),
-            ))
+            let upstream = upstream.bytes_stream();
+            let rescrub = Rescrub {
+                state: self.clone(),
+                epoch,
+                host: host.to_string(),
+                destination,
+                method: method.to_string(),
+                path: target,
+                carried,
+            };
+            match decode {
+                // The server compressed despite being asked not to: the body
+                // is decoded as it arrives, scrubbed, and sent uncompressed.
+                Some(encoding) => {
+                    let mut plain = Box::pin(decoded(upstream, &encoding)).peekable();
+                    // A body that is not in the encoding it names fails at
+                    // its start, while the guest can still be told why.
+                    if matches!(Pin::new(&mut plain).peek().await, Some(Err(_))) {
+                        return Ok(text(
+                            StatusCode::BAD_GATEWAY,
+                            "smolvm credentials: the compressed response could not be decoded to check it for credentials",
+                        ));
+                    }
+                    response_headers.remove(header::CONTENT_ENCODING);
+                    BodyExt::boxed(StreamBody::new(
+                        scrubbed(plain, scrubber, rescrub).map_ok(Frame::data),
+                    ))
+                }
+                None => BodyExt::boxed(StreamBody::new(
+                    scrubbed(upstream, scrubber, rescrub).map_ok(Frame::data),
+                )),
+            }
         } else {
             BodyExt::boxed(
                 Full::new(Bytes::new()).map_err(|never: std::convert::Infallible| match never {}),
@@ -1566,24 +1536,147 @@ impl State {
 
 use smolvm_protocol::credentials::PROTECTED_HEADERS;
 
-/// Decode a gzip or deflate body, refusing one that would grow past
-/// [`DECODED_LIMIT`]. `deflate` is zlib-wrapped per the HTTP spec, but some
-/// servers send it raw, so both are accepted.
-fn decode_body(encoding: &str, compressed: &[u8]) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let read = |reader: &mut dyn Read| {
-        let mut out = Vec::new();
-        reader.take(DECODED_LIMIT + 1).read_to_end(&mut out)?;
-        if out.len() as u64 > DECODED_LIMIT {
-            return Err(std::io::Error::other("decoded body exceeds the limit"));
-        }
-        Ok(out)
-    };
-    match encoding {
-        "deflate" => read(&mut flate2::read::ZlibDecoder::new(compressed))
-            .or_else(|_| read(&mut flate2::read::DeflateDecoder::new(compressed))),
-        _ => read(&mut flate2::read::GzDecoder::new(compressed)),
+/// A flate2 decoder that writes what it decodes to a `Vec`, from where it is
+/// taken as the body streams.
+trait Inflate: std::io::Write + Send + Sync {
+    /// What is decoded and not taken yet.
+    fn plain(&mut self) -> &mut Vec<u8>;
+    /// Decode what is left once the body has ended. A gzip body that ended early or does not match its checksum
+    /// fails here.
+    fn finish(&mut self) -> std::io::Result<()>;
+}
+
+impl Inflate for flate2::write::GzDecoder<Vec<u8>> {
+    fn plain(&mut self) -> &mut Vec<u8> {
+        self.get_mut()
     }
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.try_finish()
+    }
+}
+
+impl Inflate for flate2::write::ZlibDecoder<Vec<u8>> {
+    fn plain(&mut self) -> &mut Vec<u8> {
+        self.get_mut()
+    }
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.try_finish()
+    }
+}
+
+impl Inflate for flate2::write::DeflateDecoder<Vec<u8>> {
+    fn plain(&mut self) -> &mut Vec<u8> {
+        self.get_mut()
+    }
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.try_finish()
+    }
+}
+
+/// The decoder for a body in `encoding` (gzip or deflate) that starts with
+/// `first`. `deflate` is zlib-wrapped per the HTTP spec, but some servers send
+/// it raw, so both are accepted, told apart by that byte: the low half of a
+/// zlib header's first byte is 8, its method, where a raw stream would be
+/// opening a stored block with a padding bit set, which encoders leave clear.
+fn inflater(encoding: &str, first: u8) -> Box<dyn Inflate> {
+    match encoding {
+        "deflate" if first & 0x0f == 8 => Box::new(flate2::write::ZlibDecoder::new(Vec::new())),
+        "deflate" => Box::new(flate2::write::DeflateDecoder::new(Vec::new())),
+        _ => Box::new(flate2::write::GzDecoder::new(Vec::new())),
+    }
+}
+
+/// `body`, sent in `encoding` (gzip or deflate), decoded as it arrives. A
+/// piece is passed on before more is decoded, and is no more than a few of
+/// flate2's 32 KiB buffers whatever the chunk it came from decodes to, so a
+/// body many times the size of what was sent is never held: like the rest of
+/// the response, it is decoded as fast as the guest reads it. A body that does
+/// not decode ends in an error, and what follows the end of the compressed
+/// stream is dropped.
+fn decoded<S>(
+    body: S,
+    encoding: &str,
+) -> impl Stream<Item = std::result::Result<Bytes, BoxError>> + Send
+where
+    S: Stream<Item = reqwest::Result<Bytes>> + Send + Unpin + 'static,
+{
+    struct Decode<S> {
+        body: S,
+        encoding: String,
+        /// Chosen by the body's first byte.
+        decoder: Option<Box<dyn Inflate>>,
+        /// What has arrived and is not decoded yet.
+        input: Bytes,
+        done: bool,
+    }
+    impl<S> Decode<S>
+    where
+        S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
+    {
+        /// The next piece of the decoded body, `None` at its end.
+        async fn next(&mut self) -> std::result::Result<Option<Bytes>, BoxError> {
+            loop {
+                if let Some(decoder) = &mut self.decoder {
+                    if !decoder.plain().is_empty() {
+                        return Ok(Some(Bytes::from(std::mem::take(decoder.plain()))));
+                    }
+                }
+                if self.input.is_empty() {
+                    match self.body.next().await {
+                        Some(chunk) => self.input = chunk?,
+                        None => return self.finish(),
+                    }
+                    continue;
+                }
+                let decoder = self
+                    .decoder
+                    .get_or_insert_with(|| inflater(&self.encoding, self.input[0]));
+                // One call fills one of the decoder's buffers at most.
+                let used = decoder.write(&self.input)?;
+                if used == 0 {
+                    // The compressed stream is over and the body is not.
+                    return self.finish();
+                }
+                bytes::Buf::advance(&mut self.input, used);
+                if self.input.is_empty() {
+                    // Nothing decoded waits for the next chunk to arrive.
+                    decoder.flush()?;
+                }
+            }
+        }
+
+        fn finish(&mut self) -> std::result::Result<Option<Bytes>, BoxError> {
+            self.done = true;
+            // A body with nothing in it is checked too: it is not a gzip stream.
+            let decoder = self
+                .decoder
+                .get_or_insert_with(|| inflater(&self.encoding, 0));
+            decoder.finish()?;
+            let rest = std::mem::take(decoder.plain());
+            Ok((!rest.is_empty()).then(|| Bytes::from(rest)))
+        }
+    }
+    futures_util::stream::unfold(
+        Decode {
+            body,
+            encoding: encoding.to_string(),
+            decoder: None,
+            input: Bytes::new(),
+            done: false,
+        },
+        |mut decode| async move {
+            if decode.done {
+                return None;
+            }
+            match decode.next().await {
+                Ok(piece) => piece.map(|piece| (Ok(piece), decode)),
+                Err(e) => {
+                    decode.done = true;
+                    Some((Err(e), decode))
+                }
+            }
+        },
+    )
 }
 
 /// A scrubber for `secrets` (value, placeholder), built outside every lock. An error fails the response it was for.
@@ -1621,13 +1714,14 @@ struct Rescrub {
 /// rest of it, even one that began in bytes already passed on before it was
 /// bound (see [`Scrubber::scan_after`]): the last input bytes passed on are kept
 /// for that, as many as the longest form a value may take.
-fn scrubbed<S>(
+fn scrubbed<S, E>(
     body: S,
     scrubber: Option<Arc<Scrubber>>,
     rescrub: Rescrub,
 ) -> impl Stream<Item = std::result::Result<Bytes, BoxError>> + Send
 where
-    S: Stream<Item = reqwest::Result<Bytes>> + Send + Unpin + 'static,
+    S: Stream<Item = std::result::Result<Bytes, E>> + Send + Unpin + 'static,
+    E: Into<BoxError>,
 {
     /// Input bytes passed on that are kept: a form begun in them can still be finished.
     const KEPT: usize = MAX_FORM_LEN - 1;
@@ -1714,7 +1808,7 @@ where
                     }
                     Some(Err(e)) => {
                         scan.done = true;
-                        return Some((Err(Box::new(e) as BoxError), scan));
+                        return Some((Err(e.into()), scan));
                     }
                     None => true,
                 };
@@ -2374,6 +2468,70 @@ mod tests {
                                     );
                                     reply
                                 }
+                                // The same with nothing to say: a gzip stream that decodes to no bytes.
+                                "/gzip-empty" => {
+                                    let gz = flate2::write::GzEncoder::new(
+                                        Vec::new(),
+                                        flate2::Compression::default(),
+                                    );
+                                    let mut reply = text(StatusCode::OK, "");
+                                    *reply.body_mut() =
+                                        Full::new(Bytes::from(gz.finish().unwrap()))
+                                            .map_err(|never| match never {})
+                                            .boxed();
+                                    reply.headers_mut().insert(
+                                        header::CONTENT_ENCODING,
+                                        header::HeaderValue::from_static("gzip"),
+                                    );
+                                    reply
+                                }
+                                // A compressed response that streams a lead, waits at the gate, then echoes.
+                                "/gzip-stream" => {
+                                    use std::io::Write;
+                                    let mut gz = flate2::write::GzEncoder::new(
+                                        Vec::new(),
+                                        flate2::Compression::default(),
+                                    );
+                                    gz.write_all(&[b'.'; STREAM_LEAD]).unwrap();
+                                    gz.flush().unwrap();
+                                    let lead = Bytes::from(std::mem::take(gz.get_mut()));
+                                    gz.write_all(format!("echo {auth} end").as_bytes()).unwrap();
+                                    let rest = Bytes::from(gz.finish().unwrap());
+                                    let held = held.clone();
+                                    let chunks = futures_util::stream::unfold(0u8, move |step| {
+                                        let held = held.clone();
+                                        let (lead, rest) = (lead.clone(), rest.clone());
+                                        async move {
+                                            match step {
+                                                0 => Some((lead, 1)),
+                                                1 => {
+                                                    held.arrived.notify_one();
+                                                    held.gate.notified().await;
+                                                    Some((rest, 2))
+                                                }
+                                                _ => None,
+                                            }
+                                        }
+                                    });
+                                    let mut reply = text(StatusCode::OK, "");
+                                    *reply.body_mut() = BodyExt::boxed(StreamBody::new(
+                                        chunks.map(|chunk| Ok::<_, BoxError>(Frame::data(chunk))),
+                                    ));
+                                    reply.headers_mut().insert(
+                                        header::CONTENT_ENCODING,
+                                        header::HeaderValue::from_static("gzip"),
+                                    );
+                                    reply
+                                }
+                                // One that says it did and did not.
+                                "/not-gzip" => {
+                                    let mut reply = text(StatusCode::OK, "pretend-gzip");
+                                    reply.headers_mut().insert(
+                                        header::CONTENT_ENCODING,
+                                        header::HeaderValue::from_static("gzip"),
+                                    );
+                                    reply
+                                }
                                 "/brotli" => {
                                     let mut reply = text(StatusCode::OK, "pretend-brotli");
                                     reply.headers_mut().insert(
@@ -2544,7 +2702,7 @@ mod tests {
     async fn fixture_with_policy(
         policy: CredentialPolicy,
         ca_subtree: &str,
-        resolver: StaticResolver,
+        resolver: impl CredentialResolver,
     ) -> Fixture {
         fixture_trusting(policy, ca_subtree, resolver, |upstream| {
             vec![upstream.cert_pem.clone()]
@@ -2556,7 +2714,7 @@ mod tests {
     async fn fixture_trusting(
         policy: CredentialPolicy,
         ca_subtree: &str,
-        resolver: StaticResolver,
+        resolver: impl CredentialResolver,
         roots: impl FnOnce(&Upstream) -> Vec<Vec<u8>>,
     ) -> Fixture {
         let upstream = start_upstream().await;
@@ -3486,6 +3644,95 @@ mod tests {
         );
     }
 
+    /// A resolver that releases the value under `/repo.git/` only, and keeps the paths it was asked about.
+    struct UnderRepo(Arc<Mutex<Vec<String>>>);
+
+    impl CredentialResolver for UnderRepo {
+        fn resolve(
+            &self,
+            request: &CredentialRequest,
+        ) -> std::result::Result<zeroize::Zeroizing<String>, ResolveError> {
+            self.0.lock().unwrap().push(request.path.clone());
+            if request.path.starts_with("/repo.git/") {
+                Ok(zeroize::Zeroizing::new("Basic aW5qZWN0ZWQ=".to_string()))
+            } else {
+                Err(ResolveError::Denied)
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_resolver_is_asked_about_the_path_that_is_sent_upstream() {
+        let policy = CredentialPolicy {
+            credentials: vec![CredentialBinding {
+                name: "git".into(),
+                environment_variable: String::new(),
+                allowed_hosts: vec![CRED_HOST.into()],
+                injection_location: InjectionLocation::default(),
+                methods: vec!["GET".into()],
+                set_header: Some("authorization".into()),
+            }],
+        };
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let f = fixture_with_policy(policy, CRED_HOST, UnderRepo(asked.clone())).await;
+        // The guest's spelling of a target, and the target the URL parser makes of it.
+        let spellings = [
+            ("/repo.git/HEAD?at=main", "/repo.git/HEAD?at=main"),
+            ("/repo.git/%2e/info/./refs", "/repo.git/info/refs"),
+            ("/repo.git/info/../HEAD", "/repo.git/HEAD"),
+            ("/repo.git\\HEAD", "/repo.git/HEAD"),
+            ("/repo.git/../admin/keys?all", "/admin/keys?all"),
+            ("/repo.git/%2e%2e/admin/keys", "/admin/keys"),
+            ("/repo.git/.%2E/admin/keys", "/admin/keys"),
+            ("/repo.git/%2E./admin/keys", "/admin/keys"),
+            ("/repo.git/..\\admin/keys", "/admin/keys"),
+            ("/repo.git\\..\\admin/keys", "/admin/keys"),
+        ];
+        let mut sent = Vec::new();
+        for (spelling, target) in spellings {
+            let request = format!(
+                "GET {spelling} HTTP/1.1\r\nHost: {CRED_HOST}\r\nConnection: close\r\n\r\n"
+            );
+            let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+                .await
+                .unwrap();
+            let asked = std::mem::take(&mut *asked.lock().unwrap());
+            assert!(!asked.is_empty(), "{spelling}");
+            assert!(
+                asked.iter().all(|path| path == target),
+                "{spelling}: {asked:?}"
+            );
+            if let Some(path) = target
+                .split('?')
+                .next()
+                .filter(|p| p.starts_with("/repo.git/"))
+            {
+                assert!(
+                    response.starts_with("HTTP/1.1 200"),
+                    "{spelling}: {response}"
+                );
+                sent.push(("Basic aW5qZWN0ZWQ=".to_string(), path.to_string()));
+            } else {
+                assert!(
+                    response.starts_with("HTTP/1.1 502"),
+                    "{spelling}: {response}"
+                );
+            }
+        }
+        // What was refused never left, and what left is what was asked about.
+        assert_eq!(*f.upstream.seen.lock().unwrap(), sent);
+
+        // No path to decide on, and none to send.
+        let request =
+            format!("OPTIONS * HTTP/1.1\r\nHost: {CRED_HOST}\r\nConnection: close\r\n\r\n");
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(*f.upstream.seen.lock().unwrap(), sent);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn splices_other_hosts_through_untouched() {
         let f = fixture().await;
@@ -4019,6 +4266,76 @@ mod tests {
         );
     }
 
+    /// A compressed response is passed on as it arrives, not collected: the guest has its start, decoded, while
+    /// the server still holds the rest, and the value the rest echoes is scrubbed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gzip_response_is_decoded_and_scrubbed_as_it_arrives() {
+        let f = fixture_with_secret("ghp_gzipstreamsecret24").await;
+        let mut stream = open_guest(&f, f.ca_pem.as_bytes(), CRED_HOST)
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                format!(
+                    "GET /gzip-stream HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                    f.placeholder
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // the lead has reached the guest, and the server has yet to send the rest
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !received.windows(64).any(|w| w.iter().all(|b| *b == b'.')) {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "response ended early");
+            received.extend_from_slice(&chunk[..n]);
+        }
+
+        f.upstream.held.gate.notify_one();
+        let _ = stream.read_to_end(&mut received).await;
+        let response = String::from_utf8_lossy(&received).into_owned();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            !response.to_ascii_lowercase().contains("content-encoding"),
+            "{response}"
+        );
+        assert_eq!(
+            response_body(&response),
+            format!(
+                "{}echo Bearer {} end",
+                ".".repeat(STREAM_LEAD),
+                f.placeholder
+            ),
+            "{response}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gzip_response_that_decodes_to_nothing_is_an_empty_body() {
+        let f = fixture().await;
+        let request =
+            format!("GET /gzip-empty HTTP/1.1\r\nHost: {CRED_HOST}\r\nConnection: close\r\n\r\n");
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("\r\n\r\n0\r\n\r\n"), "{response}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_response_that_is_not_the_gzip_it_says_is_refused() {
+        let f = fixture().await;
+        let request =
+            format!("GET /not-gzip HTTP/1.1\r\nHost: {CRED_HOST}\r\nConnection: close\r\n\r\n");
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+        assert!(!response.contains("pretend-gzip"), "{response}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_guest_cannot_ask_for_a_response_that_cannot_be_checked() {
         let f = fixture().await;
@@ -4130,30 +4447,84 @@ mod tests {
         assert!(!response.contains("pretend-brotli"), "{response}");
     }
 
-    #[test]
-    fn a_decompression_bomb_is_refused() {
+    /// The pieces `decoded` passes on for `body` arriving `chunk` bytes at a time, or its error.
+    async fn decode(
+        encoding: &str,
+        body: &[u8],
+        chunk: usize,
+    ) -> std::result::Result<Vec<Bytes>, BoxError> {
+        let chunks: Vec<reqwest::Result<Bytes>> = body
+            .chunks(chunk)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+        decoded(futures_util::stream::iter(chunks), encoding)
+            .try_collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_decompression_bomb_is_decoded_a_piece_at_a_time() {
         use std::io::Write;
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
         let zeros = vec![0u8; 1 << 20];
-        for _ in 0..(DECODED_LIMIT >> 20) + 1 {
+        for _ in 0..64 {
             gz.write_all(&zeros).unwrap();
         }
         let bomb = gz.finish().unwrap();
-        assert!(bomb.len() < ENCODED_LIMIT);
-        assert!(decode_body("gzip", &bomb).is_err());
+        assert!(bomb.len() < 1 << 17, "{}", bomb.len());
+        // The whole body arrives at once, and is still never held decoded.
+        let pieces = decode("gzip", &bomb, bomb.len()).await.unwrap();
+        assert_eq!(pieces.iter().map(Bytes::len).sum::<usize>(), 64 << 20);
+        let largest = pieces.iter().map(Bytes::len).max().unwrap();
+        assert!(largest <= 1 << 18, "a piece of {largest} bytes");
+        assert!(pieces.iter().all(|p| p.iter().all(|b| *b == 0)));
+    }
+
+    #[tokio::test]
+    async fn a_compressed_body_is_decoded_however_it_arrives() {
+        use std::io::Write;
+        let plain: Vec<u8> = (0..40_000u32).flat_map(|i| i.to_le_bytes()).collect();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&plain).unwrap();
+        let gz = gz.finish().unwrap();
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        z.write_all(b"zlib-wrapped").unwrap();
-        assert_eq!(
-            decode_body("deflate", &z.finish().unwrap()).unwrap(),
-            b"zlib-wrapped"
+        z.write_all(&plain).unwrap();
+        let z = z.finish().unwrap();
+        let raw = |level| {
+            let mut raw = flate2::write::DeflateEncoder::new(Vec::new(), level);
+            raw.write_all(&plain).unwrap();
+            raw.finish().unwrap()
+        };
+        let (raw, stored) = (
+            raw(flate2::Compression::default()),
+            raw(flate2::Compression::none()),
         );
-        let mut raw =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        raw.write_all(b"raw deflate").unwrap();
-        assert_eq!(
-            decode_body("deflate", &raw.finish().unwrap()).unwrap(),
-            b"raw deflate"
-        );
+        // `deflate` is accepted zlib-wrapped and raw.
+        for (encoding, body) in [
+            ("gzip", &gz),
+            ("deflate", &z),
+            ("deflate", &raw),
+            ("deflate", &stored),
+        ] {
+            for chunk in [1, 7, 4096, body.len()] {
+                let pieces = decode(encoding, body, chunk).await.unwrap();
+                assert!(pieces.concat() == plain, "{encoding} in chunks of {chunk}");
+            }
+        }
+        // What follows the compressed stream is not passed on.
+        let mut followed = gz.clone();
+        followed.extend_from_slice(b"not gzip");
+        assert!(decode("gzip", &followed, 4096).await.unwrap().concat() == plain);
+        // A body cut short, damaged or not compressed at all ends in an error.
+        assert!(decode("gzip", &gz[..gz.len() - 1], 4096).await.is_err());
+        assert!(decode("gzip", &gz[..gz.len() / 2], 4096).await.is_err());
+        let mut damaged = gz.clone();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        assert!(decode("gzip", &damaged, 4096).await.is_err());
+        assert!(decode("gzip", b"plain text", 4096).await.is_err());
+        assert!(decode("gzip", b"", 4096).await.is_err());
+        assert!(decode("deflate", b"plain text", 4096).await.is_err());
     }
 
     #[test]

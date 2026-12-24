@@ -85,8 +85,15 @@ async fn end_session(mut session: FilesSession) {
     .await
     {
         Ok(Ok(AgentResponse::Ok { .. })) => {}
-        reply => tracing::warn!(
-            ?reply,
+        // Its error or its variant name: `{:?}` would print every byte of a
+        // reply the guest chose.
+        Ok(Ok(reply)) => tracing::warn!(
+            reply = %super::runtime::error_text(&reply)
+                .unwrap_or_else(|| reply.log_summary().to_string()),
+            "could not release the container inspection namespace"
+        ),
+        failed => tracing::warn!(
+            ?failed,
             "could not release the container inspection namespace"
         ),
     }
@@ -490,7 +497,8 @@ pub(crate) async fn get_archive(
                 }
                 Ok(other) => (
                     Err(std::io::Error::other(format!(
-                        "unexpected archive response: {other:?}"
+                        "unexpected archive response: {}",
+                        other.log_summary()
                     ))),
                     true,
                 ),
@@ -781,7 +789,8 @@ async fn upload(socket: &std::path::Path, path: &str, source: &std::path::Path) 
         AgentResponse::Ok { .. } => Ok(()),
         other => Err(ApiError::internal(format!(
             "upload archive: {}",
-            super::runtime::error_text(&other).unwrap_or_else(|| format!("{other:?}"))
+            super::runtime::error_text(&other)
+                .unwrap_or_else(|| format!("unexpected response: {}", other.log_summary()))
         ))),
     };
     writer

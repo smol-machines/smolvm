@@ -33,11 +33,10 @@ const IMAGE_MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
 /// the host. 32 MiB is far above any real OCI manifest (a few KB).
 const MAX_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
 
-/// Maximum bytes buffered in memory for a `pull_blob` response. `pull_blob` is
-/// used only for small blobs (the OCI image config, a few KB); large layers use
-/// [`RegistryClient::pull_blob_stream`], which streams to disk. 64 MiB is a
-/// generous ceiling that still bounds the in-memory buffer.
-const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
+/// Largest blob read into memory by [`RegistryClient::pull_blob`], which every
+/// caller uses for an image's config: a few KiB in practice, and parsed into a
+/// tree many times its size. Layers are streamed to disk instead.
+const MAX_BLOB_BYTES: usize = 8 * 1024 * 1024;
 
 /// How long to wait for a connection to the registry.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -225,12 +224,27 @@ fn is_internal_url(url: &reqwest::Url) -> bool {
 /// error with an endless body cannot grow the host's memory.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
-/// A registry's error response body, at most [`MAX_ERROR_BODY_BYTES`] of it.
-pub(crate) async fn error_body(mut resp: reqwest::Response) -> String {
+/// Longest the whole body of an error response, or of a token service's
+/// answer, is waited for.
+///
+/// [`READ_TIMEOUT`] restarts at every read, so by itself it lets a sender
+/// trickle such a body a byte at a time for weeks. A blob request reads these
+/// while holding the blob's download lock, before any stall guard or retry
+/// limit applies. Both are a few hundred bytes that arrive with the headers.
+const SHORT_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A registry's error response body: at most [`MAX_ERROR_BODY_BYTES`] of it,
+/// and what arrived within [`SHORT_BODY_TIMEOUT`].
+pub(crate) async fn error_body(resp: reqwest::Response) -> String {
+    error_body_within(resp, SHORT_BODY_TIMEOUT).await
+}
+
+async fn error_body_within(mut resp: reqwest::Response, limit: Duration) -> String {
     let mut body = Vec::new();
+    let deadline = tokio::time::Instant::now() + limit;
     while body.len() < MAX_ERROR_BODY_BYTES {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
+        match tokio::time::timeout_at(deadline, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
                 let room = MAX_ERROR_BODY_BYTES - body.len();
                 body.extend_from_slice(&chunk[..chunk.len().min(room)]);
             }
@@ -295,7 +309,19 @@ fn upload_http_client() -> reqwest::Client {
 /// accumulated size would exceed `cap` — so a lying or absent `Content-Length`
 /// can't get past the cap either. This runs BEFORE any digest computation, so
 /// the host never buffers an unbounded body first.
-async fn read_body_capped(mut resp: reqwest::Response, cap: usize, what: &str) -> Result<Vec<u8>> {
+///
+/// The body is held to the stall floor a streamed blob is held to: the read
+/// timeout alone lets one trickle in for as long as the sender likes.
+async fn read_body_capped(resp: reqwest::Response, cap: usize, what: &str) -> Result<Vec<u8>> {
+    read_body_capped_with(resp, cap, what, crate::pull::StallGuard::new()).await
+}
+
+async fn read_body_capped_with(
+    mut resp: reqwest::Response,
+    cap: usize,
+    what: &str,
+    mut stall: crate::pull::StallGuard,
+) -> Result<Vec<u8>> {
     if let Some(len) = resp.content_length() {
         if len > cap as u64 {
             return Err(RegistryError::ResponseTooLarge {
@@ -304,8 +330,10 @@ async fn read_body_capped(mut resp: reqwest::Response, cap: usize, what: &str) -
             });
         }
     }
+    let total = resp.content_length().unwrap_or(0);
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
+        stall.note(chunk.len(), what, total)?;
         if buf.len().saturating_add(chunk.len()) > cap {
             return Err(RegistryError::ResponseTooLarge {
                 what: what.to_string(),
@@ -330,6 +358,32 @@ pub fn validate_digest(digest: &str) -> Result<()> {
     }
     Err(RegistryError::InvalidManifest(format!(
         "invalid digest format: {digest}"
+    )))
+}
+
+/// Validate a manifest reference before it is formatted into a
+/// `/v2/<repo>/manifests/<reference>` URL: an OCI tag
+/// (`[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`) or a digest (`<algorithm>:<encoded>`).
+/// Anything else (`..`, `\`, `/`, `?`, `#`, `%`) would let the URL parser steer
+/// the request to another tag or repository, whatever the caller built the
+/// reference from.
+fn validate_manifest_reference(reference: &str) -> Result<()> {
+    let word = |s: &str, punctuation: &[u8]| {
+        s.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+    };
+    let valid = match reference.split_once(':') {
+        Some((algorithm, encoded)) => word(algorithm, b"+._-") && word(encoded, b"=_-"),
+        None => reference.len() <= 128 && word(reference, b"._-"),
+    };
+    if valid {
+        return Ok(());
+    }
+    Err(RegistryError::InvalidManifest(format!(
+        "invalid manifest reference: {reference:?}"
     )))
 }
 
@@ -1136,6 +1190,16 @@ impl RegistryClient {
         Ok(resp.bytes_stream())
     }
 
+    /// The URL of `reference`'s manifest in `repo`, refusing a reference that
+    /// is neither a tag nor a digest (see [`validate_manifest_reference`]).
+    fn manifest_url(&self, repo: &str, reference: &str) -> Result<String> {
+        validate_manifest_reference(reference)?;
+        Ok(format!(
+            "{}/v2/{}/manifests/{}",
+            self.base_url, repo, reference
+        ))
+    }
+
     /// Upload a manifest for the given reference (tag or digest).
     pub async fn put_manifest(&self, repo: &str, reference: &str, manifest: &[u8]) -> Result<()> {
         // Honor the document's own `mediaType` so this also PUTs an image index
@@ -1148,7 +1212,7 @@ impl RegistryClient {
                     .map(String::from)
             })
             .unwrap_or_else(|| MANIFEST_MEDIA_TYPE.to_string());
-        let url = format!("{}/v2/{}/manifests/{}", self.base_url, repo, reference);
+        let url = self.manifest_url(repo, reference)?;
         let resp = self
             .send_replayable(
                 self.request(reqwest::Method::PUT, &url)
@@ -1168,7 +1232,7 @@ impl RegistryClient {
 
     /// Fetch a manifest by reference (tag or digest).
     pub async fn get_manifest(&self, repo: &str, reference: &str) -> Result<Vec<u8>> {
-        let url = format!("{}/v2/{}/manifests/{}", self.base_url, repo, reference);
+        let url = self.manifest_url(repo, reference)?;
         let resp = self
             .send_replayable(
                 self.request(reqwest::Method::GET, &url)
@@ -1216,7 +1280,7 @@ impl RegistryClient {
     /// Docker Hub not counted against the pull rate limit. The digest is of the
     /// document the tag points to, an image index for a multi-arch image.
     pub async fn head_manifest_digest(&self, repo: &str, reference: &str) -> Result<String> {
-        let url = format!("{}/v2/{}/manifests/{}", self.base_url, repo, reference);
+        let url = self.manifest_url(repo, reference)?;
         let resp = self
             .send_replayable(
                 self.request(reqwest::Method::HEAD, &url)
@@ -1258,7 +1322,7 @@ impl RegistryClient {
     /// not reject) an image index — the caller decides whether to resolve it to a
     /// platform manifest. Used by `pull` for multi-arch fan-out.
     pub async fn get_manifest_raw(&self, repo: &str, reference: &str) -> Result<(Vec<u8>, String)> {
-        let url = format!("{}/v2/{}/manifests/{}", self.base_url, repo, reference);
+        let url = self.manifest_url(repo, reference)?;
         let resp = self
             .send_replayable(
                 self.request(reqwest::Method::GET, &url)
@@ -1350,17 +1414,24 @@ impl RegistryClient {
         reference: &str,
         platform: &OciPlatform,
     ) -> Result<(Vec<u8>, String)> {
+        // The two fields that tell an index from a manifest, and nothing else.
+        // The document is whatever the registry sent, and a `serde_json::Value`
+        // of one made of tiny values is a hundred times its size (gigabytes at
+        // `MAX_MANIFEST_BYTES`); fields not named here are skipped unbuilt.
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct IndexProbe {
+            media_type: Option<String>,
+            manifests: Option<serde::de::IgnoredAny>,
+        }
+
         let (doc_bytes, content_type) = self.get_manifest_raw(repo, reference).await?;
         let reference_digest = format!("sha256:{}", hex::encode(Sha256::digest(&doc_bytes)));
 
         let is_index = content_type.contains(INDEX_MEDIA_TYPE)
-            || serde_json::from_slice::<serde_json::Value>(&doc_bytes)
-                .ok()
-                .map(|v| {
-                    v.get("manifests").is_some()
-                        || v.get("mediaType").and_then(|m| m.as_str()) == Some(INDEX_MEDIA_TYPE)
-                })
-                .unwrap_or(false);
+            || serde_json::from_slice::<IndexProbe>(&doc_bytes).is_ok_and(|doc| {
+                doc.manifests.is_some() || doc.media_type.as_deref() == Some(INDEX_MEDIA_TYPE)
+            });
         if !is_index {
             return Ok((doc_bytes, reference_digest));
         }
@@ -1395,6 +1466,11 @@ impl RegistryClient {
                     }
                 ))
             })?;
+        // The entry comes from the registry and is fetched as a manifest
+        // reference. `get_manifest_raw` verifies content only for a digest
+        // reference, so anything else here (a tag, another algorithm) would be
+        // a name the registry can move under a digest-pinned index.
+        validate_digest(&entry.digest)?;
         tracing::info!(platform = %want, digest = %entry.digest, "selected index entry");
         Ok((
             self.get_manifest_raw(repo, &entry.digest).await?.0,
@@ -1844,13 +1920,26 @@ impl RegistryClient {
             });
         }
 
-        let token_response: TokenResponse = resp.json().await?;
+        // A token is often fetched inside a blob request, under that blob's
+        // download lock, so its body gets a deadline as a whole too.
+        let token_response: TokenResponse = tokio::time::timeout(SHORT_BODY_TIMEOUT, resp.json())
+            .await
+            .map_err(|_| RegistryError::Authentication {
+                message: "token service did not finish its response in time".into(),
+            })??;
         let token = token_response
             .token
             .or(token_response.access_token)
             .ok_or_else(|| RegistryError::Authentication {
                 message: "token service response did not include token".into(),
             })?;
+        // Refused before it is cached or persisted: a cached token is attached
+        // to every later request, and this one would fail each of them.
+        if !token_store::sendable(&token) {
+            return Err(RegistryError::Authentication {
+                message: "token service returned a token that cannot be sent in a header".into(),
+            });
+        }
 
         // Store the raw server-reported expiry. The 30-second safety buffer
         // is applied only in `CachedToken::is_valid()`, not here, so that
@@ -2749,6 +2838,42 @@ mod http_tests {
     }
 
     // -----------------------------------------------------------------------
+    // A token that cannot be a header value is refused, not cached: the
+    // request that drew it fails, and the next one runs a normal exchange
+    // instead of failing unsent on the cached token.
+    // -----------------------------------------------------------------------
+    #[tokio::test]
+    async fn test_unsendable_token_is_not_cached() {
+        let server = MockServer::start().await;
+
+        // Priority: first mounted = first tried (wiremock FIFO).
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(token_body("bad\ntok", 300)))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(token_body("tok", 300)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_head_sequence(&server, 2).await;
+
+        let client =
+            RegistryClient::new(server.uri().to_string()).with_identity_token("jwt".to_string());
+
+        let refused = client.blob_exists("myrepo", DIGEST).await.unwrap_err();
+        assert!(
+            matches!(refused, RegistryError::Authentication { .. }),
+            "{refused}"
+        );
+        assert!(client.preemptive_token().is_none());
+        assert!(!client.blob_exists("myrepo", DIGEST).await.unwrap());
+    }
+
+    // -----------------------------------------------------------------------
     // Test 3: stale cached token → 401 on retry → force-refresh → success.
     // -----------------------------------------------------------------------
     #[tokio::test]
@@ -3347,6 +3472,142 @@ mod http_tests {
         }
     }
 
+    /// An index is told from a manifest by its `manifests` or its `mediaType`
+    /// when the Content-Type does not say, and by those two fields alone:
+    /// whatever else the registry put in the document is skipped, not built.
+    #[tokio::test]
+    async fn an_index_is_recognized_by_its_own_fields() {
+        // Nested deeper than `serde_json` builds a value, so only a parse
+        // that skips the field gets past it.
+        let unread = (0..200).fold(serde_json::json!({"": 0}), |v, _| serde_json::json!([v]));
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2, "config": {}, "layers": [], "x": unread
+        }))
+        .unwrap();
+        let child_digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest)));
+        let entries = serde_json::json!([{
+            "mediaType": MANIFEST_MEDIA_TYPE,
+            "digest": child_digest,
+            "size": manifest.len(),
+            "platform": {"os": "linux", "architecture": "arm64"}
+        }]);
+        let docker_list = "application/vnd.docker.distribution.manifest.list.v2+json";
+        let server = MockServer::start().await;
+        for (reference, body) in [
+            // A Docker manifest list: `manifests`, and a media type of its own.
+            (
+                "list",
+                serde_json::json!({
+                    "schemaVersion": 2, "mediaType": docker_list, "manifests": entries
+                }),
+            ),
+            // An OCI index behind a registry that labels everything JSON.
+            (
+                "index",
+                serde_json::json!({
+                    "schemaVersion": 2, "x": unread, "mediaType": INDEX_MEDIA_TYPE,
+                    "manifests": entries
+                }),
+            ),
+            // An index by its media type alone is still an index.
+            ("bare", serde_json::json!({"mediaType": INDEX_MEDIA_TYPE})),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/app/manifests/{reference}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/json")
+                        .set_body_bytes(serde_json::to_vec(&body).unwrap()),
+                )
+                .mount(&server)
+                .await;
+        }
+        for reference in ["plain", child_digest.as_str()] {
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/app/manifests/{reference}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/json")
+                        .set_body_bytes(manifest.clone()),
+                )
+                .mount(&server)
+                .await;
+        }
+        let client = RegistryClient::new(server.uri());
+        let platform = OciPlatform::parse("linux/arm64");
+        for reference in ["list", "index", "plain"] {
+            let bytes = client
+                .get_manifest_resolved_platform("app", reference, &platform)
+                .await
+                .unwrap();
+            assert_eq!(bytes, manifest, "{reference}");
+        }
+        client
+            .get_manifest_resolved_platform("app", "bare", &platform)
+            .await
+            .expect_err("an index with no manifests is not passed off as a manifest");
+    }
+
+    // An index entry is followed only by content digest: a tag (or a digest of
+    // an algorithm this client does not verify) in its place would let the
+    // registry change the manifest behind a digest-pinned index.
+    #[tokio::test]
+    async fn an_index_entry_that_is_not_a_sha256_digest_is_rejected() {
+        let manifest = br#"{"schemaVersion":2,"config":{},"layers":[]}"#.to_vec();
+        for entry in [
+            "current".to_string(),
+            format!("sha512:{}", "a".repeat(128)),
+            format!("SHA256:{}", hex::encode(Sha256::digest(&manifest))),
+        ] {
+            let index = serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": INDEX_MEDIA_TYPE,
+                "manifests": [{
+                    "mediaType": MANIFEST_MEDIA_TYPE,
+                    "digest": entry,
+                    "size": manifest.len(),
+                    "platform": {"os": "linux", "architecture": "arm64"}
+                }]
+            }))
+            .unwrap();
+            let index_digest = format!("sha256:{}", hex::encode(Sha256::digest(&index)));
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/app/manifests/{index_digest}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", INDEX_MEDIA_TYPE)
+                        .set_body_bytes(index),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            // The registry would serve the entry, but it is never asked.
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/app/manifests/{entry}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", MANIFEST_MEDIA_TYPE)
+                        .set_body_bytes(manifest.clone()),
+                )
+                .expect(0)
+                .mount(&server)
+                .await;
+            let err = RegistryClient::new(server.uri())
+                .get_manifest_resolved_with_reference_digest(
+                    "app",
+                    &index_digest,
+                    &OciPlatform::parse("linux/arm64"),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, RegistryError::InvalidManifest(_)),
+                "index entry {entry:?} must be rejected, got {err:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_manifest_digest_mismatch_rejected() {
         let server = MockServer::start().await;
@@ -3375,6 +3636,71 @@ mod http_tests {
             matches!(err, RegistryError::DigestMismatch { .. }),
             "tampered digest-addressed manifest must be rejected, got {err:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // A manifest reference is a tag or a digest. `pack push` derives a second
+    // tag from the platform string inside the pack, so one that the URL parser
+    // would resolve to another tag or repository must never be requested.
+    // -----------------------------------------------------------------------
+    #[tokio::test]
+    async fn a_manifest_reference_that_could_reshape_the_url_is_refused() {
+        let server = MockServer::start().await;
+        let client = RegistryClient::new(server.uri().to_string());
+
+        for reference in [
+            r"evaluation-linux-amd64\..\prod",
+            r"evaluation-linux-amd64\..\..\..\..\other\repo\manifests\prod",
+            "evaluation-linux-amd64/../prod",
+            "..",
+            ".",
+            "latest?x=1",
+            "latest#",
+            "%2e%2e",
+            "-v1",
+            "",
+            r"sha256:..\..\prod",
+            "sha256:",
+            ":latest",
+        ] {
+            for err in [
+                client
+                    .put_manifest("team/app", reference, b"{}")
+                    .await
+                    .err(),
+                client.get_manifest("team/app", reference).await.err(),
+                client.get_manifest_raw("team/app", reference).await.err(),
+                client
+                    .head_manifest_digest("team/app", reference)
+                    .await
+                    .err(),
+            ] {
+                assert!(
+                    matches!(err, Some(RegistryError::InvalidManifest(_))),
+                    "{reference:?}: {err:?}"
+                );
+            }
+        }
+        assert!(validate_manifest_reference(&"a".repeat(129)).is_err());
+        // Refused before anything is sent.
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let sha512 = format!("sha512:{}", "ab".repeat(64));
+        for reference in [
+            "latest",
+            "evaluation-linux-amd64",
+            "3.12-slim_x",
+            "_internal",
+            digest.as_str(),
+            sha512.as_str(),
+        ] {
+            assert!(
+                validate_manifest_reference(reference).is_ok(),
+                "{reference} refused"
+            );
+        }
+        assert!(validate_manifest_reference(&"a".repeat(128)).is_ok());
     }
 
     // -----------------------------------------------------------------------
@@ -3460,6 +3786,96 @@ mod http_tests {
         let resp2 = reqwest::get(format!("{}/big", server.uri())).await.unwrap();
         let ok = read_body_capped(resp2, 8192, "test").await.unwrap();
         assert_eq!(ok.len(), 4096);
+    }
+
+    /// Answers one request with `head`, then a byte of body every 20 ms: well
+    /// inside any read timeout, and never the 60000 bytes `head` promises.
+    async fn trickling_server(head: &'static str) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let _ = conn.read(&mut [0u8; 1024]).await;
+            conn.write_all(head.as_bytes()).await.unwrap();
+            while conn.write_all(b" ").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        addr
+    }
+
+    /// An error body has one deadline for the whole of it: a sender trickling
+    /// a byte inside every read timeout is cut off, and what arrived is kept.
+    #[tokio::test]
+    async fn a_trickled_error_body_is_cut_off_at_its_deadline() {
+        let addr =
+            trickling_server("HTTP/1.1 403 Forbidden\r\ncontent-length: 60000\r\n\r\n").await;
+
+        let resp = reqwest::get(format!("http://{addr}/denied")).await.unwrap();
+        assert_eq!(resp.status(), 403);
+        let started = Instant::now();
+        let body = error_body_within(resp, Duration::from_millis(300)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "read for {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !body.is_empty() && body.len() < 60000,
+            "kept {} bytes",
+            body.len()
+        );
+    }
+
+    /// A manifest or small blob trickled the same way is a stalled transfer,
+    /// not one read to its end however long the sender takes.
+    #[tokio::test]
+    async fn a_trickled_capped_body_is_stalled() {
+        let addr = trickling_server("HTTP/1.1 200 OK\r\ncontent-length: 60000\r\n\r\n").await;
+
+        let resp = reqwest::get(format!("http://{addr}/manifest"))
+            .await
+            .unwrap();
+        let stall = crate::pull::StallGuard::with(Duration::from_millis(300), 1000);
+        let err = read_body_capped_with(resp, 64 * 1024, "test", stall)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RegistryError::DownloadStalled { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// A token service's answer is read inside a blob request too: one that
+    /// never finishes fails the request at the deadline instead of holding it.
+    #[tokio::test]
+    async fn a_trickled_token_response_fails_at_its_deadline() {
+        let token_service =
+            trickling_server("HTTP/1.1 200 OK\r\ncontent-length: 60000\r\n\r\n").await;
+        let server = MockServer::start().await;
+        let challenge = format!("Bearer realm=\"http://{token_service}/token\",service=\"test\"");
+        Mock::given(method("HEAD"))
+            .and(path(format!("/v2/myrepo/blobs/{DIGEST}")))
+            .respond_with(
+                ResponseTemplate::new(401).insert_header("WWW-Authenticate", challenge.as_str()),
+            )
+            .mount(&server)
+            .await;
+
+        let client = RegistryClient::new(server.uri().to_string());
+        let started = Instant::now();
+        let err = client.blob_exists("myrepo", DIGEST).await.unwrap_err();
+        assert!(
+            matches!(err, RegistryError::Authentication { .. }),
+            "{err:?}"
+        );
+        assert!(
+            started.elapsed() < SHORT_BODY_TIMEOUT + Duration::from_secs(10),
+            "waited {:?}",
+            started.elapsed()
+        );
     }
 
     // -----------------------------------------------------------------------
