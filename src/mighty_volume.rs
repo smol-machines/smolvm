@@ -411,11 +411,12 @@ fn names_in_namespace<'a>(
 /// command, the key the command gives (and no key at all if it gives none:
 /// one made here would open nothing another host wrote, and nothing this
 /// host wrote could be opened anywhere else); without one, 32 random bytes.
-/// Made whole under another name and linked into place, so two first volumes
-/// at once agree on one key and nothing reads half of one.
+/// Made whole under a name of its own and put in place only if there is still
+/// none, so first volumes started together agree on one key and nothing reads
+/// half of one.
 fn namespace_key(dir: &Path, namespace: &str, command: Option<&Path>) -> Result<PathBuf> {
     use std::io::Read;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     let fail = |what: String| Error::config("volume namespace", what);
     let path = dir.join(format!("{namespace}.key"));
     if path.is_file() {
@@ -436,19 +437,16 @@ fn namespace_key(dir: &Path, namespace: &str, command: Option<&Path>) -> Result<
             secret
         }
     };
-    let staged = dir.join(format!(".{namespace}.key.{}", std::process::id()));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&staged)
-        .and_then(|mut file| file.write_all(&secret).and_then(|()| file.sync_all()));
-    let linked = written.and_then(|()| match std::fs::hard_link(&staged, &path) {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        other => other,
+    // Readable by its owner alone from the start: that is how a temporary file is made.
+    let made = tempfile::NamedTempFile::new_in(dir).and_then(|mut staged| {
+        staged.write_all(&secret)?;
+        staged.as_file().sync_all()?;
+        match staged.persist_noclobber(&path) {
+            Err(e) if e.error.kind() != std::io::ErrorKind::AlreadyExists => Err(e.error),
+            _ => Ok(()),
+        }
     });
-    let _ = std::fs::remove_file(&staged);
-    linked.map_err(|e| fail(format!("making {}: {e}", path.display())))?;
+    made.map_err(|e| fail(format!("making {}: {e}", path.display())))?;
     Ok(path)
 }
 
@@ -2767,6 +2765,42 @@ mod tests {
         record_mounts(&dir, &mounted(&volume)).unwrap();
         assert_eq!(recorded(&dir), Some(volume));
         forget(&dir);
+    }
+
+    #[test]
+    fn first_volumes_started_together_agree_on_one_key() {
+        use std::os::unix::fs::PermissionsExt;
+        for round in 0..20 {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("keys");
+            let together = std::sync::Barrier::new(16);
+            let keys: Vec<_> = std::thread::scope(|scope| {
+                let started: Vec<_> = (0..16)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            together.wait();
+                            namespace_key(&dir, "ta", None).map(|path| std::fs::read(path).unwrap())
+                        })
+                    })
+                    .collect();
+                started.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let kept = std::fs::read(dir.join("ta.key")).unwrap();
+            assert_eq!(kept.len(), 32);
+            for key in keys {
+                assert_eq!(key.unwrap(), kept, "round {round}");
+            }
+            let mode = std::fs::metadata(dir.join("ta.key"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(
+                std::fs::read_dir(&dir).unwrap().count(),
+                1,
+                "nothing is left behind"
+            );
+        }
     }
 
     #[test]
