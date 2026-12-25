@@ -1281,7 +1281,9 @@ pub struct CreateMachineRequest {
     /// `/workspace` are then in the volume store, and a machine created with
     /// the same volume on another host has them. Made at the machine's
     /// storage size if there is none of this name. With `from`, only for an
-    /// artifact that names no volumes of its own.
+    /// artifact that names no volumes of its own, or a checkpoint that keeps
+    /// its disk in the volume store: the machine's disk is then a new volume of
+    /// this name with what the checkpoint's holds, and is not deleted with it.
     #[serde(default)]
     pub storage_volume: Option<String>,
     /// Have the machine's first start take its volumes from a host that still

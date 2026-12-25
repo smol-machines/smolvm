@@ -149,6 +149,7 @@ pub fn capture(
     artifact: &Path,
     force_full: bool,
     name_storage_volume: bool,
+    keep_storage_volume_as: Option<String>,
     release_source: impl FnOnce(),
 ) -> Result<IncrementalCapture> {
     let store = node_store();
@@ -177,6 +178,7 @@ pub fn capture(
         &output,
         &store,
         name_storage_volume,
+        keep_storage_volume_as,
         release_source,
     )?;
     let store_elapsed = started.elapsed();

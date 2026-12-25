@@ -1281,6 +1281,13 @@ pub struct CaptureOptions {
     /// volume instead of carrying what it holds. Smaller and quicker, but the
     /// checkpoint then restores only while that volume exists.
     pub name_storage_volume: bool,
+    /// For a machine whose storage disk is a volume: keep the disk in the
+    /// volume store under this name, a volume of the caller's in the
+    /// machine's namespace, instead of carrying what it holds. The checkpoint
+    /// restores for as long as the caller keeps that volume, whatever becomes
+    /// of the machine. The volume is the caller's to delete, also where the
+    /// capture then fails.
+    pub keep_storage_volume_as: Option<String>,
 }
 
 /// Timings and size returned by a completed portable checkpoint capture.
@@ -1294,6 +1301,9 @@ pub struct CaptureResult {
     pub source_pause: std::time::Duration,
     /// Complete capture and compression time.
     pub elapsed: std::time::Duration,
+    /// Whether the machine's disk was kept as the volume
+    /// [`CaptureOptions::keep_storage_volume_as`] names.
+    pub storage_volume_kept: bool,
 }
 
 /// Restore a portable live checkpoint into a new stopped machine record.
@@ -1529,7 +1539,12 @@ pub fn restore_from_path_with(
         // A clone of each volume the checkpoint was taken with, for this
         // machine alone, at the snapshot the checkpoint is of.
         #[cfg(unix)]
-        crate::mighty_volume::clone_for_restore(&vm_data, name, &checkpoint.volumes)?;
+        crate::mighty_volume::clone_for_restore(
+            &vm_data,
+            name,
+            &checkpoint.volumes,
+            Default::default(),
+        )?;
         log_phase(name, "restore_install", &mut phase);
         discard_transport_pack(&vm_data)?;
         if let Some((sidecar, reference)) = attach_cached_checkpoint_pack(name, checkpoint)? {
@@ -2659,6 +2674,7 @@ pub(crate) fn capture_to_store(
     output: &Path,
     store: &Path,
     name_storage_volume: bool,
+    keep_storage_volume_as: Option<String>,
     release_source: impl FnOnce(),
 ) -> Result<(CaptureResult, UnpublishedCheckpoint)> {
     let mut unpublished = None;
@@ -2668,6 +2684,7 @@ pub(crate) fn capture_to_store(
         &CaptureOptions {
             store_dir: Some(store.to_path_buf()),
             name_storage_volume,
+            keep_storage_volume_as,
             ..Default::default()
         },
         0,
@@ -3176,10 +3193,11 @@ fn capture_with_completion(
     let mut linked_heads = std::collections::HashMap::new();
     // A storage disk on a volume is not among the machine's files: what it
     // holds is copied from the volume once the source runs again. A pause
-    // keeps the volume, and one asked to only names it.
+    // keeps the volume, and one asked to names it, or a clone of it.
     #[cfg(unix)]
     let carries_storage_volume = !stop_after_capture
         && !options.name_storage_volume
+        && options.keep_storage_volume_as.is_none()
         && crate::mighty_volume::storage_disk_on_volume(&crate::agent::vm_data_dir(name));
     #[cfg(not(unix))]
     let carries_storage_volume = false;
@@ -3219,6 +3237,17 @@ fn capture_with_completion(
     } else {
         None
     };
+    #[cfg(unix)]
+    let storage_volume_kept = match options.keep_storage_volume_as.as_deref() {
+        Some(kept) if !stop_after_capture => crate::mighty_volume::keep_storage_disk(
+            &crate::agent::vm_data_dir(name),
+            &mut checkpoint_volumes,
+            kept,
+        )?,
+        _ => false,
+    };
+    #[cfg(not(unix))]
+    let storage_volume_kept = false;
     log_phase(
         name,
         if stop_after_capture {
@@ -3716,6 +3745,7 @@ fn capture_with_completion(
             set_checkpoint_head(name, &checkpoint_id);
         }
         return Ok(CaptureResult {
+            storage_volume_kept,
             size_bytes: stats.new_bytes,
             reused_bytes: stats.reused_bytes,
             source_pause: if stop_after_capture {
@@ -3872,6 +3902,7 @@ fn capture_with_completion(
             .as_ref(),
     );
     Ok(CaptureResult {
+        storage_volume_kept,
         reused_bytes: 0,
         size_bytes: info.total_size,
         source_pause: if stop_after_capture {
