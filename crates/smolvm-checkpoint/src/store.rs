@@ -648,6 +648,20 @@ impl Writer {
         manifest: PackManifest,
         files: Vec<StoredFile>,
     ) -> io::Result<WriteStats> {
+        let stats = self.write_index(directory, manifest, files)?;
+        self.sync(directory)?;
+        Ok(stats)
+    }
+
+    /// The first half of [`finish`](Self::finish): the checkpoint in
+    /// `directory` is whole for readers on this host, but a crash may still
+    /// tear it. [`sync`](Self::sync) it before publishing it.
+    pub fn write_index(
+        &mut self,
+        directory: &Path,
+        manifest: PackManifest,
+        files: Vec<StoredFile>,
+    ) -> io::Result<WriteStats> {
         let index = Index {
             version: VERSION,
             chunk_size: CHUNK_SIZE,
@@ -655,22 +669,27 @@ impl Writer {
             files,
         };
         validate_index(&index)?;
-        // Every chunk is stored by now. Publishing makes each new object
-        // durable in parallel from the same budget, which this capture's idle
-        // workers would otherwise hold, leaving tens of thousands of fsyncs
-        // to run one at a time.
+        // Every chunk is stored by now, so the workers are done.
         self.pool.shutdown();
-        self.publish_pending()?;
         let mut file = File::options()
             .write(true)
             .create_new(true)
             .open(directory.join(INDEX))?;
         file.write_all(&serde_json::to_vec(&index)?)?;
-        file.sync_all()?;
+        Ok(std::mem::take(&mut self.stats))
+    }
+
+    /// Make the checkpoint [`write_index`](Self::write_index) completed in
+    /// `directory` durable, and its new objects available to later captures.
+    pub fn sync(&mut self, directory: &Path) -> io::Result<()> {
+        // Each new object is made durable in parallel from the same budget,
+        // which this capture's idle workers would otherwise hold, leaving tens
+        // of thousands of fsyncs to run one at a time.
+        self.publish_pending()?;
+        File::open(directory.join(INDEX))?.sync_all()?;
         File::open(&self.objects)?.sync_all()?;
         File::open(&self.cache)?.sync_all()?;
-        File::open(directory)?.sync_all()?;
-        Ok(std::mem::take(&mut self.stats))
+        File::open(directory)?.sync_all()
     }
 }
 
@@ -1364,15 +1383,17 @@ impl Pool {
 }
 
 // Capture and restore share this budget. A permit is held for a whole capture,
-// a minute or more, so handing out only what is left starved every operation
-// that started during one: it got no workers and hashed and compressed tens of
-// GiB on its caller thread, 14 s of work taking over 3 minutes. Each operation
-// may take what is free, and one that finds too little still gets a fair share
-// on top, up to twice the limit. Only past that does it run on its caller.
+// a minute or more, so an operation gets what is free when it starts, and a
+// fair share on top when that is too little. The share has no ceiling: an
+// operation left without workers hashes and compresses tens of GiB on its
+// caller thread, over a minute of work that takes seconds with a few.
 struct WorkerBudget {
     limit: usize,
     used: AtomicUsize,
 }
+
+/// The most workers an operation is given while none are free.
+const FAIR_SHARE: usize = 8;
 
 impl WorkerBudget {
     fn acquire(self: &Arc<Self>, requested: usize) -> WorkerPermit {
@@ -1389,14 +1410,11 @@ impl WorkerBudget {
     }
 
     /// Workers granted to a request for `requested` while `used` are taken:
-    /// everything free, but no less than a quarter of the limit while the
-    /// total stays within twice the limit.
+    /// everything free, but no less than a quarter of the limit, up to
+    /// [`FAIR_SHARE`].
     fn grant(&self, requested: usize, used: usize) -> usize {
         let free = self.limit.saturating_sub(used);
-        let share = (self.limit / 4)
-            .max(1)
-            .min((self.limit * 2).saturating_sub(used));
-        requested.min(free.max(share))
+        requested.min(free.max((self.limit / 4).clamp(1, FAIR_SHARE)))
     }
 }
 
@@ -1415,7 +1433,7 @@ fn process_worker_budget() -> Arc<WorkerBudget> {
     static BUDGET: OnceLock<Arc<WorkerBudget>> = OnceLock::new();
     Arc::clone(BUDGET.get_or_init(|| {
         Arc::new(WorkerBudget {
-            limit: worker_threads(),
+            limit: host_threads(),
             used: AtomicUsize::new(0),
         })
     }))
@@ -1426,9 +1444,10 @@ fn worker_result<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         .unwrap_or_else(|_| Err(io::Error::other("checkpoint worker panicked")))
 }
 
-/// Worker threads for chunk work: one per core unless `SMOLVM_CHECKPOINT_THREADS`
-/// says otherwise (`1` reproduces the serial behaviour).
-fn worker_threads() -> usize {
+/// Threads all operations together may use while each gets what it asks for:
+/// one per core, or what `SMOLVM_CHECKPOINT_THREADS` says (`1` reproduces the
+/// serial behaviour).
+fn host_threads() -> usize {
     std::env::var("SMOLVM_CHECKPOINT_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -1438,7 +1457,11 @@ fn worker_threads() -> usize {
                 .map(|count| count.get())
                 .unwrap_or(4)
         })
-        .min(32)
+}
+
+/// Worker threads one operation asks for.
+fn worker_threads() -> usize {
+    host_threads().min(32)
 }
 
 /// Run `work` over `jobs` on up to `threads` scoped threads. The first error
@@ -1454,15 +1477,12 @@ fn for_each_parallel<J: Send>(
 
 fn for_each_with_budget<J: Send>(
     requested: usize,
-    mut jobs: impl Iterator<Item = J>,
+    jobs: impl Iterator<Item = J>,
     work: impl Fn(J) -> io::Result<()> + Sync,
     budget: Arc<WorkerBudget>,
 ) -> io::Result<()> {
     let permit = budget.acquire(requested);
     let threads = permit.count;
-    if threads == 0 {
-        return jobs.try_for_each(|job| worker_result(|| work(job)));
-    }
     let failure: Mutex<Option<io::Error>> = Mutex::new(None);
     let failed = || failure.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let (sender, receiver) = mpsc::sync_channel::<J>(threads * 2);
@@ -4608,30 +4628,14 @@ mod tests {
         })
     }
 
-    /// Take every worker the budget will still grant.
-    fn exhaust(budget: &Arc<WorkerBudget>) -> Vec<WorkerPermit> {
-        let mut held = Vec::new();
-        loop {
-            let permit = budget.acquire(usize::MAX);
-            if permit.count == 0 {
-                return held;
-            }
-            held.push(permit);
-        }
-    }
-
     #[test]
-    fn checkpoint_worker_reservations_share_a_process_bound() {
+    fn checkpoint_worker_reservations_share_a_process_budget() {
         let budget = test_budget(3);
         let first = budget.acquire(2);
         let second = budget.acquire(2);
         assert_eq!((first.count, second.count), (2, 1));
         let third = budget.acquire(32);
         assert_eq!(third.count, 1);
-        let rest = exhaust(&budget);
-        assert_eq!(budget.used.load(Ordering::Acquire), 6);
-        assert_eq!(budget.acquire(32).count, 0);
-        drop(rest);
         drop(third);
         drop(first);
         assert_eq!(budget.used.load(Ordering::Acquire), 1);
@@ -4645,8 +4649,9 @@ mod tests {
                     start.wait();
                     for _ in 0..1000 {
                         let permit = budget.acquire(2);
-                        assert!(permit.count <= 2);
-                        assert!(budget.used.load(Ordering::Acquire) <= 6);
+                        assert!((1..=2).contains(&permit.count));
+                        // What was free, then one worker for each of the rest.
+                        assert!(budget.used.load(Ordering::Acquire) <= 3 + 16);
                         thread::yield_now();
                     }
                 });
@@ -4655,23 +4660,22 @@ mod tests {
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
 
+    /// Two dozen captures at once: the ones that found no worker free stored
+    /// their whole machine on one thread.
     #[test]
-    fn an_operation_started_during_a_capture_still_gets_workers() {
-        let budget = test_budget(32);
-        let capture = budget.acquire(32);
-        assert_eq!(capture.count, 32);
-        let later: Vec<_> = (0..4).map(|_| budget.acquire(32)).collect();
-        assert_eq!(
-            later.iter().map(|p| p.count).collect::<Vec<_>>(),
-            [8, 8, 8, 8]
-        );
-        assert_eq!(budget.acquire(32).count, 0);
-        assert_eq!(budget.used.load(Ordering::Acquire), 64);
+    fn every_operation_gets_workers_however_many_run_already() {
+        let budget = test_budget(64);
+        let permits: Vec<_> = (0..24).map(|_| budget.acquire(32)).collect();
+        assert_eq!((permits[0].count, permits[1].count), (32, 32));
+        assert!(permits[2..].iter().all(|permit| permit.count == FAIR_SHARE));
         // A request for fewer than the share takes only what it asked for.
-        drop(capture);
-        drop(later);
-        let small = budget.acquire(2);
-        assert_eq!(small.count, 2);
+        assert_eq!(budget.acquire(2).count, 2);
+        drop(permits);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        // A small host's share stays small.
+        let small = test_budget(8);
+        let _all = small.acquire(32);
+        assert_eq!(small.acquire(32).count, 2);
     }
 
     #[test]
@@ -4699,16 +4703,16 @@ mod tests {
     }
 
     #[test]
-    fn restore_uses_caller_when_capture_holds_worker_budget() {
+    fn restore_gets_workers_when_capture_holds_worker_budget() {
         let budget = test_budget(2);
-        let held = exhaust(&budget);
+        let held = budget.acquire(2);
         let caller = thread::current().id();
         let count = AtomicUsize::new(0);
         for_each_with_budget(
             2,
             0..16,
             |_| {
-                assert_eq!(thread::current().id(), caller);
+                assert_ne!(thread::current().id(), caller);
                 count.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             },
@@ -4716,7 +4720,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(count.load(Ordering::Relaxed), 16);
-        assert_eq!(budget.used.load(Ordering::Acquire), 4);
+        assert_eq!(budget.used.load(Ordering::Acquire), 2);
         drop(held);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
@@ -4743,15 +4747,15 @@ mod tests {
     }
 
     #[test]
-    fn capture_pool_falls_back_without_losing_checks_or_results() {
+    fn a_shut_down_pool_stores_inline_without_losing_checks_or_results() {
         let root = tempfile::tempdir().unwrap();
         let cache = root.path().join("cache");
         let objects = root.path().join("objects");
         fs::create_dir(&cache).unwrap();
         fs::create_dir(&objects).unwrap();
         let budget = test_budget(2);
-        let held = exhaust(&budget);
-        let pool = Pool::start_with_budget(&cache, &objects, Arc::clone(&budget)).unwrap();
+        let mut pool = Pool::start_with_budget(&cache, &objects, Arc::clone(&budget)).unwrap();
+        pool.shutdown();
         assert!(pool.workers.is_empty());
         assert_eq!(pool.window, 1);
         let bytes = vec![31; CHUNK_SIZE];
@@ -4773,7 +4777,6 @@ mod tests {
             .result
             .is_err());
         drop(pool);
-        drop(held);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
 
@@ -4815,6 +4818,50 @@ mod tests {
                 &mut bytes.as_slice(),
             )
             .unwrap_err();
+    }
+
+    /// A capture answers before its objects are durable. Until they are, no
+    /// other capture may reuse one: a crash could leave it torn under its hash.
+    #[test]
+    fn an_unsynced_checkpoint_is_readable_and_shares_no_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let staged = root.path().join("staged");
+        fs::create_dir(&staged).unwrap();
+        let mut writer = Writer::new_with_options(
+            &cache,
+            &staged,
+            WriteOptions {
+                trust_existing_objects: true,
+                defer_object_sync: true,
+            },
+        )
+        .unwrap();
+        let bytes = vec![31; CHUNK_SIZE];
+        let hash = digest(&bytes);
+        let file = writer
+            .ingest(
+                "memory.bin",
+                bytes.len() as u64,
+                0o600,
+                &mut bytes.as_slice(),
+            )
+            .unwrap();
+        writer.write_index(&staged, manifest(), vec![file]).unwrap();
+        assert!(missing_objects(&staged).unwrap().is_empty());
+        verify_object_matches(&staged.join("objects").join(&hash), &bytes).unwrap();
+        let shared = cache.join("objects").join(&hash);
+        assert!(!shared.exists(), "reusable before it is durable");
+        writer.sync(&staged).unwrap();
+        verify_object_matches(&shared, &bytes).unwrap();
+        let left = fs::read_dir(cache.join("objects"))
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(OBJECT_STAGING_PREFIX)
+            })
+            .count();
+        assert_eq!(left, 0, "staged object names are gone");
     }
 
     #[test]

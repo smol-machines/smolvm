@@ -154,8 +154,7 @@ pub fn capture(
     let store = node_store();
     let published = published_dir(&store);
     create_node_store(&store).map_err(io("create checkpoint store"))?;
-    // The checkpoint this capture deltas against stays while it is read. The
-    // caller holds the machine's lifecycle lock, so the head cannot move.
+    // The checkpoint this capture deltas against stays while it is read.
     let head = crate::db::SmolvmDb::open()
         .and_then(|db| db.get_vm(name))
         .ok()
@@ -173,7 +172,7 @@ pub fn capture(
         .unwrap_or_default();
     let output = published.join(format!("{name}-{nanos}.checkpoint"));
     let started = std::time::Instant::now();
-    let result = crate::portable_checkpoint::capture_to_store(
+    let (result, unpublished) = crate::portable_checkpoint::capture_to_store(
         name,
         &output,
         &store,
@@ -181,12 +180,21 @@ pub fn capture(
         release_source,
     )?;
     let store_elapsed = started.elapsed();
-    let manifest = store::read_manifest(&output).map_err(io("read stored checkpoint"))?;
+    let manifest =
+        store::read_manifest(unpublished.directory()).map_err(io("read stored checkpoint"))?;
     let lineage = manifest
         .checkpoint
         .as_ref()
         .and_then(|checkpoint| checkpoint.lineage.clone())
         .ok_or_else(|| Error::agent("incremental checkpoint", "capture recorded no lineage"))?;
+    // An earlier capture of the machine may have been published, and become the
+    // one this capture continues from, after the head was read above.
+    let _parent_pin = match lineage.parent.as_deref() {
+        Some(parent) if Some(parent) != head.as_deref() => {
+            crate::checkpoint_retention::pin(&store, parent).map_err(io("pin checkpoint base"))?
+        }
+        _ => None,
+    };
     let base = match lineage.parent.as_deref() {
         Some(parent) if !force_full => held_checkpoint(&store, parent)?,
         _ => None,
@@ -194,8 +202,11 @@ pub fn capture(
     let started = std::time::Instant::now();
     // Published unsynced: the caller syncs it off the request with
     // `checkpoint_durability::begin` before anything relies on it across a crash.
-    let export =
-        store::export_chunked_deferred_sync(&output, base.as_deref(), artifact, |manifest| {
+    let export = store::export_chunked_deferred_sync(
+        unpublished.directory(),
+        base.as_deref(),
+        artifact,
+        |manifest| {
             if let Some(checkpoint) = manifest.checkpoint.as_mut() {
                 checkpoint.version = if checkpoint.base.is_some() {
                     crate::portable_checkpoint::DELTA_FORMAT_VERSION
@@ -203,8 +214,9 @@ pub fn capture(
                     crate::portable_checkpoint::HISTORY_FORMAT_VERSION
                 };
             }
-        })
-        .map_err(io("export checkpoint"))?;
+        },
+    )
+    .map_err(io("export checkpoint"))?;
     let export_elapsed = started.elapsed();
     tracing::info!(
         machine = name,
@@ -218,7 +230,7 @@ pub fn capture(
         export_ms = export_elapsed.as_millis() as u64,
         "incremental checkpoint exported"
     );
-    crate::checkpoint_retention::request();
+    publish_in_background(&store, &lineage.id, unpublished)?;
     Ok(IncrementalCapture {
         result,
         base: base.and(lineage.parent),
@@ -227,6 +239,42 @@ pub fn capture(
         store_elapsed,
         export_elapsed,
     })
+}
+
+/// Publish a capture whose artifact is already written, off the request: only
+/// later captures and restores on this node need the store's copy, and making
+/// tens of thousands of objects durable took most of a capture on a busy disk.
+/// Until it is published the machine's next capture is taken against the
+/// checkpoint before this one.
+fn publish_in_background(
+    store: &Path,
+    id: &str,
+    unpublished: crate::portable_checkpoint::UnpublishedCheckpoint,
+) -> Result<()> {
+    // A request to forget the checkpoint meanwhile is remembered, not lost.
+    let pin = crate::checkpoint_retention::pin(store, id).map_err(io("pin checkpoint"))?;
+    let id = id.to_owned();
+    std::thread::Builder::new()
+        .name("checkpoint-publish".into())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            match unpublished.publish_as_head() {
+                Ok(()) => tracing::info!(
+                    %id,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "checkpoint published to the node store"
+                ),
+                Err(error) => tracing::warn!(
+                    %id,
+                    %error,
+                    "checkpoint not kept in the node store; its artifact is whole"
+                ),
+            }
+            drop(pin);
+            crate::checkpoint_retention::request();
+        })
+        .map_err(io("start checkpoint publication"))?;
+    Ok(())
 }
 
 /// The stored directory of checkpoint `id` on this node, if it is complete.
