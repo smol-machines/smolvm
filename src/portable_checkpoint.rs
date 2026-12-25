@@ -2605,8 +2605,9 @@ impl UnpublishedCheckpoint {
         self.directory.path()
     }
 
-    /// Make the checkpoint durable, then publish it and record its lineage.
-    fn publish(mut self) -> Result<()> {
+    /// Make the checkpoint durable, then publish it and record its lineage;
+    /// with `keep_imported`, not over an identical one already held.
+    fn publish(mut self, keep_imported: bool) -> Result<()> {
         self.writer
             .sync(self.directory.path())
             .map_err(|e| Error::agent("finish checkpoint index", e.to_string()))?;
@@ -2619,18 +2620,32 @@ impl UnpublishedCheckpoint {
                 .unwrap_or_else(|_| self.output.clone())
                 .to_string_lossy()
                 .into_owned();
-            if let Err(error) = crate::checkpoint_store::record_lineage(store, &self.record) {
-                tracing::warn!(%error, "checkpoint lineage not recorded in store");
+            let recorded = if keep_imported {
+                crate::checkpoint_delta::record_unless_held(store, &self.record)
+            } else {
+                crate::checkpoint_store::record_lineage(store, &self.record).map(|()| true)
+            };
+            match recorded {
+                Ok(true) => {}
+                // The store names the copy it held, and nothing names this one.
+                Ok(false) => {
+                    let _ = crate::util::remove_dir_all_flat(&self.output);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "checkpoint lineage not recorded in store");
+                }
             }
         }
         Ok(())
     }
 
     /// Make the checkpoint durable and publish it, after which the machine's
-    /// next capture is a delta of it.
+    /// next capture is a delta of it. A restore here may have imported the
+    /// checkpoint's artifact meanwhile: that copy is then the one kept, since
+    /// the restored machines and their extracted tree are tied to it.
     pub(crate) fn publish_as_head(self) -> Result<()> {
         let (name, id) = (self.record.machine.clone(), self.record.id.clone());
-        self.publish()?;
+        self.publish(true)?;
         set_checkpoint_head(&name, &id);
         Ok(())
     }
@@ -3683,7 +3698,7 @@ fn capture_with_completion(
                 false
             }
             None => {
-                unpublished.publish()?;
+                unpublished.publish(false)?;
                 log_phase(name, "capture_store_publish", &mut phase);
                 true
             }
