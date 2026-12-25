@@ -7924,8 +7924,12 @@ pub struct CpuBackend {
 
 impl Default for CpuBackend {
     fn default() -> Self {
+        // Each backend allocates in 4 GiB of its own, clear of small handle ids:
+        // a driver never has one address in use by two connections at once, and
+        // `DEVICE_RANGES` relies on that across the whole process.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 32);
         CpuBackend {
-            next_dptr: 0x1_0000_0000, // distinct from small handle ids
+            next_dptr: NEXT.fetch_add(1 << 32, std::sync::atomic::Ordering::Relaxed),
             mem: HashMap::new(),
             fn_names: HashMap::new(),
             next_handle: 1,
@@ -11121,11 +11125,12 @@ mod tests {
         }
         let stream = PanicsWhenDrained(std::io::Cursor::new(requests));
         let mut b = CpuBackend::default();
+        let start = b.next_dptr;
         let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             serve_with_options(stream, &mut b, ServeOptions::default())
         }));
         assert!(served.is_err(), "the panic still reaches the caller");
-        assert_eq!(b.next_dptr, 0x1_0000_0000 + 2 * 4096, "both were served");
+        assert_eq!(b.next_dptr, start + 2 * 4096, "both were served");
         assert!(b.mem.is_empty(), "and freed before the panic went on");
     }
 
