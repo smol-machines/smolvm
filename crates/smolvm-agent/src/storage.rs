@@ -4030,6 +4030,9 @@ where
 
     std::fs::write(&config_path, &config)?;
     save_image_manifest(root, cache_image, &manifest)?;
+    // The image counts as cached from here on, so what says so must outlive a
+    // machine that is killed right after the pull.
+    sync_layer_writeback(root)?;
 
     // Directory traversal is expensive for multi-gigabyte images and image
     // metadata is consulted on every persistent exec. Compute the physical
@@ -4140,10 +4143,21 @@ fn query_image_in(root: &Path, image: &str) -> Result<Option<ImageInfo>> {
         return Ok(None);
     }
 
-    // Read and parse manifest
-    let manifest = std::fs::read_to_string(&manifest_path)?;
-    let manifest_json: serde_json::Value =
-        serde_json::from_str(&manifest).map_err(|e| StorageError::parse_error("manifest", e))?;
+    // A machine killed while its files were being written back can leave them
+    // empty. Such an image is not cached: pull it again.
+    let forget = |what: &str, error: std::io::Error| {
+        use std::io::ErrorKind::{InvalidData, NotFound, UnexpectedEof};
+        if !matches!(error.kind(), InvalidData | NotFound | UnexpectedEof) {
+            return Err(StorageError::from(error));
+        }
+        warn!(image = %image, %error, "cached image has an unreadable {what}, cleaning up and will re-pull");
+        forget_cached_image(root, image, &manifest_path);
+        Ok(None)
+    };
+    let manifest_json = match read_json(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(error) => return forget("manifest", error),
+    };
 
     let config_digest =
         manifest_json["config"]["digest"]
@@ -4168,9 +4182,10 @@ fn query_image_in(root: &Path, image: &str) -> Result<Option<ImageInfo>> {
         .strip_prefix("sha256:")
         .unwrap_or(config_digest);
     let config_path = root.join(CONFIGS_DIR).join(format!("{}.json", config_id));
-    let config = std::fs::read_to_string(&config_path)?;
-    let config_json: serde_json::Value =
-        serde_json::from_str(&config).map_err(|e| StorageError::parse_error("config", e))?;
+    let config_json = match read_json(&config_path) {
+        Ok(config) => config,
+        Err(error) => return forget("config", error),
+    };
 
     let architecture = config_json["architecture"]
         .as_str()
@@ -4190,9 +4205,7 @@ fn query_image_in(root: &Path, image: &str) -> Result<Option<ImageInfo>> {
         if !is_layer_cached(&layer_dir) {
             // Clean up corrupt manifest to avoid repeated failures
             warn!(layer = %layer_id, image = %image, "cached image has a missing or unverified layer, cleaning up and will re-pull");
-            let _ = std::fs::remove_file(&manifest_path);
-            let _ = std::fs::remove_file(image_size_cache_path(root, image));
-            let _ = std::fs::remove_file(image_ref_path(root, image));
+            forget_cached_image(root, image, &manifest_path);
             return Ok(None);
         }
     }
@@ -4234,6 +4247,17 @@ fn query_image_in(root: &Path, image: &str) -> Result<Option<ImageInfo>> {
         workdir,
         user,
     }))
+}
+
+/// Drop the record that `image` is cached, so that it is pulled again.
+fn forget_cached_image(root: &Path, image: &str, manifest_path: &Path) {
+    let _ = std::fs::remove_file(manifest_path);
+    let _ = std::fs::remove_file(image_size_cache_path(root, image));
+    let _ = std::fs::remove_file(image_ref_path(root, image));
+}
+
+fn read_json(path: &Path) -> std::io::Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
 /// List all cached images.
@@ -9167,6 +9191,46 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(listed, expected);
+    }
+
+    #[test]
+    fn an_image_whose_files_a_crash_left_empty_is_pulled_again() {
+        let image = "docker.io/library/alpine:latest";
+        let (config, layer) = ("c".repeat(64), "d".repeat(64));
+        for (emptied, removed) in [("manifest", false), ("config", false), ("config", true)] {
+            let store = tempfile::tempdir().unwrap();
+            let root = store.path();
+            for dir in [MANIFESTS_DIR, CONFIGS_DIR, LAYERS_DIR] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            let config_path = root.join(CONFIGS_DIR).join(format!("{config}.json"));
+            std::fs::write(&config_path, r#"{"os":"linux","config":{}}"#).unwrap();
+            let layer_dir = root.join(LAYERS_DIR).join(&layer);
+            std::fs::create_dir(&layer_dir).unwrap();
+            std::fs::write(layer_ok_marker(&layer_dir), "").unwrap();
+            let manifest = format!(
+                r#"{{"config":{{"digest":"sha256:{config}"}},"layers":[{{"digest":"sha256:{layer}"}}]}}"#
+            );
+            save_image_manifest(root, image, &manifest).unwrap();
+            assert!(query_image_in(root, image).unwrap().is_some());
+
+            let manifest_path = root
+                .join(MANIFESTS_DIR)
+                .join(sanitize_image_name(image) + ".json");
+            let damaged = if emptied == "manifest" {
+                &manifest_path
+            } else {
+                &config_path
+            };
+            if removed {
+                std::fs::remove_file(damaged).unwrap();
+            } else {
+                std::fs::write(damaged, "").unwrap();
+            }
+            assert!(query_image_in(root, image).unwrap().is_none(), "{emptied}");
+            assert!(!manifest_path.exists());
+            assert!(is_layer_cached(&layer_dir), "its layers are still good");
+        }
     }
 
     #[test]
