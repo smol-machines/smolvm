@@ -5786,10 +5786,12 @@ fn stop_machine_when_exited(alive: impl Fn() -> Option<u32> + Send + 'static) {
                 warn!(error = %e, "stop_on_exit: flushing storage before power-off failed");
             }
             // SAFETY: sync(2) and reboot(2) take no pointers; the agent is PID 1,
-            // so RB_POWER_OFF ends the VM once the flush above has completed.
+            // so this ends the VM once the flush above has completed. The VMM
+            // exits when the guest reboots. RB_POWER_OFF would only halt an
+            // x86_64 guest, which has no ACPI to power it off.
             unsafe {
                 libc::sync();
-                libc::reboot(libc::RB_POWER_OFF);
+                libc::reboot(libc::RB_AUTOBOOT);
             }
         });
     if let Err(e) = spawned {
