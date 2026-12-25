@@ -563,8 +563,7 @@ fn key_from_command(command: &Path, namespace: &str) -> Result<[u8; 32]> {
 /// once and the collector removes what nothing else needs; a volume that is
 /// attached on this host is refused, and one that does not exist is no error.
 pub fn delete_named(namespace: Option<&str>, name: &str) -> Result<()> {
-    let require = crate::settings::SmolSettings::load()
-        .unwrap_or_default()
+    let require = crate::settings::SmolSettings::load()?
         .volumes
         .require_namespace;
     let stored = stored_name(require, namespace, name)?;
@@ -587,7 +586,7 @@ pub fn delete_named(namespace: Option<&str>, name: &str) -> Result<()> {
             (machine, dir)
         })
         .collect();
-    if let Some(machine) = paused_holder(&stored, &paused) {
+    if let Some(machine) = paused_holder(&stored, &paused)? {
         return Err(Error::agent(
             "storage volume",
             format!(
@@ -602,16 +601,19 @@ pub fn delete_named(namespace: Option<&str>, name: &str) -> Result<()> {
 
 /// The first of these paused machines (each with its data directory) that
 /// mounts the volume stored as `stored`.
-fn paused_holder(stored: &str, paused: &[(String, PathBuf)]) -> Option<String> {
-    paused
-        .iter()
-        .find(|(_, dir)| {
-            recorded_mounts(dir)
-                .unwrap_or_default()
-                .iter()
-                .any(|mount| mount.volume.name == stored)
-        })
-        .map(|(machine, _)| machine.clone())
+fn paused_holder(stored: &str, paused: &[(String, PathBuf)]) -> Result<Option<String>> {
+    for (machine, dir) in paused {
+        let mounts = recorded_mounts(dir).map_err(|error| {
+            Error::agent(
+                "storage volume",
+                format!("cannot verify volumes of paused machine '{machine}': {error}"),
+            )
+        })?;
+        if mounts.iter().any(|mount| mount.volume.name == stored) {
+            return Ok(Some(machine.clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// The key file a stored volume name's namespace has on this host, if the
@@ -3561,10 +3563,26 @@ mod tests {
             ("other".to_string(), other_dir),
             ("p1".to_string(), paused_dir),
         ];
-        assert_eq!(paused_holder("ta.data", &paused), Some("p1".to_string()));
+        assert_eq!(
+            paused_holder("ta.data", &paused).unwrap(),
+            Some("p1".to_string())
+        );
         // Another volume, or the same name in another namespace, is nobody's.
-        assert_eq!(paused_holder("tb.data", &paused), None);
-        assert_eq!(paused_holder("ta.data", &[]), None, "no machine is paused");
+        assert_eq!(paused_holder("tb.data", &paused).unwrap(), None);
+        assert_eq!(
+            paused_holder("ta.data", &[]).unwrap(),
+            None,
+            "no machine is paused"
+        );
+        let file = records_dir(&paused[1].1).join(MOUNTS_FILE);
+        std::fs::write(&file, "truncated").unwrap();
+        assert!(paused_holder("ta.data", &paused)
+            .unwrap_err()
+            .to_string()
+            .contains("p1"));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(paused_holder("ta.data", &paused).is_err());
     }
 
     #[test]
