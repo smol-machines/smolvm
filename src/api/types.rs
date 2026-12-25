@@ -1266,7 +1266,10 @@ pub struct CreateMachineRequest {
     pub disk_volumes: Vec<String>,
     /// Named volumes the machine mounts: disks kept in the host's volume
     /// store, which outlive the machine (the CLI's `-v NAME:/path`). Linux
-    /// hosts with a volume store set; not with `from` or `registryRef`.
+    /// hosts with a volume store set. With `from` or `registryRef`, only for an
+    /// artifact that names no volumes of its own, or a checkpoint that names
+    /// one at the same path: the machine's volume there is then a new one of
+    /// this name with what the checkpoint's holds, and is not deleted with it.
     #[serde(default)]
     pub volumes: Vec<NamedVolumeSpec>,
     /// The namespace the machine's volumes are in: the tenant it belongs to.

@@ -5469,7 +5469,7 @@
             "items": {
               "$ref": "#/components/schemas/NamedVolumeSpec"
             },
-            "description": "Named volumes the machine mounts: disks kept in the host's volume\nstore, which outlive the machine (the CLI's `-v NAME:/path`). Linux\nhosts with a volume store set; not with `from` or `registryRef`."
+            "description": "Named volumes the machine mounts: disks kept in the host's volume\nstore, which outlive the machine (the CLI's `-v NAME:/path`). Linux\nhosts with a volume store set. With `from` or `registryRef`, only for an\nartifact that names no volumes of its own, or a checkpoint that names\none at the same path: the machine's volume there is then a new one of\nthis name with what the checkpoint's holds, and is not deleted with it."
           },
           "workdir": {
             "type": [

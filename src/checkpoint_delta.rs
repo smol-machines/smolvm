@@ -150,6 +150,7 @@ pub fn capture(
     force_full: bool,
     name_storage_volume: bool,
     keep_storage_volume_as: Option<String>,
+    keep_volumes_as: std::collections::BTreeMap<String, String>,
     release_source: impl FnOnce(),
 ) -> Result<IncrementalCapture> {
     let store = node_store();
@@ -179,6 +180,7 @@ pub fn capture(
         &store,
         name_storage_volume,
         keep_storage_volume_as,
+        keep_volumes_as,
         release_source,
     )?;
     let store_elapsed = started.elapsed();

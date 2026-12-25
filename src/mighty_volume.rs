@@ -2069,23 +2069,26 @@ pub fn snapshot_for_checkpoint(
     Ok(volumes)
 }
 
-/// Keep the storage disk of the machine in `vm_dir`, as the checkpoint being
-/// taken of it found it, in a volume of its own called `name` in the machine's
-/// namespace, and have the checkpoint's `volumes` say that one. It holds what
-/// the snapshot did without a copy, and stays when the machine and its volume
-/// go. `false` for a machine whose storage disk is a file.
-pub fn keep_storage_disk(
+/// Keep the volume the machine in `vm_dir` has at `path` (`/` for its storage
+/// disk), as the checkpoint being taken of it found it, in a volume of its own
+/// called `name` in the machine's namespace, and have the checkpoint's
+/// `volumes` say that one. It holds what the snapshot did without a copy, and
+/// stays when the machine and its volume go. `false` for a machine with no
+/// volume there, as one whose storage disk is a file.
+pub fn keep_volume(
     vm_dir: &Path,
     volumes: &mut [smolvm_pack::format::CheckpointVolume],
+    path: &str,
     name: &str,
 ) -> Result<bool> {
-    let Some(disk) = volumes.iter_mut().find(|v| v.target == STORAGE_DISK) else {
+    let target = if path == "/" { STORAGE_DISK } else { path };
+    let Some(disk) = volumes.iter_mut().find(|v| v.target == target) else {
         return Ok(false);
     };
-    let asked = [("/".to_string(), name.to_string())].into();
+    let asked = [(path.to_string(), name.to_string())].into();
     let kept = branch_volume_names(vm_dir, &asked)?
-        .remove(STORAGE_DISK)
-        .ok_or_else(|| Error::agent("checkpoint machine", "the machine's disk has no name"))?;
+        .remove(target)
+        .ok_or_else(|| Error::agent("checkpoint machine", "the machine's volume has no name"))?;
     let client = recorded_mounts(vm_dir)?
         .iter()
         .find(|mount| mount.volume.name == disk.name)
@@ -2093,7 +2096,7 @@ pub fn keep_storage_disk(
         .ok_or_else(|| {
             Error::agent(
                 "checkpoint machine",
-                "the machine's disk changed as it was captured",
+                "the machine's volumes changed as it was captured",
             )
         })?;
     client
@@ -3895,7 +3898,7 @@ mod tests {
     }
 
     #[test]
-    fn a_checkpoint_keeps_the_storage_disk_under_a_name_of_its_callers() {
+    fn a_checkpoint_keeps_its_volumes_under_names_of_its_callers() {
         let root = tempfile::tempdir().unwrap();
         let daemon = answering_daemon(root.path());
         let source = root.path().join("vms/source");
@@ -3910,15 +3913,18 @@ mod tests {
 
         let mut volumes = snapshot_for_checkpoint(&source).unwrap();
         let snapshot = volumes[0].snapshot.clone();
-        assert!(keep_storage_disk(&source, &mut volumes, "bad/name").is_err());
-        assert!(keep_storage_disk(&source, &mut volumes, "kept").unwrap());
+        let mut keep = |path: &str, name: &str| keep_volume(&source, &mut volumes, path, name);
+        assert!(keep("/", "bad/name").is_err());
+        assert!(keep("/", "kept").unwrap());
+        assert!(keep("/data", "kept-data").unwrap());
+        assert!(!keep("/elsewhere", "kept").unwrap());
         let left: Vec<_> = volumes
             .iter()
             .map(|volume| (volume.name.as_str(), volume.snapshot.as_str()))
             .collect();
-        assert_eq!(left, [("org.kept", ""), ("org.data", snapshot.as_str())]);
+        assert_eq!(left, [("org.kept", ""), ("org.kept-data", "")]);
         // A machine whose disk is a file has none to keep.
-        assert!(!keep_storage_disk(&source, &mut volumes[1..], "kept").unwrap());
+        assert!(!keep_volume(&source, &mut volumes[1..], "/", "kept").unwrap());
         assert_eq!(
             asked_of(daemon, root.path()),
             [
@@ -3926,6 +3932,8 @@ mod tests {
                 "snapshot org.data".to_string(),
                 format!("clone org.root@{snapshot}"),
                 "snapshot-delete org.root".to_string(),
+                format!("clone org.data@{snapshot}"),
+                "snapshot-delete org.data".to_string(),
             ]
         );
     }

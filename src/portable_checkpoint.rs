@@ -1288,6 +1288,10 @@ pub struct CaptureOptions {
     /// of the machine. The volume is the caller's to delete, also where the
     /// capture then fails.
     pub keep_storage_volume_as: Option<String>,
+    /// The same for the machine's other volumes, by where it mounts them. One
+    /// not named here is only named by the checkpoint, at a snapshot of it,
+    /// and the checkpoint then restores only while that volume exists.
+    pub keep_volumes_as: std::collections::BTreeMap<String, String>,
 }
 
 /// Timings and size returned by a completed portable checkpoint capture.
@@ -2675,6 +2679,7 @@ pub(crate) fn capture_to_store(
     store: &Path,
     name_storage_volume: bool,
     keep_storage_volume_as: Option<String>,
+    keep_volumes_as: std::collections::BTreeMap<String, String>,
     release_source: impl FnOnce(),
 ) -> Result<(CaptureResult, UnpublishedCheckpoint)> {
     let mut unpublished = None;
@@ -2685,6 +2690,7 @@ pub(crate) fn capture_to_store(
             store_dir: Some(store.to_path_buf()),
             name_storage_volume,
             keep_storage_volume_as,
+            keep_volumes_as,
             ..Default::default()
         },
         0,
@@ -3239,13 +3245,24 @@ fn capture_with_completion(
     };
     #[cfg(unix)]
     let storage_volume_kept = match options.keep_storage_volume_as.as_deref() {
-        Some(kept) if !stop_after_capture => crate::mighty_volume::keep_storage_disk(
+        Some(kept) if !stop_after_capture => crate::mighty_volume::keep_volume(
             &crate::agent::vm_data_dir(name),
             &mut checkpoint_volumes,
+            "/",
             kept,
         )?,
         _ => false,
     };
+    #[cfg(unix)]
+    for (path, kept) in &options.keep_volumes_as {
+        let dir = crate::agent::vm_data_dir(name);
+        if !crate::mighty_volume::keep_volume(&dir, &mut checkpoint_volumes, path, kept)? {
+            return Err(Error::config(
+                "checkpoint volume names",
+                format!("the machine has no volume at '{path}'"),
+            ));
+        }
+    }
     #[cfg(not(unix))]
     let storage_volume_kept = false;
     log_phase(

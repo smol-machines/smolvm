@@ -1056,6 +1056,10 @@ pub struct CaptureCheckpointQuery {
     /// capture fails; the reply's `storageVolumeKept` (a header where the
     /// artifact is streamed) says whether it was made.
     pub keep_storage_volume_as: Option<String>,
+    /// The same for the machine's other volumes: a JSON object of where the
+    /// machine mounts each to the name to keep it under. A volume left out
+    /// stays the machine's, and the checkpoint restores only while it exists.
+    pub keep_volumes_as: Option<String>,
 }
 
 /// Capture a live checkpoint of a running machine and stream it back as a
@@ -1126,6 +1130,12 @@ pub async fn capture_portable_checkpoint(
     let force_full = capture_options.force_full.unwrap_or(false);
     let name_storage_volume = capture_options.name_storage_volume.unwrap_or(false);
     let keep_storage_volume_as = capture_options.keep_storage_volume_as.clone();
+    let keep_volumes_as = match capture_options.keep_volumes_as.as_deref() {
+        Some(names) => serde_json::from_str(names).map_err(|error| {
+            ApiError::BadRequest(format!("invalid checkpoint keep_volumes_as: {error}"))
+        })?,
+        None => Default::default(),
+    };
     // Keep staging alive until the background capture finishes, even on disconnect.
     let (transfer, result) = with_owned_transfer(transfer, move |_dir| {
         if incremental {
@@ -1135,6 +1145,7 @@ pub async fn capture_portable_checkpoint(
                 force_full,
                 name_storage_volume,
                 keep_storage_volume_as,
+                keep_volumes_as,
                 move || drop(guard),
             )
             .map(|capture| (capture.result.clone(), None, Some(capture)));
@@ -1146,6 +1157,7 @@ pub async fn capture_portable_checkpoint(
                 prepared_cache_budget_bytes,
                 name_storage_volume,
                 keep_storage_volume_as,
+                keep_volumes_as,
                 ..Default::default()
             },
             crate::portable_checkpoint::DEFAULT_HISTORY,
@@ -1795,6 +1807,9 @@ pub struct RestoreCheckpointQuery {
     /// `storageVolume` of a create request: what the machine's own volume is
     /// called, for a checkpoint that keeps its disk in the volume store.
     pub storage_volume: Option<String>,
+    /// JSON `volumes` of a create request: the same for the volumes a
+    /// checkpoint names elsewhere, by where the machine mounts them.
+    pub volumes: Option<String>,
 }
 
 /// Object-store hosts a checkpoint may be fetched from.
@@ -2397,6 +2412,7 @@ fn restore_create_request(
     let allowed_hosts: Option<Vec<String>> = field(&options.allowed_hosts, "allowed hosts")?;
     let egress_rules: Vec<smolvm_protocol::EgressRule> =
         field(&options.egress_rules, "egress rules")?.unwrap_or_default();
+    let volumes: Option<serde_json::Value> = field(&options.volumes, "volumes")?;
     serde_json::from_value(serde_json::json!({
         "name": name,
         "ports": ports,
@@ -2407,6 +2423,7 @@ fn restore_create_request(
         "egressRules": egress_rules,
         "volumeNamespace": options.volume_namespace,
         "storageVolume": options.storage_volume,
+        "volumes": volumes.unwrap_or_else(|| serde_json::json!([])),
     }))
     .map_err(|error| ApiError::internal(format!("build checkpoint restore request: {error}")))
 }
@@ -3444,27 +3461,23 @@ async fn create_machine_to_end(
     let manifest_checkpoint = manifest
         .as_ref()
         .and_then(|manifest| manifest.checkpoint.clone());
-    // A checkpoint that keeps its disk in the volume store gives the machine a
-    // clone of it, and the request may say what the clone is called.
+    // A checkpoint gives the machine a clone of each volume it names, and the
+    // request may say what the clones are called.
     #[cfg(unix)]
     let mut volume_mounts = volume_mounts;
     #[cfg(unix)]
     let mut clone_names = crate::mighty_volume::BranchVolumeNames::new();
     #[cfg(unix)]
-    if manifest_checkpoint.as_ref().is_some_and(|checkpoint| {
-        checkpoint
-            .volumes
-            .iter()
-            .any(|volume| volume.target == crate::mighty_volume::STORAGE_DISK && !volume.moves)
-    }) {
+    for volume in manifest_checkpoint
+        .iter()
+        .flat_map(|checkpoint| &checkpoint.volumes)
+        .filter(|volume| !volume.moves)
+    {
         if let Some(at) = volume_mounts
             .iter()
-            .position(crate::mighty_volume::Mount::is_storage_disk)
+            .position(|mount| mount.target == volume.target)
         {
-            clone_names.insert(
-                crate::mighty_volume::STORAGE_DISK.to_string(),
-                volume_mounts.remove(at).volume.name,
-            );
+            clone_names.insert(volume.target.clone(), volume_mounts.remove(at).volume.name);
         }
     }
     // A pack of a machine without an image keeps that machine's root filesystem
@@ -3492,7 +3505,7 @@ async fn create_machine_to_end(
             .is_some_and(|manifest| manifest.checkpoint.is_some() || !manifest.volumes.is_empty())
     {
         return Err(ApiError::BadRequest(
-            "volumes cannot be given with a machine made from a checkpoint or from an artifact that names volumes: it takes the volumes its artifact names"
+            "volumes cannot be given with a machine made from a checkpoint or from an artifact that names volumes, except to name its copies of a checkpoint's: it takes the volumes its artifact names"
                 .into(),
         ));
     }
@@ -9487,6 +9500,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, ApiError::BadRequest(_)), "{error:?}");
+    }
+
+    /// Names given for the machine's volumes reach the create request too: a
+    /// dropped one left the volume to be deleted with the machine.
+    #[test]
+    fn restore_query_volume_names_reach_the_create_request() {
+        let options = |volumes: &str| RestoreCheckpointQuery {
+            volumes: Some(volumes.into()),
+            ..Default::default()
+        };
+        let named = options(r#"[{"name":"new","target":"/data"}]"#);
+        let create = restore_create_request("restored", &named, None).unwrap();
+        let named: Vec<_> = create
+            .volumes
+            .iter()
+            .map(|v| (&*v.name, &*v.target))
+            .collect();
+        assert_eq!(named, [("new", "/data")]);
+        assert!(restore_create_request("restored", &options("new"), None).is_err());
     }
 
     /// A restore's egress fields reach the create request it runs, so the
