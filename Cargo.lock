@@ -4271,6 +4271,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "zstd",
 ]
 

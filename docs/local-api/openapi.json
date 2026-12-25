@@ -5254,6 +5254,13 @@
             ],
             "description": "Extra CA roots the machine trusts beside the public ones, as PEM\ncertificates (the content, never a path on the server; at most 2 MiB).\nThey are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,\nwhich `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name).\nThey do not extend the credential interceptor's upstream trust.\nAnything but certificates, such as a private key, is\nrefused."
           },
+          "filesystems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FilesystemMountSpec"
+            },
+            "description": "Account filesystems to mount before the workload starts."
+          },
           "from": {
             "type": [
               "string",
@@ -6320,6 +6327,36 @@
             "minimum": 0
           }
         }
+      },
+      "FilesystemMountSpec": {
+        "type": "object",
+        "description": "An account filesystem to mount in a machine. The machine opens it through\nthe account's API and needs outbound network access to reach it.",
+        "required": [
+          "name",
+          "target",
+          "access"
+        ],
+        "properties": {
+          "access": {
+            "type": "object",
+            "description": "The API that serves the filesystem and the pass that opens it."
+          },
+          "name": {
+            "type": "string",
+            "description": "The filesystem's name.",
+            "example": "work"
+          },
+          "readonly": {
+            "type": "boolean",
+            "description": "Follow published changes without writing."
+          },
+          "target": {
+            "type": "string",
+            "description": "Path inside the machine.",
+            "example": "/work"
+          }
+        },
+        "additionalProperties": false
       },
       "ForkBatchRequest": {
         "type": "object",

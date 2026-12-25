@@ -315,6 +315,7 @@ mod tests {
 
     fn spec() -> MountSpec {
         MountSpec {
+            filesystem: false,
             endpoint: "http://127.0.0.1:9000".into(),
             region: "us-east-1".into(),
             bucket: "b".into(),

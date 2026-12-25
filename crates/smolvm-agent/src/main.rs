@@ -115,6 +115,7 @@ mod dirwatch;
 mod disk_trim;
 mod docker_bridge;
 mod file_metadata;
+mod filesystems;
 mod forkpoint;
 mod interactive_control;
 #[cfg(all(test, target_os = "linux"))]
@@ -2648,6 +2649,7 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
                 workload::stop_all(stop_timeout_secs.map(std::time::Duration::from_secs));
                 #[cfg(not(target_os = "linux"))]
                 let _ = stop_timeout_secs;
+                filesystems::close_all();
                 // Serialize shutdown requests without blocking progress for a
                 // second caller waiting for the first flush to finish.
                 static FLUSH: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2657,6 +2659,23 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
                 shutdown_freeze::quiesce_disks()
             })?;
             return Ok(());
+        }
+
+        // Filesystems are mounted before the container that binds them exists.
+        if let AgentRequest::Run {
+            s3_volumes, mounts, ..
+        } = &mut request
+        {
+            if let Err(reason) = filesystems::prepare(s3_volumes, mounts) {
+                send_response(
+                    stream,
+                    &AgentResponse::error(
+                        format!("mount filesystem {reason}"),
+                        error_codes::SPAWN_FAILED,
+                    ),
+                )?;
+                continue;
+            }
         }
 
         // Check if this is an interactive run request

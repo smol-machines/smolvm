@@ -48,6 +48,10 @@ pub struct S3Volume {
     /// Session token, when temporary credentials are in use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_token: Option<String>,
+    /// Not a bucket but a filesystem of the account: `bucket` is its name,
+    /// `endpoint` the account's API and `session_token` the machine's pass to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filesystem: bool,
 }
 
 /// Guest support for owned container TCP listener discovery and raw app connections.
