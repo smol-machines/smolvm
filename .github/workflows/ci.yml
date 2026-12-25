@@ -307,6 +307,7 @@ jobs:
         run: |
           cargo test --lib --target ${{ matrix.target }} -p smolvm \
             --config "target.${{ matrix.target }}.runner='sudo'" -- --ignored --exact \
+            agent::manager::shared_pack_pointer_tests::a_restored_machines_second_start_leaves_the_shared_ram_image_restorable \
             artifact_cache::tests::a_machine_an_earlier_engine_started_can_be_branched \
             artifact_cache::tests::a_pointer_the_machines_user_put_there_is_no_lease_to_copy
         env:

@@ -597,6 +597,33 @@ fn give_node_volume(source: &Path, uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Hand a machine's data directory `dir` to the uid its VMM drops to.
+///
+/// Kept from that uid: the read-only restore input and the name kept for it
+/// after the boot, which are the RAM image every restore of the checkpoint
+/// shares; the host's own ssh identity for the machine (host and client keys
+/// only this host uses; it refuses them once they belong to anyone else); and
+/// the shared-pack pointer, which says whose pack root mounts into the machine
+/// and is followed only as a file this process kept. One an earlier engine
+/// published gets the kept mode before the first handover, while the directory
+/// is still this process's own.
+fn hand_over_vm_dir(dir: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
+    let pack_pointer = dir.join(SHARED_PACK_POINTER);
+    #[cfg(target_os = "linux")]
+    crate::nofollow::keep_file(&pack_pointer);
+    process::chown_tree_except(
+        dir,
+        uid,
+        gid,
+        &[
+            &dir.join(crate::portable_checkpoint::READONLY_INPUT_DIR),
+            &dir.join(crate::portable_checkpoint::RESUMED_BASE_DIR),
+            &dir.join("ssh"),
+            &pack_pointer,
+        ],
+    )
+}
+
 /// Hand a machine's `ssh/` (the host's own ssh identity for it) back to this
 /// process's user when an earlier engine gave it to the machine's uid, walked
 /// without following a link and through the held machine directory.
@@ -4910,28 +4937,8 @@ impl AgentManager {
                         e.to_string(),
                     )
                 })?;
-                // Kept from the machine's user: the read-only restore input,
-                // the host's own ssh identity for the machine (host and
-                // client keys only this host uses; it refuses them once they
-                // belong to anyone else), and the shared-pack pointer, which
-                // says whose pack root mounts into the machine and is
-                // followed only as a file this process kept. One an earlier
-                // engine published gets the kept mode before the first
-                // handover, while the directory is still this process's own.
-                let pack_pointer = d.join(SHARED_PACK_POINTER);
-                #[cfg(target_os = "linux")]
-                crate::nofollow::keep_file(&pack_pointer);
-                crate::process::chown_tree_except(
-                    d,
-                    uid,
-                    gid,
-                    &[
-                        &d.join(crate::portable_checkpoint::READONLY_INPUT_DIR),
-                        &d.join("ssh"),
-                        &pack_pointer,
-                    ],
-                )
-                .map_err(|e| Error::agent("chown vm data dir for uid drop", e.to_string()))?;
+                hand_over_vm_dir(d, uid, gid)
+                    .map_err(|e| Error::agent("chown vm data dir for uid drop", e.to_string()))?;
                 // A node volume the machine mounts is the machine's: hand it to
                 // the uid that writes it, private to that uid.
                 #[cfg(target_os = "linux")]
@@ -8564,6 +8571,30 @@ mod shared_pack_pointer_tests {
         std::os::unix::fs::symlink(&elsewhere, &pack).unwrap();
         assert!(refuse_linked_layers_dir(&machine, &pack).is_err());
         assert!(refuse_linked_layers_dir(&machine, &layers).is_err());
+    }
+
+    /// Every restore of a checkpoint shares its RAM image, and a restored
+    /// machine's directory keeps a name for it. Handed over with the directory
+    /// on the machine's second start, the image is refused by later restores.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires root to hand the machine's directory to its user"]
+    fn a_restored_machines_second_start_leaves_the_shared_ram_image_restorable() {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let temp = tempfile::TempDir::new().unwrap();
+        let image = temp.path().join("memory.bin");
+        std::fs::write(&image, b"checkpoint RAM").unwrap();
+        let machine = temp.path().join("machine");
+        let base = machine.join(crate::portable_checkpoint::RESUMED_BASE_DIR);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::hard_link(&image, base.join("memory.bin")).unwrap();
+
+        hand_over_vm_dir(&machine, 2_000_000, 2_000_000).unwrap();
+
+        assert_eq!(std::fs::metadata(&machine).unwrap().uid(), 2_000_000);
+        assert_eq!(std::fs::metadata(&image).unwrap().uid(), 0);
+        crate::nofollow::open_shared_read_file(&image).unwrap();
     }
 
     /// Another machine's pack is a shared extraction too, so a well-formed

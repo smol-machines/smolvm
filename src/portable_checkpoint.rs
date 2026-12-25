@@ -169,7 +169,7 @@ fn readonly_input_dirs(vm_dir: &Path) -> Vec<PathBuf> {
 /// the file for as long as it lives, so the name costs nothing, and the next
 /// pause needs the file: it writes only what the machine has changed since,
 /// over a copy of this image that shares its blocks.
-const RESUMED_BASE_DIR: &str = ".resumed-base";
+pub(crate) const RESUMED_BASE_DIR: &str = ".resumed-base";
 
 /// Give the image `vm_dir`'s machine has just been resumed from its name for
 /// the next pause. Best-effort: without it the next pause writes all of RAM.
