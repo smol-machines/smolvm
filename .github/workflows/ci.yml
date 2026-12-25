@@ -308,7 +308,8 @@ jobs:
           cargo test --lib --target ${{ matrix.target }} -p smolvm \
             --config "target.${{ matrix.target }}.runner='sudo'" -- --ignored --exact \
             artifact_cache::tests::a_machine_an_earlier_engine_started_can_be_branched \
-            artifact_cache::tests::a_pointer_the_machines_user_put_there_is_no_lease_to_copy
+            artifact_cache::tests::a_pointer_the_machines_user_put_there_is_no_lease_to_copy \
+            checkpoint_delta::tests::a_cached_ram_image_with_another_owner_is_extracted_again
         env:
           LIBRARY_PATH: /usr/local/lib
 

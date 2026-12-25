@@ -322,7 +322,7 @@ fn holds_materialized_token(tree: &Path, token: &str) -> bool {
 
 /// The token written into the extracted tree at `tree`, if it holds one.
 fn read_materialized_token(tree: &Path) -> Option<String> {
-    if !smolvm_pack::extract::is_extracted(tree) {
+    if !smolvm_pack::extract::is_shared_extracted(tree) {
         return None;
     }
     let token = crate::nofollow::read(tree, &[MATERIALIZED_TOKEN], 64).ok()?;
@@ -985,7 +985,7 @@ fn import_streamed(
 /// `Some` once `shared` is extracted: the tree for a chunked `artifact`, or
 /// `None` inside for a classic one, which takes the ordinary path.
 fn already_prepared(artifact: &Path, shared: &Path) -> Result<Option<Option<PathBuf>>> {
-    if !smolvm_pack::extract::is_extracted(shared) {
+    if !smolvm_pack::extract::is_shared_extracted(shared) {
         return Ok(None);
     }
     let manifest = smolvm_pack::packer::read_manifest_from_sidecar(artifact)
@@ -1159,7 +1159,7 @@ pub fn prepare_restore_with_digest(
         match store::closest_base(
             &restore_bases(&store),
             &imported.directory,
-            smolvm_pack::extract::is_extracted,
+            smolvm_pack::extract::is_shared_extracted,
         ) {
             Ok(Some((entry, tree, score))) => {
                 if let Some(token) = current_restore_base(&entry, &tree) {
@@ -1617,6 +1617,60 @@ mod tests {
         write_materialized_token(&tree).unwrap();
         assert!(current_restore_base(&store, &tree).is_none());
         assert_eq!(materialized_tree(&store, ID, &store), None);
+    }
+
+    /// An earlier smolvm could leave a cached RAM image with another owner, and
+    /// every later restore of that checkpoint was refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root to give the image another owner"]
+    fn a_cached_ram_image_with_another_owner_is_extracted_again() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let root = tempfile::TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(staging.join("checkpoint")).unwrap();
+        std::fs::write(staging.join("checkpoint/memory.bin"), b"checkpoint RAM").unwrap();
+        let manifest = smolvm_pack::format::PackManifest::new(
+            "vm://test".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        let artifact = root.path().join("checkpoint.smolmachine");
+        smolvm_pack::packer::Packer::new(manifest)
+            .with_asset_collector(smolvm_pack::assets::AssetCollector::new(staging).unwrap())
+            .pack_artifact(&artifact)
+            .unwrap();
+        let footer = smolvm_pack::packer::read_footer_from_sidecar(&artifact).unwrap();
+        let restore = || {
+            smolvm_pack::extract::extract_sidecar_shared(
+                &artifact,
+                &root.path().join("_shared"),
+                &footer,
+                false,
+            )
+            .unwrap()
+        };
+
+        let tree = restore();
+        let image = tree.join("checkpoint/memory.bin");
+        let mut running = std::fs::File::open(&image).unwrap();
+        let token = write_materialized_token(&tree).unwrap();
+        assert!(holds_materialized_token(&tree, &token));
+        std::os::unix::fs::chown(&image, Some(2_000_000), Some(2_000_000)).unwrap();
+        // Nor is another checkpoint's tree built over it.
+        assert!(!holds_materialized_token(&tree, &token));
+
+        restore();
+        let replaced = std::fs::metadata(&image).unwrap();
+        assert_eq!(replaced.uid(), 0);
+        assert_ne!(replaced.ino(), running.metadata().unwrap().ino());
+        assert_eq!(std::fs::read(&image).unwrap(), b"checkpoint RAM");
+        let mut old = Vec::new();
+        running.read_to_end(&mut old).unwrap();
+        assert_eq!(old, b"checkpoint RAM");
     }
 
     /// Nothing holds a base in place while a restore builds over it.

@@ -2033,6 +2033,25 @@ pub fn is_extracted(cache_dir: &Path) -> bool {
         && !unsynced_before_this_boot(&unsynced_marker_path(cache_dir))
 }
 
+/// [`is_extracted`] for an entry of the shared store, whose checkpoint RAM
+/// image the machines restored from it share by hard link. An image that no
+/// longer belongs to this user or root is not trusted, so the entry is
+/// extracted again, into a new file: a machine already running keeps the old.
+pub fn is_shared_extracted(shared_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let trusted = [0, unsafe { libc::geteuid() }];
+        if fs::symlink_metadata(shared_dir.join("checkpoint/memory.bin"))
+            .is_ok_and(|image| !trusted.contains(&image.uid()))
+        {
+            return false;
+        }
+    }
+    is_extracted(shared_dir)
+}
+
 /// What a private cache was extracted from, inside it: the artifact's SHA-256,
 /// and the identity of the file it was read from.
 const EXTRACTED_FROM: &str = ".extracted-from-sha256";
@@ -3020,6 +3039,14 @@ fn extract_sidecar_capped(
         crate::beneath::remove(cache_dir, &[EXTRACTION_MARKER])?;
     }
 
+    // A RAM image this service no longer owns is replaced the same way.
+    if shared && is_extracted(cache_dir) && !is_shared_extracted(cache_dir) {
+        if debug {
+            eprintln!("debug: checkpoint RAM image has another owner; re-extracting");
+        }
+        crate::beneath::remove(cache_dir, &[EXTRACTION_MARKER])?;
+    }
+
     // RAM left unsynced by an earlier boot may not have survived the restart.
     // Extract over the entry in place, as for evicted layers above.
     let unsynced = unsynced_marker_path(cache_dir);
@@ -3313,7 +3340,7 @@ pub fn extract_sidecar_shared_with_options(
     let shared_dir = shared_pack_dir(shared_root, footer.checksum);
     // An entry no digest vouches for is extracted again below.
     let was_extracted =
-        shared_artifact_sha256_path(&shared_dir).exists() && is_extracted(&shared_dir);
+        shared_artifact_sha256_path(&shared_dir).exists() && is_shared_extracted(&shared_dir);
     let checkpoint = cfg!(target_os = "linux")
         && std::env::var_os("SMOLVM_DISABLE_CHECKPOINT_WRITEBACK").is_none()
         && crate::packer::read_manifest_from_sidecar(sidecar_path)
