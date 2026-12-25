@@ -891,11 +891,16 @@ fn store_image_disk(image: &crate::image_seed::SharedDisk, daemon_dir: &Path) ->
         return Err(std::io::Error::last_os_error().into());
     }
     let host = hex::encode(&sha2::Sha256::digest(host)[..4]);
-    let part = StorageVolume::new(
+    let mut part = StorageVolume::new(
         &format!("{}.{host}", image.volume),
         Some(daemon_dir),
         Some(image.size_gib),
     )?;
+    // Every start from the image reads these packs, the next one on this host
+    // within seconds. The daemon keeps none of what it uploads unless told to,
+    // and that start would fetch them from the store while it boots.
+    part.attach_flags
+        .extend(["--keep-mb".to_string(), (image.size_gib * 1024).to_string()]);
     let client = part.client();
     // What an earlier attempt left.
     client.delete(&part.name)?;
@@ -2778,6 +2783,11 @@ mod tests {
         assert_eq!(
             verbs,
             ["delete", "ensure", "attach", "detach", "clone", "delete"]
+        );
+        assert!(
+            asked[2].contains("--keep-mb"),
+            "the next start here reads it from this host: {}",
+            asked[2]
         );
         let device = std::fs::read(root.path().join("device")).unwrap();
         assert!(device[..3 << 20].iter().all(|byte| *byte == 7));
