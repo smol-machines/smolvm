@@ -7025,6 +7025,7 @@ impl CreateCmd {
                 checkpoint
                     .as_ref()
                     .map_or(&manifest.volumes, |checkpoint| &checkpoint.volumes),
+                Default::default(),
             )?;
 
             if checkpoint.is_none() {

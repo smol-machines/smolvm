@@ -1049,6 +1049,13 @@ pub struct CaptureCheckpointQuery {
     /// while the machine exists; without it the checkpoint is whole and
     /// outlives the machine and its volume.
     pub name_storage_volume: Option<bool>,
+    /// For a machine whose storage disk is a volume: keep the disk as a volume
+    /// of this name in the machine's namespace, instead of carrying what it
+    /// holds. Nothing is copied, and the checkpoint outlives the machine. The
+    /// volume is the caller's, to delete with the checkpoint or when the
+    /// capture fails; the reply's `storageVolumeKept` (a header where the
+    /// artifact is streamed) says whether it was made.
+    pub keep_storage_volume_as: Option<String>,
 }
 
 /// Capture a live checkpoint of a running machine and stream it back as a
@@ -1118,6 +1125,7 @@ pub async fn capture_portable_checkpoint(
     let incremental = capture_options.incremental.unwrap_or(false);
     let force_full = capture_options.force_full.unwrap_or(false);
     let name_storage_volume = capture_options.name_storage_volume.unwrap_or(false);
+    let keep_storage_volume_as = capture_options.keep_storage_volume_as.clone();
     // Keep staging alive until the background capture finishes, even on disconnect.
     let (transfer, result) = with_owned_transfer(transfer, move |_dir| {
         if incremental {
@@ -1126,6 +1134,7 @@ pub async fn capture_portable_checkpoint(
                 &capture_path,
                 force_full,
                 name_storage_volume,
+                keep_storage_volume_as,
                 move || drop(guard),
             )
             .map(|capture| (capture.result.clone(), None, Some(capture)));
@@ -1136,6 +1145,7 @@ pub async fn capture_portable_checkpoint(
             &crate::portable_checkpoint::CaptureOptions {
                 prepared_cache_budget_bytes,
                 name_storage_volume,
+                keep_storage_volume_as,
                 ..Default::default()
             },
             crate::portable_checkpoint::DEFAULT_HISTORY,
@@ -1229,6 +1239,7 @@ pub async fn capture_portable_checkpoint(
                         "captured": true,
                         "sizeBytes": size,
                         "pauseMs": result.source_pause.as_millis() as u64,
+                        "storageVolumeKept": result.storage_volume_kept,
                     }),
                     incremental.as_ref(),
                 ),
@@ -1244,6 +1255,7 @@ pub async fn capture_portable_checkpoint(
                     "uploaded": true,
                     "sizeBytes": size,
                     "pauseMs": result.source_pause.as_millis() as u64,
+                    "storageVolumeKept": result.storage_volume_kept,
                 }),
                 incremental.as_ref(),
             ),
@@ -1303,6 +1315,10 @@ pub async fn capture_portable_checkpoint(
         .header(
             "x-smolvm-checkpoint-pause-ms",
             result.source_pause.as_millis().to_string(),
+        )
+        .header(
+            "x-smolvm-checkpoint-storage-volume-kept",
+            result.storage_volume_kept.to_string(),
         )
         .body(Body::from_stream(stream))
         .map_err(|error| ApiError::internal(format!("build checkpoint response: {error}")))
@@ -1776,6 +1792,9 @@ pub struct RestoreCheckpointQuery {
     /// create request: a checkpoint that names volumes outside it is refused,
     /// and a host that requires namespaces refuses one given without it.
     pub volume_namespace: Option<String>,
+    /// `storageVolume` of a create request: what the machine's own volume is
+    /// called, for a checkpoint that keeps its disk in the volume store.
+    pub storage_volume: Option<String>,
 }
 
 /// Object-store hosts a checkpoint may be fetched from.
@@ -2387,6 +2406,7 @@ fn restore_create_request(
         "allowedHosts": allowed_hosts,
         "egressRules": egress_rules,
         "volumeNamespace": options.volume_namespace,
+        "storageVolume": options.storage_volume,
     }))
     .map_err(|error| ApiError::internal(format!("build checkpoint restore request: {error}")))
 }
@@ -3424,6 +3444,29 @@ async fn create_machine_to_end(
     let manifest_checkpoint = manifest
         .as_ref()
         .and_then(|manifest| manifest.checkpoint.clone());
+    // A checkpoint that keeps its disk in the volume store gives the machine a
+    // clone of it, and the request may say what the clone is called.
+    #[cfg(unix)]
+    let mut volume_mounts = volume_mounts;
+    #[cfg(unix)]
+    let mut clone_names = crate::mighty_volume::BranchVolumeNames::new();
+    #[cfg(unix)]
+    if manifest_checkpoint.as_ref().is_some_and(|checkpoint| {
+        checkpoint
+            .volumes
+            .iter()
+            .any(|volume| volume.target == crate::mighty_volume::STORAGE_DISK && !volume.moves)
+    }) {
+        if let Some(at) = volume_mounts
+            .iter()
+            .position(crate::mighty_volume::Mount::is_storage_disk)
+        {
+            clone_names.insert(
+                crate::mighty_volume::STORAGE_DISK.to_string(),
+                volume_mounts.remove(at).volume.name,
+            );
+        }
+    }
     // A pack of a machine without an image keeps that machine's root filesystem
     // on the overlay disk, which stays on this host: the volume would hold only
     // part of the machine, and the rest would be lost with the host.
@@ -3577,7 +3620,7 @@ async fn create_machine_to_end(
         let namespace = volume_namespace.clone();
         tokio::task::spawn_blocking(move || {
             crate::mighty_volume::artifact_volumes_in_namespace(namespace.as_deref(), &volumes)?;
-            crate::mighty_volume::clone_for_restore(&dir, &machine, &volumes)
+            crate::mighty_volume::clone_for_restore(&dir, &machine, &volumes, Default::default())
         })
         .await
         .map_err(|e| ApiError::internal(format!("task error: {e}")))?
@@ -3753,6 +3796,7 @@ async fn create_machine_to_end(
                         &vm_data_dir(&name_for_checkpoint),
                         &name_for_checkpoint,
                         &checkpoint.volumes,
+                        clone_names,
                     )
                 });
                 let installed = installed.map_err(|error| ApiError::BadRequest(error.to_string()));

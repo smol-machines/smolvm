@@ -192,6 +192,7 @@ impl CheckpointCmd {
                 lib_dir: self.lib_dir,
                 rootfs_dir: self.rootfs_dir,
                 name_storage_volume: false,
+                keep_storage_volume_as: None,
             },
             self.history,
         )?;
