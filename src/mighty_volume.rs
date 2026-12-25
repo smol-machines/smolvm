@@ -600,6 +600,32 @@ pub fn delete_named(namespace: Option<&str>, name: &str) -> Result<()> {
     Ok(volume.client().delete(&stored)?)
 }
 
+/// Make the volume `name` of `namespace` at least `gib` large. Whatever next
+/// attaches it, on any host of the store, sees the new size, and its guest
+/// grows the filesystem. A volume is never made smaller, and one the store
+/// does not have yet is left to be made by the first machine that mounts it.
+pub fn grow_named(namespace: Option<&str>, name: &str, gib: u64) -> Result<()> {
+    let require = crate::settings::SmolSettings::load()
+        .unwrap_or_default()
+        .volumes
+        .require_namespace;
+    let stored = stored_name(require, namespace, name)?;
+    let volume = StorageVolume::new(&stored, Some(&default_daemon_dir()), None)?;
+    ensure_daemon(&volume.daemon_dir)?;
+    grow_stored(&volume, gib)
+}
+
+fn grow_stored(volume: &StorageVolume, gib: u64) -> Result<()> {
+    if gib == 0 {
+        return Err(Error::config("volume size", "it must be at least 1 GiB"));
+    }
+    let client = volume.client();
+    if client.exists(&volume.name)? {
+        client.ensure(&volume.name, Some(gib))?;
+    }
+    Ok(())
+}
+
 /// The first of these paused machines (each with its data directory) that
 /// mounts the volume stored as `stored`.
 fn paused_holder(stored: &str, paused: &[(String, PathBuf)]) -> Option<String> {
@@ -3886,6 +3912,21 @@ mod tests {
             .map(|mount| mount.volume.size_gib)
             .collect();
         assert_eq!(sizes, [Some(5), Some(50)]);
+    }
+
+    #[test]
+    fn only_a_volume_the_store_has_is_grown() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = naming_daemon(root.path(), &["t1.data"]);
+        let volume = |name: &str| StorageVolume::new(name, Some(root.path()), None).unwrap();
+        grow_stored(&volume("t1.data"), 131_072).unwrap();
+        // Making it here would leave the first machine a disk with no image.
+        grow_stored(&volume("t1.new"), 100).unwrap();
+        assert!(grow_stored(&volume("t1.data"), 0).is_err());
+        assert_eq!(
+            daemon.lock().unwrap().0,
+            ["exists t1.data", "ensure t1.data 131072G", "exists t1.new"]
+        );
     }
 
     #[test]

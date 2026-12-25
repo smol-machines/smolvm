@@ -1429,7 +1429,10 @@ fn setup_persistent_rootfs() {
                     ),
                 );
             } else if growth == Ext4Growth::Online {
-                grow_mounted_ext4(smolvm_protocol::ManagedDisk::Storage, "storage");
+                live_resources::grow_to_device(
+                    STORAGE_DEVICE.as_ref(),
+                    STORAGE_TEMP_MOUNT.as_ref(),
+                );
             }
             mounted
         }))
@@ -1510,7 +1513,7 @@ fn setup_persistent_rootfs() {
 
     // A freshly formatted overlay already fills its device.
     if mounted && overlay_growth == Ext4Growth::Online {
-        grow_mounted_ext4(smolvm_protocol::ManagedDisk::Overlay, "overlay");
+        live_resources::grow_to_device(OVERLAY_DEVICE.as_ref(), OVERLAY_MOUNT.as_ref());
     }
 
     // Create overlay directories
@@ -1941,25 +1944,6 @@ fn ext4_growth_of_device(device: &str) -> Ext4Growth {
 }
 
 #[cfg(target_os = "linux")]
-/// Grow a mounted managed filesystem to fill its device after the host grew
-/// the disk of a stopped machine. A failure leaves the filesystem, and every
-/// file on it, at its previous size.
-fn grow_mounted_ext4(disk: smolvm_protocol::ManagedDisk, label: &str) {
-    match live_resources::grow_mounted_to_device(disk) {
-        Ok(bytes) => boot_log(
-            "INFO",
-            &format!("{label} filesystem grown online to {bytes} bytes"),
-        ),
-        Err(error) => boot_log(
-            "WARN",
-            &format!(
-                "{label} filesystem could not grow online, keeping its previous size: {error}"
-            ),
-        ),
-    }
-}
-
-#[cfg(target_os = "linux")]
 /// Check /proc/mounts to see if anything is mounted at the given path.
 fn is_mounted_at(mount_point: &str) -> bool {
     if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
@@ -2078,7 +2062,7 @@ fn mount_storage_disk() -> bool {
     };
     if resized && try_mount_storage_ext4() {
         if growth == Ext4Growth::Online {
-            grow_mounted_ext4(smolvm_protocol::ManagedDisk::Storage, "storage");
+            live_resources::grow_to_device(STORAGE_DEVICE.as_ref(), STORAGE_MOUNT.as_ref());
         }
         info!("storage disk mounted after resize");
         create_storage_dirs(STORAGE_MOUNT);
@@ -2203,11 +2187,11 @@ fn managed_fstype(device: &str) -> &'static str {
 }
 
 #[cfg(target_os = "linux")]
-/// How a managed disk's filesystem reaches the size of its device. An xfs
-/// filesystem is made at the size of its volume and is never grown here.
+/// How a managed disk's filesystem reaches the size of its device. xfs grows
+/// only once it is mounted.
 fn growth_of_device(device: &str, fstype: &str) -> Ext4Growth {
     if fstype == "xfs" {
-        Ext4Growth::Full
+        Ext4Growth::Online
     } else {
         ext4_growth_of_device(device)
     }
@@ -10288,7 +10272,7 @@ mod format_guard_tests {
             .unwrap();
         assert!(holds_xfs(&disk).unwrap());
         assert_eq!(managed_fstype(&disk), "xfs");
-        assert_eq!(growth_of_device(&disk, "xfs"), Ext4Growth::Full);
+        assert_eq!(growth_of_device(&disk, "xfs"), Ext4Growth::Online);
 
         // A format that would leave a mark if it ran at all.
         let ran = dir.path().join("mkfs-ran");

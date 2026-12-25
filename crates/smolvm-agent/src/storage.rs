@@ -940,6 +940,9 @@ fn mount_volume_disks() -> std::io::Result<Vec<(String, String, bool)>> {
                 )));
             }
             info!(device = %device, guest_path = %target, fstype, read_only, "volume mounted");
+            if !read_only {
+                crate::live_resources::grow_to_device(Path::new(&device), &staging);
+            }
         }
         mounts.push((tag, target, read_only));
     }
