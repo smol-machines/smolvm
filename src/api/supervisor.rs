@@ -412,6 +412,11 @@ impl Supervisor {
         let ports = record.port_mappings();
         let resources = record.vm_resources();
 
+        // A machine that died before its checkpoint restore finished boots from
+        // the checkpoint again, with the workload already in the restored RAM.
+        let restoring_checkpoint =
+            crate::portable_checkpoint::pending_dir(&crate::agent::vm_data_dir(name)).is_some();
+
         let entry_clone = entry.clone();
         let start_result = tokio::task::spawn_blocking(move || {
             let mut entry = entry_clone.lock();
@@ -420,15 +425,29 @@ impl Supervisor {
             entry
                 .manager
                 .ensure_running_via_subprocess(mounts, ports, resources, features)
-                .map(|_| entry.manager.pid_and_start_time())
+                .map(|booted| (booted, entry.manager.pid_and_start_time()))
         })
         .await
         .map_err(|e| crate::Error::agent("ensure running", e.to_string()))?;
 
         match start_result {
-            Ok(execution) => {
+            Ok((booted, execution)) => {
                 state.publish_observed_start(&record, execution)?;
                 tracing::info!(machine = %name, pid = ?execution.map(|(pid, _)| pid), "machine restarted successfully");
+                // The boot alone brings back a bare VM. As for an explicit
+                // start, a workload that does not launch leaves it reachable.
+                if booted && !restoring_checkpoint {
+                    if let Err(error) =
+                        crate::api::state::relaunch_image_workload(state, name, &entry).await
+                    {
+                        tracing::warn!(
+                            machine = %name,
+                            %error,
+                            "failed to relaunch image workload after restart; VM is up but its server is not running"
+                        );
+                        metrics::counter!("smolvm_workload_launch_failures_total").increment(1);
+                    }
+                }
                 Ok(())
             }
             Err(e) => {
