@@ -90,6 +90,14 @@ test_create_from_smolmachine() {
         $SMOLVM machine delete --name "$vm_name" -f 2>/dev/null; rm -rf "$tmpdir"; return 1
     }
 
+    # A filesystem the guest mounted from the attached disk, left mounted and
+    # not synced: a normal stop must write it out.
+    $SMOLVM machine exec --name "$vm_name" -- sh -c \
+        'mkfs.vfat /dev/vdc && mount -t vfat /dev/vdc /mnt && echo attached > /mnt/f' 2>&1 || {
+        echo "FAIL: writing to the attached disk failed"
+        $SMOLVM machine delete --name "$vm_name" -f 2>/dev/null; rm -rf "$tmpdir"; return 1
+    }
+
     # 6. Stop and restart — persistence survives
     $SMOLVM machine stop --name "$vm_name" 2>&1 || true
     $SMOLVM machine start --name "$vm_name" 2>&1 || {
@@ -99,6 +107,13 @@ test_create_from_smolmachine() {
     read_result=$($SMOLVM machine exec --name "$vm_name" -- cat /sm-persist.txt 2>&1)
     [[ "$read_result" == *"persist"* ]] || {
         echo "FAIL: persistence across restart failed"
+        $SMOLVM machine stop --name "$vm_name" 2>/dev/null
+        $SMOLVM machine delete --name "$vm_name" -f 2>/dev/null; rm -rf "$tmpdir"; return 1
+    }
+    read_result=$($SMOLVM machine exec --name "$vm_name" -- \
+        sh -c 'mount -t vfat /dev/vdc /mnt; cat /mnt/f' 2>&1)
+    [[ "$read_result" == *"attached"* ]] || {
+        echo "FAIL: a write to the attached disk was lost by the stop: $read_result"
         $SMOLVM machine stop --name "$vm_name" 2>/dev/null
         $SMOLVM machine delete --name "$vm_name" -f 2>/dev/null; rm -rf "$tmpdir"; return 1
     }

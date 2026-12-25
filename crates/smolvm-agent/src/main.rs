@@ -2654,7 +2654,7 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
                 let _guard = FLUSH
                     .lock()
                     .map_err(|_| std::io::Error::other("storage synchronization lock poisoned"))?;
-                shutdown_freeze::freeze_internal_filesystems()
+                shutdown_freeze::quiesce_disks()
             })?;
             return Ok(());
         }
@@ -5782,7 +5782,7 @@ fn stop_machine_when_exited(alive: impl Fn() -> Option<u32> + Send + 'static) {
                 return;
             }
             info!("workload exited; stopping the machine (stop_on_exit)");
-            if let Err(e) = shutdown_freeze::freeze_internal_filesystems() {
+            if let Err(e) = shutdown_freeze::quiesce_disks() {
                 warn!(error = %e, "stop_on_exit: flushing storage before power-off failed");
             }
             // SAFETY: sync(2) and reboot(2) take no pointers; the agent is PID 1,
