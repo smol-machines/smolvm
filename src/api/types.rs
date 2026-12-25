@@ -50,6 +50,25 @@ pub struct MountSpec {
     pub staged: bool,
 }
 
+/// An account filesystem to mount in a machine. The machine opens it through
+/// the account's API and needs outbound network access to reach it.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FilesystemMountSpec {
+    /// The filesystem's name.
+    #[schema(example = "work")]
+    pub name: String,
+    /// Path inside the machine.
+    #[schema(example = "/work")]
+    pub target: String,
+    /// Follow published changes without writing.
+    #[serde(default)]
+    pub readonly: bool,
+    /// The API that serves the filesystem and the pass that opens it.
+    #[schema(value_type = Object)]
+    pub access: crate::remote_volume::FilesystemAccess,
+}
+
 /// Mount information (for responses, includes virtiofs tag).
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct MountInfo {
@@ -1235,6 +1254,9 @@ pub struct CreateMachineRequest {
     /// Host mounts to attach.
     #[serde(default)]
     pub mounts: Vec<MountSpec>,
+    /// Account filesystems to mount before the workload starts.
+    #[serde(default)]
+    pub filesystems: Vec<FilesystemMountSpec>,
     /// Guest paths kept on the machine's storage disk instead of its overlay
     /// root, like Docker's anonymous volume `-v /var/lib/docker` (the CLI's
     /// `-v PATH` with no host side). Put a nested container engine's data root

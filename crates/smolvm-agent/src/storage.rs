@@ -6323,7 +6323,7 @@ fn mounted_overlay_is_healthy(merged: &Path) -> bool {
 /// immediately while any restored process still holding it keeps its
 /// references until it exits. Best-effort — a failure here just means the
 /// subsequent fresh mount shadows the stale one.
-fn detach_mount(path: &Path) {
+pub(crate) fn detach_mount(path: &Path) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;

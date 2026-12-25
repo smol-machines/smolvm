@@ -27,6 +27,70 @@ pub struct RemoteVolume {
     pub target: String,
     /// Mount read-only.
     pub read_only: bool,
+    /// Set for a filesystem of the account (`smolfs://NAME`), which only the
+    /// API attaches: how the machine reaches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<FilesystemAccess>,
+}
+
+/// The scheme an account filesystem's source is written with.
+const FILESYSTEM_SCHEME: &str = "smolfs://";
+
+/// Where the account's API is, and what lets this machine use the one
+/// filesystem there.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesystemAccess {
+    /// Base URL of the account's API.
+    pub endpoint: String,
+    /// The machine's pass. It opens this filesystem and nothing else.
+    pub pass: String,
+}
+
+impl std::fmt::Debug for FilesystemAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FilesystemAccess")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An account filesystem as a machine's remote volume.
+pub fn filesystem(
+    name: &str,
+    target: &str,
+    read_only: bool,
+    access: FilesystemAccess,
+) -> crate::Result<RemoteVolume> {
+    let refuse = |reason: String| Err(crate::Error::config("mount filesystem", reason));
+    let valid = (1..=64).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if !valid {
+        return refuse(format!("'{name}' is not a filesystem name"));
+    }
+    let path = std::path::Path::new(target);
+    let plain = path.components().all(|part| {
+        matches!(
+            part,
+            std::path::Component::RootDir | std::path::Component::Normal(_)
+        )
+    });
+    if !path.is_absolute() || path.parent().is_none() || !plain {
+        return refuse(format!(
+            "'{target}' is not a folder a filesystem can be mounted at"
+        ));
+    }
+    if !(access.endpoint.starts_with("https://") || access.endpoint.starts_with("http://")) {
+        return refuse("its endpoint is not a URL".into());
+    }
+    Ok(RemoteVolume {
+        source: format!("{FILESYSTEM_SCHEME}{name}"),
+        target: target.to_string(),
+        read_only,
+        access: Some(access),
+    })
 }
 
 /// Split raw `-v` specs into host-directory specs (returned untouched for
@@ -116,6 +180,7 @@ fn parse_spec(spec: &str) -> crate::Result<Option<RemoteVolume>> {
         source: source.to_string(),
         target: target.to_string(),
         read_only,
+        access: None,
     }))
 }
 
@@ -163,6 +228,20 @@ impl RemoteVolume {
     /// unchanged. A bucket with no credentials is mounted anonymously rather
     /// than failing — that is exactly how public datasets are consumed.
     pub fn to_s3_volume(&self, env: &[(String, String)]) -> smolvm_protocol::S3Volume {
+        if let Some(access) = &self.access {
+            return smolvm_protocol::S3Volume {
+                endpoint: access.endpoint.clone(),
+                region: String::new(),
+                bucket: self.source.trim_start_matches(FILESYSTEM_SCHEME).into(),
+                prefix: String::new(),
+                mountpoint: self.target.clone(),
+                read_only: self.read_only,
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: Some(access.pass.clone()),
+                filesystem: true,
+            };
+        }
         let get = |key: &str| {
             env.iter()
                 .find(|(k, _)| k == key)
@@ -186,6 +265,7 @@ impl RemoteVolume {
             access_key_id: get("AWS_ACCESS_KEY_ID"),
             secret_access_key: get("AWS_SECRET_ACCESS_KEY"),
             session_token: get("AWS_SESSION_TOKEN"),
+            filesystem: false,
         }
     }
 }
@@ -217,6 +297,7 @@ mod tests {
                 source: "s3://my-bucket/prefix".into(),
                 target: "/mnt/data".into(),
                 read_only: true,
+                access: None,
             }]
         );
     }
@@ -248,6 +329,40 @@ mod tests {
     }
 
     #[test]
+    fn an_account_filesystem_needs_a_name_a_folder_and_its_pass() {
+        let access = FilesystemAccess {
+            endpoint: "https://api.example".into(),
+            pass: "secret".into(),
+        };
+        let volume = filesystem("work", "/work", true, access.clone()).unwrap();
+        assert!(!format!("{volume:?}").contains("secret"));
+        let request = volume.to_s3_volume(&[("AWS_SESSION_TOKEN".into(), "other".into())]);
+        assert!(request.filesystem && request.read_only);
+        assert_eq!(request.bucket, "work");
+        assert_eq!(request.mountpoint, "/work");
+        assert_eq!(request.session_token.as_deref(), Some("secret"));
+        // A record keeps it, and one written before it existed still loads.
+        let json = serde_json::to_string(&volume).unwrap();
+        assert_eq!(serde_json::from_str::<RemoteVolume>(&json).unwrap(), volume);
+        let old = r#"{"source":"s3://b","target":"/m","read_only":false}"#;
+        assert!(serde_json::from_str::<RemoteVolume>(old)
+            .unwrap()
+            .access
+            .is_none());
+        for (name, target) in [
+            ("../x", "/work"),
+            ("Work", "/work"),
+            ("work", "/"),
+            ("work", "work"),
+            ("work", "/a/../b"),
+        ] {
+            assert!(filesystem(name, target, false, access.clone()).is_err());
+        }
+        // Without a pass there is nothing to mount: the command line has none.
+        assert!(from_parts("smolfs://work", "/work", false).is_err());
+    }
+
+    #[test]
     fn from_parts_matches_colon_parser() {
         let structured = from_parts("s3://bucket/pfx", "/mnt/d", true).unwrap();
         let parsed = &split(&["s3://bucket/pfx:/mnt/d:ro"]).1[0];
@@ -274,6 +389,7 @@ mod s3_spec_tests {
             source: source.to_string(),
             target: "/mnt/data".to_string(),
             read_only: false,
+            access: None,
         }
     }
 

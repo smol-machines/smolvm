@@ -5319,6 +5319,19 @@ where
 }
 
 /// Internal fork entry point shared by the HTTP handler and pool reconciler.
+/// A branch would carry on as the same writer as its source, and each would
+/// overwrite what the other published.
+fn refuse_branching_a_mounted_filesystem(source: &crate::config::VmRecord) -> Result<(), ApiError> {
+    match source.remote_volumes.iter().find(|v| v.access.is_some()) {
+        Some(volume) => Err(ApiError::Conflict(format!(
+            "'{}' has a filesystem mounted at {}, and a machine with a mounted filesystem cannot \
+             be branched",
+            source.name, volume.target
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) async fn fork_machine_inner(
     state: Arc<ApiState>,
     golden: String,
@@ -5328,6 +5341,7 @@ pub(crate) async fn fork_machine_inner(
     // so it needs the same opt-in as creating one.
     if let Some(source) = state.lookup_vm(&golden).await? {
         state.ensure_nested_virt_allowed(source.nested_virt.unwrap_or(false))?;
+        refuse_branching_a_mounted_filesystem(&source)?;
     }
     if coalescable_branch(&req) {
         return branch_queued(state, golden, vec![req])
@@ -5963,6 +5977,7 @@ pub(crate) async fn fork_held_machines_inner(
 ) -> Result<ForkBatchOutcome, ApiError> {
     if let Some(source) = state.lookup_vm(&batch.golden).await? {
         state.ensure_nested_virt_allowed(source.nested_virt.unwrap_or(false))?;
+        refuse_branching_a_mounted_filesystem(&source)?;
     }
     let ForkHeldBatch {
         golden,
@@ -9154,6 +9169,7 @@ pub(crate) fn create_spec_from_request(
         cpus,
         mem,
         mounts,
+        filesystems,
         disk_volumes,
         volumes: _,
         volume_namespace: _,
@@ -9217,6 +9233,17 @@ pub(crate) fn create_spec_from_request(
             host_mounts
                 .push(HostMount::try_from(mount).map_err(|e| ApiError::BadRequest(e.to_string()))?);
         }
+    }
+    for filesystem in filesystems {
+        remote_volumes.push(
+            crate::remote_volume::filesystem(
+                &filesystem.name,
+                &filesystem.target,
+                filesystem.readonly,
+                filesystem.access.clone(),
+            )
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?,
+        );
     }
     // Disk volumes take the same lone guest paths as the CLI's `-v PATH`.
     let (not_guest_paths, disk_volumes) =
