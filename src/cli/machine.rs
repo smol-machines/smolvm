@@ -2362,6 +2362,7 @@ impl RunCmd {
             cache_disk: params.cache_disk.clone(),
             disk_volumes: disk_volumes.clone(),
             volume_mounts: Vec::new(),
+            uncounted_hosts: Vec::new(),
             block_private: params.block_private.clone(),
             enforce_sni: params.enforce_sni,
         };

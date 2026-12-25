@@ -18,7 +18,7 @@
 //! ([`EgressPolicy::replace_allow_list`]), by the host over a socket only it can
 //! reach. A replacement can never lift the policy: an empty list admits nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -637,7 +637,21 @@ pub struct EgressPolicy {
     /// Hold a connection to the names `--allow-host` lists, not only to their
     /// addresses: see [`EgressPolicy::with_sni_enforcement`].
     enforce_sni: bool,
+    /// Hosts whose traffic is left out of the egress counter, when any.
+    uncounted: Option<Arc<Uncounted>>,
 }
+
+/// Hosts whose traffic is the platform's own, such as the store behind a mounted
+/// filesystem, and the addresses the gateway's resolver gave for them. A guest
+/// picks neither: an answer from a resolver of its own is never learned.
+#[derive(Debug)]
+struct Uncounted {
+    hosts: Vec<String>,
+    addresses: Mutex<HashSet<IpAddr>>,
+}
+
+/// Addresses kept for [`Uncounted`] at most; past it they are learned afresh.
+const MAX_UNCOUNTED_IPS: usize = 4096;
 
 /// Open an audit file in a machine's directory to append to, creating it
 /// readable and writable by its owner only (whatever the umask): never through
@@ -748,6 +762,7 @@ impl EgressPolicy {
             signal_log: None,
             decision_log: None,
             enforce_sni: false,
+            uncounted: None,
         }
     }
 
@@ -771,6 +786,7 @@ impl EgressPolicy {
             signal_log: None,
             decision_log: None,
             enforce_sni: false,
+            uncounted: None,
         }
     }
 
@@ -1091,6 +1107,75 @@ impl EgressPolicy {
             .rewrite(text);
     }
 
+    /// Leave traffic to `hosts` out of the machine's egress counter. Whether it is
+    /// allowed is still the policy's to decide.
+    pub fn with_uncounted_hosts(mut self, hosts: &[String]) -> Self {
+        let hosts: Vec<String> = hosts
+            .iter()
+            .filter_map(|host| dns::normalize_hostname(host))
+            .collect();
+        self.uncounted = (!hosts.is_empty()).then(|| {
+            Arc::new(Uncounted {
+                hosts,
+                addresses: Mutex::new(HashSet::new()),
+            })
+        });
+        self
+    }
+
+    /// Whether the answer to `query` names addresses of an uncounted host. As for
+    /// the allow list, only a plain query is asked: a resolver that echoed records
+    /// the guest wrote into it would let the guest choose the addresses.
+    pub(crate) fn uncounted_query(&self, query: &[u8]) -> bool {
+        self.uncounted.as_ref().is_some_and(|uncounted| {
+            dns::is_plain_query(query)
+                && dns::question_name(query)
+                    .and_then(|name| dns::normalize_hostname(&name))
+                    .is_some_and(|name| uncounted.hosts.contains(&name))
+        })
+    }
+
+    /// Keep the addresses in the `answer` to an [uncounted query](Self::uncounted_query).
+    /// They do not expire: a connection outlives the answer that led to it.
+    pub(crate) fn learn_uncounted(&self, answer: &[u8]) {
+        let Some(uncounted) = &self.uncounted else {
+            return;
+        };
+        let Ok(mut addresses) = uncounted.addresses.lock() else {
+            return;
+        };
+        if addresses.len() >= MAX_UNCOUNTED_IPS {
+            addresses.clear();
+        }
+        addresses.extend(dns::answer_ip_records(answer).into_iter().map(|(ip, _)| ip));
+    }
+
+    /// Whether a guest frame goes to an uncounted host.
+    pub(crate) fn uncounted_frame(&self, frame: &[u8]) -> bool {
+        use smoltcp::wire::{EthernetFrame, EthernetProtocol, Ipv4Packet, Ipv6Packet};
+        let Some(uncounted) = &self.uncounted else {
+            return false;
+        };
+        let Ok(ethernet) = EthernetFrame::new_checked(frame) else {
+            return false;
+        };
+        let to = match ethernet.ethertype() {
+            EthernetProtocol::Ipv4 => Ipv4Packet::new_checked(ethernet.payload())
+                .ok()
+                .map(|packet| IpAddr::V4(packet.dst_addr())),
+            EthernetProtocol::Ipv6 => Ipv6Packet::new_checked(ethernet.payload())
+                .ok()
+                .map(|packet| IpAddr::V6(packet.dst_addr())),
+            _ => None,
+        };
+        to.is_some_and(|to| {
+            uncounted
+                .addresses
+                .lock()
+                .is_ok_and(|addresses| addresses.contains(&to))
+        })
+    }
+
     /// Whether a watchlist is attached, so callers can skip work when not.
     pub fn watching(&self) -> bool {
         self.watchlist.is_some()
@@ -1318,6 +1403,7 @@ impl EgressPolicy {
             signal_log: self.signal_log.clone(),
             decision_log: self.decision_log.clone(),
             enforce_sni: self.enforce_sni,
+            uncounted: self.uncounted.clone(),
         }
     }
 

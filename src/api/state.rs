@@ -2055,6 +2055,7 @@ pub fn resource_spec_to_vm_resources(spec: &ResourceSpec, network: bool) -> VmRe
         cache_disk: None,
         disk_volumes: spec.disk_volumes.clone(),
         volume_mounts: Vec::new(),
+        uncounted_hosts: Vec::new(),
         block_private: None,
         enforce_sni: spec.enforce_sni,
         allowed_cidrs: spec.allowed_cidrs.clone(),
