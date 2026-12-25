@@ -314,6 +314,39 @@ fn held_checkpoint(store: &Path, id: &str) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+/// Record a checkpoint captured here unless the store already holds it whole
+/// under another directory: a restore that did not wait for the capture to be
+/// published imported its artifact. The record stays with that copy, since the
+/// restore's extracted tree and lazy disks are tied to its path. Returns
+/// whether `record` was written.
+pub(crate) fn record_unless_held(
+    store: &Path,
+    record: &store::LineageRecord,
+) -> std::io::Result<bool> {
+    if store::record_new_lineage(store, record)? {
+        return Ok(true);
+    }
+    // One still streaming in is held once it is in.
+    #[cfg(unix)]
+    wait_for_import(store, &record.id);
+    // An id is only a file's own claim, so what is held must be the same
+    // checkpoint, as the machine's next capture is taken against it.
+    let same = held_checkpoint(store, &record.id)
+        .ok()
+        .flatten()
+        .filter(|held| held.as_os_str() != Path::new(&record.path).as_os_str())
+        .is_some_and(|held| {
+            matches!(
+                (store::index_digest(&held), store::index_digest(Path::new(&record.path))),
+                (Ok(held), Ok(ours)) if held == ours
+            )
+        });
+    if same {
+        return Ok(false);
+    }
+    store::record_lineage(store, record).map(|()| true)
+}
+
 /// File inside a materialized tree holding the token its record repeats.
 const MATERIALIZED_TOKEN: &str = ".smolvm-materialized";
 
@@ -1561,6 +1594,60 @@ mod tests {
         let started = std::time::Instant::now();
         wait_for_import(&store, ID);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// A restore can import a capture's artifact before the capture itself is
+    /// published in the background; what the restore is tied to must stay.
+    #[test]
+    fn a_capture_published_late_leaves_the_copy_a_restore_imported() {
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        let root = tempfile::TempDir::new().unwrap();
+        let store = root.path().join("store");
+        let copy = |name: &str, bytes: &[u8]| {
+            let directory = published_dir(&store).join(name);
+            let _ = std::fs::remove_dir_all(&directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            let mut writer = store::Writer::new(&store, &directory).unwrap();
+            let disk = writer
+                .ingest("disks/0", bytes.len() as u64, 0o600, &mut &*bytes)
+                .unwrap();
+            let mut manifest = smolvm_pack::format::PackManifest::new(
+                "vm://test".into(),
+                "none".into(),
+                "linux/amd64".into(),
+                "linux/amd64".into(),
+            );
+            manifest.created = "2026-01-01T00:00:00Z".into();
+            writer.finish(&directory, manifest, vec![disk]).unwrap();
+            store::LineageRecord {
+                id: ID.into(),
+                parent: None,
+                machine: "m".into(),
+                created_at: "t".into(),
+                path: directory.to_string_lossy().into_owned(),
+            }
+        };
+        let recorded = || store::find_lineage(&store, ID).unwrap().unwrap().path;
+        let captured = copy("m-1.checkpoint", b"captured");
+        assert!(record_unless_held(&store, &captured).unwrap());
+        assert_eq!(recorded(), captured.path);
+
+        let import = format!("{ID}.checkpoint");
+        let imported = copy(&import, b"captured");
+        store::record_lineage(&store, &imported).unwrap();
+        assert!(!record_unless_held(&store, &captured).unwrap());
+        assert_eq!(recorded(), imported.path);
+
+        // One that only claims the id does not stand in for the capture.
+        copy(&import, b"another one");
+        assert!(record_unless_held(&store, &captured).unwrap());
+        assert_eq!(recorded(), captured.path);
+
+        // Nor does one that is gone.
+        store::record_lineage(&store, &imported).unwrap();
+        std::fs::remove_dir_all(&imported.path).unwrap();
+        assert!(record_unless_held(&store, &captured).unwrap());
+        assert_eq!(recorded(), captured.path);
     }
 
     #[test]

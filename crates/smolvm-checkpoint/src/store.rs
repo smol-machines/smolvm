@@ -1072,6 +1072,16 @@ pub struct LineageRecord {
 
 /// Record a published checkpoint in the store's lineage index.
 pub fn record_lineage(store: &Path, record: &LineageRecord) -> io::Result<()> {
+    write_lineage(store, record, true).map(|_| ())
+}
+
+/// [`record_lineage`] unless the store has a record of this checkpoint
+/// already. Returns whether it was recorded.
+pub fn record_new_lineage(store: &Path, record: &LineageRecord) -> io::Result<bool> {
+    write_lineage(store, record, false)
+}
+
+fn write_lineage(store: &Path, record: &LineageRecord, replace: bool) -> io::Result<bool> {
     if !valid_generation_id(&record.id) {
         return Err(invalid("invalid checkpoint generation id"));
     }
@@ -1085,9 +1095,16 @@ pub fn record_lineage(store: &Path, record: &LineageRecord) -> io::Result<()> {
         .tempfile_in(&dir)?;
     temp.write_all(&serde_json::to_vec(record)?)?;
     temp.as_file().sync_all()?;
-    temp.persist(&final_path).map_err(|error| error.error)?;
+    if replace {
+        temp.persist(&final_path).map_err(|error| error.error)?;
+    } else if let Err(error) = temp.persist_noclobber(&final_path) {
+        return match error.error.kind() {
+            io::ErrorKind::AlreadyExists => Ok(false),
+            _ => Err(error.error),
+        };
+    }
     File::open(&dir)?.sync_all()?;
-    Ok(())
+    Ok(true)
 }
 
 /// A checkpoint directory in `store` from which generation `id` can still be
