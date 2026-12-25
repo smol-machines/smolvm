@@ -240,25 +240,36 @@ fn configure_daemon_socket_access(
     std::fs::set_permissions(sock, std::fs::Permissions::from_mode(mode))
 }
 
-#[cfg(unix)]
-fn bind_daemon_listener(sock: &Path) -> io::Result<UdsListener> {
-    let (mode, group) = current_daemon_socket_access()?;
-    // AF_UNIX socket nodes start at 0777 minus umask. Restrict the node during
-    // bind/listen itself so an unrelated process cannot queue a connection in
-    // the interval before the final ownership update.
-    let socket_umask = libc::mode_t::try_from(0o777_u32 & !mode).map_err(|_| {
+#[cfg(target_os = "linux")]
+fn bind_with_mode(path: &Path, mode: u32) -> io::Result<UdsListener> {
+    UdsListener::bind_with_mode(path, mode)
+}
+
+/// macOS cannot set the mode of an unbound socket, which leaves the umask.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn bind_with_mode(path: &Path, mode: u32) -> io::Result<UdsListener> {
+    let umask = libc::mode_t::try_from(0o777_u32 & !mode).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid CUDA daemon socket mode",
         )
     })?;
+    // SAFETY: umask only swaps the process's file mode mask.
+    let previous = unsafe { libc::umask(umask) };
+    let listener = UdsListener::bind(path);
+    unsafe { libc::umask(previous) };
+    listener
+}
+
+#[cfg(unix)]
+fn bind_daemon_listener(sock: &Path) -> io::Result<UdsListener> {
+    let (mode, group) = current_daemon_socket_access()?;
+    // Restrict the node as it is created, so an unrelated process cannot queue
+    // a connection in the interval before the final ownership update.
     // A path too long for a socket address is bound through a private alias
-    // directory, which that mask would make unusable: make it first.
+    // directory. On macOS it must exist before `bind_with_mode` sets its umask.
     let address = krun_socket::SocketPath::new(sock)?;
-    let old_umask = unsafe { libc::umask(socket_umask) };
-    let listener = UdsListener::bind(address.path());
-    unsafe { libc::umask(old_umask) };
-    let listener = listener?;
+    let listener = bind_with_mode(address.path(), mode)?;
     configure_daemon_socket_access(sock, mode, group)?;
     Ok(listener)
 }
@@ -8113,6 +8124,18 @@ mod domain_tests {
             assign_machine_domain_in(&records, &vm, Some(&elsewhere)).unwrap(),
             "eeeeeeeeeeeeeeee"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_is_created_with_the_mode_asked_for() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let sock = root.path().join("s");
+        let _listener = bind_with_mode(&sock, 0o600).unwrap();
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(is_alive(&sock));
     }
 
     /// The socket lives in the user's data directory, however deep that is.
