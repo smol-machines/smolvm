@@ -7843,18 +7843,19 @@ pub async fn publish_cache_disk(
     let base = req.base.clone();
     let flattening = progress.clone();
     let flatten_started = std::time::Instant::now();
-    let staged = tokio::task::spawn_blocking(move || -> Result<StagedBase, ApiError> {
-        let _guard = guard;
-        // A machine that never started has no layer yet: its cache is the base.
-        let top = if layer.exists() {
-            layer
-        } else {
-            cache.base.clone()
-        };
-        flatten_staged(&top, &flatten_dir, &base, &flattening)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("task error: {e}")))??;
+    let (staged, written) =
+        tokio::task::spawn_blocking(move || -> Result<(StagedBase, Written), ApiError> {
+            let _guard = guard;
+            // A machine that never started has no layer yet: its cache is the base.
+            let top = if layer.exists() {
+                layer
+            } else {
+                cache.base.clone()
+            };
+            flatten_staged(&top, &cache.base, &flatten_dir, &base, &flattening)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("task error: {e}")))??;
     let flatten_elapsed = flatten_started.elapsed();
 
     // The hash reads the staged copy alongside the upload instead of before it,
@@ -7906,6 +7907,9 @@ pub async fn publish_cache_disk(
         flatten_ms = flatten_elapsed.as_millis() as u64,
         hash_and_upload_ms = transfer_elapsed.as_millis() as u64,
         install_ms = install_started.elapsed().as_millis() as u64,
+        parent = %written.parent,
+        written_bytes = written.bytes,
+        written_ranges = written.ranges,
         "published cache disk"
     );
     crate::api::cache_base_budget::make_room(&state).await;
@@ -8286,31 +8290,51 @@ impl Drop for StagedBase {
     }
 }
 
+/// Upper bound in whole clusters, including explicit zeros and rewrites.
+struct Written {
+    parent: String,
+    bytes: Option<u64>,
+    ranges: Option<usize>,
+}
+
 /// Flatten `top` into a hidden partial file in `dir`, named for `base`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn flatten_staged(
     top: &std::path::Path,
+    parent: &std::path::Path,
     dir: &std::path::Path,
     base: &str,
     progress: &crate::api::progress::Progress,
-) -> Result<StagedBase, ApiError> {
+) -> Result<(StagedBase, Written), ApiError> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     let staged = StagedBase(dir.join(format!(".{base}.{}.{stamp}.partial", std::process::id())));
-    crate::agent::fork::flatten_standalone(top, staged.path(), &|| progress.touch())
+    let stats = crate::agent::fork::flatten_cache(top, parent, staged.path(), &|| progress.touch())
         .map_err(ApiError::from)?;
-    Ok(staged)
+    Ok((
+        staged,
+        Written {
+            parent: parent
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            bytes: stats.map(|s| s.0),
+            ranges: stats.map(|s| s.1),
+        },
+    ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn flatten_staged(
     _top: &std::path::Path,
+    _parent: &std::path::Path,
     _dir: &std::path::Path,
     _base: &str,
     _progress: &crate::api::progress::Progress,
-) -> Result<StagedBase, ApiError> {
+) -> Result<(StagedBase, Written), ApiError> {
     Err(ApiError::BadRequest(
         "cache disks are not supported on this host".into(),
     ))
