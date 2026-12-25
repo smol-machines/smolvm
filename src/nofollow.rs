@@ -1832,7 +1832,12 @@ mod tests {
         // far longer than a path may be, so made as a machine would make it:
         // each level in the one before
         let mut deep = pin_dir(dir.path(), &["s"], false).unwrap();
-        for _ in 0..3000 {
+        // macOS takes far longer over each level the deeper it is
+        for _ in 0..if cfg!(target_os = "linux") {
+            3000
+        } else {
+            2000
+        } {
             deep = deep.pin("d", true).unwrap();
         }
         drop(deep);
