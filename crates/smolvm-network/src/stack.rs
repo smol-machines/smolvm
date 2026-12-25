@@ -300,7 +300,8 @@ fn run_network_stack(
         config.gateway_ipv4
     );
     let clock = StdInstant::now();
-    let mut device = VirtioNetworkDevice::new(queues.clone(), config.mtu);
+    let mut device =
+        VirtioNetworkDevice::new(queues.clone(), config.mtu).with_egress(egress.clone());
     let mut interface = create_interface(&mut device, &config, sequence_seed);
     let mut sockets = SocketSet::new(vec![]);
     let dns_routing = DnsRouting {
@@ -1080,8 +1081,7 @@ struct DnsGateway {
 struct PendingDnsUdp {
     endpoint: smoltcp::wire::IpEndpoint,
     local_address: Option<IpAddress>,
-    /// Whether to learn A/AAAA answer records into the egress allow-list.
-    learn: bool,
+    learn: Learn,
 }
 
 impl DnsGateway {
@@ -1141,9 +1141,29 @@ enum DnsDecision {
     /// Answer the guest immediately with these raw DNS message bytes
     /// (blocked -> NXDOMAIN, unparseable -> SERVFAIL).
     Immediate(Vec<u8>),
-    /// Forward the query upstream via the offload thread; `learn` records the
-    /// answer's A/AAAA IPs into the egress allow-list when it returns.
-    Forward { learn: bool },
+    /// Forward the query upstream via the offload thread; `learn` says what the
+    /// answer's A/AAAA IPs are kept for when it returns.
+    Forward { learn: Learn },
+}
+
+/// What the addresses in a DNS answer are kept for.
+#[derive(Clone, Copy)]
+struct Learn {
+    /// The egress allow-list admits them.
+    allow: bool,
+    /// The egress counter leaves out what is sent to them.
+    uncount: bool,
+}
+
+impl Learn {
+    fn keep(self, egress: &EgressPolicy, answer: &[u8]) {
+        if self.allow {
+            egress.learn_dns_answer(answer);
+        }
+        if self.uncount {
+            egress.learn_uncounted(answer);
+        }
+    }
 }
 
 /// Classify a query under the allow-host policy. When the DNS filter is
@@ -1224,7 +1244,12 @@ fn classify_dns_query(query: &[u8], egress: &EgressPolicy, routing: &DnsRouting)
         {
             return DnsDecision::Immediate(dns::error_response(query, dns::DNS_RCODE_SERVFAIL));
         }
-        return DnsDecision::Forward { learn: false };
+        return DnsDecision::Forward {
+            learn: Learn {
+                allow: false,
+                uncount: egress.uncounted_query(query),
+            },
+        };
     }
     match dns::question_name(query) {
         // Addresses are learned from the answer, so the question must be a
@@ -1234,7 +1259,12 @@ fn classify_dns_query(query: &[u8], egress: &EgressPolicy, routing: &DnsRouting)
         Some(_) if !dns::is_plain_query(query) => {
             DnsDecision::Immediate(dns::error_response(query, dns::DNS_RCODE_SERVFAIL))
         }
-        Some(name) if egress.hostname_allowed(&name) => DnsDecision::Forward { learn: true },
+        Some(name) if egress.hostname_allowed(&name) => DnsDecision::Forward {
+            learn: Learn {
+                allow: true,
+                uncount: egress.uncounted_query(query),
+            },
+        },
         Some(name) => {
             virtio_net_log!(
                 "virtio-net: blocking DNS query by allow-host policy name={}",
@@ -1332,9 +1362,7 @@ fn deliver_dns_responses(
     while let Ok(response) = from_relay.try_recv() {
         if let Some(pending) = gateway.pending_udp.remove(&response.id) {
             if let Some(answer) = response.answer {
-                if pending.learn {
-                    egress.learn_dns_answer(&answer);
-                }
+                pending.learn.keep(egress, &answer);
                 let socket = sockets.get_mut::<UdpSocket>(dns_socket_handle);
                 let response_meta = UdpMetadata {
                     endpoint: pending.endpoint,
@@ -1356,9 +1384,7 @@ fn deliver_dns_responses(
             if socket.may_send() {
                 let now = StdInstant::now();
                 if let Some(answer) = response.answer {
-                    if pending.learn {
-                        egress.learn_dns_answer(&answer);
-                    }
+                    pending.learn.keep(egress, &answer);
                     frame_dns_tcp_response(conn, &answer);
                     conn.deadline = Some(now + DNS_TCP_IDLE_TIMEOUT);
                 } else {
@@ -1494,7 +1520,7 @@ fn fill_dns_tcp_rx(socket: &mut tcp::Socket<'_>, rx: &mut Vec<u8>, len: usize) {
 #[derive(Clone, Copy)]
 struct DnsTcpPending {
     id: u64,
-    learn: bool,
+    learn: Learn,
 }
 
 /// Service an ordered sequence of length-prefixed DNS queries on each TCP
@@ -2538,6 +2564,61 @@ mod tests {
                 DnsDecision::Forward { .. } => panic!("forwarded"),
             }
         }
+    }
+
+    // Only addresses the gateway's resolver gave for a named host are left out of
+    // the egress counter, and being left out opens nothing the policy closes.
+    #[test]
+    fn traffic_to_an_uncounted_host_is_not_metered() {
+        use crate::dns_cache::tests::query;
+        use smoltcp::phy::Device;
+        let routing = DnsRouting {
+            upstream: Ipv4Addr::new(192, 0, 2, 53),
+            gateway: Ipv4Addr::new(100, 96, 0, 1),
+            #[cfg(unix)]
+            switch: None,
+        };
+        let answered = |mut message: Vec<u8>, ip: [u8; 4]| {
+            message[2] |= 0x80;
+            message[7] = 1;
+            message.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            message.extend_from_slice(&ip);
+            message
+        };
+        let egress = EgressPolicy::new(Some(&["198.51.100.0/24".to_string()]), None)
+            .with_uncounted_hosts(&["Store.example".to_string()]);
+        let resolve = |question: Vec<u8>, ip: [u8; 4]| {
+            let DnsDecision::Forward { learn } = classify_dns_query(&question, &egress, &routing)
+            else {
+                panic!("not forwarded");
+            };
+            learn.keep(&egress, &answered(question, ip));
+        };
+        resolve(query(1, "STORE.example", 1, false), [203, 0, 113, 1]);
+        resolve(query(2, "other.example", 1, false), [203, 0, 113, 2]);
+        resolve(query(3, "x.store.example", 1, false), [203, 0, 113, 3]);
+        // A record the guest put in its own question teaches nothing.
+        let mut forged = answered(query(4, "store.example", 1, false), [203, 0, 113, 4]);
+        forged[2] &= 0x7f;
+        let DnsDecision::Forward { learn } = classify_dns_query(&forged, &egress, &routing) else {
+            panic!("not forwarded");
+        };
+        assert!(!learn.uncount);
+
+        let queues = NetworkFrameQueues::shared(8);
+        let mut device = VirtioNetworkDevice::new(queues.clone(), 1500).with_egress(egress.clone());
+        let mut metered = |ip: [u8; 4]| {
+            let before = queues.egress_bytes();
+            queues.guest_to_host.push(tcp_syn_frame(ip, 443)).unwrap();
+            assert!(device.stage_next_frame().is_some());
+            drop(device.receive(smoltcp::time::Instant::ZERO).unwrap());
+            queues.egress_bytes() > before
+        };
+        assert!(!metered([203, 0, 113, 1]));
+        for counted in [2, 3, 4] {
+            assert!(metered([203, 0, 113, counted]), "{counted}");
+        }
+        assert!(!egress.allows(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))));
     }
 
     #[test]

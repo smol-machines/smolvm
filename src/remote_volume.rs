@@ -44,6 +44,28 @@ pub struct FilesystemAccess {
     pub endpoint: String,
     /// The machine's pass. It opens this filesystem and nothing else.
     pub pass: String,
+    /// The host that keeps the filesystem's files, when the API names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+}
+
+/// The hosts that serve the filesystems among `volumes`: each one's API and store.
+/// Keeping a filesystem in step is the platform's traffic, not the workload's.
+pub fn filesystem_hosts(volumes: &[RemoteVolume]) -> Vec<String> {
+    let mut hosts: Vec<String> = volumes
+        .iter()
+        .filter_map(|volume| volume.access.as_ref())
+        .flat_map(|access| [Some(access.endpoint.as_str()), access.store.as_deref()])
+        .flatten()
+        .map(|url| {
+            let host = url.split_once("://").map_or(url, |(_, rest)| rest);
+            host.split(['/', ':']).next().unwrap_or(host).to_owned()
+        })
+        .filter(|host| !host.is_empty())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
 }
 
 impl std::fmt::Debug for FilesystemAccess {
@@ -331,8 +353,9 @@ mod tests {
     #[test]
     fn an_account_filesystem_needs_a_name_a_folder_and_its_pass() {
         let access = FilesystemAccess {
-            endpoint: "https://api.example".into(),
+            endpoint: "https://api.example:8443/v1".into(),
             pass: "secret".into(),
+            store: Some("store.example".into()),
         };
         let volume = filesystem("work", "/work", true, access.clone()).unwrap();
         assert!(!format!("{volume:?}").contains("secret"));
@@ -344,6 +367,10 @@ mod tests {
         // A record keeps it, and one written before it existed still loads.
         let json = serde_json::to_string(&volume).unwrap();
         assert_eq!(serde_json::from_str::<RemoteVolume>(&json).unwrap(), volume);
+        assert_eq!(
+            filesystem_hosts(&[volume.clone(), volume.clone()]),
+            ["api.example", "store.example"]
+        );
         let old = r#"{"source":"s3://b","target":"/m","read_only":false}"#;
         assert!(serde_json::from_str::<RemoteVolume>(old)
             .unwrap()
