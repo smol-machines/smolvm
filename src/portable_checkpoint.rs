@@ -2523,6 +2523,7 @@ pub(crate) fn capture_to_path_with_source_release(
         false,
         |_| Ok(()),
         None,
+        None,
         crate::checkpoint_store::WriteOptions::default(),
     )
 }
@@ -2581,22 +2582,72 @@ pub(crate) fn capture_to_path_deferring_retention(
         false,
         |_| Ok(()),
         Some(&mut deferred),
+        None,
         crate::checkpoint_store::WriteOptions::default(),
     )?;
     Ok((result, deferred))
 }
 
-/// Capture a live checkpoint into the content-addressed `store`, publishing
-/// the stored checkpoint directory at `output`. Only chunks the store lacks
-/// are compressed and written; no ancestor generations are retained in it.
+/// A stored checkpoint complete in its staging directory, readable there, and
+/// not yet durable or published. Dropping it, like a crash, leaves the store
+/// as it was: staging is not a checkpoint, and an abandoned one is pruned.
+pub(crate) struct UnpublishedCheckpoint {
+    directory: tempfile::TempDir,
+    writer: crate::checkpoint_store::Writer,
+    output: PathBuf,
+    store: Option<PathBuf>,
+    record: crate::checkpoint_store::LineageRecord,
+}
+
+impl UnpublishedCheckpoint {
+    /// Where the checkpoint can be read until it is published.
+    pub(crate) fn directory(&self) -> &Path {
+        self.directory.path()
+    }
+
+    /// Make the checkpoint durable, then publish it and record its lineage.
+    fn publish(mut self) -> Result<()> {
+        self.writer
+            .sync(self.directory.path())
+            .map_err(|e| Error::agent("finish checkpoint index", e.to_string()))?;
+        crate::checkpoint_store::publish(self.directory.path(), &self.output)
+            .map_err(|e| Error::agent("publish stored checkpoint", e.to_string()))?;
+        if let Some(store) = self.store.as_ref() {
+            self.record.path = self
+                .output
+                .canonicalize()
+                .unwrap_or_else(|_| self.output.clone())
+                .to_string_lossy()
+                .into_owned();
+            if let Err(error) = crate::checkpoint_store::record_lineage(store, &self.record) {
+                tracing::warn!(%error, "checkpoint lineage not recorded in store");
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the checkpoint durable and publish it, after which the machine's
+    /// next capture is a delta of it.
+    pub(crate) fn publish_as_head(self) -> Result<()> {
+        let (name, id) = (self.record.machine.clone(), self.record.id.clone());
+        self.publish()?;
+        set_checkpoint_head(&name, &id);
+        Ok(())
+    }
+}
+
+/// Capture a live checkpoint into the content-addressed `store`, for the
+/// caller to publish at `output`. Only chunks the store lacks are compressed
+/// and written; no ancestor generations are retained in it.
 pub(crate) fn capture_to_store(
     name: &str,
     output: &Path,
     store: &Path,
     name_storage_volume: bool,
     release_source: impl FnOnce(),
-) -> Result<CaptureResult> {
-    capture_with_completion(
+) -> Result<(CaptureResult, UnpublishedCheckpoint)> {
+    let mut unpublished = None;
+    let result = capture_with_completion(
         name,
         output,
         &CaptureOptions {
@@ -2609,11 +2660,15 @@ pub(crate) fn capture_to_store(
         false,
         |_| Ok(()),
         None,
+        Some(&mut unpublished),
         crate::checkpoint_store::WriteOptions {
             trust_existing_objects: true,
             defer_object_sync: true,
         },
-    )
+    )?;
+    let unpublished = unpublished
+        .ok_or_else(|| Error::agent("stored checkpoint", "the capture staged no checkpoint"))?;
+    Ok((result, unpublished))
 }
 
 /// Durable lifecycle boundaries for an owner coordinating a pause.
@@ -2646,6 +2701,7 @@ pub fn capture_and_stop_to_path(
         true,
         publish_resume_point,
         None,
+        None,
         crate::checkpoint_store::WriteOptions::default(),
     )
 }
@@ -2660,6 +2716,7 @@ fn capture_with_completion(
     stop_after_capture: bool,
     mut publish_resume_point: impl FnMut(PauseCaptureStage) -> Result<()>,
     defer_retain: Option<&mut Option<DeferredRetain>>,
+    defer_publish: Option<&mut Option<UnpublishedCheckpoint>>,
     writer_options: crate::checkpoint_store::WriteOptions,
 ) -> Result<CaptureResult> {
     let started = std::time::Instant::now();
@@ -2688,13 +2745,12 @@ fn capture_with_completion(
     // immediately before capture so this fast preflight is never trusted for
     // the consistency boundary.
     let (_, frozen) = validated_capture_source(name, options.host_mounts, stop_after_capture)?;
-    // A frozen source stays frozen for its branches: it cannot be stopped by a
-    // pause, and its RAM is captured whole rather than streamed into a store.
-    if frozen && (stop_after_capture || options.store_dir.is_some()) {
+    // A frozen source stays frozen for its branches: a pause cannot stop it.
+    if frozen && stop_after_capture {
         return Err(Error::agent_conflict(
             "checkpoint machine",
             format!(
-                "machine '{name}' is frozen as a branch base; it can only be captured as a full standalone checkpoint"
+                "machine '{name}' is frozen as a branch base; it can be checkpointed but not paused"
             ),
         ));
     }
@@ -3599,7 +3655,7 @@ fn capture_with_completion(
             }
         }
         let stats = writer
-            .finish(directory.path(), manifest, files)
+            .write_index(directory.path(), manifest, files)
             .map_err(|e| Error::agent("finish checkpoint index", e.to_string()))?;
         tracing::info!(
             new_logical_bytes = stats.new_logical_bytes,
@@ -3608,26 +3664,30 @@ fn capture_with_completion(
             zero_bytes = stats.zero_bytes,
             "checkpoint objects stored"
         );
-        crate::checkpoint_store::publish(directory.path(), output)
-            .map_err(|e| Error::agent("publish stored checkpoint", e.to_string()))?;
-        log_phase(name, "capture_store_publish", &mut phase);
-        if let Some(store) = store.as_ref() {
-            let published = output
-                .canonicalize()
-                .unwrap_or_else(|_| output.to_path_buf());
-            if let Err(error) = crate::checkpoint_store::record_lineage(
-                store,
-                &crate::checkpoint_store::LineageRecord {
-                    id: checkpoint_id.clone(),
-                    parent: vm.checkpoint_head.clone(),
-                    machine: name.to_string(),
-                    created_at: checkpoint_created_at.clone(),
-                    path: published.to_string_lossy().into_owned(),
-                },
-            ) {
-                tracing::warn!(%error, "checkpoint lineage not recorded in store");
+        let unpublished = UnpublishedCheckpoint {
+            directory,
+            writer,
+            output: output.to_path_buf(),
+            store,
+            record: crate::checkpoint_store::LineageRecord {
+                id: checkpoint_id.clone(),
+                parent: vm.checkpoint_head.clone(),
+                machine: name.to_string(),
+                created_at: checkpoint_created_at.clone(),
+                path: String::new(),
+            },
+        };
+        let published = match defer_publish {
+            Some(deferred) => {
+                *deferred = Some(unpublished);
+                false
             }
-        }
+            None => {
+                unpublished.publish()?;
+                log_phase(name, "capture_store_publish", &mut phase);
+                true
+            }
+        };
         if stop_after_capture {
             publish_resume_point(PauseCaptureStage::Durable)?;
             pause.stop(name)?;
@@ -3637,7 +3697,9 @@ fn capture_with_completion(
                 captured_disks.as_deref(),
             );
         }
-        set_checkpoint_head(name, &checkpoint_id);
+        if published {
+            set_checkpoint_head(name, &checkpoint_id);
+        }
         return Ok(CaptureResult {
             size_bytes: stats.new_bytes,
             reused_bytes: stats.reused_bytes,
