@@ -737,6 +737,40 @@ fn reserve_host_file_mapping(live: &std::sync::atomic::AtomicUsize, held: usize)
 /// more than a single host-side gather plus one big transfer.
 const ZC_DIRECT_MAX_SEGMENTS: usize = 16;
 
+/// Most bytes a connection stages at once; a longer transfer goes through the
+/// same buffer in several DMAs. The buffer stays pinned for as long as the
+/// connection lives and a guest may hold many connections, so sized by the
+/// transfer it could take the guest's RAM over again for each of them.
+const MAX_STAGING_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Split `segments` into consecutive runs of at most `max` bytes each, cutting
+/// a segment that crosses the end of a run. Each run comes with its length.
+fn staging_runs(
+    segments: &[(u64, u64)],
+    max: u64,
+) -> impl Iterator<Item = (Vec<(u64, u64)>, u64)> + '_ {
+    let mut rest = segments.iter().copied();
+    let mut cut: Option<(u64, u64)> = None;
+    std::iter::from_fn(move || {
+        let mut run = Vec::new();
+        let mut size = 0u64;
+        while size < max {
+            let Some((gpa, len)) = cut.take().or_else(|| rest.next()) else {
+                break;
+            };
+            let take = len.min(max - size);
+            if take < len {
+                cut = Some((gpa + take, len - take));
+            }
+            if take > 0 {
+                run.push((gpa, take));
+                size += take;
+            }
+        }
+        (size > 0).then_some((run, size))
+    })
+}
+
 /// Translate a guest-physical range `[gpa, gpa+len)` to a host address, finding
 /// the `(gpa_start, hva, len)` region that contains it. The whole range must lie
 /// in one region (guest buffers are page-pinned and never straddle the PCI hole).
@@ -2597,24 +2631,29 @@ impl Backend for GpuBackend {
             }
             return Ok(());
         }
-        // Heavily fragmented: gather into one pinned staging buffer and issue a
-        // single DMA, avoiding thousands of tiny per-segment transfers. Every
-        // segment is validated here, before the buffer is sized from the sum.
+        // Heavily fragmented: gather into the pinned staging buffer and issue
+        // one DMA per buffer filled, avoiding thousands of tiny per-segment
+        // transfers. Every segment is validated here, before anything is copied.
         let total = gpa_segments_total(&self.guest_ram, segments)?;
-        if let Some(stg) = self.ensure_staging(total as usize) {
-            let mut off = 0usize;
-            for &(gpa, len) in segments {
-                let src = self.gpa_to_host(gpa, len)?;
-                unsafe { std::ptr::copy_nonoverlapping(src, stg.add(off), len as usize) };
-                off += len as usize;
+        if let Some(stg) = self.ensure_staging(total) {
+            let mut done = 0u64;
+            for (run, size) in staging_runs(segments, MAX_STAGING_BYTES) {
+                let mut off = 0usize;
+                for (gpa, len) in run {
+                    let src = self.gpa_to_host(gpa, len)?;
+                    unsafe { std::ptr::copy_nonoverlapping(src, stg.add(off), len as usize) };
+                    off += len as usize;
+                }
+                unsafe {
+                    chk((self.memcpy_htod)(
+                        dptr + done,
+                        stg as *const c_void,
+                        size as usize,
+                    ))?
+                };
+                done += size;
             }
-            return unsafe {
-                chk((self.memcpy_htod)(
-                    dptr,
-                    stg as *const c_void,
-                    total as usize,
-                ))
-            };
+            return Ok(());
         }
         // No staging available → fall back to direct per-segment DMA.
         let mut off = 0u64;
@@ -2659,19 +2698,29 @@ impl Backend for GpuBackend {
             }
             return Ok(());
         }
-        // Heavily fragmented: one DMA into pinned staging, then scatter to the
-        // guest segments. Every segment is validated here, before the buffer is
-        // sized from the sum.
+        // Heavily fragmented: DMA into pinned staging, then scatter to the
+        // guest segments, one buffer at a time. Every segment is validated
+        // here, before anything is copied.
         let total = gpa_segments_total(&self.guest_ram, segments)?;
-        if let Some(stg) = self.ensure_staging(total as usize) {
-            unsafe { chk((self.memcpy_dtoh)(stg as *mut c_void, dptr, total as usize))? };
-            let mut off = 0usize;
-            for &(gpa, len) in segments {
-                let dst = self.gpa_to_host(gpa, len)?;
+        if let Some(stg) = self.ensure_staging(total) {
+            let mut done = 0u64;
+            for (run, size) in staging_runs(segments, MAX_STAGING_BYTES) {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(stg.add(off) as *const u8, dst, len as usize)
+                    chk((self.memcpy_dtoh)(
+                        stg as *mut c_void,
+                        dptr + done,
+                        size as usize,
+                    ))?
                 };
-                off += len as usize;
+                let mut off = 0usize;
+                for (gpa, len) in run {
+                    let dst = self.gpa_to_host(gpa, len)?;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(stg.add(off) as *const u8, dst, len as usize)
+                    };
+                    off += len as usize;
+                }
+                done += size;
             }
             return Ok(());
         }
@@ -5085,7 +5134,7 @@ impl GpuBackend {
             return Ok(());
         }
         let stg = self
-            .ensure_staging(total as usize)
+            .ensure_staging(total)
             .ok_or(super::CUDA_ERROR_NOT_FOUND)?;
         let memfd = {
             use std::os::unix::io::AsRawFd as _;
@@ -5094,48 +5143,45 @@ impl GpuBackend {
                 .ok_or(super::CUDA_ERROR_NOT_FOUND)?
                 .as_raw_fd()
         };
-        let dtoh = self.memcpy_dtoh;
-        let htod = self.memcpy_htod;
-        // Resolve each segment's clone host VA (immutable read of guest_ram).
-        let mut resolved: Vec<(u64, u64, u64)> = Vec::with_capacity(segments.len());
-        let mut off = 0u64;
-        for &(gpa, len) in segments {
-            let hva = gpa_to_hva(&self.proc_mem_regions, gpa, len)?;
-            resolved.push((hva, off, len));
-            off += len;
-        }
-        if to_guest {
-            // D2H: one DMA GPU -> staging, then pwrite each segment into the clone.
-            unsafe { chk(dtoh(stg as *mut c_void, dptr, total as usize))? };
-            for (hva, o, len) in resolved {
+        let mut done = 0u64;
+        for (run, size) in staging_runs(segments, MAX_STAGING_BYTES) {
+            if to_guest {
+                // D2H: GPU -> staging, then pwrite each segment into the clone.
+                unsafe {
+                    chk((self.memcpy_dtoh)(
+                        stg as *mut c_void,
+                        dptr + done,
+                        size as usize,
+                    ))?
+                };
+            }
+            let mut off = 0usize;
+            for (gpa, len) in run {
+                let hva = gpa_to_hva(&self.proc_mem_regions, gpa, len)? as i64;
                 let r = unsafe {
-                    libc::pwrite(
-                        memfd,
-                        stg.add(o as usize) as *const c_void,
-                        len as usize,
-                        hva as i64,
-                    )
+                    let at = stg.add(off) as *mut c_void;
+                    if to_guest {
+                        libc::pwrite(memfd, at, len as usize, hva)
+                    } else {
+                        libc::pread(memfd, at, len as usize, hva)
+                    }
                 };
                 if r < 0 || r as u64 != len {
                     return Err(super::CUDA_ERROR_INVALID_HANDLE);
                 }
+                off += len as usize;
             }
-        } else {
-            // H2D: pread each segment from the clone into staging, then one DMA.
-            for (hva, o, len) in resolved {
-                let r = unsafe {
-                    libc::pread(
-                        memfd,
-                        stg.add(o as usize) as *mut c_void,
-                        len as usize,
-                        hva as i64,
-                    )
+            if !to_guest {
+                // H2D: the segments pread into staging -> GPU.
+                unsafe {
+                    chk((self.memcpy_htod)(
+                        dptr + done,
+                        stg as *const c_void,
+                        size as usize,
+                    ))?
                 };
-                if r < 0 || r as u64 != len {
-                    return Err(super::CUDA_ERROR_INVALID_HANDLE);
-                }
             }
-            unsafe { chk(htod(dptr, stg as *const c_void, total as usize))? };
+            done += size;
         }
         Ok(())
     }
@@ -5187,12 +5233,15 @@ impl GpuBackend {
         }
     }
 
-    /// A pinned host staging buffer of at least `size` bytes, grown on demand and
-    /// reused across transfers. `None` if it cannot be mapped (the caller then
-    /// DMAs each segment directly).
-    fn ensure_staging(&mut self, size: usize) -> Option<*mut u8> {
-        self.staging
-            .ensure(size, self.mem_host_register, self.mem_host_unregister)
+    /// The pinned host staging buffer for a transfer of `total` bytes, grown on
+    /// demand up to [`MAX_STAGING_BYTES`] and reused across transfers. `None` if
+    /// it cannot be mapped (the caller then DMAs each segment directly).
+    fn ensure_staging(&mut self, total: u64) -> Option<*mut u8> {
+        self.staging.ensure(
+            total.min(MAX_STAGING_BYTES) as usize,
+            self.mem_host_register,
+            self.mem_host_unregister,
+        )
     }
 
     /// Translate a guest-physical range `[gpa, gpa+len)` to a host pointer into
@@ -5561,7 +5610,7 @@ mod registered_range_tests {
 
 #[cfg(test)]
 mod gpa_segment_tests {
-    use super::{gpa_segments_total, gpa_to_hva};
+    use super::{gpa_segments_total, gpa_to_hva, staging_runs};
 
     // One 1 MiB guest-RAM region at gpa 0x1000_0000, mapped at host 0x7f00_0000_0000.
     const RAM: [(u64, u64, u64); 1] = [(0x1000_0000, 0x7f00_0000_0000, 1 << 20)];
@@ -5605,6 +5654,37 @@ mod gpa_segment_tests {
         let segments = vec![(0x1000_0000, 1 << 20); 2];
         assert!(gpa_segments_total(&RAM, &segments).is_err());
         assert_eq!(gpa_segments_total(&RAM, &segments[..1]), Ok(1 << 20));
+    }
+
+    // A connection keeps its staging buffer pinned, so a long transfer goes
+    // through it in runs that fit, byte for byte in the order of the list.
+    #[test]
+    fn a_long_transfer_is_staged_in_runs_that_fit() {
+        let segments = [(100, 3), (200, 0), (300, 10), (400, 2), (500, 1)];
+        let runs: Vec<_> = staging_runs(&segments, 4).collect();
+        assert_eq!(
+            runs,
+            [
+                (vec![(100, 3), (300, 1)], 4),
+                (vec![(301, 4)], 4),
+                (vec![(305, 4)], 4),
+                (vec![(309, 1), (400, 2), (500, 1)], 4),
+            ]
+        );
+        let bytes = |list: &[(u64, u64)]| -> Vec<u64> {
+            list.iter().flat_map(|&(gpa, len)| gpa..gpa + len).collect()
+        };
+        for max in 1..20 {
+            let mut staged = Vec::new();
+            for (run, size) in staging_runs(&segments, max) {
+                assert!(size <= max);
+                assert_eq!(run.iter().map(|&(_, len)| len).sum::<u64>(), size);
+                staged.extend(run);
+            }
+            assert_eq!(bytes(&staged), bytes(&segments), "max {max}");
+        }
+        assert_eq!(staging_runs(&[], 4).count(), 0);
+        assert_eq!(staging_runs(&[(100, 0)], 4).count(), 0);
     }
 }
 
