@@ -1850,6 +1850,23 @@ impl VmRecord {
         Ok(Some(ranges))
     }
 
+    /// Stop requiring an egress interceptor on every start, and drop the
+    /// redirect rules that sent traffic to one, as `machine update
+    /// --no-egress-interceptor` does. Says whether the requirement was dropped
+    /// and whether any redirect rule was. For a stopped machine: a running one
+    /// keeps the binding it launched with.
+    pub fn drop_interceptor_requirement(&mut self) -> (bool, bool) {
+        let requirement = self.external_interceptor_required;
+        if requirement {
+            self.external_interceptor_required = false;
+            self.mediated_egress_required = false;
+        }
+        let before = self.egress_rules.len();
+        self.egress_rules
+            .retain(|rule| rule.action != smolvm_protocol::RuleAction::Redirect);
+        (requirement, self.egress_rules.len() != before)
+    }
+
     /// This record after one add/remove amendment of its egress allow list, or
     /// `None` when the update is empty. Hosts are stored as `machine create`
     /// stores them: `allow_hosts` bare (a name and its subdomains),

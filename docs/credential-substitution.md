@@ -462,8 +462,11 @@ machine must be stopped before changing the endpoint.
 
 Stop any monitor process first. To intentionally return a stopped machine to
 normal network egress, run
-`smolvm machine update --name worker --no-egress-interceptor`. The next start
-then uses the machine's regular network policy.
+`smolvm machine update --name worker --no-egress-interceptor`, or send
+`{"noEgressInterceptor":true}` to `POST /api/v1/machines/worker/egress`. The
+next start then uses the machine's regular network policy. `machine status`
+and `GET /api/v1/machines/worker` show whether the requirement is set
+(`egressInterceptorRequired`).
 
 For automatic restarts, pass the same options to the monitor process:
 

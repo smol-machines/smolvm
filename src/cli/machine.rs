@@ -9301,16 +9301,12 @@ impl UpdateCmd {
                 r.allowed_cidrs = next.allowed_cidrs.clone();
                 r.dns_filter_hosts = next.dns_filter_hosts.clone();
             }
-            if self.no_egress_interceptor && r.external_interceptor_required {
-                r.external_interceptor_required = false;
-                r.mediated_egress_required = false;
-                changes.push("  external egress interceptor requirement: removed".to_string());
-            }
             if self.no_egress_interceptor {
-                let before = r.egress_rules.len();
-                r.egress_rules
-                    .retain(|rule| rule.action != smolvm_protocol::RuleAction::Redirect);
-                if r.egress_rules.len() != before {
+                let (requirement, redirects) = r.drop_interceptor_requirement();
+                if requirement {
+                    changes.push("  external egress interceptor requirement: removed".to_string());
+                }
+                if redirects {
                     changes.push("  removed redirect egress rules".to_string());
                 }
             }

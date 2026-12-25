@@ -2216,6 +2216,10 @@ pub fn machine_entry_to_info(name: String, entry: &MachineEntry) -> MachineInfo 
         egress_flows,
         pressure,
         mediation_machine_id,
+        // Kept on the machine's record, not this runtime view; the
+        // database-backed responses report them.
+        egress_interceptor_required: false,
+        mediated_egress_required: false,
         cpu_seconds,
         cpu_millis,
         rss_mb,
