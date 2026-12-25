@@ -13084,7 +13084,8 @@ mod sparse_copy_differential_tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut rng = Lcg(0x5EED);
 
-        for case in 0..60 {
+        // NTFS stores the source's holes as zeroes, so a case costs far more there.
+        for case in 0..if cfg!(windows) { 15 } else { 60 } {
             let src = tmp.path().join(format!("s{case}.img"));
             let fast = tmp.path().join(format!("f{case}.img"));
             let slow = tmp.path().join(format!("r{case}.img"));
@@ -13129,7 +13130,7 @@ mod sparse_copy_differential_tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let src = tmp.path().join("big.img");
         let dst = tmp.path().join("big-copy.img");
-        let far: u64 = 6 * 1024 * 1024 * 1024; // 6 GiB, sparse
+        let far: u64 = (4 << 30) + (1 << 20); // sparse
 
         let mut f = File::create(&src).expect("create");
         f.write_all(b"START").expect("start");
@@ -13140,7 +13141,10 @@ mod sparse_copy_differential_tests {
 
         sparse_copy(&src, &dst).expect("copy");
 
-        assert!(files_equal(&dst, &src), "6 GiB sparse file must round-trip");
+        assert!(
+            files_equal(&dst, &src),
+            "a sparse file past 4 GiB must round-trip"
+        );
         #[cfg(unix)]
         assert!(
             blocks(&dst) < 4096,

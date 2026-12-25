@@ -570,7 +570,8 @@ mod tests {
         let (session, guest) = session(vec![
             "sh".into(),
             "-c".into(),
-            "echo before; sleep 30".into(),
+            // exec: the fake guest kills this one process, not a group
+            "echo before; exec sleep 30".into(),
         ]);
         // Wait for the command's first output so the kill races nothing.
         match session.next_event() {
