@@ -245,20 +245,19 @@ fn bind_with_mode(path: &Path, mode: u32) -> io::Result<UdsListener> {
     UdsListener::bind_with_mode(path, mode)
 }
 
-/// macOS cannot set the mode of an unbound socket, which leaves the umask.
+/// macOS cannot set the mode of an unbound socket. It is bound in a directory
+/// only this user can enter, and moved to `path` once its mode is set: the
+/// umask would do, but applies to what other threads create meanwhile.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn bind_with_mode(path: &Path, mode: u32) -> io::Result<UdsListener> {
-    let umask = libc::mode_t::try_from(0o777_u32 & !mode).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid CUDA daemon socket mode",
-        )
-    })?;
-    // SAFETY: umask only swaps the process's file mode mask.
-    let previous = unsafe { libc::umask(umask) };
-    let listener = UdsListener::bind(path);
-    unsafe { libc::umask(previous) };
-    listener
+    use std::os::unix::fs::PermissionsExt as _;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let private = tempfile::Builder::new().prefix(".s").tempdir_in(parent)?;
+    let staged = private.path().join("s");
+    let listener = UdsListener::bind(&staged)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode))?;
+    std::fs::rename(&staged, path)?;
+    Ok(listener)
 }
 
 #[cfg(unix)]
@@ -267,7 +266,7 @@ fn bind_daemon_listener(sock: &Path) -> io::Result<UdsListener> {
     // Restrict the node as it is created, so an unrelated process cannot queue
     // a connection in the interval before the final ownership update.
     // A path too long for a socket address is bound through a private alias
-    // directory. On macOS it must exist before `bind_with_mode` sets its umask.
+    // directory.
     let address = krun_socket::SocketPath::new(sock)?;
     let listener = bind_with_mode(address.path(), mode)?;
     configure_daemon_socket_access(sock, mode, group)?;

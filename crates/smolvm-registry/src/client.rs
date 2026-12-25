@@ -51,7 +51,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// either one, a half-open connection parks the caller forever: the request task
 /// never wakes, and enough of them turn a node into one that accepts creates and
 /// completes none.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
 
 /// Floor for the whole-request deadline on upload steps, covering the server's
 /// post-body work (committing a blob to backing storage can take a minute).
@@ -231,7 +231,7 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// trickle such a body a byte at a time for weeks. A blob request reads these
 /// while holding the blob's download lock, before any stall guard or retry
 /// limit applies. Both are a few hundred bytes that arrive with the headers.
-const SHORT_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+const SHORT_BODY_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
 
 /// A registry's error response body: at most [`MAX_ERROR_BODY_BYTES`] of it,
 /// and what arrived within [`SHORT_BODY_TIMEOUT`].
@@ -2689,9 +2689,13 @@ mod http_tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// An address nothing listens on: bound, read, and let go.
-    fn unused_address() -> std::net::SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
+    /// An address that refuses connections, which no other test can be given
+    /// while the socket is held: it is bound, and nothing listens on it yet.
+    fn refusing_address() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
+        (socket, address)
     }
 
     /// A request that could not connect is sent again, and answered once
@@ -2699,10 +2703,10 @@ mod http_tests {
     /// connection is refused is over well within the pauses.
     #[tokio::test]
     async fn a_request_that_did_not_connect_is_sent_again() {
-        let address = unused_address();
+        let (socket, address) = refusing_address();
         let late = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(60)).await;
-            let listener = std::net::TcpListener::bind(address).unwrap();
+            let listener = socket.listen(16).unwrap().into_std().unwrap();
             let server = MockServer::builder().listener(listener).start().await;
             Mock::given(method("GET"))
                 .and(path("/v2/"))
@@ -2723,7 +2727,7 @@ mod http_tests {
     /// failure to connect is what comes back.
     #[tokio::test]
     async fn a_request_that_never_connects_fails_as_one() {
-        let address = unused_address();
+        let (_socket, address) = refusing_address();
         let started = Instant::now();
         let error = send_connecting(reqwest::Client::new().get(format!("http://{address}/v2/")))
             .await
