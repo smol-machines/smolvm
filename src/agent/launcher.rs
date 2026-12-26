@@ -1651,7 +1651,11 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                         Some(exceptions) => policy.with_private_floor(exceptions),
                         None => Ok(policy),
                     })
-                    .map(|policy| policy.with_sni_enforcement(resources.enforce_sni))
+                    .map(|policy| {
+                        policy
+                            .with_sni_enforcement(resources.enforce_sni)
+                            .with_uncounted_hosts(&resources.uncounted_hosts)
+                    })
                     .map_err(|reason| Error::agent("egress rules", reason))?
                 } else {
                     // Networked only to serve published ports: inbound only,

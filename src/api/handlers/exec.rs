@@ -416,7 +416,7 @@ pub async fn exec_stream(
         // event instead of silently ending the stream.
         if let Err(e) = result {
             let _ = err_tx
-                .send(crate::agent::ExecEvent::Error(format!("{e:?}")))
+                .send(crate::agent::ExecEvent::Error(e.message().to_string()))
                 .await;
         }
     });

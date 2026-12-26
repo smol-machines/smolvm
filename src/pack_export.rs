@@ -183,6 +183,12 @@ fn bare_storage_for_pack(vm_dir: &Path, staging_dir: &Path) -> crate::Result<Pat
     }
 }
 
+/// Reads of a copied device under way at once. A volume's device reads what it
+/// lacks from an object store, where each read waits long and many can wait
+/// together.
+#[cfg(unix)]
+const DEVICE_COPY_READS: u64 = 32;
+
 /// Copy a block device into a file of its size, leaving what reads as zero
 /// unwritten so a mostly empty disk costs its data and not its size. With
 /// `written`, only those ranges are read: the rest is known to be zeros.
@@ -194,24 +200,47 @@ pub(crate) fn copy_device_to_sparse_file(
 ) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom};
     use std::os::unix::fs::FileExt;
+    const CHUNK: u64 = 1 << 20;
     let mut from = std::fs::File::open(device)?;
     let size = from.seek(SeekFrom::End(0))?;
     let to = std::fs::File::create(out)?;
     to.set_len(size)?;
-    let mut chunk = vec![0_u8; 1 << 20];
     let whole = 0..size;
-    for range in written.unwrap_or(std::slice::from_ref(&whole)) {
-        let (mut at, end) = (range.start, range.end.min(size));
-        while at < end {
-            let want = (end - at).min(chunk.len() as u64) as usize;
-            from.read_exact_at(&mut chunk[..want], at)?;
-            if chunk[..want].iter().any(|byte| *byte != 0) {
-                to.write_all_at(&chunk[..want], at)?;
-            }
-            at += want as u64;
+    let ranges = written.unwrap_or(std::slice::from_ref(&whole));
+    let chunks = std::sync::Mutex::new(ranges.iter().flat_map(|range| {
+        let end = range.end.min(size);
+        (range.start..end)
+            .step_by(CHUNK as usize)
+            .map(move |at| (at, (end - at).min(CHUNK) as usize))
+    }));
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let copy = || {
+        let mut chunk = vec![0_u8; CHUNK as usize];
+        while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+            let next = chunks
+                .lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .next();
+            let Some((at, len)) = next else { break };
+            let data = &mut chunk[..len];
+            from.read_exact_at(data, at)
+                .and_then(|()| match data.iter().any(|byte| *byte != 0) {
+                    true => to.write_all_at(data, at),
+                    false => Ok(()),
+                })
+                .inspect_err(|_| failed.store(true, std::sync::atomic::Ordering::Relaxed))?;
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    let reads = size.div_ceil(CHUNK).clamp(1, DEVICE_COPY_READS);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..reads).map(|_| scope.spawn(copy)).collect();
+        workers.into_iter().try_for_each(|worker| {
+            worker
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("a device copy panicked")))
+        })
+    })
 }
 
 /// Collect a stopped machine's pack assets into `collector` and report the
@@ -870,6 +899,7 @@ impl ExportVm {
                 cache_disk: None,
                 disk_volumes: Vec::new(),
                 volume_mounts: Vec::new(),
+                uncounted_hosts: Vec::new(),
                 block_private: None,
                 enforce_sni: false,
                 allowed_cidrs: None,
@@ -2191,6 +2221,7 @@ fn flatten_qcow2_to_raw(qcow2_path: &Path, dest_raw: &Path) -> crate::Result<()>
             cache_disk: None,
             disk_volumes: Vec::new(),
             volume_mounts: Vec::new(),
+            uncounted_hosts: Vec::new(),
             block_private: None,
             enforce_sni: false,
             allowed_cidrs: None,

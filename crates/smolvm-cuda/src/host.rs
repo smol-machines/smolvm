@@ -7934,7 +7934,9 @@ impl Default for CpuBackend {
             next_dptr: (backend + 1) << 36,
             mem: HashMap::new(),
             fn_names: HashMap::new(),
-            next_handle: (backend << 20) + 2, // 1 is the default memory pool
+            // Past the small constants that stand for a default: the default
+            // memory pool (1) and the legacy and per-thread streams (1, 2).
+            next_handle: (backend << 20) + 0x100,
             current_ctx: 0,
             primary_ctxs: HashMap::new(),
             current_mem_pool: None,

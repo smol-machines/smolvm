@@ -1868,13 +1868,14 @@ async fn ensure_running_and_persist_owned(
     Ok(())
 }
 
-/// Launch an image machine's workload container after an implicit start,
+/// Launch an image machine's workload container after an implicit start or a
+/// supervised restart,
 /// mirroring the explicit start handler (`handlers/machines.rs`): same
 /// env/secret resolution, mount bindings, and golden-aliased persistent
 /// overlay. No-op for machines without an image. The image is pulled only on a
 /// cache miss — on the wake path the machine has run before, so this is
 /// normally a no-op.
-async fn relaunch_image_workload(
+pub(crate) async fn relaunch_image_workload(
     state: &ApiState,
     name: &str,
     entry: &Arc<parking_lot::Mutex<MachineEntry>>,
@@ -2054,6 +2055,7 @@ pub fn resource_spec_to_vm_resources(spec: &ResourceSpec, network: bool) -> VmRe
         cache_disk: None,
         disk_volumes: spec.disk_volumes.clone(),
         volume_mounts: Vec::new(),
+        uncounted_hosts: Vec::new(),
         block_private: None,
         enforce_sni: spec.enforce_sni,
         allowed_cidrs: spec.allowed_cidrs.clone(),

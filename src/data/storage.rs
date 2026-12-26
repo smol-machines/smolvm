@@ -73,6 +73,50 @@ pub fn ensure_disk_volumes_distinct<'a>(
     Ok(())
 }
 
+/// Take the volume a removal spec names out of a machine's host mounts and disk
+/// volumes, and return what was removed as `HOST:GUEST`, or the guest path of a
+/// disk volume. A guest path alone names whatever is mounted there; with a host
+/// path, only that directory's mount is meant. A mode or owner may be repeated
+/// from the `-v` spec. A disk volume's data stays on the machine's disk, so
+/// adding the path back restores it.
+pub fn remove_volume(
+    spec: &str,
+    mounts: &mut Vec<HostMount>,
+    disk_volumes: &mut Vec<String>,
+) -> Vec<String> {
+    let (paths, _) = HostMount::strip_owner(spec);
+    let (paths, _) = HostMount::strip_mode(paths);
+    let (source, target) = match HostMount::split_source(paths) {
+        Some((source, target)) => (
+            Some(Path::new(source).canonicalize().unwrap_or(source.into())),
+            Path::new(&target[1..]),
+        ),
+        None => (None, Path::new(paths)),
+    };
+    let mut removed = Vec::new();
+    mounts.retain(|mount| {
+        let named = mount.target == target && source.as_ref().is_none_or(|s| *s == mount.source);
+        if named {
+            removed.push(format!(
+                "{}:{}",
+                mount.source.display(),
+                mount.target.display()
+            ));
+        }
+        !named
+    });
+    if source.is_none() {
+        disk_volumes.retain(|volume| {
+            let named = Path::new(volume) == target;
+            if named {
+                removed.push(volume.clone());
+            }
+            !named
+        });
+    }
+    removed
+}
+
 /// Host directory mount.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostMount {
@@ -595,6 +639,40 @@ impl HostMount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removal_names_a_volume_by_either_path_and_reports_only_what_it_removed() {
+        let mount = |source: &str, target: &str| HostMount {
+            source: source.into(),
+            target: target.into(),
+            read_only: false,
+            staged: false,
+            recorded_ownership: false,
+            owner: None,
+        };
+        for (spec, removed) in [
+            ("/work", &["/gone/a:/work"][..]),
+            ("/work/:ro", &["/gone/a:/work"]),
+            ("/gone/a:/work", &["/gone/a:/work"]),
+            ("/gone/a:/work:rw:uid=1000", &["/gone/a:/work"]),
+            // a host mount may be where a disk volume may not
+            ("/storage/x", &["/gone/b:/storage/x"]),
+            ("/cache", &["/cache"]),
+            ("/gone/b:/work", &[]),
+            ("/gone/a:/cache", &[]),
+            ("/gone/a", &[]),
+            ("/wor", &[]),
+        ] {
+            let mut mounts = vec![mount("/gone/a", "/work"), mount("/gone/b", "/storage/x")];
+            let mut disk = vec!["/cache".to_string()];
+            assert_eq!(
+                remove_volume(spec, &mut mounts, &mut disk),
+                removed,
+                "{spec}"
+            );
+            assert_eq!(mounts.len() + disk.len(), 3 - removed.len(), "{spec}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

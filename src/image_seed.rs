@@ -652,7 +652,13 @@ mod imp {
         if let Some(digest) = digest_cache::fresh(Resolved::Reference, image, auth, digest_ttl) {
             return Ok(digest);
         }
+        let started = std::time::Instant::now();
         let digest = resolve()?;
+        tracing::info!(
+            image,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "asked the registry for the image's digest"
+        );
         digest_cache::remember(Resolved::Reference, image, auth, digest_ttl, &digest);
         Ok(digest)
     }

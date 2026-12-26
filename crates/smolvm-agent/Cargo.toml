@@ -17,6 +17,8 @@ smolvm-protocol = { path = "../smolvm-protocol", version = "1.6.1" }
 # both call. Dependency-light + no C-linked crate so it links under musl.
 smolvm-s3fs = { path = "../smolvm-s3fs", version = "1.10.0" }
 smolvm-oci-layer = { path = "../smolvm-oci-layer", version = "1.7.2" }
+# Requests for account filesystems. The same client smolvm-s3fs uses.
+ureq = { version = "2", default-features = false, features = ["tls"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"

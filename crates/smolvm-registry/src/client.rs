@@ -13,6 +13,7 @@ use reqwest::header::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -51,7 +52,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// either one, a half-open connection parks the caller forever: the request task
 /// never wakes, and enough of them turn a node into one that accepts creates and
 /// completes none.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
 
 /// Floor for the whole-request deadline on upload steps, covering the server's
 /// post-body work (committing a blob to backing storage can take a minute).
@@ -178,6 +179,16 @@ fn native_roots() -> &'static [reqwest::Certificate] {
     })
 }
 
+/// Whether `url` names this host itself.
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Whether `url` names this host or a private network: `localhost`, or a
 /// loopback, link-local, private, unique-local, shared (CGNAT) or unspecified
 /// address, IPv4-mapped forms included.
@@ -231,7 +242,7 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// trickle such a body a byte at a time for weeks. A blob request reads these
 /// while holding the blob's download lock, before any stall guard or retry
 /// limit applies. Both are a few hundred bytes that arrive with the headers.
-const SHORT_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+const SHORT_BODY_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
 
 /// A registry's error response body: at most [`MAX_ERROR_BODY_BYTES`] of it,
 /// and what arrived within [`SHORT_BODY_TIMEOUT`].
@@ -416,6 +427,10 @@ pub struct RegistryClient {
     /// trip). This is especially important for non-replayable streaming uploads,
     /// where a 401 on the PUT body cannot be retried.
     last_challenge: Mutex<Option<BearerChallenge>>,
+    /// Set once this registry has asked for the username and password
+    /// themselves (`WWW-Authenticate: Basic`), so later requests carry them
+    /// from the start instead of being refused first.
+    wants_basic: AtomicBool,
 }
 
 impl RegistryClient {
@@ -431,6 +446,7 @@ impl RegistryClient {
             vouches_for_blobs: false,
             token_cache: Mutex::new(HashMap::new()),
             last_challenge: Mutex::new(None),
+            wants_basic: AtomicBool::new(false),
         }
     }
 
@@ -509,7 +525,9 @@ impl RegistryClient {
     /// OCI bearer token is then used for the actual registry request.
     ///
     /// This is the standard path for Docker Hub, GHCR, ECR, GCR/Artifact Registry,
-    /// ACR, Harbor, Quay, and any OCI-compliant registry.
+    /// ACR, Harbor, Quay, and any OCI-compliant registry. One that asks for
+    /// `WWW-Authenticate: Basic ...` instead has no token endpoint and gets the
+    /// credentials with each request.
     pub fn with_basic_credentials(mut self, username: String, password: String) -> Self {
         self.basic_credentials = Some((username, password));
         self
@@ -1688,11 +1706,7 @@ impl RegistryClient {
         // Step 1: attach a preemptive bearer to the initial send only.
         // A valid cached token skips the 401 round trip — especially important
         // for non-replayable streaming PUT bodies that cannot be replayed.
-        let initial_req = if let Some(token) = self.preemptive_token() {
-            req.bearer_auth(token)
-        } else {
-            req
-        };
+        let (initial_req, sent_basic) = self.with_known_auth(req);
 
         // Step 2: send.
         let resp = send_connecting(initial_req).await?;
@@ -1707,13 +1721,21 @@ impl RegistryClient {
             return Ok(resp);
         }
 
-        let Some(www_auth) = resp
-            .headers()
-            .get(WWW_AUTHENTICATE)
-            .and_then(|v| v.to_str().ok())
-        else {
+        let Some(www_auth) = challenge_header(resp.headers()) else {
             return Ok(resp);
         };
+
+        if is_basic_challenge(www_auth) {
+            // Refused with the credentials themselves: nothing else to try.
+            if sent_basic {
+                return Ok(resp);
+            }
+            let (username, password) = self.basic_login()?;
+            let retry = first_retry.ok_or_else(|| RegistryError::Authentication {
+                message: "registry asked a non-replayable request for credentials".into(),
+            })?;
+            return Ok(send_connecting(retry.basic_auth(username, Some(password))).await?);
+        }
 
         let challenge = BearerChallenge::parse(www_auth)?;
 
@@ -1774,11 +1796,7 @@ impl RegistryClient {
         let retry2 = req.try_clone().ok_or_else(clone_err)?;
 
         // Step 1: attach preemptive bearer (optimization — wrong scope → extra 401, not corruption).
-        let initial = if let Some(token) = self.preemptive_token() {
-            req.bearer_auth(token)
-        } else {
-            req
-        };
+        let (initial, sent_basic) = self.with_known_auth(req);
 
         // Step 2: send with a fresh body from the factory.
         let resp = initial.body(make_body()?).send().await?;
@@ -1792,13 +1810,18 @@ impl RegistryClient {
             return Ok(resp);
         }
 
-        let Some(www_auth) = resp
-            .headers()
-            .get(WWW_AUTHENTICATE)
-            .and_then(|v| v.to_str().ok())
-        else {
+        let Some(www_auth) = challenge_header(resp.headers()) else {
             return Ok(resp);
         };
+
+        if is_basic_challenge(www_auth) {
+            if sent_basic {
+                return Ok(resp);
+            }
+            let (username, password) = self.basic_login()?;
+            let retry = retry1.basic_auth(username, Some(password));
+            return Ok(retry.body(make_body()?).send().await?);
+        }
 
         let challenge = BearerChallenge::parse(www_auth)?;
 
@@ -1813,6 +1836,47 @@ impl RegistryClient {
         // Step 4: force-evict stale cache entry, genuinely fresh token, final body.
         let token = self.get_token(&challenge, true).await?;
         Ok(retry2.bearer_auth(token).body(make_body()?).send().await?)
+    }
+
+    /// Attach what this registry is already known to take: a cached bearer
+    /// token, or the credentials themselves where it asked for those. Returns
+    /// whether the credentials themselves were attached.
+    fn with_known_auth(&self, req: reqwest::RequestBuilder) -> (reqwest::RequestBuilder, bool) {
+        if let Some(token) = self.preemptive_token() {
+            return (req.bearer_auth(token), false);
+        }
+        match &self.basic_credentials {
+            Some((username, password))
+                if self.auth_token.is_none() && self.wants_basic.load(Ordering::Relaxed) =>
+            {
+                (req.basic_auth(username, Some(password)), true)
+            }
+            _ => (req, false),
+        }
+    }
+
+    /// The credentials to send to the registry itself, which has just asked for
+    /// them with a `Basic` challenge. Only over HTTPS, or to a registry on this
+    /// host: they are a password, not a short-lived token.
+    fn basic_login(&self) -> Result<(&str, &str)> {
+        let Some(credentials) = self.basic_credentials() else {
+            return Err(RegistryError::Authentication {
+                message: "the registry asks for a username and password, and none are configured"
+                    .into(),
+            });
+        };
+        let private = reqwest::Url::parse(&self.base_url)
+            .is_ok_and(|base| base.scheme() == "https" || is_loopback_url(&base));
+        if !private {
+            return Err(RegistryError::Authentication {
+                message: format!(
+                    "refusing to send a password to a non-HTTPS registry: {}",
+                    self.base_url
+                ),
+            });
+        }
+        self.wants_basic.store(true, Ordering::Relaxed);
+        Ok(credentials)
     }
 
     /// Fetch (or return a cached) OCI bearer token for the given challenge.
@@ -2174,6 +2238,29 @@ struct BearerChallenge {
     realm: String,
     service: Option<String>,
     scope: Option<String>,
+}
+
+/// The challenge to answer when a registry sends several: a `Bearer` one, whose
+/// token expires, before one for the password itself.
+fn challenge_header(headers: &reqwest::header::HeaderMap) -> Option<&str> {
+    let offered = || {
+        headers
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+    };
+    offered()
+        .find(|header| !is_basic_challenge(header))
+        .or_else(|| offered().next())
+}
+
+/// Whether a `WWW-Authenticate` header asks for a username and password. The
+/// scheme's case does not matter (RFC 7235 section 2.1).
+fn is_basic_challenge(header: &str) -> bool {
+    header
+        .split_ascii_whitespace()
+        .next()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("basic"))
 }
 
 impl BearerChallenge {
@@ -2689,9 +2776,13 @@ mod http_tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// An address nothing listens on: bound, read, and let go.
-    fn unused_address() -> std::net::SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
+    /// An address that refuses connections, which no other test can be given
+    /// while the socket is held: it is bound, and nothing listens on it yet.
+    fn refusing_address() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
+        (socket, address)
     }
 
     /// A request that could not connect is sent again, and answered once
@@ -2699,10 +2790,10 @@ mod http_tests {
     /// connection is refused is over well within the pauses.
     #[tokio::test]
     async fn a_request_that_did_not_connect_is_sent_again() {
-        let address = unused_address();
+        let (socket, address) = refusing_address();
         let late = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(60)).await;
-            let listener = std::net::TcpListener::bind(address).unwrap();
+            let listener = socket.listen(16).unwrap().into_std().unwrap();
             let server = MockServer::builder().listener(listener).start().await;
             Mock::given(method("GET"))
                 .and(path("/v2/"))
@@ -2723,7 +2814,7 @@ mod http_tests {
     /// failure to connect is what comes back.
     #[tokio::test]
     async fn a_request_that_never_connects_fails_as_one() {
-        let address = unused_address();
+        let (_socket, address) = refusing_address();
         let started = Instant::now();
         let error = send_connecting(reqwest::Client::new().get(format!("http://{address}/v2/")))
             .await
@@ -2807,6 +2898,87 @@ mod http_tests {
         let exists = client.blob_exists("myrepo", DIGEST).await.unwrap();
         assert!(!exists);
         // MockServer drop asserts expect(1) was satisfied.
+    }
+
+    /// A registry that asks for the username and password themselves gets
+    /// them, and from then on without being asked first.
+    #[tokio::test]
+    async fn a_basic_challenge_is_answered_with_the_credentials() {
+        let server = MockServer::start().await;
+        let blob = format!("/v2/myrepo/blobs/{DIGEST}");
+        Mock::given(method("HEAD"))
+            .and(path(blob.as_str()))
+            .and(wiremock::matchers::basic_auth("me", "secret"))
+            .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", "1"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path(blob.as_str()))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("WWW-Authenticate", r#"Basic realm="registry.example""#),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client =
+            RegistryClient::new(server.uri()).with_basic_credentials("me".into(), "secret".into());
+        assert!(client.blob_exists("myrepo", DIGEST).await.unwrap());
+        assert!(client.blob_exists("myrepo", DIGEST).await.unwrap());
+    }
+
+    /// Wrong credentials are sent once, and none at all is a clear error.
+    #[tokio::test]
+    async fn a_refused_basic_login_is_not_repeated() {
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("WWW-Authenticate", r#"basic realm="registry.example""#),
+            )
+            .mount(&server)
+            .await;
+
+        let client =
+            RegistryClient::new(server.uri()).with_basic_credentials("me".into(), "wrong".into());
+        assert!(!client.blob_exists("myrepo", DIGEST).await.unwrap());
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert!(!client.blob_exists("myrepo", DIGEST).await.unwrap());
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+
+        let anonymous = RegistryClient::new(server.uri());
+        let error = anonymous.blob_exists("myrepo", DIGEST).await.unwrap_err();
+        assert!(error.to_string().contains("none are configured"), "{error}");
+    }
+
+    /// A password never goes to a plain-http registry on another host.
+    #[test]
+    fn a_password_is_only_sent_over_https_or_to_this_host() {
+        let login = |base: &str| {
+            RegistryClient::new(base.to_string())
+                .with_basic_credentials("me".into(), "secret".into())
+                .basic_login()
+                .is_ok()
+        };
+        assert!(login("https://registry.example"));
+        assert!(login("http://127.0.0.1:5000"));
+        assert!(login("http://localhost:5000"));
+        assert!(login("http://[::1]:5000"));
+        assert!(!login("http://registry.example"));
+        assert!(!login("http://10.0.0.5:5000"));
+        assert!(!login("http://localhost.example"));
+    }
+
+    /// With both offered, the expiring token is used, whatever the order.
+    #[test]
+    fn a_bearer_challenge_is_preferred_to_basic() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(WWW_AUTHENTICATE, "Basic realm=\"r\"".parse().unwrap());
+        assert!(is_basic_challenge(challenge_header(&headers).unwrap()));
+        headers.append(WWW_AUTHENTICATE, "Bearer realm=\"t\"".parse().unwrap());
+        assert_eq!(challenge_header(&headers), Some("Bearer realm=\"t\""));
     }
 
     // -----------------------------------------------------------------------
