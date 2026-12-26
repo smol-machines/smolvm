@@ -216,6 +216,17 @@ pub const REMOTE_VOLUME_REFUSED: &str = "refused the volume";
 /// both the wrapper and the `binfmt_misc` registration.
 pub const ROSETTA_GUEST_PATH: &str = "/mnt/rosetta";
 
+/// virtiofs tag of the host `waypipe` binary shared into the guest.
+pub const WAYPIPE_TAG: &str = "waypipe";
+
+/// Guest mount point of the shared host `waypipe` binary.
+pub const WAYPIPE_GUEST_PATH: &str = "/mnt/waypipe";
+
+/// The compression both waypipe ends are started with. They must agree, and
+/// the default (lz4) is missing from a waypipe built without it; vsock is
+/// local, so none.
+pub const WAYPIPE_COMPRESS: &str = "--compress=none";
+
 /// Maximum frame size (32 MB - layer exports use chunked streaming).
 pub const MAX_FRAME_SIZE: u32 = 32 * 1024 * 1024;
 
@@ -336,6 +347,12 @@ pub mod ports {
     /// Maximum number of user-published sockets per VM. Bounds the vsock-port
     /// window (`6100..6100+MAX`) below CUDA's 7000.
     pub const PUBLISH_SOCKET_MAX: usize = 64;
+
+    /// Waypipe Wayland forwarding: the guest daemon connects out to the host
+    /// `waypipe client`.
+    pub const WAYPIPE: u32 = 7001;
+    /// X11 bridge: a guest X client connects out to the host X server socket.
+    pub const X11: u32 = 7002;
 }
 
 /// vsock CID constants.

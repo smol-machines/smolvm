@@ -110,6 +110,12 @@ pub struct BootConfig {
     /// carried into the boot subprocess and applied by the launcher.
     #[serde(default)]
     pub published_sockets: Vec<crate::config::PublishedSocketConfig>,
+    /// Forward guest Wayland apps through `waypipe.sock` in the VM data dir.
+    #[serde(default)]
+    pub waypipe: Option<crate::vm::waypipe::WaypipeMode>,
+    /// The host X server socket the raw X11 bridge connects the guest to.
+    #[serde(default)]
+    pub x11_socket: Option<PathBuf>,
     /// Hostnames for DNS filtering. When set, the host starts a DNS filter
     /// listener and the guest agent proxies DNS queries through it.
     #[serde(default)]

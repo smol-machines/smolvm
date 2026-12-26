@@ -692,7 +692,7 @@ pub struct RunCmd {
             // The one-shot pack runner has no way to apply these, so they are
             // refused by name rather than dropped; `machine create --from`
             // takes every one of them.
-            "block_private", "allow_private", "enforce_sni", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
+            "block_private", "allow_private", "enforce_sni", "allow_host_loopback", "nested_virt", "rosetta", "shm_size", "guest_subnet", "network_name", "disk_durability", "disk", "cache_disk", "docker_socket", "waypipe", "x11", "auto_ports", "auto_ports_exclude", "expose_socket", "mount_socket", "init", "extra_ca_roots"],
         help_heading = "Machine source"
     )]
     pub from: Option<PathBuf>,
@@ -1082,6 +1082,19 @@ pub struct RunCmd {
     #[arg(long = "serial", value_name = "DEVICE[:BAUD]")]
     pub serial: Vec<String>,
 
+    /// Forward guest Wayland apps to the host compositor. On a Linux host with
+    /// $WAYLAND_DISPLAY set smolvm starts the host `waypipe client`; the guest
+    /// daemon starts with the machine's container. The value picks the guest's
+    /// waypipe, `host` by default (Linux hosts only). Needs --image.
+    #[arg(long, help_heading = "Network", value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "host")]
+    pub waypipe: Option<smolvm::vm::waypipe::WaypipeMode>,
+
+    /// Bridge the guest X11 socket straight to the host X server (no waypipe).
+    /// Resolves the host $DISPLAY at launch and bridges a guest vsock port to
+    /// that X server socket. Requires a running host X server.
+    #[arg(long, help_heading = "Network")]
+    pub x11: bool,
+
     /// Mount ~/.docker/ into the VM. Registry credentials from `docker login`
     /// (credential helpers included) are resolved on the host for every pull,
     /// so this is only needed for other contents of the directory.
@@ -1366,6 +1379,8 @@ fn can_run_via_packed_launcher(
         && params.disks.is_empty()
         && params.cache_disk.is_none()
         && !params.docker_socket
+        && params.waypipe.is_none()
+        && !params.x11
         && params.published_sockets.is_empty()
         && params.auto_ports.is_none()
         && !allow_host_loopback
@@ -1695,6 +1710,25 @@ fn run_smolvm(exe: &Path, args: &[&str]) -> smolvm::Result<()> {
     Ok(())
 }
 
+/// Say whether `--waypipe` forwards to this host's compositor, and when the
+/// host client is off, why and how to run one by hand.
+pub(super) fn print_waypipe_notice(vm_name: &str) {
+    let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    match smolvm::vm::waypipe::host_client(has_display) {
+        Ok(_) => {
+            eprintln!("Waypipe forwarding enabled: guest Wayland apps open on your compositor.")
+        }
+        Err(reason) => eprintln!(
+            "Waypipe host client off: {reason}. To forward, run next to a compositor:\n  \
+             waypipe {} -s {} client",
+            smolvm_protocol::WAYPIPE_COMPRESS,
+            smolvm::agent::vm_data_dir(vm_name)
+                .join("waypipe.sock")
+                .display()
+        ),
+    }
+}
+
 /// When an agent request fails because the VM process is gone, replace the
 /// bare transport error ("connection closed") with how the process ended.
 fn explain_vm_death(manager: &smolvm::agent::AgentManager, error: smolvm::Error) -> smolvm::Error {
@@ -1800,6 +1834,8 @@ impl RunCmd {
         params.ssh_agent |= self.ssh_agent;
         params.cuda |= self.cuda;
         params.docker_socket |= self.docker_socket;
+        params.waypipe = self.waypipe.or(params.waypipe);
+        params.x11 |= self.x11;
         params.gpu |= self.gpu;
         if self.gpu_vram_mib.is_some() {
             params.gpu_vram_mib = self.gpu_vram_mib;
@@ -1977,6 +2013,14 @@ impl RunCmd {
             std::env::set_var("SMOLVM_ALLOW_HOST_LOOPBACK", "1");
         }
         let (params, cli_host_cidrs) = self.build_params(&vm_name)?;
+        // Checked before any image work, so a refusal comes at once.
+        let x11_socket = if params.x11 {
+            let display = std::env::var("DISPLAY").ok();
+            Some(vm_common::host_x11_socket(display.as_deref())?)
+        } else {
+            None
+        };
+        smolvm::vm::waypipe::check_host_mode(params.waypipe)?;
 
         // A registry --image can name a smolmachine PACK artifact (e.g.
         // registry.smolmachines.com/library/alpine), whose single "layer" is a
@@ -2517,10 +2561,21 @@ impl RunCmd {
 
         let uses_packed_layers = packed_layers_dir.is_some();
 
+        if self.waypipe.or(params.waypipe).is_some() && image.is_none() {
+            return Err(smolvm::Error::agent(
+                "waypipe",
+                "--waypipe requires an --image: the forwarding daemon runs inside the \
+                 workload container, which a bare VM does not have. Re-run with \
+                 --image <img> (the image must provide, or let you install, waypipe).",
+            ));
+        }
+
         let features = smolvm::agent::LaunchFeatures {
             ssh_agent_socket,
             cuda: self.cuda || params.cuda,
             expose_docker: self.docker_socket || params.docker_socket,
+            waypipe: self.waypipe.or(params.waypipe),
+            x11_socket,
             auto_ports: params.auto_ports.clone(),
             dns_filter_hosts: params.dns_filter_hosts.clone(),
             credentials: params.credential_policy.as_ref().and_then(|policy| {
@@ -2588,6 +2643,10 @@ impl RunCmd {
                  DOCKER_HOST=unix://{} docker ps",
                 sock.display()
             );
+        }
+
+        if self.waypipe.or(params.waypipe).is_some() {
+            print_waypipe_notice(&vm_name);
         }
 
         if params.auto_ports.is_some() {
@@ -3843,6 +3902,8 @@ mod tests {
             &["--disk", "/tmp/disk.img"],
             &["--cache-disk", "/tmp/base.img:/cache"],
             &["--docker-socket"],
+            &["--waypipe"],
+            &["--x11"],
             &["--expose-socket", "/run/app.sock"],
             &["--mount-socket", "/run/h.sock:/run/g.sock"],
             &["--init", "true"],
@@ -3942,6 +4003,34 @@ mod tests {
             panic!("expected machine run");
         };
         assert_eq!(cmd.shm_size.as_deref(), Some("25%"));
+    }
+
+    /// `--waypipe` takes `host` or `container`, only after `=`, so the next
+    /// word stays the command; bare, it means `host`.
+    #[test]
+    fn waypipe_takes_a_value_only_after_equals() {
+        use smolvm::vm::waypipe::WaypipeMode::{Container, Host};
+        let parse = |args: &[&str]| {
+            TestMachineCli::try_parse_from(
+                ["machine", "run", "--image", "ubuntu"].iter().chain(args),
+            )
+            .map(|cli| match cli.command {
+                MachineCmd::Run(cmd) => (cmd.waypipe, cmd.command),
+                _ => panic!("expected machine run"),
+            })
+        };
+        let command = vec!["weston-terminal".to_string()];
+        let cases = [
+            (&["--waypipe", "weston-terminal"][..], Host),
+            (&["--waypipe=host", "weston-terminal"][..], Host),
+            (&["--waypipe=container", "weston-terminal"][..], Container),
+        ];
+        for (args, mode) in cases {
+            assert_eq!(parse(args).unwrap(), (Some(mode), command.clone()));
+        }
+        for value in ["--waypipe=hots", "--waypipe=/bin/sh"] {
+            assert!(parse(&[value]).is_err(), "{value}");
+        }
     }
 
     #[test]
@@ -5452,6 +5541,8 @@ mod tests {
             &["--network", "fabric"],
             &["--disk-durability", "deferred"],
             &["--docker-socket"],
+            &["--waypipe"],
+            &["--x11"],
             &["--expose-socket", "/run/app.sock"],
             &["--allow-host-loopback"],
             &["--docker-config"],
@@ -6295,6 +6386,19 @@ pub struct CreateCmd {
     #[arg(long)]
     pub docker_socket: bool,
 
+    /// Forward guest Wayland apps to the host compositor. On a Linux host with
+    /// $WAYLAND_DISPLAY set smolvm starts the host `waypipe client`; the guest
+    /// daemon starts with the machine's container. The value picks the guest's
+    /// waypipe, `host` by default (Linux hosts only). Needs --image.
+    #[arg(long, help_heading = "Network", value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "host")]
+    pub waypipe: Option<smolvm::vm::waypipe::WaypipeMode>,
+
+    /// Bridge the guest X11 socket straight to the host X server (no waypipe).
+    /// Resolves the host $DISPLAY at launch and bridges a guest vsock port to
+    /// that X server socket. Requires a running host X server.
+    #[arg(long, help_heading = "Network")]
+    pub x11: bool,
+
     /// Publish every TCP port a process in the machine listens on at the same
     /// port on host loopback while it listens (dev servers, `docker run -p`).
     /// A host port already in use is skipped; ports below 1024 are not
@@ -6474,6 +6578,7 @@ impl CreateCmd {
             std::env::set_var("SMOLVM_MAX_IMAGE_BYTES", bytes.to_string());
         }
         let (image, spec, caller) = self.create_spec()?;
+        smolvm::vm::waypipe::check_host_mode(spec.waypipe)?;
 
         // --from: a .smolmachine pack or a live checkpoint.
         if let Some(ref sidecar_path) = self.from {
@@ -6727,6 +6832,8 @@ impl CreateCmd {
             cuda,
             auto_graph,
             docker_socket,
+            waypipe,
+            x11,
             auto_ports,
             auto_ports_exclude,
             secret_env,
@@ -6875,6 +6982,8 @@ impl CreateCmd {
         }
         cli.cuda |= *cuda;
         cli.docker_socket |= *docker_socket;
+        cli.waypipe = waypipe.or(cli.waypipe);
+        cli.x11 |= *x11;
         cli.auto_ports =
             merge_auto_ports_flags(cli.auto_ports.take(), *auto_ports, auto_ports_exclude);
         cli.gpu |= *gpu;

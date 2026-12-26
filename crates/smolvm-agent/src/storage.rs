@@ -409,7 +409,7 @@ pub fn mount_share(tag: &str) -> Result<PathBuf> {
 /// durability; forcing the whole mount synchronous serializes every small
 /// write and is unlike Docker/Podman's bind-mount behavior.
 #[cfg(target_os = "linux")]
-fn mount_virtiofs(tag: &str, mount_point: &Path) -> std::io::Result<bool> {
+pub(crate) fn mount_virtiofs(tag: &str, mount_point: &Path) -> std::io::Result<bool> {
     let src = std::ffi::CString::new(tag)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid tag"))?;
     let dst = std::ffi::CString::new(mount_point.to_string_lossy().as_bytes()).map_err(|_| {
@@ -5712,6 +5712,8 @@ pub fn run_command(
                 // Forward SSH agent + published sockets + forkpoint if enabled at boot.
                 crate::ssh_agent::inject_into_container(&mut spec);
                 crate::publish_socket::inject_into_container(&mut spec);
+                crate::x11::inject_into_container(&mut spec);
+                crate::waypipe::inject_into_container(&mut spec);
                 crate::forkpoint::inject_into_container(&mut spec);
                 crate::cuda::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
                 crate::vulkan::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
@@ -5864,6 +5866,8 @@ pub fn spawn_in_overlay(
 
     crate::ssh_agent::inject_into_container(&mut spec);
     crate::publish_socket::inject_into_container(&mut spec);
+    crate::x11::inject_into_container(&mut spec);
+    crate::waypipe::inject_into_container(&mut spec);
     crate::forkpoint::inject_into_container(&mut spec);
     crate::cuda::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
     crate::vulkan::inject_into_container(&mut spec, Path::new(&prepared.rootfs_path));
