@@ -3473,12 +3473,20 @@ unsafe fn add_block_disk(
     add_disk4: Option<AddDisk4>,
 ) -> i32 {
     use crate::data::resources::{BlockIoEngine, DiskDurability};
+    // Both modes honor guest flushes, so libkrun writes its own caches back;
+    // full also has the host sync the disk, deferred leaves that to the host's
+    // (or the device's) own schedule.
+    let sync_mode = match durability {
+        DiskDurability::Full => KRUN_SYNC_FULL,
+        DiskDurability::Deferred => KRUN_SYNC_RELAXED,
+    };
     if disk.direct {
         let Some(add_disk4) = add_disk4 else {
             return KRUN_ADD_DISK4_MISSING;
         };
         // The synchronous engine: libkrun does not take direct I/O with its
-        // ring. A guest's flush goes to the device, which keeps its own promise.
+        // ring. With full durability a guest's flush goes to the device, which
+        // keeps its own promise.
         return unsafe {
             add_disk4(
                 disk.ctx,
@@ -3487,7 +3495,7 @@ unsafe fn add_block_disk(
                 disk.disk_format,
                 disk.read_only,
                 true,
-                KRUN_SYNC_FULL,
+                sync_mode,
                 KRUN_BLOCK_IO_SYNC,
             )
         };
@@ -3495,13 +3503,6 @@ unsafe fn add_block_disk(
     if engine == BlockIoEngine::Async || durability == DiskDurability::Deferred {
         let Some(add_disk4) = add_disk4 else {
             return KRUN_ADD_DISK4_MISSING;
-        };
-        // Buffered disk. Both modes honor guest flushes, so libkrun writes its
-        // own caches back to the image; full also fsyncs it, deferred leaves
-        // the data in the host page cache for the kernel to write back.
-        let sync_mode = match durability {
-            DiskDurability::Full => KRUN_SYNC_FULL,
-            DiskDurability::Deferred => KRUN_SYNC_RELAXED,
         };
         let io_engine = match engine {
             BlockIoEngine::Sync => KRUN_BLOCK_IO_SYNC,
@@ -3776,6 +3777,52 @@ fn repair_layer_owners_before_launch(cache_dir: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_volume_device_keeps_the_disk_durability_asked_for() {
+        use crate::data::resources::{BlockIoEngine, DiskDurability};
+        unsafe extern "C" fn disk2(
+            _: u32,
+            _: *const libc::c_char,
+            _: *const libc::c_char,
+            _: u32,
+            _: bool,
+        ) -> i32 {
+            -1
+        }
+        // Answers with the sync mode it was given.
+        unsafe extern "C" fn disk4(
+            _: u32,
+            _: *const libc::c_char,
+            _: *const libc::c_char,
+            _: u32,
+            _: bool,
+            direct: bool,
+            sync_mode: u32,
+            _: u32,
+        ) -> i32 {
+            assert!(direct);
+            sync_mode as i32
+        }
+        for (durability, sync_mode) in [
+            (DiskDurability::Full, KRUN_SYNC_FULL),
+            (DiskDurability::Deferred, KRUN_SYNC_RELAXED),
+        ] {
+            let disk = BlockDisk {
+                ctx: 0,
+                block_id: std::ptr::null(),
+                disk_path: std::ptr::null(),
+                disk_format: 0,
+                read_only: false,
+                direct: true,
+            };
+            // SAFETY: the stand-ins above never read the pointers.
+            let given = unsafe {
+                add_block_disk(disk, BlockIoEngine::Sync, durability, disk2, Some(disk4))
+            };
+            assert_eq!(given, sync_mode as i32);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn private_pack_mountpoint_must_be_a_real_directory() {
