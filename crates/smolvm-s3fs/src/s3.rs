@@ -457,12 +457,42 @@ pub(crate) fn xml_blocks(xml: &str, tag: &str) -> Vec<String> {
     out
 }
 
+/// Decode the five predefined XML entities in one left-to-right pass.
+///
+/// Each entity is decoded exactly once, so an S3 key whose literal name
+/// contains `&lt;` (sent as `&amp;lt;`) comes back as `&lt;`, not `<`. Unknown
+/// entities and bare `&` pass through unchanged.
 fn unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let decoded = [
+            ("&amp;", '&'),
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+            ("&apos;", '\''),
+        ]
+        .into_iter()
+        .find(|(entity, _)| rest.starts_with(entity));
+        match decoded {
+            Some((entity, ch)) => {
+                out.push(ch);
+                rest = &rest[entity.len()..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_leap(y: u64) -> bool {
@@ -775,5 +805,56 @@ mod tests {
             xml_field("<Key>a&amp;b</Key>", "Key").as_deref(),
             Some("a&b")
         );
+    }
+
+    #[test]
+    fn unescape_decodes_each_entity_once() {
+        assert_eq!(unescape("a&amp;lt;b"), "a&lt;b");
+        assert_eq!(unescape("a&amp;gt;b"), "a&gt;b");
+        assert_eq!(unescape("a&amp;quot;b"), "a&quot;b");
+        assert_eq!(unescape("a&amp;apos;b"), "a&apos;b");
+        assert_eq!(unescape("a&amp;amp;b"), "a&amp;b");
+    }
+
+    #[test]
+    fn unescape_decodes_all_five_entities() {
+        assert_eq!(unescape("&amp;&lt;&gt;&quot;&apos;"), "&<>\"'");
+        assert_eq!(unescape("plain"), "plain");
+        assert_eq!(unescape(""), "");
+    }
+
+    #[test]
+    fn unescape_leaves_unknown_and_bare_ampersands_alone() {
+        assert_eq!(unescape("&bogus;"), "&bogus;");
+        assert_eq!(unescape("a&b"), "a&b");
+        assert_eq!(unescape("a&&lt;b"), "a&<b");
+        assert_eq!(unescape("trailing&"), "trailing&");
+        assert_eq!(unescape("&amp"), "&amp");
+        assert_eq!(unescape("&;"), "&;");
+    }
+
+    #[test]
+    fn unescape_keeps_multi_byte_text_intact() {
+        assert_eq!(unescape("café&amp;lt;日本語&gt;"), "café&lt;日本語>");
+        assert_eq!(unescape("日本&語"), "日本&語");
+        assert_eq!(unescape("&é;"), "&é;");
+    }
+
+    #[test]
+    fn unescape_listing_keys_with_literal_entity_names_are_not_double_decoded() {
+        let xml = r#"<ListBucketResult>
+          <Contents><Key>a&amp;lt;b.txt</Key><Size>1</Size></Contents>
+          <CommonPrefixes><Prefix>dir&amp;amp;x/</Prefix></CommonPrefixes>
+          </ListBucketResult>"#;
+        let keys: Vec<_> = xml_blocks(xml, "Contents")
+            .iter()
+            .filter_map(|c| xml_field(c, "Key"))
+            .collect();
+        assert_eq!(keys, vec!["a&lt;b.txt"]);
+        let pfx: Vec<_> = xml_blocks(xml, "CommonPrefixes")
+            .iter()
+            .filter_map(|p| xml_field(p, "Prefix"))
+            .collect();
+        assert_eq!(pfx, vec!["dir&amp;x/"]);
     }
 }
