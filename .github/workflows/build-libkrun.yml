@@ -94,13 +94,16 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+      # The library Rust 1.101.0 builds here crashes at every VM boot (0xC0000005).
+      # Set by name, because rust-toolchain.toml asks for the newest stable.
+      RUSTUP_TOOLCHAIN: "1.100.1"
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
           lfs: true
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: x86_64-pc-windows-gnu,x86_64-unknown-linux-musl
 
@@ -156,6 +159,35 @@ jobs:
           name: libkrunfw-windows-x86_64
           path: libkrunfw/libkrunfw.dll
           if-no-files-found: error
+
+  # A library can build, export every symbol, and still crash at VM boot, so
+  # start a machine with it: the last release, with this library in its place.
+  windows-libkrun-boot:
+    name: libkrun windows-x86_64 boots
+    needs: windows-libkrun
+    # This image has the Windows Hypervisor Platform turned on.
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: libkrun-windows-x86_64
+          path: built
+
+      - name: Put the library in the last release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R "$GITHUB_REPOSITORY" -p 'smolvm-*-windows-x86_64.zip'
+          7z x -y -obundle smolvm-*-windows-x86_64.zip
+          cp built/krun.dll bundle/*/krun.dll
+
+      - name: Start a machine and run a command in it
+        shell: pwsh
+        run: scripts/check-windows-boot.ps1 (Resolve-Path bundle/*/smolvm.exe).Path
 
   macos-libkrun:
     name: libkrun macos-arm64

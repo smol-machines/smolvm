@@ -7924,11 +7924,19 @@ pub struct CpuBackend {
 
 impl Default for CpuBackend {
     fn default() -> Self {
+        // As with a driver, no two live objects of a process share a handle or
+        // an address, whichever backend made them: ownership is recorded per
+        // process (`DEVICE_RANGES`, `WorkerHandles`).
+        static BACKENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let backend = BACKENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         CpuBackend {
-            next_dptr: 0x1_0000_0000, // distinct from small handle ids
+            // Distinct from handle ids, and 64 GiB apart.
+            next_dptr: (backend + 1) << 36,
             mem: HashMap::new(),
             fn_names: HashMap::new(),
-            next_handle: 1,
+            // Past the small constants that stand for a default: the default
+            // memory pool (1) and the legacy and per-thread streams (1, 2).
+            next_handle: (backend << 20) + 0x100,
             current_ctx: 0,
             primary_ctxs: HashMap::new(),
             current_mem_pool: None,
@@ -9139,12 +9147,7 @@ mod tests {
     fn forged_and_destroyed_raw_handles_never_reach_the_backend() {
         let _daemon_rules = VMM_TRANS_RULES.lock().unwrap();
         let mut sess = Session::default();
-        // Keep this test's handles distinct from every other test's: the
-        // live-handle registries are process-wide.
-        let mut b = CpuBackend {
-            next_handle: 0x5100_0000,
-            ..Default::default()
-        };
+        let mut b = CpuBackend::default();
         let status = |sess: &mut Session, b: &mut CpuBackend, req| dispatch(sess, b, req).0;
 
         // Forged handles of every raw kind.
@@ -9274,13 +9277,10 @@ mod tests {
     // context that lives on keep working.
     #[test]
     fn handles_of_a_destroyed_context_never_reach_the_backend() {
-        // Handles, and a device, distinct from every other test's: the
-        // registries are process-wide.
+        // A device distinct from every other test's: the registries are
+        // process-wide.
         const DEVICE: i32 = 0x52;
-        let mut b = CpuBackend {
-            next_handle: 0x5200_0000,
-            ..Default::default()
-        };
+        let mut b = CpuBackend::default();
         let (mut sess, mut other) = (Session::default(), Session::default());
         let status = |sess: &mut Session, b: &mut CpuBackend, req| dispatch(sess, b, req).0;
         let handle = |sess: &mut Session, b: &mut CpuBackend, req| match dispatch(sess, b, req).1 {
@@ -9686,15 +9686,17 @@ mod tests {
         let err = server.join().unwrap().unwrap_err();
         assert_eq!(err.to_string(), "ring: oversized chunk");
     }
-    // A connection may not allocate past SMOLVM_CUDA_VRAM_LIMIT_MB; freeing
-    // returns budget. (Env is process-global; restored at the end so
-    // parallel tests never see the 1 MB cap on their own allocations.)
+    // A connection may not allocate past its limit; freeing returns budget.
+    // The limit is the session's rather than SMOLVM_CUDA_VRAM_LIMIT_MB, which
+    // tests running in parallel would see too.
     #[test]
     fn vram_quota_enforced() {
-        std::env::set_var("SMOLVM_CUDA_VRAM_LIMIT_MB", "1");
-        let mut sess = Session::default();
-        let mut b = CpuBackend::default();
         let mb = 1024 * 1024;
+        let mut sess = Session {
+            vram_limit_bytes: Some(mb),
+            ..Session::default()
+        };
+        let mut b = CpuBackend::default();
         let (st, total) = dispatch(&mut sess, &mut b, Request::DeviceTotalMem { device: 0 });
         assert_eq!(st, 0);
         assert!(matches!(total, Response::Bytes(n) if n == mb));
@@ -9720,7 +9722,6 @@ mod tests {
         assert_eq!(st, 0);
         let (st, _) = dispatch(&mut sess, &mut b, Request::MemAlloc { bytes: mb / 4 });
         assert_eq!(st, 0);
-        std::env::remove_var("SMOLVM_CUDA_VRAM_LIMIT_MB");
     }
 
     // A guest may ask for the IPC handle of one allocation any number of times.
@@ -10113,10 +10114,7 @@ mod tests {
     #[test]
     fn destroying_by_one_name_retires_the_other() {
         let mut sess = Session::default();
-        let mut b = CpuBackend {
-            next_handle: 0x5200_0000,
-            ..Default::default()
-        };
+        let mut b = CpuBackend::default();
         let status = |sess: &mut Session, b: &mut CpuBackend, req| dispatch(sess, b, req).0;
 
         // What StreamEndCapture and GraphInstantiate record for a guest that
@@ -10245,7 +10243,7 @@ mod tests {
     fn reclaim_keeps_the_template_of_a_handed_off_exec() {
         // Distinct from every other test's handles and tokens: the template,
         // handoff and lineage registries are process-wide.
-        let (graph, exec, unrelated) = (0x5200_0001_u64, 0x5200_0002_u64, 0x5200_0003_u64);
+        let (graph, exec, unrelated) = (0x5201_0001_u64, 0x5201_0002_u64, 0x5201_0003_u64);
         let exec_vh = VHANDLE_TAG | 0x0000_0000_0000_0009;
 
         // What `StreamEndCapture { graph_vh: 0 }` and `GraphInstantiate` leave
@@ -10642,10 +10640,7 @@ mod tests {
     fn destroy_waits_for_a_request_still_using_the_handle() {
         use std::sync::mpsc::{channel, RecvTimeoutError};
         let mut sess = Session::default();
-        let mut b = CpuBackend {
-            next_handle: 0x5200_0000,
-            ..Default::default()
-        };
+        let mut b = CpuBackend::default();
         let stream = match dispatch(&mut sess, &mut b, Request::StreamCreate { flags: 0 }).1 {
             Response::Handle(h) => h,
             other => panic!("unexpected StreamCreate response: {other:?}"),
@@ -10833,11 +10828,7 @@ mod tests {
                 other => panic!("expected a handle, got {other:?}"),
             }
         }
-        // Clear of the CPU backend's default pool, which is handle 1.
-        let mut b = CpuBackend {
-            next_handle: 0x5200_0000,
-            ..Default::default()
-        };
+        let mut b = CpuBackend::default();
         let mut owner = Session::default();
         let mut other = Session::default();
         let create = || Request::MemPoolCreate {
@@ -11016,11 +11007,7 @@ mod tests {
     #[test]
     fn session_event_and_stream_caps_enforced() {
         let mut sess = Session::default();
-        // Own handle range: the live-handle registries are process-wide.
-        let mut b = CpuBackend {
-            next_handle: 0x5200_0000,
-            ..Default::default()
-        };
+        let mut b = CpuBackend::default();
         let status = |sess: &mut Session, b: &mut CpuBackend, req| dispatch(sess, b, req).0;
         let batch = Request::EventCreateBatch {
             flags: 0,
@@ -11121,11 +11108,12 @@ mod tests {
         }
         let stream = PanicsWhenDrained(std::io::Cursor::new(requests));
         let mut b = CpuBackend::default();
+        let first = b.next_dptr;
         let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             serve_with_options(stream, &mut b, ServeOptions::default())
         }));
         assert!(served.is_err(), "the panic still reaches the caller");
-        assert_eq!(b.next_dptr, 0x1_0000_0000 + 2 * 4096, "both were served");
+        assert_eq!(b.next_dptr, first + 2 * 4096, "both were served");
         assert!(b.mem.is_empty(), "and freed before the panic went on");
     }
 

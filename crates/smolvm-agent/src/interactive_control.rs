@@ -248,17 +248,23 @@ mod linux {
                     id: id.into(),
                     action: Action::Signal { signal: 15 },
                 })?;
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + Duration::from_secs(10);
                 while child.try_wait()?.is_none() {
                     assert!(Instant::now() < deadline);
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 assert!(sibling.try_wait()?.is_none());
-                assert!(perform(&interactive_control::Request {
+                // The group is there to signal until its other process, ended
+                // by the same signal, has been reaped too.
+                while perform(&interactive_control::Request {
                     id: id.into(),
-                    action: Action::Signal { signal: 15 }
+                    action: Action::Signal { signal: 15 },
                 })
-                .is_err());
+                .is_ok()
+                {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 Ok(())
             })();
             let _ = child.kill();

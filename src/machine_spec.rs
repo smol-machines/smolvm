@@ -1897,6 +1897,7 @@ impl ResolvedSpec {
             cache_disk: self.cache_disk.clone(),
             disk_volumes: self.disk_volumes.clone(),
             volume_mounts: Vec::new(),
+            uncounted_hosts: Vec::new(),
             block_private: self.block_private.clone(),
             enforce_sni: self.enforce_sni,
             allowed_cidrs: self.allowed_cidrs.clone(),

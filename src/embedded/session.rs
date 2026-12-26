@@ -178,6 +178,10 @@ impl ExecSession {
     /// session is gone.
     pub fn kill(&self) {
         self.shared.killed.store(true, Ordering::SeqCst);
+        // Before the input goes, which ends the command: its exit would
+        // otherwise reach the queue first. This also wakes a worker held back
+        // behind a full output window so it can see the command's end.
+        self.shared.queue.close();
         let input = self
             .shared
             .input
@@ -185,9 +189,6 @@ impl ExecSession {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         drop(input);
-        // Wake a worker held back behind a full output window so it can see
-        // the command's end and exit.
-        self.shared.queue.close();
     }
 
     /// The next output event, blocking until one arrives. `None` once the
@@ -570,7 +571,8 @@ mod tests {
         let (session, guest) = session(vec![
             "sh".into(),
             "-c".into(),
-            "echo before; sleep 30".into(),
+            // exec: the fake guest kills this one process, not a group
+            "echo before; exec sleep 30".into(),
         ]);
         // Wait for the command's first output so the kill races nothing.
         match session.next_event() {

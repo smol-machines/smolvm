@@ -115,6 +115,7 @@ mod dirwatch;
 mod disk_trim;
 mod docker_bridge;
 mod file_metadata;
+mod filesystems;
 mod forkpoint;
 mod interactive_control;
 #[cfg(all(test, target_os = "linux"))]
@@ -2648,6 +2649,7 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
                 workload::stop_all(stop_timeout_secs.map(std::time::Duration::from_secs));
                 #[cfg(not(target_os = "linux"))]
                 let _ = stop_timeout_secs;
+                filesystems::close_all();
                 // Serialize shutdown requests without blocking progress for a
                 // second caller waiting for the first flush to finish.
                 static FLUSH: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2657,6 +2659,23 @@ fn handle_connection(stream: &mut impl ReadWrite) -> Result<(), Box<dyn std::err
                 shutdown_freeze::quiesce_disks()
             })?;
             return Ok(());
+        }
+
+        // Filesystems are mounted before the container that binds them exists.
+        if let AgentRequest::Run {
+            s3_volumes, mounts, ..
+        } = &mut request
+        {
+            if let Err(reason) = filesystems::prepare(s3_volumes, mounts) {
+                send_response(
+                    stream,
+                    &AgentResponse::error(
+                        format!("mount filesystem {reason}"),
+                        error_codes::SPAWN_FAILED,
+                    ),
+                )?;
+                continue;
+            }
         }
 
         // Check if this is an interactive run request
@@ -5786,10 +5805,12 @@ fn stop_machine_when_exited(alive: impl Fn() -> Option<u32> + Send + 'static) {
                 warn!(error = %e, "stop_on_exit: flushing storage before power-off failed");
             }
             // SAFETY: sync(2) and reboot(2) take no pointers; the agent is PID 1,
-            // so RB_POWER_OFF ends the VM once the flush above has completed.
+            // so this ends the VM once the flush above has completed. The VMM
+            // exits when the guest reboots. RB_POWER_OFF would only halt an
+            // x86_64 guest, which has no ACPI to power it off.
             unsafe {
                 libc::sync();
-                libc::reboot(libc::RB_POWER_OFF);
+                libc::reboot(libc::RB_AUTOBOOT);
             }
         });
     if let Err(e) = spawned {

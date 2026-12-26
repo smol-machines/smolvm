@@ -2069,6 +2069,50 @@ pub fn snapshot_for_checkpoint(
     Ok(volumes)
 }
 
+/// Keep the storage disk of the machine in `vm_dir`, as the checkpoint being
+/// taken of it found it, in a volume of its own called `name` in the machine's
+/// namespace, and have the checkpoint's `volumes` say that one. It holds what
+/// the snapshot did without a copy, and stays when the machine and its volume
+/// go. `false` for a machine whose storage disk is a file.
+pub fn keep_storage_disk(
+    vm_dir: &Path,
+    volumes: &mut [smolvm_pack::format::CheckpointVolume],
+    name: &str,
+) -> Result<bool> {
+    let Some(disk) = volumes.iter_mut().find(|v| v.target == STORAGE_DISK) else {
+        return Ok(false);
+    };
+    let asked = [("/".to_string(), name.to_string())].into();
+    let kept = branch_volume_names(vm_dir, &asked)?
+        .remove(STORAGE_DISK)
+        .ok_or_else(|| Error::agent("checkpoint machine", "the machine's disk has no name"))?;
+    let client = recorded_mounts(vm_dir)?
+        .iter()
+        .find(|mount| mount.volume.name == disk.name)
+        .map(|mount| Client::new(&mount.volume.daemon_dir))
+        .ok_or_else(|| {
+            Error::agent(
+                "checkpoint machine",
+                "the machine's disk changed as it was captured",
+            )
+        })?;
+    client
+        .clone_volume(&disk.name, Some(&disk.snapshot), &kept)
+        .map_err(|error| {
+            Error::agent(
+                "checkpoint machine",
+                format!("keeping volume '{}' as '{kept}': {error}", disk.name),
+            )
+        })?;
+    // The kept volume holds what the snapshot did, and nothing else reads it.
+    if let Err(error) = client.delete_snapshot(&disk.name, &disk.snapshot) {
+        tracing::warn!(volume = %disk.name, snapshot = %disk.snapshot, %error, "a checkpoint's snapshot was not deleted; it goes with its volume");
+    }
+    disk.name = kept;
+    disk.snapshot = String::new();
+    Ok(true)
+}
+
 /// The volumes of a machine being paused, for its pause artifact: each by
 /// name, to be taken by whoever resumes the machine. Nothing is copied. On
 /// this host the resume holds each to how the pause left it
@@ -2101,11 +2145,14 @@ pub fn of_paused(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVol
 /// Give the machine restored into `vm_dir` a clone of each volume its
 /// checkpoint was taken with, at the checkpoint's snapshot. The data is in
 /// the volume store this host is set to use; a host set to another store, or
-/// to none, cannot restore such a checkpoint and is told so.
+/// to none, cannot restore such a checkpoint and is told so. A clone `names`
+/// has a name for, by where it is mounted, is the caller's: it is not deleted
+/// with the machine.
 pub fn clone_for_restore(
     vm_dir: &Path,
     machine: &str,
     volumes: &[smolvm_pack::format::CheckpointVolume],
+    names: BranchVolumeNames,
 ) -> Result<()> {
     if volumes.is_empty() {
         return Ok(());
@@ -2168,7 +2215,7 @@ pub fn clone_for_restore(
         &[CloneTarget {
             vm_dir: vm_dir.to_path_buf(),
             machine,
-            names: BranchVolumeNames::new(),
+            names,
         }],
         "restore checkpoint",
         &std::collections::HashMap::new(),
@@ -3072,13 +3119,16 @@ mod tests {
             moves: true,
             handoff: None,
         };
-        assert!(clone_for_restore(&dir, "a", &[named(forged)]).is_err());
-        assert!(clone_for_restore(&dir, "a", &[named("/work")]).is_err());
+        assert!(clone_for_restore(&dir, "a", &[named(forged)], Default::default()).is_err());
+        assert!(clone_for_restore(&dir, "a", &[named("/work")], Default::default()).is_err());
         assert!(recorded_mounts(&dir).unwrap().is_empty());
         for bad in ["../x", "a/b", "a b", ".hidden"] {
             let mut volume = named("/data");
             volume.snapshot = bad.to_string();
-            assert!(clone_for_restore(&dir, "a", &[volume]).is_err(), "{bad}");
+            assert!(
+                clone_for_restore(&dir, "a", &[volume], Default::default()).is_err(),
+                "{bad}"
+            );
         }
         assert!(recorded_mounts(&dir).unwrap().is_empty());
 
@@ -3840,6 +3890,42 @@ mod tests {
                 "snapshot-delete org.root".to_string(),
                 format!("detach {name}"),
                 format!("delete {name}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_the_storage_disk_under_a_name_of_its_callers() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let named = |name: &str| StorageVolume::new(name, Some(root.path()), None).unwrap();
+        let data = Mount {
+            volume: named("org.data"),
+            target: "/data".to_string(),
+            read_only: false,
+        };
+        let mounts = [as_storage_disk(named("org.root"), 20).unwrap(), data];
+        record_mounts(&source, &mounts).unwrap();
+
+        let mut volumes = snapshot_for_checkpoint(&source).unwrap();
+        let snapshot = volumes[0].snapshot.clone();
+        assert!(keep_storage_disk(&source, &mut volumes, "bad/name").is_err());
+        assert!(keep_storage_disk(&source, &mut volumes, "kept").unwrap());
+        let left: Vec<_> = volumes
+            .iter()
+            .map(|volume| (volume.name.as_str(), volume.snapshot.as_str()))
+            .collect();
+        assert_eq!(left, [("org.kept", ""), ("org.data", snapshot.as_str())]);
+        // A machine whose disk is a file has none to keep.
+        assert!(!keep_storage_disk(&source, &mut volumes[1..], "kept").unwrap());
+        assert_eq!(
+            asked_of(daemon, root.path()),
+            [
+                "snapshot org.root".to_string(),
+                "snapshot org.data".to_string(),
+                format!("clone org.root@{snapshot}"),
+                "snapshot-delete org.root".to_string(),
             ]
         );
     }

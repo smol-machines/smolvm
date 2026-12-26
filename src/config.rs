@@ -2079,6 +2079,7 @@ impl VmRecord {
             volume_mounts: Vec::new(),
             block_private: self.block_private.clone(),
             enforce_sni: self.enforce_sni,
+            uncounted_hosts: crate::remote_volume::filesystem_hosts(&self.remote_volumes),
             allowed_cidrs: self.allowed_cidrs.clone(),
             egress_rules: self.egress_rules.clone(),
             dns: self.dns,

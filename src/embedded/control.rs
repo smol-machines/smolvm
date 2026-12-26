@@ -119,6 +119,7 @@ impl MachineSpec {
             cache_disk,
             disk_volumes,
             volume_mounts: _,
+            uncounted_hosts: _,
             block_private,
             enforce_sni,
             allowed_cidrs,

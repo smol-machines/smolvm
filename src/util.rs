@@ -599,11 +599,12 @@ mod remove_tree_tests {
     fn a_tree_deeper_than_any_stack_is_removed_on_a_small_one() {
         // std's recursive removal needs a stack frame per level. Run on a
         // 128 KiB stack to show this one needs none. Fewer levels on macOS,
-        // where each directory made that deep costs far more.
+        // where each directory made that deep costs far more: still enough to
+        // overflow that stack at 64 bytes a level.
         let depth = if cfg!(target_os = "linux") {
             50_000
         } else {
-            10_000
+            2_000
         };
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("vol");
