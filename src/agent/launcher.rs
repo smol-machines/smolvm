@@ -3777,7 +3777,6 @@ fn repair_layer_owners_before_launch(cache_dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     #[test]
     fn a_volume_device_keeps_the_disk_durability_asked_for() {
         use crate::data::resources::{BlockIoEngine, DiskDurability};
@@ -3824,6 +3823,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_pack_mountpoint_must_be_a_real_directory() {
         let dir = tempfile::tempdir().unwrap();
