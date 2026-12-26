@@ -7540,7 +7540,22 @@ pub async fn set_machine_ports(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("machine '{}' not found", name)))?;
     let running = record.actual_state() == RecordState::Running;
-    let ports: Vec<PortMapping> = req.ports.iter().map(PortMapping::from).collect();
+    // A port spec names no listen address, so a port this request keeps keeps
+    // the address it was published on (`-p 127.0.0.1:8080:80`) instead of
+    // widening to every address; a port it drops takes its address with it.
+    let recorded = record.port_mappings();
+    let ports: Vec<PortMapping> = req
+        .ports
+        .iter()
+        .map(|spec| {
+            let mapping = PortMapping::from(spec);
+            let listen = recorded
+                .iter()
+                .find(|r| r.host == mapping.host && r.protocol == mapping.protocol)
+                .and_then(|r| r.listen);
+            mapping.listening_on(listen)
+        })
+        .collect();
     let db = state.db().clone();
     let saved = tokio::task::spawn_blocking(move || {
         let _guard = guard;
@@ -10618,6 +10633,53 @@ mod tests {
         assert!(info.ports.is_empty());
         let saved = state.db().get_vm("ports-vm").unwrap().unwrap();
         assert!(saved.ports.is_empty() && saved.udp_ports.is_empty());
+    }
+
+    /// A port published on an address keeps it when the API sends the port
+    /// again, and loses it with the port: a later port of that number is not
+    /// given the old address back.
+    #[tokio::test]
+    async fn set_ports_keeps_a_kept_ports_address_and_drops_a_removed_ones() {
+        use crate::data::network::PortProtocol::Tcp;
+        let (_dir, state) = setup_test_state();
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let mut record = VmRecord::new("addressed".into(), 1, 512, vec![], vec![], false);
+        record.set_port_mappings(&[PortMapping::new(18080, 80).listening_on(Some(loopback))]);
+        state.db().insert_vm("addressed", &record).unwrap();
+        let set = |ports: Vec<PortSpec>| {
+            set_machine_ports(
+                State(state.clone()),
+                Path("addressed".into()),
+                Json(SetPortsRequest { ports }),
+            )
+        };
+        let port = PortSpec {
+            host: 18080,
+            guest: 80,
+            protocol: Tcp,
+        };
+        let listen = || {
+            state
+                .db()
+                .get_vm("addressed")
+                .unwrap()
+                .unwrap()
+                .port_mappings()[0]
+                .listen
+        };
+
+        let _ = set(vec![port.clone()]).await.unwrap();
+        assert_eq!(listen(), Some(loopback));
+        let _ = set(vec![]).await.unwrap();
+        assert!(state
+            .db()
+            .get_vm("addressed")
+            .unwrap()
+            .unwrap()
+            .listen_addresses
+            .is_empty());
+        let _ = set(vec![port]).await.unwrap();
+        assert_eq!(listen(), None);
     }
 
     #[tokio::test]
