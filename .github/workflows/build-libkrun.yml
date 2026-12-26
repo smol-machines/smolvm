@@ -160,6 +160,30 @@ jobs:
           path: libkrunfw/libkrunfw.dll
           if-no-files-found: error
 
+  # A library can build, export every symbol, and still crash at VM boot, so
+  # start a machine with it: the last release, with this library in its place.
+  windows-libkrun-boot:
+    name: libkrun windows-x86_64 boots
+    needs: windows-libkrun
+    # This image has the Windows Hypervisor Platform turned on.
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: libkrun-windows-x86_64
+          path: lib
+
+      - name: Start a machine and run a command in it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R "$GITHUB_REPOSITORY" -p 'smolvm-*-windows-x86_64.zip'
+          unzip -q smolvm-*-windows-x86_64.zip -d bundle
+          cp lib/krun.dll bundle/*/krun.dll
+          test "$(bundle/*/smolvm.exe machine run -- echo booted | tr -d '\r')" = booted
+
   macos-libkrun:
     name: libkrun macos-arm64
     if: ${{ inputs.macos_only }}
