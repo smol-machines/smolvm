@@ -608,7 +608,7 @@ jobs:
       - name: Start a machine and run a command in it
         shell: bash
         run: |
-          unzip -q dist/smolvm-*-windows-x86_64.zip -d bundle
+          7z x -y -obundle dist/smolvm-*-windows-x86_64.zip
           test "$(bundle/*/smolvm.exe machine run -- echo booted | tr -d '\r')" = booted
 
   # ==========================================================================
