@@ -2,5 +2,5 @@
 # The libkrun/libkrunfw submodule commits the bundled libs in this dir were
 # built from. Verified against the pinned submodules by
 # scripts/check-libkrun-provenance.sh (run in CI).
-libkrun=64dbcf1401927e2863995593b453e930db5bdaf4
+libkrun=efff45d6d2785606c165482982e6f7a23d421630
 libkrunfw=0183e7ed19c0da6c6814ff293ec257611fdb45d9
