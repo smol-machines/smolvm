@@ -4756,6 +4756,54 @@ mod tests {
         );
     }
 
+    /// smolvm#2870: a volume is removed by its guest path alone, whether it is a
+    /// host directory or on the machine's disk, so a machine can be pointed at
+    /// another directory in one update.
+    #[test]
+    fn update_moves_a_guest_path_to_another_host_directory() {
+        use smolvm::config::{RecordState, VmRecord};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = smolvm::db::SmolvmDb::open_at(&dir.path().join("state.db")).unwrap();
+        let projects = ["first", "second"].map(|name| {
+            let project = dir.path().join(name);
+            std::fs::create_dir(&project).unwrap();
+            project.canonicalize().unwrap()
+        });
+        let mut record = VmRecord::new("l".to_string(), 2, 1024, vec![], vec![], false);
+        record.state = RecordState::Stopped;
+        record.disk_volumes = vec!["/cache".to_string()];
+        db.insert_vm("l", &record).unwrap();
+        let update = |args: &[&str]| {
+            let argv = [&["machine", "update", "--name", "l"][..], args].concat();
+            let MachineCmd::Update(cmd) = TestMachineCli::parse_from(argv).command else {
+                panic!("expected machine update command");
+            };
+            cmd.run_with_db(&db).unwrap();
+            let record = db.get_vm("l").unwrap().unwrap();
+            let mounted: Vec<_> = record.host_mounts().into_iter().map(|m| m.source).collect();
+            (mounted, record.disk_volumes)
+        };
+        let cache = || vec!["/cache".to_string()];
+
+        // The first switch has nothing to remove yet, and still mounts.
+        for project in &projects {
+            let volume = format!("{}:/workspace", project.display());
+            let after = update(&["--remove-volume", "/workspace", "-v", &volume]);
+            assert_eq!(after, (vec![project.clone()], cache()));
+        }
+        // With a host path, only that directory's mount is meant.
+        let other = format!("{}:/workspace", projects[0].display());
+        let after = update(&["--remove-volume", &other]);
+        assert_eq!(after, (vec![projects[1].clone()], cache()));
+
+        assert_eq!(
+            update(&["--remove-volume", "/workspace/"]),
+            (vec![], cache())
+        );
+        assert_eq!(update(&["--remove-volume", "/cache"]), (vec![], vec![]));
+    }
+
     #[test]
     fn update_command_refuses_running_and_paused_machines() {
         use smolvm::config::{RecordState, VmRecord};
@@ -8241,7 +8289,7 @@ impl ResizeCmd {
 /// Examples:
 ///   smolvm machine update --name myvm -v ./src:/app -p 8080:8080
 ///   smolvm machine update --name myvm --cpus 4 --mem 4096
-///   smolvm machine update --name myvm --remove-volume ./src:/app
+///   smolvm machine update --name myvm --remove-volume /app -v ./other:/app
 ///   smolvm machine update --name myvm --net -e DEBUG=1
 ///   smolvm machine update --name myvm --allow-host pypi.org   # while running
 ///   smolvm machine update --name myvm --remove-allow-private 10.0.1.5/32 --allow-private 10.0.2.9/32
@@ -8266,8 +8314,8 @@ pub struct UpdateCmd {
     #[arg(long)]
     pub allow_system_mounts: bool,
 
-    /// Remove volume mount (HOST:GUEST)
-    #[arg(long, value_name = "HOST:GUEST")]
+    /// Remove volume mount, by its guest path or HOST:GUEST
+    #[arg(long, value_name = "[HOST:]GUEST")]
     pub remove_volume: Vec<String>,
 
     /// Add port mapping or one-to-one range (append /udp for UDP)
@@ -9079,29 +9127,18 @@ impl UpdateCmd {
         // Compute the complete mount set in its rich form so changing a stopped
         // machine cannot lose the staged/live distinction or mount order.
         let mut final_mounts = record.host_mounts();
-        for rm in &self.remove_volume {
-            // A mount is named by its paths; its owner and mode may be repeated.
-            let rm = rm
-                .rsplit_once(':')
-                .filter(|(_, options)| options.contains('='))
-                .map_or(rm.as_str(), |(head, _)| head);
-            let rm_without_mode = rm
-                .strip_suffix(":ro")
-                .or_else(|| rm.strip_suffix(":rw"))
-                .or_else(|| rm.strip_suffix(":staged"))
-                .unwrap_or(rm);
-            let canonical_rm = if let Some((rm_src, rm_tgt)) = rm_without_mode.rsplit_once(':') {
-                let resolved = std::fs::canonicalize(rm_src)
-                    .unwrap_or_else(|_| std::path::PathBuf::from(rm_src));
-                Some((resolved, std::path::PathBuf::from(rm_tgt)))
-            } else {
-                None
-            };
-            final_mounts.retain(|mount| {
-                canonical_rm.as_ref().is_none_or(|(source, target)| {
-                    mount.source != *source || mount.target != *target
-                })
-            });
+        let mut final_disk_volumes = record.disk_volumes.clone();
+        let mut removed_volumes = Vec::new();
+        for spec in &self.remove_volume {
+            let removed = smolvm::data::storage::remove_volume(
+                spec,
+                &mut final_mounts,
+                &mut final_disk_volumes,
+            );
+            if removed.is_empty() {
+                eprintln!("No host directory or disk volume to remove at: {spec}");
+            }
+            removed_volumes.extend(removed);
         }
         for mount in &new_mounts {
             if !final_mounts
@@ -9115,16 +9152,6 @@ impl UpdateCmd {
         let (final_live_mounts, final_staged_mounts) =
             HostMount::split_storage_tuples(&final_mounts);
 
-        // Disk volumes are removed by their guest path alone. Their data stays
-        // on the machine's disk, so adding the path back restores it.
-        let (_, removed_disk_volumes) =
-            smolvm::data::storage::split_disk_volume_specs(&self.remove_volume)?;
-        let mut final_disk_volumes: Vec<String> = record
-            .disk_volumes
-            .iter()
-            .filter(|target| !removed_disk_volumes.contains(target))
-            .cloned()
-            .collect();
         for target in &new_disk_volumes {
             if !final_disk_volumes.contains(target) {
                 final_disk_volumes.push(target.clone());
@@ -9164,8 +9191,8 @@ impl UpdateCmd {
                 r.overlay_gb = Some(o);
             }
             if !self.remove_volume.is_empty() || !new_mounts.is_empty() {
-                for rm in &self.remove_volume {
-                    changes.push(format!("  removed volume: {rm}"));
+                for removed in &removed_volumes {
+                    changes.push(format!("  removed volume: {removed}"));
                 }
                 for mount in &new_mounts {
                     let mode = if mount.staged {
