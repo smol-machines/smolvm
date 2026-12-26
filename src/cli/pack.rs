@@ -193,6 +193,7 @@ impl CheckpointCmd {
                 rootfs_dir: self.rootfs_dir,
                 name_storage_volume: false,
                 keep_storage_volume_as: None,
+                keep_volumes_as: Default::default(),
             },
             self.history,
         )?;
