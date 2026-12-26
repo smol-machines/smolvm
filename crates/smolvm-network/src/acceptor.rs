@@ -398,7 +398,7 @@ fn accept_batch(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use std::sync::mpsc;
@@ -431,13 +431,23 @@ mod tests {
     /// ephemeral one, and the outbound connections other tests in this
     /// process open take ephemeral ports too, so one could land on it before
     /// the test binds it again.
-    fn free_port() -> u16 {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let start = 20_000 + std::process::id() % 6_000;
+    /// Tests also run as separate processes side by side, so each process
+    /// claims a block of ports by holding the first one, and hands out the rest.
+    pub(crate) fn free_port() -> u16 {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        const BLOCK: u16 = 400;
+        static CLAIM: std::sync::OnceLock<(TcpListener, u16)> = std::sync::OnceLock::new();
+        static NEXT: AtomicU16 = AtomicU16::new(0);
+        let bind = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok();
+        let (_held, first) = CLAIM.get_or_init(|| {
+            (20_000..32_000)
+                .step_by(BLOCK as usize)
+                .find_map(|first| Some((bind(first)?, first)))
+                .expect("a free block of ports")
+        });
         loop {
-            let offset = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let port = (20_000 + (start - 20_000 + offset) % 12_000) as u16;
-            if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            let port = first + 1 + NEXT.fetch_add(1, Ordering::Relaxed) % (BLOCK - 1);
+            if bind(port).is_some() {
                 return port;
             }
         }
