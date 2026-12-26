@@ -7641,22 +7641,24 @@ fn oci_platform_to_arch(oci_platform: &str) -> String {
     }
 }
 
-/// Calculate directory size recursively.
+/// Total size of the regular files under a directory.
+///
+/// Links are never followed: a layer comes from an image, and a link in it may
+/// point back at its own parent or at anything outside the layer. Directories
+/// wait in a list rather than on the stack, so deep nesting is harmless too.
 fn dir_size(path: &Path) -> Result<u64> {
     let mut size = 0;
+    let mut pending = vec![path.to_path_buf()];
 
-    if path.is_file() {
-        return Ok(std::fs::metadata(path)?.len());
-    }
-
-    for entry in std::fs::read_dir(path)? {
-        let entry: std::fs::DirEntry = entry?;
-        let path = entry.path();
-
-        if path.is_file() {
-            size += std::fs::metadata(&path)?.len();
-        } else if path.is_dir() {
-            size += dir_size(&path)?;
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                size += entry.metadata()?.len();
+            }
         }
     }
 
@@ -7665,6 +7667,25 @@ fn dir_size(path: &Path) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dir_size_does_not_follow_links() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let layer = tmp.path().join("layer");
+        let sibling = tmp.path().join("sibling");
+        std::fs::create_dir_all(layer.join("sub")).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(layer.join("file"), [0; 100]).unwrap();
+        std::fs::write(layer.join("sub/file"), [0; 20]).unwrap();
+        std::fs::write(sibling.join("data"), [0; 5000]).unwrap();
+        // One link back to the layer: two would never finish if followed.
+        symlink(".", layer.join("X11")).unwrap();
+        symlink(&sibling, layer.join("other")).unwrap();
+        symlink(sibling.join("data"), layer.join("data")).unwrap();
+        symlink("missing", layer.join("dangling")).unwrap();
+        assert_eq!(super::dir_size(&layer).unwrap(), 120);
+    }
+
     #[test]
     fn repeated_and_cached_layers_require_consistent_diff_ids() {
         use super::*;
