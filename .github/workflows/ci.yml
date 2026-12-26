@@ -234,6 +234,7 @@ jobs:
           host=$(rustc -vV | sed -n 's/^host: //p')
           cargo nextest run --no-fail-fast --workspace --lib --bins --run-ignored only \
             --config "target.$host.runner='sudo'" -E '
+            test(=agent::manager::shared_pack_pointer_tests::a_restored_machines_second_start_leaves_the_shared_ram_image_restorable) or
             test(=artifact_cache::tests::a_machine_an_earlier_engine_started_can_be_branched)
             or test(=artifact_cache::tests::a_pointer_the_machines_user_put_there_is_no_lease_to_copy)'
 
