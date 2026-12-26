@@ -169,20 +169,25 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           name: libkrun-windows-x86_64
-          path: lib
+          path: built
 
-      - name: Start a machine and run a command in it
+      - name: Put the library in the last release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download -R "$GITHUB_REPOSITORY" -p 'smolvm-*-windows-x86_64.zip'
           7z x -y -obundle smolvm-*-windows-x86_64.zip
-          cp lib/krun.dll bundle/*/krun.dll
-          test "$(bundle/*/smolvm.exe machine run -- echo booted | tr -d '\r')" = booted
+          cp built/krun.dll bundle/*/krun.dll
+
+      - name: Start a machine and run a command in it
+        shell: pwsh
+        run: scripts/check-windows-boot.ps1 (Resolve-Path bundle/*/smolvm.exe).Path
 
   macos-libkrun:
     name: libkrun macos-arm64

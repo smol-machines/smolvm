@@ -600,16 +600,18 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v6
+
       - uses: actions/download-artifact@v8
         with:
           name: dist-windows-x86_64
-          path: dist
+          path: built
 
       - name: Start a machine and run a command in it
-        shell: bash
+        shell: pwsh
         run: |
-          7z x -y -obundle dist/smolvm-*-windows-x86_64.zip
-          test "$(bundle/*/smolvm.exe machine run -- echo booted | tr -d '\r')" = booted
+          7z x -y -obundle (Resolve-Path built/smolvm-*-windows-x86_64.zip).Path
+          scripts/check-windows-boot.ps1 (Resolve-Path bundle/*/smolvm.exe).Path
 
   # ==========================================================================
   # Create GitHub Release
