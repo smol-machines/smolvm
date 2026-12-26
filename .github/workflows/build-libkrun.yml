@@ -94,13 +94,16 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+      # The library Rust 1.101.0 builds here crashes at every VM boot (0xC0000005).
+      # Set by name, because rust-toolchain.toml asks for the newest stable.
+      RUSTUP_TOOLCHAIN: "1.100.1"
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
           lfs: true
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: x86_64-pc-windows-gnu,x86_64-unknown-linux-musl
 
