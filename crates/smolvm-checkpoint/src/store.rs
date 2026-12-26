@@ -648,6 +648,20 @@ impl Writer {
         manifest: PackManifest,
         files: Vec<StoredFile>,
     ) -> io::Result<WriteStats> {
+        let stats = self.write_index(directory, manifest, files)?;
+        self.sync(directory)?;
+        Ok(stats)
+    }
+
+    /// The first half of [`finish`](Self::finish): the checkpoint in
+    /// `directory` is whole for readers on this host, but a crash may still
+    /// tear it. [`sync`](Self::sync) it before publishing it.
+    pub fn write_index(
+        &mut self,
+        directory: &Path,
+        manifest: PackManifest,
+        files: Vec<StoredFile>,
+    ) -> io::Result<WriteStats> {
         let index = Index {
             version: VERSION,
             chunk_size: CHUNK_SIZE,
@@ -655,22 +669,27 @@ impl Writer {
             files,
         };
         validate_index(&index)?;
-        // Every chunk is stored by now. Publishing makes each new object
-        // durable in parallel from the same budget, which this capture's idle
-        // workers would otherwise hold, leaving tens of thousands of fsyncs
-        // to run one at a time.
+        // Every chunk is stored by now, so the workers are done.
         self.pool.shutdown();
-        self.publish_pending()?;
         let mut file = File::options()
             .write(true)
             .create_new(true)
             .open(directory.join(INDEX))?;
         file.write_all(&serde_json::to_vec(&index)?)?;
-        file.sync_all()?;
+        Ok(std::mem::take(&mut self.stats))
+    }
+
+    /// Make the checkpoint [`write_index`](Self::write_index) completed in
+    /// `directory` durable, and its new objects available to later captures.
+    pub fn sync(&mut self, directory: &Path) -> io::Result<()> {
+        // Each new object is made durable in parallel from the same budget,
+        // which this capture's idle workers would otherwise hold, leaving tens
+        // of thousands of fsyncs to run one at a time.
+        self.publish_pending()?;
+        File::open(directory.join(INDEX))?.sync_all()?;
         File::open(&self.objects)?.sync_all()?;
         File::open(&self.cache)?.sync_all()?;
-        File::open(directory)?.sync_all()?;
-        Ok(std::mem::take(&mut self.stats))
+        File::open(directory)?.sync_all()
     }
 }
 
@@ -972,30 +991,35 @@ pub fn export_with_history(
     fs::create_dir_all(staging.join("objects"))?;
     let own = read_index(directory)?;
     fs::copy(directory.join(INDEX), staging.join(INDEX))?;
+    let objects = directory.join("objects");
     let mut hashes: HashSet<String> = HashSet::new();
-    let mut indexes = vec![own];
+    // One index in memory at a time, its objects staged before the next is
+    // read: an index may be 256 MiB and may name objects that are not here,
+    // and the first of those ends the export.
+    let mut stage = |index: &Index| -> io::Result<()> {
+        for hash in own_objects(index) {
+            if hashes.contains(hash) {
+                continue;
+            }
+            let source = objects.join(hash);
+            require_object_file(&source)?;
+            let target = staging.join("objects").join(hash);
+            if fs::hard_link(&source, &target).is_err() {
+                fs::copy(&source, &target)?;
+            }
+            hashes.insert(hash.to_string());
+        }
+        Ok(())
+    };
+    stage(&own)?;
     for generation in &retained {
         let source = directory.join(GENERATIONS).join(&generation.id);
         let target = staging.join(GENERATIONS).join(&generation.id);
         fs::create_dir_all(&target)?;
         fs::copy(source.join(INDEX), target.join(INDEX))?;
-        indexes.push(read_index_from(&source.join(INDEX))?);
+        stage(&read_index_from(&source.join(INDEX))?)?;
     }
-    for index in &indexes {
-        for hash in index.files.iter().flat_map(|f| f.chunks.iter().flatten()) {
-            hashes.insert(hash.clone());
-        }
-    }
-    let objects = directory.join("objects");
-    for hash in &hashes {
-        let source = objects.join(hash);
-        require_object_file(&source)?;
-        let target = staging.join("objects").join(hash);
-        if fs::hard_link(&source, &target).is_err() {
-            fs::copy(&source, &target)?;
-        }
-    }
-    let mut manifest = indexes.remove(0).manifest;
+    let mut manifest = own.manifest;
     {
         let checkpoint = manifest
             .checkpoint
@@ -1048,6 +1072,16 @@ pub struct LineageRecord {
 
 /// Record a published checkpoint in the store's lineage index.
 pub fn record_lineage(store: &Path, record: &LineageRecord) -> io::Result<()> {
+    write_lineage(store, record, true).map(|_| ())
+}
+
+/// [`record_lineage`] unless the store has a record of this checkpoint
+/// already. Returns whether it was recorded.
+pub fn record_new_lineage(store: &Path, record: &LineageRecord) -> io::Result<bool> {
+    write_lineage(store, record, false)
+}
+
+fn write_lineage(store: &Path, record: &LineageRecord, replace: bool) -> io::Result<bool> {
     if !valid_generation_id(&record.id) {
         return Err(invalid("invalid checkpoint generation id"));
     }
@@ -1061,9 +1095,16 @@ pub fn record_lineage(store: &Path, record: &LineageRecord) -> io::Result<()> {
         .tempfile_in(&dir)?;
     temp.write_all(&serde_json::to_vec(record)?)?;
     temp.as_file().sync_all()?;
-    temp.persist(&final_path).map_err(|error| error.error)?;
+    if replace {
+        temp.persist(&final_path).map_err(|error| error.error)?;
+    } else if let Err(error) = temp.persist_noclobber(&final_path) {
+        return match error.error.kind() {
+            io::ErrorKind::AlreadyExists => Ok(false),
+            _ => Err(error.error),
+        };
+    }
     File::open(&dir)?.sync_all()?;
-    Ok(())
+    Ok(true)
 }
 
 /// A checkpoint directory in `store` from which generation `id` can still be
@@ -1359,15 +1400,17 @@ impl Pool {
 }
 
 // Capture and restore share this budget. A permit is held for a whole capture,
-// a minute or more, so handing out only what is left starved every operation
-// that started during one: it got no workers and hashed and compressed tens of
-// GiB on its caller thread, 14 s of work taking over 3 minutes. Each operation
-// may take what is free, and one that finds too little still gets a fair share
-// on top, up to twice the limit. Only past that does it run on its caller.
+// a minute or more, so an operation gets what is free when it starts, and a
+// fair share on top when that is too little. The share has no ceiling: an
+// operation left without workers hashes and compresses tens of GiB on its
+// caller thread, over a minute of work that takes seconds with a few.
 struct WorkerBudget {
     limit: usize,
     used: AtomicUsize,
 }
+
+/// The most workers an operation is given while none are free.
+const FAIR_SHARE: usize = 8;
 
 impl WorkerBudget {
     fn acquire(self: &Arc<Self>, requested: usize) -> WorkerPermit {
@@ -1384,14 +1427,11 @@ impl WorkerBudget {
     }
 
     /// Workers granted to a request for `requested` while `used` are taken:
-    /// everything free, but no less than a quarter of the limit while the
-    /// total stays within twice the limit.
+    /// everything free, but no less than a quarter of the limit, up to
+    /// [`FAIR_SHARE`].
     fn grant(&self, requested: usize, used: usize) -> usize {
         let free = self.limit.saturating_sub(used);
-        let share = (self.limit / 4)
-            .max(1)
-            .min((self.limit * 2).saturating_sub(used));
-        requested.min(free.max(share))
+        requested.min(free.max((self.limit / 4).clamp(1, FAIR_SHARE)))
     }
 }
 
@@ -1410,7 +1450,7 @@ fn process_worker_budget() -> Arc<WorkerBudget> {
     static BUDGET: OnceLock<Arc<WorkerBudget>> = OnceLock::new();
     Arc::clone(BUDGET.get_or_init(|| {
         Arc::new(WorkerBudget {
-            limit: worker_threads(),
+            limit: host_threads(),
             used: AtomicUsize::new(0),
         })
     }))
@@ -1421,9 +1461,10 @@ fn worker_result<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         .unwrap_or_else(|_| Err(io::Error::other("checkpoint worker panicked")))
 }
 
-/// Worker threads for chunk work: one per core unless `SMOLVM_CHECKPOINT_THREADS`
-/// says otherwise (`1` reproduces the serial behaviour).
-fn worker_threads() -> usize {
+/// Threads all operations together may use while each gets what it asks for:
+/// one per core, or what `SMOLVM_CHECKPOINT_THREADS` says (`1` reproduces the
+/// serial behaviour).
+fn host_threads() -> usize {
     std::env::var("SMOLVM_CHECKPOINT_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -1433,7 +1474,11 @@ fn worker_threads() -> usize {
                 .map(|count| count.get())
                 .unwrap_or(4)
         })
-        .min(32)
+}
+
+/// Worker threads one operation asks for.
+fn worker_threads() -> usize {
+    host_threads().min(32)
 }
 
 /// Run `work` over `jobs` on up to `threads` scoped threads. The first error
@@ -1449,15 +1494,12 @@ fn for_each_parallel<J: Send>(
 
 fn for_each_with_budget<J: Send>(
     requested: usize,
-    mut jobs: impl Iterator<Item = J>,
+    jobs: impl Iterator<Item = J>,
     work: impl Fn(J) -> io::Result<()> + Sync,
     budget: Arc<WorkerBudget>,
 ) -> io::Result<()> {
     let permit = budget.acquire(requested);
     let threads = permit.count;
-    if threads == 0 {
-        return jobs.try_for_each(|job| worker_result(|| work(job)));
-    }
     let failure: Mutex<Option<io::Error>> = Mutex::new(None);
     let failed = || failure.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let (sender, receiver) = mpsc::sync_channel::<J>(threads * 2);
@@ -1635,12 +1677,15 @@ fn store_chunk(
 }
 
 fn cache_lock(cache: &Path, exclusive: bool) -> io::Result<File> {
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(cache.join(".lock"))?;
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    // Whoever can open it can hold it, and every capture waits for it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(cache.join(".lock"))?;
     if exclusive {
         lock.lock()?;
     } else {
@@ -1927,16 +1972,73 @@ fn within_import_budget(index: &Index) -> io::Result<()> {
     Ok(())
 }
 
+/// Refuse a checkpoint someone else wrote that carries more generation
+/// indexes than a capture here retains: every pass over a checkpoint's
+/// history costs one index, of up to 256 MiB, per generation.
+fn within_retained_generations(retained: usize) -> io::Result<()> {
+    if retained > MAX_RETAINED_GENERATIONS {
+        return Err(invalid(format!(
+            "checkpoint retains more than {MAX_RETAINED_GENERATIONS} generations"
+        )));
+    }
+    Ok(())
+}
+
 /// Hold a checkpoint unpacked from a file someone else wrote, its own index
 /// and every retained generation's, to the extraction limit: what restoring
 /// any of them writes is decided by the index, not by the objects carried.
+/// The generations themselves are held to [`MAX_RETAINED_GENERATIONS`].
 pub fn check_import_budget(directory: &Path) -> io::Result<()> {
     within_import_budget(&read_index(directory)?)?;
     if let Ok(generations) = fs::read_dir(directory.join(GENERATIONS)) {
+        let mut retained = 0;
         for generation in generations {
             let index = generation?.path().join(INDEX);
             if index.is_file() {
+                retained += 1;
+                within_retained_generations(retained)?;
                 within_import_budget(&read_index_from(&index)?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Hold a checkpoint unpacked from a file someone else wrote to the entries
+/// [`unpack_streamed`] accepts: its index, the indexes of the generations it
+/// retains, and objects. The directory is published as it was unpacked, and
+/// every other name in it is this host's to write ([`IMPORTING`],
+/// [`IMPORT_FAILED`]), not the file's.
+pub fn check_import_entries(directory: &Path) -> io::Result<()> {
+    // Directories still to read, as the prefix their entries' names take.
+    let mut pending = vec![String::new()];
+    while let Some(parent) = pending.pop() {
+        for entry in fs::read_dir(directory.join(&parent))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = format!("{parent}{}", entry.file_name().to_string_lossy());
+            let expected = if kind.is_dir() {
+                name == "objects"
+                    || name == "layers"
+                    || name == GENERATIONS
+                    || name
+                        .strip_prefix("generations/")
+                        .is_some_and(valid_generation_id)
+            } else if kind.is_file() {
+                name == INDEX
+                    || name.strip_prefix("objects/").is_some_and(is_object_name)
+                    || name
+                        .strip_prefix("generations/")
+                        .and_then(|rest| rest.strip_suffix("/checkpoint.json"))
+                        .is_some_and(valid_generation_id)
+            } else {
+                false
+            };
+            if !expected {
+                return Err(invalid(format!("unexpected checkpoint entry {name}")));
+            }
+            if kind.is_dir() {
+                pending.push(format!("{name}/"));
             }
         }
     }
@@ -2971,6 +3073,9 @@ pub fn is_importing(directory: &Path) -> bool {
 /// end; it also waits for the first chunk of every other file, an image's
 /// header. On failure the directory is marked [`IMPORT_FAILED`] and kept, since
 /// a restore may already read it.
+///
+/// The payload is held to the entry and byte limits an artifact unpacked in
+/// one go is (`SMOLVM_PACK_MAX_ENTRIES`, `SMOLVM_PACK_MAX_EXTRACT_BYTES`).
 pub fn unpack_streamed(
     payload: impl Read,
     directory: &Path,
@@ -2978,9 +3083,18 @@ pub fn unpack_streamed(
     with_index: impl FnOnce(&Path) -> io::Result<()>,
     ready: impl FnOnce(),
 ) -> io::Result<()> {
+    // Its final place, which other users may reach while it fills: never
+    // theirs to read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(directory)?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir(directory)?;
     fs::write(directory.join(IMPORTING), b"1\n")?;
-    let result = unpack_streamed_into(payload, directory, early, with_index, ready);
+    let limits = StreamLimits::from_env();
+    let result = unpack_streamed_into(payload, directory, early, with_index, ready, limits);
     match &result {
         Ok(()) => fs::remove_file(directory.join(IMPORTING))?,
         Err(_) => {
@@ -3006,7 +3120,8 @@ pub fn resume_streamed(payload: impl Read, directory: &Path) -> io::Result<()> {
             }
         }
     }
-    let result = unpack_streamed_into(payload, directory, &|_| false, |_| Ok(()), || {});
+    let limits = StreamLimits::from_env();
+    let result = unpack_streamed_into(payload, directory, &|_| false, |_| Ok(()), || {}, limits);
     match &result {
         Ok(()) => fs::remove_file(directory.join(IMPORTING))?,
         Err(_) => {
@@ -3016,12 +3131,35 @@ pub fn resume_streamed(payload: impl Read, directory: &Path) -> io::Result<()> {
     result
 }
 
+/// What a streamed payload may carry: the ceilings a payload unpacked in one
+/// go is held to (`smolvm_pack::extract::unpack_checkpoint_history`). An index
+/// bounds what restoring it writes ([`within_import_budget`]), not the objects
+/// the file brings, which need not be ones an index names. A struct so tests
+/// can pass small values without changing the process's environment.
+#[derive(Clone, Copy)]
+struct StreamLimits {
+    /// Most tar entries the payload may hold.
+    entries: u64,
+    /// Most bytes its entries may declare in total.
+    bytes: u64,
+}
+
+impl StreamLimits {
+    fn from_env() -> Self {
+        Self {
+            entries: smolvm_pack::extract::max_extract_entries(),
+            bytes: smolvm_pack::extract::max_extract_bytes(),
+        }
+    }
+}
+
 fn unpack_streamed_into(
     payload: impl Read,
     directory: &Path,
     early: &dyn Fn(&str) -> bool,
     with_index: impl FnOnce(&Path) -> io::Result<()>,
     ready: impl FnOnce(),
+    limits: StreamLimits,
 ) -> io::Result<()> {
     let objects = directory.join("objects");
     fs::create_dir_all(&objects)?;
@@ -3031,6 +3169,7 @@ fn unpack_streamed_into(
     let mut ready = Some(ready);
     // Objects the early files still wait for, once the index is known.
     let mut waiting: Option<HashSet<String>> = None;
+    let mut retained = 0;
     let mut check_ready = |waiting: &Option<HashSet<String>>| {
         if waiting.as_ref().is_some_and(HashSet::is_empty) {
             if let Some(ready) = ready.take() {
@@ -3038,8 +3177,28 @@ fn unpack_streamed_into(
             }
         }
     };
+    let mut entries = 0_u64;
+    let mut bytes = 0_u64;
     for entry in archive.entries()? {
         let mut entry = entry?;
+        // Every entry is charged before any of it is written, an object the
+        // store already holds included: it is the file that is bounded, as
+        // when it is unpacked in one go.
+        entries += 1;
+        if entries > limits.entries {
+            return Err(invalid(format!(
+                "checkpoint carries more than {} entries (SMOLVM_PACK_MAX_ENTRIES)",
+                limits.entries
+            )));
+        }
+        bytes = bytes.saturating_add(entry.size());
+        if bytes > limits.bytes {
+            return Err(invalid(format!(
+                "checkpoint carries more than the extraction limit of {} bytes \
+                 (SMOLVM_PACK_MAX_EXTRACT_BYTES)",
+                limits.bytes
+            )));
+        }
         let path = entry.path()?.into_owned();
         let name = path.to_string_lossy().trim_end_matches('/').to_string();
         let kind = entry.header().entry_type();
@@ -3092,6 +3251,10 @@ fn unpack_streamed_into(
         if entry.size() > 256 * 1024 * 1024 {
             return Err(invalid("checkpoint index too large"));
         }
+        if generation_index {
+            retained += 1;
+            within_retained_generations(retained)?;
+        }
         let target = directory.join(&name);
         let part = target.with_extension("json.part");
         write_entry(&mut entry, &part)?;
@@ -3130,7 +3293,15 @@ fn unpack_streamed_into(
 }
 
 fn write_entry(entry: &mut impl Read, path: &Path) -> io::Result<()> {
-    let mut file = File::options().write(true).create_new(true).open(path)?;
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    // The mode a capture gives its objects: the store links them on from here.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
     io::copy(entry, &mut file)?;
     Ok(())
 }
@@ -3399,25 +3570,32 @@ pub fn adopt_objects(store: &Path, directory: &Path) -> io::Result<usize> {
 }
 
 /// Every object the checkpoint at `directory` names, in its own index or a
-/// retained generation's, with the length its chunk decodes to.
+/// retained generation's, and holds, with the length its chunk decodes to.
 fn indexed_object_sizes(directory: &Path) -> io::Result<HashMap<String, usize>> {
-    let mut indexes = vec![read_index(directory)?];
+    let mut paths = vec![directory.join(INDEX)];
     let generations = directory.join(GENERATIONS);
     if generations.is_dir() {
         for entry in fs::read_dir(&generations)? {
             let entry = entry?;
             let id = entry.file_name().to_string_lossy().into_owned();
             if valid_generation_id(&id) && entry.file_type()?.is_dir() {
-                indexes.push(read_index_from(&entry.path().join(INDEX))?);
+                paths.push(entry.path().join(INDEX));
             }
         }
     }
+    let objects = directory.join("objects");
     let mut sizes = HashMap::new();
-    for index in &indexes {
+    // One index in memory at a time, and only the objects that are here: an
+    // index may be 256 MiB and may name objects the checkpoint does not carry.
+    for path in &paths {
+        let index = read_index_from(path)?;
         let chunk = index.chunk_size as u64;
         for file in &index.files {
             for (i, hash) in file.chunks.iter().enumerate() {
                 let Some(hash) = hash else { continue };
+                if !sizes.contains_key(hash) && fs::symlink_metadata(objects.join(hash)).is_err() {
+                    continue;
+                }
                 let start = i as u64 * chunk;
                 let size = chunk.min(file.size.saturating_sub(start)) as usize;
                 sizes.insert(hash.clone(), size);
@@ -4467,30 +4645,14 @@ mod tests {
         })
     }
 
-    /// Take every worker the budget will still grant.
-    fn exhaust(budget: &Arc<WorkerBudget>) -> Vec<WorkerPermit> {
-        let mut held = Vec::new();
-        loop {
-            let permit = budget.acquire(usize::MAX);
-            if permit.count == 0 {
-                return held;
-            }
-            held.push(permit);
-        }
-    }
-
     #[test]
-    fn checkpoint_worker_reservations_share_a_process_bound() {
+    fn checkpoint_worker_reservations_share_a_process_budget() {
         let budget = test_budget(3);
         let first = budget.acquire(2);
         let second = budget.acquire(2);
         assert_eq!((first.count, second.count), (2, 1));
         let third = budget.acquire(32);
         assert_eq!(third.count, 1);
-        let rest = exhaust(&budget);
-        assert_eq!(budget.used.load(Ordering::Acquire), 6);
-        assert_eq!(budget.acquire(32).count, 0);
-        drop(rest);
         drop(third);
         drop(first);
         assert_eq!(budget.used.load(Ordering::Acquire), 1);
@@ -4504,8 +4666,9 @@ mod tests {
                     start.wait();
                     for _ in 0..1000 {
                         let permit = budget.acquire(2);
-                        assert!(permit.count <= 2);
-                        assert!(budget.used.load(Ordering::Acquire) <= 6);
+                        assert!((1..=2).contains(&permit.count));
+                        // What was free, then one worker for each of the rest.
+                        assert!(budget.used.load(Ordering::Acquire) <= 3 + 16);
                         thread::yield_now();
                     }
                 });
@@ -4514,23 +4677,22 @@ mod tests {
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
 
+    /// Two dozen captures at once: the ones that found no worker free stored
+    /// their whole machine on one thread.
     #[test]
-    fn an_operation_started_during_a_capture_still_gets_workers() {
-        let budget = test_budget(32);
-        let capture = budget.acquire(32);
-        assert_eq!(capture.count, 32);
-        let later: Vec<_> = (0..4).map(|_| budget.acquire(32)).collect();
-        assert_eq!(
-            later.iter().map(|p| p.count).collect::<Vec<_>>(),
-            [8, 8, 8, 8]
-        );
-        assert_eq!(budget.acquire(32).count, 0);
-        assert_eq!(budget.used.load(Ordering::Acquire), 64);
+    fn every_operation_gets_workers_however_many_run_already() {
+        let budget = test_budget(64);
+        let permits: Vec<_> = (0..24).map(|_| budget.acquire(32)).collect();
+        assert_eq!((permits[0].count, permits[1].count), (32, 32));
+        assert!(permits[2..].iter().all(|permit| permit.count == FAIR_SHARE));
         // A request for fewer than the share takes only what it asked for.
-        drop(capture);
-        drop(later);
-        let small = budget.acquire(2);
-        assert_eq!(small.count, 2);
+        assert_eq!(budget.acquire(2).count, 2);
+        drop(permits);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        // A small host's share stays small.
+        let small = test_budget(8);
+        let _all = small.acquire(32);
+        assert_eq!(small.acquire(32).count, 2);
     }
 
     #[test]
@@ -4558,16 +4720,16 @@ mod tests {
     }
 
     #[test]
-    fn restore_uses_caller_when_capture_holds_worker_budget() {
+    fn restore_gets_workers_when_capture_holds_worker_budget() {
         let budget = test_budget(2);
-        let held = exhaust(&budget);
+        let held = budget.acquire(2);
         let caller = thread::current().id();
         let count = AtomicUsize::new(0);
         for_each_with_budget(
             2,
             0..16,
             |_| {
-                assert_eq!(thread::current().id(), caller);
+                assert_ne!(thread::current().id(), caller);
                 count.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             },
@@ -4575,7 +4737,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(count.load(Ordering::Relaxed), 16);
-        assert_eq!(budget.used.load(Ordering::Acquire), 4);
+        assert_eq!(budget.used.load(Ordering::Acquire), 2);
         drop(held);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
@@ -4602,15 +4764,15 @@ mod tests {
     }
 
     #[test]
-    fn capture_pool_falls_back_without_losing_checks_or_results() {
+    fn a_shut_down_pool_stores_inline_without_losing_checks_or_results() {
         let root = tempfile::tempdir().unwrap();
         let cache = root.path().join("cache");
         let objects = root.path().join("objects");
         fs::create_dir(&cache).unwrap();
         fs::create_dir(&objects).unwrap();
         let budget = test_budget(2);
-        let held = exhaust(&budget);
-        let pool = Pool::start_with_budget(&cache, &objects, Arc::clone(&budget)).unwrap();
+        let mut pool = Pool::start_with_budget(&cache, &objects, Arc::clone(&budget)).unwrap();
+        pool.shutdown();
         assert!(pool.workers.is_empty());
         assert_eq!(pool.window, 1);
         let bytes = vec![31; CHUNK_SIZE];
@@ -4632,7 +4794,6 @@ mod tests {
             .result
             .is_err());
         drop(pool);
-        drop(held);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
 
@@ -4674,6 +4835,50 @@ mod tests {
                 &mut bytes.as_slice(),
             )
             .unwrap_err();
+    }
+
+    /// A capture answers before its objects are durable. Until they are, no
+    /// other capture may reuse one: a crash could leave it torn under its hash.
+    #[test]
+    fn an_unsynced_checkpoint_is_readable_and_shares_no_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let staged = root.path().join("staged");
+        fs::create_dir(&staged).unwrap();
+        let mut writer = Writer::new_with_options(
+            &cache,
+            &staged,
+            WriteOptions {
+                trust_existing_objects: true,
+                defer_object_sync: true,
+            },
+        )
+        .unwrap();
+        let bytes = vec![31; CHUNK_SIZE];
+        let hash = digest(&bytes);
+        let file = writer
+            .ingest(
+                "memory.bin",
+                bytes.len() as u64,
+                0o600,
+                &mut bytes.as_slice(),
+            )
+            .unwrap();
+        writer.write_index(&staged, manifest(), vec![file]).unwrap();
+        assert!(missing_objects(&staged).unwrap().is_empty());
+        verify_object_matches(&staged.join("objects").join(&hash), &bytes).unwrap();
+        let shared = cache.join("objects").join(&hash);
+        assert!(!shared.exists(), "reusable before it is durable");
+        writer.sync(&staged).unwrap();
+        verify_object_matches(&shared, &bytes).unwrap();
+        let left = fs::read_dir(cache.join("objects"))
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(OBJECT_STAGING_PREFIX)
+            })
+            .count();
+        assert_eq!(left, 0, "staged object names are gone");
     }
 
     #[test]
@@ -5219,12 +5424,18 @@ mod tests {
         let target = root.path().join("published");
         let present_at_ready = std::cell::Cell::new(None);
         let indexed = std::cell::Cell::new(false);
+        let mode = |path: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        };
         unpack_streamed(
             payload_of(&file),
             &target,
             &|path| !is_served_disk(path),
             |directory| {
                 assert!(directory.join(INDEX).is_file());
+                // Published while it fills, so closed to other users from the start.
+                assert_eq!(mode(directory), 0o700);
                 indexed.set(true);
                 Ok(())
             },
@@ -5247,6 +5458,10 @@ mod tests {
         );
         assert!(!is_importing(&target));
         assert!(missing_objects(&target).unwrap().is_empty());
+        // Objects get the mode a capture writes them with, whatever the umask.
+        for object in fs::read_dir(target.join("objects")).unwrap() {
+            assert_eq!(mode(&object.unwrap().path()), 0o600);
+        }
         let tree = root.path().join("tree");
         materialize_over(&target, &tree, None).unwrap();
         let original = root.path().join("original");
@@ -5417,6 +5632,108 @@ mod tests {
         .unwrap();
         assert!(ready.get());
         assert!(missing_objects(&target).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_streamed_import_is_held_to_the_extraction_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let (stored, _) = exported_checkpoint(root.path());
+        // A whole checkpoint, padded with objects its index does not name.
+        let file = root.path().join("padded.checkpoint");
+        {
+            let staging = root.path().join("staging");
+            fs::create_dir_all(staging.join("objects")).unwrap();
+            fs::copy(stored.join(INDEX), staging.join(INDEX)).unwrap();
+            for entry in fs::read_dir(stored.join("objects")).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(
+                    entry.path(),
+                    staging.join("objects").join(entry.file_name()),
+                )
+                .unwrap();
+            }
+            for number in 0..64 {
+                let name = format!("{number:064x}");
+                fs::write(staging.join("objects").join(name), [0; 4096]).unwrap();
+            }
+            let manifest = read_index(&stored).unwrap().manifest;
+            let collector = smolvm_pack::assets::AssetCollector::new(staging).unwrap();
+            smolvm_pack::packer::Packer::new(manifest)
+                .with_asset_collector(collector)
+                .pack_artifact(&file)
+                .unwrap();
+        }
+        // What the file carries.
+        let carried = {
+            let mut archive =
+                tar::Archive::new(zstd::stream::Decoder::new(payload_of(&file)).unwrap());
+            let sizes: Vec<u64> = archive
+                .entries()
+                .unwrap()
+                .map(|entry| entry.unwrap().size())
+                .collect();
+            StreamLimits {
+                entries: sizes.len() as u64,
+                bytes: sizes.iter().sum(),
+            }
+        };
+        assert!(carried.bytes > 64 * 4096);
+        // The files an import left in `target`, and their bytes.
+        let written = |target: &Path| -> (u64, u64) {
+            let objects = fs::read_dir(target.join("objects")).unwrap();
+            objects
+                .map(|entry| entry.unwrap().metadata().unwrap().len())
+                .chain(fs::metadata(target.join(INDEX)).map(|index| index.len()))
+                .fold((0, 0), |(files, bytes), len| (files + 1, bytes + len))
+        };
+        let unpack = |target: &Path, limits: StreamLimits| {
+            unpack_streamed_into(
+                payload_of(&file),
+                target,
+                &|_| true,
+                |_| Ok(()),
+                || {},
+                limits,
+            )
+        };
+
+        let target = root.path().join("bytes");
+        let limits = StreamLimits {
+            bytes: carried.bytes - 1,
+            ..carried
+        };
+        let error = unpack(&target, limits).unwrap_err().to_string();
+        assert!(error.contains("SMOLVM_PACK_MAX_EXTRACT_BYTES"), "{error}");
+        let (_, bytes) = written(&target);
+        assert!(bytes <= limits.bytes, "{bytes} bytes written");
+
+        let target = root.path().join("half");
+        let limits = StreamLimits {
+            bytes: carried.bytes / 2,
+            ..carried
+        };
+        assert!(unpack(&target, limits).is_err());
+        let (_, bytes) = written(&target);
+        assert!(bytes <= limits.bytes, "{bytes} bytes written");
+
+        let target = root.path().join("entries");
+        let limits = StreamLimits {
+            entries: carried.entries - 1,
+            ..carried
+        };
+        let error = unpack(&target, limits).unwrap_err().to_string();
+        assert!(error.contains("SMOLVM_PACK_MAX_ENTRIES"), "{error}");
+        let (files, _) = written(&target);
+        assert!(files <= limits.entries, "{files} files written");
+
+        // Within both, the file is taken as before, as it is under the
+        // limits an import reads from the environment.
+        let target = root.path().join("within");
+        unpack(&target, carried).unwrap();
+        assert!(missing_objects(&target).unwrap().is_empty());
+        let target = root.path().join("published");
+        unpack_streamed(payload_of(&file), &target, &|_| true, |_| Ok(()), || {}).unwrap();
+        assert!(!is_importing(&target));
     }
 
     #[test]
@@ -5886,6 +6203,7 @@ mod tests {
         // Unpacked, it is a directory checkpoint again — every generation restores.
         let unpacked = root.path().join("unpacked");
         smolvm_pack::extract::unpack_checkpoint_history(&file, &footer, &unpacked).unwrap();
+        check_import_entries(&unpacked).unwrap();
         let ids: Vec<String> = lineage_of(&unpacked)
             .unwrap()
             .into_iter()
@@ -6397,6 +6715,99 @@ mod tests {
         // and the same index unpacked from a file is refused
         fs::write(saved.join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
         assert!(check_import_budget(&saved).is_err());
+    }
+
+    /// An unpacked file is published as it is, so it may hold only what a
+    /// streamed import takes: not this host's own markers beside them.
+    #[test]
+    fn an_unpacked_checkpoint_carrying_other_entries_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, file) = exported_checkpoint(root.path());
+        let footer = smolvm_pack::packer::read_footer_from_sidecar(&file).unwrap();
+        let unpacked = root.path().join("unpacked");
+        smolvm_pack::extract::unpack_checkpoint_history(&file, &footer, &unpacked).unwrap();
+        check_import_entries(&unpacked).unwrap();
+        let generation = unpacked.join(GENERATIONS).join("a".repeat(32));
+        fs::create_dir_all(&generation).unwrap();
+        fs::copy(unpacked.join(INDEX), generation.join(INDEX)).unwrap();
+        check_import_entries(&unpacked).unwrap();
+        for name in [
+            IMPORTING,
+            IMPORT_FAILED,
+            "objects/.part-0",
+            "layers/layer.tar",
+            "generations/other",
+            "stray",
+        ] {
+            let path = unpacked.join(name);
+            fs::write(&path, b"1\n").unwrap();
+            let error = check_import_entries(&unpacked).unwrap_err().to_string();
+            assert!(error.contains(name), "{error}");
+            fs::remove_file(&path).unwrap();
+        }
+        fs::create_dir(unpacked.join("objects/nested")).unwrap();
+        assert!(check_import_entries(&unpacked).is_err());
+        fs::remove_dir(unpacked.join("objects/nested")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("objects", unpacked.join(IMPORTING)).unwrap();
+            assert!(check_import_entries(&unpacked).is_err());
+        }
+    }
+
+    #[test]
+    fn an_unpacked_checkpoint_is_held_to_the_retained_generation_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let saved = root.path().join("saved");
+        capture(&root.path().join("cache"), &saved, b"test");
+        let named = own_objects(&read_index(&saved).unwrap()).len();
+        // generations that name an object the checkpoint does not carry
+        let mut index = read_index(&saved).unwrap();
+        index.files[0].chunks[0] = Some("f".repeat(64));
+        let index = serde_json::to_vec(&index).unwrap();
+        let retain = |n: usize| {
+            let generation = saved.join(GENERATIONS).join(format!("{n:032x}"));
+            fs::create_dir_all(&generation).unwrap();
+            fs::write(generation.join(INDEX), &index).unwrap();
+        };
+        (0..MAX_RETAINED_GENERATIONS).for_each(retain);
+        check_import_budget(&saved).unwrap();
+        // adoption reads them one at a time and takes only what is here
+        assert_eq!(indexed_object_sizes(&saved).unwrap().len(), named);
+        assert_eq!(
+            adopt_objects(&root.path().join("store"), &saved).unwrap(),
+            named
+        );
+        retain(MAX_RETAINED_GENERATIONS);
+        let error = check_import_budget(&saved).unwrap_err().to_string();
+        assert!(error.contains("generations"), "{error}");
+
+        // and a streamed import stops at the generation past the limit
+        let index = fs::read(saved.join(INDEX)).unwrap();
+        let mut archive = tar::Builder::new(zstd::stream::Encoder::new(Vec::new(), 0).unwrap());
+        let mut append = |name: String, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            if name.ends_with('/') {
+                header.set_entry_type(tar::EntryType::Directory);
+            }
+            header.set_size(data.len() as u64);
+            header.set_mode(0o700);
+            archive.append_data(&mut header, name, data).unwrap();
+        };
+        append(INDEX.to_string(), &index);
+        for n in 0..=MAX_RETAINED_GENERATIONS {
+            append(format!("{GENERATIONS}/{n:032x}/"), &[]);
+            append(format!("{GENERATIONS}/{n:032x}/{INDEX}"), &index);
+        }
+        let payload = archive.into_inner().unwrap().finish().unwrap();
+        let target = root.path().join("published");
+        let error = unpack_streamed(&payload[..], &target, &|_| true, |_| Ok(()), || {})
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("generations"), "{error}");
+        let streamed = |n: usize| target.join(format!("{GENERATIONS}/{n:032x}/{INDEX}"));
+        assert!(streamed(MAX_RETAINED_GENERATIONS - 1).exists());
+        assert!(!streamed(MAX_RETAINED_GENERATIONS).exists());
     }
 
     #[test]

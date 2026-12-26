@@ -34,13 +34,21 @@ pub fn run(vm_name: &str, pid: i32, start_time: u64) {
                 return false;
             }
             if data_dir.is_dir() {
+                // The VMM is confirmed dead. Kill what it left running in the
+                // machine's scope and as its per-VM uid while the dir, whose
+                // owner names that uid, is still there to sweep by: the run's
+                // synchronous teardown does the same in `AgentManager::kill`.
+                if let Err(e) = smolvm::agent::cleanup_dead_vm_runtime(vm_name) {
+                    tracing::warn!(error = %e, vm_name, "failed to clean dead VM runtime state");
+                }
                 // Release this VM's per-VM uid before its `.vm-uid` record goes
                 // with the dir. `machine run` is the highest-churn path, so
                 // freeing it here keeps the uid registry small (the allocator
                 // self-heals stale entries too, but proactively freeing avoids
                 // buildup).
                 smolvm::process::free_vm_uid(&smolvm::agent::vm_uid_registry_dir(), &data_dir);
-                std::fs::remove_dir_all(&data_dir).is_ok()
+                // not `std::fs::remove_dir_all`: the machine chose the depth
+                smolvm::util::remove_dir_all_flat(&data_dir).is_ok()
             } else {
                 !data_dir.exists()
             }

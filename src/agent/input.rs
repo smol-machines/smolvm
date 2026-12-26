@@ -47,6 +47,13 @@ const ABS_Y: u16 = 1;
 /// coordinates, so a guest mode change never invalidates the device's absinfo.
 pub const ABS_RANGE: u32 = 32767;
 
+/// Events one device holds for a guest that is not reading them (128 KiB).
+/// Only the guest drains the queue, at the pace it posts virtio-input buffers,
+/// so without a bound a guest that posts none lets a display client grow the
+/// VMM for as long as it keeps sending. A guest that is reading stays far
+/// below this: it is thousands of pointer moves nobody has picked up.
+const MAX_QUEUED_EVENTS: usize = 16384;
+
 #[cfg(unix)]
 const ERR_INVALID_PARAM: i32 = -4;
 
@@ -178,12 +185,20 @@ impl InputQueue {
 
     /// Queue a batch of events followed by a SYN_REPORT frame terminator,
     /// then signal the ready fd.
+    ///
+    /// A batch that would take the queue past `MAX_QUEUED_EVENTS` is dropped
+    /// whole, terminator included, so the guest never sees half a frame. Only
+    /// the guest can make room again, by reading what is already queued.
     pub fn push(&self, batch: &[(u16, u16, u32)]) {
         if batch.is_empty() {
             return;
         }
         {
             let mut q = self.events.lock().unwrap();
+            if q.len() + batch.len() + 1 > MAX_QUEUED_EVENTS {
+                // The queue already holds events, so the ready fd is set.
+                return;
+            }
             for &(type_, code, value) in batch {
                 q.push_back(KrunInputEvent { type_, code, value });
             }
@@ -630,4 +645,39 @@ pub fn install(
         "configure input",
         "virtio-input requires a unix host",
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queue_the_guest_does_not_read_stops_growing_and_drops_whole_frames() {
+        // What a display client's pointer moves become while the guest posts
+        // no virtio-input buffers: nothing pops, every move pushes. Before
+        // the queue was bounded it kept all of them for the life of the VM.
+        let queue = InputQueue::new().unwrap();
+        let frame = [(EV_ABS, ABS_X, 1), (EV_ABS, ABS_Y, 1)];
+        let queued = frame.len() + 1; // with its SYN_REPORT
+        assert_ne!(MAX_QUEUED_EVENTS % queued, 0, "the cap must cut a frame");
+        for _ in 0..MAX_QUEUED_EVENTS {
+            queue.push(&frame);
+        }
+        let held = {
+            let q = queue.events.lock().unwrap();
+            assert!(q.len() <= MAX_QUEUED_EVENTS);
+            assert_eq!(q.len() % queued, 0, "a frame was cut short");
+            assert_eq!(q.back().map(|ev| ev.type_), Some(EV_SYN));
+            q.len()
+        };
+
+        // The guest reading again makes room, and input flows again.
+        for _ in 0..queued {
+            assert!(queue.pop().is_some());
+        }
+        queue.push(&[(EV_KEY, BTN_LEFT, 1)]);
+        let q = queue.events.lock().unwrap();
+        assert_eq!(q.len(), held - queued + 2);
+        assert_eq!(q[q.len() - 2].code, BTN_LEFT);
+    }
 }

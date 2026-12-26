@@ -19,10 +19,15 @@ use std::path::{Path, PathBuf};
 
 /// Record the backing root just attached under `layer`. Best effort: a missing
 /// record shows up as a refusal from the next walk, never as a failure here.
-pub fn record(layer: &Path, backing: &Path) {
+///
+/// `backing` is a name, often in a directory its machine's VMM owns, and is
+/// looked up again here: it is recorded only while it still leads to a file
+/// `admitted`, the walk that checked the backing, holds. A link swapped in
+/// since then earns no grant.
+pub fn record(layer: &Path, backing: &Path, admitted: &Admitted) {
     #[cfg(target_os = "linux")]
     if let Some(root) = enforced_grants() {
-        if let Err(error) = imp::record_in(&root, layer, backing) {
+        if let Err(error) = imp::record_in(&root, layer, backing, admitted) {
             tracing::warn!(
                 layer = %layer.display(),
                 backing = %backing.display(),
@@ -32,7 +37,7 @@ pub fn record(layer: &Path, backing: &Path) {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (layer, backing);
+    let _ = (layer, backing, admitted);
 }
 
 /// Record the backing that `layer`'s own header names, for a layer root has
@@ -188,14 +193,15 @@ impl Admitted {
     }
 }
 
-/// Read-only, and never blocking in `open` on a FIFO a VMM put at a name.
+/// Read-only, never blocking in `open` on a FIFO a VMM put at a name, and
+/// never taking a terminal a header names as this process's controlling one.
 fn open_options() -> std::fs::OpenOptions {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     options
 }
@@ -230,7 +236,7 @@ impl imago::format::gate::ImplicitOpenGate<imago::file::File> for AdmittedGate {
         #[cfg(target_os = "linux")]
         if builder.get_direct() {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK | libc::O_DIRECT);
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_DIRECT);
         }
         let file = options.open(&path)?;
         self.0.check_io(&file, &path)?;
@@ -506,10 +512,12 @@ mod imp {
         Ok(version >= 3 && incompatible & EXTERNAL_DATA_FILE != 0)
     }
 
+    /// A file a header may name: a FIFO there never blocks the open, and a
+    /// terminal there never becomes this process's controlling one.
     fn open(path: &Path) -> std::io::Result<File> {
         std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
             .open(path)
     }
 
@@ -518,7 +526,7 @@ mod imp {
     fn open_layer(path: &Path) -> std::io::Result<File> {
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(path)?;
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::other(format!(
@@ -594,11 +602,17 @@ mod imp {
         let Some((name, _)) = backing_of(&mut file)? else {
             return Ok(());
         };
-        record_file(root, &file, layer, &resolve(layer, &name))
+        let unchecked = super::Admitted::unchecked();
+        record_file(root, &file, layer, &resolve(layer, &name), &unchecked)
     }
 
-    pub(super) fn record_in(root: &Path, layer: &Path, backing: &Path) -> std::io::Result<()> {
-        record_file(root, &open_layer(layer)?, layer, backing)
+    pub(super) fn record_in(
+        root: &Path,
+        layer: &Path,
+        backing: &Path,
+        admitted: &super::Admitted,
+    ) -> std::io::Result<()> {
+        record_file(root, &open_layer(layer)?, layer, backing, admitted)
     }
 
     /// Have every grant whose backing is the file `previous` describes admit
@@ -714,15 +728,20 @@ mod imp {
         Ok(rebound)
     }
 
+    /// Grant `layer_file` the file `backing` leads to now, which must be one
+    /// `admitted` holds: checked on the descriptor whose identity is recorded.
     fn record_file(
         root: &Path,
         layer_file: &File,
         layer: &Path,
         backing: &Path,
+        admitted: &super::Admitted,
     ) -> std::io::Result<()> {
         let backing_path = resolve(layer, &backing.to_string_lossy()).canonicalize()?;
         let layer = Identity::of(&layer_file.metadata()?);
-        let backing = Identity::of(&open(&backing_path)?.metadata()?);
+        let backing_file = open(&backing_path)?;
+        admitted.check_io(&backing_file, &backing_path)?;
+        let backing = Identity::of(&backing_file.metadata()?);
         write_grant(
             root,
             &Grant {
@@ -804,7 +823,7 @@ mod imp {
         let open_top = |flags| {
             std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | flags)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC | flags)
                 .open(top)
         };
         let mut file = match open_top(libc::O_NOFOLLOW) {
@@ -985,7 +1004,8 @@ mod imp {
             if !backfillable(&backing, metadata.uid()) || granted(root, &identity).is_some() {
                 continue;
             }
-            if record_file(root, &file, &layer, &backing).is_ok() {
+            let unchecked = super::Admitted::unchecked();
+            if record_file(root, &file, &layer, &backing, &unchecked).is_ok() {
                 recorded += 1;
             }
         }
@@ -1015,6 +1035,7 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
+        use super::super::Admitted;
         use super::*;
 
         fn qcow2(path: &Path, backing: Option<&str>, raw_backing: bool) {
@@ -1079,7 +1100,7 @@ mod imp {
             let other = me + 1;
             let refusal = admit_in(&grants, &top, Some(other), true).unwrap_err();
             assert_eq!(refusal.backing, base);
-            record_in(&grants, &top, &base).unwrap();
+            record_in(&grants, &top, &base, &Admitted::unchecked()).unwrap();
             assert!(admit_in(&grants, &top, Some(other), true).is_ok());
         }
 
@@ -1096,7 +1117,7 @@ mod imp {
             qcow2(&given, None, false);
             std::fs::write(&secret, b"secret").unwrap();
             qcow2(&top, Some("given.qcow2"), false);
-            record_in(&grants, &top, &given).unwrap();
+            record_in(&grants, &top, &given, &Admitted::unchecked()).unwrap();
             let other = unsafe { libc::geteuid() } + 1;
             assert!(admit_in(&grants, &top, Some(other), true).is_ok());
 
@@ -1131,7 +1152,7 @@ mod imp {
             qcow2(&base, Some("/etc/hostname"), false);
             let top = dir.path().join("top.qcow2");
             qcow2(&top, Some("base.raw"), true);
-            record_in(&grants, &top, &base).unwrap();
+            record_in(&grants, &top, &base, &Admitted::unchecked()).unwrap();
             let other = unsafe { libc::geteuid() } + 1;
             assert!(admit_in(&grants, &top, Some(other), true).is_ok());
         }
@@ -1154,7 +1175,7 @@ mod imp {
             assert_eq!(reconcile_in(&grants, &vms).unwrap(), (0, 0));
             assert!(grants.join(BACKFILLED).exists());
 
-            record_in(&grants, &top, &shared).unwrap();
+            record_in(&grants, &top, &shared, &Admitted::unchecked()).unwrap();
             let record = grants.join(Identity::of(&std::fs::metadata(&top).unwrap()).file_name());
             assert!(record.exists());
             assert_eq!(reconcile_in(&grants, &vms).unwrap(), (0, 0));
@@ -1173,6 +1194,40 @@ mod imp {
             assert!(!record.exists());
         }
 
+        /// A backing is recorded by its name, after the walk that checked it:
+        /// a link its machine swapped in since then earns no grant.
+        #[test]
+        fn a_backing_swapped_after_its_walk_is_not_recorded() {
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let base = dir.path().join("base.raw");
+            let host_file = dir.path().join("host-file");
+            let top = dir.path().join("top.qcow2");
+            std::fs::write(&base, b"disk").unwrap();
+            std::fs::write(&host_file, b"host").unwrap();
+            qcow2(&top, Some("base.raw"), true);
+            let layer = Identity::of(&std::fs::metadata(&top).unwrap());
+            let checked = Identity::of(&std::fs::metadata(&base).unwrap());
+            // The base is another uid's, as a machine's is to the service.
+            let other = unsafe { libc::geteuid() } + 1;
+            let walk = admit_in(&grants, &base, Some(other), false).unwrap();
+            let walk = admitted(walk.unwrap());
+
+            std::fs::rename(&base, dir.path().join("base.kept")).unwrap();
+            std::os::unix::fs::symlink(&host_file, &base).unwrap();
+            assert!(record_in(&grants, &top, &base, &walk).is_err());
+            assert_eq!(granted(&grants, &layer), None);
+
+            // The file the walk admitted is recorded, back at its name.
+            std::fs::remove_file(&base).unwrap();
+            std::fs::rename(dir.path().join("base.kept"), &base).unwrap();
+            record_in(&grants, &top, &base, &walk).unwrap();
+            assert_eq!(
+                granted(&grants, &layer).map(|(backing, _)| backing),
+                Some(checked)
+            );
+        }
+
         /// A grant is never recorded through a link left at a layer's name:
         /// it would admit whatever the linked file's header names.
         #[test]
@@ -1186,12 +1241,34 @@ mod imp {
             let link = dir.path().join("storage.qcow2");
             std::os::unix::fs::symlink(&real, &link).unwrap();
             assert!(record_named_in(&grants, &link).is_err());
-            assert!(record_in(&grants, &link, &base).is_err());
+            assert!(record_in(&grants, &link, &base, &Admitted::unchecked()).is_err());
             assert!(!grants.exists() || std::fs::read_dir(&grants).unwrap().next().is_none());
             // the layer itself records, from the same descriptor it read
             record_named_in(&grants, &real).unwrap();
             let identity = Identity::of(&std::fs::metadata(&real).unwrap());
             assert!(grants.join(identity.file_name()).exists());
+        }
+
+        /// A VMM can name a terminal it holds as a layer's backing, and a
+        /// top may be a link to one. The walk refuses either chain, and no
+        /// open on the way takes the terminal as this process's controlling
+        /// one, which the VMM could then hang up to kill a server.
+        #[test]
+        fn a_terminal_a_chain_names_never_becomes_the_controlling_one() {
+            let dir = tempfile::tempdir().unwrap();
+            let grants = dir.path().join("grants");
+            let top = dir.path().join("top.qcow2");
+            let link = dir.path().join("link.qcow2");
+            let other = unsafe { libc::geteuid() } + 1;
+            assert!(!crate::nofollow::takes_controlling_terminal(|terminal| {
+                qcow2(&top, Some(terminal.to_str().unwrap()), false);
+                let refusal = admit_in(&grants, &top, Some(other), true).unwrap_err();
+                assert_eq!(refusal.backing, terminal);
+                std::os::unix::fs::symlink(terminal, &link).unwrap();
+                assert!(admit_in(&grants, &link, Some(other), true).is_err());
+                assert!(open_layer(terminal).is_err());
+                let _ = super::super::Admitted::unchecked().open(terminal);
+            }));
         }
 
         /// The one-time backfill skips a FIFO or link among a machine's
@@ -1267,7 +1344,7 @@ mod imp {
             }
             let top = dir.path().join("storage.qcow2");
             qcow2(&top, Some(mine.to_str().unwrap()), false);
-            record_in(&grants, &top, &mine).unwrap();
+            record_in(&grants, &top, &mine, &Admitted::unchecked()).unwrap();
             // The chain is another uid's, as a machine's is to the service.
             let other = unsafe { libc::geteuid() } + 1;
             let walk = admit_in(&grants, &top, Some(other), true).unwrap().unwrap();
@@ -1299,7 +1376,7 @@ mod imp {
                 qcow2(&layer, None, false);
                 let top = dir.join("overlay.qcow2");
                 qcow2(&top, Some(layer.to_str().unwrap()), false);
-                record_in(&grants, &top, &layer).unwrap();
+                record_in(&grants, &top, &layer, &Admitted::unchecked()).unwrap();
                 let staged = dir.join("layer.qcow2.flatten.partial");
                 qcow2(&staged, None, false);
                 (grants, layer, top, staged)
@@ -1379,7 +1456,7 @@ mod imp {
             std::fs::hard_link(&layer_a, &layer_b).unwrap();
             for (layer, top) in [(&layer_a, &top_a), (&layer_b, &top_b)] {
                 qcow2(top, Some("layer.qcow2"), false);
-                record_in(&grants, top, layer).unwrap();
+                record_in(&grants, top, layer, &Admitted::unchecked()).unwrap();
             }
             let admitted = |top: &Path| admit_in(&grants, top, Some(other), true).map(|_| ());
 
@@ -1457,7 +1534,7 @@ mod imp {
             qcow2(&given, None, false);
             std::fs::write(&secret, b"secret").unwrap();
             qcow2(&top, Some("given.qcow2"), false);
-            record_in(&grants, &top, &given).unwrap();
+            record_in(&grants, &top, &given, &Admitted::unchecked()).unwrap();
             let other = unsafe { libc::geteuid() } + 1;
             let admitted = admitted(admit_in(&grants, &top, Some(other), true).unwrap().unwrap());
 
@@ -1525,7 +1602,7 @@ mod imp {
             }
             let top = dir.path().join("top.qcow2");
             imago_qcow2(&top, Some(("given.raw", "raw")));
-            record_in(&grants, &top, &given).unwrap();
+            record_in(&grants, &top, &given, &Admitted::unchecked()).unwrap();
             let other = unsafe { libc::geteuid() } + 1;
             let admitted = admitted(admit_in(&grants, &top, Some(other), true).unwrap().unwrap());
             assert!(open_through(admitted.gate(), &top).is_ok());

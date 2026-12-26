@@ -64,7 +64,7 @@ pub fn vm_label(name: &Option<String>) -> String {
 /// command to name is resume.
 fn paused_machine_error(label: &str, record: &VmRecord) -> Option<smolvm::Error> {
     record.paused_checkpoint.as_ref()?;
-    Some(smolvm::Error::agent(
+    Some(smolvm::Error::agent_conflict(
         "connect",
         format!(
             "machine '{label}' is paused. Resume it with 'smolvm machine resume --name {label}'; if a resume is already in progress, retry once it finishes."
@@ -83,9 +83,10 @@ mod paused_machine_error_tests {
         assert!(paused_machine_error("worker", &record).is_none());
 
         record.paused_checkpoint = Some("saved.smolcheckpoint".into());
-        let message = paused_machine_error("worker", &record)
-            .expect("a paused machine gets its own error")
-            .to_string();
+        let error =
+            paused_machine_error("worker", &record).expect("a paused machine gets its own error");
+        assert_eq!(error.code(), "CONFLICT");
+        let message = error.to_string();
         assert!(
             message.contains("smolvm machine resume --name worker"),
             "{message}"
@@ -618,6 +619,9 @@ pub struct CreateVmParams {
     pub allowed_cidrs: Option<Vec<String>>,
     /// `--block-private` and its `--allow-private` exceptions.
     pub block_private: Option<Vec<String>>,
+    /// `--enforce-sni`: the TLS SNI or HTTP `Host` of a connection must name an
+    /// allowed host, not only resolve to an allowed address.
+    pub enforce_sni: bool,
     /// Ordered egress rules. `--deny-cidr` and `[network] deny_cidrs` become
     /// `Deny` rules at the front, so a deny wins over any later allow.
     pub egress_rules: Vec<smolvm_protocol::EgressRule>,
@@ -843,6 +847,7 @@ impl CreateVmParams {
             cache_disk,
             allowed_cidrs,
             block_private,
+            enforce_sni,
             egress_rules,
             restart_policy,
             restart_max_retries,
@@ -923,6 +928,7 @@ impl CreateVmParams {
             allowed_cidrs,
             allowed_hosts: dns_filter_hosts,
             block_private,
+            enforce_sni,
             egress_rules,
             credentials: credential_policy,
             credentials_supplied_only: false,
@@ -1278,6 +1284,7 @@ pub fn fork_vm_batch(
         smolvm::agent::fork::wait_for_forkpoint(golden, timeout)?;
     }
 
+    let no_names = std::collections::BTreeMap::new();
     let specs: Vec<_> = clones
         .iter()
         .map(|(name, env)| smolvm::agent::fork::ForkSpec {
@@ -1288,6 +1295,7 @@ pub fn fork_vm_batch(
             fork_secrets,
             hold,
             labels,
+            volume_names: &no_names,
         })
         .collect();
     eprintln!(
@@ -1621,8 +1629,7 @@ fn teardown_fork_clone(db: &SmolvmDb, clone: &str) {
         manager.kill();
         manager.cleanup_data_dir();
     }
-    let _ = db.remove_vm(clone);
-    let _ = std::fs::remove_dir_all(vm_data_dir(clone));
+    smolvm::agent::fork::discard_clone(db, clone);
 }
 
 fn retain_failed_fork(
@@ -1810,7 +1817,7 @@ fn start_vm_named_with_db(
     options: StartOptions,
 ) -> smolvm::Result<()> {
     let _admission = db.admit_workload_mutation(Some(name), &[])?;
-    let startup_lock = smolvm::agent::fork::lock_fork_source(name)?;
+    let startup_lock = smolvm::agent::fork::lock_fork_source_to_start(name)?;
     let stop_after_workload = start_vm_named_locked(
         db,
         name,
@@ -1895,7 +1902,7 @@ fn start_vm_named_locked(
     // `exec` failed.
     match smolvm::agent::state_probe::resolve_state(name, &record) {
         RecordState::Paused | RecordState::Pausing => {
-            return Err(Error::agent(
+            return Err(Error::agent_conflict(
                 "start",
                 "machine has saved execution; use resume",
             ));
@@ -1988,6 +1995,7 @@ fn start_vm_named_locked(
             name,
             record,
             &smolvm::registry::PullAuth::FromConfig,
+            seed_digest_ttl,
             print_image_download_notice,
         )?;
     }
@@ -2073,6 +2081,9 @@ fn start_vm_named_locked(
         "Starting machine '{}'{}{}{}...",
         name, mount_info, port_info, auto_info
     );
+    if !from_snapshot {
+        super::machine_credentials::warn_unset(name, &record);
+    }
 
     // Resolve SSH agent socket path if enabled
     let ssh_agent_socket = if record.ssh_agent {
@@ -2674,7 +2685,7 @@ pub fn stop_vm_named_with_timeout(
             );
             return Ok(());
         }
-        return Err(smolvm::Error::agent(
+        return Err(smolvm::Error::agent_conflict(
             "stop",
             "machine has saved execution; use resume or delete",
         ));
@@ -2769,12 +2780,12 @@ pub fn stop_vm_named_with_timeout(
 pub fn force_stop_vm_named(name: &str, pid: Option<i32>) -> smolvm::Result<()> {
     let db = SmolvmDb::open()?;
     let _admission = db.admit_workload_mutation(Some(name), &[])?;
-    let _fork = smolvm::agent::fork::lock_fork_source(name)?;
+    let _fork = smolvm::agent::fork::lock_fork_source_by_force(name, || true)?;
     let record = db
         .get_vm(name)?
         .ok_or_else(|| smolvm::Error::vm_not_found(name))?;
     if record.paused_checkpoint.is_some() {
-        return Err(smolvm::Error::agent(
+        return Err(smolvm::Error::agent_conflict(
             "stop",
             "machine has saved execution; use resume or delete",
         ));
@@ -2997,8 +3008,16 @@ fn ensure_fork_base_delete_is_safe(
 
 /// Delete a named machine configuration.
 pub fn delete_vm(name: &str, force: bool, options: DeleteVmOptions) -> smolvm::Result<()> {
-    let _admission = SmolvmDb::open()?.admit_machine_deletion(name)?;
-    let fork_source_lock = smolvm::agent::fork::lock_fork_source(name)?;
+    let lock_db = SmolvmDb::open()?;
+    let _admission = lock_db.admit_machine_deletion(name)?;
+    let fork_source_lock = if force {
+        smolvm::agent::fork::lock_fork_source_by_force(
+            name,
+            || matches!(lock_db.dependent_clones(name), Ok(clones) if clones.is_empty() || options.cascade),
+        )?
+    } else {
+        smolvm::agent::fork::lock_fork_source(name)?
+    };
     let config = SmolvmConfig::load()?;
 
     // Check if exists
@@ -3182,12 +3201,19 @@ fn describe_auto_ports(state: &smolvm::network::auto_ports::AutoPortsState) -> S
             skipped.port, skipped.reason
         ));
     }
+    if state.over_limit > 0 {
+        lines.push_str(&format!(
+            "  {} more ports: listening, not published automatically (limit of {} reached)\n",
+            state.over_limit,
+            smolvm::network::auto_ports::MAX_AUTO_PORTS
+        ));
+    }
     lines
 }
 
 /// The `auto_ports` object of a machine's JSON status: its settings, and
-/// while it runs the ports published (each marked `auto`) and the listening
-/// ones left unpublished.
+/// while it runs the ports published (each marked `auto`), the listening
+/// ones left unpublished and how many more wait past the limit.
 fn auto_ports_json(
     name: &str,
     record: &VmRecord,
@@ -3206,6 +3232,7 @@ fn auto_ports_json(
             .map(|port| serde_json::json!({"host": port, "guest": port, "auto": true}))
             .collect::<Vec<_>>(),
         "skipped": live.skipped,
+        "over_limit": live.over_limit,
     }))
 }
 
@@ -3724,6 +3751,10 @@ pub fn machine_status_json(name: &str, record: &VmRecord) -> serde_json::Value {
     if let Some(exceptions) = &record.block_private {
         fields.insert("block_private".into(), serde_json::json!(exceptions));
     }
+    // Present only when the allow list is also enforced by name (`--enforce-sni`).
+    if record.enforce_sni {
+        fields.insert("enforce_sni".into(), serde_json::json!(true));
+    }
     // The guest resolver and its options, present only when set (`--dns`,
     // `--dns-option`), so tooling can see what the guest resolv.conf gets.
     if let Some(dns) = record.dns {
@@ -4058,14 +4089,20 @@ pub fn expand_disks(
         && record.checkpoint_head.is_none();
     // Preflight both targets before growing either disk. In particular, a
     // missing overlay on a stopped machine must not leave its storage grown.
-    let storage_physical = if new_storage_gb.is_some_and(|size| size > current_storage_gb) {
-        disk_resize_is_physical(
-            manager.storage_path(),
-            fresh && !record.packed_image_on_storage,
-        )?
-    } else {
-        false
-    };
+    #[cfg(unix)]
+    let storage_on_volume =
+        smolvm::mighty_volume::storage_disk_on_volume(&smolvm::agent::vm_data_dir(name));
+    #[cfg(not(unix))]
+    let storage_on_volume = false;
+    let storage_physical =
+        if !storage_on_volume && new_storage_gb.is_some_and(|size| size > current_storage_gb) {
+            disk_resize_is_physical(
+                manager.storage_path(),
+                fresh && !record.packed_image_on_storage,
+            )?
+        } else {
+            false
+        };
     let overlay_physical = if new_overlay_gb.is_some_and(|size| size > current_overlay_gb) {
         disk_resize_is_physical(manager.overlay_path(), fresh)?
     } else {
@@ -4080,6 +4117,13 @@ pub fn expand_disks(
             if storage_physical {
                 expand_disk::<Storage>(storage_path, storage_gb)
                     .map_err(|e| smolvm::Error::storage("expand storage disk", e.to_string()))?;
+            }
+            #[cfg(unix)]
+            if storage_on_volume {
+                smolvm::mighty_volume::grow_storage_disk(
+                    &smolvm::agent::vm_data_dir(name),
+                    storage_gb,
+                )?;
             }
             changes.push(format!(
                 "  storage: {} GiB → {} GiB",
@@ -4458,11 +4502,30 @@ pub fn cleanup_orphaned_ephemeral_vms_bounded(limit: usize) {
     let now = smolvm::util::current_timestamp();
     for name in orphaned_ephemeral_names(&vms, smolvm::process::is_alive, now, limit) {
         tracing::debug!(name = %name, "cleaning up orphaned ephemeral VM");
-        let _ = db.remove_vm(name);
-        let dir = smolvm::agent::vm_data_dir(name);
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+        remove_orphaned_ephemeral_vm(&db, name);
+    }
+}
+
+/// Remove one orphaned ephemeral VM: its record, then its data directory the
+/// way a delete removes one. Under per-VM uid isolation the directory's owner
+/// is what names the machine's uid, so whatever its dead VMM left running as
+/// that uid is killed, and the uid released, while the directory still exists.
+/// Removing it first would leave nothing a later start could sweep by, and the
+/// uid registered to the name: the next machine of that name would be handed
+/// the uid those processes still run as.
+fn remove_orphaned_ephemeral_vm(db: &SmolvmDb, name: &str) {
+    // Refused, or gone since the listing: the machine is another process's now,
+    // and so are its processes and its directory.
+    if !matches!(db.remove_vm(name), Ok(Some(_))) {
+        return;
+    }
+    if let Err(e) = smolvm::agent::cleanup_dead_vm_runtime(name) {
+        tracing::warn!(error = %e, name, "failed to clean orphaned ephemeral VM runtime state");
+    }
+    let dir = smolvm::agent::vm_data_dir(name);
+    smolvm::process::free_vm_uid(&smolvm::agent::vm_uid_registry_dir(), &dir);
+    if dir.exists() {
+        let _ = smolvm::util::remove_dir_all_flat(&dir);
     }
 }
 
@@ -4760,6 +4823,54 @@ mod init_runner_tests {
             ),
             vec!["starting"]
         );
+    }
+
+    // An orphan's per-VM uid goes back to the allocator with its data dir.
+    // Left registered to the name, it went to the next machine of that name
+    // unchecked, along with whatever the dead VMM had left running as it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_orphaned_ephemeral_vm_gives_its_uid_back() {
+        use smolvm::config::VmRecord;
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = SmolvmDb::open_at(&db_dir.path().join("test.db")).unwrap();
+        let name = format!("orphan-uid-{}", SmolvmDb::create_reservation_token());
+        let mut record = VmRecord::new(name.clone(), 1, 256, vec![], vec![], false);
+        record.ephemeral = true;
+        record.pid = Some(i32::MAX);
+        db.insert_vm(&name, &record).unwrap();
+
+        // The uid as the allocator records it: a registry marker naming the
+        // data dir, and the dir's own cache of the uid.
+        let data = smolvm::agent::vm_data_dir(&name);
+        let registry = smolvm::agent::vm_uid_registry_dir();
+        let marker = registry.join("101999902");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::write(data.join(".vm-uid"), b"101999902").unwrap();
+        std::fs::write(&marker, data.file_name().unwrap().as_encoded_bytes()).unwrap();
+
+        remove_orphaned_ephemeral_vm(&db, &name);
+
+        assert!(db.get_vm(&name).unwrap().is_none());
+        assert!(!data.exists(), "{} was left behind", data.display());
+        assert!(!marker.exists(), "the orphan's uid is still registered");
+    }
+
+    // A record gone since the listing is another process's: neither its
+    // processes nor its data dir are this sweep's to take.
+    #[test]
+    fn a_record_removed_meanwhile_keeps_its_data() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = SmolvmDb::open_at(&db_dir.path().join("test.db")).unwrap();
+        let name = format!("orphan-gone-{}", SmolvmDb::create_reservation_token());
+        let data = smolvm::agent::vm_data_dir(&name);
+        std::fs::create_dir_all(&data).unwrap();
+
+        remove_orphaned_ephemeral_vm(&db, &name);
+
+        assert!(data.exists());
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     fn sample_image_info(env: Vec<&str>, workdir: Option<&str>, user: Option<&str>) -> ImageInfo {

@@ -17,10 +17,12 @@
 //! the first candidate registry that answers, including one the caller controls,
 //! so a digest alone is not proof of entitlement to previously cached bytes.
 
-use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
-use smolvm_registry::{OciManifest, RegistryClient};
+use smolvm_registry::{OciManifest, RegistryClient, StallGuard};
 
+use crate::digest_cache::{self, Resolved};
 use crate::registry::{registry_client, PullAuth, Reference};
 use crate::{Error, Result};
 
@@ -66,19 +68,20 @@ pub async fn authorized_image_content(
     auth: &PullAuth,
 ) -> Result<(String, Vec<String>)> {
     let (_, _, bytes) = resolve_manifest(reference, auth, None).await?;
-    let manifest: serde_json::Value =
+    let manifest: ManifestOutline =
         serde_json::from_slice(&bytes).map_err(|e| Error::agent("image-auth", e.to_string()))?;
-    let config = manifest["config"]["digest"]
-        .as_str()
+    let config = manifest
+        .config
+        .and_then(|config| config.digest)
         .ok_or_else(|| Error::agent("image-auth", "manifest lacks config digest"))?;
-    let layers = manifest["layers"]
-        .as_array()
+    let layers = manifest
+        .layers
         .ok_or_else(|| Error::agent("image-auth", "manifest lacks layers"))?
-        .iter()
-        .map(|layer| layer["digest"].as_str().map(str::to_owned))
+        .into_iter()
+        .map(|layer| layer.digest)
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| Error::agent("image-auth", "manifest layer lacks digest"))?;
-    Ok((config.to_string(), layers))
+    Ok((config, layers))
 }
 
 /// The image's default command, resolved without pulling its layers.
@@ -146,15 +149,15 @@ pub async fn authorized_image_metadata(
     let (client, repo, manifest_bytes, reference_digest) =
         resolve_manifest_with_reference_digest(reference, auth, oci_platform).await?;
     let manifest_digest = manifest_digest(&manifest_bytes);
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+    let manifest: ManifestOutline = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| Error::agent("parse image manifest", e.to_string()))?;
-    let config_digest = manifest["config"]["digest"]
-        .as_str()
-        .ok_or_else(|| Error::agent("parse image manifest", "manifest has no config"))?
-        .to_string();
-    let compressed_size = manifest["layers"]
-        .as_array()
-        .map(|layers| layers.iter().map(|l| l["size"].as_u64().unwrap_or(0)).sum())
+    let config_digest = manifest
+        .config
+        .and_then(|config| config.digest)
+        .ok_or_else(|| Error::agent("parse image manifest", "manifest has no config"))?;
+    let compressed_size = manifest
+        .layers
+        .map(|layers| layers.iter().map(|l| l.size.unwrap_or(0)).sum())
         .unwrap_or(0);
     let config_bytes = client
         .pull_blob(&repo, &config_digest)
@@ -199,15 +202,37 @@ pub async fn image_compressed_size(
     oci_platform: Option<&str>,
 ) -> Result<u64> {
     let (_client, _repo, manifest_bytes) = resolve_manifest(reference, auth, oci_platform).await?;
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+    let manifest: ManifestOutline = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| Error::agent("image-size", format!("bad manifest JSON: {e}")))?;
-    let layers = manifest["layers"].as_array().ok_or_else(|| {
+    let layers = manifest.layers.ok_or_else(|| {
         Error::agent(
             "image-size",
             "resolved manifest has no layers array".to_string(),
         )
     })?;
-    Ok(layers.iter().map(|l| l["size"].as_u64().unwrap_or(0)).sum())
+    Ok(layers.iter().map(|l| l.size.unwrap_or(0)).sum())
+}
+
+/// What the host reads from an image manifest before a pull: the config
+/// digest and the layers' digests and sizes, all optional so an OCI or Docker
+/// v2 manifest of any shape parses. Not `serde_json::Value`: the registry
+/// chooses the document, and a tree of every value in one costs a hundred
+/// times its size. Fields not named here are skipped without being built.
+#[derive(Deserialize)]
+struct ManifestOutline {
+    config: Option<ManifestConfigOutline>,
+    layers: Option<Vec<ManifestLayerOutline>>,
+}
+
+#[derive(Deserialize)]
+struct ManifestConfigOutline {
+    digest: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ManifestLayerOutline {
+    digest: Option<String>,
+    size: Option<u64>,
 }
 
 fn manifest_digest(manifest_bytes: &[u8]) -> String {
@@ -266,11 +291,10 @@ async fn resolve_manifest_with_reference_digest(
         .await
         .map_err(|e| Error::agent("image-auth", e.to_string()))?;
     // A manifest is a JSON object. Anything else is not from a registry, and
-    // must not be hashed into a digest or trusted as one.
-    if !matches!(
-        serde_json::from_slice::<serde_json::Value>(&manifest_bytes),
-        Ok(serde_json::Value::Object(_))
-    ) {
+    // must not be hashed into a digest or trusted as one. Checked without
+    // building the document, which is as large as the registry made it.
+    let mut document = serde_json::Deserializer::from_slice(&manifest_bytes);
+    if document.deserialize_map(IgnoredAny).is_err() || document.end().is_err() {
         return Err(Error::agent(
             "image-auth",
             format!("{host} did not return an image manifest for {reference}"),
@@ -325,6 +349,37 @@ pub async fn fetch_image_archive_with_download_notice(
     on_download: fn(),
 ) -> Result<FetchedImage> {
     fetch_archive(reference, auth, oci_platform, on_download, false).await
+}
+
+/// Like [`fetch_image_archive`], but an image `auth` resolved at most
+/// `digest_ttl` seconds ago and whose archive is still staged is reused with no
+/// registry contact (see [`crate::image_seed::set_digest_ttl`]).
+pub async fn fetch_image_archive_within(
+    reference: &str,
+    auth: &PullAuth,
+    digest_ttl: Option<u64>,
+    on_download: fn(),
+) -> Result<FetchedImage> {
+    if let Some(digest) = digest_cache::fresh(Resolved::HostFetch, reference, auth, digest_ttl) {
+        let unpinned = without_pinned_tag(reference);
+        if let Ok(parsed) = Reference::parse(&unpinned) {
+            let host = crate::registry::extract_registry(&unpinned);
+            let key = fetched_key(&host, &repo_for(&host, &parsed), &digest);
+            if let Some(local) = crate::data::image_source::fetched_archive(&key) {
+                return Ok(FetchedImage { local, digest });
+            }
+        }
+    }
+    let fetched =
+        fetch_image_archive_with_download_notice(reference, auth, None, on_download).await?;
+    digest_cache::remember(
+        Resolved::HostFetch,
+        reference,
+        auth,
+        digest_ttl,
+        &fetched.digest,
+    );
+    Ok(fetched)
 }
 
 #[cfg(unix)]
@@ -550,13 +605,15 @@ pub fn archive_config_digest(archive: &std::path::Path) -> Result<String> {
 pub fn host_fetch_for(
     record: &crate::config::VmRecord,
     auth: &PullAuth,
+    digest_ttl: Option<u64>,
 ) -> Result<Option<FetchedImage>> {
-    host_fetch_with_download_notice(record, auth, || {})
+    host_fetch_with_download_notice(record, auth, digest_ttl, || {})
 }
 
 fn host_fetch_with_download_notice(
     record: &crate::config::VmRecord,
     auth: &PullAuth,
+    digest_ttl: Option<u64>,
     on_download: fn(),
 ) -> Result<Option<FetchedImage>> {
     if !record.image_needs_host_fetch() {
@@ -569,10 +626,10 @@ fn host_fetch_with_download_notice(
         .enable_all()
         .build()
         .map_err(|e| Error::agent("fetch image", e.to_string()))?;
-    rt.block_on(fetch_image_archive_with_download_notice(
+    rt.block_on(fetch_image_archive_within(
         image,
         auth,
-        None,
+        digest_ttl,
         on_download,
     ))
     .map(Some)
@@ -585,8 +642,9 @@ pub fn pin_for_start(
     name: &str,
     record: crate::config::VmRecord,
     auth: &PullAuth,
+    digest_ttl: Option<u64>,
 ) -> Result<crate::config::VmRecord> {
-    pin_for_start_with_download_notice(db, name, record, auth, || {})
+    pin_for_start_with_download_notice(db, name, record, auth, digest_ttl, || {})
 }
 
 /// Like [`pin_for_start`], but notify the caller before downloading image blobs.
@@ -595,11 +653,13 @@ pub fn pin_for_start_with_download_notice(
     name: &str,
     record: crate::config::VmRecord,
     auth: &PullAuth,
+    digest_ttl: Option<u64>,
     on_download: fn(),
 ) -> Result<crate::config::VmRecord> {
     let review = crate::db::launch_admission::LaunchReview::from_record(&record)?;
     review.validate(db)?;
-    let Some(fetched) = host_fetch_with_download_notice(&record, auth, on_download)? else {
+    let Some(fetched) = host_fetch_with_download_notice(&record, auth, digest_ttl, on_download)?
+    else {
         return Ok(record);
     };
     db.update_reviewed_vm_durable(&review, name, |r| {
@@ -622,6 +682,19 @@ async fn download_blob(
     blob: &smolvm_registry::OciDescriptor,
     dest: std::path::PathBuf,
 ) -> Result<()> {
+    download_blob_paced(client, repo, blob, dest, StallGuard::new).await
+}
+
+/// [`download_blob`], held to the pace of the guard `pace` makes once the
+/// registry has answered: a start waits on this download, and a registry that
+/// trickles a layer must not decide for how long.
+async fn download_blob_paced(
+    client: &RegistryClient,
+    repo: &str,
+    blob: &smolvm_registry::OciDescriptor,
+    dest: std::path::PathBuf,
+    pace: impl FnOnce() -> StallGuard,
+) -> Result<()> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     let fail = |message: String| Error::agent("fetch image", message);
@@ -632,8 +705,12 @@ async fn download_blob(
     let mut file = tokio::fs::File::create(&dest).await?;
     let mut hasher = Sha256::new();
     let mut written = 0_u64;
+    let mut stall = pace();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| fail(format!("{}: {e}", blob.digest)))?;
+        stall
+            .note(chunk.len(), &blob.digest, blob.size)
+            .map_err(|e| fail(e.to_string()))?;
         written += chunk.len() as u64;
         if written > blob.size {
             return Err(fail(format!(
@@ -1146,6 +1223,47 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
+    /// Only the config digest and the layers' digests and sizes are read from
+    /// a manifest. A field the host does not know is skipped, not built (this
+    /// one is nested deeper than `serde_json` builds a value).
+    #[tokio::test]
+    async fn a_manifest_is_read_past_the_fields_the_host_does_not_know() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let unread = (0..200).fold(serde_json::json!({"": 0}), |v, _| serde_json::json!([v]));
+        let digest = |of: &str| format!("sha256:{}", of.repeat(64));
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "padding": unread,
+            "config": {"digest": digest("c"), "urls": [unread]},
+            "layers": [
+                {"digest": digest("1"), "size": 100, "annotations": {"a": unread}},
+                {"digest": digest("2"), "size": 23}
+            ]
+        });
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/app/manifests/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&manifest))
+            .mount(&server)
+            .await;
+        let host = server.uri().strip_prefix("http://").unwrap().to_string();
+        let reference = format!("{host}/app:latest");
+        assert_eq!(
+            authorized_image_content(&reference, &PullAuth::Anonymous)
+                .await
+                .unwrap(),
+            (digest("c"), vec![digest("1"), digest("2")])
+        );
+        assert_eq!(
+            image_compressed_size(&reference, &PullAuth::Anonymous, None)
+                .await
+                .unwrap(),
+            123
+        );
+    }
+
     /// THE security property: authorization is the registry's decision, made with
     /// the CALLER's credentials on every call. An unauthorized caller is rejected
     /// even though the image plainly exists and another caller can resolve it.
@@ -1236,7 +1354,56 @@ mod tests {
                 err.to_string().contains("did not return an image manifest"),
                 "{err}"
             );
+            // JSON, but not an object: still not a manifest.
+            Mock::given(method("GET"))
+                .and(path("/v2/myrepo/manifests/list"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(r#"[{"layers":[]}]"#))
+                .mount(&server)
+                .await;
+            let err = authorized_digest(&format!("{host}/myrepo:list"), &PullAuth::Anonymous)
+                .await
+                .expect_err("a JSON array is not a manifest");
+            assert!(
+                err.to_string().contains("did not return an image manifest"),
+                "{err}"
+            );
         });
+    }
+
+    /// A registry that keeps sending a layer, but hardly any of it, fails the
+    /// download instead of holding the start that waits on it.
+    #[test]
+    fn a_trickled_layer_is_given_up_on() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.read(&mut [0; 4096]);
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
+            while conn.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let blob = smolvm_registry::OciDescriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            digest: format!("sha256:{}", "a".repeat(64)),
+            size: 100_000,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let outcome = rt.block_on(async {
+            let client = RegistryClient::new(base);
+            let pace = || StallGuard::with(Duration::from_millis(300), 1000);
+            let download =
+                download_blob_paced(&client, "app", &blob, dir.path().join("layer"), pace);
+            tokio::time::timeout(Duration::from_secs(20), download).await
+        });
+        outcome
+            .expect("the download outlived the stall window")
+            .expect_err("a trickled layer was accepted");
     }
 
     /// The registry's own failure reaches the caller: nothing else is asked

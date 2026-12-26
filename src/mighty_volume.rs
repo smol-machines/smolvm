@@ -224,10 +224,52 @@ pub fn pause_lost(vm_dir: &Path) -> bool {
     pause_lost_file(vm_dir).exists()
 }
 
-/// The pause is given up: the machine starts from its disks, whatever they
-/// hold now.
-pub fn forget_pause_lost(vm_dir: &Path) {
-    let _ = std::fs::remove_file(pause_lost_file(vm_dir));
+/// The mark that a resume of the machine's pause was begun. While it is there
+/// the records of how the volumes were left are still that pause's: what a
+/// resume that failed did with a volume does not replace them, since the saved
+/// memory it is tried again with has not changed either.
+fn resuming_file(vm_dir: &Path) -> PathBuf {
+    records_dir(vm_dir).join("resuming")
+}
+
+/// The machine's last pause is over, given up or followed by another: nothing
+/// is held to how that one left the volumes.
+pub fn forget_pause(vm_dir: &Path) -> Result<()> {
+    for file in [pause_lost_file(vm_dir), resuming_file(vm_dir)] {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn record_left(vm_dir: &Path, volume: &str, left: Left) -> Result<()> {
+    let text = format!("{} {}", left.epoch, left.generation);
+    crate::nofollow::replace_file(&left_file(vm_dir, volume), text.as_bytes(), 0o600)?;
+    Ok(())
+}
+
+/// Let go of `volume` as a resume that did not finish left it, and say where
+/// it stands now, or `None` if it was written to since the pause.
+///
+/// That resume may have attached it any number of times (a daemon that went
+/// away mid-request, a VMM that did not start), so which attachment this is
+/// says nothing. The commit does: a detach commits every write there is
+/// before it answers, and a commit is made only of writes, so a volume let go
+/// at the commit the pause left it at holds what it held then.
+fn left_by_unfinished_resume(volume: &StorageVolume, left: Left) -> Result<Option<Left>> {
+    volume.attach_served(true)?;
+    let now = volume.detach().ok_or_else(|| {
+        Error::agent(
+            "resume machine",
+            format!(
+                "volume '{}' could not be released after an earlier resume did not finish; try again",
+                volume.name
+            ),
+        )
+    })?;
+    Ok((now.epoch == left.epoch && now.generation > left.generation).then_some(now))
 }
 
 // A durable RAM image alone is insufficient. An unsuccessful detach leaves
@@ -266,24 +308,39 @@ pub(crate) fn verify_pause(vm_dir: &Path) -> Result<()> {
 /// a disk that anything has written since, it would write that stale account
 /// back. A volume another host has attached in the meantime, even to read, is
 /// taken to have changed.
+///
+/// A resume that did not finish can be tried again: each volume is first let
+/// go as that one left it, and must hold what it held at the pause.
 pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
-    for (mount, left) in paused_mounts(vm_dir, "resume machine")? {
+    let mounts = paused_mounts(vm_dir, "resume machine")?;
+    if mounts.is_empty() {
+        return Ok(());
+    }
+    let again = resuming_file(vm_dir).exists();
+    std::fs::write(resuming_file(vm_dir), b"")?;
+    for (mount, left) in mounts {
         let name = &mount.volume.name;
         ensure_daemon(&mount.volume.daemon_dir)?;
         hold(vm_dir, name)?;
-        let attached = mount
-            .volume
-            .attach_served(true)
-            .and_then(|_| mount.volume.standing());
-        let now = match attached {
-            Ok(now) => now,
-            Err(error) => {
-                release_hold(vm_dir, name);
-                return Err(error);
+        let attached = || -> Result<bool> {
+            let left = if again {
+                let Some(now) = left_by_unfinished_resume(&mount.volume, left)? else {
+                    return Ok(false);
+                };
+                record_left(vm_dir, name, now)?;
+                now
+            } else {
+                left
+            };
+            mount.volume.attach_served(true)?;
+            if left.is_next(mount.volume.standing()?) {
+                return Ok(true);
             }
-        };
-        if !left.is_next(now) {
             mount.volume.detach();
+            Ok(false)
+        };
+        let as_left = attached().inspect_err(|_| release_hold(vm_dir, name))?;
+        if !as_left {
             release_hold(vm_dir, name);
             let _ = std::fs::write(pause_lost_file(vm_dir), name.as_bytes());
             return Err(Error::agent_conflict(
@@ -340,6 +397,11 @@ fn stored_name(require: bool, namespace: Option<&str>, name: &str) -> Result<Str
         }
         return Ok(name.to_string());
     };
+    if namespace == IMAGE_NAMESPACE {
+        return Err(fail(format!(
+            "'{namespace}' is where the engine keeps the disks of images"
+        )));
+    }
     if !is_namespace(namespace) {
         return Err(fail(format!(
             "'{namespace}' is not a namespace (1 to 40 lower-case letters and digits)"
@@ -348,9 +410,11 @@ fn stored_name(require: bool, namespace: Option<&str>, name: &str) -> Result<Str
     Ok(format!("{namespace}.{name}"))
 }
 
-/// Whether `namespace` may be one: 1 to 40 lower-case letters and digits.
+/// Whether `namespace` may be one: 1 to 40 lower-case letters and digits, and
+/// not the engine's own.
 fn is_namespace(namespace: &str) -> bool {
     !namespace.is_empty()
+        && namespace != IMAGE_NAMESPACE
         && namespace.len() <= 40
         && namespace
             .chars()
@@ -411,11 +475,12 @@ fn names_in_namespace<'a>(
 /// command, the key the command gives (and no key at all if it gives none:
 /// one made here would open nothing another host wrote, and nothing this
 /// host wrote could be opened anywhere else); without one, 32 random bytes.
-/// Made whole under another name and linked into place, so two first volumes
-/// at once agree on one key and nothing reads half of one.
+/// Made whole under a name of its own and put in place only if there is still
+/// none, so first volumes started together agree on one key and nothing reads
+/// half of one.
 fn namespace_key(dir: &Path, namespace: &str, command: Option<&Path>) -> Result<PathBuf> {
     use std::io::Read;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     let fail = |what: String| Error::config("volume namespace", what);
     let path = dir.join(format!("{namespace}.key"));
     if path.is_file() {
@@ -436,19 +501,16 @@ fn namespace_key(dir: &Path, namespace: &str, command: Option<&Path>) -> Result<
             secret
         }
     };
-    let staged = dir.join(format!(".{namespace}.key.{}", std::process::id()));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&staged)
-        .and_then(|mut file| file.write_all(&secret).and_then(|()| file.sync_all()));
-    let linked = written.and_then(|()| match std::fs::hard_link(&staged, &path) {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        other => other,
+    // Readable by its owner alone from the start: that is how a temporary file is made.
+    let made = tempfile::NamedTempFile::new_in(dir).and_then(|mut staged| {
+        staged.write_all(&secret)?;
+        staged.as_file().sync_all()?;
+        match staged.persist_noclobber(&path) {
+            Err(e) if e.error.kind() != std::io::ErrorKind::AlreadyExists => Err(e.error),
+            _ => Ok(()),
+        }
     });
-    let _ = std::fs::remove_file(&staged);
-    linked.map_err(|e| fail(format!("making {}: {e}", path.display())))?;
+    made.map_err(|e| fail(format!("making {}: {e}", path.display())))?;
     Ok(path)
 }
 
@@ -704,6 +766,186 @@ fn fill_storage_disk_if_blank(vm_dir: &Path, device: &Path, filesystem: Filesyst
     format_if_blank(device, filesystem)
 }
 
+/// The namespace of the volumes that hold images' disks, ready to start from:
+/// the engine's own, which no caller can name a volume in. They are not
+/// encrypted with any account's key, so a volume of any account can be a clone
+/// of one, and hold only images the host itself can pull
+/// ([`crate::image_seed::SharedDisk`]).
+pub(crate) const IMAGE_NAMESPACE: &str = "imagedisk";
+
+/// The most images whose disks wait to be stored at once. One past it is
+/// stored when a later machine starts from it.
+const MOST_STORING: usize = 16;
+
+/// Whether this process stores images' disks: only one that lives on
+/// (`smolvm serve`), since it is done beside the starts and takes seconds.
+static STORES_IMAGE_DISKS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The image disks being stored or waiting to be.
+static STORING: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Store the disks of images that machines on volumes start from, beside the
+/// starts (`smolvm serve`).
+pub fn store_image_disks_in_background() {
+    STORES_IMAGE_DISKS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Make the storage volume of a machine that has never started a clone of its
+/// image's disk, where the store has that disk and does not have the volume.
+/// The machine then starts on its image with nothing copied, and the store
+/// keeps the image once for all of them. Returns the image's disk when the
+/// store lacks it. Best-effort: a volume this did not make is made and filled
+/// as before.
+fn clone_image_disk(
+    vm_dir: &Path,
+    volume: &StorageVolume,
+    image: impl FnOnce() -> Option<crate::image_seed::SharedDisk>,
+) -> Option<crate::image_seed::SharedDisk> {
+    // Once for a machine, and kept where the machine's own process cannot
+    // write: after its first start its disk file is not to be believed.
+    let tried = records_dir(vm_dir).join("image-disk");
+    if tried.exists() {
+        return None;
+    }
+    let image = image();
+    if let Err(error) = std::fs::write(&tried, b"") {
+        tracing::debug!(%error, "could not note the first start");
+        return None;
+    }
+    let image = image?;
+    let started = std::time::Instant::now();
+    match volume
+        .client()
+        .clone_volume(&image.volume, None, &volume.name)
+    {
+        Ok(()) => {
+            tracing::info!(
+                volume = %volume.name,
+                image = %image.volume,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "storage volume cloned from its image's disk"
+            );
+            None
+        }
+        Err(error) if lacks(&error, &image.volume) => Some(image),
+        Err(error) => {
+            tracing::debug!(volume = %volume.name, %error, "storage volume not cloned from its image's disk");
+            None
+        }
+    }
+}
+
+/// Whether the store answered that it has no volume `name`.
+fn lacks(error: &std::io::Error, name: &str) -> bool {
+    error
+        .to_string()
+        .contains(&format!("no volume named {name}"))
+}
+
+/// Store an image's disk on a thread of its own, one image at a time.
+fn store_image_disk_later(image: crate::image_seed::SharedDisk, daemon_dir: PathBuf) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let storing = || STORING.lock().unwrap_or_else(|e| e.into_inner());
+    if !STORES_IMAGE_DISKS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    {
+        let mut waiting = storing();
+        if waiting.len() >= MOST_STORING || !waiting.insert(image.volume.clone()) {
+            return;
+        }
+    }
+    let name = image.volume.clone();
+    let spawned = std::thread::Builder::new()
+        .name("store-image-disk".into())
+        .spawn(move || {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let started = std::time::Instant::now();
+            match store_image_disk(&image, &daemon_dir) {
+                Ok(()) => tracing::info!(
+                    image = %image.volume,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "stored an image's disk"
+                ),
+                Err(error) => {
+                    tracing::warn!(image = %image.volume, %error, "an image's disk was not stored; machines on volumes copy it");
+                }
+            }
+            storing().remove(&image.volume);
+        });
+    if spawned.is_err() {
+        storing().remove(&name);
+    }
+}
+
+/// Fill a volume of this host's own from the seed and only then give the disk
+/// its name, by a clone: a volume of that name is always whole, whatever ends
+/// this halfway and however many hosts store the same image at once.
+fn store_image_disk(image: &crate::image_seed::SharedDisk, daemon_dir: &Path) -> Result<()> {
+    use sha2::Digest;
+    let mut host = [0_u8; 256];
+    // SAFETY: the buffer is as large as the call is told.
+    if unsafe { libc::gethostname(host.as_mut_ptr().cast(), host.len()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let host = hex::encode(&sha2::Sha256::digest(host)[..4]);
+    let mut part = StorageVolume::new(
+        &format!("{}.{host}", image.volume),
+        Some(daemon_dir),
+        Some(image.size_gib),
+    )?;
+    // Every start from the image reads these packs, the next one on this host
+    // within seconds. The daemon keeps none of what it uploads unless told to,
+    // and that start would fetch them from the store while it boots.
+    part.attach_flags
+        .extend(["--keep-mb".to_string(), (image.size_gib * 1024).to_string()]);
+    let client = part.client();
+    // What an earlier attempt left.
+    client.delete(&part.name)?;
+    let stored = (|| -> Result<()> {
+        client.ensure(&part.name, part.size_gib)?;
+        let filled = part
+            .attach()
+            .and_then(|device| crate::agent::fork::copy_onto(&image.seed, &device));
+        let left = client.detach(&part.name);
+        filled?;
+        left?;
+        match client.clone_volume(&part.name, None, &image.volume) {
+            // Another host was first.
+            Err(error) if !error.to_string().contains("exists") => Err(error.into()),
+            _ => Ok(()),
+        }
+    })();
+    let removed = client.delete(&part.name);
+    stored?;
+    removed?;
+    // Evicted meanwhile: nothing here would delete the disk later.
+    if !image.seed.exists() {
+        client.delete(&image.volume)?;
+    }
+    Ok(())
+}
+
+/// Delete images' disks whose seeds this host evicted. The volumes cloned from
+/// one keep what they share with it.
+pub(crate) fn delete_image_disks(names: &[String]) {
+    if names.is_empty() || !STORES_IMAGE_DISKS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let dir = default_daemon_dir();
+    if !dir.join("ctl.sock").exists() {
+        return;
+    }
+    let client = Client::new(dir);
+    for name in names {
+        if let Err(error) = client.delete(name) {
+            tracing::warn!(image = %name, %error, "an evicted image's disk was not deleted from the store");
+        }
+    }
+}
+
 /// A volume mounted in the machine at a path: `-v NAME:/path[:ro]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
@@ -825,6 +1067,35 @@ pub fn storage_disk_device(vm_dir: &Path) -> Result<Option<PathBuf>> {
 /// Whether the machine's storage disk is a volume.
 pub fn storage_disk_on_volume(vm_dir: &Path) -> bool {
     recorded_mounts(vm_dir).is_ok_and(|mounts| mounts.iter().any(Mount::is_storage_disk))
+}
+
+/// Whether the storage disk among `mounts` is a volume the store has already,
+/// as a machine's is when it moves to this host. Its image is on it, so the
+/// host need not fetch one for it. `false` when the store cannot say.
+pub fn storage_disk_is_stored(mounts: &[Mount]) -> bool {
+    mounts
+        .iter()
+        .find(|mount| mount.is_storage_disk())
+        .is_some_and(|mount| {
+            mount
+                .volume
+                .client()
+                .exists(&mount.volume.name)
+                .unwrap_or(false)
+        })
+}
+
+/// Make the storage disk of the stopped machine in `vm_dir` `gib` large, when
+/// it is a volume: its next start grows the volume, and the guest its
+/// filesystem. `false` for a machine whose storage disk is a file.
+pub fn grow_storage_disk(vm_dir: &Path, gib: u64) -> Result<bool> {
+    let mut mounts = recorded_mounts(vm_dir)?;
+    let Some(disk) = mounts.iter_mut().find(|mount| mount.is_storage_disk()) else {
+        return Ok(false);
+    };
+    disk.volume.size_gib = Some(gib);
+    record_mounts(vm_dir, &mounts)?;
+    Ok(true)
 }
 
 /// Present, among a machine's records, when its next start may take its
@@ -1040,6 +1311,7 @@ fn prepare_mounts(vm_dir: &Path) -> Result<()> {
 }
 
 fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
+    let mut unstored = None;
     {
         let attached = if let Some(expected) = mount.volume.handoff {
             // SAFETY: geteuid has no preconditions.
@@ -1051,6 +1323,14 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
                 expected,
             )?
         } else {
+            // Also when the volume may be taken from another host: the control
+            // plane says so of every start, a machine's first among them, and
+            // a volume that is there already is not cloned over.
+            if mount.is_storage_disk() {
+                unstored = clone_image_disk(vm_dir, &mount.volume, || {
+                    crate::image_seed::shared_disk_of(vm_dir)
+                });
+            }
             mount
                 .volume
                 .client()
@@ -1073,6 +1353,9 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
             // A moved disk already contains the guest's live filesystem.
             Served::Device(_) if mount.volume.handoff.is_some() => {}
             Served::Device(device) => {
+                // Reading and writing the device waits on the daemon as a
+                // request to it does, so it is counted as one.
+                let _in_flight = mighty_sdk::in_flight()?;
                 if mount.is_storage_disk() {
                     fill_storage_disk_if_blank(vm_dir, &device, mount.volume.filesystem)?;
                 } else if !mount.read_only {
@@ -1100,6 +1383,9 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
                 )?;
             }
         }
+    }
+    if let Some(image) = unstored {
+        store_image_disk_later(image, mount.volume.daemon_dir.clone());
     }
     Ok(())
 }
@@ -1278,7 +1564,10 @@ pub fn check_store_if_engine(
     check_store(settings, store).map(|asked| Some(Some(asked)))
 }
 
-/// Have a volume daemon running in `dir`, starting one if none answers there.
+/// Have a volume daemon running in `dir`, starting one if none answers there
+/// and this user's settings name a store for it. A host that runs the daemon
+/// itself names none, and its daemon is waited for while it is restarted: this
+/// can block for [`mighty_sdk::RESTART_WAIT`].
 /// A daemon started here serves volumes over sockets and runs as this user:
 /// it asks nothing of the host's kernel. It is left running, for the next
 /// machine and for what it has yet to send to the store.
@@ -1291,12 +1580,24 @@ pub fn ensure_daemon(dir: &Path) -> Result<()> {
     }
     let fail = |what: String| Error::agent("volume daemon", what);
     let settings = crate::settings::SmolSettings::load().unwrap_or_default();
-    let store = settings.volumes.store.clone().ok_or_else(|| {
-        Error::config(
+    let Some(store) = settings.volumes.store.clone() else {
+        // The host runs the daemon itself (a service). One that had its
+        // directory made is being restarted: waited for, and not mistaken for
+        // a host without volumes.
+        if dir.is_dir() {
+            if client.reachable_after_restart()? {
+                return Ok(());
+            }
+            return Err(fail(format!(
+                "this host's volume daemon in {} does not answer; try again",
+                dir.display()
+            )));
+        }
+        return Err(Error::config(
             "volume store",
             "Persistent storage is unavailable on this host. Use a Linux host with named volumes enabled, or mount a local directory with `-v ./data:/work`.",
-        )
-    })?;
+        ));
+    };
     let environment = store_environment(&store)?;
     let engine = engine_binary(&settings)?;
     // Before a daemon is started for it: a store this host was never given
@@ -1430,6 +1731,37 @@ fn owned_file(vm_dir: &Path) -> PathBuf {
     records_dir(vm_dir).join("owned")
 }
 
+/// Where the record is kept of the volumes cloned for a machine under names its
+/// caller gave: the caller's to delete once the machine runs, and only a
+/// branch that never came up takes them with it ([`discard_branch`]).
+fn callers_file(vm_dir: &Path) -> PathBuf {
+    records_dir(vm_dir).join("callers")
+}
+
+/// The most machines with volumes this host stops or deletes at once. Each
+/// holds one of the host's shared blocking threads until the volume daemon has
+/// released its volumes, and a daemon that has stalled releases none: 600
+/// deletes at once with the daemon stopped took every thread, and the host
+/// answered nothing for a machine that had no volume until the daemon came
+/// back. The ones past the bound wait here, holding no thread.
+pub const MAX_RELEASING: usize = 64;
+
+static RELEASING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_RELEASING);
+
+/// Whether the machine in `vm_dir` has a volume to release.
+fn has_volumes(vm_dir: &Path) -> bool {
+    records_dir(vm_dir).join(MOUNTS_FILE).exists() || owned_file(vm_dir).exists()
+}
+
+/// A turn to stop or delete the machine in `vm_dir`, held until dropped. A
+/// machine with no volume has nothing to wait for and gets `None`.
+pub async fn releasing(vm_dir: &Path) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    if !has_volumes(vm_dir) {
+        return None;
+    }
+    RELEASING.acquire().await.ok()
+}
+
 /// Where a machine's record of what its clones were first cloned from is kept.
 fn origins_file(vm_dir: &Path) -> PathBuf {
     records_dir(vm_dir).join("origins")
@@ -1504,15 +1836,70 @@ pub fn snapshot_for_branches(source_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A machine to give clones of another's volumes to.
+pub(crate) struct CloneTarget<'a> {
+    /// Its data directory.
+    pub vm_dir: PathBuf,
+    /// Its name, which the clones made for it are named after.
+    pub machine: &'a str,
+    /// The names its caller keeps some of the clones under instead
+    /// ([`branch_volume_names`]). Those are the caller's: deleting the machine
+    /// leaves them in the store.
+    pub names: BranchVolumeNames,
+}
+
+/// Where a branch has a volume to the name its caller gives that volume.
+pub type BranchVolumeNames = std::collections::BTreeMap<String, String>;
+
+/// What a branch request says of its volumes (guest path to name, `/` for the
+/// machine's own disk) as the engine keeps it: each name in the namespace of
+/// the source's volume there, so a request reaches no other namespace. A path
+/// where the source has no volume is refused.
+pub fn branch_volume_names(
+    source_dir: &Path,
+    asked: &BranchVolumeNames,
+) -> Result<BranchVolumeNames> {
+    if asked.is_empty() {
+        return Ok(BranchVolumeNames::new());
+    }
+    let mounts = recorded_mounts(source_dir)?;
+    asked
+        .iter()
+        .map(|(path, name)| {
+            let target = if path == "/" { STORAGE_DISK } else { path };
+            let mount = mounts
+                .iter()
+                .find(|mount| mount.target == target)
+                .ok_or_else(|| {
+                    Error::config(
+                        "branch volume names",
+                        format!("the source has no volume at '{path}'"),
+                    )
+                })?;
+            let stored = match mount.volume.name.split_once('.') {
+                Some((namespace, _)) if is_namespace(namespace) => format!("{namespace}.{name}"),
+                _ => name.clone(),
+            };
+            StorageVolume::new(&stored, None, None)?;
+            Ok((target.to_string(), stored))
+        })
+        .collect()
+}
+
 /// Clone one branch from its source's frozen volume snapshot.
 pub fn clone_for_branch(source_dir: &Path, clone_dir: &Path, clone: &str) -> Result<()> {
-    clone_for_branches(source_dir, &[(clone_dir.to_path_buf(), clone)]).map(|_| ())
+    let target = CloneTarget {
+        vm_dir: clone_dir.to_path_buf(),
+        machine: clone,
+        names: BranchVolumeNames::new(),
+    };
+    clone_for_branches(source_dir, &[target]).map(|_| ())
 }
 
 /// Clone the frozen source once per target. All target startup locks must
 /// be held. Records live outside the VM directories, so prepare these before
 /// publishing any machine to the database.
-pub(crate) fn clone_for_branches(source_dir: &Path, targets: &[(PathBuf, &str)]) -> Result<bool> {
+pub(crate) fn clone_for_branches(source_dir: &Path, targets: &[CloneTarget]) -> Result<bool> {
     let mounts = recorded_mounts(source_dir)?;
     if mounts.is_empty() {
         return Ok(false);
@@ -1536,7 +1923,7 @@ pub(crate) fn clone_for_branches(source_dir: &Path, targets: &[(PathBuf, &str)])
 
 fn clone_mounts(
     sources: Vec<(Mount, String)>,
-    targets: &[(PathBuf, &str)],
+    targets: &[CloneTarget],
     operation: &str,
     origins: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
@@ -1559,8 +1946,14 @@ fn clone_mounts(
             let mut batch = !snapshot.is_empty();
             for (group, rows) in targets.chunks(32).zip(mounted.chunks_mut(32)) {
                 let mut names = Vec::with_capacity(group.len());
-                for ((_, machine), row) in group.iter().zip(rows) {
-                    let (name, origin) = clone_name(source, machine, origins);
+                for (target, row) in group.iter().zip(rows) {
+                    let named = target.names.get(&mount.target);
+                    let (name, origin) = match named {
+                        // A line of clones of its own: what is cloned from it
+                        // is named after it.
+                        Some(name) => (name.clone(), name.clone()),
+                        None => clone_name(source, target.machine, origins),
+                    };
                     let mut child = mount.clone();
                     child.volume = StorageVolume::new(&name, Some(dir), mount.volume.size_gib)?
                         .with_filesystem(mount.volume.filesystem);
@@ -1568,7 +1961,7 @@ fn clone_mounts(
                         .volume
                         .attach_flags
                         .clone_from(&mount.volume.attach_flags);
-                    row.push((child, origin));
+                    row.push((child, origin, named.is_some()));
                     names.push(name);
                 }
                 if batch && names.len() > 1 {
@@ -1590,19 +1983,28 @@ fn clone_mounts(
                 }
             }
         }
-        for ((vm_dir, _), row) in targets.iter().zip(mounted) {
+        for (target, row) in targets.iter().zip(mounted) {
+            let vm_dir = &target.vm_dir;
             let mut owned = Vec::new();
+            let mut callers = Vec::new();
             let mut began = Vec::new();
             let mut mounts = Vec::new();
-            for (mount, origin) in row {
+            for (mount, origin, named) in row {
                 let name = &mount.volume.name;
-                owned.push(name.clone());
+                if named {
+                    callers.push(name.clone());
+                } else {
+                    owned.push(name.clone());
+                }
                 began.push(format!("{name}\t{origin}"));
                 mounts.push(mount);
             }
             recorded += 1;
             ensure_records_dir(vm_dir)?;
             std::fs::write(owned_file(vm_dir), owned.join("\n"))?;
+            if !callers.is_empty() {
+                std::fs::write(callers_file(vm_dir), callers.join("\n"))?;
+            }
             std::fs::write(origins_file(vm_dir), began.join("\n"))?;
             record_mounts(vm_dir, &mounts)?;
         }
@@ -1616,8 +2018,8 @@ fn clone_mounts(
                 tracing::warn!(%name, %error, "could not roll back cloned volume");
             }
         }
-        for (vm_dir, _) in &targets[..recorded] {
-            forget(vm_dir);
+        for target in &targets[..recorded] {
+            forget(&target.vm_dir);
         }
     }
     tracing::debug!(
@@ -1667,6 +2069,50 @@ pub fn snapshot_for_checkpoint(
     Ok(volumes)
 }
 
+/// Keep the storage disk of the machine in `vm_dir`, as the checkpoint being
+/// taken of it found it, in a volume of its own called `name` in the machine's
+/// namespace, and have the checkpoint's `volumes` say that one. It holds what
+/// the snapshot did without a copy, and stays when the machine and its volume
+/// go. `false` for a machine whose storage disk is a file.
+pub fn keep_storage_disk(
+    vm_dir: &Path,
+    volumes: &mut [smolvm_pack::format::CheckpointVolume],
+    name: &str,
+) -> Result<bool> {
+    let Some(disk) = volumes.iter_mut().find(|v| v.target == STORAGE_DISK) else {
+        return Ok(false);
+    };
+    let asked = [("/".to_string(), name.to_string())].into();
+    let kept = branch_volume_names(vm_dir, &asked)?
+        .remove(STORAGE_DISK)
+        .ok_or_else(|| Error::agent("checkpoint machine", "the machine's disk has no name"))?;
+    let client = recorded_mounts(vm_dir)?
+        .iter()
+        .find(|mount| mount.volume.name == disk.name)
+        .map(|mount| Client::new(&mount.volume.daemon_dir))
+        .ok_or_else(|| {
+            Error::agent(
+                "checkpoint machine",
+                "the machine's disk changed as it was captured",
+            )
+        })?;
+    client
+        .clone_volume(&disk.name, Some(&disk.snapshot), &kept)
+        .map_err(|error| {
+            Error::agent(
+                "checkpoint machine",
+                format!("keeping volume '{}' as '{kept}': {error}", disk.name),
+            )
+        })?;
+    // The kept volume holds what the snapshot did, and nothing else reads it.
+    if let Err(error) = client.delete_snapshot(&disk.name, &disk.snapshot) {
+        tracing::warn!(volume = %disk.name, snapshot = %disk.snapshot, %error, "a checkpoint's snapshot was not deleted; it goes with its volume");
+    }
+    disk.name = kept;
+    disk.snapshot = String::new();
+    Ok(true)
+}
+
 /// The volumes of a machine being paused, for its pause artifact: each by
 /// name, to be taken by whoever resumes the machine. Nothing is copied. On
 /// this host the resume holds each to how the pause left it
@@ -1699,11 +2145,14 @@ pub fn of_paused(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVol
 /// Give the machine restored into `vm_dir` a clone of each volume its
 /// checkpoint was taken with, at the checkpoint's snapshot. The data is in
 /// the volume store this host is set to use; a host set to another store, or
-/// to none, cannot restore such a checkpoint and is told so.
+/// to none, cannot restore such a checkpoint and is told so. A clone `names`
+/// has a name for, by where it is mounted, is the caller's: it is not deleted
+/// with the machine.
 pub fn clone_for_restore(
     vm_dir: &Path,
     machine: &str,
     volumes: &[smolvm_pack::format::CheckpointVolume],
+    names: BranchVolumeNames,
 ) -> Result<()> {
     if volumes.is_empty() {
         return Ok(());
@@ -1763,7 +2212,11 @@ pub fn clone_for_restore(
         .collect::<Result<Vec<_>>>()?;
     clone_mounts(
         sources,
-        &[(vm_dir.to_path_buf(), machine)],
+        &[CloneTarget {
+            vm_dir: vm_dir.to_path_buf(),
+            machine,
+            names,
+        }],
         "restore checkpoint",
         &std::collections::HashMap::new(),
     )
@@ -1812,9 +2265,12 @@ pub fn for_pack(
 /// Copy each volume a stopped machine mounts, for a pack of that machine: a
 /// clone under a name of the pack's own, which nothing writes again. The
 /// machine is stopped, so each volume is whole in the store. The copies stay
-/// until someone deletes them: a pack that names them needs them.
+/// until someone deletes them: a pack that names them needs them. The
+/// machine's own storage disk is not among them: the pack itself carries what
+/// that holds ([`StorageDiskCopy`]).
 fn copy_for_pack(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVolume>> {
-    let mounts = recorded_mounts(vm_dir)?;
+    let mut mounts = recorded_mounts(vm_dir)?;
+    mounts.retain(|mount| !mount.is_storage_disk());
     if mounts.is_empty() {
         return Ok(Vec::new());
     }
@@ -1844,11 +2300,293 @@ fn copy_for_pack(vm_dir: &Path) -> Result<Vec<smolvm_pack::format::CheckpointVol
     Ok(volumes)
 }
 
+/// A copy of a machine's storage disk, attached for a pack or a checkpoint of
+/// the machine to read and deleted when dropped. A clone and not the volume: the
+/// volume itself, attached and let go, would no longer be as a paused machine
+/// left it, and that machine could not be resumed.
+pub struct StorageDiskCopy {
+    /// What the copy's records are kept under, as a machine's are under its
+    /// directory. Nothing is made there.
+    dir: PathBuf,
+    device: PathBuf,
+}
+
+/// Begins the name a copy's records are kept under; the pid of the process
+/// that made it follows.
+const COPY_PREFIX: &str = "pack-copy-";
+
+impl StorageDiskCopy {
+    /// Copy the storage disk of the stopped machine in `vm_dir`; `None` for a
+    /// machine whose storage disk is a file.
+    pub fn of(vm_dir: &Path) -> Result<Option<Self>> {
+        let Some(mount) = recorded_mounts(vm_dir)?
+            .into_iter()
+            .find(Mount::is_storage_disk)
+        else {
+            return Ok(None);
+        };
+        discard_abandoned_copies(vm_dir);
+        // A machine that exited without a stop still has its volume, with
+        // writes that may not be in the store, which is what a clone reads.
+        release_after_stop(vm_dir);
+        if mount.volume.served().is_ok() {
+            return Err(Error::agent_conflict(
+                "pack machine",
+                format!(
+                    "volume '{}', the machine's disk, is still attached on this host, so its last writes may not be in the store yet; stop the machine and try again",
+                    mount.volume.name
+                ),
+            ));
+        }
+        Self::made_from(vm_dir, mount, String::new(), "pack machine").map(Some)
+    }
+
+    /// Copy the storage disk of the machine in `vm_dir` as the checkpoint
+    /// being taken of it found it, and take the disk out of the `volumes` the
+    /// checkpoint names: it carries what the disk holds instead, and so
+    /// restores whatever becomes of the machine and its volume.
+    pub fn at_checkpoint(
+        vm_dir: &Path,
+        volumes: &mut Vec<smolvm_pack::format::CheckpointVolume>,
+    ) -> Result<Self> {
+        let missing = || {
+            Error::agent(
+                "checkpoint machine",
+                "the machine's disk was not snapshotted",
+            )
+        };
+        let at = volumes
+            .iter()
+            .position(|volume| volume.target == STORAGE_DISK)
+            .ok_or_else(missing)?;
+        let taken = volumes.remove(at);
+        let mount = recorded_mounts(vm_dir)?
+            .into_iter()
+            .find(|mount| mount.is_storage_disk() && mount.volume.name == taken.name)
+            .ok_or_else(missing)?;
+        discard_abandoned_copies(vm_dir);
+        let client = mount.volume.client();
+        let copy = Self::made_from(vm_dir, mount, taken.snapshot.clone(), "checkpoint machine");
+        // The copy holds what the snapshot did, and nothing else reads it.
+        if let Err(error) = client.delete_snapshot(&taken.name, &taken.snapshot) {
+            tracing::warn!(volume = %taken.name, snapshot = %taken.snapshot, %error, "a checkpoint's snapshot was not deleted; it goes with its volume");
+        }
+        copy
+    }
+
+    /// A clone of `mount`'s volume, at `snapshot` or as the store has it,
+    /// attached to be read.
+    fn made_from(vm_dir: &Path, mount: Mount, snapshot: String, operation: &str) -> Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default();
+        let name = format!("{COPY_PREFIX}{}-{nanos:x}", std::process::id());
+        let dir = vm_dir.with_file_name(&name);
+        clone_mounts(
+            vec![(mount, snapshot)],
+            &[CloneTarget {
+                vm_dir: dir.clone(),
+                machine: &name,
+                names: BranchVolumeNames::new(),
+            }],
+            operation,
+            &recorded_origins(vm_dir),
+        )?;
+        // From here the clone is deleted however this ends.
+        let mut copy = Self {
+            dir,
+            device: PathBuf::new(),
+        };
+        for mount in recorded_mounts(&copy.dir)? {
+            hold(&copy.dir, &mount.volume.name)?;
+            copy.device = mount.volume.attach()?;
+        }
+        Ok(copy)
+    }
+
+    /// The size of the disk in bytes.
+    pub fn size(&self) -> Result<u64> {
+        use std::io::Seek;
+        std::fs::File::open(&self.device)
+            .and_then(|mut device| device.seek(std::io::SeekFrom::End(0)))
+            .map_err(|error| {
+                Error::agent("read volume", format!("{}: {error}", self.device.display()))
+            })
+    }
+
+    /// Write what the disk holds to `out`, a file of the disk's size, and
+    /// delete the copy.
+    pub fn write_to(self, out: &Path) -> Result<()> {
+        // Most of a machine's disk was never written, and reading that takes far
+        // longer than what was. A daemon that cannot say has all of it read.
+        let written = recorded_mounts(&self.dir)?.first().and_then(|mount| {
+            let asked = mount.volume.client().written(&mount.volume.name);
+            asked
+                .inspect_err(|error| tracing::debug!(%error, "reading the whole of a volume"))
+                .ok()
+        });
+        out.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                crate::pack_export::copy_device_to_sparse_file(
+                    &self.device,
+                    written.as_deref(),
+                    out,
+                )
+            })
+            .map_err(|error| Error::agent("copy volume", format!("{}: {error}", out.display())))
+    }
+
+    /// The copy's block device.
+    pub fn device(&self) -> &Path {
+        &self.device
+    }
+}
+
+impl Drop for StorageDiskCopy {
+    fn drop(&mut self) {
+        discard_copy(&self.dir);
+    }
+}
+
+/// Release and delete a copy. Its records are kept when it could not be
+/// deleted, for the next pack on this host to try again.
+fn discard_copy(dir: &Path) {
+    release_after_stop(dir);
+    for mount in recorded_mounts(dir).unwrap_or_default() {
+        if let Err(error) = mount.volume.client().delete(&mount.volume.name) {
+            tracing::warn!(volume = %mount.volume.name, %error, "a copy of a machine's disk was not deleted; the next pack or checkpoint here tries again");
+            return;
+        }
+    }
+    forget(dir);
+}
+
+/// Delete the copies whose process ended before it could.
+fn discard_abandoned_copies(vm_dir: &Path) {
+    let records = records_dir(vm_dir);
+    let Some(Ok(entries)) = records.parent().map(std::fs::read_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let maker = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(COPY_PREFIX))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+            .filter(|pid| *pid > 0);
+        let gone = maker.is_some_and(|pid| {
+            // SAFETY: signal 0 sends nothing; it only asks whether the pid is.
+            let asked = unsafe { libc::kill(pid, 0) };
+            asked != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        });
+        if gone {
+            let dir = vm_dir.with_file_name(&name);
+            // Held by the process that is gone; still served if it was cut
+            // short between the two.
+            for mount in recorded_mounts(&dir).unwrap_or_default() {
+                if !holds(&dir, &mount.volume.name) && mount.volume.served().is_ok() {
+                    mount.volume.detach();
+                }
+            }
+            discard_copy(&dir);
+        }
+    }
+}
+
+/// How often a branch volume left attached is tried again, and for how long.
+const FINISH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+const FINISH_WITHIN: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// Branch volumes whose machine is deleted but whose device could not be
+/// released then, and whether a thread is finishing them.
+struct LeftAttached {
+    volumes: Vec<(String, PathBuf, std::time::Instant)>,
+    finishing: bool,
+}
+
+static LEFT_ATTACHED: std::sync::Mutex<LeftAttached> = std::sync::Mutex::new(LeftAttached {
+    volumes: Vec::new(),
+    finishing: false,
+});
+
+/// Whether the daemon refused to delete a volume because its device is still
+/// attached.
+fn still_attached(error: &std::io::Error) -> bool {
+    error.to_string().ends_with("is attached")
+}
+
+/// Release and delete a deleted branch's volume once its device is let go.
+/// The daemon refuses to release a device that is open, and a machine's
+/// process that was blocked on its disk when it was killed keeps the device
+/// open until the kernel lets the process go: 63 of 600 branches deleted while
+/// the daemon was stalled left their device attached, with nothing to release
+/// it later. Nothing else can attach a branch's own volume, so trying again
+/// takes it from no one.
+fn finish_later(name: String, daemon_dir: PathBuf) {
+    let mut left = LEFT_ATTACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    left.volumes
+        .push((name, daemon_dir, std::time::Instant::now()));
+    if !left.finishing {
+        left.finishing = std::thread::Builder::new()
+            .name("volume-finish".into())
+            .spawn(finish_left_attached)
+            .is_ok();
+    }
+}
+
+/// Try each volume left attached until none is left, then end.
+fn finish_left_attached() {
+    loop {
+        std::thread::sleep(FINISH_EVERY);
+        let waiting = {
+            let mut left = LEFT_ATTACHED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if left.volumes.is_empty() {
+                left.finishing = false;
+                return;
+            }
+            std::mem::take(&mut left.volumes)
+        };
+        let mut again = Vec::new();
+        for (name, daemon_dir, since) in waiting {
+            let Ok(volume) = StorageVolume::new(&name, Some(&daemon_dir), None) else {
+                continue;
+            };
+            let _ = volume.client().detach(&name);
+            match volume.client().delete(&name) {
+                Ok(()) => {
+                    tracing::info!(volume = %name, "a deleted branch's volume was released and deleted")
+                }
+                Err(error) if since.elapsed() > FINISH_WITHIN => {
+                    tracing::error!(volume = %name, %error, "a deleted branch's volume is still attached and is given up on");
+                }
+                Err(_) => again.push((name, daemon_dir, since)),
+            }
+        }
+        LEFT_ATTACHED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .volumes
+            .extend(again);
+    }
+}
+
 /// The machine is being deleted: delete the volumes that were cloned for it.
 /// They are released by now. Best-effort: a volume left behind costs what it
 /// alone holds, and the collector removes what nothing names.
 pub fn delete_owned(vm_dir: &Path) {
-    let Ok(names) = std::fs::read_to_string(owned_file(vm_dir)) else {
+    delete_listed(vm_dir, &owned_file(vm_dir));
+}
+
+/// Delete the machine's volumes that `list` names, one to a line.
+fn delete_listed(vm_dir: &Path, list: &Path) {
+    let Ok(names) = std::fs::read_to_string(list) else {
         return;
     };
     // Resolve each clone against its own daemon, including when rolling
@@ -1869,11 +2607,38 @@ pub fn delete_owned(vm_dir: &Path) {
         };
         match volume.client().delete(name) {
             Ok(()) => {}
+            Err(error) if still_attached(&error) => {
+                tracing::warn!(volume = name, %error, "a branch's volume is still attached; it is released and deleted when its device is let go");
+                finish_later(name.to_string(), daemon_dir);
+            }
             Err(error) => {
                 tracing::warn!(volume = name, %error, "a branch's volume was not deleted")
             }
         }
     }
+}
+
+/// Let go of everything a stopped machine that is going away has of its
+/// volumes: the devices it still holds, the volumes cloned for it, and the
+/// record of both. A volume it was only given stays in the store.
+pub fn discard(vm_dir: &Path) {
+    release_after_stop(vm_dir);
+    delete_owned(vm_dir);
+    forget(vm_dir);
+}
+
+/// [`discard`] of a branch that never came up: also the volumes cloned for it
+/// under names its caller gave, which nothing has used.
+pub fn discard_branch(vm_dir: &Path) {
+    release_after_stop(vm_dir);
+    delete_cloned(vm_dir);
+    forget(vm_dir);
+}
+
+/// Delete every volume cloned for a machine that never ran, whoever named it.
+pub fn delete_cloned(vm_dir: &Path) {
+    delete_owned(vm_dir);
+    delete_listed(vm_dir, &callers_file(vm_dir));
 }
 
 /// The machine is gone: forget which volumes its disks were on.
@@ -1888,20 +2653,24 @@ pub fn forget(vm_dir: &Path) {
 
 /// After a machine has stopped: release its volumes, if it has any.
 pub fn release_after_stop(vm_dir: &Path) {
+    let resuming = resuming_file(vm_dir).exists();
     for mount in recorded_mounts(vm_dir).unwrap_or_default() {
         // Only the machine that has the volume lets it go. One that asked
         // for it and was refused, or never started, has nothing to release:
         // detaching here would take the disk from under the machine using it.
         if holds(vm_dir, &mount.volume.name) {
+            let left = mount.volume.detach();
             // How it was left, for a paused machine's resume to hold the
-            // volume to ([`attach_as_left`]).
-            let record = left_file(vm_dir, &mount.volume.name);
-            match mount.volume.detach() {
-                Some(left) => {
-                    let _ = std::fs::write(&record, format!("{} {}", left.epoch, left.generation));
-                }
-                None => {
-                    let _ = std::fs::remove_file(&record);
+            // volume to ([`attach_as_left`]). Not after a resume that did not
+            // finish: the guest may have run and written before it failed, and
+            // the saved memory is still that of the pause before.
+            if !resuming {
+                let recorded = match left {
+                    Some(left) => record_left(vm_dir, &mount.volume.name, left).is_ok(),
+                    None => false,
+                };
+                if !recorded {
+                    let _ = std::fs::remove_file(left_file(vm_dir, &mount.volume.name));
                 }
             }
             release_hold(vm_dir, &mount.volume.name);
@@ -1972,10 +2741,320 @@ mod tests {
             let error = attach_as_left(&dir).unwrap_err().to_string();
             assert!(error.contains("volume 'two'"), "{error}");
             assert!(!holds(&dir, "one"));
-            forget_pause_lost(&dir);
+            forget_pause(&dir).unwrap();
         }
         std::fs::write(left_file(&dir, "two"), "20 7").unwrap();
         verify_pause(&dir).unwrap();
+        assert!(!pause_lost(&dir));
+    }
+
+    /// A volume daemon in `root` that keeps names and no data: what it was
+    /// asked, and the volumes it has. Every volume's device is `root/device`.
+    fn naming_daemon(
+        root: &Path,
+        has: &[&str],
+    ) -> std::sync::Arc<std::sync::Mutex<(Vec<String>, std::collections::BTreeSet<String>)>> {
+        let listener = std::os::unix::net::UnixListener::bind(root.join("ctl.sock")).unwrap();
+        let has: std::collections::BTreeSet<String> =
+            has.iter().map(|name| name.to_string()).collect();
+        let state = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), has)));
+        let (shared, root) = (state.clone(), root.to_path_buf());
+        std::thread::spawn(move || {
+            for peer in listener.incoming() {
+                let mut peer = peer.unwrap();
+                let mut line = String::new();
+                if BufReader::new(&peer).read_line(&mut line).unwrap_or(0) == 0 {
+                    continue; // reachability check
+                }
+                let words: Vec<_> = line.split_whitespace().collect();
+                let mut state = shared.lock().unwrap();
+                state.0.push(words[..words.len().min(3)].join(" "));
+                let answer = match (words[0], words[1]) {
+                    ("clone", from) if !state.1.contains(from) => {
+                        format!("error no volume named {from}")
+                    }
+                    ("clone", _) if !state.1.insert(words[2].to_string()) => {
+                        format!("error volume {} exists", words[2])
+                    }
+                    ("ensure", name) => {
+                        state.1.insert(name.to_string());
+                        "ok".to_string()
+                    }
+                    ("attach", name) => {
+                        std::fs::create_dir_all(root.join(name)).unwrap();
+                        let device = root.join("device");
+                        std::fs::write(root.join(name).join("dev"), device.to_str().unwrap())
+                            .unwrap();
+                        "ok".to_string()
+                    }
+                    ("exists", name) if state.1.contains(name) => "ok yes".to_string(),
+                    ("exists", _) => "ok no".to_string(),
+                    ("detach", _) => "{\"epoch\":1,\"generation\":1}".to_string(),
+                    ("delete", name) => {
+                        state.1.remove(name);
+                        "ok".to_string()
+                    }
+                    _ => "ok".to_string(),
+                };
+                let _ = writeln!(peer, "{answer}");
+            }
+        });
+        state
+    }
+
+    fn an_image(root: &Path) -> crate::image_seed::SharedDisk {
+        let seed = root.join("seed.raw");
+        std::fs::write(&seed, vec![7_u8; 3 << 20]).unwrap();
+        crate::image_seed::SharedDisk {
+            volume: format!("{IMAGE_NAMESPACE}.a1"),
+            size_gib: 20,
+            seed,
+        }
+    }
+
+    #[test]
+    fn an_images_disk_gets_its_name_only_once_it_is_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let image = an_image(root.path());
+        let daemon = naming_daemon(root.path(), &[]);
+        // Smaller than the disk: the copy fails.
+        std::fs::write(root.path().join("device"), vec![0_u8; 1 << 20]).unwrap();
+        assert!(store_image_disk(&image, root.path()).is_err());
+        assert!(daemon.lock().unwrap().1.is_empty(), "and nothing is left");
+        std::fs::write(root.path().join("device"), vec![0_u8; 4 << 20]).unwrap();
+        store_image_disk(&image, root.path()).unwrap();
+        let state = daemon.lock().unwrap();
+        assert!(state.1.iter().eq([&image.volume]), "{:?}", state.1);
+        let asked: Vec<_> = state.0.iter().rev().take(6).rev().collect();
+        let verbs: Vec<_> = asked.iter().map(|l| l.split(' ').next().unwrap()).collect();
+        assert_eq!(
+            verbs,
+            ["delete", "ensure", "attach", "detach", "clone", "delete"]
+        );
+        assert!(
+            asked[2].contains("--keep-mb"),
+            "the next start here reads it from this host: {}",
+            asked[2]
+        );
+        let device = std::fs::read(root.path().join("device")).unwrap();
+        assert!(device[..3 << 20].iter().all(|byte| *byte == 7));
+        drop(state);
+        // Another host was first: no error, and its disk stays.
+        store_image_disk(&image, root.path()).unwrap();
+        assert!(daemon.lock().unwrap().1.iter().eq([&image.volume]));
+    }
+
+    #[test]
+    fn a_new_machines_volume_is_cloned_from_its_image_once() {
+        let root = tempfile::tempdir().unwrap();
+        let image = an_image(root.path());
+        let daemon = naming_daemon(root.path(), &[&image.volume, "t1.old"]);
+        let volume = |name: &str| StorageVolume::new(name, Some(root.path()), Some(20)).unwrap();
+        let machine = |name: &str| {
+            let dir = root.path().join("vms").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            record_mounts(&dir, &mounted(&volume("t1.new"))).unwrap();
+            dir
+        };
+        let clone = |dir: &Path, name: &str, image: &crate::image_seed::SharedDisk| {
+            clone_image_disk(dir, &volume(name), || Some(image.clone()))
+        };
+        let has = |name: &str| daemon.lock().unwrap().1.contains(name);
+        let one = machine("one");
+        assert!(clone(&one, "t1.new", &image).is_none());
+        assert!(has("t1.new"));
+        // Not again: from its first start on, the machine's own process has
+        // had its directory, and what the disk there says it is on is not read.
+        assert!(clone_image_disk(&one, &volume("t1.other"), || unreachable!()).is_none());
+        assert!(!has("t1.other"));
+        // A volume that is there already is left as it is, and asks for nothing.
+        assert!(clone(&machine("two"), "t1.old", &image).is_none());
+        // An image the store lacks is one to store.
+        let lacking = crate::image_seed::SharedDisk {
+            volume: format!("{IMAGE_NAMESPACE}.b2"),
+            ..image.clone()
+        };
+        let three = machine("three");
+        assert_eq!(clone(&three, "t1.three", &lacking), Some(lacking));
+        assert!(!has("t1.three"));
+        // A machine whose disk is on no image is left alone.
+        let four = machine("four");
+        assert!(clone_image_disk(&four, &volume("t1.four"), || None).is_none());
+    }
+
+    #[test]
+    fn a_disk_the_store_has_is_told_from_one_it_lacks() {
+        let root = tempfile::tempdir().unwrap();
+        let stored = |name: &str| {
+            let volume = StorageVolume::new(name, Some(root.path()), Some(20)).unwrap();
+            storage_disk_is_stored(&[as_storage_disk(volume, 20).unwrap()])
+        };
+        assert!(!stored("t1.moved"), "no daemon to ask");
+        let _daemon = naming_daemon(root.path(), &["t1.moved"]);
+        assert!(stored("t1.moved"));
+        assert!(!stored("t1.new"));
+        // A volume mounted at a path says nothing about the machine's image.
+        let mounted = mounted(&StorageVolume::new("t1.moved", Some(root.path()), None).unwrap());
+        assert!(!storage_disk_is_stored(&mounted));
+    }
+
+    #[test]
+    fn no_caller_reaches_the_images_disks() {
+        for require in [true, false] {
+            assert!(stored_name(require, Some(IMAGE_NAMESPACE), "a1").is_err());
+        }
+        let name = format!("{IMAGE_NAMESPACE}.a1");
+        let named = |namespace| names_in_namespace(true, namespace, [name.as_str()].into_iter());
+        assert!(named(Some(IMAGE_NAMESPACE)).is_err() && named(Some("t1")).is_err());
+        assert!(key_of_stored(&name).is_none(), "and no key is made for it");
+    }
+
+    /// A volume daemon in `root` with one volume, "db", at commit 10 and let
+    /// go by its fourth attachment, as `10 4` records. It counts as the engine
+    /// does: every attach is the next attachment, and a detach commits only
+    /// what was written.
+    struct CountingDaemon {
+        state: std::sync::Arc<std::sync::Mutex<Counted>>,
+    }
+
+    struct Counted {
+        epoch: u64,
+        generation: u64,
+        attached: bool,
+        written: bool,
+        /// Fail the next request that is not an attach.
+        fail: bool,
+    }
+
+    impl CountingDaemon {
+        fn start(root: &Path) -> Self {
+            let listener = std::os::unix::net::UnixListener::bind(root.join("ctl.sock")).unwrap();
+            let state = std::sync::Arc::new(std::sync::Mutex::new(Counted {
+                epoch: 10,
+                generation: 4,
+                attached: false,
+                written: false,
+                fail: false,
+            }));
+            let (shared, volume) = (state.clone(), root.join("db"));
+            std::thread::spawn(move || {
+                for peer in listener.incoming() {
+                    let mut peer = peer.unwrap();
+                    let mut line = String::new();
+                    if BufReader::new(&peer).read_line(&mut line).unwrap_or(0) == 0 {
+                        continue; // reachability check
+                    }
+                    let mut v = shared.lock().unwrap();
+                    let answer = match line.split_whitespace().next().unwrap() {
+                        "attach" if v.attached => "error db is already attached".to_string(),
+                        "attach" => {
+                            v.attached = true;
+                            v.generation += 1;
+                            std::fs::create_dir_all(&volume).unwrap();
+                            std::fs::write(volume.join("dev"), "/dev/ublkb0").unwrap();
+                            "ok".to_string()
+                        }
+                        _ if std::mem::take(&mut v.fail) => "error unavailable".to_string(),
+                        command => {
+                            if command == "detach" {
+                                v.attached = false;
+                                v.epoch += u64::from(std::mem::take(&mut v.written));
+                            }
+                            format!("{{\"epoch\":{},\"generation\":{}}}", v.epoch, v.generation)
+                        }
+                    };
+                    let _ = writeln!(peer, "{answer}");
+                }
+            });
+            Self { state }
+        }
+
+        fn with<T>(&self, f: impl FnOnce(&mut Counted) -> T) -> T {
+            f(&mut self.state.lock().unwrap())
+        }
+    }
+
+    /// A paused machine on [`CountingDaemon`]'s volume.
+    fn paused_on(root: &Path) -> (CountingDaemon, PathBuf) {
+        let dir = root.join("vms").join("demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        record_mounts(
+            &dir,
+            &mounted(&StorageVolume::new("db", Some(root), None).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(left_file(&dir, "db"), "10 4").unwrap();
+        (CountingDaemon::start(root), dir)
+    }
+
+    #[test]
+    fn a_resume_cut_short_by_the_daemon_can_be_tried_again() {
+        let root = tempfile::tempdir().unwrap();
+        let (daemon, dir) = paused_on(root.path());
+        // The daemon went away once it had attached it.
+        daemon.with(|v| v.fail = true);
+        assert!(attach_as_left(&dir).is_err());
+        assert!(!holds(&dir, "db"));
+        // The next daemon served what it found attached, once more counted.
+        daemon.with(|v| v.generation += 1);
+        attach_as_left(&dir).unwrap();
+        // The launch failed after that, and its volume was let go; and again
+        // with nothing let go, for a server that died.
+        release_after_stop(&dir);
+        attach_as_left(&dir).unwrap();
+        attach_as_left(&dir).unwrap();
+        assert!(!pause_lost(&dir));
+        assert!(holds(&dir, "db") && daemon.with(|v| v.attached && v.epoch == 10));
+    }
+
+    #[test]
+    fn a_volume_written_by_a_resume_that_failed_is_not_given_the_old_memory() {
+        for let_go in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (daemon, dir) = paused_on(root.path());
+            attach_as_left(&dir).unwrap();
+            daemon.with(|v| v.written = true); // the guest ran
+            if let_go {
+                release_after_stop(&dir);
+            }
+            let refused = attach_as_left(&dir).unwrap_err().to_string();
+            assert!(refused.contains("no longer matches"), "{refused}");
+            assert!(pause_lost(&dir) && !holds(&dir, "db"));
+            assert!(daemon.with(|v| !v.attached));
+        }
+    }
+
+    #[test]
+    fn a_volume_another_host_had_since_the_pause_is_refused() {
+        // Before any resume was begun, even a volume nobody wrote to.
+        let root = tempfile::tempdir().unwrap();
+        let (daemon, dir) = paused_on(root.path());
+        daemon.with(|v| v.generation += 1);
+        assert!(attach_as_left(&dir).is_err());
+        assert!(pause_lost(&dir));
+        // Between a resume that was cut short and the next, once written to.
+        let root = tempfile::tempdir().unwrap();
+        let (daemon, dir) = paused_on(root.path());
+        attach_as_left(&dir).unwrap();
+        release_after_stop(&dir);
+        daemon.with(|v| (v.generation, v.epoch) = (v.generation + 1, v.epoch + 1));
+        assert!(attach_as_left(&dir).is_err());
+        assert!(pause_lost(&dir));
+    }
+
+    #[test]
+    fn the_next_pause_is_held_to_its_own_record() {
+        let root = tempfile::tempdir().unwrap();
+        let (daemon, dir) = paused_on(root.path());
+        attach_as_left(&dir).unwrap();
+        daemon.with(|v| v.written = true); // the machine runs
+        forget_pause(&dir).unwrap(); // and is paused again
+        release_after_stop(&dir);
+        assert_eq!(
+            std::fs::read_to_string(left_file(&dir, "db")).unwrap(),
+            "11 5"
+        );
+        attach_as_left(&dir).unwrap();
         assert!(!pause_lost(&dir));
     }
 
@@ -2040,13 +3119,16 @@ mod tests {
             moves: true,
             handoff: None,
         };
-        assert!(clone_for_restore(&dir, "a", &[named(forged)]).is_err());
-        assert!(clone_for_restore(&dir, "a", &[named("/work")]).is_err());
+        assert!(clone_for_restore(&dir, "a", &[named(forged)], Default::default()).is_err());
+        assert!(clone_for_restore(&dir, "a", &[named("/work")], Default::default()).is_err());
         assert!(recorded_mounts(&dir).unwrap().is_empty());
         for bad in ["../x", "a/b", "a b", ".hidden"] {
             let mut volume = named("/data");
             volume.snapshot = bad.to_string();
-            assert!(clone_for_restore(&dir, "a", &[volume]).is_err(), "{bad}");
+            assert!(
+                clone_for_restore(&dir, "a", &[volume], Default::default()).is_err(),
+                "{bad}"
+            );
         }
         assert!(recorded_mounts(&dir).unwrap().is_empty());
 
@@ -2426,6 +3508,42 @@ mod tests {
     }
 
     #[test]
+    fn first_volumes_started_together_agree_on_one_key() {
+        use std::os::unix::fs::PermissionsExt;
+        for round in 0..20 {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("keys");
+            let together = std::sync::Barrier::new(16);
+            let keys: Vec<_> = std::thread::scope(|scope| {
+                let started: Vec<_> = (0..16)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            together.wait();
+                            namespace_key(&dir, "ta", None).map(|path| std::fs::read(path).unwrap())
+                        })
+                    })
+                    .collect();
+                started.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let kept = std::fs::read(dir.join("ta.key")).unwrap();
+            assert_eq!(kept.len(), 32);
+            for key in keys {
+                assert_eq!(key.unwrap(), kept, "round {round}");
+            }
+            let mode = std::fs::metadata(dir.join("ta.key"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(
+                std::fs::read_dir(&dir).unwrap().count(),
+                1,
+                "nothing is left behind"
+            );
+        }
+    }
+
+    #[test]
     fn a_key_command_gives_every_host_the_same_key_and_no_host_makes_its_own() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
@@ -2552,16 +3670,318 @@ mod tests {
             assert_eq!(line.trim(), "clone-batch org.db@base org.db.a org.db.b");
             writeln!(peer, "ok").unwrap();
         });
-        let targets = ["a", "b"].map(|name| (root.path().join("vms").join(name), name));
+        let targets = ["a", "b"].map(|name| target(root.path(), name));
         assert!(clone_for_branches(&source, &targets).unwrap());
         server.join().unwrap();
-        for (dir, machine) in targets {
+        for CloneTarget {
+            vm_dir: dir,
+            machine,
+            ..
+        } in targets
+        {
             let name = format!("org.db.{machine}");
             mounts[0].volume.name = name.clone();
             assert_eq!(recorded_mounts(&dir).unwrap(), mounts);
             assert_eq!(recorded_origins(&dir)[&name], "org.db");
             assert_eq!(std::fs::read_to_string(owned_file(&dir)).unwrap(), name);
         }
+    }
+
+    /// A volume daemon in `dir` that answers every request, and what it was
+    /// asked, until `done` is sent.
+    fn answering_daemon(dir: &Path) -> std::thread::JoinHandle<Vec<String>> {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("ctl.sock")).unwrap();
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for peer in listener.incoming() {
+                let mut peer = peer.unwrap();
+                let mut line = String::new();
+                if BufReader::new(&peer).read_line(&mut line).unwrap() == 0 {
+                    continue; // reachability check
+                }
+                let words: Vec<_> = line.split_whitespace().collect();
+                if words == ["done"] {
+                    break;
+                }
+                let volume = dir.join(words[1]);
+                match words[0] {
+                    "attach" => {
+                        std::fs::create_dir_all(&volume).unwrap();
+                        std::fs::write(volume.join("dev"), "/dev/copy").unwrap();
+                        writeln!(peer, "ok").unwrap();
+                    }
+                    "detach" => {
+                        let _ = std::fs::remove_file(volume.join("dev"));
+                        writeln!(peer, "ok epoch 1 generation 1").unwrap();
+                    }
+                    _ => writeln!(peer, "ok").unwrap(),
+                }
+                asked.push(format!("{} {}", words[0], words[1]));
+            }
+            asked
+        })
+    }
+
+    fn asked_of(daemon: std::thread::JoinHandle<Vec<String>>, dir: &Path) -> Vec<String> {
+        use std::io::Write;
+        let mut end = std::os::unix::net::UnixStream::connect(dir.join("ctl.sock")).unwrap();
+        writeln!(end, "done").unwrap();
+        daemon.join().unwrap()
+    }
+
+    fn target<'a>(root: &Path, machine: &'a str) -> CloneTarget<'a> {
+        CloneTarget {
+            vm_dir: root.join("vms").join(machine),
+            machine,
+            names: BranchVolumeNames::new(),
+        }
+    }
+
+    /// A volume the caller named is the caller's: the machine may by then run
+    /// on another host, on that volume, so deleting it here must not take the
+    /// volume from under it. A branch that never came up takes it along.
+    #[test]
+    fn a_volume_the_caller_named_outlives_the_branch_it_was_cloned_for() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let disk = StorageVolume::new("org.root", Some(root.path()), None).unwrap();
+        let data = StorageVolume::new("org.db", Some(root.path()), None).unwrap();
+        let mut mounts = mounted(&data);
+        mounts.push(as_storage_disk(disk, 20).unwrap());
+        record_mounts(&source, &mounts).unwrap();
+        std::fs::write(branch_snapshot_file(&source), "base").unwrap();
+        let ask = |path: &str, name: &str| {
+            branch_volume_names(&source, &[(path.into(), name.into())].into())
+        };
+        assert!(ask("/elsewhere", "new").is_err());
+        assert!(ask("/", "bad/name").is_err());
+        let mut targets = ["ran", "failed"].map(|name| target(root.path(), name));
+        for target in &mut targets {
+            target.names = ask("/", &format!("new-{}", target.machine)).unwrap();
+        }
+        clone_for_branches(&source, &targets).unwrap();
+        let [ran, failed] = targets.map(|target| target.vm_dir);
+        let recorded = recorded_mounts(&ran).unwrap();
+        let names: Vec<_> = recorded.iter().map(|m| m.volume.name.as_str()).collect();
+        assert_eq!(names, ["org.db.ran", "org.new-ran"]);
+        // A branch of that branch is named after the new volume.
+        assert_eq!(recorded_origins(&ran)["org.new-ran"], "org.new-ran");
+
+        discard(&ran);
+        discard_branch(&failed);
+
+        assert!(!records_dir(&ran).exists() && !records_dir(&failed).exists());
+        let deleted: Vec<_> = asked_of(daemon, root.path())
+            .into_iter()
+            .filter(|asked| asked.starts_with("delete"))
+            .collect();
+        assert_eq!(
+            deleted,
+            [
+                "delete org.db.ran",
+                "delete org.db.failed",
+                "delete org.new-failed"
+            ]
+        );
+    }
+
+    /// A branch whose boot failed left its clone attached, and the next branch
+    /// of that name was refused because the clone already existed.
+    #[test]
+    fn a_discarded_branch_leaves_no_volume_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let volume = StorageVolume::new("org.db", Some(root.path()), None).unwrap();
+        record_mounts(&source, &mounted(&volume)).unwrap();
+        hold(&source, "org.db").unwrap();
+        std::fs::write(branch_snapshot_file(&source), "base").unwrap();
+        let branch = root.path().join("vms/kid");
+        clone_for_branch(&source, &branch, "kid").unwrap();
+        hold(&branch, "org.db.kid").unwrap();
+        let clone = recorded_mounts(&branch).unwrap()[0].volume.clone();
+        clone.attach().unwrap();
+
+        discard(&branch);
+        discard(&branch); // a rollback may run after a deletion already did
+
+        assert!(!records_dir(&branch).exists());
+        assert!(!holds(&branch, "org.db.kid"));
+        assert!(holds(&source, "org.db"));
+        assert_eq!(
+            asked_of(daemon, root.path()),
+            [
+                "clone org.db@base",
+                "attach org.db.kid",
+                "detach org.db.kid",
+                "delete org.db.kid",
+            ],
+            "the source's own volume is only cloned"
+        );
+    }
+
+    #[test]
+    fn a_pack_reads_a_copy_of_the_storage_disk_and_deletes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let volume = StorageVolume::new("org.root", Some(root.path()), None).unwrap();
+        record_mounts(&source, &[as_storage_disk(volume, 20).unwrap()]).unwrap();
+        let left = left_file(&source, "org.root");
+        std::fs::write(&left, "1 1").unwrap();
+        // Left by a pack whose process is gone (no pid is this large).
+        let abandoned = root.path().join("vms").join("pack-copy-2147483647-1");
+        let volume = StorageVolume::new("org.root.old", Some(root.path()), None).unwrap();
+        record_mounts(&abandoned, &[as_storage_disk(volume, 20).unwrap()]).unwrap();
+
+        let copy = StorageDiskCopy::of(&source).unwrap().unwrap();
+        assert_eq!(copy.device(), Path::new("/dev/copy"));
+        assert!(!records_dir(&abandoned).exists());
+        let records = records_dir(&copy.dir);
+        let name = recorded_mounts(&copy.dir).unwrap()[0].volume.name.clone();
+        assert!(name.starts_with("org.root.pack-copy-"), "{name}");
+        drop(copy);
+        assert!(!records.exists());
+        assert_eq!(
+            asked_of(daemon, root.path()),
+            [
+                "delete org.root.old".to_string(),
+                "clone org.root".to_string(),
+                format!("attach {name}"),
+                format!("detach {name}"),
+                format!("delete {name}"),
+            ],
+            "the machine's own volume is only cloned"
+        );
+        assert_eq!(std::fs::read_to_string(&left).unwrap(), "1 1");
+    }
+
+    #[test]
+    fn a_checkpoint_carries_the_storage_disk_and_names_only_the_other_volumes() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let named = |name: &str| StorageVolume::new(name, Some(root.path()), None).unwrap();
+        let data = Mount {
+            volume: named("org.data"),
+            target: "/data".to_string(),
+            read_only: false,
+        };
+        let mounts = [as_storage_disk(named("org.root"), 20).unwrap(), data];
+        record_mounts(&source, &mounts).unwrap();
+
+        let mut volumes = snapshot_for_checkpoint(&source).unwrap();
+        let snapshot = volumes[0].snapshot.clone();
+        let copy = StorageDiskCopy::at_checkpoint(&source, &mut volumes).unwrap();
+        let name = recorded_mounts(&copy.dir).unwrap()[0].volume.name.clone();
+        drop(copy);
+        let left: Vec<_> = volumes.iter().map(|volume| volume.name.as_str()).collect();
+        assert_eq!(left, ["org.data"], "the checkpoint does not need org.root");
+        assert_eq!(
+            asked_of(daemon, root.path()),
+            [
+                "snapshot org.root".to_string(),
+                "snapshot org.data".to_string(),
+                format!("clone org.root@{snapshot}"),
+                format!("attach {name}"),
+                "snapshot-delete org.root".to_string(),
+                format!("detach {name}"),
+                format!("delete {name}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_the_storage_disk_under_a_name_of_its_callers() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let named = |name: &str| StorageVolume::new(name, Some(root.path()), None).unwrap();
+        let data = Mount {
+            volume: named("org.data"),
+            target: "/data".to_string(),
+            read_only: false,
+        };
+        let mounts = [as_storage_disk(named("org.root"), 20).unwrap(), data];
+        record_mounts(&source, &mounts).unwrap();
+
+        let mut volumes = snapshot_for_checkpoint(&source).unwrap();
+        let snapshot = volumes[0].snapshot.clone();
+        assert!(keep_storage_disk(&source, &mut volumes, "bad/name").is_err());
+        assert!(keep_storage_disk(&source, &mut volumes, "kept").unwrap());
+        let left: Vec<_> = volumes
+            .iter()
+            .map(|volume| (volume.name.as_str(), volume.snapshot.as_str()))
+            .collect();
+        assert_eq!(left, [("org.kept", ""), ("org.data", snapshot.as_str())]);
+        // A machine whose disk is a file has none to keep.
+        assert!(!keep_storage_disk(&source, &mut volumes[1..], "kept").unwrap());
+        assert_eq!(
+            asked_of(daemon, root.path()),
+            [
+                "snapshot org.root".to_string(),
+                "snapshot org.data".to_string(),
+                format!("clone org.root@{snapshot}"),
+                "snapshot-delete org.root".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pack_never_reads_behind_writes_that_have_not_reached_the_store() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = answering_daemon(root.path());
+        let source = root.path().join("vms/source");
+        let volume = StorageVolume::new("org.root", Some(root.path()), None).unwrap();
+        record_mounts(&source, &[as_storage_disk(volume, 20).unwrap()]).unwrap();
+        let served = root.path().join("org.root");
+        std::fs::create_dir_all(&served).unwrap();
+        std::fs::write(served.join("dev"), "/dev/source").unwrap();
+        // Attached, and not this machine's to let go.
+        assert!(StorageDiskCopy::of(&source).is_err());
+        // This machine exited without a stop: let go first, then copied.
+        hold(&source, "org.root").unwrap();
+        drop(StorageDiskCopy::of(&source).unwrap().unwrap());
+        let asked = asked_of(daemon, root.path());
+        assert_eq!(asked[..2], ["detach org.root", "clone org.root"]);
+    }
+
+    #[test]
+    fn a_storage_disk_on_a_volume_grows_at_the_next_start() {
+        let root = tempfile::tempdir().unwrap();
+        let machine = root.path().join("vms/m");
+        assert!(!grow_storage_disk(&machine, 50).unwrap());
+        let named = |name: &str| StorageVolume::new(name, Some(root.path()), Some(5)).unwrap();
+        let data = Mount {
+            volume: named("org.data"),
+            target: "/data".to_string(),
+            read_only: false,
+        };
+        record_mounts(
+            &machine,
+            &[data, as_storage_disk(named("org.root"), 20).unwrap()],
+        )
+        .unwrap();
+        assert!(grow_storage_disk(&machine, 50).unwrap());
+        let sizes: Vec<_> = recorded_mounts(&machine)
+            .unwrap()
+            .iter()
+            .map(|mount| mount.volume.size_gib)
+            .collect();
+        assert_eq!(sizes, [Some(5), Some(50)]);
+    }
+
+    #[test]
+    fn a_pack_names_no_copy_of_the_storage_disk_it_carries() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("vms/source");
+        let volume = StorageVolume::new("org.root", Some(root.path()), None).unwrap();
+        record_mounts(&source, &[as_storage_disk(volume, 20).unwrap()]).unwrap();
+        // No daemon is there to clone with, and none is needed.
+        assert!(copy_for_pack(&source).unwrap().is_empty());
     }
 
     #[test]
@@ -2595,10 +4015,7 @@ mod tests {
             requests
         });
         let names: Vec<_> = (0..34).map(|i| format!("vm{i}")).collect();
-        let targets: Vec<_> = names
-            .iter()
-            .map(|name| (root.path().join("vms").join(name), name.as_str()))
-            .collect();
+        let targets: Vec<_> = names.iter().map(|name| target(root.path(), name)).collect();
         let error = clone_for_branches(&source, &targets).unwrap_err();
         assert!(error.to_string().contains("already exists"));
         let mut end =
@@ -2614,7 +4031,7 @@ mod tests {
         for (i, request) in requests[2..].iter().enumerate() {
             assert_eq!(request, &format!("delete org.db.vm{i}"));
         }
-        assert!(targets.iter().all(|(dir, _)| !records_dir(dir).exists()));
+        assert!(targets.iter().all(|t| !records_dir(&t.vm_dir).exists()));
     }
 
     #[test]
@@ -2684,5 +4101,27 @@ mod tests {
         for bad in ["", "../x", "a/b", ".hidden", "a b"] {
             assert!(StorageVolume::new(bad, None, None).is_err(), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_machine_with_volumes_waits_for_a_turn_to_be_released() {
+        let root = tempfile::tempdir().unwrap();
+        let vm_dir = root.path().join("vms").join("machine");
+        assert!(releasing(&vm_dir).await.is_none());
+        let owned = owned_file(&vm_dir);
+        assert!(owned.starts_with(root.path()));
+        std::fs::create_dir_all(owned.parent().unwrap()).unwrap();
+        std::fs::write(&owned, "ns.vol\n").unwrap();
+        assert!(releasing(&vm_dir).await.is_some());
+    }
+
+    #[test]
+    fn only_a_delete_refused_for_an_attached_device_is_tried_again_later() {
+        assert!(still_attached(&std::io::Error::other(
+            "error t1.vol.f3 is attached"
+        )));
+        assert!(!still_attached(&std::io::Error::other(
+            "error t1.vol.f3 has snapshots"
+        )));
     }
 }

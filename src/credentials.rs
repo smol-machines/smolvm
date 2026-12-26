@@ -9,6 +9,7 @@
 
 use crate::config::VmRecord;
 use crate::data::storage::HostMount;
+use crate::db::launch_admission::RecordIdentity;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use smolvm_credentials::{
@@ -57,6 +58,13 @@ fn binding_subtrees(policy: &CredentialPolicy) -> Vec<String> {
 
 /// Largest CA file the host reads: a name, a host list, a key or a certificate bundle.
 const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Most bytes the host reads of the CAs added to one directory, all their files together. Whoever loads them (root
+/// under `serve`) holds every one in memory, and the directory belongs to the machine's own user under per-VM uid
+/// isolation, who could otherwise plant any number of them there, each file as long as [`MAX_CA_FILE_BYTES`] allows.
+/// The guest's bundle of their certificates, its recorded trust and the checkpoint document carrying them are each
+/// read back within as much.
+const MAX_EXTRA_CAS_BYTES: u64 = MAX_CA_FILE_BYTES;
 
 /// A CA directory's files as the host reaches them. The machine's data directory holding them belongs to the
 /// machine's own user under per-VM uid isolation, while the host (root under `serve`) still reads and writes them,
@@ -115,6 +123,33 @@ impl smolvm_credentials::ca::CaFiles for HostCaFiles {
 
     fn is_file(&self, path: &[&str]) -> bool {
         crate::nofollow::is_file(&self.base, &self.components(path))
+    }
+}
+
+/// The files of one added CA, read out of what is `left` of [`MAX_EXTRA_CAS_BYTES`] for all those of its directory: a
+/// file longer than that is an error, as one longer than [`MAX_CA_FILE_BYTES`] is.
+struct ExtraCaFiles<'a> {
+    files: HostCaFiles,
+    left: &'a std::cell::Cell<u64>,
+}
+
+impl smolvm_credentials::ca::CaFiles for ExtraCaFiles<'_> {
+    fn read(&self, path: &[&str]) -> std::io::Result<Vec<u8>> {
+        let bytes = crate::nofollow::read(
+            &self.files.base,
+            &self.files.components(path),
+            self.left.get().min(MAX_CA_FILE_BYTES),
+        )?;
+        self.left.set(self.left.get() - bytes.len() as u64);
+        Ok(bytes)
+    }
+
+    fn write(&self, path: &[&str], bytes: &[u8], mode: u32) -> std::io::Result<()> {
+        smolvm_credentials::ca::CaFiles::write(&self.files, path, bytes, mode)
+    }
+
+    fn is_file(&self, path: &[&str]) -> bool {
+        smolvm_credentials::ca::CaFiles::is_file(&self.files, path)
     }
 }
 
@@ -185,26 +220,52 @@ fn extra_dirs(files: &HostCaFiles) -> Vec<(u32, String)> {
     dirs
 }
 
-/// The CAs added to `ca_dir` for hosts its machine CA does not permit, oldest first.
+/// The CAs added to `ca_dir` for hosts its machine CA does not permit, oldest first: as many as
+/// [`MAX_EXTRA_CAS_BYTES`] holds.
 pub fn load_extra_cas(ca_dir: &Path, owner: &str) -> Vec<MachineCa> {
-    let files = HostCaFiles::at(ca_dir);
-    extra_dirs(&files)
+    read_extra_cas(&HostCaFiles::at(ca_dir), owner).0
+}
+
+/// [`load_extra_cas`] of `files`, with what the CAs left of [`MAX_EXTRA_CAS_BYTES`]. A CA that does not fit in what
+/// those before it left is skipped, as an unreadable one is.
+fn read_extra_cas(files: &HostCaFiles, owner: &str) -> (Vec<MachineCa>, u64) {
+    let left = std::cell::Cell::new(MAX_EXTRA_CAS_BYTES);
+    let cas = extra_dirs(files)
         .into_iter()
         .filter_map(|(_, dir)| {
-            MachineCa::load_from(&files.below(&[EXTRA_CA_DIR, &dir]), owner).ok()
+            let files = ExtraCaFiles {
+                files: files.below(&[EXTRA_CA_DIR, &dir]),
+                left: &left,
+            };
+            MachineCa::load_from(&files, owner).ok()
         })
-        .collect()
+        .collect();
+    (cas, left.get())
 }
 
 /// Save `ca` as the newest CA added to `files`, at the first index past every one taken (one whose CA is unreadable
 /// keeps its index too, so no CA is ever overwritten). Called under [`lock_ca_dir`], which keeps two adds from taking
-/// one index.
-fn save_extra_ca(files: &HostCaFiles, ca: &MachineCa) -> Result<()> {
+/// one index. Refused when `ca` does not fit in what the CAs [`read_extra_cas`] loaded `left` of
+/// [`MAX_EXTRA_CAS_BYTES`]: it would never be loaded again, and another be added for its hosts at every change.
+fn save_extra_ca(files: &HostCaFiles, ca: &MachineCa, left: &mut u64) -> Result<()> {
+    // its export holds all that its files do
+    let size = ca.export().len() as u64;
+    if size > *left {
+        return Err(Error::config(
+            "credentials",
+            format!(
+                "the CAs added for this machine's credential hosts would take more than the \
+                 {MAX_EXTRA_CAS_BYTES} bytes read of them: too many hosts were bound to it"
+            ),
+        ));
+    }
     let index = extra_dirs(files)
         .last()
         .map_or(0, |(index, _)| index.saturating_add(1));
     ca.save_to(&files.below(&[EXTRA_CA_DIR, &index.to_string()]))
-        .map_err(ca_err)
+        .map_err(ca_err)?;
+    *left -= size;
+    Ok(())
 }
 
 /// PEM certificates, one after another, as the guest's CA bundle holds them.
@@ -290,7 +351,7 @@ fn add_cas_for(
     MachineCa::record_permitted_if_missing_in(&files, &binding_subtrees(generated_for))
         .map_err(ca_err)?;
     let primary = MachineCa::load_from(&files, owner).map_err(ca_err)?;
-    let mut extras = load_extra_cas(ca_dir, owner);
+    let (mut extras, mut left) = read_extra_cas(&files, owner);
     let uncovered: Vec<String> = binding_subtrees(policy)
         .into_iter()
         .filter(|host| !primary.permits(host) && !extras.iter().any(|ca| ca.permits(host)))
@@ -298,7 +359,7 @@ fn add_cas_for(
     let added = !uncovered.is_empty();
     if added {
         let ca = MachineCa::generate(owner, &uncovered).map_err(ca_err)?;
-        save_extra_ca(&files, &ca)?;
+        save_extra_ca(&files, &ca, &mut left)?;
         extras.push(ca);
     }
     let set = CaSet {
@@ -566,13 +627,13 @@ pub fn import_cas(document: &str, ca_dir: &Path, generated_for: &CredentialPolic
             primary.with_permitted(recorded.unwrap_or_else(|| binding_subtrees(generated_for)));
     }
     primary.save_to(&files).map_err(ca_err)?;
-    let mut held = load_extra_cas(ca_dir, "");
+    let (mut held, mut left) = read_extra_cas(&files, "");
     for ca in extras {
         if !held
             .iter()
             .any(|h| h.certificate_pem() == ca.certificate_pem())
         {
-            save_extra_ca(&files, &ca)?;
+            save_extra_ca(&files, &ca, &mut left)?;
             held.push(ca);
         }
     }
@@ -1116,6 +1177,26 @@ fn provenance_after(
     (supplied, withheld)
 }
 
+/// Drop every binding of `record` for a change that names none of them (`machine update --no-net`), returning the
+/// variables this newly withholds. Turning networking off does not ask for a secret in the guest, so a reference that
+/// fed a binding stays out of the workload's environment, as after a change the operator did not make.
+pub fn clear_bindings(record: &mut VmRecord) -> BTreeSet<String> {
+    let (supplied, withheld) = provenance_after(
+        record,
+        &CredentialPolicy::default(),
+        BindingsChanger::Untrusted,
+    );
+    let before = std::mem::replace(&mut record.credential_withheld_variables, withheld);
+    record.credential_policy = None;
+    record.credential_placeholders.clear();
+    record.credentials_supplied_bindings = supplied;
+    record
+        .credential_withheld_variables
+        .difference(&before)
+        .cloned()
+        .collect()
+}
+
 /// Replace `name`'s credential bindings with the policy `build` makes from its record as it is under `lock`
 /// ([`plan_binding_change`]), saved for its next start and handed at once to the machine when it runs. A machine that
 /// booted without bindings runs no interceptor, so it takes them from its next start. Where each binding's values
@@ -1360,6 +1441,11 @@ pub struct CredentialLaunch {
     /// bytes in the boot config, filled by the manager from the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_roots_pem: Option<String>,
+    /// The record this launch was described from ([`Self::for_record`]), which
+    /// is the machine supplied values must have been handed over for. Host-only
+    /// like [`VmRecord::database_identity`]: never in the boot config.
+    #[serde(skip)]
+    record: Option<RecordIdentity>,
 }
 
 impl CredentialLaunch {
@@ -1381,6 +1467,7 @@ impl CredentialLaunch {
             .sources
             .retain(|binding, _| record.credential_host_sourced(binding));
         launch.withheld_variables = record.credential_withheld_variables.clone();
+        launch.record = record.database_identity.clone();
         Some(launch)
     }
 
@@ -1423,7 +1510,14 @@ impl CredentialLaunch {
             supplied_only: false,
             withheld_variables: BTreeSet::new(),
             upstream_roots_pem: None,
+            record: None,
         })
+    }
+
+    /// The golden whose CA, and whose supplied values, a branch's launch
+    /// shares; `None` for a machine that is not a branch.
+    pub fn golden(&self) -> Option<&str> {
+        (self.ca_owner != self.machine).then_some(self.ca_owner.as_str())
     }
 
     /// Create the lineage's CA on first use. Called by the launcher before the
@@ -1519,40 +1613,69 @@ impl CredentialLaunch {
 /// them supplies them again before the next boot.
 type SuppliedValues = BTreeMap<String, zeroize::Zeroizing<String>>;
 
-static SUPPLIED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, SuppliedValues>>> =
+/// The values held under a machine's name, with the record they were supplied
+/// for. A name outlives its machine: another process (the CLI) can delete the
+/// machine and create or restore another under its name without this one
+/// hearing of it, and that machine, whose bindings may name any host, was
+/// supplied nothing.
+struct Supplied {
+    record: Option<RecordIdentity>,
+    values: SuppliedValues,
+}
+
+impl Supplied {
+    /// The values, when they were supplied for `record`. Without an identity
+    /// on both sides nothing says they were, and they are withheld.
+    fn values_for(&self, record: Option<&RecordIdentity>) -> Option<&SuppliedValues> {
+        (self.record.is_some() && self.record.as_ref() == record).then_some(&self.values)
+    }
+}
+
+static SUPPLIED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Supplied>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Hold `values` (binding name → value) for `machine`'s next boots, replacing
-/// any held before.
-pub fn supply_values(machine: &str, values: SuppliedValues) {
+/// any held before. `record` is the machine's record as the caller read it:
+/// the values are for that machine, never for a later one of its name.
+pub fn supply_values(machine: &str, record: &VmRecord, values: SuppliedValues) {
     let mut held = SUPPLIED.lock().unwrap_or_else(|e| e.into_inner());
     if values.is_empty() {
         held.remove(machine);
     } else {
-        held.insert(machine.to_string(), values);
+        let record = record.database_identity.clone();
+        held.insert(machine.to_string(), Supplied { record, values });
     }
 }
 
 /// Keep the values held for `machine` whose binding is in `keep`, then hold
-/// `values` over them; returns what is now held.
+/// `values` over them; returns what is now held. Values held for an earlier
+/// machine of the name, not for `record`, are dropped rather than kept.
 pub fn retain_and_supply_values(
     machine: &str,
+    record: &VmRecord,
     keep: &[&str],
     values: SuppliedValues,
 ) -> SuppliedValues {
     let mut held = SUPPLIED.lock().unwrap_or_else(|e| e.into_inner());
-    let mut merged = held.remove(machine).unwrap_or_default();
+    let record = record.database_identity.clone();
+    let mut merged = held
+        .remove(machine)
+        .filter(|held| held.values_for(record.as_ref()).is_some())
+        .map(|held| held.values)
+        .unwrap_or_default();
     merged.retain(|binding, _| keep.contains(&binding.as_str()));
     merged.extend(values);
     if !merged.is_empty() {
-        held.insert(machine.to_string(), merged.clone());
+        let values = merged.clone();
+        held.insert(machine.to_string(), Supplied { record, values });
     }
     merged
 }
 
 /// Drop whatever was supplied for `machine`.
 pub fn forget_values(machine: &str) {
-    supply_values(machine, BTreeMap::new());
+    let mut held = SUPPLIED.lock().unwrap_or_else(|e| e.into_inner());
+    held.remove(machine);
 }
 
 /// Name of the variable carrying a supplied value into the boot process.
@@ -1567,12 +1690,27 @@ impl CredentialLaunch {
     /// boot process, so it never lands in the boot config on disk. A binding
     /// with no host source and no value is pointed at a variable that is
     /// removed, so it resolves to nothing rather than to a host variable.
-    pub fn child_env(&mut self) -> Vec<(String, Option<zeroize::Zeroizing<String>>)> {
+    ///
+    /// Only values supplied for the record this launch was described from
+    /// count: those held under its name for a machine since deleted are not
+    /// this machine's. The same goes for a branch's golden, so `golden` is
+    /// that machine's record ([`Self::golden`]) as it is now.
+    pub fn child_env(
+        &mut self,
+        golden: Option<&VmRecord>,
+    ) -> Vec<(String, Option<zeroize::Zeroizing<String>>)> {
         let held = SUPPLIED.lock().unwrap_or_else(|e| e.into_inner());
         // A branch uses its golden's values unless some were supplied for the
         // branch itself: it restores guest state that already relies on them,
         // and its own name is new to whoever supplied the golden's.
-        let supplied = held.get(&self.machine).or_else(|| held.get(&self.ca_owner));
+        let supplied = held
+            .get(&self.machine)
+            .and_then(|held| held.values_for(self.record.as_ref()))
+            .or_else(|| {
+                let golden = self.golden().and(golden)?;
+                held.get(&self.ca_owner)?
+                    .values_for(golden.database_identity.as_ref())
+            });
         let mut env = Vec::new();
         for (index, binding) in self.policy.credentials.iter().enumerate() {
             let value = supplied
@@ -2208,6 +2346,53 @@ mod tests {
         assert!(extras.iter().any(|ca| ca.permits("api.github.com")));
     }
 
+    /// The CAs added to a directory are read within one allowance for them all, oldest first: those its owner planted
+    /// with files as long as one file may be (holes, which cost no disk) are not loaded, however many there are, and a
+    /// CA that would not be read back is not added.
+    #[test]
+    fn added_cas_are_read_within_one_allowance() {
+        let dir = ca_dir_for(&[("notion", "api.notion.com")]);
+        let first = policy(&[("notion", "api.notion.com")]);
+        let grown = policy(&[("notion", "api.notion.com"), ("gh", "api.github.com")]);
+        assert!(ensure_cas_for(dir.path(), "m", &grown, &first).unwrap());
+        let extra = dir.path().join(EXTRA_CA_DIR);
+        let read = |index: u32| -> u64 {
+            ["ca.name", "ca.pem", "ca.key", "ca.hosts"]
+                .iter()
+                .map(|file| extra.join(index.to_string()).join(file))
+                .map(|path| std::fs::metadata(path).unwrap().len())
+                .sum()
+        };
+        let plant = |index: u32| {
+            MachineCa::generate("m", &["api.planted.org".to_string()])
+                .unwrap()
+                .save(&extra.join(index.to_string()))
+                .unwrap();
+        };
+        let stretch_name = |index: u32, len: u64| {
+            let name = extra.join(index.to_string()).join("ca.name");
+            std::fs::File::create(name).unwrap().set_len(len).unwrap();
+        };
+        for index in 1..=8 {
+            plant(index);
+            stretch_name(index, MAX_CA_FILE_BYTES - 1);
+        }
+        let loaded = load_extra_cas(dir.path(), "m");
+        assert_eq!(loaded.len(), 1, "only the CA that fits");
+        assert!(loaded[0].permits("api.github.com"));
+
+        // one that fits leaves too little for another
+        plant(9);
+        stretch_name(9, MAX_EXTRA_CAS_BYTES - read(0) - read(9) - 64);
+        assert_eq!(load_extra_cas(dir.path(), "m").len(), 2);
+        let more = policy(&[("notion", "api.notion.com"), ("openai", "api.openai.com")]);
+        let refused = ensure_cas_for(dir.path(), "m", &more, &first)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("too many hosts"), "{refused}");
+        assert!(!extra.join("10").exists(), "nothing was added");
+    }
+
     /// Changes racing on one CA directory (a golden and its branches share it; the CLI, an API server and embedders
     /// each change bindings) lose no CA: every host ends up permitted by a CA of its own, and a host bound by several at
     /// once gets one CA, not several.
@@ -2736,7 +2921,8 @@ mod tests {
         assert_eq!(resolver.resolve(&request).unwrap().as_str(), "second");
     }
 
-    fn launch(machine: &str, supplied_only: bool) -> CredentialLaunch {
+    /// The launch of `record`, a machine with bindings `a` and `b`.
+    fn launch(record: &VmRecord, supplied_only: bool) -> CredentialLaunch {
         let policy = CredentialPolicy {
             credentials: vec![
                 parse_credential_flag("a=A_KEY@api.a.com").unwrap(),
@@ -2744,7 +2930,7 @@ mod tests {
             ],
         };
         let mut launch = CredentialLaunch::from_parts(
-            machine,
+            &record.name,
             &policy,
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -2752,22 +2938,33 @@ mod tests {
         )
         .unwrap();
         launch.supplied_only = supplied_only;
+        launch.record = record.database_identity.clone();
         launch
+    }
+
+    /// A machine's record as a database holds it: values are supplied for, and
+    /// a launch described from, a record that was read.
+    fn stored(name: &str) -> (tempfile::TempDir, crate::db::SmolvmDb, VmRecord) {
+        let (dir, db) = bindings_db(name, |_| {});
+        let record = db.get_vm(name).unwrap().unwrap();
+        (dir, db, record)
+    }
+
+    fn value(binding: &str, value: &str) -> SuppliedValues {
+        [(
+            binding.to_string(),
+            zeroize::Zeroizing::new(value.to_string()),
+        )]
+        .into()
     }
 
     #[test]
     fn supplied_values_reach_only_the_boot_process() {
         let machine = "cred-test-supplied";
-        supply_values(
-            machine,
-            [(
-                "a".to_string(),
-                zeroize::Zeroizing::new("value-a".to_string()),
-            )]
-            .into(),
-        );
-        let mut l = launch(machine, false);
-        let env = l.child_env();
+        let (_dir, _db, record) = stored(machine);
+        supply_values(machine, &record, value("a", "value-a"));
+        let mut l = launch(&record, false);
+        let env = l.child_env(None);
         // The supplied binding moves to a private variable carrying its value.
         assert_eq!(env.len(), 1);
         assert_eq!(env[0].0, "SMOLVM_CREDENTIAL_0");
@@ -2781,21 +2978,48 @@ mod tests {
         // The launch, as written to the boot config, names but never holds it.
         assert!(!serde_json::to_string(&l).unwrap().contains("value-a"));
         forget_values(machine);
-        assert!(launch(machine, false).child_env().is_empty());
+        assert!(launch(&record, false).child_env(None).is_empty());
+    }
+
+    /// This process holds values by machine name and hears of a delete only
+    /// when it made it. A machine the CLI deleted, and another created or
+    /// restored under its name (with bindings of its artifact's choosing), must
+    /// leave the successor with nothing: the values were never supplied for it.
+    #[test]
+    fn supplied_values_never_reach_a_later_machine_of_the_name() {
+        let machine = "cred-test-successor";
+        let (_dir, db, record) = stored(machine);
+        supply_values(machine, &record, value("a", "value-a"));
+
+        db.remove_vm(machine).unwrap();
+        db.insert_vm(machine, &record).unwrap();
+        let successor = db.get_vm(machine).unwrap().unwrap();
+        let env = launch(&successor, true).child_env(None);
+        assert_eq!(env.len(), 2);
+        assert!(env.iter().all(|(_, value)| value.is_none()), "{env:?}");
+        // nor are they kept for it by a binding change that keeps `a`
+        let kept = retain_and_supply_values(machine, &successor, &["a"], value("b", "value-b"));
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["b"]);
+        let env = launch(&successor, true).child_env(None);
+        assert!(env[0].1.is_none(), "{env:?}");
+        assert_eq!(env[1].1.as_deref().map(String::as_str), Some("value-b"));
+        // and a launch that names no record is handed none
+        let mut unidentified = launch(&successor, true);
+        unidentified.record = None;
+        assert!(unidentified
+            .child_env(None)
+            .iter()
+            .all(|(_, value)| value.is_none()));
+        forget_values(machine);
     }
 
     #[test]
     fn a_branch_uses_its_goldens_values_until_given_its_own() {
         let golden = "cred-test-golden";
         let clone = "cred-test-golden-branch";
-        supply_values(
-            golden,
-            [(
-                "a".to_string(),
-                zeroize::Zeroizing::new("golden-a".to_string()),
-            )]
-            .into(),
-        );
+        let (_dir, db, golden_record) = stored(golden);
+        let (_clone_dir, _clone_db, clone_record) = stored(clone);
+        supply_values(golden, &golden_record, value("a", "golden-a"));
         let policy = CredentialPolicy {
             credentials: vec![parse_credential_flag("a=A_KEY@api.a.com").unwrap()],
         };
@@ -2808,17 +3032,19 @@ mod tests {
         )
         .unwrap();
         l.supplied_only = true;
-        let env = l.child_env();
+        l.record = clone_record.database_identity.clone();
+        let env = l.child_env(Some(&golden_record));
         assert_eq!(env[0].1.as_deref().map(String::as_str), Some("golden-a"));
-        supply_values(
-            clone,
-            [(
-                "a".to_string(),
-                zeroize::Zeroizing::new("branch-a".to_string()),
-            )]
-            .into(),
-        );
-        let env = l.child_env();
+        // not those of an earlier machine of the golden's name
+        db.remove_vm(golden).unwrap();
+        db.insert_vm(golden, &golden_record).unwrap();
+        let successor = db.get_vm(golden).unwrap().unwrap();
+        let env = l.child_env(Some(&successor));
+        assert!(env[0].1.is_none(), "{env:?}");
+        let env = l.child_env(None);
+        assert!(env[0].1.is_none(), "{env:?}");
+        supply_values(clone, &clone_record, value("a", "branch-a"));
+        let env = l.child_env(Some(&golden_record));
         assert_eq!(env[0].1.as_deref().map(String::as_str), Some("branch-a"));
         forget_values(golden);
         forget_values(clone);
@@ -2827,9 +3053,10 @@ mod tests {
     #[test]
     fn api_bindings_never_fall_back_to_host_variables() {
         let machine = "cred-test-api";
+        let (_dir, _db, record) = stored(machine);
         forget_values(machine);
-        let mut l = launch(machine, true);
-        let env = l.child_env();
+        let mut l = launch(&record, true);
+        let env = l.child_env(None);
         // Nothing supplied: both bindings point at variables that are removed.
         assert_eq!(env.len(), 2);
         assert!(env
@@ -3294,7 +3521,7 @@ mod tests {
         .unwrap();
         assert_eq!(host_sources(&name, &api), vec!["gh"]);
         let mut launch = CredentialLaunch::for_record(&name, &api).unwrap();
-        let env = launch.child_env();
+        let env = launch.child_env(None);
         // nothing supplied: both point at a variable the boot process does not get
         assert_eq!(env.len(), 2);
         assert!(env.iter().all(|(_, value)| value.is_none()));

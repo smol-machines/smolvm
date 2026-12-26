@@ -139,6 +139,9 @@ fn last_used(blob: &Path, meta: &fs::Metadata) -> std::time::SystemTime {
 pub struct BlobCache {
     root: PathBuf,
     max_size: u64,
+    /// What the downloads and locks of one registry are named by, set by
+    /// [`for_registry`](Self::for_registry).
+    registry: Option<String>,
 }
 
 impl BlobCache {
@@ -188,7 +191,11 @@ impl BlobCache {
         }
         #[cfg(not(unix))]
         fs::create_dir_all(&root)?;
-        Ok(Self { root, max_size })
+        Ok(Self {
+            root,
+            max_size,
+            registry: None,
+        })
     }
 
     /// Look up a blob by digest. Returns the path if it exists.
@@ -449,15 +456,24 @@ impl BlobCache {
             if age < max_age {
                 continue;
             }
-            let digest = path
+            // `sha256_<hex>[.<registry>][.ranged].partial`
+            let named = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .map(|stem| stem.trim_end_matches(".ranged"))
                 .filter(|stem| stem.starts_with("sha256_"))
-                .map(|stem| stem.replacen('_', ":", 1));
-            let _lock = match digest {
-                Some(digest) => {
-                    let lock = self.download_lock_file(&digest)?;
+                .map(|stem| match stem.split_once('.') {
+                    Some((digest, registry)) => (digest, Some(registry.to_string())),
+                    None => (stem, None),
+                });
+            let _lock = match named {
+                Some((digest, registry)) => {
+                    let owner = Self {
+                        root: self.root.clone(),
+                        max_size: self.max_size,
+                        registry,
+                    };
+                    let lock = owner.download_lock_file(&digest.replacen('_', ":", 1))?;
                     match lock.try_lock() {
                         Ok(()) => Some(lock),
                         Err(fs::TryLockError::WouldBlock) => continue,
@@ -478,16 +494,40 @@ impl BlobCache {
         Ok(freed)
     }
 
+    /// The same cache, with downloads and their locks kept apart from other
+    /// registries'. A registry paces its own downloads, so one that hardly
+    /// sends holds up only pulls from itself, not every pull of a blob whose
+    /// digest it knows. Finished blobs are shared as before.
+    pub fn for_registry(&self, base_url: &str) -> Self {
+        let mut tag = format!("{:x}", Sha256::digest(base_url.as_bytes()));
+        tag.truncate(16);
+        Self {
+            root: self.root.clone(),
+            max_size: self.max_size,
+            registry: Some(tag),
+        }
+    }
+
+    /// Where a download of `digest` is written until it is whole; `kind` is
+    /// its extension, which ends in `partial`.
+    pub(crate) fn partial_path(&self, digest: &str, kind: &str) -> PathBuf {
+        let path = self.blob_path(digest);
+        match &self.registry {
+            Some(registry) => path.with_extension(format!("{registry}.{kind}")),
+            None => path.with_extension(kind),
+        }
+    }
+
     /// Return the cache path for a blob with this digest.
     ///
-    /// Used by the pull flow to write directly to `path.with_extension("partial")`,
-    /// then call [`adopt`] to finalize.
+    /// The pull flow writes to [`partial_path`](Self::partial_path), then
+    /// calls [`adopt`](Self::adopt) to finalize.
     pub fn blob_path_for(&self, digest: &str) -> PathBuf {
         self.blob_path(digest)
     }
 
     /// Open (creating if needed) the file a pull locks while it fetches this
-    /// blob. Every fetch of a blob streams into the same `<digest>.partial`, so
+    /// blob. Every fetch of a blob from one registry streams into one partial, so
     /// two at once write into one file and the second fails with ENOENT when
     /// the first renames it into place. Holding an exclusive lock on this file
     /// across the cache check and the fetch makes the later pull wait and then
@@ -500,17 +540,20 @@ impl BlobCache {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join(format!("{}.lock", digest.replace(':', "_"))))
+            .open(dir.join(match &self.registry {
+                Some(registry) => format!("{}.{registry}.lock", digest.replace(':', "_")),
+                None => format!("{}.lock", digest.replace(':', "_")),
+            }))
     }
 
     /// Adopt an externally-written partial file into the cache.
     ///
-    /// Expects the file at `blob_path_for(digest).with_extension("partial")` to
+    /// Expects the file at [`partial_path`](Self::partial_path) to
     /// be fully written and digest-verified by the caller. Handles eviction if
     /// needed, then atomically renames the partial file into place.
     pub fn adopt(&self, digest: &str, size: u64) -> std::io::Result<PathBuf> {
         let path = self.blob_path(digest);
-        let partial = path.with_extension("partial");
+        let partial = self.partial_path(digest, "partial");
 
         if path.exists() {
             // Already cached (race condition protection).
@@ -840,6 +883,42 @@ mod tests {
         );
         assert!(finished.exists(), "finished blobs are never swept");
         drop(held);
+    }
+
+    /// Two registries' downloads of one blob neither share a file nor wait for
+    /// each other, a sweep finds each one's lock, and the blob is one blob.
+    #[test]
+    fn registries_download_the_same_blob_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BlobCache::open(tmp.path().to_path_buf(), u64::MAX).unwrap();
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let digest = "sha256:5555555555555555555555555555555555555555555555555555555555555555";
+        let slow = cache.for_registry("https://slow.example");
+        let honest = cache.for_registry("https://honest.example");
+        let held = slow.download_lock_file(digest).unwrap();
+        held.lock().unwrap();
+        honest
+            .download_lock_file(digest)
+            .unwrap()
+            .try_lock()
+            .unwrap();
+
+        for (cache, kind) in [
+            (&slow, "partial"),
+            (&honest, crate::pull::RANGED_PARTIAL_EXTENSION),
+        ] {
+            let partial = cache.partial_path(digest, kind);
+            fs::write(&partial, [0u8; 8]).unwrap();
+            let file = fs::File::options().write(true).open(&partial).unwrap();
+            file.set_modified(std::time::SystemTime::now() - 2 * day)
+                .unwrap();
+        }
+        assert_eq!(cache.sweep_abandoned_partials(day).unwrap(), 8);
+        assert!(slow.partial_path(digest, "partial").exists(), "in use");
+
+        fs::write(honest.partial_path(digest, "partial"), b"blob").unwrap();
+        honest.adopt(digest, 4).unwrap();
+        assert!(slow.get(digest).is_some(), "one blob, whoever served it");
     }
 
     /// A ranged download's `<digest>.ranged.partial` is guarded by the same

@@ -71,7 +71,7 @@ use smoltcp::socket::udp::{PacketBuffer, PacketMetadata, Socket as UdpSocket, Ud
 use smoltcp::time::Instant;
 use smoltcp::wire::{
     EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr,
-    IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket,
+    IpProtocol, IpVersion, Ipv4Packet, Ipv6ExtHeader, Ipv6Packet, TcpPacket, UdpPacket,
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -300,7 +300,8 @@ fn run_network_stack(
         config.gateway_ipv4
     );
     let clock = StdInstant::now();
-    let mut device = VirtioNetworkDevice::new(queues.clone(), config.mtu);
+    let mut device =
+        VirtioNetworkDevice::new(queues.clone(), config.mtu).with_egress(egress.clone());
     let mut interface = create_interface(&mut device, &config, sequence_seed);
     let mut sockets = SocketSet::new(vec![]);
     let dns_routing = DnsRouting {
@@ -411,7 +412,9 @@ fn run_network_stack(
 
         while let Some(frame) = device.stage_next_frame() {
             // The container switch takes packets for other machines on this
-            // machine's networks, and answers the guest's ARP for them.
+            // machine's networks, and answers the guest's ARP for them. It
+            // takes every frame of a machine taken off its last network,
+            // which has no way out.
             #[cfg(unix)]
             if let Some(handle) = switch.as_ref() {
                 match switch_action(frame, handle, config.gateway_mac) {
@@ -427,6 +430,10 @@ fn run_network_stack(
                         if queues.host_to_guest.push(reply).is_ok() {
                             queues.host_wake.wake();
                         }
+                        device.drop_staged_frame();
+                        continue;
+                    }
+                    Some(SwitchAction::Drop) => {
                         device.drop_staged_frame();
                         continue;
                     }
@@ -534,13 +541,14 @@ fn run_network_stack(
                         egress.record_denial("sendto", &destination);
                     }
                     // A `block` entry drops the datagram like a denial, recorded
-                    // only as the watchlist match.
-                    if relay_allowed
-                        && egress.watching()
-                        && !udp_sockets.has_socket(destination)
-                        && egress.observe_destination(destination)
-                    {
+                    // only as the watchlist match. The list is re-read while the
+                    // machine runs, so every datagram is judged against it, not
+                    // only the one that opens the destination's socket; a
+                    // destination blocked since then loses that socket, and
+                    // with it the replies still on their way to the guest.
+                    if relay_allowed && egress.observe_destination(destination) {
                         relay_allowed = false;
+                        udp_sockets.remove_socket(destination, &mut sockets);
                     }
                     // Audit only what is actually relayed, after the watchlist had
                     // its say; an audit that cannot be written fails closed.
@@ -567,7 +575,7 @@ fn run_network_stack(
             published_udp.deliver_inbound(&mut sockets, &channels.from_host);
         }
 
-        relay_accepted_tcp_connection(
+        let published_tcp_backlog = relay_accepted_tcp_connection(
             &mut tcp_receiver,
             &mut relays,
             &mut interface,
@@ -734,6 +742,13 @@ fn run_network_stack(
             .min()
             .map(|deadline| deadline.saturating_duration_since(StdInstant::now()));
         let timeout = timeout.into_iter().chain(dns_tcp_delay).min();
+        // Accepted published connections left for the next pass are taken on
+        // at once; the wake that announced them may already be spent.
+        let timeout = if published_tcp_backlog {
+            Some(Duration::ZERO)
+        } else {
+            timeout
+        };
 
         // Block until either wake notifies the shared poller or the timeout
         // elapses. The wakes are notify-only, so no events are reported; the
@@ -908,10 +923,14 @@ fn drain_icmp_echo(
             {
                 local_replies.push(echo);
             }
-        } else if icmp_relay::should_relay_icmp(echo.destination, egress)
-            && egress
-                .record_decision("icmp", "allow", &echo.destination, "local_policy")
-                .is_ok()
+        } else if !icmp_relay::should_relay_icmp(echo.destination, egress) {
+            egress.record_denial("icmp", &echo.destination);
+        } else if egress.observe_echo(echo.destination) {
+            // A `block` entry drops the echo like a denial, recorded only as
+            // the watchlist match.
+        } else if egress
+            .record_decision("icmp", "allow", &echo.destination, "local_policy")
+            .is_ok()
         {
             match to_relay.try_send(echo) {
                 Ok(()) => woke = true,
@@ -969,15 +988,24 @@ fn deliver_icmp_replies(
     }
 }
 
+/// Accepted published connections taken on per pass of the poll loop, so a
+/// client connecting in a loop cannot keep the rest of the machine's traffic
+/// waiting (the acceptor's `ACCEPT_BATCH`, on the consuming side).
+const PUBLISH_ACCEPTS_PER_PASS: usize = 64;
+
 /// Receive the accepted TCP connection from the tcp_channel, and then relay it to
 /// the TcpRelayTable where the TCP network packets will be relayed to the guest.
+///
+/// Takes at most [`PUBLISH_ACCEPTS_PER_PASS`] connections; true when it stopped
+/// there, so more may be queued and the caller must not block before its next
+/// pass.
 fn relay_accepted_tcp_connection(
     tcp_receiver: &mut Option<Receiver<AcceptedTcpConnection>>,
     relays: &mut TcpRelayTable,
     interface: &mut Interface,
     gateway_ipv4: Ipv4Addr,
     guest_ipv4: Ipv4Addr,
-) {
+) -> bool {
     // Published-port model:
     //
     // host client -> accepted host TcpStream
@@ -988,11 +1016,13 @@ fn relay_accepted_tcp_connection(
     // The guest does not see the original host peer address here. This path is
     // effectively a small userspace TCP proxy/NAT at the gateway boundary.
     let mut disconnected = false;
+    let mut taken = 0;
 
     if let Some(receiver) = tcp_receiver.as_mut() {
-        loop {
+        while taken < PUBLISH_ACCEPTS_PER_PASS {
             match receiver.try_recv() {
                 Ok(connection) => {
+                    taken += 1;
                     let guest_destination =
                         SocketAddr::new(std::net::IpAddr::V4(guest_ipv4), connection.guest_port);
                     tracing::debug!(
@@ -1027,6 +1057,7 @@ fn relay_accepted_tcp_connection(
     if disconnected {
         *tcp_receiver = None;
     }
+    taken == PUBLISH_ACCEPTS_PER_PASS
 }
 
 /// Bound on outstanding forwarded DNS queries (UDP context) awaiting an answer
@@ -1050,8 +1081,7 @@ struct DnsGateway {
 struct PendingDnsUdp {
     endpoint: smoltcp::wire::IpEndpoint,
     local_address: Option<IpAddress>,
-    /// Whether to learn A/AAAA answer records into the egress allow-list.
-    learn: bool,
+    learn: Learn,
 }
 
 impl DnsGateway {
@@ -1111,9 +1141,29 @@ enum DnsDecision {
     /// Answer the guest immediately with these raw DNS message bytes
     /// (blocked -> NXDOMAIN, unparseable -> SERVFAIL).
     Immediate(Vec<u8>),
-    /// Forward the query upstream via the offload thread; `learn` records the
-    /// answer's A/AAAA IPs into the egress allow-list when it returns.
-    Forward { learn: bool },
+    /// Forward the query upstream via the offload thread; `learn` says what the
+    /// answer's A/AAAA IPs are kept for when it returns.
+    Forward { learn: Learn },
+}
+
+/// What the addresses in a DNS answer are kept for.
+#[derive(Clone, Copy)]
+struct Learn {
+    /// The egress allow-list admits them.
+    allow: bool,
+    /// The egress counter leaves out what is sent to them.
+    uncount: bool,
+}
+
+impl Learn {
+    fn keep(self, egress: &EgressPolicy, answer: &[u8]) {
+        if self.allow {
+            egress.learn_dns_answer(answer);
+        }
+        if self.uncount {
+            egress.learn_uncounted(answer);
+        }
+    }
 }
 
 /// Classify a query under the allow-host policy. When the DNS filter is
@@ -1126,13 +1176,36 @@ enum DnsDecision {
 /// strict allow-host policy.
 fn classify_dns_query(query: &[u8], egress: &EgressPolicy, routing: &DnsRouting) -> DnsDecision {
     let gateway_ipv4 = routing.gateway;
+    // Every decision below is about the question name, so it has to be the
+    // name the resolver is asked. One read through a compression pointer
+    // comes from outside the question, where the next hop may read other
+    // bytes; no resolver sends that, and it is refused before anything else.
+    if dns::question_is_compressed(query) {
+        return DnsDecision::Immediate(dns::error_response(query, dns::DNS_RCODE_SERVFAIL));
+    }
     // A watchlist match is recorded; a `block` entry also answers the name as
     // nonexistent, so the guest sees an ordinary failed lookup. Otherwise the
     // policy below decides exactly as it would without a watchlist.
     if egress.watching() {
-        if let Some(name) = dns::question_name(query) {
-            if egress.observe_dns(&name) {
-                return DnsDecision::Immediate(dns::error_response(query, dns::DNS_RCODE_NXDOMAIN));
+        match dns::question_name(query) {
+            Some(name) => {
+                if egress.observe_dns(&name) {
+                    return DnsDecision::Immediate(dns::error_response(
+                        query,
+                        dns::DNS_RCODE_NXDOMAIN,
+                    ));
+                }
+            }
+            // A question the gateway cannot read may be one the resolver can,
+            // so it is never forwarded past a list that blocks names.
+            None => {
+                let resolver = SocketAddr::new(IpAddr::V4(gateway_ipv4), DNS_SOCKET_PORT);
+                if egress.observe_unreadable_dns(resolver) {
+                    return DnsDecision::Immediate(dns::error_response(
+                        query,
+                        dns::DNS_RCODE_SERVFAIL,
+                    ));
+                }
             }
         }
     }
@@ -1171,16 +1244,27 @@ fn classify_dns_query(query: &[u8], egress: &EgressPolicy, routing: &DnsRouting)
         {
             return DnsDecision::Immediate(dns::error_response(query, dns::DNS_RCODE_SERVFAIL));
         }
-        return DnsDecision::Forward { learn: false };
+        return DnsDecision::Forward {
+            learn: Learn {
+                allow: false,
+                uncount: egress.uncounted_query(query),
+            },
+        };
     }
     match dns::question_name(query) {
         // Addresses are learned from the answer, so the question must be a
         // plain query: a message already carrying records could have them
-        // echoed back by a resolver that answers malformed input in kind.
+        // echoed back by a resolver that answers malformed input in kind, and
+        // a zone transfer is answered with the records of other names.
         Some(_) if !dns::is_plain_query(query) => {
             DnsDecision::Immediate(dns::error_response(query, dns::DNS_RCODE_SERVFAIL))
         }
-        Some(name) if egress.hostname_allowed(&name) => DnsDecision::Forward { learn: true },
+        Some(name) if egress.hostname_allowed(&name) => DnsDecision::Forward {
+            learn: Learn {
+                allow: true,
+                uncount: egress.uncounted_query(query),
+            },
+        },
         Some(name) => {
             virtio_net_log!(
                 "virtio-net: blocking DNS query by allow-host policy name={}",
@@ -1278,9 +1362,7 @@ fn deliver_dns_responses(
     while let Ok(response) = from_relay.try_recv() {
         if let Some(pending) = gateway.pending_udp.remove(&response.id) {
             if let Some(answer) = response.answer {
-                if pending.learn {
-                    egress.learn_dns_answer(&answer);
-                }
+                pending.learn.keep(egress, &answer);
                 let socket = sockets.get_mut::<UdpSocket>(dns_socket_handle);
                 let response_meta = UdpMetadata {
                     endpoint: pending.endpoint,
@@ -1302,9 +1384,7 @@ fn deliver_dns_responses(
             if socket.may_send() {
                 let now = StdInstant::now();
                 if let Some(answer) = response.answer {
-                    if pending.learn {
-                        egress.learn_dns_answer(&answer);
-                    }
+                    pending.learn.keep(egress, &answer);
                     frame_dns_tcp_response(conn, &answer);
                     conn.deadline = Some(now + DNS_TCP_IDLE_TIMEOUT);
                 } else {
@@ -1440,7 +1520,7 @@ fn fill_dns_tcp_rx(socket: &mut tcp::Socket<'_>, rx: &mut Vec<u8>, len: usize) {
 #[derive(Clone, Copy)]
 struct DnsTcpPending {
     id: u64,
-    learn: bool,
+    learn: Learn,
 }
 
 /// Service an ordered sequence of length-prefixed DNS queries on each TCP
@@ -1584,6 +1664,8 @@ enum SwitchAction {
     /// A frame to hand straight back to the guest (an ARP reply or an IPv6
     /// neighbor advertisement).
     Reply(Vec<u8>),
+    /// A frame of a machine on no network: it goes nowhere.
+    Drop,
 }
 
 #[cfg(unix)]
@@ -1592,6 +1674,11 @@ fn switch_action(
     switch: &crate::switch::SwitchHandle,
     gateway_mac: [u8; 6],
 ) -> Option<SwitchAction> {
+    // Off its last network the machine reaches no peer, and nothing goes on
+    // to the relays either: their egress policy dates from its creation.
+    if switch.is_detached() {
+        return Some(SwitchAction::Drop);
+    }
     if frame.len() < 14 {
         return None;
     }
@@ -1641,8 +1728,8 @@ fn classify_guest_frame(
         Err(_) => return FrameAction::Passthrough,
     };
 
-    // Fabric member: any IPv4 destination inside the fabric pool but outside
-    // this VM's own /30 is another member's address — forward the whole IP
+    // Fabric member: only the leased addresses identify members. Both ends
+    // must match the addresses used by peer policy. Forward the whole IP
     // packet regardless of transport protocol (this is routing, so ICMP and
     // encapsulations like VXLAN work the same as TCP/UDP).
     if let Some(own_index) = fabric_own_index {
@@ -1650,8 +1737,13 @@ fn classify_guest_frame(
             if let Ok(ipv4) = Ipv4Packet::new_checked(ethernet.payload()) {
                 if let Some(index) = crate::fabric::fabric_index(ipv4.dst_addr()) {
                     if index != own_index && index != 0 {
+                        // The deny check reads the packet by its version
+                        // field, so that must name the header routed on here.
                         let [a, b] = crate::fabric::FABRIC_OCTETS;
-                        if ipv4.src_addr().octets() != [a, b, own_index, 2] {
+                        if ipv4.version() != 4
+                            || ipv4.src_addr().octets() != [a, b, own_index, 2]
+                            || ipv4.dst_addr().octets() != [a, b, index, 2]
+                        {
                             return FrameAction::Drop;
                         }
                         return FrameAction::Fabric { index };
@@ -1663,9 +1755,10 @@ fn classify_guest_frame(
 
     let mut first_fragment = false;
     // Extract (src, dst, transport protocol, transport payload) from either IP
-    // family. Anything that isn't plain IPv4/IPv6 — ARP, and IPv6 packets with
-    // extension headers (which guest TCP/UDP traffic doesn't use) — passes
-    // through to smoltcp untouched; that also covers ICMPv6/NDP.
+    // family, exactly as smoltcp will when it is handed the frame: a transport
+    // header this function does not see is one the egress policy does not see
+    // either. Anything else — ARP, and IPv6 extension headers smoltcp does not
+    // look behind — passes through to smoltcp untouched.
     let (src_ip, dst_ip, protocol, transport): (IpAddr, IpAddr, _, _) = match ethernet.ethertype() {
         EthernetProtocol::Ipv4 => {
             let ipv4 = match Ipv4Packet::new_checked(ethernet.payload()) {
@@ -1699,11 +1792,24 @@ fn classify_guest_frame(
                 Ok(packet) => packet,
                 Err(_) => return FrameAction::Passthrough,
             };
+            let (mut protocol, mut transport) = (ipv6.next_header(), ipv6.payload());
+            // smoltcp skips one leading hop-by-hop options header and delivers
+            // the TCP, UDP or ICMPv6 behind it to the same sockets as a plain
+            // packet, so classify what follows it. One it cannot parse is
+            // discarded there as well.
+            if protocol == IpProtocol::HopByHop {
+                let header = match Ipv6ExtHeader::new_checked(transport) {
+                    Ok(header) => header,
+                    Err(_) => return FrameAction::Drop,
+                };
+                protocol = header.next_header();
+                transport = &transport[8 + 8 * usize::from(header.header_len())..];
+            }
             (
                 IpAddr::V6(ipv6.src_addr()),
                 IpAddr::V6(ipv6.dst_addr()),
-                ipv6.next_header(),
-                ipv6.payload(),
+                protocol,
+                transport,
             )
         }
         EthernetProtocol::Arp => return FrameAction::Neighbor,
@@ -1796,8 +1902,8 @@ mod fragment_tests;
 mod tests {
     use super::*;
 
-    fn initial_tcp_sequence(seed: u64) -> i32 {
-        let config = VirtioPollConfig {
+    fn test_config() -> VirtioPollConfig {
+        VirtioPollConfig {
             gateway_mac: [2, 0, 0, 0, 0, 1],
             guest_mac: [2, 0, 0, 0, 0, 2],
             gateway_ipv4: Ipv4Addr::new(100, 96, 0, 1),
@@ -1812,14 +1918,12 @@ mod tests {
             host_service: None,
             intercept: None,
             mtu: 1500,
-        };
-        let queues = NetworkFrameQueues::shared(32);
-        let mut device = VirtioNetworkDevice::new(queues.clone(), config.mtu);
-        let mut interface = create_interface(&mut device, &config, seed);
-        let mut sockets = SocketSet::new(vec![]);
+        }
+    }
 
-        // Learn the guest's MAC through an ordinary ARP request, so egress can
-        // emit the SYN immediately rather than pausing for neighbor discovery.
+    /// The guest's ARP request for its gateway, which also teaches the
+    /// gateway the guest's MAC.
+    fn guest_arp_frame(config: &VirtioPollConfig) -> Vec<u8> {
         let mut arp = Vec::new();
         arp.extend_from_slice(&config.gateway_mac);
         arp.extend_from_slice(&config.guest_mac);
@@ -1828,7 +1932,19 @@ mod tests {
         arp.extend_from_slice(&config.guest_ipv4.octets());
         arp.extend_from_slice(&[0; 6]);
         arp.extend_from_slice(&config.gateway_ipv4.octets());
-        queues.guest_to_host.push(arp).unwrap();
+        arp
+    }
+
+    fn initial_tcp_sequence(seed: u64) -> i32 {
+        let config = test_config();
+        let queues = NetworkFrameQueues::shared(32);
+        let mut device = VirtioNetworkDevice::new(queues.clone(), config.mtu);
+        let mut interface = create_interface(&mut device, &config, seed);
+        let mut sockets = SocketSet::new(vec![]);
+
+        // Learn the guest's MAC through an ordinary ARP request, so egress can
+        // emit the SYN immediately rather than pausing for neighbor discovery.
+        queues.guest_to_host.push(guest_arp_frame(&config)).unwrap();
         device.stage_next_frame().unwrap();
         interface.poll_ingress_single(Instant::ZERO, &mut device, &mut sockets);
         while queues.host_to_guest.pop().is_some() {}
@@ -1860,6 +1976,58 @@ mod tests {
             return tcp.seq_number().0;
         }
         panic!("interface did not emit its initial SYN");
+    }
+
+    #[test]
+    fn accepted_published_connections_are_taken_a_bounded_number_per_pass() {
+        let gateway = Ipv4Addr::new(100, 96, 0, 1);
+        let guest = Ipv4Addr::new(100, 96, 0, 2);
+        let mut device = smoltcp::phy::Loopback::new(smoltcp::phy::Medium::Ethernet);
+        let mut interface = Interface::new(
+            Config::new(HardwareAddress::Ethernet(EthernetAddress([
+                2, 0, 0, 0, 0, 1,
+            ]))),
+            &mut device,
+            Instant::ZERO,
+        );
+        let mut relays = TcpRelayTable::new(None, EgressPolicy::unrestricted(), vec![], None);
+
+        // One more than a pass takes is already queued, as under a client that
+        // connects faster than the poll loop takes connections on.
+        let queued = PUBLISH_ACCEPTS_PER_PASS + 1;
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(queued);
+        for _ in 0..queued {
+            let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let peer_addr = stream.local_addr().unwrap();
+            let connection = AcceptedTcpConnection {
+                stream,
+                host_port: 8080,
+                guest_port: 80,
+                peer_addr,
+            };
+            assert!(sender.try_send(connection).is_ok());
+        }
+        let mut receiver = Some(receiver);
+
+        // The first pass stops at the bound and reports the rest...
+        assert!(relay_accepted_tcp_connection(
+            &mut receiver,
+            &mut relays,
+            &mut interface,
+            gateway,
+            guest,
+        ));
+        assert_eq!(relays.active_connections(), PUBLISH_ACCEPTS_PER_PASS);
+        // ...which the next pass takes, with nothing left to come back for.
+        assert!(!relay_accepted_tcp_connection(
+            &mut receiver,
+            &mut relays,
+            &mut interface,
+            gateway,
+            guest,
+        ));
+        assert_eq!(relays.active_connections(), queued);
     }
 
     #[test]
@@ -1924,8 +2092,134 @@ mod tests {
         frame
     }
 
+    /// Ethernet(IPv4(UDP)) frame from the guest, with the checksums smoltcp
+    /// verifies on ingress.
+    fn guest_udp_frame(
+        config: &VirtioPollConfig,
+        source_port: u16,
+        destination: std::net::SocketAddrV4,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&config.gateway_mac);
+        frame.extend_from_slice(&config.guest_mac);
+        frame.extend_from_slice(&[0x08, 0x00]);
+        frame.extend_from_slice(&[0x45, 0, 0, 0, 0, 0, 0x40, 0, 0x40, 0x11, 0, 0]);
+        frame.extend_from_slice(&config.guest_ipv4.octets());
+        frame.extend_from_slice(&destination.ip().octets());
+        frame.extend_from_slice(&[0; 8]);
+        frame.extend_from_slice(payload);
+        let mut ip = Ipv4Packet::new_unchecked(&mut frame[14..]);
+        ip.set_total_len((28 + payload.len()) as u16);
+        ip.fill_checksum();
+        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+        udp.set_src_port(source_port);
+        udp.set_dst_port(destination.port());
+        udp.set_len((8 + payload.len()) as u16);
+        udp.fill_checksum(
+            &IpAddress::Ipv4(config.guest_ipv4),
+            &IpAddress::Ipv4(*destination.ip()),
+        );
+        frame
+    }
+
+    /// Whether the gateway has sent the guest a datagram carrying `payload`
+    /// by `deadline`.
+    fn guest_receives(queues: &NetworkFrameQueues, payload: &[u8], deadline: StdInstant) -> bool {
+        loop {
+            while let Some(frame) = queues.host_to_guest.pop() {
+                if frame.len() > 42 && frame[23] == 0x11 && &frame[42..] == payload {
+                    return true;
+                }
+            }
+            if StdInstant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The watchlist is re-read while the machine runs, and a destination it
+    /// comes to block may be one the guest already exchanges datagrams with.
     #[test]
-    fn fabric_member_forwards_other_subnets_but_not_its_own() {
+    fn a_udp_destination_blocked_while_in_use_is_refused_from_the_next_datagram() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let signal_log = dir.path().join(crate::EGRESS_SIGNALS_LOG);
+        let block = |address: &str| {
+            let digest = sha2::Sha256::digest(address.as_bytes());
+            format!("c2 ip-sha256:{digest:x} block\n")
+        };
+        let watchlist = dir.path().join(crate::watchlist::EGRESS_WATCHLIST_FILE);
+        std::fs::write(&watchlist, block("192.0.2.99")).unwrap();
+        let egress = EgressPolicy::unrestricted()
+            .with_host_loopback_allowed()
+            .with_watchlist(watchlist, signal_log.clone());
+
+        let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let SocketAddr::V4(destination) = server.local_addr().unwrap() else {
+            unreachable!("bound to an IPv4 address");
+        };
+        let config = test_config();
+        let queues = NetworkFrameQueues::shared(32);
+        let send = |frame: Vec<u8>| {
+            queues.guest_to_host.push(frame).unwrap();
+            queues.guest_wake.wake();
+        };
+        send(guest_arp_frame(&config));
+        send(guest_udp_frame(&config, 5000, destination, b"before"));
+        let poll_thread = start_network_stack(
+            queues.clone(),
+            config,
+            None,
+            None,
+            egress.clone(),
+            None,
+            #[cfg(unix)]
+            None,
+        )
+        .unwrap();
+
+        // Unlisted, the destination is reached and its answer comes back.
+        let mut received = [0u8; 64];
+        let (len, relay) = server.recv_from(&mut received).unwrap();
+        assert_eq!(&received[..len], b"before");
+        server.send_to(b"answer", relay).unwrap();
+        let soon = || StdInstant::now() + Duration::from_secs(5);
+        assert!(guest_receives(&queues, b"answer", soon()));
+        assert!(!signal_log.exists());
+
+        // Blocked, a datagram from another source port, which the socket the
+        // first one opened would carry, is recorded and dropped.
+        egress.rewrite_watchlist(&block("127.0.0.1"));
+        send(guest_udp_frame(&config, 5001, destination, b"after"));
+        let recorded = format!("egress watch c2 {destination}");
+        let deadline = soon();
+        while !std::fs::read_to_string(&signal_log).is_ok_and(|log| log.contains(&recorded)) {
+            assert!(StdInstant::now() < deadline, "the match was not recorded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        assert!(
+            server.recv_from(&mut received).is_err(),
+            "a datagram reached the blocked destination"
+        );
+        // So is what the destination still sends the guest.
+        server.send_to(b"late answer", relay).unwrap();
+        let shortly = StdInstant::now() + Duration::from_millis(200);
+        assert!(!guest_receives(&queues, b"late answer", shortly));
+
+        queues.begin_shutdown();
+        poll_thread.join().unwrap();
+    }
+
+    #[test]
+    fn network_contract_fabric_routes_only_member_addresses() {
         let gw = IpAddr::V4(Ipv4Addr::new(100, 96, 3, 1));
         let mut frame = tcp_syn_frame([100, 96, 5, 2], 443);
         assert_eq!(
@@ -1937,6 +2231,22 @@ mod tests {
             classify_guest_frame(&frame, &[gw], Some(3)),
             FrameAction::Fabric { index: 5 }
         );
+        // Another member's gateway is not a leased peer address.
+        let mut gateway = tcp_syn_frame([100, 96, 5, 1], 443);
+        gateway[26..30].copy_from_slice(&[100, 96, 3, 2]);
+        assert_eq!(
+            classify_guest_frame(&gateway, &[gw], Some(3)),
+            FrameAction::Drop
+        );
+        // A packet routed by its IPv4 header says so in its version field.
+        for version in [5, 6] {
+            let mut frame = tcp_syn_frame([100, 96, 5, 2], 443);
+            frame[14] = version << 4 | 5;
+            assert_eq!(
+                classify_guest_frame(&frame, &[gw], Some(3)),
+                FrameAction::Drop
+            );
+        }
         // Own subnet stays local (the gateway relay path).
         assert!(matches!(
             classify_guest_frame(&tcp_syn_frame([100, 96, 3, 1], 443), &[gw], Some(3)),
@@ -1952,6 +2262,71 @@ mod tests {
             classify_guest_frame(&tcp_syn_frame([100, 96, 5, 2], 443), &[gw], None),
             FrameAction::TcpSyn { .. }
         ));
+    }
+
+    /// A machine on the container switch; the engine wrote `members` as its
+    /// endpoint file, or wrote none.
+    #[cfg(unix)]
+    fn switch_handle(
+        dir: &std::path::Path,
+        id: &str,
+        members: Option<&str>,
+        queues: &Arc<NetworkFrameQueues>,
+    ) -> crate::switch::SwitchHandle {
+        let endpoint = crate::switch::SwitchEndpoint {
+            dir: dir.to_path_buf(),
+            id: id.into(),
+        };
+        std::fs::create_dir_all(dir.join("ep")).unwrap();
+        if let Some(members) = members {
+            std::fs::write(endpoint.config_path(), members).unwrap();
+        }
+        crate::switch::start_switch(
+            endpoint,
+            queues.clone(),
+            [2, 0, 0, 0, 0, 1],
+            [2, 0, 0, 0, 0, 2],
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_off_its_last_network_has_no_way_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let queues = NetworkFrameQueues::shared(32);
+        let gateway_mac = [2, 0, 0, 0, 0, 1];
+        let peer = tcp_syn_frame([172, 17, 0, 3], 443);
+        let gateway = tcp_syn_frame([172, 17, 0, 1], 443);
+        let outside = tcp_syn_frame([203, 0, 113, 5], 443);
+        // On a network, a peer's address is the switch's, and everything else
+        // goes on to the relays under the machine's egress policy.
+        let on = switch_handle(
+            dir.path(),
+            "on",
+            Some(r#"{"members":[{"network":"n1","ip":"172.17.0.2","prefix":16}]}"#),
+            &queues,
+        );
+        assert!(matches!(
+            switch_action(&peer, &on, gateway_mac),
+            Some(SwitchAction::Forward { .. })
+        ));
+        assert!(switch_action(&gateway, &on, gateway_mac).is_none());
+        assert!(switch_action(&outside, &on, gateway_mac).is_none());
+        // Disconnected from its last network, which the engine writes as an
+        // empty list: nothing goes on, whatever the policy would allow.
+        let off = switch_handle(dir.path(), "off", Some(r#"{"members":[]}"#), &queues);
+        for frame in [&peer, &gateway, &outside, &vec![0xff; 14]] {
+            assert!(matches!(
+                switch_action(frame, &off, gateway_mac),
+                Some(SwitchAction::Drop)
+            ));
+        }
+        // A stopped container's machine booted to copy files has no endpoint
+        // file and keeps its default link, to pull its image if it has to.
+        let files = switch_handle(dir.path(), "files", None, &queues);
+        assert!(switch_action(&outside, &files, gateway_mac).is_none());
+        queues.begin_shutdown();
     }
 
     #[test]
@@ -2154,6 +2529,98 @@ mod tests {
         }
     }
 
+    // The name the policy decides on is the name the resolver is asked: a
+    // query whose question name is a pointer (here into EDNS option data,
+    // which the forwarder edits) is refused, whatever name it leads to.
+    #[test]
+    fn dns_query_with_a_compressed_question_name_is_refused() {
+        use crate::dns_cache::tests::query;
+        let routing = DnsRouting {
+            upstream: Ipv4Addr::new(1, 1, 1, 1),
+            gateway: Ipv4Addr::new(100, 96, 0, 1),
+            #[cfg(unix)]
+            switch: None,
+        };
+        let mut pointed = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0xc0, 33, 0, 1, 0, 1];
+        pointed.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 21]);
+        pointed.extend_from_slice(&[0, 10, 0, 17]);
+        pointed.extend_from_slice(&query(1, "api.example.com", 1, false)[12..29]);
+        assert_eq!(
+            dns::question_name(&pointed).as_deref(),
+            Some("api.example.com")
+        );
+        for egress in [
+            EgressPolicy::new(None, None),
+            EgressPolicy::new(None, Some(&["api.example.com".to_string()])),
+        ] {
+            assert!(matches!(
+                classify_dns_query(&query(1, "api.example.com", 1, true), &egress, &routing),
+                DnsDecision::Forward { .. }
+            ));
+            match classify_dns_query(&pointed, &egress, &routing) {
+                DnsDecision::Immediate(answer) => {
+                    assert_eq!(u16::from(answer[3] & 0x0f), dns::DNS_RCODE_SERVFAIL)
+                }
+                DnsDecision::Forward { .. } => panic!("forwarded"),
+            }
+        }
+    }
+
+    // Only addresses the gateway's resolver gave for a named host are left out of
+    // the egress counter, and being left out opens nothing the policy closes.
+    #[test]
+    fn traffic_to_an_uncounted_host_is_not_metered() {
+        use crate::dns_cache::tests::query;
+        use smoltcp::phy::Device;
+        let routing = DnsRouting {
+            upstream: Ipv4Addr::new(192, 0, 2, 53),
+            gateway: Ipv4Addr::new(100, 96, 0, 1),
+            #[cfg(unix)]
+            switch: None,
+        };
+        let answered = |mut message: Vec<u8>, ip: [u8; 4]| {
+            message[2] |= 0x80;
+            message[7] = 1;
+            message.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            message.extend_from_slice(&ip);
+            message
+        };
+        let egress = EgressPolicy::new(Some(&["198.51.100.0/24".to_string()]), None)
+            .with_uncounted_hosts(&["Store.example".to_string()]);
+        let resolve = |question: Vec<u8>, ip: [u8; 4]| {
+            let DnsDecision::Forward { learn } = classify_dns_query(&question, &egress, &routing)
+            else {
+                panic!("not forwarded");
+            };
+            learn.keep(&egress, &answered(question, ip));
+        };
+        resolve(query(1, "STORE.example", 1, false), [203, 0, 113, 1]);
+        resolve(query(2, "other.example", 1, false), [203, 0, 113, 2]);
+        resolve(query(3, "x.store.example", 1, false), [203, 0, 113, 3]);
+        // A record the guest put in its own question teaches nothing.
+        let mut forged = answered(query(4, "store.example", 1, false), [203, 0, 113, 4]);
+        forged[2] &= 0x7f;
+        let DnsDecision::Forward { learn } = classify_dns_query(&forged, &egress, &routing) else {
+            panic!("not forwarded");
+        };
+        assert!(!learn.uncount);
+
+        let queues = NetworkFrameQueues::shared(8);
+        let mut device = VirtioNetworkDevice::new(queues.clone(), 1500).with_egress(egress.clone());
+        let mut metered = |ip: [u8; 4]| {
+            let before = queues.egress_bytes();
+            queues.guest_to_host.push(tcp_syn_frame(ip, 443)).unwrap();
+            assert!(device.stage_next_frame().is_some());
+            drop(device.receive(smoltcp::time::Instant::ZERO).unwrap());
+            queues.egress_bytes() > before
+        };
+        assert!(!metered([203, 0, 113, 1]));
+        for counted in [2, 3, 4] {
+            assert!(metered([203, 0, 113, counted]), "{counted}");
+        }
+        assert!(!egress.allows(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))));
+    }
+
     #[test]
     fn dns_tcp_to_gateway_is_intercepted_not_relayed() {
         let gw = IpAddr::V4(Ipv4Addr::new(100, 96, 0, 1));
@@ -2183,6 +2650,83 @@ mod tests {
             classify_guest_frame(&tcp_syn_frame([100, 96, 0, 1], 443), &[gw], None),
             FrameAction::TcpSyn { .. }
         ));
+    }
+
+    // The watchlist decides before a query is forwarded, so a question it
+    // cannot match by name must not be one the resolver still answers: a label
+    // that is not UTF-8 is matched by the domains it is under, and a message
+    // whose question cannot be read at all is refused where names are.
+    #[test]
+    fn a_watchlist_block_holds_for_a_question_spelled_so_only_the_resolver_reads_it() {
+        use crate::dns_cache::tests::query;
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(b"watched.example")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let signals = dir.path().join(crate::EGRESS_SIGNALS_LOG);
+        let watching = |name: &str, entry: String| {
+            let list = dir.path().join(name);
+            std::fs::write(&list, entry).unwrap();
+            EgressPolicy::new(None, None).with_watchlist(list, signals.clone())
+        };
+        let routing = DnsRouting {
+            upstream: Ipv4Addr::new(192, 0, 2, 53),
+            gateway: Ipv4Addr::new(100, 96, 0, 1),
+            #[cfg(unix)]
+            switch: None,
+        };
+        let rcode = |decision: DnsDecision| match decision {
+            DnsDecision::Immediate(answer) => Some(answer[3] & 0x0f),
+            DnsDecision::Forward { .. } => None,
+        };
+        let mut not_utf8 = query(1, "datax.watched.example", 1, false);
+        not_utf8[12 + 5] = 0xff;
+        let mut two_questions = query(2, "data.watched.example", 1, false);
+        two_questions[5] = 2;
+        two_questions.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let unrelated = query(3, "other.example", 1, false);
+
+        let blocking = watching("block", format!("w1 dns-sha256:{hex} block\n"));
+        assert_eq!(
+            rcode(classify_dns_query(&not_utf8, &blocking, &routing)),
+            Some(dns::DNS_RCODE_NXDOMAIN as u8)
+        );
+        assert_eq!(
+            rcode(classify_dns_query(&two_questions, &blocking, &routing)),
+            Some(dns::DNS_RCODE_SERVFAIL as u8)
+        );
+        assert_eq!(
+            rcode(classify_dns_query(&unrelated, &blocking, &routing)),
+            None
+        );
+        let log = std::fs::read_to_string(&signals).unwrap();
+        assert!(
+            log.contains("egress watch w1 data\u{fffd}.watched.example"),
+            "{log}"
+        );
+        let unreadable = format!(
+            "egress watch {} 100.96.0.1:53",
+            crate::watchlist::UNREADABLE_QUERY_SIGNAL
+        );
+        assert!(log.contains(&unreadable), "{log}");
+        assert!(!log.contains("other.example"), "{log}");
+
+        // A list that only flags records the same and leaves the policy to decide.
+        std::fs::remove_file(&signals).unwrap();
+        let flagging = watching("flag", format!("w1 dns-sha256:{hex}\n"));
+        for message in [&not_utf8, &two_questions] {
+            assert_eq!(
+                rcode(classify_dns_query(message, &flagging, &routing)),
+                None
+            );
+        }
+        let log = std::fs::read_to_string(&signals).unwrap();
+        assert!(
+            log.contains("egress watch w1 ") && log.contains(&unreadable),
+            "{log}"
+        );
     }
 }
 

@@ -254,11 +254,9 @@ fn run_icmp_relay(
             // Drain everything ready on this socket. WouldBlock ends the drain;
             // errors (an ICMP error surfaced on the connected socket) just mean
             // this flow is quiet — idle expiry reaps it.
-            while let Ok(len) = flow.socket.recv(&mut recv_buf) {
-                // SAFETY: `recv` reports `len` initialized leading bytes.
-                let bytes =
-                    unsafe { &*(&recv_buf[..len] as *const [MaybeUninit<u8>] as *const [u8]) };
-                let Some((seq, data)) = parse_echo_reply(flow.destination, bytes) else {
+            while let Ok(received) = recv_echo_reply(&flow.socket, flow.destination, &mut recv_buf)
+            {
+                let Some((seq, data)) = received else {
                     continue;
                 };
                 flow.last_active = Instant::now();
@@ -295,8 +293,11 @@ fn run_icmp_relay(
 ///
 /// Uses unprivileged ICMP datagram sockets (`SOCK_DGRAM`/`IPPROTO_ICMP[V6]`),
 /// the same mechanism `ping` uses on Linux (gated by `net.ipv4.ping_group_range`)
-/// and macOS. `connect` pins the peer so the kernel filters stray ICMP from
-/// other hosts — each flow is its own NAT pinhole.
+/// and macOS. `connect` only fixes where `send` goes: unlike a UDP socket, a
+/// Linux ping socket is picked for an incoming echo reply by its identifier and
+/// local address alone, so a reply from any host reaches it. The sender is
+/// checked on receive ([`recv_echo_reply`]) — that is what makes each flow its
+/// own NAT pinhole.
 fn create_flow_socket(destination: IpAddr) -> std::io::Result<HostSocket> {
     let (domain, protocol) = match destination {
         IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4),
@@ -307,6 +308,25 @@ fn create_flow_socket(destination: IpAddr) -> std::io::Result<HostSocket> {
     socket.connect(&SockAddr::from(SocketAddr::new(destination, 0)))?;
     socket.set_nonblocking(true)?;
     Ok(socket)
+}
+
+/// Read one datagram off a flow's host socket and decode it as the echo reply
+/// of the host the flow pinged. `Ok(None)` is a datagram to skip: not an echo
+/// reply (see [`parse_echo_reply`]), or not sent by `destination`. The guest is
+/// handed the reply as coming from `destination`, and the egress policy was
+/// asked about that address only, so what any other host sent must not pass.
+fn recv_echo_reply(
+    socket: &HostSocket,
+    destination: IpAddr,
+    recv_buf: &mut [MaybeUninit<u8>],
+) -> std::io::Result<Option<(u16, Vec<u8>)>> {
+    let (len, source) = socket.recv_from(recv_buf)?;
+    if source.as_socket().map(|peer| peer.ip()) != Some(destination) {
+        return Ok(None);
+    }
+    // SAFETY: `recv_from` reports `len` initialized leading bytes.
+    let bytes = unsafe { &*(&recv_buf[..len] as *const [MaybeUninit<u8>] as *const [u8]) };
+    Ok(parse_echo_reply(destination, bytes))
 }
 
 /// Build the raw ICMP echo-request bytes (type byte through payload) sent to a
@@ -644,6 +664,43 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         channels.relay_thread_wake.wake();
+    }
+
+    /// A connected Linux ping socket still receives any host's echo reply that
+    /// carries its identifier. Pinging a second loopback address from the
+    /// flow's own socket draws such a reply (right identifier, wrong sender)
+    /// without a raw socket; the guest must see only the pinged host's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reply_from_a_host_the_flow_did_not_ping_is_dropped() {
+        let pinged = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let other = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let Ok(socket) = create_flow_socket(pinged) else {
+            eprintln!("skipping: unprivileged ICMP datagram sockets not permitted here");
+            return;
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut recv_buf = [MaybeUninit::<u8>::uninit(); MAX_ICMP_BYTES];
+
+        socket
+            .send_to(
+                &echo_request_bytes(other, 1, b"stray"),
+                &SockAddr::from(SocketAddr::new(other, 0)),
+            )
+            .unwrap();
+        let stray = recv_echo_reply(&socket, pinged, &mut recv_buf)
+            .expect("expected the other address's echo reply on the flow socket");
+        assert_eq!(stray, None);
+
+        socket
+            .send(&echo_request_bytes(pinged, 2, b"mine"))
+            .unwrap();
+        let reply = recv_echo_reply(&socket, pinged, &mut recv_buf)
+            .expect("expected an echo reply from loopback");
+        assert_eq!(reply, Some((2, b"mine".to_vec())));
     }
 
     #[test]

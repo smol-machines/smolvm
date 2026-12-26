@@ -17,7 +17,9 @@
 //!
 //! Nothing is mapped for a root workload, or when the share's root already
 //! belongs to the workload user and group, or for anything that is not a
-//! virtio-fs share (a staged copy, a disk volume, the cache disk). Nothing is
+//! virtio-fs share (a staged copy, a disk volume, the cache disk), with one
+//! exception: an account filesystem belongs to root in the guest and is always
+//! mapped, as it holds no owners of its own. Nothing is
 //! mapped for a share whose root belongs to root either: a host that runs
 //! smolvm as root stores each file under the id the workload used, the way a
 //! container bind mount does, and directories prepared for that keep working;
@@ -56,9 +58,18 @@ struct OwnerMapping {
 /// keep meaning what they mean on the host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn owner_mapping(share: (u32, u32), workload: (u32, u32)) -> Option<OwnerMapping> {
+    if share.0 == 0 {
+        return None;
+    }
+    swapped(share, workload)
+}
+
+/// The mapping that shows what belongs to `share` as the workload user's.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn swapped(share: (u32, u32), workload: (u32, u32)) -> Option<OwnerMapping> {
     let (share_uid, share_gid) = share;
     let (uid, gid) = workload;
-    if uid == 0 || uid == u32::MAX || share_uid == 0 || share_uid == u32::MAX {
+    if uid == 0 || uid == u32::MAX || share_uid == u32::MAX {
         return None;
     }
     let uid = (uid != share_uid).then_some((share_uid, uid));
@@ -327,11 +338,15 @@ mod linux {
         let Some((mount, share_root)) = locate(&mounts, share) else {
             return Ok(None);
         };
-        if mount.fstype != "virtiofs" {
-            return Ok(None);
-        }
+        // An account filesystem records no owners: every file is the mount's,
+        // which is root here, and has to look like the workload user's.
+        let map = match mount.fstype.as_str() {
+            "virtiofs" => owner_mapping,
+            "fuse" => swapped,
+            _ => return Ok(None),
+        };
         let owner = std::fs::metadata(share).map_err(|e| format!("stat: {e}"))?;
-        let Some(mapping) = owner_mapping((owner.uid(), owner.gid()), (uid, gid)) else {
+        let Some(mapping) = map((owner.uid(), owner.gid()), (uid, gid)) else {
             return Ok(None);
         };
 

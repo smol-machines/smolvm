@@ -126,13 +126,23 @@ impl PixelFormat {
         }
     }
 
-    /// Can we serve this layout by rewriting our BGRX bytes?
+    /// Can we serve this layout by rewriting our BGRX bytes? These are the
+    /// true-colour pixel sizes RFB defines; colour maps are not served.
     fn is_supported(&self) -> bool {
-        self.bits_per_pixel == 32 && self.true_colour
+        matches!(self.bits_per_pixel, 8 | 16 | 32) && self.true_colour
+    }
+
+    /// How many bytes the client reads for each pixel in this format.
+    fn bytes_per_pixel(&self) -> usize {
+        usize::from(self.bits_per_pixel / 8)
     }
 }
 
-/// Rewrite BGRX pixels into the client's requested 32-bit layout.
+/// Rewrite BGRX pixels into the client's requested 8, 16 or 32-bit layout.
+///
+/// The output is exactly `bytes_per_pixel` bytes a pixel. RFB carries no
+/// pixel size on the wire: the client reads each rectangle at the size it
+/// set and takes any byte beyond that for the next server message.
 ///
 /// Borrows rather than copies when the client wants exactly what we already
 /// hold — the common case, and a whole framebuffer per update otherwise.
@@ -140,21 +150,21 @@ fn encode_pixels<'a>(bgrx: &'a [u8], fmt: &PixelFormat) -> std::borrow::Cow<'a, 
     if *fmt == PixelFormat::bgrx() {
         return std::borrow::Cow::Borrowed(bgrx);
     }
-    let mut out = vec![0u8; bgrx.len()];
+    let size = fmt.bytes_per_pixel();
     let (src_px, _) = bgrx.as_chunks::<4>();
-    let (dst_px, _) = out.as_chunks_mut::<4>();
-    for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+    let mut out = vec![0u8; src_px.len() * size];
+    for (src, dst) in src_px.iter().zip(out.chunks_exact_mut(size)) {
         // Our source is B,G,R,X in memory.
         let (b, g, r) = (src[0] as u32, src[1] as u32, src[2] as u32);
         let px = ((r * fmt.red_max as u32) / 255) << fmt.red_shift
             | ((g * fmt.green_max as u32) / 255) << fmt.green_shift
             | ((b * fmt.blue_max as u32) / 255) << fmt.blue_shift;
-        let bytes = if fmt.big_endian {
-            px.to_be_bytes()
+        // The low `size` bytes of the pixel value, in the client's order.
+        if fmt.big_endian {
+            dst.copy_from_slice(&px.to_be_bytes()[4 - size..]);
         } else {
-            px.to_le_bytes()
-        };
-        dst.copy_from_slice(&bytes);
+            dst.copy_from_slice(&px.to_le_bytes()[..size]);
+        }
     }
     std::borrow::Cow::Owned(out)
 }
@@ -169,6 +179,10 @@ pub fn serve(
 ) -> std::io::Result<std::net::SocketAddr> {
     let listener = TcpListener::bind(addr)?;
     let local = listener.local_addr()?;
+    let origins: Arc<[String]> = std::env::var("SMOLVM_VNC_ORIGIN")
+        .map(|raw| parse_allowed_origins(&raw))
+        .unwrap_or_default()
+        .into();
 
     std::thread::Builder::new()
         .name("smolvm-vnc".into())
@@ -178,11 +192,12 @@ pub fn serve(
                     Ok(s) => {
                         let fb = Arc::clone(&fb);
                         let input = input.clone();
+                        let origins = Arc::clone(&origins);
                         let peer = s.peer_addr().ok();
                         if let Err(e) = std::thread::Builder::new()
                             .name("smolvm-vnc-client".into())
                             .spawn(move || {
-                                if let Err(e) = handle_connection(s, fb, input) {
+                                if let Err(e) = handle_connection(s, fb, input, &origins) {
                                     tracing::debug!(?peer, error = %e, "vnc client ended");
                                 }
                             })
@@ -227,10 +242,11 @@ fn handle_connection(
     s: TcpStream,
     fb: Arc<DisplayFramebuffer>,
     input: Option<super::input::VncInput>,
+    allowed_origins: &[String],
 ) -> std::io::Result<()> {
     s.set_nodelay(true).ok();
     if speaks_http(&s) {
-        serve_http(s, fb, input)
+        serve_http(s, fb, input, allowed_origins)
     } else {
         let writer = s.try_clone()?;
         handle_client(s, writer, fb, input)
@@ -292,35 +308,36 @@ struct HttpRequest {
 
 /// Whether a WebSocket upgrade may proceed. Browsers do not hold WebSocket
 /// handshakes to the same-origin policy, so a page on any site could open the
-/// display: a request that names a page origin must name this port's own, and
-/// one that arrived over loopback must address it as `localhost` or an IP, or
-/// a page whose own name re-resolves to 127.0.0.1 would pass. A request
+/// display: a request that names a page origin must name this port's own and
+/// address it as `localhost` or an IP, or a page whose own name re-resolves to
+/// one of this host's addresses would pass. That holds whichever address the
+/// request arrived from: a display bound beyond loopback is reached from a
+/// LAN address even by a browser on this host. A page reached by a DNS name
+/// is served only when `SMOLVM_VNC_ORIGIN` lists its origin. A request
 /// without an origin is a native client, not a page.
-fn upgrade_allowed(request: &HttpRequest, from_loopback: bool) -> bool {
+fn upgrade_allowed(request: &HttpRequest, allowed_origins: &[String]) -> bool {
     let Some(origin) = request.origin.as_deref() else {
         return true;
     };
+    if allowed_origins
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(origin))
+    {
+        return true;
+    }
     let Some(host) = request.host.as_deref() else {
         return false;
     };
     let authority = origin.split_once("://").map(|(_, authority)| authority);
-    if !authority.is_some_and(|authority| authority.eq_ignore_ascii_case(host)) {
-        return false;
-    }
-    if from_loopback {
-        let name = match host.strip_prefix('[') {
-            Some(rest) => rest.split(']').next().unwrap_or(rest),
-            None => host.rsplit_once(':').map_or(host, |(name, _)| name),
-        };
-        return name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok();
-    }
-    true
+    authority.is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+        && crate::api::is_local_host_name(host)
 }
 
 fn serve_http(
     mut s: TcpStream,
     fb: Arc<DisplayFramebuffer>,
     input: Option<super::input::VncInput>,
+    allowed_origins: &[String],
 ) -> std::io::Result<()> {
     let Some(request) = read_request(&mut s)? else {
         return respond(
@@ -336,8 +353,7 @@ fn serve_http(
         if route != "/websockify" && route != "/video" {
             return respond(&mut s, "404 Not Found", "text/plain", b"not found");
         }
-        let from_loopback = s.peer_addr().is_ok_and(|peer| peer.ip().is_loopback());
-        if !upgrade_allowed(&request, from_loopback) {
+        if !upgrade_allowed(&request, allowed_origins) {
             return respond(
                 &mut s,
                 "403 Forbidden",
@@ -747,15 +763,23 @@ fn apply_client_msg<W: Write>(
             if requested.is_supported() {
                 st.fmt = requested;
             } else {
-                // Keep our format rather than emit pixels the client will
-                // misread; say so, because wrong colours are otherwise a
-                // baffling symptom.
+                // End the session rather than carry on in our own format.
+                // Nothing tells the client its request was refused, so it
+                // reads every later rectangle at the pixel size it set;
+                // pixels of any other size run past the rectangle and are
+                // parsed as server messages — ones the guest wrote, since
+                // the pixels are its own. Warn, because from the client's
+                // side this looks like the session simply dropping.
                 tracing::warn!(
                     bpp = requested.bits_per_pixel,
                     true_colour = requested.true_colour,
                     "vnc client asked for an unsupported pixel format; \
-                     continuing with 32-bit true colour"
+                     closing the session"
                 );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unsupported pixel format",
+                ));
             }
         }
         ClientMsg::SetEncodings(listed) => {
@@ -1177,6 +1201,28 @@ pub fn parse_bind_addr(raw: &str) -> Option<String> {
     Some(format!("{raw}:5900"))
 }
 
+/// Resolve `SMOLVM_VNC_ORIGIN` into the page origins, besides the display's
+/// own, that may open its WebSocket: a comma-separated list such as
+/// `https://desk.example,http://desk.lan:5900`.
+fn parse_allowed_origins(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|origin| origin.trim().trim_end_matches('/'))
+        .filter(|origin| !origin.is_empty())
+        .filter(|origin| {
+            // An origin is scheme://host[:port]. Anything else, `null` and
+            // `*` included, would admit pages the operator did not name.
+            let valid = origin
+                .split_once("://")
+                .is_some_and(|(_, authority)| !authority.is_empty() && !authority.contains('/'));
+            if !valid {
+                tracing::warn!(origin = %origin, "invalid SMOLVM_VNC_ORIGIN entry, skipping");
+            }
+            valid
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,38 +1237,66 @@ mod tests {
             host: host.map(Into::into),
         };
         // A native viewer sends no origin.
-        assert!(upgrade_allowed(
-            &request(None, Some("127.0.0.1:5900")),
-            true
-        ));
+        assert!(upgrade_allowed(&request(None, Some("127.0.0.1:5900")), &[]));
         // The display's own page.
         assert!(upgrade_allowed(
             &request(Some("http://127.0.0.1:5900"), Some("127.0.0.1:5900")),
-            true
+            &[]
         ));
         assert!(upgrade_allowed(
             &request(Some("http://localhost:5900"), Some("localhost:5900")),
-            true
+            &[]
+        ));
+        assert!(upgrade_allowed(
+            &request(Some("http://[::1]:5900"), Some("[::1]:5900")),
+            &[]
         ));
         // Another site's page.
         assert!(!upgrade_allowed(
             &request(Some("https://evil.example"), Some("127.0.0.1:5900")),
-            true
+            &[]
         ));
         assert!(!upgrade_allowed(
             &request(Some("null"), Some("127.0.0.1:5900")),
-            true
+            &[]
         ));
-        // A page whose name was re-pointed at 127.0.0.1.
+        // A page whose name was re-pointed at one of this host's addresses,
+        // loopback or not.
         assert!(!upgrade_allowed(
             &request(Some("http://evil.example:5900"), Some("evil.example:5900")),
-            true
+            &[]
         ));
-        // Reached over the network by name, its own page is fine.
+        // Reached over the network by address, its own page is fine.
+        assert!(upgrade_allowed(
+            &request(Some("http://192.168.1.5:5900"), Some("192.168.1.5:5900")),
+            &[]
+        ));
+        // Reached by name, its own page is indistinguishable from a
+        // re-pointed one unless the operator listed that origin.
+        let listed = parse_allowed_origins("https://desk.example:5900");
+        assert!(!upgrade_allowed(
+            &request(Some("https://desk.example:5900"), Some("desk.example:5900")),
+            &[]
+        ));
         assert!(upgrade_allowed(
             &request(Some("https://desk.example:5900"), Some("desk.example:5900")),
-            false
+            &listed
         ));
+        assert!(!upgrade_allowed(
+            &request(Some("http://evil.example:5900"), Some("evil.example:5900")),
+            &listed
+        ));
+    }
+
+    #[test]
+    fn allowed_origins_are_a_comma_separated_list_of_origins() {
+        assert_eq!(
+            parse_allowed_origins(" https://desk.example/ ,http://desk.lan:5900,"),
+            ["https://desk.example", "http://desk.lan:5900"]
+        );
+        // Not origins: listing them must not admit every page.
+        assert!(parse_allowed_origins("null, *, desk.example, http://, http://a/b").is_empty());
+        assert!(parse_allowed_origins("").is_empty());
     }
 
     #[test]
@@ -1281,14 +1355,94 @@ mod tests {
         assert_eq!(&*out, &[0x33, 0x22, 0x11, 0x00]);
     }
 
+    /// RGB565, what a viewer set to "thousands of colours" asks for.
+    fn rgb565() -> PixelFormat {
+        PixelFormat {
+            bits_per_pixel: 16,
+            depth: 16,
+            red_max: 31,
+            green_max: 63,
+            blue_max: 31,
+            red_shift: 11,
+            green_shift: 5,
+            ..PixelFormat::bgrx()
+        }
+    }
+
     #[test]
-    fn unsupported_format_is_rejected_so_we_keep_our_own() {
+    fn sixteen_bit_client_gets_two_bytes_a_pixel() {
+        let fmt = rgb565();
+        assert!(fmt.is_supported());
+        // Blue + red, then black; the X bytes must not reach the wire.
+        let src = [0xff, 0x00, 0xff, 0x03, 0, 0, 0, 0x03];
+        assert_eq!(&*encode_pixels(&src, &fmt), &[0x1f, 0xf8, 0, 0]);
+        let big_endian = PixelFormat {
+            big_endian: true,
+            ..fmt
+        };
+        assert_eq!(&*encode_pixels(&src, &big_endian), &[0xf8, 0x1f, 0, 0]);
+    }
+
+    #[test]
+    fn eight_bit_client_gets_one_byte_a_pixel() {
+        // BGR233, the usual 256-colour layout.
         let fmt = PixelFormat {
+            bits_per_pixel: 8,
+            depth: 8,
+            red_max: 7,
+            green_max: 7,
+            blue_max: 3,
+            red_shift: 0,
+            green_shift: 3,
+            blue_shift: 6,
+            ..PixelFormat::bgrx()
+        };
+        assert!(fmt.is_supported());
+        let out = encode_pixels(&[0xff, 0x00, 0xff, 0x03, 0, 0xff, 0, 0x03], &fmt);
+        assert_eq!(&*out, &[0xc7, 0x38]);
+    }
+
+    /// Every rectangle must hold exactly the bytes its header and the
+    /// client's pixel format announce, whichever builder made it.
+    #[test]
+    fn rectangles_are_sized_by_the_clients_pixel_format() {
+        let fmt = rgb565();
+        let frame = Frame {
+            buf: vec![3u8; 4 * 2 * 4],
+            width: 4,
+            height: 2,
+            format: display::FORMAT_B8G8R8X8,
+            generation: 1,
+        };
+        assert_eq!(frame_rect(&frame, &frame.buf, &fmt).len(), 12 + 4 * 2 * 2);
+        let prev = vec![0u8; frame.buf.len()];
+        let diff = frame_diff_rects(&frame, &frame.buf, &prev, &fmt);
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].len(), 12 + 4 * 2 * 2);
+
+        let cursor = Cursor {
+            width: 4,
+            height: 2,
+            bgra: vec![0xff; 4 * 2 * 4],
+            ..Cursor::default()
+        };
+        // Pixels, then a one-byte mask row for each of the two rows.
+        assert_eq!(cursor_rect(&cursor, &fmt).len(), 12 + 4 * 2 * 2 + 2);
+    }
+
+    #[test]
+    fn colour_maps_and_undefined_pixel_sizes_are_unsupported() {
+        let colour_map = PixelFormat {
             bits_per_pixel: 8,
             true_colour: false,
             ..PixelFormat::bgrx()
         };
-        assert!(!fmt.is_supported());
+        assert!(!colour_map.is_supported());
+        let three_bytes = PixelFormat {
+            bits_per_pixel: 24,
+            ..PixelFormat::bgrx()
+        };
+        assert!(!three_bytes.is_supported());
     }
 
     fn request_of(raw: &str) -> Option<HttpRequest> {
@@ -1680,6 +1834,89 @@ mod tests {
         s.read_exact(&mut head)
             .expect("server closed after SetDesktopSize instead of ignoring it");
         assert_eq!(head[0], 0, "expected a FramebufferUpdate");
+    }
+
+    /// A FramebufferUpdateRequest for the whole test desktop.
+    fn update_request(incremental: bool) -> Vec<u8> {
+        let mut req = vec![3u8, incremental as u8];
+        req.extend_from_slice(&0u16.to_be_bytes());
+        req.extend_from_slice(&0u16.to_be_bytes());
+        req.extend_from_slice(&(TEST_W as u16).to_be_bytes());
+        req.extend_from_slice(&(TEST_H as u16).to_be_bytes());
+        req
+    }
+
+    fn set_pixel_format(fmt: &PixelFormat) -> Vec<u8> {
+        let mut msg = vec![0u8, 0, 0, 0]; // type + padding
+        fmt.write(&mut msg);
+        msg
+    }
+
+    /// A viewer that sets 16-bit colour is sent two bytes a pixel from then
+    /// on, and the next server message follows the rectangle directly.
+    ///
+    /// Regression: the request was logged and ignored, so every rectangle
+    /// still carried four bytes a pixel. RFB has no reply to SetPixelFormat
+    /// and no pixel size on the wire, so the viewer read half of each
+    /// rectangle as pixels and the rest — the guest's own pixels — as server
+    /// messages: a guest could hand the viewer a ServerCutText of its choice.
+    #[test]
+    fn a_sixteen_bit_viewer_stays_in_step_with_the_stream() {
+        let mut s = connect(serve_a_test_desktop());
+        let _ = drive_rfb_session(&mut s); // handshake + first update
+
+        s.write_all(&set_pixel_format(&rgb565())).unwrap();
+        s.write_all(&update_request(false)).unwrap();
+        let mut head = [0u8; 16];
+        s.read_exact(&mut head).unwrap();
+        assert_eq!(head[0], 0, "expected a FramebufferUpdate");
+        assert_eq!(u16::from_be_bytes([head[2], head[3]]), 1, "one rectangle");
+        assert_eq!(u16::from_be_bytes([head[8], head[9]]) as u32, TEST_W);
+        assert_eq!(u16::from_be_bytes([head[10], head[11]]) as u32, TEST_H);
+        // What a 16-bit viewer reads for this rectangle, and no more.
+        let mut pixels = vec![0u8; (TEST_W * TEST_H * 2) as usize];
+        s.read_exact(&mut pixels).unwrap();
+        // B,G,R = 9,8,7 in RGB565, little-endian.
+        assert_eq!(&pixels[..2], &[0x21, 0x00]);
+
+        // Nothing changed since, so the next thing on the wire must be the
+        // empty update answering this request, not leftover pixels.
+        s.write_all(&update_request(true)).unwrap();
+        let mut next = [0u8; 4];
+        s.read_exact(&mut next).unwrap();
+        assert_eq!(
+            next,
+            [0, 0, 0, 0],
+            "the viewer lost its place in the stream"
+        );
+    }
+
+    /// A format we cannot produce must end the session: carrying on in our
+    /// own would send the viewer pixels of a size it is not reading.
+    #[test]
+    fn an_unsupported_pixel_format_ends_the_session() {
+        let colour_map = PixelFormat {
+            bits_per_pixel: 8,
+            true_colour: false,
+            ..PixelFormat::bgrx()
+        };
+        let three_bytes = PixelFormat {
+            bits_per_pixel: 24,
+            ..PixelFormat::bgrx()
+        };
+        for (label, fmt) in [("colour map", colour_map), ("24 bpp", three_bytes)] {
+            let mut s = connect(serve_a_test_desktop());
+            let _ = drive_rfb_session(&mut s); // handshake + first update
+
+            s.write_all(&set_pixel_format(&fmt)).unwrap();
+            // The peer may already be gone by the time this is written.
+            let _ = s.write_all(&update_request(false));
+            let mut head = [0u8; 4];
+            assert!(
+                s.read_exact(&mut head).is_err(),
+                "{label}: the session carried on in a format the viewer did not set"
+            );
+        }
     }
 
     #[test]

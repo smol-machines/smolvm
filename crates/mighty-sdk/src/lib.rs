@@ -2,14 +2,182 @@
 //! privileges. Never expose it to guests or forward arbitrary tenant commands.
 //! The node owns all object-store access and the VM's block I/O path.
 #![cfg(unix)]
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Client {
     socket: PathBuf,
+}
+
+/// The most work this process has with the volume daemon and its devices at
+/// once. Each piece holds a thread of its caller until the daemon answers, and
+/// a daemon that is slow answers late or not at all (a detach is given half an
+/// hour). The callers are the host's shared blocking threads, which every
+/// machine on the host is served from, volumes or not: with no bound, a daemon
+/// whose flushes had stalled took all of them, and the host stopped answering
+/// for machines that had no volume (22 file uploads of one account refused in
+/// two minutes, 2026-12-21). Past the bound a caller is refused at once and
+/// keeps its thread for others; a healthy host has a handful in flight.
+pub const MAX_IN_FLIGHT: usize = 64;
+
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// One piece of work with the volume daemon or a device it serves, counted
+/// until dropped.
+#[derive(Debug)]
+pub struct InFlight(&'static AtomicUsize);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Count one more piece of volume work, or refuse it when [`MAX_IN_FLIGHT`]
+/// are under way. Held by every request to the daemon that takes something
+/// (the ones that give something back wait instead, see
+/// [`MAX_GIVING_BACK`]); a caller that then
+/// reads or writes a volume's device itself (formatting it, filling it) holds
+/// one for that too, since the device answers only as fast as the daemon does.
+pub fn in_flight() -> io::Result<InFlight> {
+    admit(&IN_FLIGHT, MAX_IN_FLIGHT)
+}
+
+fn admit(counter: &'static AtomicUsize, most: usize) -> io::Result<InFlight> {
+    let before = counter.fetch_add(1, Ordering::SeqCst);
+    if before >= most {
+        counter.fetch_sub(1, Ordering::SeqCst);
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "the volume daemon is behind: {before} requests of this host are waiting on it; try again"
+            ),
+        ));
+    }
+    Ok(InFlight(counter))
+}
+
+/// The most requests that give something back (a detach, a delete) this
+/// process has with the daemon at once. They are never refused: the caller is
+/// tearing a machine down and has no later moment to ask again, so a refused
+/// detach is a device left attached for good (460 of 700 machines deleted at
+/// once left theirs). The ones past the bound wait their turn instead.
+pub const MAX_GIVING_BACK: usize = 64;
+
+struct Turns {
+    taken: Mutex<usize>,
+    freed: Condvar,
+}
+
+static GIVING_BACK: Turns = Turns {
+    taken: Mutex::new(0),
+    freed: Condvar::new(),
+};
+
+/// One request's turn with the daemon, held until dropped.
+struct Turn(&'static Turns);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *self.0.taken.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// Wait until fewer than `most` turns are taken, and take one.
+fn turn(turns: &'static Turns, most: usize) -> Turn {
+    let mut taken = turns.taken.lock().unwrap_or_else(PoisonError::into_inner);
+    while *taken >= most {
+        taken = turns
+            .freed
+            .wait(taken)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    *taken += 1;
+    Turn(turns)
+}
+
+/// Whether the control line gives something back to the daemon.
+fn gives_back(line: &str) -> bool {
+    matches!(line.split(' ').next(), Some("detach" | "delete"))
+}
+
+/// How long a daemon may be silent before a request takes it for down. One
+/// being restarted (an upgrade, a crash) is silent for a second or two;
+/// without the wait, every machine made or started in that moment failed, and
+/// one stopped in it left its volume attached with nothing to release it.
+/// Counted from when the request is made, its turn included, or from the last
+/// time the daemon was there for any request since (see [`HEARD`]): a daemon that is really down
+/// holds each caller this long at most, however many there are.
+pub const RESTART_WAIT: Duration = Duration::from_secs(10);
+
+/// The longest a request waits for a restart in all. A daemon told to stop
+/// first commits its volumes, for up to a minute when the store is slow, and
+/// answers [`STOPPING`] meanwhile: it is waited for past [`RESTART_WAIT`]. Its
+/// service ends a stop that takes longer than 90 seconds.
+pub const RESTART_LIMIT: Duration = Duration::from_secs(120);
+const RESTART_POLL: Duration = Duration::from_millis(50);
+
+/// What the daemon answers to an attach or a detach once it was told to stop.
+/// Nothing has been done.
+const STOPPING: &str = "error node stopping";
+
+/// When the daemon behind each socket was last there for this process: took a
+/// request, answered it, or died with it. Shared, so that a request whose turn
+/// comes late knows that the daemon was there a moment ago, and waits for the
+/// next one.
+static HEARD: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+
+/// Whether a request that may have reached a daemon that then went away can be
+/// sent to the next one. The next daemon serves again what the last one was
+/// serving, so a second attach finds the volume attached and a second detach
+/// finds it detached. A clone or a snapshot made twice is refused as existing,
+/// and a name deleted twice may be another volume's by then: those are not
+/// repeated.
+fn may_repeat(line: &str) -> bool {
+    matches!(
+        line.split(' ').next(),
+        Some("attach" | "detach" | "ensure" | "inspect" | "stats" | "check-store" | "written")
+    )
+}
+
+/// What `written` answers, `ok UNIT FIRST+COUNT ...` in units of UNIT bytes.
+fn written_ranges(reply: &str) -> Option<Vec<std::ops::Range<u64>>> {
+    let mut words = reply.strip_prefix("ok ")?.split(' ');
+    let unit: u64 = words.next()?.parse().ok().filter(|unit| *unit > 0)?;
+    words
+        .map(|run| {
+            let (first, count) = run.split_once('+')?;
+            let start = first.parse::<u64>().ok()?.checked_mul(unit)?;
+            let length = count.parse::<u64>().ok()?.checked_mul(unit)?;
+            Some(start..start.checked_add(length)?)
+        })
+        .collect()
+}
+
+/// Whether `error` is what a caller sees of a daemon that is not running, or
+/// that stopped running while it was being asked.
+fn went_away(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+/// Whether `error` is the refusal [`in_flight`] gives when the daemon is behind.
+pub fn is_behind(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        && error.to_string().contains("volume daemon is behind")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -47,16 +215,63 @@ impl Client {
     /// Send one trusted control line. Do not retry a timed-out mutation:
     /// the worker may still finish it. Return the daemon's complete reply,
     /// including an explicit error response for caller-specific handling.
+    /// A daemon being restarted is waited for (see [`RESTART_WAIT`]).
     fn request(&self, line: &str, timeout: Duration) -> io::Result<String> {
+        self.request_within(line, timeout, RESTART_WAIT, RESTART_LIMIT)
+    }
+
+    /// Wait for a daemon until it was silent for `silence`, and for `limit` in
+    /// all from when it was first found restarting.
+    fn request_within(
+        &self,
+        line: &str,
+        timeout: Duration,
+        silence: Duration,
+        limit: Duration,
+    ) -> io::Result<String> {
+        let asked = Instant::now();
         if line.is_empty() || line.contains(['\r', '\n', '\0']) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected one command",
             ));
         }
+        let (_turn, _in_flight) = if gives_back(line) {
+            (Some(turn(&GIVING_BACK, MAX_GIVING_BACK)), None)
+        } else {
+            (None, Some(in_flight()?))
+        };
+        let mut restart_began = None;
+        loop {
+            let mut sent = false;
+            let answer = self.ask(line, timeout, &mut sent);
+            let restarting = match &answer {
+                Ok(reply) => reply == STOPPING,
+                Err(error) => went_away(error) && (!sent || may_repeat(line)),
+            };
+            let heard = {
+                let mut heard = HEARD.lock().unwrap_or_else(PoisonError::into_inner);
+                // One that took the request and died was there until now.
+                if sent {
+                    heard.insert(self.socket.clone(), Instant::now());
+                }
+                heard.get(&self.socket).map_or(asked, |at| asked.max(*at))
+            };
+            let began = *restart_began.get_or_insert_with(Instant::now);
+            if !restarting || heard.elapsed() >= silence || began.elapsed() >= limit {
+                return answer;
+            }
+            std::thread::sleep(RESTART_POLL);
+        }
+    }
+
+    /// Ask the daemon that is there now, once. `sent` is set from when the
+    /// daemon may have the request.
+    fn ask(&self, line: &str, timeout: Duration, sent: &mut bool) -> io::Result<String> {
         let mut stream = UnixStream::connect(&self.socket)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
+        *sent = true;
         writeln!(stream, "{line}")?;
         let mut reply = String::new();
         let mut input = BufReader::new(stream.take(16 * 1024 * 1024));
@@ -206,6 +421,24 @@ impl Client {
         Self::acknowledged(reply)
     }
 
+    /// Delete a snapshot. Clones made of it keep what they have.
+    pub fn delete_snapshot(&self, volume: &str, snapshot: &str) -> io::Result<()> {
+        self.ack(
+            &format!("snapshot-delete {} {}", name(volume)?, name(snapshot)?),
+            60,
+        )
+    }
+
+    /// The byte ranges, in order, outside which an attached volume reads as zeros.
+    /// Writes made meanwhile may be missed. A daemon before 1.6.5 does not know it.
+    pub fn written(&self, volume: &str) -> io::Result<Vec<std::ops::Range<u64>>> {
+        let reply = self.request(
+            &format!("written {}", name(volume)?),
+            Duration::from_secs(60),
+        )?;
+        written_ranges(&reply).ok_or_else(|| io::Error::other(reply))
+    }
+
     pub fn usage_by_namespace(&self) -> io::Result<Vec<NamespaceUsage>> {
         let reply = self.request("usage-by-namespace", Duration::from_secs(600))?;
         if reply.starts_with("error ") {
@@ -294,6 +527,9 @@ impl Client {
     ) -> io::Result<String> {
         let line = operation.encode(volume)?;
         self.request(&line, limit).map_err(|e| {
+            if is_behind(&e) {
+                return e;
+            }
             if matches!(
                 e.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
@@ -370,8 +606,36 @@ impl Client {
         UnixStream::connect(&self.socket).is_ok()
     }
 
+    /// Whether a daemon answers here, waiting for one that is being restarted
+    /// (see [`RESTART_WAIT`]). Counted among the work with the daemon while it
+    /// waits, and refused as that is.
+    pub fn reachable_after_restart(&self) -> io::Result<bool> {
+        self.reachable_within(RESTART_WAIT)
+    }
+
+    fn reachable_within(&self, wait: Duration) -> io::Result<bool> {
+        if self.reachable() {
+            return Ok(true);
+        }
+        let _in_flight = in_flight()?;
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            std::thread::sleep(RESTART_POLL);
+            if self.reachable() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn collector_age(&self) -> io::Result<Option<u64>> {
-        let metrics = self.request("metrics", Duration::from_secs(10))?;
+        // Asked to learn whether the engine is up: not waited for.
+        let metrics = self.request_within(
+            "metrics",
+            Duration::from_secs(10),
+            Duration::ZERO,
+            Duration::ZERO,
+        )?;
         if metrics.starts_with("error ") {
             return Err(io::Error::other(metrics));
         }
@@ -382,6 +646,20 @@ impl Client {
     pub fn ensure(&self, volume: &str, size_gib: Option<u64>) -> io::Result<()> {
         let size = size_gib.map(|gib| format!("{gib}G")).unwrap_or_default();
         Self::acknowledged(self.volume(volume, Operation::Ensure(&size))?)
+    }
+
+    /// Whether the store has a volume of this name. A daemon before 1.6.7 does
+    /// not know the question, which is an error.
+    pub fn exists(&self, volume: &str) -> io::Result<bool> {
+        let reply = self.request(
+            &format!("exists {}", name(volume)?),
+            Duration::from_secs(20),
+        )?;
+        match reply.trim() {
+            "ok yes" => Ok(true),
+            "ok no" => Ok(false),
+            _ => Err(io::Error::other(reply)),
+        }
     }
 
     pub fn delete(&self, volume: &str) -> io::Result<()> {
@@ -463,6 +741,69 @@ impl Client {
 }
 #[cfg(test)]
 mod tests {
+    /// Work past the bound is refused at once, and room comes back as each
+    /// piece ends.
+    #[test]
+    fn written_ranges_are_read_in_bytes_and_anything_else_is_refused() {
+        assert_eq!(written_ranges("ok 10 0+2 7+1"), Some(vec![0..20, 70..80]));
+        assert_eq!(written_ranges("ok 10"), Some(vec![]), "nothing was written");
+        for wrong in [
+            "ok",
+            "ok 0",
+            "ok 10 7",
+            "ok 10 7+x",
+            "error unknown command",
+            "",
+        ] {
+            assert_eq!(written_ranges(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn work_past_the_bound_is_refused_and_room_returns() {
+        use std::sync::atomic::AtomicUsize;
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let held: Vec<_> = (0..3).map(|_| super::admit(&COUNTER, 3).unwrap()).collect();
+        let refused = super::admit(&COUNTER, 3).unwrap_err();
+        assert!(super::is_behind(&refused), "{refused}");
+        assert!(refused.to_string().contains("3 requests"), "{refused}");
+        // A refusal takes no room of its own.
+        assert!(super::admit(&COUNTER, 3).is_err());
+        drop(held);
+        let again: Vec<_> = (0..3).map(|_| super::admit(&COUNTER, 3).unwrap()).collect();
+        assert!(super::admit(&COUNTER, 3).is_err());
+        drop(again);
+        assert!(super::admit(&COUNTER, 3).is_ok());
+    }
+
+    /// Another error that would block is not taken for the daemon being behind.
+    #[test]
+    fn a_request_that_gives_back_waits_its_turn_and_is_not_refused() {
+        static TURNS: Turns = Turns {
+            taken: Mutex::new(0),
+            freed: Condvar::new(),
+        };
+        let first = turn(&TURNS, 1);
+        let second = std::thread::spawn(|| drop(turn(&TURNS, 1)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !second.is_finished(),
+            "the second took a turn that was held"
+        );
+        drop(first);
+        second.join().unwrap();
+        assert_eq!(*TURNS.taken.lock().unwrap(), 0);
+
+        assert!(gives_back("detach db") && gives_back("delete db"));
+        assert!(!gives_back("attach db --owner 0") && !gives_back("ensure db 20G"));
+    }
+
+    #[test]
+    fn only_the_bounds_refusal_reads_as_the_daemon_being_behind() {
+        let other = std::io::Error::new(std::io::ErrorKind::WouldBlock, "socket would block");
+        assert!(!super::is_behind(&other));
+    }
+
     use super::*;
     use std::os::unix::net::UnixListener;
     #[test]
@@ -499,6 +840,164 @@ mod tests {
         assert!(attach < Operation::Detach.timeout());
         assert_eq!(Operation::Stats.timeout().as_secs(), 60);
     }
+    /// What a stand-in daemon does with one connection.
+    enum Turned {
+        /// Works on the request for this long and dies with it.
+        DiesAfter(Duration),
+        /// Reads the request and goes away without a reply.
+        Dies,
+        Replies(&'static str),
+    }
+
+    /// A daemon's directory whose socket appears after `away`, and then answers
+    /// one connection as each of `turns` says. Returns the requests it read.
+    fn restarted(
+        tag: &str,
+        away: Duration,
+        turns: Vec<Turned>,
+    ) -> (PathBuf, std::thread::JoinHandle<Vec<String>>) {
+        let root = std::env::temp_dir().join(format!("mighty-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        // What a daemon that is gone leaves: a socket nobody listens on.
+        drop(UnixListener::bind(root.join("ctl.sock")).unwrap());
+        let dir = root.clone();
+        let daemon = std::thread::spawn(move || {
+            std::thread::sleep(away);
+            let _ = std::fs::remove_file(dir.join("ctl.sock"));
+            let listener = UnixListener::bind(dir.join("ctl.sock")).unwrap();
+            turns
+                .into_iter()
+                .map(|turned| {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    match turned {
+                        Turned::Dies => {}
+                        Turned::DiesAfter(worked) => std::thread::sleep(worked),
+                        Turned::Replies(reply) => writeln!(&stream, "{reply}").unwrap(),
+                    }
+                    line.trim_end().to_owned()
+                })
+                .collect()
+        });
+        (root, daemon)
+    }
+
+    #[test]
+    fn a_request_waits_for_a_daemon_being_restarted() {
+        // Down, then stopping, then up: for a request that must not be
+        // repeated too, since none of these did anything.
+        let (root, daemon) = restarted(
+            "down",
+            Duration::from_millis(300),
+            vec![Turned::Replies(STOPPING), Turned::Replies("ok cloned")],
+        );
+        Client::new(&root).clone_volume("a", None, "b").unwrap();
+        assert_eq!(daemon.join().unwrap(), ["clone a b", "clone a b"]);
+        std::fs::remove_dir_all(root).unwrap();
+
+        let (root, daemon) = restarted("reach", Duration::from_millis(300), vec![Turned::Dies]);
+        assert!(!Client::new(&root).reachable());
+        assert!(Client::new(&root)
+            .reachable_within(Duration::from_secs(5))
+            .unwrap_or(false));
+        daemon.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_request_that_can_be_repeated_is_sent_again_after_a_lost_reply() {
+        let (root, daemon) = restarted(
+            "lost",
+            Duration::ZERO,
+            vec![Turned::Dies, Turned::Replies("error v is already attached")],
+        );
+        std::fs::create_dir(root.join("v")).unwrap();
+        std::fs::write(root.join("v/dev"), "/dev/ublkb7").unwrap();
+        let served = Client::new(&root).attach("v", &[], 0, true).unwrap();
+        assert_eq!(served, Served::Device("/dev/ublkb7".into()));
+        assert_eq!(daemon.join().unwrap().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+
+        for (tag, line) in [
+            ("clone", "clone a b"),
+            ("snapshot", "snapshot a s"),
+            ("delete", "delete a"),
+        ] {
+            let (root, daemon) = restarted(tag, Duration::ZERO, vec![Turned::Dies]);
+            let error = Client::new(&root)
+                .request(line, Duration::from_secs(5))
+                .unwrap_err();
+            assert!(went_away(&error), "{line}: {error}");
+            assert_eq!(daemon.join().unwrap(), [line]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_takes_long_to_stop_is_waited_for_while_it_says_so() {
+        // Stops for longer than it may be silent, and is then replaced.
+        let silence = Duration::from_millis(200);
+        let mut turns: Vec<_> = (0..12).map(|_| Turned::Replies(STOPPING)).collect();
+        turns.push(Turned::Replies("ok"));
+        let (root, daemon) = restarted("slow", Duration::ZERO, turns);
+        while !root.join("ctl.sock").exists() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let began = Instant::now();
+        let reply = Client::new(&root)
+            .request_within("detach v", Duration::from_secs(5), silence, RESTART_LIMIT)
+            .unwrap();
+        assert_eq!(reply, "ok");
+        assert!(began.elapsed() > silence * 2);
+        assert_eq!(daemon.join().unwrap().len(), 13);
+        std::fs::remove_dir_all(root).unwrap();
+
+        // One that dies with a request it worked on for longer than that was
+        // there all along: its successor is waited for.
+        let (root, daemon) = restarted(
+            "worked",
+            Duration::ZERO,
+            vec![Turned::DiesAfter(silence * 2), Turned::Replies("ok")],
+        );
+        std::thread::sleep(silence / 2);
+        let reply = Client::new(&root)
+            .request_within("detach v", Duration::from_secs(5), silence, silence)
+            .unwrap();
+        assert_eq!(reply, "ok");
+        daemon.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        // One that never finishes stopping is not waited for without end.
+        let turns = (0..200).map(|_| Turned::Replies(STOPPING)).collect();
+        let (root, _daemon) = restarted("stuck", Duration::ZERO, turns);
+        let began = Instant::now();
+        let reply = Client::new(&root)
+            .request_within("detach v", Duration::from_secs(5), silence, silence * 2)
+            .unwrap();
+        assert_eq!(reply, STOPPING);
+        assert!(began.elapsed() >= silence * 2 && began.elapsed() < Duration::from_secs(5));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_stays_down_is_an_error_once_the_wait_is_over() {
+        let root = std::env::temp_dir().join(format!("mighty-gone-{}", std::process::id()));
+        let client = Client::new(&root);
+        let began = Instant::now();
+        let wait = Duration::from_millis(200);
+        assert!(client
+            .request_within("detach v", Duration::from_secs(5), wait, RESTART_LIMIT)
+            .is_err());
+        assert!(!client.reachable_within(wait).unwrap());
+        assert!(began.elapsed() >= wait * 2 && began.elapsed() < Duration::from_secs(5));
+        // Asked how the engine is, it says at once.
+        let began = Instant::now();
+        assert!(client.collector_age().is_err());
+        assert!(began.elapsed() < wait);
+    }
+
     #[test]
     fn the_collectors_age_is_read_from_the_engines_metrics() {
         let metrics = "mighty_volumes_attached 2\nmighty_collector_last_run_age_seconds 1260\nmighty_dirty_mb{volume=\"t1.db\"} 0";

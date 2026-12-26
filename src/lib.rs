@@ -90,6 +90,7 @@ pub mod cuda_host;
 pub mod data;
 pub mod db;
 pub mod deletion;
+mod digest_cache;
 pub mod disk_grants;
 pub mod disk_utils;
 pub mod dns_filter;

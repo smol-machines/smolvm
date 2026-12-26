@@ -27,6 +27,7 @@
 //! - channels bridge payloads between them
 
 use crate::egress::EgressPolicy;
+use crate::opening::Opening;
 use crate::queues::WakePipe;
 use crate::tcp_reactor::{RelayReactor, RelayWaker};
 use crate::virtio_net_log;
@@ -36,14 +37,15 @@ use smoltcp::phy::Device;
 use smoltcp::socket::tcp;
 use smoltcp::wire::IpListenEndpoint;
 use smolvm_protocol::mediated_egress::{Decision, FlowPrelude, MAX_INITIAL_BYTES};
+use smolvm_protocol::sni::{HelloWatch, Peek};
 use smolvm_protocol::{FlowTransport, RuleAction};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -66,8 +68,18 @@ const TCP_SMALL_BUFFER_BYTES: usize = 16 * 1024;
 /// probe the guest this often: a guest that already forgot the socket answers
 /// with a reset, which frees the flow even if the remote never closes.
 const GUEST_CLOSED_KEEPALIVE: Duration = Duration::from_secs(60);
+/// How long the host side of a flow may outlive its guest side to hand the
+/// remote the guest bytes still queued for it (half a megabyte at most, so a
+/// remote that is reading has them long before). The relay table stopped
+/// counting the flow when the guest side went, so this is what bounds a remote
+/// that takes those bytes slowly or not at all: without it each such flow
+/// keeps its host socket and its queued payloads for as long as the remote
+/// stays connected.
+pub(crate) const GUEST_GONE_LINGER: Duration = Duration::from_secs(10);
 /// The shortest gap between two "relay table is full" warnings.
 const FULL_WARNING_INTERVAL: Duration = Duration::from_secs(10);
+/// Payloads a flow may queue each way between the poll loop and its relay.
+/// Their bytes are bounded separately, by the flow's [`QueueBudget`]s.
 const CHANNEL_CAPACITY: usize = 32;
 const RELAY_BUFFER_BYTES: usize = 16 * 1024;
 const CLOSE_RETRY_LIMIT: u16 = 64;
@@ -104,8 +116,12 @@ pub struct TcpRelayTable {
     connections: HashMap<u64, TrackedConnection>,
     /// Flow by `(guest endpoint, peer endpoint)`.
     by_tuple: HashMap<(SocketAddr, SocketAddr), u64>,
-    /// Flows to service on the next pass.
-    touched: Vec<u64>,
+    /// Flows to service on the next pass. A set, and of open flows only: how
+    /// many frames reach one pass is up to the guest, and must not decide how
+    /// much is kept here.
+    touched: HashSet<u64>,
+    /// Service every flow on the next pass (see `touch_all`).
+    touched_all: bool,
     /// Flows' next smoltcp timer, earliest first, in milliseconds of the poll
     /// loop's clock. Entries whose time no longer matches the flow's
     /// `next_poll` are stale and skipped.
@@ -115,6 +131,10 @@ pub struct TcpRelayTable {
     used_published_ports: HashSet<u16>,
     next_published_port: u16,
     max_connections: usize,
+    /// Flows no longer in `connections` whose host socket is still open: they
+    /// count toward `max_connections`, or a guest could open and reset flows
+    /// to hold any number of host sockets.
+    outlived: Arc<AtomicIsize>,
     /// Outbound allow-list applied before opening a host connection for a
     /// guest-initiated flow. Inbound published-port connections bypass it.
     egress: EgressPolicy,
@@ -266,7 +286,7 @@ impl Drop for TrackedConnection {
         // The guest side is gone for good (closed or reset): let the relay
         // close the host socket now rather than wait on a remote that may
         // never close its side.
-        self.exit_state.guest_gone.store(true, Ordering::Release);
+        self.exit_state.mark_guest_gone();
         self.relay_waker.wake();
     }
 }
@@ -376,13 +396,66 @@ pub struct RelayExitState {
     /// Set by the relay when the host->guest channel was full, so the poll
     /// loop wakes it once it has drained that channel.
     host_blocked: Arc<AtomicBool>,
-    /// Set when the poll loop dropped the guest side of the flow (the guest
-    /// closed or reset it): the host side then has no one left to talk to.
-    guest_gone: Arc<AtomicBool>,
+    /// Set, to the time it happened, when the poll loop dropped the guest side
+    /// of the flow (the guest closed or reset it): the host side then has no
+    /// one left to talk to.
+    guest_gone: Arc<OnceLock<Instant>>,
+    /// Which sides of the flow are over, as [`GUEST_OVER`] and [`HOST_OVER`].
+    over: Arc<AtomicU8>,
+    /// The table's count of flows whose host side outlived their guest side.
+    outlived: Arc<AtomicIsize>,
     /// Where to report this flow to the poll loop, and whether it is already
     /// queued there.
     poll: Option<(Arc<PollQueue>, u64)>,
     queued: Arc<AtomicBool>,
+    /// Host bytes the relay read for the guest that the poll loop has not
+    /// taken off their channel yet.
+    to_guest: QueueBudget,
+    /// Guest bytes the poll loop read for the host that the relay has not
+    /// taken off their channel yet.
+    to_host: QueueBudget,
+}
+
+/// Bytes a flow has queued one way between the poll loop and its relay, and
+/// the most it may have there: what the guest-facing buffer on that side
+/// holds. The channel counts payloads, each as large as one read, so on its
+/// own it let a flow whose reader had stopped hold 32 reads, 2 MiB toward a
+/// guest, however small the flow's buffers. Beyond the budget the bytes stay
+/// where they already are bounded: in the host socket, or in the guest-facing
+/// socket, whose window then closes.
+#[derive(Clone, Debug)]
+struct QueueBudget {
+    queued: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl QueueBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            queued: Arc::new(AtomicUsize::new(0)),
+            limit,
+        }
+    }
+
+    /// Bytes the sending side may still queue.
+    fn room(&self) -> usize {
+        self.limit
+            .saturating_sub(self.queued.load(Ordering::SeqCst))
+    }
+
+    /// The sending side queued `bytes`.
+    fn add(&self, bytes: usize) {
+        self.queued.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// The receiving side took a payload of `bytes` off the channel.
+    fn release(&self, bytes: usize) {
+        let _ = self
+            .queued
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
+                Some(queued.saturating_sub(bytes))
+            });
+    }
 }
 
 /// Flows whose host relay made progress the poll loop should act on: data
@@ -424,18 +497,49 @@ impl RelayExitState {
         Self {
             inner: Arc::new(AtomicU8::new(RelayExitMode::Running as u8)),
             host_blocked: Arc::new(AtomicBool::new(false)),
-            guest_gone: Arc::new(AtomicBool::new(false)),
+            guest_gone: Arc::new(OnceLock::new()),
+            over: Arc::default(),
+            outlived: Arc::default(),
             poll: None,
             queued: Arc::new(AtomicBool::new(false)),
+            to_guest: QueueBudget::new(usize::MAX),
+            to_host: QueueBudget::new(usize::MAX),
         }
     }
 
-    /// State for flow `id`, which reports its progress through `queue`.
-    fn for_flow(queue: &Arc<PollQueue>, id: u64) -> Self {
+    /// State for flow `id`, which reports its progress through `queue`, queues
+    /// no more each way than its guest-facing buffers hold (`rx_bytes` toward
+    /// the host, `tx_bytes` toward the guest) and is counted in `outlived`
+    /// while its host side is open without a guest side.
+    fn for_flow(
+        queue: &Arc<PollQueue>,
+        id: u64,
+        rx_bytes: usize,
+        tx_bytes: usize,
+        outlived: &Arc<AtomicIsize>,
+    ) -> Self {
         Self {
             poll: Some((queue.clone(), id)),
+            to_guest: QueueBudget::new(tx_bytes),
+            to_host: QueueBudget::new(rx_bytes),
+            outlived: outlived.clone(),
             ..Self::new()
         }
+    }
+
+    /// Bytes the relay may read from the host for the guest now. When there
+    /// is no room for any, the poll loop is asked for a wake once it has
+    /// taken a payload.
+    fn host_data_room(&self) -> usize {
+        let room = self.to_guest.room();
+        if room > 0 {
+            return room;
+        }
+        // Look again after asking: room made between the look and the flag
+        // would otherwise never be noticed. Sequentially consistent here and in
+        // `QueueBudget`, so that one side always sees what the other wrote.
+        self.host_blocked.store(true, Ordering::SeqCst);
+        self.to_guest.room()
     }
 
     /// Tell the poll loop this flow has news for it, and wake it.
@@ -459,10 +563,29 @@ impl RelayExitState {
         }
     }
 
-    /// What dropping the poll loop's entry for the flow does.
-    #[cfg(test)]
+    /// The poll loop dropped its entry for the flow: the guest closed or reset
+    /// it, and nothing the host side does can reach it any more.
     pub(crate) fn mark_guest_gone(&self) {
-        self.guest_gone.store(true, Ordering::Release);
+        let _ = self.guest_gone.set(Instant::now());
+    }
+
+    /// As [`Self::mark_guest_gone`], but `ago` in the past.
+    #[cfg(test)]
+    pub(crate) fn mark_guest_gone_ago(&self, ago: Duration) {
+        let _ = self.guest_gone.set(Instant::now() - ago);
+    }
+
+    /// The poll loop dropped the guest side of the flow.
+    pub(crate) fn guest_gone(&self) -> bool {
+        self.guest_gone.get().is_some()
+    }
+
+    /// The guest side went [`GUEST_GONE_LINGER`] ago: whatever the host side
+    /// has not finished by now is given up.
+    pub(crate) fn guest_gone_lingered(&self) -> bool {
+        self.guest_gone
+            .get()
+            .is_some_and(|gone| gone.elapsed() >= GUEST_GONE_LINGER)
     }
 
     /// Set by the relay while the host->guest channel is full.
@@ -473,8 +596,27 @@ impl RelayExitState {
 
     pub(crate) fn store(&self, mode: RelayExitMode) {
         self.inner.store(mode as u8, Ordering::Relaxed);
+        if matches!(mode, RelayExitMode::Graceful | RelayExitMode::Abort)
+            && self.over.fetch_or(HOST_OVER, Ordering::AcqRel) == GUEST_OVER
+        {
+            self.outlived.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The table no longer holds the flow, whose relay was started: keep the
+    /// flow counted until that has ended too. The two may happen at once, so
+    /// the count can pass below zero on its way to the right value.
+    fn count_until_host_ends(&self) {
+        if self.over.fetch_or(GUEST_OVER, Ordering::AcqRel) == 0 {
+            self.outlived.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
+
+/// The poll loop dropped the flow.
+const GUEST_OVER: u8 = 1;
+/// The relay ended and with it the flow's host socket.
+const HOST_OVER: u8 = 2;
 
 impl TcpRelayTable {
     /// Create a new relay table.
@@ -487,12 +629,14 @@ impl TcpRelayTable {
         Self {
             connections: HashMap::new(),
             by_tuple: HashMap::new(),
-            touched: Vec::new(),
+            touched: HashSet::new(),
+            touched_all: false,
             timers: BinaryHeap::new(),
             poll_queue: Arc::new(PollQueue::default()),
             used_published_ports: HashSet::new(),
             next_published_port: PUBLISHED_PORT_START,
             max_connections: max_connections.unwrap_or(MAX_CONNECTIONS),
+            outlived: Arc::default(),
             egress,
             gateway_ips,
             host_service,
@@ -656,7 +800,8 @@ impl TcpRelayTable {
 
     /// Number of guest TCP flows currently occupying relay table entries.
     pub(crate) fn active_connections(&self) -> usize {
-        self.connections.len()
+        let outlived = self.outlived.load(Ordering::Relaxed).max(0);
+        self.connections.len() + outlived as usize
     }
 
     /// Maximum number of simultaneous guest TCP flows accepted by this table.
@@ -714,7 +859,8 @@ impl TcpRelayTable {
     /// The relay target for an outbound flow whose guest handshake just
     /// completed, under the policy in force now, or `None` (recorded as a
     /// denial) when that policy no longer admits it: a live allow-list change
-    /// can revoke a destination between the guest's SYN and its ACK.
+    /// can revoke a destination between the guest's SYN and its ACK. So can a
+    /// `block` entry added to the watchlist, recorded as the watchlist match.
     fn admit_established(&self, destination: SocketAddr) -> Option<RelayTarget> {
         if !self.destination_allowed(destination) {
             tracing::debug!(
@@ -723,6 +869,12 @@ impl TcpRelayTable {
             );
             self.egress
                 .record_denial("connect", &format_args!("to {destination}"));
+            return None;
+        }
+        // The SYN was checked against the list of its time, and a flow the
+        // guest reset before its ACK waits in `Listen` for a later SYN that
+        // is not checked at all, so this is the check every dial passes.
+        if self.egress.observe_destination(destination) {
             return None;
         }
         Some(self.outbound_target(destination))
@@ -763,6 +915,20 @@ impl TcpRelayTable {
         destination
     }
 
+    /// The policy a new outbound flow's opening bytes are shown to. The
+    /// gateway's own host service is admitted outside the egress policy, so
+    /// only this table can exempt it from name enforcement: it is smolvm's own
+    /// service, not an outbound origin. Every other flow gets the table's
+    /// policy, which exempts flows an egress rule admits (see
+    /// [`EgressPolicy::admitted_by_rule`]).
+    fn opening_policy(&self, destination: SocketAddr) -> EgressPolicy {
+        if self.is_host_service_destination(destination) {
+            self.egress.clone().with_sni_enforcement(false)
+        } else {
+            self.egress.clone()
+        }
+    }
+
     /// Whether a relay socket already exists for the same guest source and destination.
     pub fn has_socket_for(&self, source: &SocketAddr, destination: &SocketAddr) -> bool {
         self.by_tuple.contains_key(&(*source, *destination))
@@ -785,17 +951,17 @@ impl TcpRelayTable {
             return PollIngressSingleResult::None;
         };
         let result = interface.poll_ingress_single(now, device, &mut connection.set);
-        self.touched.push(id);
+        self.touched.insert(id);
         result
     }
 
     /// Service every flow on the next pass. For neighbor discovery: a flow
     /// whose output waited on the guest's link address only learns that it
     /// arrived by being polled, and otherwise waits out smoltcp's one-second
-    /// retry. Address resolution happens about once a minute, so the walk is
-    /// cheap.
+    /// retry. Only noted here: the guest sends as many of these frames as it
+    /// likes, and however many reach one pass cost it a single walk.
     pub(crate) fn touch_all(&mut self) {
-        self.touched.extend(self.connections.keys().copied());
+        self.touched_all = true;
     }
 
     /// Earliest time (ms of the poll loop's clock) a flow's smoltcp timer is due.
@@ -821,7 +987,10 @@ impl TcpRelayTable {
         device: &mut D,
         now: smoltcp::time::Instant,
     ) -> Vec<NewTcpConnection> {
-        let mut ids = std::mem::take(&mut self.touched);
+        let mut ids: Vec<u64> = self.touched.drain().collect();
+        if std::mem::take(&mut self.touched_all) {
+            ids.extend(self.connections.keys().copied());
+        }
         for id in self.poll_queue.take() {
             if let Some(connection) = self.connections.get(&id) {
                 connection.exit_state.queued.store(false, Ordering::Release);
@@ -850,14 +1019,13 @@ impl TcpRelayTable {
             let Some(connection) = self.connections.get_mut(&id) else {
                 continue;
             };
-            relay_flow_data(connection, &mut read_buffer);
             let established = take_if_established(connection);
             let outbound = connection.reserved_published_port.is_none();
             if let Some(mut new_connection) = established {
                 // The guest chose when to finish its handshake, and the allow
-                // list may have changed since its SYN was admitted, so the
-                // flow is judged again, on the policy now in force, before
-                // anything is dialed.
+                // list or the watchlist may have changed since its SYN was
+                // admitted, so the flow is judged again, on the policy now in
+                // force, before anything is dialed.
                 match outbound.then(|| self.admit_established(new_connection.destination)) {
                     None => new_connections.push(new_connection),
                     Some(Some(relay_target)) => {
@@ -878,6 +1046,10 @@ impl TcpRelayTable {
             let Some(connection) = self.connections.get_mut(&id) else {
                 continue;
             };
+            // After the flow is opened: what the guest sent along with its
+            // handshake ACK may already be acknowledged, and then neither the
+            // guest nor a timer brings this flow back for it.
+            relay_flow_data(connection, &mut read_buffer);
             loop {
                 if matches!(
                     interface.poll_egress(now, device, &mut connection.set),
@@ -908,7 +1080,11 @@ impl TcpRelayTable {
         let Some(connection) = self.connections.remove(&id) else {
             return;
         };
+        if connection.relay_spawned {
+            connection.exit_state.count_until_host_ends();
+        }
         self.by_tuple.remove(&connection.key);
+        self.touched.remove(&id);
         if let Some(port) = connection.reserved_published_port {
             self.used_published_ports.remove(&port);
             // A published connection that closed before the guest handshake
@@ -947,7 +1123,7 @@ impl TcpRelayTable {
     /// host relay thread --from_proxy channel--> smoltcp socket
     /// ```
     pub fn create_tcp_socket(&mut self, source: SocketAddr, destination: SocketAddr) -> bool {
-        if self.connections.len() >= self.max_connections {
+        if self.active_connections() >= self.max_connections {
             self.refuse_full("outbound");
             return false;
         }
@@ -1016,11 +1192,12 @@ impl TcpRelayTable {
         let (to_proxy_tx, to_proxy_rx, proxy_wake) = proxy_channel(waker);
         let relay_waker = proxy_wake.clone();
         let (from_proxy_tx, from_proxy_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
-        let exit_state = RelayExitState::for_flow(&self.poll_queue, id);
+        let exit_state =
+            RelayExitState::for_flow(&self.poll_queue, id, rx_bytes, tx_bytes, &self.outlived);
 
         let key = (source, destination);
         self.by_tuple.insert(key, id);
-        self.touched.push(id);
+        self.touched.insert(id);
         self.connections.insert(
             id,
             TrackedConnection {
@@ -1033,7 +1210,7 @@ impl TcpRelayTable {
                     to_smoltcp: from_proxy_tx,
                     relay_target: self.outbound_target(destination),
                     proxy_wake,
-                    watch_opening: Some(self.egress.clone()),
+                    watch_opening: Some(self.opening_policy(destination)),
                 }),
                 relay_spawned: false,
                 buffered_guest_data: None,
@@ -1077,7 +1254,7 @@ impl TcpRelayTable {
         destination: SocketAddr,
         host_stream: TcpStream,
     ) -> bool {
-        if self.connections.len() >= self.max_connections {
+        if self.active_connections() >= self.max_connections {
             self.refuse_full("published-port");
             return false;
         }
@@ -1125,12 +1302,13 @@ impl TcpRelayTable {
         let (to_proxy_tx, to_proxy_rx, proxy_wake) = proxy_channel(waker);
         let relay_waker = proxy_wake.clone();
         let (from_proxy_tx, from_proxy_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
-        let exit_state = RelayExitState::for_flow(&self.poll_queue, id);
+        let exit_state =
+            RelayExitState::for_flow(&self.poll_queue, id, rx_bytes, tx_bytes, &self.outlived);
 
         // The guest answers from its own endpoint to the gateway's.
         let key = (destination, source);
         self.by_tuple.insert(key, id);
-        self.touched.push(id);
+        self.touched.insert(id);
         self.connections.insert(
             id,
             TrackedConnection {
@@ -1166,6 +1344,12 @@ impl TcpRelayTable {
     }
 
     fn allocate_published_port(&mut self) -> Option<u16> {
+        // With the whole range taken there is nothing to find; a refusal must
+        // not cost the poll loop a walk over every port.
+        if self.used_published_ports.len() > usize::from(PUBLISHED_PORT_END - PUBLISHED_PORT_START)
+        {
+            return None;
+        }
         let start = self.next_published_port;
 
         loop {
@@ -1243,8 +1427,15 @@ fn relay_socket_data(
 
     flush_guest_data(connection);
     while connection.buffered_guest_data.is_none() && socket.can_recv() {
-        match socket.recv_slice(read_buffer) {
+        // What the relay has no room for stays in the socket, whose window
+        // closes on the guest; the relay reports each payload it takes.
+        let room = connection.exit_state.to_host.room().min(read_buffer.len());
+        if room == 0 {
+            break;
+        }
+        match socket.recv_slice(&mut read_buffer[..room]) {
             Ok(bytes_read) if bytes_read > 0 => {
+                connection.exit_state.to_host.add(bytes_read);
                 let payload = read_buffer[..bytes_read].to_vec();
                 if !send_guest_payload(connection, payload) {
                     break;
@@ -1307,10 +1498,28 @@ fn take_if_established(connection: &mut TrackedConnection) -> Option<NewTcpConne
 /// holding the flow for smoltcp's 10 s only ties up a table slot and its
 /// buffers. A late retransmitted FIN finds no socket and draws a reset, which
 /// the guest takes as closed.
+///
+/// In `TIME-WAIT` both ends have closed, but the relay may still have to take
+/// the guest's last bytes: the flow stays for them, at most until that state
+/// times out.
 fn flow_finished(connection: &TrackedConnection) -> bool {
     let socket = connection.set.get::<tcp::Socket>(connection.handle);
-    socket.state() == tcp::State::TimeWait
+    let guest_bytes_left = connection.relay_spawned
+        && connection.to_proxy.is_some()
+        && (socket.can_recv() || connection.buffered_guest_data.is_some())
+        && matches!(
+            connection.exit_state.load(),
+            RelayExitMode::Running | RelayExitMode::HalfClosed
+        );
+    (socket.state() == tcp::State::TimeWait && !guest_bytes_left)
         || (socket.state() == tcp::State::Closed && socket.remote_endpoint().is_none())
+}
+
+/// Have the host socket reset its connection when it closes, for a flow given
+/// up with guest bytes unsent: a clean end would pass the part that was sent
+/// for the whole.
+pub(crate) fn reset_on_close(stream: &TcpStream) {
+    let _ = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO));
 }
 
 /// Record that a published connection to `guest_port` was refused by the
@@ -1408,16 +1617,81 @@ fn run_tcp_relay(connection: NewTcpConnection, relay_wake: Arc<WakePipe>) {
 /// the host before anything else.
 pub(crate) type PendingGuestData = Option<(Vec<u8>, usize)>;
 
+/// The host side of a flow once [`open_relay_target`] is done with it.
+pub(crate) enum OpenedTarget {
+    /// Connected and ready to carry guest bytes.
+    Stream(TcpStream),
+    /// The decider allowed the flow; its origin is still to be dialed. The
+    /// guest chose that address and so how long it stays silent, which is why
+    /// the dial is left to the caller: the reactor makes it without holding a
+    /// thread and drops it when the guest leaves.
+    Dial(SocketAddr),
+}
+
+impl OpenedTarget {
+    /// The connected stream, dialing the origin here if that is still to do.
+    fn connect(self) -> io::Result<TcpStream> {
+        match self {
+            OpenedTarget::Stream(stream) => Ok(stream),
+            OpenedTarget::Dial(address) => {
+                TcpStream::connect_timeout(&address, INTERCEPT_VERDICT_TIMEOUT)
+            }
+        }
+    }
+}
+
+/// Wait for an interceptor or decider to answer on `stream` (or hang up), for
+/// at most `timeout`, and give up as soon as the guest side of the flow is
+/// gone. The answer can take as long as the destination the guest picked
+/// stays silent, and a guest that reset its flow meanwhile must not keep the
+/// waiting thread: it can open and reset flows far faster than they time out.
+fn await_answer(
+    stream: &TcpStream,
+    timeout: Duration,
+    exit_state: &RelayExitState,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if exit_state.guest_gone() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the guest closed the flow before its host side opened",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the interceptor or decider did not answer in time",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining.min(RELAY_WAIT_BACKSTOP)))?;
+        match stream.peek(&mut [0u8; 1]) {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Open the host side of a flow, blocking until it is usable: dial the
 /// destination, an interceptor, or a decider and then the route it chose.
-/// Returns the connected stream and any guest bytes already read that must
-/// reach it first.
+/// Returns the host side and any guest bytes already read that must reach it
+/// first. Guest bytes read here are shown to `opening` before they go
+/// anywhere.
 pub(crate) fn open_relay_target(
     relay_target: RelayTarget,
     from_smoltcp: &Receiver<Vec<u8>>,
+    opening: &mut Option<OpeningWatch>,
     relay_wake: &WakePipe,
     exit_state: &RelayExitState,
-) -> io::Result<(TcpStream, PendingGuestData)> {
+) -> io::Result<(OpenedTarget, PendingGuestData)> {
     let mut pending_guest_data: Option<(Vec<u8>, usize)> = None;
     let stream = match relay_target {
         RelayTarget::Connect(destination) => TcpStream::connect(destination)?,
@@ -1441,7 +1715,7 @@ pub(crate) fn open_relay_target(
             endpoint.write_preamble(&mut stream, destination)?;
             // The interceptor dials the destination before answering; a
             // failure aborts the flow as a failed direct connect would.
-            stream.set_read_timeout(Some(INTERCEPT_VERDICT_TIMEOUT))?;
+            await_answer(&stream, INTERCEPT_VERDICT_TIMEOUT, exit_state)?;
             smolvm_protocol::intercept::read_verdict(&mut stream)?;
             stream.set_read_timeout(None)?;
             stream
@@ -1459,8 +1733,15 @@ pub(crate) fn open_relay_target(
             // inspect them before choosing a route. Server-speaks-first flows
             // continue after this bounded hold with an empty initial payload.
             let first = collect_initial_bytes(from_smoltcp, FIRST_PAYLOAD_HOLD);
-            if first.is_some() {
+            if let Some(first) = &first {
+                exit_state.to_host.release(first.len());
                 exit_state.notify(relay_wake);
+            }
+            // A decider that redirects the flow forwards these bytes itself,
+            // so the watch sees them before it does. A `block` entry ends the
+            // flow unasked, recorded only as the watchlist match.
+            if let Some(first) = &first {
+                OpeningWatch::show(opening, first)?;
             }
             let first_len = first
                 .as_ref()
@@ -1478,7 +1759,7 @@ pub(crate) fn open_relay_target(
                         .map_or_else(Vec::new, |bytes| bytes[..first_len].to_vec()),
                 }
                 .write_to(&mut broker, &binding.endpoint.token)?;
-                broker.set_read_timeout(Some(INTERCEPT_VERDICT_TIMEOUT))?;
+                await_answer(&broker, INTERCEPT_VERDICT_TIMEOUT, exit_state)?;
                 let decision = Decision::read_from(&mut broker)?;
                 broker.set_read_timeout(None)?;
                 broker.set_write_timeout(None)?;
@@ -1487,8 +1768,16 @@ pub(crate) fn open_relay_target(
             let (broker, decision) = match broker_result {
                 Ok(result) => result,
                 Err(error) => {
-                    let _ =
-                        audit.record_decision("tcp", "deny", &destination, "broker_unavailable");
+                    // A guest that left while the decider was thinking was
+                    // not denied anything.
+                    if !exit_state.guest_gone() {
+                        let _ = audit.record_decision(
+                            "tcp",
+                            "deny",
+                            &destination,
+                            "broker_unavailable",
+                        );
+                    }
                     return Err(error);
                 }
             };
@@ -1534,12 +1823,12 @@ pub(crate) fn open_relay_target(
                         pending_guest_data = Some((first, 0));
                     }
                     drop(broker);
-                    TcpStream::connect_timeout(&direct_address, INTERCEPT_VERDICT_TIMEOUT)?
+                    return Ok((OpenedTarget::Dial(direct_address), pending_guest_data));
                 }
             }
         }
     };
-    Ok((stream, pending_guest_data))
+    Ok((OpenedTarget::Stream(stream), pending_guest_data))
 }
 
 fn tcp_relay_loop(
@@ -1557,8 +1846,15 @@ fn tcp_relay_loop(
         ..
     } = connection;
     let mediated = relay_target.is_mediated();
-    let (stream, pending_guest_data) =
-        open_relay_target(relay_target, &from_smoltcp, &relay_wake, exit_state)?;
+    let mut opening = watch_opening.map(|egress| OpeningWatch::new(egress, destination));
+    let (opened, pending_guest_data) = open_relay_target(
+        relay_target,
+        &from_smoltcp,
+        &mut opening,
+        &relay_wake,
+        exit_state,
+    )?;
+    let stream = opened.connect()?;
     prepare_host_stream(&stream)?;
     let pump = RelayPump::new(
         stream,
@@ -1567,9 +1863,9 @@ fn tcp_relay_loop(
         RelayFlow {
             mediated,
             pending_guest_data,
-            opening: watch_opening.map(|egress| OpeningWatch::new(egress, destination)),
+            opening,
         },
-    )?;
+    );
     let poller = proxy_wake
         .standalone_poller()
         .ok_or_else(|| io::Error::other("a relay thread needs its own wake poller"))?;
@@ -1668,7 +1964,7 @@ pub(crate) struct RelayFlow {
     /// The decider was asked about it; bounded by the mediated lifetime.
     pub(crate) mediated: bool,
     /// Guest bytes already read (with the offset written so far) that must
-    /// reach the host before anything else.
+    /// reach the host before anything else. `opening` has been shown them.
     pub(crate) pending_guest_data: Option<(Vec<u8>, usize)>,
     /// Shown the guest's opening bytes until it has seen enough of them.
     pub(crate) opening: Option<OpeningWatch>,
@@ -1678,10 +1974,17 @@ pub(crate) struct RelayFlow {
 /// until they say what the connection is (a miner's stratum login, a TLS
 /// server name) and then shown to the egress policy once. Holding copies
 /// never delays the guest's bytes on their way to the host.
+///
+/// A TLS flow is followed past its opening for as long as its server may ask
+/// for the ClientHello again (a HelloRetryRequest): such a server may serve
+/// the name in the second hello, so that one is shown to the policy too.
 pub(crate) struct OpeningWatch {
     egress: EgressPolicy,
     destination: SocketAddr,
     seen: Vec<u8>,
+    /// The opening as it was shown to the policy, once it is known.
+    opening: Option<Opening>,
+    hellos: HelloWatch,
 }
 
 impl OpeningWatch {
@@ -1690,17 +1993,65 @@ impl OpeningWatch {
             egress,
             destination,
             seen: Vec::new(),
+            opening: None,
+            hellos: HelloWatch::default(),
         }
     }
 
     /// Take the next guest segment. `None` while more are needed; once the
-    /// opening is known, whether a `block` watchlist entry refuses the flow.
+    /// opening is known and no other ClientHello can follow it, whether a
+    /// `block` watchlist entry refuses the flow. A block is known at once.
     fn feed(&mut self, segment: &[u8]) -> Option<bool> {
-        let room = crate::opening::MAX_OPENING_BYTES.saturating_sub(self.seen.len());
-        self.seen
-            .extend_from_slice(&segment[..segment.len().min(room)]);
-        let opening = crate::opening::classify(&self.seen)?;
-        Some(self.egress.observe_opening(self.destination, &opening))
+        // Every byte from the first, whatever `seen` has room for.
+        let hellos = self.hellos.client(segment);
+        if self.opening.is_none() {
+            let room = crate::opening::MAX_OPENING_BYTES.saturating_sub(self.seen.len());
+            self.seen
+                .extend_from_slice(&segment[..segment.len().min(room)]);
+            let opening = crate::opening::classify(&self.seen)?;
+            if self.egress.observe_opening(self.destination, &opening) {
+                return Some(true);
+            }
+            self.seen = Vec::new();
+            self.opening = Some(opening);
+        }
+        for peek in hellos {
+            let hello = match peek {
+                Peek::ServerName(name) => Opening::ServerName(name),
+                Peek::NoServerName => Opening::Other,
+                Peek::Unreadable | Peek::Incomplete => Opening::UnreadableHello,
+            };
+            // The opening's own hello, or its name again, was shown already.
+            if self.opening.as_ref() != Some(&hello)
+                && self.egress.observe_opening(self.destination, &hello)
+            {
+                return Some(true);
+            }
+        }
+        self.hellos.is_over().then_some(false)
+    }
+
+    /// Take the next host segment. Whether the watch is over: the opening is
+    /// known and the host's answer to it asks for no other ClientHello.
+    fn answer(&mut self, segment: &[u8]) -> bool {
+        self.hellos.server(segment);
+        self.opening.is_some() && self.hellos.is_over()
+    }
+
+    /// Shows a guest segment to `watch` until it has a verdict, and fails the
+    /// flow when that verdict is a watchlist `block`.
+    pub(crate) fn show(watch: &mut Option<Self>, segment: &[u8]) -> io::Result<()> {
+        let Some(verdict) = watch.as_mut().and_then(|watch| watch.feed(segment)) else {
+            return Ok(());
+        };
+        *watch = None;
+        if verdict {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "egress watchlist blocked the server name",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1744,13 +2095,13 @@ impl RelayPump {
         from_smoltcp: Receiver<Vec<u8>>,
         to_smoltcp: SyncSender<Vec<u8>>,
         flow: RelayFlow,
-    ) -> io::Result<Self> {
+    ) -> Self {
         let now = Instant::now();
-        let mut pump = Self {
+        Self {
             stream,
             from_smoltcp,
             to_smoltcp,
-            pending_guest_data: None,
+            pending_guest_data: flow.pending_guest_data,
             pending_host_data: None,
             opening: flow.opening,
             mediated: flow.mediated,
@@ -1759,31 +2110,7 @@ impl RelayPump {
             guest_write_closed: false,
             guest_channel_closed: false,
             host_read_closed: false,
-        };
-        // The whole first payload is the guest's opening, including any prefix
-        // a decider already forwarded.
-        if let Some((payload, _)) = &flow.pending_guest_data {
-            let payload = payload.clone();
-            pump.watch(&payload)?;
         }
-        pump.pending_guest_data = flow.pending_guest_data;
-        Ok(pump)
-    }
-
-    /// Shows a guest segment to the opening watch until it has a verdict, and
-    /// ends the flow when that verdict is a watchlist `block`.
-    fn watch(&mut self, segment: &[u8]) -> io::Result<()> {
-        let Some(verdict) = self.opening.as_mut().and_then(|watch| watch.feed(segment)) else {
-            return Ok(());
-        };
-        self.opening = None;
-        if verdict {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "egress watchlist blocked the server name",
-            ));
-        }
-        Ok(())
     }
 
     /// A flow the decider was asked about, past its idle or total lifetime.
@@ -1837,11 +2164,15 @@ impl RelayPump {
                 match self.to_smoltcp.try_send(data) {
                     Ok(()) => {
                         exit_state.host_blocked.store(false, Ordering::Release);
+                        exit_state.notify(relay_wake);
                     }
+                    // Nothing new for the poll loop, which was told of every
+                    // payload in the channel. Telling it again would have the
+                    // two wake each other for as long as the guest reads
+                    // nothing.
                     Err(TrySendError::Full(data)) => self.pending_host_data = Some(data),
                     Err(TrySendError::Disconnected(_)) => return false,
                 }
-                exit_state.notify(relay_wake);
                 true
             }
             Err(TrySendError::Disconnected(_)) => false,
@@ -1870,7 +2201,8 @@ impl RelayPump {
             if self.pending_guest_data.is_none() && !self.guest_channel_closed {
                 match self.from_smoltcp.try_recv() {
                     Ok(payload) => {
-                        self.watch(&payload)?;
+                        exit_state.to_host.release(payload.len());
+                        OpeningWatch::show(&mut self.opening, &payload)?;
                         self.pending_guest_data = Some((payload, 0));
                         // Consuming from the bounded guest->host channel may free
                         // capacity for a payload buffered in the smoltcp poll
@@ -1918,8 +2250,19 @@ impl RelayPump {
             // for good (closed or reset): whatever the remote still sends has
             // no one to reach, so end the flow instead of waiting on a remote
             // that may never close its side.
-            if self.guest_write_closed && exit_state.guest_gone.load(Ordering::Acquire) {
+            if self.guest_write_closed && exit_state.guest_gone() {
                 return Ok(PumpOutcome::Finished(RelayExitMode::Graceful));
+            }
+            // The guest side is gone and its last bytes are still queued: the
+            // remote gets a bounded time to take them, or a remote that stops
+            // reading would hold the flow, which the relay table no longer
+            // counts, for as long as it cared to.
+            if exit_state.guest_gone_lingered() {
+                reset_on_close(&self.stream);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "remote did not take the guest's last bytes after the guest closed",
+                ));
             }
             // Both directions are done: the host stopped sending and the guest
             // stopped sending and was fully flushed. The poll loop tears the
@@ -1944,8 +2287,15 @@ impl RelayPump {
                     did_work = true;
                 }
             }
-            if !self.host_read_closed && self.pending_host_data.is_none() {
-                match (&self.stream).read(read_buffer) {
+            // What the poll loop has no room for stays in the host socket,
+            // whose buffer the kernel bounds.
+            let room = if self.host_read_closed || self.pending_host_data.is_some() {
+                0
+            } else {
+                exit_state.host_data_room().min(read_buffer.len())
+            };
+            if room > 0 {
+                match (&self.stream).read(&mut read_buffer[..room]) {
                     Ok(0) => {
                         self.host_read_closed = true;
                         exit_state.store(RelayExitMode::HalfClosed);
@@ -1953,6 +2303,14 @@ impl RelayPump {
                         did_work = true;
                     }
                     Ok(read) => {
+                        exit_state.to_guest.add(read);
+                        if self
+                            .opening
+                            .as_mut()
+                            .is_some_and(|watch| watch.answer(&read_buffer[..read]))
+                        {
+                            self.opening = None;
+                        }
                         if !self.offer_host_data(
                             read_buffer[..read].to_vec(),
                             relay_wake,
@@ -1974,7 +2332,7 @@ impl RelayPump {
                 // room; write interest while a guest payload waits on a full
                 // host send buffer.
                 return Ok(PumpOutcome::Idle {
-                    read: !self.host_read_closed && self.pending_host_data.is_none(),
+                    read: room > 0,
                     write: self.pending_guest_data.is_some(),
                 });
             }
@@ -2042,7 +2400,7 @@ fn flush_proxy_data(socket: &mut tcp::Socket<'_>, connection: &mut TrackedConnec
     if connection
         .exit_state
         .host_blocked
-        .swap(false, Ordering::AcqRel)
+        .swap(false, Ordering::SeqCst)
     {
         connection.relay_waker.wake();
     }
@@ -2071,6 +2429,7 @@ fn flush_proxy_payloads(socket: &mut tcp::Socket<'_>, connection: &mut TrackedCo
     while connection.buffered_proxy_data.is_none() {
         match connection.from_proxy.try_recv() {
             Ok(payload) => {
+                connection.exit_state.to_guest.release(payload.len());
                 if socket.can_send() {
                     match socket.send_slice(&payload) {
                         Ok(written) if written < payload.len() => {
@@ -2163,6 +2522,29 @@ mod initial_bytes_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reset_flow_counts_until_its_host_side_ends() {
+        let count = Arc::new(AtomicIsize::new(0));
+        let queue = Arc::new(PollQueue::default());
+
+        // The guest side ends first: counted until the relay reports its end,
+        // which a half-close is not, and released once however often it does.
+        let state = RelayExitState::for_flow(&queue, 1, 1024, 1024, &count);
+        state.count_until_host_ends();
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        state.store(RelayExitMode::HalfClosed);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        state.store(RelayExitMode::Abort);
+        state.store(RelayExitMode::Graceful);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+
+        // The host side ended first: nothing is left to count.
+        let state = RelayExitState::for_flow(&queue, 2, 1024, 1024, &count);
+        state.store(RelayExitMode::Graceful);
+        state.count_until_host_ends();
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn a_static_allow_under_mediation_is_not_capped_but_a_flow_the_decider_decides_is() {
@@ -2517,6 +2899,212 @@ mod tests {
         assert!(log.contains("egress watch p1 pool.example"), "{log}");
     }
 
+    /// A host server for one connection that keeps what it is sent until the
+    /// connection ends, then reports it.
+    fn recording_server() -> (SocketAddr, Receiver<Vec<u8>>) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (received_tx, received_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let _ = stream.read_to_end(&mut received);
+            let _ = received_tx.send(received);
+        });
+        (address, received_rx)
+    }
+
+    /// A policy that allows `registry.test` by name and, when `enforce` is set,
+    /// holds each connection to it by TLS SNI and HTTP `Host`. Denials go to a
+    /// log in `dir`. Loopback, where the tests' servers are, is admitted by a
+    /// CIDR, as `--allow-host` stores the addresses it resolves a host to.
+    fn name_policy(dir: &std::path::Path, enforce: bool) -> EgressPolicy {
+        let hosts = ["registry.test".to_string()];
+        EgressPolicy::new(Some(&["127.0.0.0/8".to_string()]), Some(&hosts))
+            .with_sni_enforcement(enforce)
+            .with_denial_log(dir.join(crate::EGRESS_DENIALS_LOG))
+    }
+
+    /// Read `len` bytes from the relay's guest side.
+    fn read_echo(from_proxy: &Receiver<Vec<u8>>, len: usize) -> Vec<u8> {
+        let mut echoed = Vec::new();
+        while echoed.len() < len {
+            echoed.extend(from_proxy.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        echoed
+    }
+
+    #[test]
+    fn sni_enforcement_ends_a_flow_that_does_not_name_an_allowed_host() {
+        // The issue's case is the first: a guest that resolved an allowed host
+        // reaches the shared address and asks it for another site.
+        let cases: [(Vec<u8>, &str); 4] = [
+            (crate::opening::client_hello("example.com"), "example.com"),
+            (
+                b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
+                "example.com",
+            ),
+            (b"GET / HTTP/1.1\r\n\r\n".to_vec(), "none"),
+            (b"SSH-2.0-OpenSSH_9.6\r\n".to_vec(), "none"),
+        ];
+        for (opening, name) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, received) = recording_server();
+            let (to_proxy, _from_proxy, exit_state) =
+                spawn_watched_relay(server, Some(name_policy(dir.path(), true)));
+            to_proxy.try_send(opening.clone()).unwrap();
+            wait_for_exit_mode(&exit_state, RelayExitMode::Abort, Duration::from_secs(2));
+            let received = received.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(received.is_empty(), "{opening:?}: reached the server");
+            let log = std::fs::read_to_string(dir.path().join(crate::EGRESS_DENIALS_LOG)).unwrap();
+            let denial = format!("egress policy denied connect to {server} (server name {name})");
+            assert!(log.contains(&denial), "{opening:?}: {log}");
+        }
+    }
+
+    /// The name a server asks for again is held to the allowed hosts too.
+    #[test]
+    fn sni_enforcement_ends_a_flow_that_names_another_host_when_asked_to_retry() {
+        let mut retry = vec![
+            0x16, 0x03, 0x03, 0x00, 0x2c, 0x02, 0x00, 0x00, 0x28, 0x03, 0x03,
+        ];
+        retry.extend_from_slice(&smolvm_protocol::sni::HELLO_RETRY_RANDOM);
+        retry.extend_from_slice(&[0x00, 0x13, 0x01, 0x00, 0x00, 0x00]);
+        let first = crate::opening::client_hello("registry.test");
+        for (name, relayed) in [("registry.test", true), ("example.com", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let server = listener.local_addr().unwrap();
+            let (first_len, answer) = (first.len(), retry.clone());
+            let (received_tx, received_rx) = mpsc::channel();
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hello = vec![0u8; first_len];
+                stream.read_exact(&mut hello).unwrap();
+                stream.write_all(&answer).unwrap();
+                let mut second = [0u8; 1];
+                let _ = received_tx.send(stream.read(&mut second).unwrap_or(0));
+            });
+            let (to_proxy, from_proxy, exit_state) =
+                spawn_watched_relay(server, Some(name_policy(dir.path(), true)));
+            to_proxy.try_send(first.clone()).unwrap();
+            assert_eq!(read_echo(&from_proxy, retry.len()), retry);
+            to_proxy
+                .try_send(crate::opening::client_hello(name))
+                .unwrap();
+            let received = received_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(received > 0, relayed, "{name}");
+            if !relayed {
+                wait_for_exit_mode(&exit_state, RelayExitMode::Abort, Duration::from_secs(2));
+            }
+        }
+    }
+
+    #[test]
+    fn sni_enforcement_relays_a_flow_that_names_an_allowed_host() {
+        let openings = [
+            crate::opening::client_hello("registry.test"),
+            // Subdomains and case follow the allow list's own matching.
+            crate::opening::client_hello("Cdn.Registry.test"),
+            b"GET / HTTP/1.1\r\nHost: registry.test:8080\r\n\r\n".to_vec(),
+        ];
+        for opening in openings {
+            let dir = tempfile::tempdir().unwrap();
+            let (to_proxy, from_proxy, exit_state) =
+                spawn_watched_relay(echo_server(), Some(name_policy(dir.path(), true)));
+            to_proxy.try_send(opening.clone()).unwrap();
+            assert_eq!(read_echo(&from_proxy, opening.len()), opening);
+            assert_eq!(exit_state.load(), RelayExitMode::Running);
+            assert!(
+                !dir.path().join(crate::EGRESS_DENIALS_LOG).exists(),
+                "an allowed name is not a denial"
+            );
+        }
+    }
+
+    #[test]
+    fn without_sni_enforcement_an_allowed_hosts_address_admits_any_name() {
+        // #2282: without enforcement the allow list matches addresses only, so
+        // the flow that asks for another site goes through.
+        let dir = tempfile::tempdir().unwrap();
+        let opening = crate::opening::client_hello("example.com");
+        let (to_proxy, from_proxy, exit_state) =
+            spawn_watched_relay(echo_server(), Some(name_policy(dir.path(), false)));
+        to_proxy.try_send(opening.clone()).unwrap();
+        assert_eq!(read_echo(&from_proxy, opening.len()), opening);
+        assert_eq!(exit_state.load(), RelayExitMode::Running);
+    }
+
+    #[test]
+    fn sni_enforcement_refuses_a_hello_split_across_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, received) = recording_server();
+        let (to_proxy, _from_proxy, exit_state) =
+            spawn_watched_relay(server, Some(name_policy(dir.path(), true)));
+        // The verdict waits for the whole hello, then ends the flow.
+        let hello = crate::opening::client_hello("example.com");
+        to_proxy.try_send(hello[..20].to_vec()).unwrap();
+        to_proxy.try_send(hello[20..].to_vec()).unwrap();
+        wait_for_exit_mode(&exit_state, RelayExitMode::Abort, Duration::from_secs(2));
+        // The first piece reaches the server before the verdict, but stops
+        // short of the name. Holding the opening back until the verdict would
+        // leave `leaked` empty, which this still allows.
+        let leaked = received.recv_timeout(Duration::from_secs(2)).unwrap();
+        let names_it = leaked.windows(11).any(|w| w == b"example.com");
+        assert!(hello.starts_with(&leaked) && !names_it, "{leaked:?}");
+    }
+
+    /// A server that answers a ClientHello with a HelloRetryRequest may
+    /// serve the name in the second one, so that name is matched too.
+    #[test]
+    fn a_blocked_server_name_in_a_retried_hello_ends_the_flow_before_it_leaves() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let digest = sha2::Sha256::digest(b"pool.example");
+        std::fs::write(
+            dir.path().join(crate::watchlist::EGRESS_WATCHLIST_FILE),
+            format!("p1 dns-sha256:{digest:x} block\n"),
+        )
+        .unwrap();
+        let first = crate::opening::client_hello("front.example");
+        let mut retry = vec![
+            0x16, 0x03, 0x03, 0x00, 0x2c, 0x02, 0x00, 0x00, 0x28, 0x03, 0x03,
+        ];
+        retry.extend_from_slice(&smolvm_protocol::sni::HELLO_RETRY_RANDOM);
+        retry.extend_from_slice(&[0x00, 0x13, 0x01, 0x00, 0x00, 0x00]);
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let server = listener.local_addr().unwrap();
+        let (first_len, answer) = (first.len(), retry.clone());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut received = vec![0u8; first_len];
+            stream.read_exact(&mut received).unwrap();
+            stream.write_all(&answer).unwrap();
+            let _ = stream.read_to_end(&mut received);
+            let _ = accepted_tx.send(received);
+        });
+        let (to_proxy, from_proxy, exit_state) =
+            spawn_watched_relay(server, Some(watching_policy(dir.path())));
+        to_proxy.try_send(first.clone()).unwrap();
+        let mut answered = Vec::new();
+        while answered.len() < retry.len() {
+            answered.extend(from_proxy.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        assert_eq!(answered, retry);
+        to_proxy
+            .try_send(crate::opening::client_hello("Pool.Example"))
+            .unwrap();
+        wait_for_exit_mode(&exit_state, RelayExitMode::Abort, Duration::from_secs(2));
+        assert_eq!(
+            accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            first,
+            "the second ClientHello never reached the server"
+        );
+        let log = std::fs::read_to_string(dir.path().join(crate::EGRESS_SIGNALS_LOG)).unwrap();
+        assert!(log.contains("egress watch p1 pool.example"), "{log}");
+    }
+
     #[test]
     fn an_idle_relay_forwards_both_ways_without_waiting_out_a_poll_interval() {
         let (to_proxy, from_proxy, _exit_state) = spawn_test_relay(echo_server());
@@ -2679,8 +3267,10 @@ mod tests {
     fn deny_rule_holds_against_the_address_the_relay_dials() {
         use smolvm_protocol::{EgressRule, RuleAction};
         // The guest names the gateway, the relay dials host loopback. A deny
-        // on loopback has to see the dialed address, not just the gateway.
+        // on loopback has to see the dialed address, not just the gateway,
+        // and the `::1` the IPv6 gateway is dialed as is that same loopback.
         let gateway: IpAddr = "100.96.0.1".parse().unwrap();
+        let gateway6: IpAddr = "fd53:4d00::1".parse().unwrap();
         let policy = EgressPolicy::unrestricted()
             .with_rules(&[EgressRule {
                 transport: None,
@@ -2692,18 +3282,109 @@ mod tests {
         let table = TcpRelayTable::new(
             None,
             policy.with_host_loopback_allowed(),
-            vec![gateway],
+            vec![gateway, gateway6],
             None,
         );
         assert!(!table.destination_allowed(SocketAddr::new(gateway, 5432)));
+        assert!(!table.destination_allowed(SocketAddr::new(gateway6, 5432)));
         // Without the deny the same flow is not refused by the rule path.
         let open = TcpRelayTable::new(
             None,
             EgressPolicy::unrestricted().with_host_loopback_allowed(),
-            vec![gateway],
+            vec![gateway, gateway6],
             None,
         );
         assert!(open.destination_allowed(SocketAddr::new(gateway, 5432)));
+        assert!(open.destination_allowed(SocketAddr::new(gateway6, 5432)));
+    }
+
+    /// Whether name enforcement applies to a flow to `destination`. Calls
+    /// `create_tcp_socket` on `table`, then asks the policy the flow was given
+    /// for its opening bytes to judge an opening that names no host: refused
+    /// means the flow is held to a name, relayed means it is exempt.
+    /// `destination` must be one the policy admits, or no flow is created.
+    fn enforces_names_for(table: &mut TcpRelayTable, destination: SocketAddr) -> bool {
+        let source = SocketAddr::from((Ipv4Addr::new(100, 96, 0, 2), 40_000));
+        assert!(
+            table.create_tcp_socket(source, destination),
+            "{destination}"
+        );
+        let id = table.by_tuple[&(source, destination)];
+        table.connections[&id]
+            .pending_proxy_endpoints
+            .as_ref()
+            .and_then(|endpoints| endpoints.watch_opening.as_ref())
+            .expect("an outbound flow is watched")
+            .observe_opening(destination, &crate::opening::Opening::Other)
+    }
+
+    #[test]
+    fn name_enforcement_exempts_only_flows_a_rule_or_the_host_service_admits() {
+        // The guest's gateway, and the port that reaches smolvm's host service.
+        let gateway = Ipv4Addr::new(100, 96, 0, 1);
+        let service = crate::GatewayHostService {
+            guest_port: 10_081,
+            host_port: 20_081,
+        };
+        let tcp_rule = |cidr: &str, action| smolvm_protocol::EgressRule {
+            transport: Some(FlowTransport::Tcp),
+            cidr: Some(cidr.into()),
+            ports: None,
+            action,
+        };
+        let hosts = ["registry.test".to_string()];
+        // 198.51.100.0/24 is part of the TEST-NET-2 documentation range
+        // (RFC 5737), which is reserved for examples. Here it is a static
+        // allow-cidr entry, as `--allow-host` stores resolved addresses.
+        let policy = EgressPolicy::new(Some(&["198.51.100.0/24".to_string()]), Some(&hosts))
+            .with_rules(&[
+                // 203.0.113.0/24 is part of the TEST-NET-3 documentation range
+                // (RFC 5737), which is reserved for examples. Here it is a TCP
+                // allow rule, as `--allow-private` adds.
+                tcp_rule("203.0.113.0/24", RuleAction::Allow),
+                // 192.0.2.128/25 is part of the TEST-NET-1 documentation range
+                // (RFC 5737), which is reserved for examples. Here it is routed
+                // to an interceptor.
+                tcp_rule("192.0.2.128/25", RuleAction::Redirect),
+            ])
+            .unwrap()
+            .with_sni_enforcement(true);
+        // 192.0.2.1 is also part of TEST-NET-1 (RFC 5737), reserved for
+        // examples. Only a learned DNS answer for an allowed name admits it.
+        let learned = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        policy.learn_ip_records(&[(learned, 300)]);
+        // A redirect rule only admits a flow under mediated egress, so the
+        // table has an interceptor too.
+        let mediated = crate::StreamInterception::Mediated(crate::MediatedBinding {
+            endpoint: crate::InterceptEndpoint {
+                addr: "127.0.0.1:43123".parse().unwrap(),
+                token: [9; 32],
+            },
+            machine_id: [7; 16],
+            parent_id: [0; 16],
+        });
+        let mut table = TcpRelayTable::new(None, policy, vec![IpAddr::V4(gateway)], Some(service))
+            .with_intercept(Some(mediated));
+        let at = |ip: [u8; 4], port: u16| SocketAddr::from((Ipv4Addr::from(ip), port));
+
+        // Admitted by a learned name or a static CIDR: held to a name.
+        assert!(enforces_names_for(&mut table, at([192, 0, 2, 1], 443)));
+        assert!(enforces_names_for(&mut table, at([198, 51, 100, 7], 22)));
+        // Admitted by a rule written for the address, or the gateway's own host
+        // service (not an outbound origin): no name to hold it to.
+        assert!(!enforces_names_for(&mut table, at([203, 0, 113, 5], 22)));
+        assert!(!enforces_names_for(&mut table, at([192, 0, 2, 200], 22)));
+        let host_service = SocketAddr::from((gateway, service.guest_port));
+        assert!(!enforces_names_for(&mut table, host_service));
+
+        // A gateway flow admitted only by a learned name (here one resolved to
+        // the gateway, with host loopback open by CIDR) is held to its name.
+        let mut by_name = EgressPolicy::new(Some(&["127.0.0.0/8".to_string()]), Some(&hosts))
+            .with_sni_enforcement(true);
+        by_name.floor_for_test_default();
+        by_name.learn_ip_records(&[(IpAddr::V4(gateway), 300)]);
+        let mut table = TcpRelayTable::new(None, by_name, vec![IpAddr::V4(gateway)], Some(service));
+        assert!(enforces_names_for(&mut table, (gateway, 8080).into()));
     }
 
     #[test]
@@ -2859,6 +3540,46 @@ mod tests {
 
         assert_eq!(relay_exit, RelayExitMode::Graceful);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn tcp_relay_loop_gives_up_on_a_remote_that_never_takes_a_gone_guests_bytes() {
+        use std::net::TcpListener;
+
+        // A remote that accepts and then never reads.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = listener.local_addr().unwrap();
+
+        let (from_smoltcp_tx, from_smoltcp_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let (to_smoltcp_tx, _to_smoltcp_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let wake_pipe = Arc::new(WakePipe::new());
+        let exit_state = RelayExitState::new();
+
+        // More than the kernel's socket buffers take, then the guest side goes
+        // (a reset, say) and the poll loop drops its entry for the flow.
+        for _ in 0..CHANNEL_CAPACITY {
+            from_smoltcp_tx.send(vec![0u8; 1024 * 1024]).unwrap();
+        }
+        drop(from_smoltcp_tx);
+        exit_state.mark_guest_gone_ago(GUEST_GONE_LINGER);
+
+        let error = tcp_relay_loop(
+            NewTcpConnection {
+                destination: server_addr,
+                relay_target: RelayTarget::Connect(server_addr),
+                from_smoltcp: from_smoltcp_rx,
+                to_smoltcp: to_smoltcp_tx,
+                exit_state: exit_state.clone(),
+                proxy_wake: RelayWaker::standalone(),
+                watch_opening: None,
+            },
+            wake_pipe,
+            &exit_state,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(listener);
     }
 
     #[test]
@@ -3174,6 +3895,127 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_server_name_ends_a_mediated_flow_before_the_decider_is_asked() {
+        use sha2::Digest;
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let digest = sha2::Sha256::digest(b"pool.example");
+        std::fs::write(
+            dir.path().join(crate::watchlist::EGRESS_WATCHLIST_FILE),
+            format!("p1 dns-sha256:{digest:x} block\n"),
+        )
+        .unwrap();
+        let decider = TcpListener::bind("127.0.0.1:0").unwrap();
+        decider.set_nonblocking(true).unwrap();
+        let binding = crate::MediatedBinding {
+            endpoint: crate::InterceptEndpoint {
+                addr: decider.local_addr().unwrap(),
+                token: [6; 32],
+            },
+            machine_id: [5; 16],
+            parent_id: [0; 16],
+        };
+        let destination: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let (guest_tx, guest_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let (reply_tx, _reply_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        guest_tx
+            .send(crate::opening::client_hello("pool.example"))
+            .unwrap();
+        let state = RelayExitState::new();
+        let result = tcp_relay_loop(
+            NewTcpConnection {
+                destination,
+                relay_target: RelayTarget::Mediated {
+                    binding,
+                    destination,
+                    direct_address: destination,
+                    direct_allowed: false,
+                    direct_is_service: false,
+                    audit: EgressPolicy::unrestricted(),
+                },
+                from_smoltcp: guest_rx,
+                to_smoltcp: reply_tx,
+                exit_state: state.clone(),
+                proxy_wake: RelayWaker::standalone(),
+                watch_opening: Some(watching_policy(dir.path())),
+            },
+            Arc::new(WakePipe::new()),
+            &state,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        // A decider that redirects would forward the hello itself, so it is
+        // never given it.
+        assert_eq!(
+            decider.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let log = std::fs::read_to_string(dir.path().join(crate::EGRESS_SIGNALS_LOG)).unwrap();
+        assert!(log.contains("egress watch p1 pool.example"), "{log}");
+    }
+
+    #[test]
+    fn a_redirected_miner_login_is_recorded_once_and_still_relayed() {
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let login: &[u8] = b"{\"id\": 1, \"method\": \"mining.subscribe\", \"params\": []}\n";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let binding = crate::MediatedBinding {
+            endpoint: crate::InterceptEndpoint {
+                addr: listener.local_addr().unwrap(),
+                token: [6; 32],
+            },
+            machine_id: [5; 16],
+            parent_id: [0; 16],
+        };
+        let destination: SocketAddr = "1.1.1.1:3333".parse().unwrap();
+        let decider = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let prelude = FlowPrelude::read_from(&mut stream, &binding.endpoint.token).unwrap();
+            // The decider is given the whole login, so the relay has none of
+            // it left to write.
+            assert_eq!(prelude.initial_bytes, login);
+            Decision::Redirect.write_to(&mut stream).unwrap();
+            stream.write_all(b"subscribed").unwrap();
+        });
+        let (guest_tx, guest_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        guest_tx.send(login.to_vec()).unwrap();
+        drop(guest_tx);
+        let state = RelayExitState::new();
+        let result = tcp_relay_loop(
+            NewTcpConnection {
+                destination,
+                relay_target: RelayTarget::Mediated {
+                    binding,
+                    destination,
+                    direct_address: destination,
+                    direct_allowed: false,
+                    direct_is_service: false,
+                    audit: EgressPolicy::unrestricted(),
+                },
+                from_smoltcp: guest_rx,
+                to_smoltcp: reply_tx,
+                exit_state: state.clone(),
+                proxy_wake: RelayWaker::standalone(),
+                watch_opening: Some(watching_policy(dir.path())),
+            },
+            Arc::new(WakePipe::new()),
+            &state,
+        );
+        decider.join().unwrap();
+        assert!(result.is_ok());
+        assert_eq!(reply_rx.recv().unwrap(), b"subscribed");
+        let log = std::fs::read_to_string(dir.path().join(crate::EGRESS_SIGNALS_LOG)).unwrap();
+        let signal = format!("egress watch {} {destination}", crate::STRATUM_SIGNAL);
+        assert_eq!(log.matches(&signal).count(), 1, "{log}");
+    }
+
+    #[test]
     fn interceptor_failure_never_connects_directly() {
         use std::net::TcpListener;
 
@@ -3420,6 +4262,89 @@ mod tests {
         assert!(!table.has_socket_for(&source, &destination));
     }
 
+    /// The guest's handshake ACK and its whole first message reach the relay in
+    /// one pass, the message twice over with `retransmitted`. Returns the bytes
+    /// the relay was handed in the two simulated minutes that follow.
+    fn first_message_in_the_handshake_pass(bytes: usize, retransmitted: bool) -> usize {
+        use smoltcp::wire::IpAddress;
+        let mut link = TestLink {
+            queue: Default::default(),
+        };
+        let mut interface = test_interface(&mut link);
+        let mut guest = SocketSet::new(vec![]);
+        let mut table = TcpRelayTable::new(None, EgressPolicy::unrestricted(), vec![], None);
+        let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 443);
+        let source = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 96, 0, 1)), 40_000);
+        assert!(table.create_tcp_socket(source, destination));
+        let client = guest.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 8192]),
+            tcp::SocketBuffer::new(vec![0u8; 8192]),
+        ));
+        let socket = guest.get_mut::<tcp::Socket>(client);
+        socket.set_nagle_enabled(false);
+        socket
+            .connect(
+                interface.context(),
+                (IpAddress::v4(192, 0, 2, 10), 443),
+                40_000,
+            )
+            .unwrap();
+        let mut now_ms = 0;
+        while guest.get::<tcp::Socket>(client).state() != tcp::State::Established {
+            now_ms += 1;
+            assert!(now_ms < 5_000, "the guest never saw the SYN-ACK");
+            let opened = poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms);
+            assert!(opened.is_empty(), "the relay already has the guest's ACK");
+        }
+        let message = vec![7u8; bytes];
+        let socket = guest.get_mut::<tcp::Socket>(client);
+        assert_eq!(socket.send_slice(&message).unwrap(), bytes);
+        for send in 0..=i64::from(retransmitted) {
+            // Past the guest's retransmission timeout the second time.
+            now_ms += send * 2_000;
+            let now = smoltcp::time::Instant::from_millis(now_ms);
+            while !matches!(
+                interface.poll_egress(now, &mut link, &mut guest),
+                PollResult::None
+            ) {}
+        }
+
+        let mut opened = Vec::new();
+        let mut received = Vec::new();
+        let deadline = now_ms + 120_000;
+        while now_ms < deadline && received.len() < bytes {
+            opened.extend(poll_round(
+                &mut table,
+                &mut interface,
+                &mut link,
+                &mut guest,
+                now_ms,
+            ));
+            for connection in &opened {
+                received.extend(connection.from_smoltcp.try_iter().flatten());
+            }
+            now_ms += 1;
+        }
+        assert_eq!(opened.len(), 1);
+        assert_eq!(received, message[..received.len()]);
+        received.len()
+    }
+
+    #[test]
+    fn a_first_message_that_arrives_with_the_handshake_ack_reaches_the_relay() {
+        // One segment, which a delayed ACK would come back for, and two, which
+        // are acknowledged at once and leave no timer behind.
+        assert_eq!(first_message_in_the_handshake_pass(517, false), 517);
+        assert_eq!(first_message_in_the_handshake_pass(1_700, false), 1_700);
+    }
+
+    #[test]
+    fn a_first_message_retransmitted_before_the_handshake_pass_reaches_the_relay() {
+        // The duplicate is acknowledged at once, so one segment leaves no
+        // timer behind either.
+        assert_eq!(first_message_in_the_handshake_pass(517, true), 517);
+    }
+
     #[test]
     fn idle_flows_are_not_serviced_on_every_pass() {
         use smoltcp::wire::IpAddress;
@@ -3455,6 +4380,61 @@ mod tests {
         // Every flow is open and quiet: nothing is queued for the next pass.
         assert!(table.touched.is_empty());
         assert!(table.poll_queue.take().is_empty());
+    }
+
+    /// How many frames the poll loop takes between two passes is up to the
+    /// guest: what they queue for the next pass must not grow with them.
+    #[test]
+    fn frames_between_passes_queue_each_open_flow_once() {
+        use smoltcp::wire::IpAddress;
+        let mut link = TestLink {
+            queue: Default::default(),
+        };
+        let mut interface = test_interface(&mut link);
+        let mut guest = SocketSet::new(vec![]);
+        let mut table = TcpRelayTable::new(None, EgressPolicy::unrestricted(), vec![], None);
+        let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 443);
+        let source = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 96, 0, 1)), 40_000);
+        assert!(table.create_tcp_socket(source, destination));
+        let client = guest.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 1024]),
+        ));
+        guest
+            .get_mut::<tcp::Socket>(client)
+            .connect(
+                interface.context(),
+                (IpAddress::v4(192, 0, 2, 10), 443),
+                40_000,
+            )
+            .unwrap();
+        let mut established = 0;
+        for now_ms in (10..400).step_by(10) {
+            established +=
+                poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+        }
+        assert_eq!(established, 1);
+        assert!(table.touched.is_empty());
+
+        // A second flow the guest never finishes opening, then address
+        // resolution and a frame for the open flow, a thousand times over.
+        let half_open = SocketAddr::new(source.ip(), 40_001);
+        assert!(table.create_tcp_socket(half_open, destination));
+        let open = table.flow_for(source, destination).unwrap();
+        let now = smoltcp::time::Instant::from_millis(400);
+        for _ in 0..1_000 {
+            table.touch_all();
+            link.queue.push_back(vec![0u8; 14]);
+            table.ingress(open, &mut interface, &mut link, now);
+        }
+        assert_eq!(table.active_connections(), 2);
+        assert_eq!(table.touched.len(), 2);
+
+        // One pass services both flows and leaves nothing behind.
+        table.service(&mut interface, &mut link, now);
+        assert!(table.touched.is_empty());
+        assert!(!table.touched_all);
+        assert_eq!(table.active_connections(), 2);
     }
 
     /// A guest opens a flow the allow list admits, the list is replaced before
@@ -3503,6 +4483,112 @@ mod tests {
         let (dialed, state) = handshake_after_live_change(&["192.0.2.10/32".to_string()]);
         assert_eq!(dialed, 1);
         assert_eq!(state, tcp::State::Established);
+    }
+
+    /// A guest opens a flow to a destination the watchlist does not list, the
+    /// list is rewritten, and the guest finishes a handshake on that flow: the
+    /// one its SYN started or, with `reset_first`, a second one after it
+    /// answered the first SYN-ACK with a reset, which leaves the flow
+    /// listening. Returns the dials, the guest's state and the signals.
+    fn handshake_after_watchlist_change(
+        blocked: &str,
+        reset_first: bool,
+    ) -> (usize, tcp::State, String) {
+        use sha2::Digest;
+        use smoltcp::wire::IpAddress;
+        let dir = tempfile::tempdir().unwrap();
+        let block = |address: &str| {
+            let digest = sha2::Sha256::digest(address.as_bytes());
+            format!("c2 ip-sha256:{digest:x} block\n")
+        };
+        std::fs::write(
+            dir.path().join(crate::watchlist::EGRESS_WATCHLIST_FILE),
+            block("192.0.2.99"),
+        )
+        .unwrap();
+        let policy = watching_policy(dir.path());
+        let mut link = TestLink {
+            queue: Default::default(),
+        };
+        let mut interface = test_interface(&mut link);
+        let mut guest = SocketSet::new(vec![]);
+        let mut table = TcpRelayTable::new(None, policy.clone(), vec![], None);
+        let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 443);
+        let source = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 96, 0, 1)), 40_000);
+        // Admitted at the SYN, as the poll loop does.
+        assert!(table.create_tcp_socket(source, destination));
+        let client = guest.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        ));
+        let mut dialed = 0;
+        let mut now_ms = 0;
+        if reset_first {
+            guest
+                .get_mut::<tcp::Socket>(client)
+                .connect(
+                    interface.context(),
+                    (IpAddress::v4(192, 0, 2, 10), 443),
+                    40_000,
+                )
+                .unwrap();
+            // The SYN goes out, then the SYN-ACK, which the guest never sees.
+            for _ in 0..2 {
+                now_ms += 10;
+                dialed +=
+                    poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+            }
+            link.queue.clear();
+            guest.get_mut::<tcp::Socket>(client).abort();
+            for _ in 0..4 {
+                now_ms += 10;
+                dialed +=
+                    poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+            }
+            assert!(
+                table.has_socket_for(&source, &destination),
+                "the reset flow is kept, so the next SYN is not checked"
+            );
+        }
+        policy.rewrite_watchlist(&block(blocked));
+        guest
+            .get_mut::<tcp::Socket>(client)
+            .connect(
+                interface.context(),
+                (IpAddress::v4(192, 0, 2, 10), 443),
+                40_000,
+            )
+            .unwrap();
+        for _ in 0..40 {
+            now_ms += 10;
+            dialed += poll_round(&mut table, &mut interface, &mut link, &mut guest, now_ms).len();
+        }
+        let signals = std::fs::read_to_string(dir.path().join(crate::EGRESS_SIGNALS_LOG));
+        (
+            dialed,
+            guest.get::<tcp::Socket>(client).state(),
+            signals.unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn a_destination_blocked_before_the_handshake_completes_is_never_dialed() {
+        for reset_first in [false, true] {
+            let (dialed, state, signals) =
+                handshake_after_watchlist_change("192.0.2.10", reset_first);
+            assert_eq!(dialed, 0, "the relay dialed a blocked destination");
+            assert_eq!(state, tcp::State::Closed, "the guest was not reset");
+            assert!(
+                signals.contains("egress watch c2 192.0.2.10:443"),
+                "{signals}"
+            );
+            // A rewrite that does not list the destination still dials it.
+            let (dialed, state, signals) =
+                handshake_after_watchlist_change("192.0.2.98", reset_first);
+            assert_eq!(dialed, 1);
+            assert_eq!(state, tcp::State::Established);
+            assert_eq!(signals, "");
+        }
     }
 
     #[test]
@@ -3622,5 +4708,283 @@ mod tests {
         );
         assert!(table.unaccepted_guest_ports.contains(&8888));
         assert!(table.used_published_ports.is_empty());
+    }
+
+    /// One guest flow through a relay table on a reactor. The guest stand-in
+    /// dialed 192.0.2.10:443; the test says which host server its relay dials.
+    struct RelayedFlow {
+        link: TestLink,
+        interface: Interface,
+        guest: SocketSet<'static>,
+        client: SocketHandle,
+        table: TcpRelayTable,
+        relay_wake: Arc<WakePipe>,
+        id: u64,
+        opened: Instant,
+    }
+
+    impl RelayedFlow {
+        /// The guest's SYN is admitted after `earlier` flows took table
+        /// slots, so past [`FULL_BUFFER_CONNECTIONS`] of them it gets the
+        /// small buffers.
+        fn open(earlier: usize) -> Self {
+            use smoltcp::wire::IpAddress;
+            let mut link = TestLink {
+                queue: Default::default(),
+            };
+            let mut interface = test_interface(&mut link);
+            let relay_wake = Arc::new(WakePipe::new());
+            let reactor = RelayReactor::start(relay_wake.clone(), Arc::new(|| false)).unwrap();
+            let mut table = TcpRelayTable::new(None, EgressPolicy::unrestricted(), vec![], None)
+                .with_reactor(reactor);
+            let gateway = IpAddr::V4(Ipv4Addr::new(100, 96, 0, 1));
+            let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 443);
+            for port in 0..earlier as u16 {
+                assert!(
+                    table.create_tcp_socket(SocketAddr::new(gateway, 10_000 + port), destination)
+                );
+            }
+            let source = SocketAddr::new(gateway, 40_000);
+            assert!(table.create_tcp_socket(source, destination));
+            let id = table.flow_for(source, destination).unwrap();
+            let mut guest = SocketSet::new(vec![]);
+            let client = guest.add(tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+            ));
+            guest
+                .get_mut::<tcp::Socket>(client)
+                .connect(
+                    interface.context(),
+                    (IpAddress::v4(192, 0, 2, 10), 443),
+                    40_000,
+                )
+                .unwrap();
+            Self {
+                link,
+                interface,
+                guest,
+                client,
+                table,
+                relay_wake,
+                id,
+                opened: Instant::now(),
+            }
+        }
+
+        fn client(&mut self) -> &mut tcp::Socket<'static> {
+            self.guest.get_mut(self.client)
+        }
+
+        fn tracked(&self) -> &TrackedConnection {
+            &self.table.connections[&self.id]
+        }
+
+        /// The flow's guest-facing socket in the table.
+        fn socket(&self) -> &tcp::Socket<'static> {
+            self.tracked().set.get(self.tracked().handle)
+        }
+
+        /// One pass of the poll loop. Returns the flow once the guest has
+        /// finished opening it, for the test to start its relay or not.
+        fn poll(&mut self) -> Option<NewTcpConnection> {
+            let now_ms = self.opened.elapsed().as_millis() as i64;
+            let established = poll_round(
+                &mut self.table,
+                &mut self.interface,
+                &mut self.link,
+                &mut self.guest,
+                now_ms,
+            );
+            thread::sleep(Duration::from_millis(1));
+            established.into_iter().next()
+        }
+
+        /// Poll until `done`, relaying the flow to `server` once it is open.
+        fn relay_until(&mut self, server: SocketAddr, mut done: impl FnMut(&mut Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(self) {
+                assert!(Instant::now() < deadline, "the flow stalled");
+                if let Some(mut connection) = self.poll() {
+                    connection.relay_target = RelayTarget::Connect(server);
+                    self.table
+                        .start_relay(connection, self.relay_wake.clone())
+                        .unwrap();
+                }
+            }
+        }
+
+        /// Poll for `time` more, for a relay to queue whatever it will.
+        fn settle(&mut self, time: Duration) {
+            let until = Instant::now() + time;
+            while Instant::now() < until {
+                assert!(self.poll().is_none());
+            }
+        }
+    }
+
+    /// A host server that sends `total` bytes on its one connection as fast
+    /// as they are taken, then closes.
+    fn sending_server(total: usize) -> SocketAddr {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(&vec![7u8; total]);
+        });
+        address
+    }
+
+    #[test]
+    fn a_guest_that_stops_reading_queues_no_more_host_bytes_than_its_send_buffer() {
+        for earlier in [0, FULL_BUFFER_CONNECTIONS] {
+            let server = sending_server(8 * 1024 * 1024);
+            let mut flow = RelayedFlow::open(earlier);
+            // The guest reads nothing: its window closes, the flow's send
+            // buffer fills, and the poll loop is left holding a payload.
+            flow.relay_until(server, |flow| flow.tracked().buffered_proxy_data.is_some());
+            flow.settle(Duration::from_millis(300));
+            let send_buffer = flow.socket().send_capacity();
+            let queued: usize = flow
+                .tracked()
+                .from_proxy
+                .try_iter()
+                .map(|payload| payload.len())
+                .sum();
+            assert!(
+                queued <= send_buffer,
+                "{queued} host bytes queued toward a guest whose send buffer is {send_buffer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guest_that_reads_again_gets_every_host_byte() {
+        let total = 2 * 1024 * 1024;
+        let server = sending_server(total);
+        let mut flow = RelayedFlow::open(FULL_BUFFER_CONNECTIONS);
+        flow.relay_until(server, |flow| flow.tracked().buffered_proxy_data.is_some());
+        flow.settle(Duration::from_millis(100));
+        let mut received = 0;
+        let mut buffer = [0u8; 16 * 1024];
+        flow.relay_until(server, |flow| {
+            while let Ok(read @ 1..) = flow.client().recv_slice(&mut buffer) {
+                received += read;
+            }
+            received == total
+        });
+    }
+
+    #[test]
+    fn a_host_that_stops_reading_queues_no_more_guest_bytes_than_the_receive_buffer() {
+        for earlier in [0, FULL_BUFFER_CONNECTIONS] {
+            let mut flow = RelayedFlow::open(earlier);
+            // The relay is never started, as if its host socket took nothing:
+            // the guest sends until the flow's receive window closes on it.
+            let mut relay = None;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut last_sent = Instant::now();
+            while relay.is_none() || last_sent.elapsed() < Duration::from_millis(300) {
+                assert!(Instant::now() < deadline, "the guest never opened the flow");
+                if flow.client().can_send() {
+                    flow.client().send_slice(&[7u8; 16 * 1024]).unwrap();
+                    last_sent = Instant::now();
+                }
+                relay = flow.poll().or(relay);
+            }
+            let receive_buffer = flow.socket().recv_capacity();
+            let queued: usize = relay
+                .unwrap()
+                .from_smoltcp
+                .try_iter()
+                .map(|payload| payload.len())
+                .sum();
+            assert!(
+                queued <= receive_buffer,
+                "{queued} guest bytes queued toward a host behind a {receive_buffer}-byte receive buffer"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_that_reads_again_gets_every_guest_byte() {
+        let total = 2 * 1024 * 1024;
+        let (received_tx, received_rx) = mpsc::channel();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // A small receive buffer, so the relay's writes soon find the host
+        // socket full while the server is not reading.
+        socket2::SockRef::from(&listener)
+            .set_recv_buffer_size(64 * 1024)
+            .unwrap();
+        let server = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(300));
+            let mut received = Vec::new();
+            let _ = stream.read_to_end(&mut received);
+            let _ = received_tx.send(received.len());
+        });
+        let mut flow = RelayedFlow::open(FULL_BUFFER_CONNECTIONS);
+        let mut sent = 0;
+        let mut received = None;
+        flow.relay_until(server, |flow| {
+            if sent < total && flow.client().can_send() {
+                let chunk = [7u8; 16 * 1024];
+                sent += flow
+                    .client()
+                    .send_slice(&chunk[..chunk.len().min(total - sent)])
+                    .unwrap();
+                if sent == total {
+                    flow.client().close();
+                }
+            }
+            received = received_rx.try_recv().ok();
+            received.is_some()
+        });
+        assert_eq!(received, Some(total));
+    }
+
+    #[test]
+    fn a_host_that_finished_sending_and_reads_slowly_gets_every_guest_byte() {
+        // More than the host's socket buffers take in.
+        let total = 8 * 1024 * 1024;
+        let (received_tx, received_rx) = mpsc::channel();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket2::SockRef::from(&listener)
+            .set_recv_buffer_size(16 * 1024)
+            .unwrap();
+        let server = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Closing first leaves the guest-facing socket in TIME-WAIT as soon
+            // as the guest closes, with its last bytes still on their way here.
+            stream.shutdown(Shutdown::Write).unwrap();
+            thread::sleep(Duration::from_millis(500));
+            let mut received = 0;
+            let mut buffer = [0u8; 16 * 1024];
+            while let Ok(read @ 1..) = stream.read(&mut buffer) {
+                received += read;
+                thread::sleep(Duration::from_millis(1));
+            }
+            let _ = received_tx.send(received);
+        });
+        let mut flow = RelayedFlow::open(0);
+        let mut sent = 0;
+        let mut received = None;
+        flow.relay_until(server, |flow| {
+            if sent < total && flow.client().can_send() {
+                let chunk = [7u8; 16 * 1024];
+                sent += flow
+                    .client()
+                    .send_slice(&chunk[..chunk.len().min(total - sent)])
+                    .unwrap();
+                if sent == total {
+                    flow.client().close();
+                }
+            }
+            received = received_rx.try_recv().ok();
+            received.is_some()
+        });
+        assert_eq!(received, Some(total));
     }
 }

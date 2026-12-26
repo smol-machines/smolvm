@@ -33,6 +33,7 @@
 #   pack-quick      test_pack.sh --quick
 #   gpu             test_gpu.sh  (requires GPU hardware)
 #   engine          test_engine.sh  (Docker API; requires the docker CLI)
+#   after-update    test_branch_after_update.sh  (root; SMOLVM_OLD_BIN: a released smolvm)
 #
 # Non-pass/fail:
 #   bench           bench_vm_startup.sh (prints timing, always exits 0)
@@ -68,6 +69,7 @@ get_suite() {
         packed)      echo "$SCRIPT_DIR/test_machine_packed.sh" ;;
         cli)         echo "$SCRIPT_DIR/test_cli.sh" ;;
         api)         echo "$SCRIPT_DIR/test_api.sh" ;;
+        after-update) echo "$SCRIPT_DIR/test_branch_after_update.sh" ;;
         virtio-net)  echo "$SCRIPT_DIR/test_virtio_net.sh" ;;
         smolfile)    echo "$SCRIPT_DIR/test_smolfile.sh" ;;
         secrets)     echo "$SCRIPT_DIR/test_secrets.sh" ;;

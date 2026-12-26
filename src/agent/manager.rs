@@ -85,7 +85,7 @@ fn vmm_waits_on_io(pid: Pid) -> bool {
         return false;
     };
     tasks.flatten().any(|task| {
-        std::fs::read_to_string(task.path().join("stat"))
+        process::read_proc_text(task.path().join("stat"))
             .ok()
             .and_then(|stat| task_state(&stat))
             == Some('D')
@@ -499,9 +499,15 @@ pub(crate) fn cleanup_dead_vm_runtime_at(
 ) -> Result<()> {
     // What the VMM left running goes before anything of it is reclaimed.
     sweep_machine_leftovers(name, db, runtime);
+    // Best effort, as it is for a running manager: the tmpfs ring's name is
+    // predictable and lives in a directory every uid can write, and the
+    // fallback ring is the machine's own to create. What cleanup refuses to
+    // remove there must not decide a stop, or a deletion that removes the
+    // machine's directory whole anyway.
     #[cfg(target_os = "linux")]
-    launcher::cleanup_cuda_ring_dir(runtime)
-        .map_err(|error| Error::agent("clean CUDA ring directory", error.to_string()))?;
+    if let Err(error) = launcher::cleanup_cuda_ring_dir(runtime) {
+        tracing::warn!(%name, %error, "failed to clean CUDA ring directory");
+    }
 
     if db.dependent_clones(name)?.is_empty() {
         crate::agent::fork::discard_retained_snapshots_at(db, name, &runtime.join("s"))?;
@@ -618,6 +624,49 @@ fn reclaim_ssh_dir(dir: &Path) {
     }
 }
 
+/// Refuse to boot over a packed-layers directory `layers` inside the machine's
+/// data directory `dir` unless every name below `dir` on the way to it, and
+/// `layers` itself, is a directory and not a link.
+///
+/// The boot grants `layers` to the VMM (Landlock) and shares it with the
+/// guest, both by name, and under per-VM uid isolation everything in `dir`
+/// belongs to the VMM's user. A process escaped from the machine could leave a
+/// link at `pack` or `pack/layers`, and the next VMM and its guest would be
+/// handed the directory the link names. A start extracts the pack again when
+/// it finds `layers` linked ([`launcher::LaunchFeatures::with_packed_layers`]),
+/// but it looks before what the previous VMM left running is swept, and a
+/// relaunch that re-attaches the layers (`rewire_packed_layers_if_extracted`)
+/// only reads the marker. So this is checked at launch, once the previous VMM
+/// is gone and nothing of the machine's user is left to swap the directory
+/// afterwards. A missing directory is left for the boot to report, and one
+/// outside `dir` (the shared store, a local image) is not the machine's to
+/// change.
+#[cfg(target_os = "linux")]
+fn refuse_linked_layers_dir(dir: &Path, layers: &Path) -> Result<()> {
+    let Ok(below) = layers.strip_prefix(dir) else {
+        return Ok(());
+    };
+    let reached = below
+        .iter()
+        .map(|name| name.to_str())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+        .and_then(|names| crate::nofollow::pin_dir(dir, &names, false));
+    match reached {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::agent(
+            "start machine",
+            format!(
+                "packed layers directory {} is not a directory of this machine's own \
+                 (a link in its place is refused): {e}\nStart the machine again; if this \
+                 persists, re-create it from the bundle.",
+                layers.display()
+            ),
+        )),
+    }
+}
+
 /// Node-shared, content-addressed pack store: `<vm_cache_root>/_shared`. Each
 /// build-constant pack is extracted here once per node under `<checksum>/`
 /// (root-owned, read-only) and presented to every machine via a per-VM idmapped
@@ -648,14 +697,128 @@ thread_local! {
 ///
 /// The directory belongs to the machine's own user under per-VM uid
 /// isolation, so it is walked as [`crate::nofollow::tree_blocks`] does: a
-/// directory swapped for a link is counted as the link, never entered.
+/// directory swapped for a link is counted as the link, never entered, and
+/// the walk ends at that function's limits. The caller does not walk it
+/// itself: the figure is a [`DiskSampleCache`] sample, `None` as well while a
+/// directory never measured is still being walked.
 #[cfg(target_os = "linux")]
 pub fn disk_used_mb(name: &str) -> Option<u64> {
+    static SAMPLES: DiskSampleCache = DiskSampleCache::new();
     let dir = vm_data_dir(name);
     if !dir.exists() {
         return None;
     }
-    Some(crate::nofollow::tree_blocks(&dir) / (1024 * 1024))
+    let walked = dir.clone();
+    SAMPLES.sample(&dir, Instant::now(), move || {
+        crate::nofollow::tree_blocks(&walked) / (1024 * 1024)
+    })
+}
+
+/// How long a machine's measured disk use is served before its directory is
+/// walked again. The control plane integrates the gauge over minutes-long
+/// intervals, so a sample up to this old is an accurate enough one.
+#[cfg(target_os = "linux")]
+const DISK_SAMPLE_TTL: Duration = Duration::from_secs(30);
+/// How long a caller waits for a walk before it is answered with the sample
+/// before it. A directory of disks, logs and sockets is walked well within
+/// this; one that also holds an unpacked image may not be, and its figure is
+/// then one walk behind.
+#[cfg(target_os = "linux")]
+const DISK_SAMPLE_WAIT: Duration = Duration::from_millis(100);
+/// A sample not renewed for this long belongs to a machine that is gone.
+#[cfg(target_os = "linux")]
+const DISK_SAMPLE_EVICT_AFTER: Duration = Duration::from_secs(600);
+
+/// The disk use of one machine directory as last measured.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct DiskSample {
+    /// The last measurement, and when its walk ended.
+    measured: Option<(u64, Instant)>,
+    /// A walk of the directory is under way.
+    walking: bool,
+}
+
+/// Disk use per machine directory, measured off the request that asks for it.
+/// The machine list maps every machine through [`disk_used_mb`], and a
+/// machine's directory holds as many names as its VMM cares to make there, so
+/// a walk costs what the machine decides: run by each request, one machine
+/// made the list as slow as it liked for every caller, and each request
+/// abandoned meanwhile left one more walk running. Here a directory is walked
+/// by one thread of its own at a time and at most once per
+/// [`DISK_SAMPLE_TTL`], and a caller waits for that thread no longer than
+/// [`DISK_SAMPLE_WAIT`]: past it the sample before is served, and a directory
+/// never measured reports none.
+#[cfg(target_os = "linux")]
+struct DiskSampleCache {
+    samples: Mutex<std::collections::BTreeMap<PathBuf, DiskSample>>,
+    walked: parking_lot::Condvar,
+}
+
+#[cfg(target_os = "linux")]
+impl DiskSampleCache {
+    const fn new() -> Self {
+        Self {
+            samples: Mutex::new(std::collections::BTreeMap::new()),
+            walked: parking_lot::Condvar::new(),
+        }
+    }
+
+    /// The sample for `dir`, starting `walk` on a thread of its own when the
+    /// cached one is missing or older than the TTL and no walk of `dir` is
+    /// running yet.
+    fn sample(
+        &'static self,
+        dir: &Path,
+        now: Instant,
+        walk: impl FnOnce() -> u64 + Send + 'static,
+    ) -> Option<u64> {
+        let mut samples = self.samples.lock();
+        let sample = samples.entry(dir.to_path_buf()).or_default();
+        if let Some((used, at)) = sample.measured {
+            if now.saturating_duration_since(at) < DISK_SAMPLE_TTL {
+                return Some(used);
+            }
+        }
+        if !sample.walking {
+            sample.walking = true;
+            let walked = dir.to_path_buf();
+            let spawned = std::thread::Builder::new()
+                .name("disk-use-walk".into())
+                .spawn(move || {
+                    let used = walk();
+                    let ended = Instant::now();
+                    let mut samples = self.samples.lock();
+                    samples.retain(|_, sample| {
+                        sample.walking
+                            || sample.measured.is_some_and(|(_, at)| {
+                                ended.saturating_duration_since(at) < DISK_SAMPLE_EVICT_AFTER
+                            })
+                    });
+                    samples.insert(
+                        walked,
+                        DiskSample {
+                            measured: Some((used, ended)),
+                            walking: false,
+                        },
+                    );
+                    self.walked.notify_all();
+                });
+            if let Err(error) = spawned {
+                sample.walking = false;
+                tracing::warn!(%error, dir = %dir.display(), "could not start disk use walk");
+            }
+        }
+        self.walked.wait_while_for(
+            &mut samples,
+            |samples| samples.get(dir).is_some_and(|sample| sample.walking),
+            DISK_SAMPLE_WAIT,
+        );
+        samples
+            .get(dir)
+            .and_then(|sample| sample.measured)
+            .map(|(used, _)| used)
+    }
 }
 
 /// macOS host has no VMs (dev stub) — no disk to measure.
@@ -726,6 +889,12 @@ pub fn shared_pack_pointer_path(layers_cache_dir: &std::path::Path) -> PathBuf {
 /// root mounts what it names into the machine. So only a regular file naming a
 /// real shared extraction (an 8-hex checksum directory directly under the
 /// shared pack root) is followed; anything else reads as no pointer.
+///
+/// Every other machine's pack is such an extraction too, so the pointer must
+/// also be the one smolvm published: a file this process keeps to itself
+/// ([`read_kept_file`](crate::nofollow::read_kept_file)), which the uid drop
+/// never hands to the machine's user. Any other file at its name, which that
+/// user could have written or moved there, reads as no pointer.
 pub fn read_shared_pack_pointer(layers_cache_dir: &std::path::Path) -> Option<PathBuf> {
     read_shared_pack_pointer_in(layers_cache_dir, &shared_pack_cache_root())
 }
@@ -735,11 +904,11 @@ fn read_shared_pack_pointer_in(
     shared_root: &std::path::Path,
 ) -> Option<PathBuf> {
     let pointer = shared_pack_pointer_path(layers_cache_dir);
-    let raw = match crate::nofollow::read_file(&pointer, 4096) {
+    let raw = match crate::nofollow::read_kept_file(&pointer, 4096) {
         Ok(raw) => String::from_utf8(raw).ok()?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
-            tracing::warn!(pointer = %pointer.display(), %error, "shared pack pointer is not a small regular file; ignoring it");
+            tracing::warn!(pointer = %pointer.display(), %error, "shared pack pointer is not a small regular file smolvm published; ignoring it");
             return None;
         }
     };
@@ -848,19 +1017,51 @@ pub fn apply_live_egress_policy(
     })
 }
 
-#[allow(missing_docs)]
+/// How long a change to a running machine's allow list waits for another one:
+/// a change holds the lock for a record write and a socket round trip, so a
+/// holder past this is stuck. The lock file is in the machine's directory,
+/// where its VMM can take it too, and a caller (an API handler among them)
+/// must not wait on it forever.
+const LIVE_EGRESS_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Take the lock a change to running machine `name`'s allow list holds, so
+/// changes from the CLI and from a server apply one at a time. Waits up to
+/// `LIVE_EGRESS_LOCK_TIMEOUT` for whoever holds it, then fails with a
+/// conflict; async code calls this on a blocking thread.
 pub fn lock_live_egress(name: &str) -> Result<std::fs::File> {
-    lock_live_egress_at(&vm_data_dir(name).join("egress-update.lock"))
+    lock_live_egress_at(
+        &vm_data_dir(name).join("egress-update.lock"),
+        name,
+        LIVE_EGRESS_LOCK_TIMEOUT,
+    )
 }
 
-fn lock_live_egress_at(path: &Path) -> Result<std::fs::File> {
+fn lock_live_egress_at(path: &Path, name: &str, timeout: Duration) -> Result<std::fs::File> {
+    let fail = |error: std::io::Error| Error::agent("egress update lock", error.to_string());
     // In the machine's directory, which its VMM may own: never created or
-    // opened through a link left at the name.
-    let file = crate::nofollow::lock_file(path)
-        .map_err(|error| Error::agent("egress update lock", error.to_string()))?;
-    super::fork::lock_file_exclusive(&file)
-        .map_err(|error| Error::agent("egress update lock", error.to_string()))?;
-    Ok(file)
+    // opened through a link left at the name, and never waited on without
+    // limit, since that VMM can keep it locked.
+    let file = crate::nofollow::lock_file(path).map_err(fail)?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Error::agent_conflict(
+                    "egress update lock",
+                    format!(
+                        "another change to machine '{name}''s allow list has held it for over {}s; \
+                         try again once it finishes, or stop the machine to change its egress",
+                        timeout.as_secs_f32()
+                    ),
+                ))
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(fail(error)),
+        }
+    }
 }
 
 fn live_egress_refusal(reason: String, with_rules: bool) -> String {
@@ -1030,23 +1231,72 @@ pub(crate) fn allocate_live_port(name: &str, guest: u16) -> Result<u16> {
     Ok(mapping.0)
 }
 
+/// The longest reply read from a live-change socket: `ok`, `ok <host>:<guest>`
+/// or one `error: <reason>` line.
+const MAX_LIVE_REPLY: usize = 64 * 1024;
+/// How long a live-change socket has to take a request and answer it.
+const LIVE_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn send_live_request(
     name: &str,
     socket: &str,
     rendered: &str,
 ) -> std::result::Result<String, String> {
-    use std::io::{Read, Write};
-    let mut stream = connect_machine_socket(name, socket, Duration::from_secs(2))?;
+    let stream = connect_machine_socket(name, socket, Duration::from_secs(2))?;
+    exchange_live_request(stream, rendered, LIVE_CHANGE_TIMEOUT)
+}
+
+/// Send `rendered` on `stream` and return what its peer answers before it
+/// closes. The peer is the machine's boot process, which under per-VM uid
+/// isolation may be the machine's own user: its reply is the machine's input,
+/// like the rest of its directory. It may answer without end, a byte at a
+/// time, or never read what it is sent, so the reply is capped at
+/// [`MAX_LIVE_REPLY`] and the exchange has one deadline `timeout` ahead: no
+/// read or write starts past it, and none waits longer than `timeout`.
+fn exchange_live_request(
+    mut stream: crate::platform::uds::UdsStream,
+    rendered: &str,
+    timeout: Duration,
+) -> std::result::Result<String, String> {
+    use std::io::{ErrorKind, Read, Write};
+    // A piece at a time: the write timeout starts again for each buffer the
+    // kernel fills, so one write of a long request could wait it out many times.
+    const PIECE: usize = 16 * 1024;
+    let deadline = Instant::now() + timeout;
+    let timed_out = || format!("no reply within {} s", timeout.as_secs());
+    let failed = |e: std::io::Error| match e.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => timed_out(),
+        _ => e.to_string(),
+    };
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .and_then(|()| stream.write_all(rendered.as_bytes()))
-        .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(|e| e.to_string())?;
-    let mut reply = String::new();
+    for piece in rendered.as_bytes().chunks(PIECE) {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        stream.write_all(piece).map_err(failed)?;
+    }
     stream
-        .read_to_string(&mut reply)
+        .shutdown(std::net::Shutdown::Write)
         .map_err(|e| e.to_string())?;
-    Ok(reply)
+    let mut reply = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return String::from_utf8(reply).map_err(|_| "reply is not UTF-8".into()),
+            Ok(read) if read > MAX_LIVE_REPLY - reply.len() => {
+                return Err("reply exceeds byte limit".into())
+            }
+            Ok(read) => reply.extend_from_slice(&buffer[..read]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(failed(e)),
+        }
+    }
 }
 
 /// Connect to socket `socket` in machine `name`'s directory, refusing what is
@@ -1311,7 +1561,7 @@ pub struct EgressSignal {
     /// `stratum` for a miner's pool login.
     pub label: String,
     /// What matched: the name asked in a DNS question or a TLS ClientHello,
-    /// or `ip:port`.
+    /// or `ip:port` (the bare `ip` for an ICMP echo).
     pub dest: String,
     /// How many times it was recorded in the recent log. A repeat within a
     /// minute is recorded once, so this counts minutes with activity, roughly.
@@ -4343,6 +4593,13 @@ impl AgentManager {
                 })
                 .collect();
         }
+        #[cfg(unix)]
+        let volume_paths: Vec<PathBuf> = volume_devices
+            .iter()
+            .map(|disk| disk.path.clone())
+            .collect();
+        #[cfg(not(unix))]
+        let volume_paths: Vec<PathBuf> = Vec::new();
         let extra_disks = {
             let mut __d = features.extra_disks;
             // `--disk` values recorded on the machine, re-attached on every start
@@ -4394,12 +4651,7 @@ impl AgentManager {
                 .clone()
                 .unwrap_or_else(|| self.vsock_socket.with_file_name("control.sock")),
         );
-        exclusive_paths.extend(
-            extra_disks
-                .iter()
-                .filter(|(_, read_only, _)| !read_only)
-                .map(|(path, _, _)| path.clone()),
-        );
+        exclusive_paths.extend(owned_extra_disks(&extra_disks, &volume_paths));
         // Own disks and runtime paths before formatting or clearing old files.
         // The same ticket becomes child ownership before the helper boots.
         let provisional = self.name().map(|name| {
@@ -4659,9 +4911,16 @@ impl AgentManager {
                     )
                 })?;
                 // Kept from the machine's user: the read-only restore input,
-                // and the host's own ssh identity for the machine (host and
+                // the host's own ssh identity for the machine (host and
                 // client keys only this host uses; it refuses them once they
-                // belong to anyone else).
+                // belong to anyone else), and the shared-pack pointer, which
+                // says whose pack root mounts into the machine and is
+                // followed only as a file this process kept. One an earlier
+                // engine published gets the kept mode before the first
+                // handover, while the directory is still this process's own.
+                let pack_pointer = d.join(SHARED_PACK_POINTER);
+                #[cfg(target_os = "linux")]
+                crate::nofollow::keep_file(&pack_pointer);
                 crate::process::chown_tree_except(
                     d,
                     uid,
@@ -4669,6 +4928,7 @@ impl AgentManager {
                     &[
                         &d.join(crate::portable_checkpoint::READONLY_INPUT_DIR),
                         &d.join("ssh"),
+                        &pack_pointer,
                     ],
                 )
                 .map_err(|e| Error::agent("chown vm data dir for uid drop", e.to_string()))?;
@@ -4742,14 +5002,28 @@ impl AgentManager {
             }
             None
         };
+        // The machine's own extraction (or the mountpoint above) is in its data
+        // directory, which its VMM's user owns: never boot over a link there.
+        #[cfg(target_os = "linux")]
+        if let (Some(layers), Some(dir)) =
+            (features.packed_layers_dir.as_deref(), data_dir.as_deref())
+        {
+            refuse_linked_layers_dir(dir, layers)?;
+        }
 
         // Supplied credential values ride in the boot process's own
-        // environment, never in the boot config written below.
-        let credential_env = features
-            .credentials
-            .as_mut()
-            .map(|launch| launch.child_env())
-            .unwrap_or_default();
+        // environment, never in the boot config written below. A branch may
+        // use its golden's, which are those held for the golden as it is now.
+        let credential_env = match features.credentials.as_mut() {
+            Some(launch) => {
+                let golden = match launch.golden() {
+                    Some(golden) => crate::db::SmolvmDb::open()?.get_vm(golden)?,
+                    None => None,
+                };
+                launch.child_env(golden.as_ref())
+            }
+            None => Vec::new(),
+        };
         // On a pod network no interceptor signs for the guest, so its trust needs nothing.
         let credential_trust = features
             .credentials
@@ -4879,6 +5153,18 @@ impl AgentManager {
         let boot_exe =
             vm_boot_executable().map_err(|e| Error::agent("find smolvm binary", e.to_string()))?;
         let mut cmd = std::process::Command::new(&boot_exe);
+        // A VMM with its own uid is kept away from this process's files so that
+        // a guest→VMM escape finds no host secret, and this process's
+        // environment holds those too: a registry `password_env`,
+        // SMOL_CLOUD_TOKEN, other machines' credential variables, whatever else
+        // the unit file exports. exec would copy them into the VMM's memory
+        // before the drop, so it starts with only what its own boot reads.
+        if uid_drop_active {
+            cmd.env_clear().envs(isolated_boot_env(
+                config.credentials.as_ref(),
+                std::env::vars_os(),
+            ));
+        }
         if let Some(service) = crate::network::launch::guest_host_service()
             .map_err(|reason| Error::config("configure guest rollout ingress", reason))?
         {
@@ -5648,7 +5934,8 @@ impl AgentManager {
             // no-op for it. See process::free_vm_uid.
             crate::process::free_vm_uid(&vm_uid_registry_dir(), &dir);
             if dir.exists() {
-                if let Err(e) = std::fs::remove_dir_all(&dir) {
+                // not `std::fs::remove_dir_all`: the machine chose the depth
+                if let Err(e) = crate::util::remove_dir_all_flat(&dir) {
                     tracing::debug!(
                         error = %e,
                         path = %dir.display(),
@@ -6238,6 +6525,23 @@ impl AgentManager {
     }
 }
 
+/// The extra disks a launch owns until it has stopped: the writable ones, but
+/// none that is a volume's device. The kernel hands a device's number to the
+/// next volume as soon as this one is let go, which is before the machine that
+/// had it is done stopping: owned, a machine resuming on that number was
+/// refused as touching the disk of the one still pausing (2026-12-24). The
+/// volume store already attaches a volume to one machine at a time.
+fn owned_extra_disks(
+    disks: &[(PathBuf, bool, crate::data::disk::DiskFormat)],
+    volumes: &[PathBuf],
+) -> Vec<PathBuf> {
+    disks
+        .iter()
+        .filter(|(path, read_only, _)| !read_only && !volumes.contains(path))
+        .map(|(path, _, _)| path.clone())
+        .collect()
+}
+
 fn refuse_live_launch_pid(pid: crate::process::Pid) -> Result<()> {
     if let Some(held) = process::held_after_kill(pid) {
         // Its files and published ports stay open until the kernel lets it
@@ -6421,6 +6725,52 @@ fn boot_failure_reason(
     }
 }
 
+/// Whether a boot process that drops to its machine's own uid inherits this
+/// process's variable `name`. Only the settings a boot is configured through
+/// do: smolvm's and libkrun's own, the loader's, where state and temporary
+/// files go, logging, the host trust store the credential interceptor reads,
+/// and those of the host graphics, video and CUDA drivers a `--gpu` or `--cuda`
+/// machine's VMM loads. Anything else is this process's alone.
+fn isolated_boot_inherits(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "RUST_LOG",
+        "RUST_BACKTRACE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SMOL_NO_HOT_RELOAD",
+    ];
+    const PREFIXES: &[&str] = &[
+        "SMOLVM_", "KRUN_", "LD_", "XDG_", "VIRGL_", "VK_", "MESA_", "LIBGL_", "EGL_", "__EGL_",
+        "__GLX_", "__NV_", "LIBVA_", "CUDA_", "NVIDIA_",
+    ];
+    NAMES.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// The part of this process's environment, `host`, that a boot process which
+/// drops to its machine's own uid starts with: the settings
+/// [`isolated_boot_inherits`] names, and the host variables the machine's own
+/// credential bindings read (`credentials`), which its interceptor resolves
+/// there on every request. A binding whose value is supplied names no host
+/// variable ([`crate::credentials::CredentialLaunch::child_env`]).
+fn isolated_boot_env(
+    credentials: Option<&crate::credentials::CredentialLaunch>,
+    host: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let bound: std::collections::BTreeSet<&str> = credentials
+        .iter()
+        .flat_map(|launch| launch.sources.values())
+        .filter_map(|source| source.from_env.as_deref())
+        .collect();
+    host.filter(|(name, _)| {
+        name.to_str()
+            .is_some_and(|name| isolated_boot_inherits(name) || bound.contains(name))
+    })
+    .collect()
+}
+
 /// The binary a VM boots as (`<it> _boot-vm`): the embedder's registered boot
 /// helper or `SMOLVM_BOOT_BINARY`, else this executable. An embedding SDK's host
 /// process (`node`, `python`) cannot boot a VM itself, so its VMs run the helper.
@@ -6435,6 +6785,23 @@ pub(crate) fn vm_boot_executable() -> std::io::Result<PathBuf> {
 mod tests {
     /// A live replace keeps the ports this run picked itself, without
     /// publishing one twice when the configured set already names its host port.
+    #[test]
+    fn a_launch_does_not_own_the_reusable_device_of_a_volume() {
+        let disk = |path: &str, read_only| {
+            let format = crate::data::disk::DiskFormat::Raw;
+            (PathBuf::from(path), read_only, format)
+        };
+        let disks = [
+            disk("/data/extra.raw", false),
+            disk("/data/shared.raw", true),
+            disk("/dev/ublkb0", false),
+        ];
+        assert_eq!(
+            owned_extra_disks(&disks, &["/dev/ublkb0".into()]),
+            [PathBuf::from("/data/extra.raw")]
+        );
+    }
+
     #[test]
     fn a_live_replace_keeps_the_runs_own_ports() {
         let set = |ports: &[(u16, u16)], allocated: &[(u16, u16)]| -> Vec<(u16, u16)> {
@@ -6619,14 +6986,18 @@ mod tests {
 
     #[test]
     fn live_egress_updates_of_one_machine_run_one_at_a_time() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("egress-update.lock");
-        let held = super::lock_live_egress_at(&path).unwrap();
+        let timeout = super::LIVE_EGRESS_LOCK_TIMEOUT;
+        let held = super::lock_live_egress_at(&path, "worker", timeout).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         let waiter = {
             let path = path.clone();
             std::thread::spawn(move || {
-                let second = super::lock_live_egress_at(&path).unwrap();
+                let second = super::lock_live_egress_at(&path, "worker", timeout).unwrap();
                 sender.send(()).unwrap();
                 drop(second);
             })
@@ -6639,6 +7010,31 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         waiter.join().unwrap();
+    }
+
+    /// The lock file is in the machine's directory, so a holder that never
+    /// lets go can be the machine's own VMM as well as a stuck change: it
+    /// costs a waiter a bounded wait and a conflict, never a hang.
+    #[test]
+    fn a_held_live_egress_lock_times_out_with_a_conflict() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("egress-update.lock");
+        // Another open of the file, as a VMM that made or opened it would hold.
+        let holder = std::fs::File::create(&path).unwrap();
+        holder.lock().unwrap();
+        let started = std::time::Instant::now();
+        let refused =
+            super::lock_live_egress_at(&path, "stuck", std::time::Duration::from_millis(300))
+                .expect_err("a held lock times out");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(refused.code(), "CONFLICT");
+        assert!(refused.to_string().contains("machine 'stuck'"), "{refused}");
+        drop(holder);
+        super::lock_live_egress_at(&path, "stuck", super::LIVE_EGRESS_LOCK_TIMEOUT).unwrap();
     }
 
     #[test]
@@ -7418,6 +7814,77 @@ mod tests {
         assert!(!should_retry_kvm_enomem(3, false, false));
     }
 
+    /// Under the per-VM uid drop a boot process starts with the settings a
+    /// boot reads and the host variables its own credential bindings name,
+    /// never with the rest of what this process was started with.
+    #[test]
+    fn an_isolated_boot_inherits_settings_and_its_own_credential_variables_only() {
+        let host = || {
+            [
+                ("PATH", "/usr/bin"),
+                ("HOME", "/var/lib/smolvm"),
+                ("SMOLVM_SECCOMP", "enforce"),
+                ("SMOLVM_LANDLOCK", "enforce"),
+                ("LD_LIBRARY_PATH", "/opt/smolvm/lib"),
+                ("KRUN_GPU_BACKEND", "2d"),
+                ("SSL_CERT_FILE", "/etc/ssl/corp.pem"),
+                ("CUDA_VISIBLE_DEVICES", "0"),
+                ("A_KEY", "value-a"),
+                ("B_KEY", "value-b"),
+                // a registry `password_env`, the cloud token, another machine's
+                // credential variable and a key the unit file exports
+                ("GHCR_TOKEN", "registry-password"),
+                ("SMOL_CLOUD_TOKEN", "cloud-token"),
+                ("OTHER_MACHINE_KEY", "value-other"),
+                ("AWS_SECRET_ACCESS_KEY", "cloud-key"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+        };
+        let names = |launch: Option<&crate::credentials::CredentialLaunch>| -> Vec<String> {
+            isolated_boot_env(launch, host())
+                .into_iter()
+                .map(|(name, _)| name.into_string().unwrap())
+                .collect()
+        };
+        let settings = [
+            "PATH",
+            "HOME",
+            "SMOLVM_SECCOMP",
+            "SMOLVM_LANDLOCK",
+            "LD_LIBRARY_PATH",
+            "KRUN_GPU_BACKEND",
+            "SSL_CERT_FILE",
+            "CUDA_VISIBLE_DEVICES",
+        ];
+        assert_eq!(names(None), settings);
+
+        // Bindings this host's operator defined read their host variables.
+        let policy = crate::credentials::CredentialPolicy {
+            credentials: vec![
+                crate::credentials::parse_credential_flag("a=A_KEY@api.a.com").unwrap(),
+                crate::credentials::parse_credential_flag("b=B_KEY@api.b.com").unwrap(),
+            ],
+        };
+        let mut launch = crate::credentials::CredentialLaunch::from_parts(
+            "isolated-boot-env-test",
+            &policy,
+            &Default::default(),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            names(Some(&launch)),
+            [&settings[..], &["A_KEY", "B_KEY"]].concat()
+        );
+
+        // Bindings whose values are only ever supplied name no host variable.
+        launch.supplied_only = true;
+        launch.child_env(None);
+        assert_eq!(names(Some(&launch)), settings);
+    }
+
     #[test]
     #[cfg(unix)]
     fn managed_cuda_daemon_is_mandatory_for_automatic_forking() {
@@ -7892,6 +8359,88 @@ mod tests {
         );
         assert!(features.packed_layers_dir.is_none());
     }
+
+    /// The tmpfs ring's name is anyone's to take in `/dev/shm`. An entry
+    /// cleanup refuses to remove there is left alone, and the rest of the
+    /// machine's teardown still runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_squatted_cuda_ring_name_does_not_fail_runtime_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::db::SmolvmDb::open_at(&temp.path().join("smolvm.db")).unwrap();
+        let runtime = temp.path().join("machine");
+        std::fs::create_dir_all(runtime.join("s")).unwrap();
+        let squatted = launcher::cuda_ring_tmpfs_path(&runtime);
+        std::fs::write(&squatted, b"not a ring").unwrap();
+
+        let result = cleanup_dead_vm_runtime_at("squatted", &db, &runtime);
+        let left_alone = std::fs::read(&squatted);
+        std::fs::remove_file(&squatted).unwrap();
+
+        result.unwrap();
+        assert_eq!(left_alone.unwrap(), b"not a ring");
+        assert!(!runtime.join("s").exists());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod disk_sample_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// However long the walk of a machine's directory takes, a caller is
+    /// answered within the wait, and the directory is walked by one thread at
+    /// a time and once per TTL.
+    #[test]
+    fn a_slow_walk_runs_once_and_holds_no_caller() {
+        static SAMPLES: DiskSampleCache = DiskSampleCache::new();
+        static WALKS: AtomicUsize = AtomicUsize::new(0);
+        // A walk that ends when `held` is dropped, measuring `used`.
+        fn walk(held: std::sync::mpsc::Receiver<()>, used: u64) -> impl FnOnce() -> u64 + Send {
+            move || {
+                WALKS.fetch_add(1, Ordering::SeqCst);
+                let _ = held.recv();
+                used
+            }
+        }
+        let ended = || std::sync::mpsc::channel::<()>().1;
+        let dir = Path::new("/machine");
+
+        // an ordinary directory: measured while the caller waits (a loaded
+        // host may take a second look), and not again while the sample is fresh
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(30);
+        while SAMPLES.sample(dir, now, walk(ended(), 7)) != Some(7) {
+            assert!(Instant::now() < deadline, "the first walk never ended");
+        }
+        assert_eq!(SAMPLES.sample(dir, now, walk(ended(), 8)), Some(7));
+        assert_eq!(WALKS.load(Ordering::SeqCst), 1);
+
+        // the sample has aged and the walk does not end: the caller is given
+        // the sample before it, and the next caller starts no second walk
+        let later = Instant::now() + DISK_SAMPLE_TTL;
+        let (release, held) = std::sync::mpsc::channel();
+        let asked = Instant::now();
+        assert_eq!(SAMPLES.sample(dir, later, walk(held, 9)), Some(7));
+        assert!(asked.elapsed() >= DISK_SAMPLE_WAIT);
+        assert!(asked.elapsed() < DISK_SAMPLE_TTL);
+        assert_eq!(SAMPLES.sample(dir, later, walk(ended(), 8)), Some(7));
+        assert_eq!(WALKS.load(Ordering::SeqCst), 2);
+        // a directory never measured has no sample to give meanwhile
+        let (release_other, held_other) = std::sync::mpsc::channel();
+        let other = Path::new("/other-machine");
+        assert_eq!(SAMPLES.sample(other, later, walk(held_other, 1)), None);
+
+        // the walk ends: what it measured is the sample, and nothing walks
+        // the directory again to serve it
+        drop(release);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while SAMPLES.sample(dir, later, walk(ended(), 8)) != Some(9) {
+            assert!(Instant::now() < deadline, "the walk never ended");
+        }
+        assert_eq!(WALKS.load(Ordering::SeqCst), 3);
+        drop(release_other);
+    }
 }
 
 #[cfg(test)]
@@ -7981,5 +8530,113 @@ mod shared_pack_pointer_tests {
             point(&link);
             assert_eq!(read_shared_pack_pointer_in(&layers, &root), None);
         }
+    }
+
+    /// The machine's user owns its data directory: a link it left at `pack`
+    /// or `pack/layers` is never booted over, whatever it names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linked_layers_dir_in_the_machine_dir_is_refused() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let elsewhere = temp.path().join("host");
+        std::fs::create_dir_all(elsewhere.join("layers")).unwrap();
+        let machine = temp.path().join("machine");
+        let pack = machine.join("pack");
+        let layers = pack.join("layers");
+        std::fs::create_dir_all(&layers).unwrap();
+
+        // its own extraction, the shared store's mountpoint, a directory that
+        // is not the machine's, and one the boot will report missing
+        assert!(refuse_linked_layers_dir(&machine, &layers).is_ok());
+        assert!(refuse_linked_layers_dir(&machine, &pack).is_ok());
+        assert!(refuse_linked_layers_dir(&machine, &elsewhere).is_ok());
+        assert!(refuse_linked_layers_dir(&machine, &pack.join("gone")).is_ok());
+
+        std::fs::rename(&layers, pack.join("layers.real")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &layers).unwrap();
+        assert!(refuse_linked_layers_dir(&machine, &layers).is_err());
+        // a link to nothing is a link, not a missing directory
+        std::fs::remove_file(&layers).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("nothing"), &layers).unwrap();
+        assert!(refuse_linked_layers_dir(&machine, &layers).is_err());
+
+        std::fs::rename(&pack, machine.join("pack.real")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &pack).unwrap();
+        assert!(refuse_linked_layers_dir(&machine, &pack).is_err());
+        assert!(refuse_linked_layers_dir(&machine, &layers).is_err());
+    }
+
+    /// Another machine's pack is a shared extraction too, so a well-formed
+    /// pointer is followed only as the file smolvm published and kept. The
+    /// machine's user can put a file of its own at the name, or move one root
+    /// left in its directory there; neither is root's own pointer.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires root to hand the pointer's directory to a machine's user"]
+    fn a_shared_pack_pointer_the_machines_user_put_there_is_not_followed() {
+        use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("smolvm-pack");
+        let own = root.join("0badf00d");
+        let other = root.join("0ddba11a");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let own = own.canonicalize().unwrap();
+        let machine = temp.path().join("machine");
+        let layers = machine.join("pack");
+        std::fs::create_dir_all(&layers).unwrap();
+        let pointer = shared_pack_pointer_path(&layers);
+        let hand_over = || {
+            crate::nofollow::keep_file(&pointer);
+            crate::process::chown_tree_except(&machine, 2_000_000, 2_000_000, &[&pointer]).unwrap();
+            assert_eq!(std::fs::metadata(&machine).unwrap().uid(), 2_000_000);
+        };
+        // a file at the pointer's name, as a compromised VMM leaves it there:
+        // its own, or one of root's in the directory renamed
+        let plant = |uid: u32, mode: u32| {
+            let _ = std::fs::remove_file(&pointer);
+            std::fs::write(&pointer, other.to_string_lossy().as_bytes()).unwrap();
+            std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(mode)).unwrap();
+            chown(&pointer, Some(uid), Some(uid)).unwrap();
+        };
+
+        // the uid drop hands the machine its directory and keeps the pointer
+        crate::artifact_cache::atomic_publish_pointer(&pointer, &own).unwrap();
+        hand_over();
+        assert_eq!(std::fs::metadata(&pointer).unwrap().uid(), 0);
+        assert_eq!(
+            read_shared_pack_pointer_in(&layers, &root),
+            Some(own.clone())
+        );
+
+        // the machine's own file
+        plant(2_000_000, 0o600);
+        assert_eq!(read_shared_pack_pointer_in(&layers, &root), None);
+        plant(2_000_000, 0o400);
+        assert_eq!(read_shared_pack_pointer_in(&layers, &root), None);
+        // the log root opened for the VMM's stderr, as umasks 022 and 077
+        // leave it, and a checkpoint's shared disk backing
+        for mode in [0o644, 0o600, 0o444] {
+            plant(0, mode);
+            assert_eq!(read_shared_pack_pointer_in(&layers, &root), None);
+            // nor does the next uid drop make it the pointer
+            hand_over();
+            assert_eq!(read_shared_pack_pointer_in(&layers, &root), None);
+        }
+
+        // a pointer an earlier engine published (0600) for a machine that
+        // has not started yet is still root's in root's directory: kept
+        // across its first uid drop
+        std::fs::remove_dir_all(&machine).unwrap();
+        std::fs::create_dir_all(&layers).unwrap();
+        std::fs::write(&pointer, own.to_string_lossy().as_bytes()).unwrap();
+        std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_shared_pack_pointer_in(&layers, &root),
+            Some(own.clone())
+        );
+        hand_over();
+        assert_eq!(read_shared_pack_pointer_in(&layers, &root), Some(own));
     }
 }

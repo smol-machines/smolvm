@@ -2052,7 +2052,107 @@ pub fn allocate_vm_uid(
     key_dir: &std::path::Path,
     vm_key: &str,
 ) -> std::io::Result<u32> {
-    allocate_vm_uid_unless(registry_dir, key_dir, vm_key, uid_has_processes)
+    let volumes = crate::api::handlers::volumes::volumes_base();
+    let pods = std::path::Path::new(POD_SHARE_HOST_ROOT);
+    allocate_vm_uid_unless(registry_dir, key_dir, vm_key, vm_uid_in_use(&volumes, pods))
+}
+
+/// Where the containerd shim keeps what it shares with each pod's machine, as
+/// `<sandbox>/podshare/<container>`: a location of its own, as the engine
+/// refuses to mount the OCI bundle's, under `/run/containerd`.
+pub const POD_SHARE_HOST_ROOT: &str = "/var/lib/containerd-shim-smolvm";
+
+/// The probe [`allocate_vm_uid`] puts to a free uid: whether a process still
+/// runs as it ([`uid_has_processes`]), or a node volume under `volumes` or a
+/// pod's files under `pods` still belong to it ([`node_volume_owners`] and
+/// [`pod_share_owners`], read once, when first needed).
+#[cfg(target_os = "linux")]
+fn vm_uid_in_use<'a>(
+    volumes: &'a std::path::Path,
+    pods: &'a std::path::Path,
+) -> impl FnMut(u32) -> std::io::Result<bool> + 'a {
+    let mut file_owners = None;
+    move |uid| {
+        if uid_has_processes(uid)? {
+            return Ok(true);
+        }
+        if file_owners.is_none() {
+            let mut owners = node_volume_owners(volumes)?;
+            owners.extend(pod_share_owners(pods)?);
+            file_owners = Some(owners);
+        }
+        Ok(file_owners
+            .as_ref()
+            .is_some_and(|owners| owners.contains(&uid)))
+    }
+}
+
+/// The uids that own the copies of a pod's volumes, Secrets among them, that
+/// the containerd shim made under `pods`: `<sandbox>/podshare/<container>/mounts`,
+/// every directory above which is root's. A share goes with its sandbox, but
+/// only after the machine, and one whose shim or node died first stays: the
+/// next pod given that uid could read it.
+#[cfg(target_os = "linux")]
+fn pod_share_owners(pods: &std::path::Path) -> std::io::Result<std::collections::HashSet<u32>> {
+    use std::os::unix::fs::MetadataExt;
+    // Gone, or never made: a sandbox deleted meanwhile, a node without pods.
+    let missing = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    };
+    let list = |dir: &std::path::Path| -> std::io::Result<Vec<std::path::PathBuf>> {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => entries.map(|entry| Ok(entry?.path())).collect(),
+            Err(error) if missing(&error) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    };
+    let mut owners = std::collections::HashSet::new();
+    for sandbox in list(pods)? {
+        for container in list(&sandbox.join("podshare"))? {
+            match std::fs::symlink_metadata(container.join("mounts")) {
+                Ok(metadata) => {
+                    owners.insert(metadata.uid());
+                }
+                Err(error) if missing(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(owners)
+}
+
+/// The uids that own a node volume, a directory directly under `volumes`. A
+/// volume is handed to the uid of the machine that boots with it and outlives
+/// that machine, so a uid freed with its machine is free only once no volume
+/// is still its own (each was deleted, or handed to the next machine that
+/// mounts it): the next machine given that uid would own the volume, and a
+/// fork clone of it, which runs without Landlock, could read and write it.
+#[cfg(target_os = "linux")]
+fn node_volume_owners(
+    volumes: &std::path::Path,
+) -> std::io::Result<std::collections::HashSet<u32>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut owners = std::collections::HashSet::new();
+    let entries = match std::fs::read_dir(volumes) {
+        Ok(entries) => entries,
+        // no volume was ever provisioned on this node
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(owners),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        // the entry itself, never what a link there names
+        match entry?.metadata() {
+            Ok(metadata) => {
+                owners.insert(metadata.uid());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // deleted meanwhile
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(owners)
 }
 
 /// Whether any process runs as `uid`. A uid freed with its machine is free
@@ -2077,13 +2177,13 @@ fn uid_has_processes(uid: u32) -> std::io::Result<bool> {
 }
 
 /// [`allocate_vm_uid`] with the probe that says whether a uid is still in use
-/// by a process.
+/// by a process or a node volume.
 #[cfg(target_os = "linux")]
 fn allocate_vm_uid_unless(
     registry_dir: &std::path::Path,
     key_dir: &std::path::Path,
     vm_key: &str,
-    in_use: impl Fn(u32) -> std::io::Result<bool>,
+    mut in_use: impl FnMut(u32) -> std::io::Result<bool>,
 ) -> std::io::Result<u32> {
     std::fs::create_dir_all(registry_dir)?;
     let _registry_lock = lock_uid_registry(registry_dir)?;
@@ -2122,7 +2222,8 @@ fn allocate_vm_uid_unless(
             }
             let _ = std::fs::remove_file(&marker); // stale → reclaim below
         }
-        // a process left running as the uid would own the machine given it
+        // a process left running as the uid would own the machine given it,
+        // and that machine would own a node volume left belonging to the uid
         if in_use(uid)? {
             continue;
         }
@@ -2416,9 +2517,13 @@ pub(crate) fn mark_checkpoint_backing(file: &std::fs::File) -> std::io::Result<b
 ///
 /// The tree may already belong to the VM's uid (every launch after the
 /// first), whose VMM could be swapping entries for links while root walks it.
-/// So each directory is opened once without following links, and every child
+/// So each directory is opened without following links, and every child
 /// is inspected and chowned relative to that open directory, never by a path
 /// a link could redirect; a directory replaced by a link is not entered.
+///
+/// A directory changes hands after everything in it, and `path` itself last:
+/// a walk that failed leaves `path` with its old owner, so a caller that
+/// skips a tree its uid already owns repeats the walk instead.
 #[cfg(target_os = "linux")]
 pub(crate) fn chown_tree_except(
     path: &std::path::Path,
@@ -2451,27 +2556,29 @@ pub(crate) fn chown_tree_except(
     // SAFETY: fd was just opened and is owned here.
     let parent_fd = unsafe { OwnedFd::from_raw_fd(fd) };
     if name.is_empty() {
-        return chown_children(&parent_fd, parent, uid, gid, excluded);
+        return chown_children(parent_fd, parent, uid, gid, excluded).map(drop);
     }
-    chown_entry(parent_fd.as_raw_fd(), &name, path, uid, gid, excluded)
+    if !chown_entry(parent_fd.as_raw_fd(), &name, uid, gid)? {
+        return Ok(());
+    }
+    let Some(root) = open_dir_at(parent_fd.as_raw_fd(), &name)? else {
+        return Ok(());
+    };
+    let root = chown_children(root, path, uid, gid, excluded)?;
+    std::os::unix::fs::fchown(&root, Some(uid), Some(gid))
 }
 
-/// Chown one entry of the open directory `dir` (named `name`, at `path`), and
-/// everything under it when it is a real directory.
+/// Chown one entry of the open directory `dir` (named `name`), unless it is a
+/// directory: that is reported (`true`) for the caller to enter, and changes
+/// hands once everything in it has.
 #[cfg(target_os = "linux")]
 fn chown_entry(
     dir: std::os::fd::RawFd,
     name: &std::ffi::OsStr,
-    path: &std::path::Path,
     uid: u32,
     gid: u32,
-    excluded: &[&std::path::Path],
-) -> std::io::Result<()> {
-    use std::os::fd::{FromRawFd, OwnedFd};
+) -> std::io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
-    if excluded.contains(&path) {
-        return Ok(());
-    }
     let c = std::ffi::CString::new(name.as_bytes())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -2480,6 +2587,9 @@ fn chown_entry(
         return Err(std::io::Error::last_os_error());
     }
     let kind = st.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFDIR {
+        return Ok(true);
+    }
     // Service-owned immutable data may be shared by several restored VMs.
     // Transferring its ownership would let one VM chmod a sibling's backing.
     // Do not key this on link count: cache eviction/publication can change it.
@@ -2502,7 +2612,7 @@ fn chown_entry(
             )
         };
         if length == 1 && marker == *b"1" {
-            return Ok(());
+            return Ok(false);
         }
         if length < 0 {
             let error = std::io::Error::last_os_error();
@@ -2515,9 +2625,20 @@ fn chown_entry(
     if unsafe { libc::fchownat(dir, c.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    if kind != libc::S_IFDIR {
-        return Ok(());
-    }
+    Ok(false)
+}
+
+/// Open the directory `name` of the open directory `dir` without following a
+/// link; `None` when the name is not, or no longer, a directory.
+#[cfg(target_os = "linux")]
+fn open_dir_at(
+    dir: std::os::fd::RawFd,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(name.as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     // SAFETY: dir is open and c a valid C string.
     let fd = unsafe {
         libc::openat(
@@ -2530,38 +2651,120 @@ fn chown_entry(
         let error = std::io::Error::last_os_error();
         // replaced by a link (or a file) since it was inspected: not entered
         if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
-            return Ok(());
+            return Ok(None);
         }
         return Err(error);
     }
     // SAFETY: fd was just opened and is owned here.
-    let child = unsafe { OwnedFd::from_raw_fd(fd) };
-    chown_children(&child, path, uid, gid, excluded)
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
-/// Chown every entry of the open directory `dir`, which is at `path`.
+/// A directory [`chown_children`] has listed and not yet finished.
+#[cfg(target_os = "linux")]
+struct ChownLevel {
+    /// Its device and inode, to know it again when coming back up to it.
+    id: (libc::dev_t, libc::ino_t),
+    /// Where it is, kept only while something in `excluded` may be below it.
+    path: Option<std::path::PathBuf>,
+    /// Its subdirectories that are still to be entered.
+    pending: Vec<std::ffi::OsString>,
+}
+
+/// Chown every entry of the open directory `dir` (at `path`, when something
+/// in `excluded` may be below it) that is not a directory, and list the ones
+/// that are.
+#[cfg(target_os = "linux")]
+fn chown_level(
+    dir: &std::os::fd::OwnedFd,
+    path: Option<std::path::PathBuf>,
+    uid: u32,
+    gid: u32,
+    excluded: &[&std::path::Path],
+) -> std::io::Result<ChownLevel> {
+    use std::os::fd::AsRawFd;
+    let id = dir_id(dir)?;
+    let path = path.filter(|path| excluded.iter().any(|e| e.starts_with(path)));
+    let mut pending = Vec::new();
+    // Listed through the open directory itself, not its name.
+    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+        let name = entry?.file_name();
+        if let Some(path) = &path {
+            if excluded.contains(&path.join(&name).as_path()) {
+                continue;
+            }
+        }
+        if chown_entry(dir.as_raw_fd(), &name, uid, gid)? {
+            pending.push(name);
+        }
+    }
+    Ok(ChownLevel { id, path, pending })
+}
+
+/// The device and inode of an open directory.
+#[cfg(target_os = "linux")]
+fn dir_id(dir: &std::os::fd::OwnedFd) -> std::io::Result<(libc::dev_t, libc::ino_t)> {
+    use std::os::fd::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: dir is open and st a valid out-pointer.
+    if unsafe { libc::fstat(dir.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((st.st_dev, st.st_ino))
+}
+
+/// Chown everything under the open directory `dir`, which is at `path`, but
+/// not `dir` itself, which is returned for the caller to finish with.
+///
+/// Whoever wrote the tree chose how deep it is: a guest nests a node volume
+/// as far as it likes with `mkdir d && cd d` in a loop. So the walk does not
+/// recurse and holds one directory open at a time; what it keeps per level
+/// (the subdirectories still to enter) is on the heap. It returns to a parent
+/// through `..`, which the tree's owner can point elsewhere by moving the
+/// directory: the parent is only walked on when it is the directory that was
+/// left, by device and inode.
 #[cfg(target_os = "linux")]
 fn chown_children(
-    dir: &std::os::fd::OwnedFd,
+    mut dir: std::os::fd::OwnedFd,
     path: &std::path::Path,
     uid: u32,
     gid: u32,
     excluded: &[&std::path::Path],
-) -> std::io::Result<()> {
+) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::AsRawFd;
-    // Listed through the open directory itself, not its name.
-    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
-        let name = entry?.file_name();
-        chown_entry(
-            dir.as_raw_fd(),
-            &name,
-            &path.join(&name),
-            uid,
-            gid,
-            excluded,
-        )?;
+    let mut levels = vec![chown_level(
+        &dir,
+        Some(path.to_path_buf()),
+        uid,
+        gid,
+        excluded,
+    )?];
+    while let Some(level) = levels.last_mut() {
+        if let Some(name) = level.pending.pop() {
+            let Some(child) = open_dir_at(dir.as_raw_fd(), &name)? else {
+                continue;
+            };
+            let below = level.path.as_ref().map(|path| path.join(&name));
+            levels.push(chown_level(&child, below, uid, gid, excluded)?);
+            dir = child;
+            continue;
+        }
+        // Everything in `dir` is done: it changes hands through its own
+        // descriptor, and the walk goes back up.
+        levels.pop();
+        let Some(parent) = levels.last() else {
+            break;
+        };
+        std::os::unix::fs::fchown(&dir, Some(uid), Some(gid))?;
+        match open_dir_at(dir.as_raw_fd(), std::ffi::OsStr::new(".."))? {
+            Some(above) if dir_id(&above)? == parent.id => dir = above,
+            _ => {
+                return Err(std::io::Error::other(
+                    "a directory was moved while its ownership was being changed",
+                ));
+            }
+        }
     }
-    Ok(())
+    Ok(dir)
 }
 
 /// No-op where chown isn't applicable (macOS dev).
@@ -2823,6 +3026,283 @@ fn mount_idmapped(
     // The kernel holds its own references now; our fds are no longer needed.
     close_tree();
     result
+}
+
+/// A tmpfs of this process's own that holds at most a fixed amount, until it
+/// is dropped. See [`private_tmpfs`].
+#[cfg(target_os = "linux")]
+pub struct PrivateTmpfs {
+    /// The tmpfs's root directory, for this process and for any other that
+    /// runs as the same user or as root.
+    pub path: std::path::PathBuf,
+    holder: libc::pid_t,
+    /// The holder's stdin is the other end: it lets go of the tmpfs when this
+    /// one is closed, by a drop or by the death of this process.
+    owner: std::os::unix::net::UnixStream,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PrivateTmpfs {
+    fn drop(&mut self) {
+        let _ = self.owner.shutdown(std::net::Shutdown::Both);
+        let mut status = 0;
+        // SAFETY: reaps the holder this value started; a stale pid only errors.
+        unsafe { libc::waitpid(self.holder, &mut status, 0) };
+    }
+}
+
+/// Mount a tmpfs that holds at most `bytes` in at most `inodes` files.
+///
+/// A limit needs a filesystem of its own, and mounting one needs
+/// CAP_SYS_ADMIN, which a VMM does not have. So a helper mounts it: directly
+/// when it is privileged, otherwise in a user namespace of its own, where this
+/// process's uid and gid are mapped to themselves, so the files belong to this
+/// user either way. The mount is attached to no mount namespace. The host's
+/// mount table never shows it; it is reached through the helper's descriptor,
+/// `/proc/<helper>/fd/<n>`, and lives as long as that.
+///
+/// The helper then becomes `smolvm _tmpfs-holder`, which only waits for its
+/// stdin to end. A fresh image holds nothing of this process's memory or
+/// environment and is readable through `/proc` by its own user, which a VMM is
+/// not ([`harden_self`]): the CUDA daemon of the same user has to open files
+/// there.
+///
+/// Fails where the host allows neither mount (unprivileged user namespaces
+/// turned off, or a sandbox already around this process); the caller then does
+/// without rather than take a directory with no limit. Linux ≥ 5.2.
+#[cfg(target_os = "linux")]
+pub fn private_tmpfs(bytes: u64, inodes: u64) -> std::io::Result<PrivateTmpfs> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    // Everything the helper uses is made before the fork.
+    let cstring = |bytes: Vec<u8>| {
+        std::ffi::CString::new(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+    };
+    let size = cstring(bytes.to_string().into_bytes())?;
+    let nr_inodes = cstring(inodes.to_string().into_bytes())?;
+    let options = [
+        (c"size", size.as_c_str()),
+        (c"nr_inodes", nr_inodes.as_c_str()),
+        (c"mode", c"0700"),
+    ];
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let uid_map = format!("{uid} {uid} 1\n");
+    let gid_map = format!("{gid} {gid} 1\n");
+    let (holder_exe, holder_argv) = tmpfs_holder_command()?;
+    let (owner, holder_stdin) = UnixStream::pair()?;
+    // Close-on-exec: the end of what the helper reports is the holder running.
+    let (mut reports, report) = UnixStream::pair()?;
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // CHILD: async-signal-safe calls only (post-fork in a possibly threaded
+        // process).
+        let mounted = mount_detached_tmpfs(&options).or_else(|e| {
+            if e.raw_os_error() != Some(libc::EPERM) {
+                return Err(e);
+            }
+            // In a user namespace of its own this process may mount, once its
+            // mount namespace belongs to that namespace too.
+            unsafe {
+                // After a uid drop the process is not dumpable and its
+                // /proc/self files, the maps among them, are root's.
+                libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0);
+                if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            write_proc_self(c"/proc/self/uid_map", uid_map.as_bytes())?;
+            // Must deny setgroups(2) before a gid_map may be written in a userns.
+            let _ = write_proc_self(c"/proc/self/setgroups", b"deny");
+            write_proc_self(c"/proc/self/gid_map", gid_map.as_bytes())?;
+            mount_detached_tmpfs(&options)
+        });
+        let send = |error: i32, tmpfs: libc::c_int| unsafe {
+            let message = [error, tmpfs];
+            libc::write(report.as_raw_fd(), message.as_ptr().cast(), 8);
+        };
+        match mounted {
+            Ok(tmpfs) => unsafe {
+                send(0, tmpfs);
+                // The holder gets the mount and the owner's socket as its
+                // stdin, and nothing else this process had open.
+                libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC);
+                libc::dup2(holder_stdin.as_raw_fd(), 0);
+                libc::fcntl(0, libc::F_SETFD, 0);
+                libc::fcntl(tmpfs, libc::F_SETFD, 0);
+                // No environment either: the holder's is readable by its
+                // user, and this one may name secrets.
+                let envp = [std::ptr::null::<libc::c_char>()];
+                libc::execve(holder_exe.as_ptr(), holder_argv.as_ptr(), envp.as_ptr());
+                let e = std::io::Error::last_os_error();
+                send(e.raw_os_error().unwrap_or(libc::EIO), -1);
+            },
+            Err(e) => send(e.raw_os_error().unwrap_or(libc::EIO), -1),
+        }
+        unsafe { libc::_exit(1) };
+    }
+
+    // PARENT. Only the helper has the other ends now, so its death reads as EOF.
+    drop(holder_stdin);
+    drop(report);
+    // Dropped on an error below, this reaps the helper.
+    let mut tmpfs = PrivateTmpfs {
+        path: std::path::PathBuf::new(),
+        holder: pid,
+        owner,
+    };
+    let mut message = [0u8; 8];
+    let decode = |message: &[u8; 8]| {
+        (
+            i32::from_ne_bytes([message[0], message[1], message[2], message[3]]),
+            i32::from_ne_bytes([message[4], message[5], message[6], message[7]]),
+        )
+    };
+    reports.read_exact(&mut message)?;
+    let (error, mount) = decode(&message);
+    if error != 0 {
+        return Err(std::io::Error::from_raw_os_error(error));
+    }
+    // A second report is the exec that failed; none is the holder running.
+    if reports.read_exact(&mut message).is_ok() {
+        return Err(std::io::Error::from_raw_os_error(decode(&message).0));
+    }
+    tmpfs.path = std::path::PathBuf::from(format!("/proc/{pid}/fd/{mount}"));
+    Ok(tmpfs)
+}
+
+/// The program a helper of [`private_tmpfs`] turns into, and its arguments.
+#[cfg(all(target_os = "linux", not(test)))]
+fn tmpfs_holder_command() -> std::io::Result<(std::ffi::CString, [*const libc::c_char; 4])> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let exe = std::ffi::CString::new(self_exe_for_spawn()?.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let argv = [
+        c"smolvm".as_ptr(),
+        c"_tmpfs-holder".as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+    ];
+    Ok((exe, argv))
+}
+
+/// Under test this executable is the harness, which has no `_tmpfs-holder`;
+/// a shell's `read` waits for the end of its stdin just the same.
+#[cfg(all(target_os = "linux", test))]
+fn tmpfs_holder_command() -> std::io::Result<(std::ffi::CString, [*const libc::c_char; 4])> {
+    let argv = [
+        c"sh".as_ptr(),
+        c"-c".as_ptr(),
+        c"read _".as_ptr(),
+        std::ptr::null(),
+    ];
+    Ok((c"/bin/sh".to_owned(), argv))
+}
+
+/// Body of `smolvm _tmpfs-holder`, what the helper of [`private_tmpfs`]
+/// becomes: keep the mount it was started with for as long as the owner keeps
+/// the other end of stdin open. Nothing is ever sent; the read ends when the
+/// owner is gone.
+pub fn hold_until_stdin_closes() {
+    use std::io::Read;
+
+    let mut rest = [0u8; 64];
+    loop {
+        match std::io::stdin().read(&mut rest) {
+            Ok(0) => return,
+            Err(e) if e.kind() != std::io::ErrorKind::Interrupted => return,
+            _ => {}
+        }
+    }
+}
+
+/// Create a tmpfs with `options` (`fsconfig` keys and values) as a detached
+/// mount: `fsopen`, configure, `fsmount`, and never `move_mount`. Only system
+/// calls, so the forked helper of [`private_tmpfs`] may run it.
+#[cfg(target_os = "linux")]
+fn mount_detached_tmpfs(
+    options: &[(&std::ffi::CStr, &std::ffi::CStr)],
+) -> std::io::Result<libc::c_int> {
+    let errno = || std::io::Error::last_os_error();
+
+    let context = unsafe { libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), FSOPEN_CLOEXEC) }
+        as libc::c_int;
+    if context < 0 {
+        return Err(errno());
+    }
+    let mounted = (|| {
+        for (key, value) in options {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_fsconfig,
+                    context,
+                    FSCONFIG_SET_STRING,
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                return Err(errno());
+            }
+        }
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_fsconfig,
+                context,
+                FSCONFIG_CMD_CREATE,
+                std::ptr::null::<libc::c_char>(),
+                std::ptr::null::<libc::c_char>(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(errno());
+        }
+        let mount = unsafe {
+            libc::syscall(
+                libc::SYS_fsmount,
+                context,
+                FSMOUNT_CLOEXEC,
+                (libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV | libc::MOUNT_ATTR_NOEXEC)
+                    as libc::c_uint,
+            )
+        } as libc::c_int;
+        if mount < 0 {
+            return Err(errno());
+        }
+        Ok(mount)
+    })();
+    unsafe {
+        libc::close(context);
+    }
+    mounted
+}
+
+/// Write one of the forked helper's own `/proc/self` files. Only system calls.
+#[cfg(target_os = "linux")]
+fn write_proc_self(path: &std::ffi::CStr, content: &[u8]) -> std::io::Result<()> {
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let written = libc::write(fd, content.as_ptr().cast(), content.len());
+        let result = if written == content.len() as isize {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+        libc::close(fd);
+        result
+    }
 }
 
 /// Path to spawn another copy of the currently running executable.
@@ -3119,9 +3599,20 @@ pub fn is_alive(pid: Pid) -> bool {
     // worker threads holding sockets, so check the thread count as well.
     // Do not make cleanup depend on the parent's next supervisor tick.
     // Unreadable or malformed procfs data is not evidence of exit.
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+    read_proc_text(format!("/proc/{pid}/stat"))
         .map(|stat| !linux_stat_has_exited(&stat))
         .unwrap_or(true)
+}
+
+/// Read a procfs file that carries a thread name (`stat`, `status`) as text.
+///
+/// The name is the process's own choice (`PR_SET_NAME`) and need not be
+/// UTF-8, while every field parsed from these files is ASCII the kernel
+/// wrote. Bytes that are not UTF-8 are replaced instead of failing the read,
+/// so a process cannot make itself unidentifiable by renaming a thread.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_proc_text(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    std::fs::read(path).map(|raw| String::from_utf8_lossy(&raw).into_owned())
 }
 
 #[cfg(target_os = "linux")]
@@ -3338,7 +3829,7 @@ pub fn process_start_time(pid: Pid) -> Option<u64> {
     if fake_held::is_held(pid) {
         return Some(fake_held::START_TIME);
     }
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let stat = read_proc_text(format!("/proc/{}/stat", pid)).ok()?;
     // Format: pid (comm) state ppid ... starttime ...
     // comm can contain spaces and parentheses, so find the last ')' first.
     let after_comm = stat.rfind(')')? + 2;
@@ -3523,7 +4014,7 @@ pub fn process_memory_counters(pid: Pid) -> Option<ProcessMemoryStats> {
     let statm: Option<(u64, u64)> = None;
     let shared_mapped_bytes = statm.map(|(_, shared)| shared);
     #[cfg(target_os = "linux")]
-    let anon_bytes = std::fs::read_to_string(format!("/proc/{pid}/status"))
+    let anon_bytes = read_proc_text(format!("/proc/{pid}/status"))
         .ok()
         .and_then(|contents| parse_kib_field(&contents, "RssAnon"));
     #[cfg(not(target_os = "linux"))]
@@ -4078,7 +4569,7 @@ fn mach_ticks_to_ns(ticks: u64, numer: u32, denom: u32) -> u64 {
 /// Sample CPU time and RSS for a single process on Linux via /proc/<pid>/{stat,statm}.
 #[cfg(target_os = "linux")]
 pub fn process_stats(pid: Pid) -> Option<ProcessStats> {
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let stat = read_proc_text(format!("/proc/{}/stat", pid)).ok()?;
     // Field 14 (utime) and 15 (stime) — both in clock ticks since process start.
     let after_comm = stat.rfind(')')? + 2;
     let fields: Vec<&str> = stat[after_comm..].split_whitespace().collect();
@@ -4234,7 +4725,7 @@ pub(crate) fn runs_only_as(pid: Pid, uid: u32) -> bool {
     if pid <= 0 {
         return false;
     }
-    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+    let Ok(status) = read_proc_text(format!("/proc/{pid}/status")) else {
         return false;
     };
     status_uids_are(&status, uid)
@@ -4623,7 +5114,7 @@ pub fn held_after_kill(pid: Pid) -> Option<HeldProcess> {
     if fake_held::is_held(pid) {
         return Some(fake_held::held(pid));
     }
-    let leader_stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let leader_stat = read_proc_text(format!("/proc/{pid}/stat")).ok()?;
     let leader_exited = matches!(linux_stat_state(&leader_stat), Some('Z' | 'X' | 'x'));
     let mut kill_pending = false;
     let mut blocked_threads = Vec::new();
@@ -4638,7 +5129,7 @@ pub fn held_after_kill(pid: Pid) -> Option<HeldProcess> {
         else {
             continue;
         };
-        let Some(state) = std::fs::read_to_string(entry.path().join("stat"))
+        let Some(state) = read_proc_text(entry.path().join("stat"))
             .ok()
             .as_deref()
             .and_then(linux_stat_state)
@@ -4649,7 +5140,7 @@ pub fn held_after_kill(pid: Pid) -> Option<HeldProcess> {
             continue;
         }
         blocked_threads.push((tid, state));
-        if std::fs::read_to_string(entry.path().join("status"))
+        if read_proc_text(entry.path().join("status"))
             .is_ok_and(|status| linux_status_sigkill_pending(&status))
         {
             kill_pending = true;
@@ -5218,6 +5709,20 @@ pub(crate) fn open_append_log(path: &std::path::Path) -> std::io::Result<std::fs
         .open(path)
 }
 
+/// Give the log at `path` ([`open_append_log`]) to (`uid`, `gid`), the
+/// identity its machine's VMM is about to drop to.
+///
+/// A log this process or its launcher opened as root is root's, mode 0644, in
+/// a directory that is already the VM's. Once the VMM has dropped it still
+/// writes the log through the descriptor it holds, but can no longer open it
+/// to rotate it ([`crate::log_rotation::spawn_size_cap`]), so the log would
+/// grow for as long as the guest makes the VMM write. The change goes through
+/// the descriptor, so it lands on the file that was checked.
+#[cfg(target_os = "linux")]
+pub(crate) fn give_log(path: &std::path::Path, uid: u32, gid: u32) -> std::io::Result<()> {
+    std::os::unix::fs::fchown(open_append_log(path)?, Some(uid), Some(gid))
+}
+
 /// Redirect stdin/stdout to `/dev/null` and stderr to a log file
 /// ([`open_append_log`]).
 ///
@@ -5526,8 +6031,59 @@ extern "C" fn sigint_kill_handler(_sig: libc::c_int) {
 #[cfg(target_os = "linux")]
 const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
 
+/// `FSOPEN_CLOEXEC`, `FSCONFIG_SET_STRING`, `FSCONFIG_CMD_CREATE` and
+/// `FSMOUNT_CLOEXEC` from <linux/mount.h>, and `CLOSE_RANGE_CLOEXEC` from
+/// <linux/close_range.h>; the libc crate defines none of the first four and
+/// the last for glibc only.
+#[cfg(target_os = "linux")]
+const FSOPEN_CLOEXEC: libc::c_uint = 0x0000_0001;
+#[cfg(target_os = "linux")]
+const FSCONFIG_SET_STRING: libc::c_uint = 1;
+#[cfg(target_os = "linux")]
+const FSCONFIG_CMD_CREATE: libc::c_uint = 6;
+#[cfg(target_os = "linux")]
+const FSMOUNT_CLOEXEC: libc::c_uint = 0x0000_0001;
+#[cfg(target_os = "linux")]
+const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+
 #[cfg(test)]
 mod tests {
+    /// A private tmpfs refuses what exceeds its limits by itself, whoever
+    /// writes and whatever the host's shared memory still has room for, and is
+    /// gone with its owner.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_private_tmpfs_holds_no_more_than_its_limits() {
+        use std::io::Write;
+
+        const LIMIT: u64 = 1 << 20;
+        let tmpfs = match super::private_tmpfs(LIMIT, 4) {
+            Ok(tmpfs) => tmpfs,
+            // A host that lets this user mount nothing.
+            Err(e) => {
+                eprintln!("skipping a_private_tmpfs_holds_no_more_than_its_limits: {e}");
+                return;
+            }
+        };
+        let root = tmpfs.path.clone();
+        let mut file = std::fs::File::create(root.join("blob")).unwrap();
+        let error = file.write_all(&vec![0u8; 2 * LIMIT as usize]).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert!(file.metadata().unwrap().len() <= LIMIT);
+        drop(file);
+        std::fs::remove_file(root.join("blob")).unwrap();
+
+        // The root directory is one of the four inodes.
+        for name in ["a", "b", "c"] {
+            std::fs::File::create(root.join(name)).unwrap();
+        }
+        let error = std::fs::File::create(root.join("d")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+
+        drop(tmpfs);
+        assert!(!root.exists());
+    }
+
     /// A process counts as a machine's only when all four of its uids are
     /// the machine's.
     #[test]
@@ -5850,6 +6406,129 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn the_owners_of_node_volumes_are_found() {
+        let root = tempfile::tempdir().unwrap();
+        let volumes = root.path().join("smolvm").join("volumes");
+        // a node that never provisioned a volume has none to keep a uid for
+        assert!(node_volume_owners(&volumes).unwrap().is_empty());
+        std::fs::create_dir_all(volumes.join("vol-1").join("sub")).unwrap();
+        std::fs::create_dir_all(volumes.join("vol-2")).unwrap();
+        // SAFETY: getuid has no preconditions.
+        let me = unsafe { libc::getuid() };
+        assert_eq!(
+            node_volume_owners(&volumes).unwrap(),
+            std::collections::HashSet::from([me])
+        );
+        // the allocator's probe asks them about a uid no process runs as, and
+        // cannot answer when the base cannot be listed
+        let unused = VM_UID_BASE + VM_UID_SPAN - 1;
+        let no_pods = root.path().join("pods");
+        assert!(!vm_uid_in_use(&volumes, &no_pods)(unused).unwrap());
+        let unlistable = root.path().join("file");
+        std::fs::write(&unlistable, b"").unwrap();
+        assert!(node_volume_owners(&unlistable).is_err());
+        assert!(vm_uid_in_use(&unlistable, &no_pods)(unused).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root to change ownership"]
+    fn a_uid_that_still_owns_a_node_volume_is_not_handed_out() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = root.path().join("smolvm").join("uids");
+        let vms = root.path().join("smolvm").join("vms");
+        let volumes = root.path().join("smolvm").join("volumes");
+        let volume = volumes.join("vol-1");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(volume.join("records"), b"r").unwrap();
+        let allocate = |key: &str| {
+            std::fs::create_dir_all(vms.join(key)).unwrap();
+            allocate_vm_uid_unless(
+                &registry,
+                &vms.join(key),
+                key,
+                vm_uid_in_use(&volumes, &volumes.join("none")),
+            )
+            .unwrap()
+        };
+
+        // a machine boots with the volume, which becomes its uid's, and is
+        // deleted: the volume outlives it
+        let first = allocate("aaaa");
+        chown_tree_except(&volume, first, first, &[]).unwrap();
+        free_vm_uid(&registry, &vms.join("aaaa"));
+        std::fs::remove_dir_all(vms.join("aaaa")).unwrap();
+        let second = allocate("bbbb");
+        assert_ne!(second, first, "the volume's owner is not free");
+
+        // handed to the machine that mounts it next, the volume no longer
+        // holds the first uid but the second, whose marker a delete that did
+        // not free it leaves stale
+        chown_tree_except(&volume, second, second, &[]).unwrap();
+        std::fs::remove_dir_all(vms.join("bbbb")).unwrap();
+        assert_eq!(allocate("cccc"), first);
+        assert_ne!(allocate("dddd"), second);
+
+        // deleted, it holds none
+        std::fs::remove_dir_all(&volume).unwrap();
+        assert_eq!(allocate("eeee"), second);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_owners_of_pod_shares_are_found() {
+        let root = tempfile::tempdir().unwrap();
+        let pods = root.path().join("pods");
+        assert!(pod_share_owners(&pods).unwrap().is_empty());
+        // a file beside the sandboxes, one without a share, and a container
+        // that copied nothing in own nothing of a pod's
+        std::fs::create_dir_all(pods.join("no-share")).unwrap();
+        std::fs::create_dir_all(pods.join("pod/podshare/idle/rootfs")).unwrap();
+        std::fs::write(pods.join("file"), b"").unwrap();
+        std::fs::write(pods.join("pod/podshare/file"), b"").unwrap();
+        assert!(pod_share_owners(&pods).unwrap().is_empty());
+        std::fs::create_dir_all(pods.join("pod/podshare/app/mounts")).unwrap();
+        // SAFETY: getuid has no preconditions.
+        let me = unsafe { libc::getuid() };
+        assert_eq!(
+            pod_share_owners(&pods).unwrap(),
+            std::collections::HashSet::from([me])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root to change ownership"]
+    fn a_uid_that_still_owns_a_pods_files_is_not_handed_out() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = root.path().join("smolvm").join("uids");
+        let vms = root.path().join("smolvm").join("vms");
+        let volumes = root.path().join("smolvm").join("volumes");
+        let pods = root.path().join("pods");
+        let allocate = |key: &str| {
+            std::fs::create_dir_all(vms.join(key)).unwrap();
+            allocate_vm_uid_unless(
+                &registry,
+                &vms.join(key),
+                key,
+                vm_uid_in_use(&volumes, &pods),
+            )
+            .unwrap()
+        };
+        let first = allocate("aaaa");
+        let copies = pods.join("pod/podshare/app/mounts");
+        std::fs::create_dir_all(&copies).unwrap();
+        std::fs::write(copies.join("0"), b"secret").unwrap();
+        chown_tree_except(&copies, first, first, &[]).unwrap();
+        free_vm_uid(&registry, &vms.join("aaaa"));
+        std::fs::remove_dir_all(vms.join("aaaa")).unwrap();
+        assert_ne!(allocate("bbbb"), first, "the dead pod's copies are its own");
+        std::fs::remove_dir_all(pods.join("pod")).unwrap();
+        assert_eq!(allocate("cccc"), first);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     #[ignore = "requires root to change ownership"]
     fn the_chown_walk_never_reaches_through_a_link() {
         use std::os::unix::fs::MetadataExt;
@@ -5877,6 +6556,117 @@ mod tests {
         assert_eq!(std::fs::metadata(&outside).unwrap().uid(), 0);
         assert_eq!(std::fs::metadata(outside.join("secret")).unwrap().uid(), 0);
         assert_eq!(std::fs::metadata(tree.join("kept")).unwrap().uid(), 0);
+    }
+
+    /// A file the chown walk shows it reached without root: a chown, even to
+    /// the ids the file already has, takes its set-uid bit away.
+    #[cfg(target_os = "linux")]
+    fn chown_witness(path: impl AsRef<std::path::Path>) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&path, b"w").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o4755)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn chown_reached(path: impl AsRef<std::path::Path>) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode();
+        mode & 0o4000 == 0
+    }
+
+    /// The ids a test can chown to: another user's as root, else its own.
+    #[cfg(target_os = "linux")]
+    fn chown_test_ids() -> (u32, u32) {
+        // SAFETY: geteuid and getegid have no preconditions.
+        match unsafe { (libc::geteuid(), libc::getegid()) } {
+            (0, _) => (2_000_000, 2_000_000),
+            ids => ids,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tree_deeper_than_any_stack_changes_hands_on_a_small_one() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        // What a guest makes in a node volume with `mkdir d && cd d` in a
+        // loop, one level at a time through descriptors (no path is ever
+        // longer than one name). Two such chains, so that whichever is walked
+        // first, the walk has to come all the way back up for the other.
+        const DEPTH: usize = 20_000;
+        let (uid, gid) = chown_test_ids();
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("vol");
+        let mut bottoms = Vec::new();
+        for chain in ["one", "two"] {
+            std::fs::create_dir_all(tree.join(chain)).unwrap();
+            let mut dir = std::fs::File::open(tree.join(chain)).unwrap();
+            for _ in 0..DEPTH {
+                let below = format!("/proc/self/fd/{}/d", dir.as_raw_fd());
+                std::fs::create_dir(&below).unwrap();
+                dir = std::fs::File::open(&below).unwrap();
+            }
+            chown_witness(format!("/proc/self/fd/{}/leaf", dir.as_raw_fd()));
+            bottoms.push(dir);
+        }
+
+        // The recursive walk needed two stack frames and two descriptors per
+        // level; 128 KiB shows this one needs neither.
+        let target = tree.clone();
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || chown_tree_except(&target, uid, gid, &[]))
+            .unwrap()
+            .join()
+            .expect("the walk must not overflow its stack")
+            .unwrap();
+        for bottom in &bottoms {
+            let leaf = format!("/proc/self/fd/{}/leaf", bottom.as_raw_fd());
+            assert!(chown_reached(&leaf));
+            assert_eq!(std::fs::metadata(&leaf).unwrap().uid(), uid);
+            assert_eq!(bottom.metadata().unwrap().uid(), uid);
+        }
+        assert_eq!(std::fs::metadata(&tree).unwrap().uid(), uid);
+        // tempfile's own removal recurses
+        drop(bottoms);
+        crate::util::remove_dir_all_flat(&tree).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_chown_walk_skips_what_is_excluded_and_enters_no_link() {
+        let (uid, gid) = chown_test_ids();
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("vm");
+        std::fs::create_dir_all(tree.join("a/b/kept/below")).unwrap();
+        std::fs::create_dir_all(tree.join("a/kept")).unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, tree.join("a/escape")).unwrap();
+        let reached = ["top", "a/file", "a/b/file", "a/kept/file"];
+        let left = ["kept", "a/b/kept/file", "a/b/kept/below/file"];
+        for name in reached.iter().chain(&left) {
+            chown_witness(tree.join(name));
+        }
+        chown_witness(outside.join("secret"));
+
+        let excluded = [tree.join("kept"), tree.join("a/b/kept")];
+        let excluded: Vec<&std::path::Path> = excluded.iter().map(|p| p.as_path()).collect();
+        chown_tree_except(&tree, uid, gid, &excluded).unwrap();
+        for name in reached {
+            assert!(chown_reached(tree.join(name)), "{name}");
+        }
+        for name in left {
+            assert!(!chown_reached(tree.join(name)), "{name}");
+        }
+        assert!(!chown_reached(outside.join("secret")));
+        // the tree itself, when it is what is excluded
+        chown_witness(tree.join("top"));
+        chown_tree_except(&tree, uid, gid, &[&tree]).unwrap();
+        assert!(!chown_reached(tree.join("top")));
     }
 
     #[test]
@@ -6343,6 +7133,82 @@ mod tests {
         assert!(try_wait(pid).is_none());
         // Closing stdin lets the worker exit. Rebinding the freed port here
         // would race other tests that bind ephemeral ports in parallel.
+        drop(fixture.0.stdin.take());
+        assert!(fixture.0.wait().unwrap().success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_name_fixture() {
+        let Some(path) = std::env::var_os("SMOLVM_TEST_NON_UTF8_NAME") else {
+            return;
+        };
+        extern "C" fn rename_thread(_: libc::c_int) {
+            unsafe { libc::prctl(libc::PR_SET_NAME, c"\xff\xfe".as_ptr()) };
+        }
+        let pid = unsafe { libc::getpid() };
+        // /proc/PID/stat and status show the name of the subprocess's
+        // harness main thread, so that thread is the one to rename.
+        unsafe {
+            libc::signal(
+                libc::SIGUSR1,
+                rename_thread as *const () as libc::sighandler_t,
+            );
+            libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGUSR1);
+        }
+        std::fs::write(path, "").unwrap();
+        let _ = std::io::Read::read_exact(&mut std::io::stdin(), &mut [0]);
+        unsafe { libc::_exit(0) };
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_with_a_non_utf8_name_is_still_identified() {
+        struct Fixture(std::process::Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                drop(self.0.stdin.take());
+                let _ = self.0.wait();
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let ready = directory.path().join("ready");
+        let mut fixture = Fixture(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::tests::non_utf8_name_fixture",
+                    "--nocapture",
+                ])
+                .env("SMOLVM_TEST_NON_UTF8_NAME", &ready)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = fixture.0.id() as Pid;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // The VMM's seccomp filter allows prctl(PR_SET_NAME), so this is a
+        // name a compromised VMM can give itself.
+        while !(ready.exists() && std::fs::read_to_string(format!("/proc/{pid}/stat")).is_err()) {
+            assert!(
+                fixture.0.try_wait().unwrap().is_none(),
+                "fixture exited early"
+            );
+            assert!(Instant::now() < deadline, "fixture never renamed itself");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for file in ["stat", "status"] {
+            assert!(std::fs::read_to_string(format!("/proc/{pid}/{file}")).is_err());
+        }
+        assert!(is_alive(pid));
+        let started = process_start_time(pid);
+        assert!(started.is_some(), "the name must not hide the start time");
+        assert!(is_our_process(pid, started));
+        assert!(is_our_process_strict(pid, started));
+        assert!(runs_only_as(pid, unsafe { libc::geteuid() }));
+        assert!(process_stats(pid).is_some());
+        assert_eq!(held_after_kill(pid), None);
         drop(fixture.0.stdin.take());
         assert!(fixture.0.wait().unwrap().success());
     }
@@ -6967,6 +7833,40 @@ mod tests {
                 "expected moves within read-write paths only (0) or no Landlock ABI 2 (3), got exit {code}"
             );
         }
+    }
+
+    /// The VMM rotates its startup log after the uid drop, so the log must be
+    /// the dropped uid's by then, and the handover must not reach through a
+    /// link the machine's directory holds at the name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn give_log_hands_the_log_itself_to_the_vm_uid() {
+        use std::os::unix::fs::MetadataExt;
+        let (me, my_group) = unsafe { (libc::geteuid(), libc::getegid()) };
+        // Only root may give a file away; anyone may "give" their own to themselves.
+        let (uid, gid) = if me == 0 {
+            (54321, 54321)
+        } else {
+            (me, my_group)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("agent-startup-error.log");
+        drop(open_append_log(&log).unwrap());
+
+        give_log(&log, uid, gid).unwrap();
+        let owned = std::fs::metadata(&log).unwrap();
+        assert_eq!((owned.uid(), owned.gid()), (uid, gid));
+
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"not a log").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        assert!(give_log(&log, uid, gid).is_err());
+        std::fs::remove_file(&log).unwrap();
+        std::fs::hard_link(&target, &log).unwrap();
+        assert!(give_log(&log, uid, gid).is_err());
+        let untouched = std::fs::metadata(&target).unwrap();
+        assert_eq!((untouched.uid(), untouched.gid()), (me, my_group));
     }
 
     /// `drop_privileges` must fail closed: an unprivileged caller cannot drop to

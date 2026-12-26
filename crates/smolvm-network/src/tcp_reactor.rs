@@ -11,11 +11,15 @@
 //! Connecting is non-blocking too. Only the targets that must talk to another
 //! host process before they can carry guest bytes (a credential interceptor,
 //! an egress decider) open on a short-lived thread, then join the reactor.
+//! At most `MAX_SETUP_THREADS` of those run at once, and a flow that has not
+//! reached its host yet ends as soon as its guest leaves, so neither threads
+//! nor connecting sockets pile up behind flows the guest already reset.
 
 use crate::queues::WakePipe;
 use crate::tcp_relay::{
-    open_relay_target, prepare_host_stream, NewTcpConnection, OpeningWatch, PumpOutcome,
-    RelayExitMode, RelayExitState, RelayFlow, RelayPump, RelayTarget,
+    open_relay_target, prepare_host_stream, reset_on_close, NewTcpConnection, OpenedTarget,
+    OpeningWatch, PendingGuestData, PumpOutcome, RelayExitMode, RelayExitState, RelayFlow,
+    RelayPump, RelayTarget,
 };
 use crate::virtio_net_log;
 use polling::{Event, Events, Poller};
@@ -41,6 +45,11 @@ const REACTOR_READ_BYTES: usize = 64 * 1024;
 const PUMP_BUDGET: usize = 16;
 /// The shortest gap between two "host refused a socket" warnings.
 const HOST_LIMIT_WARNING_INTERVAL: Duration = Duration::from_secs(10);
+/// Setup threads one machine runs at once; further flows wait their turn. A
+/// guest opens flows faster than an interceptor or decider answers for them,
+/// so without a bound it decides how many threads this process holds. The
+/// credential interceptor serves as many sessions at once.
+const MAX_SETUP_THREADS: usize = 256;
 
 /// Wakes the host relay of one flow.
 #[derive(Clone, Debug)]
@@ -98,14 +107,29 @@ enum Arrival {
     Adopt(u64, Box<NewTcpConnection>),
     Opened {
         id: u64,
-        result: io::Result<OpenedFlow>,
+        result: io::Result<Box<OpenedFlow>>,
     },
 }
 
+/// Reports a setup thread's result when dropped, so one that panics gives its
+/// place back as well.
+struct SetupReport<'a>(Option<io::Result<Box<OpenedFlow>>>, &'a Shared, u64);
+
+impl Drop for SetupReport<'_> {
+    fn drop(&mut self) {
+        let result = self
+            .0
+            .take()
+            .unwrap_or_else(|| Err(io::Error::other("the flow's setup thread panicked")));
+        push(self.1, Arrival::Opened { id: self.2, result });
+    }
+}
+
 struct OpenedFlow {
-    stream: TcpStream,
-    pending_guest_data: Option<(Vec<u8>, usize)>,
+    host: OpenedTarget,
+    pending_guest_data: PendingGuestData,
     from_smoltcp: Receiver<Vec<u8>>,
+    opening: Option<OpeningWatch>,
 }
 
 /// Handle the poll loop keeps on its machine's reactor.
@@ -172,6 +196,8 @@ struct Waiting {
     to_smoltcp: SyncSender<Vec<u8>>,
     mediated: bool,
     opening: Option<OpeningWatch>,
+    /// Guest bytes a decider was shown, still owed to the host.
+    pending_guest_data: PendingGuestData,
 }
 
 enum Stage {
@@ -181,11 +207,16 @@ enum Stage {
         deadline: Option<Instant>,
         waiting: Waiting,
     },
-    /// A setup thread owns the flow's host side until it reports back.
+    /// Waiting for one of the [`MAX_SETUP_THREADS`] setup threads.
+    Queued {
+        target: RelayTarget,
+        waiting: Waiting,
+    },
+    /// A setup thread owns the flow's host side, and its opening watch,
+    /// until it reports back.
     Opening {
         to_smoltcp: SyncSender<Vec<u8>>,
         mediated: bool,
-        opening: Option<OpeningWatch>,
     },
     /// Bytes flow; the stream is in the poller.
     Relaying(RelayPump),
@@ -205,6 +236,11 @@ struct Reactor {
     flows: HashMap<u64, Flow>,
     /// Flows that still had work when their budget ran out.
     ready: VecDeque<u64>,
+    /// Setup threads running now.
+    setup_threads: usize,
+    /// `Queued` flows, oldest first. One that ended while it waited is no
+    /// longer in `flows` and is skipped when its turn comes.
+    setup_queue: VecDeque<u64>,
     read_buffer: Vec<u8>,
     last_sweep: Instant,
     host_refusals: u64,
@@ -219,6 +255,8 @@ impl Reactor {
             relay_wake,
             flows: HashMap::new(),
             ready: VecDeque::new(),
+            setup_threads: 0,
+            setup_queue: VecDeque::new(),
             read_buffer: vec![0u8; REACTOR_READ_BYTES],
             last_sweep: Instant::now(),
             host_refusals: 0,
@@ -268,45 +306,60 @@ impl Reactor {
         match arrival {
             Arrival::Adopt(id, connection) => self.adopt(id, *connection),
             Arrival::Opened { id, result } => {
+                // Its setup thread is done, whatever became of the flow.
+                self.setup_threads = self.setup_threads.saturating_sub(1);
+                self.start_setup_threads();
                 let Some(flow) = self.flows.remove(&id) else {
                     return;
                 };
                 let Stage::Opening {
                     to_smoltcp,
                     mediated,
-                    opening,
                 } = flow.stage
                 else {
                     self.flows.insert(id, flow);
                     return;
                 };
-                let started = result.and_then(|opened| {
-                    prepare_host_stream(&opened.stream)?;
+                let OpenedFlow {
+                    host,
+                    pending_guest_data,
+                    from_smoltcp,
+                    opening,
+                } = match result {
+                    Ok(opened) => *opened,
+                    Err(err) => return self.fail(id, flow.exit_state, &err),
+                };
+                let stream = match host {
+                    OpenedTarget::Stream(stream) => stream,
+                    OpenedTarget::Dial(address) => {
+                        return self.connect(
+                            id,
+                            flow.exit_state,
+                            address,
+                            Some(Instant::now() + DIRECT_MEDIATED_CONNECT_TIMEOUT),
+                            Waiting {
+                                from_smoltcp,
+                                to_smoltcp,
+                                mediated,
+                                opening,
+                                pending_guest_data,
+                            },
+                        );
+                    }
+                };
+                let started = prepare_host_stream(&stream).map(|()| {
                     RelayPump::new(
-                        opened.stream,
-                        opened.from_smoltcp,
+                        stream,
+                        from_smoltcp,
                         to_smoltcp,
                         RelayFlow {
                             mediated,
-                            pending_guest_data: opened.pending_guest_data,
+                            pending_guest_data,
                             opening,
                         },
                     )
                 });
-                match started.and_then(|pump| self.register(id, pump)) {
-                    Ok(pump) => {
-                        self.flows.insert(
-                            id,
-                            Flow {
-                                exit_state: flow.exit_state,
-                                stage: Stage::Relaying(pump),
-                                errors_only: false,
-                            },
-                        );
-                        self.ready.push_back(id);
-                    }
-                    Err(err) => self.fail(id, flow.exit_state, &err),
-                }
+                self.start_relaying(id, flow.exit_state, started);
             }
         }
     }
@@ -321,6 +374,13 @@ impl Reactor {
             watch_opening,
             ..
         } = connection;
+        if exit_state.guest_gone() {
+            // The guest left before the flow got here, and the wake that said
+            // so found no flow to end.
+            exit_state.store(RelayExitMode::Graceful);
+            exit_state.notify(&self.relay_wake);
+            return;
+        }
         let mediated = relay_target.is_mediated();
         let opening = watch_opening.map(|egress| OpeningWatch::new(egress, destination));
         let waiting = Waiting {
@@ -328,6 +388,7 @@ impl Reactor {
             to_smoltcp,
             mediated,
             opening,
+            pending_guest_data: None,
         };
         match relay_target {
             RelayTarget::Connect(address) => self.connect(id, exit_state, address, None, waiting),
@@ -339,7 +400,7 @@ impl Reactor {
                 waiting,
             ),
             RelayTarget::Attached(stream) => {
-                let started = prepare_host_stream(&stream).and_then(|()| {
+                let started = prepare_host_stream(&stream).map(|()| {
                     RelayPump::new(
                         stream,
                         waiting.from_smoltcp,
@@ -356,45 +417,81 @@ impl Reactor {
             target @ (RelayTarget::Intercept { .. } | RelayTarget::Mediated { .. }) => {
                 // These talk to another host process before the flow can carry
                 // guest bytes; that exchange blocks, so it runs off the reactor.
-                let Waiting {
-                    from_smoltcp,
-                    to_smoltcp,
-                    mediated,
-                    opening,
-                } = waiting;
-                let thread_exit_state = exit_state.clone();
                 self.flows.insert(
                     id,
                     Flow {
                         exit_state,
-                        stage: Stage::Opening {
-                            to_smoltcp,
-                            mediated,
-                            opening,
-                        },
+                        stage: Stage::Queued { target, waiting },
                         errors_only: false,
                     },
                 );
-                let shared = self.shared.clone();
-                let relay_wake = self.relay_wake.clone();
-                let spawned =
-                    thread::Builder::new()
-                        .name("smolvm-tcp-open".into())
-                        .spawn(move || {
-                            let result = open_relay_target(
-                                target,
-                                &from_smoltcp,
-                                &relay_wake,
-                                &thread_exit_state,
-                            )
-                            .map(|(stream, pending_guest_data)| OpenedFlow {
-                                stream,
+                self.setup_queue.push_back(id);
+                self.start_setup_threads();
+            }
+        }
+    }
+
+    /// Give the longest-waiting `Queued` flows a setup thread each, while
+    /// fewer than [`MAX_SETUP_THREADS`] are running.
+    fn start_setup_threads(&mut self) {
+        while self.setup_threads < MAX_SETUP_THREADS {
+            let Some(id) = self.setup_queue.pop_front() else {
+                return;
+            };
+            let Some(flow) = self.flows.remove(&id) else {
+                continue;
+            };
+            let Stage::Queued { target, waiting } = flow.stage else {
+                self.flows.insert(id, flow);
+                continue;
+            };
+            let Waiting {
+                from_smoltcp,
+                to_smoltcp,
+                mediated,
+                mut opening,
+                ..
+            } = waiting;
+            let thread_exit_state = flow.exit_state.clone();
+            self.flows.insert(
+                id,
+                Flow {
+                    exit_state: flow.exit_state,
+                    stage: Stage::Opening {
+                        to_smoltcp,
+                        mediated,
+                    },
+                    errors_only: false,
+                },
+            );
+            let shared = self.shared.clone();
+            let relay_wake = self.relay_wake.clone();
+            let spawned = thread::Builder::new()
+                .name("smolvm-tcp-open".into())
+                .spawn(move || {
+                    let mut report = SetupReport(None, &shared, id);
+                    report.0 = Some(
+                        open_relay_target(
+                            target,
+                            &from_smoltcp,
+                            &mut opening,
+                            &relay_wake,
+                            &thread_exit_state,
+                        )
+                        .map(|(host, pending_guest_data)| {
+                            Box::new(OpenedFlow {
+                                host,
                                 pending_guest_data,
                                 from_smoltcp,
-                            });
-                            push(&shared, Arrival::Opened { id, result });
-                        });
-                if let Err(err) = spawned {
+                                opening,
+                            })
+                        }),
+                    );
+                });
+            match spawned {
+                // Counted until its `Arrival::Opened` is taken from the inbox.
+                Ok(_) => self.setup_threads += 1,
+                Err(err) => {
                     if let Some(flow) = self.flows.remove(&id) {
                         self.fail(id, flow.exit_state, &err);
                     }
@@ -494,8 +591,16 @@ impl Reactor {
         let Some(flow) = self.flows.get_mut(&id) else {
             return;
         };
+        if !matches!(flow.stage, Stage::Relaying(_)) && flow.exit_state.guest_gone() {
+            // The guest reset the flow before its host side was up. Nothing
+            // is owed to either end, so the flow ends here rather than hold a
+            // place in the setup queue or a connecting socket for a guest
+            // that can open and reset flows faster than those time out. A
+            // setup thread already running notices for itself.
+            return self.finish(id, RelayExitMode::Graceful);
+        }
         match &mut flow.stage {
-            Stage::Opening { .. } => {}
+            Stage::Queued { .. } | Stage::Opening { .. } => {}
             Stage::Connecting { socket, .. } => {
                 if !from_socket {
                     return;
@@ -522,14 +627,14 @@ impl Reactor {
                     unreachable!("stage checked above");
                 };
                 let stream: TcpStream = socket.into();
-                let started = prepare_host_stream(&stream).and_then(|()| {
+                let started = prepare_host_stream(&stream).map(|()| {
                     RelayPump::new(
                         stream,
                         waiting.from_smoltcp,
                         waiting.to_smoltcp,
                         RelayFlow {
                             mediated: waiting.mediated,
-                            pending_guest_data: None,
+                            pending_guest_data: waiting.pending_guest_data,
                             opening: waiting.opening,
                         },
                     )
@@ -598,7 +703,26 @@ impl Reactor {
     fn sweep(&mut self) {
         let now = Instant::now();
         let mut ended = Vec::new();
+        let mut abandoned = Vec::new();
         for (&id, flow) in &self.flows {
+            // Its wake may have come before the flow did, and found nothing.
+            if !matches!(flow.stage, Stage::Relaying(_)) && flow.exit_state.guest_gone() {
+                abandoned.push(id);
+                continue;
+            }
+            // No socket event comes for a remote that is connected and simply
+            // not reading, nor for a connect nothing answers, so a host side
+            // that outlived its guest side for too long is ended from here.
+            if flow.exit_state.guest_gone_lingered() {
+                ended.push((
+                    id,
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "host side of the flow did not finish after the guest closed",
+                    ),
+                ));
+                continue;
+            }
             match &flow.stage {
                 Stage::Connecting {
                     deadline: Some(deadline),
@@ -622,7 +746,20 @@ impl Reactor {
                 _ => {}
             }
         }
+        for id in abandoned {
+            self.finish(id, RelayExitMode::Graceful);
+        }
         for (id, err) in ended {
+            if let Some(Flow {
+                stage: Stage::Relaying(pump),
+                exit_state,
+                ..
+            }) = self.flows.get(&id)
+            {
+                if exit_state.guest_gone() {
+                    reset_on_close(&pump.stream);
+                }
+            }
             self.finish_with_error(id, &err);
         }
     }
@@ -644,7 +781,7 @@ impl Reactor {
             Stage::Relaying(pump) => {
                 let _ = self.shared.poller.delete(&pump.stream);
             }
-            Stage::Opening { .. } => {}
+            Stage::Queued { .. } | Stage::Opening { .. } => {}
         }
         flow.exit_state.store(mode);
         flow.exit_state.notify(&self.relay_wake);
@@ -1049,6 +1186,79 @@ mod tests {
         wait_for(&flow, RelayExitMode::Graceful);
     }
 
+    /// Hand the relay guest bytes until the host socket and the guest->host
+    /// channel are both full; returns how many it took.
+    fn fill_toward_a_remote_that_is_not_reading(flow: &TestFlow) -> usize {
+        let mut sent = 0;
+        let mut refused_since = None;
+        loop {
+            if flow.to_proxy.try_send(vec![0u8; 64 * 1024]).is_ok() {
+                sent += 64 * 1024;
+                refused_since = None;
+                flow.waker.wake();
+                continue;
+            }
+            // Full for a while: the relay is no longer draining the channel.
+            let since = *refused_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(500) {
+                return sent;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What the poll loop dropping its entry for the flow does, `ago` in the past.
+    fn drop_guest_side(flow: TestFlow, ago: Duration) -> TestFlow {
+        let TestFlow {
+            to_proxy,
+            from_proxy,
+            exit_state,
+            waker,
+        } = flow;
+        exit_state.mark_guest_gone_ago(ago);
+        drop(to_proxy);
+        waker.wake();
+        TestFlow {
+            to_proxy: mpsc::sync_channel(1).0,
+            from_proxy,
+            exit_state,
+            waker,
+        }
+    }
+
+    #[test]
+    fn a_flow_whose_guest_is_gone_ends_even_if_the_remote_never_takes_its_last_bytes() {
+        // A remote that accepts and then never reads, writes or closes.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let server = listener.local_addr().unwrap();
+        let (reactor, _relay_wake) = start_reactor();
+        let flow = open_flow(&reactor, 1, RelayTarget::Connect(server), server);
+        let _held = listener.accept().unwrap();
+        fill_toward_a_remote_that_is_not_reading(&flow);
+        // The relay is woken while the remote still has a second to take the
+        // bytes. No socket event and no wake follows, so the sweep ends it.
+        let lingered = crate::tcp_relay::GUEST_GONE_LINGER - Duration::from_secs(1);
+        let flow = drop_guest_side(flow, lingered);
+        wait_for(&flow, RelayExitMode::Abort);
+    }
+
+    #[test]
+    fn a_flow_whose_guest_is_gone_still_hands_a_reading_remote_its_last_bytes() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let server = listener.local_addr().unwrap();
+        let (reactor, _relay_wake) = start_reactor();
+        let flow = open_flow(&reactor, 1, RelayTarget::Connect(server), server);
+        let (mut held, _) = listener.accept().unwrap();
+        let sent = fill_toward_a_remote_that_is_not_reading(&flow);
+        let flow = drop_guest_side(flow, Duration::ZERO);
+        // The remote starts reading only now, and gets every byte and the
+        // guest's close.
+        let mut received = Vec::new();
+        held.read_to_end(&mut received).unwrap();
+        assert_eq!(received.len(), sent);
+        wait_for(&flow, RelayExitMode::Graceful);
+    }
+
     #[test]
     fn an_intercepted_flow_opens_off_the_reactor_then_relays() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1088,6 +1298,156 @@ mod tests {
         let (announced, first_bytes) = interceptor.join().unwrap();
         assert_eq!(announced, destination);
         assert_eq!(first_bytes, b"\x16\x03\x01hello");
+    }
+
+    /// What the poll loop does when the guest resets a flow: it drops the
+    /// flow's entry, which marks the guest gone and wakes the relay.
+    fn guest_resets(flow: &TestFlow) {
+        flow.exit_state.mark_guest_gone();
+        flow.waker.wake();
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn setup_threads_are_bounded_and_freed_when_the_guest_leaves() {
+        raise_fd_limit();
+        // An interceptor that takes every flow and never gives a verdict, as
+        // one does while the destination the guest picked stays silent.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let endpoint = crate::InterceptEndpoint {
+            addr: listener.local_addr().unwrap(),
+            token: [0x5a; smolvm_protocol::intercept::TOKEN_LEN],
+        };
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream.unwrap());
+                counted.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        let asked = || asked.load(Ordering::Acquire);
+        let destination = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 443);
+        let (reactor, _relay_wake) = start_reactor();
+        let flows: Vec<TestFlow> = (1..=MAX_SETUP_THREADS as u64 + 3)
+            .map(|id| {
+                let target = RelayTarget::Intercept {
+                    endpoint,
+                    destination,
+                };
+                open_flow(&reactor, id, target, destination)
+            })
+            .collect();
+        wait_until("every setup thread asks the interceptor", || {
+            asked() == MAX_SETUP_THREADS
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(asked(), MAX_SETUP_THREADS, "the other flows wait");
+
+        // A waiting flow whose guest resets it never gets a thread, and each
+        // of three flows the interceptor is sitting on frees its thread as
+        // soon as its guest resets it: the two flows still waiting are asked.
+        for flow in flows[MAX_SETUP_THREADS..=MAX_SETUP_THREADS]
+            .iter()
+            .chain(&flows[..3])
+        {
+            guest_resets(flow);
+            wait_for(flow, RelayExitMode::Graceful);
+        }
+        wait_until("freed setup threads go to the waiting flows", || {
+            asked() == MAX_SETUP_THREADS + 2
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(asked(), MAX_SETUP_THREADS + 2);
+        for flow in &flows[MAX_SETUP_THREADS + 1..] {
+            assert_eq!(flow.exit_state.load(), RelayExitMode::Running);
+        }
+    }
+
+    #[test]
+    fn a_flow_the_decider_allows_is_dialed_on_the_reactor_with_its_first_bytes() {
+        let origin = echo_server();
+        let broker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let binding = crate::MediatedBinding {
+            endpoint: crate::InterceptEndpoint {
+                addr: broker.local_addr().unwrap(),
+                token: [0x5a; smolvm_protocol::intercept::TOKEN_LEN],
+            },
+            machine_id: [7; 16],
+            parent_id: [3; 16],
+        };
+        let destination = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 443);
+        let decider = thread::spawn(move || {
+            let (mut stream, _) = broker.accept().unwrap();
+            let prelude = smolvm_protocol::mediated_egress::FlowPrelude::read_from(
+                &mut stream,
+                &binding.endpoint.token,
+            )
+            .unwrap();
+            smolvm_protocol::mediated_egress::Decision::AllowDirect
+                .write_to(&mut stream)
+                .unwrap();
+            prelude.initial_bytes
+        });
+        let (reactor, _relay_wake) = start_reactor();
+        let flow = open_flow(
+            &reactor,
+            1,
+            RelayTarget::Mediated {
+                binding,
+                destination,
+                direct_address: origin,
+                direct_allowed: true,
+                direct_is_service: false,
+                audit: crate::EgressPolicy::unrestricted(),
+            },
+            destination,
+        );
+        send(&flow, b"hello");
+        assert_eq!(decider.join().unwrap(), b"hello");
+        assert_eq!(
+            flow.from_proxy
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap(),
+            b"hello"
+        );
+        send(&flow, b" again");
+        assert_eq!(
+            flow.from_proxy
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap(),
+            b" again"
+        );
+    }
+
+    /// Linux drops the SYNs a listener's full accept queue has no room for,
+    /// which is what a host that never answers looks like.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connect_the_guest_gave_up_on_is_dropped_before_the_host_answers() {
+        let listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        listener
+            .bind(&SockAddr::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
+            .unwrap();
+        listener.listen(0).unwrap();
+        let silent = listener.local_addr().unwrap().as_socket().unwrap();
+        let _fills_the_queue = TcpStream::connect(silent).unwrap();
+        let (reactor, _relay_wake) = start_reactor();
+        let flow = open_flow(&reactor, 1, RelayTarget::Connect(silent), silent);
+        wait_until("the relay dials the silent host", || {
+            sockets_on_port(silent.port()) == 3
+        });
+        guest_resets(&flow);
+        wait_for(&flow, RelayExitMode::Graceful);
+        assert_eq!(sockets_on_port(silent.port()), 2);
     }
 
     #[test]

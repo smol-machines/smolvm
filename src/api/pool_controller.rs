@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use crate::api::handlers::machines::{delete_one, fork_held_machines_inner, ForkHeldBatch};
 use crate::api::state::ApiState;
-use crate::pool::{ForkPoolRecord, ForkPoolSlotState};
+use crate::pool::{ForkPoolRecord, ForkPoolSlotRecord, ForkPoolSlotState};
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 // Prepare enough workers to amortize one golden checkpoint across practical
@@ -17,6 +17,10 @@ const MAX_PREPARED_POOL_WORKERS: usize = 32;
 // exhaustion. A continuous queue preserves that bound without introducing
 // four-worker checkpoint barriers.
 const MAX_CONCURRENT_POOL_BOOTS: usize = 4;
+// Retiring workers are deleted outside the reconcile pass, at most this many
+// of one pool at a time. The bound keeps a large pool's teardown from ending
+// every VM at once; counting per pool keeps it from taking another pool's turn.
+const MAX_CONCURRENT_POOL_DELETES: usize = 4;
 
 fn provision_failure_reason(message: &str) -> &'static str {
     if message.contains("Failure during vcpu run: Cannot allocate memory (os error 12)") {
@@ -75,6 +79,10 @@ pub struct ForkPoolController {
     /// Pools whose last fills all failed: consecutive failures and the earliest
     /// time to try again.
     fill_backoff: std::collections::HashMap<String, (u32, tokio::time::Instant)>,
+    /// Deletes of retiring workers: the machine, and whether its slot is gone.
+    deletes: tokio::task::JoinSet<(String, bool)>,
+    /// Machines whose delete is in flight, with the pool each belongs to.
+    deleting: std::collections::HashMap<String, String>,
     nvml: Option<crate::api::admission::NvmlSampler>,
     host_cpu: crate::api::admission::HostCpuSampler,
     retained_snapshots: RetainedSnapshotMap,
@@ -112,6 +120,8 @@ impl ForkPoolController {
             fills: tokio::task::JoinSet::new(),
             filling: std::collections::HashSet::new(),
             fill_backoff: std::collections::HashMap::new(),
+            deletes: tokio::task::JoinSet::new(),
+            deleting: std::collections::HashMap::new(),
             nvml,
             host_cpu: crate::api::admission::HostCpuSampler::default(),
             retained_snapshots: Arc::new(parking_lot::Mutex::new(retained_snapshots)),
@@ -136,12 +146,14 @@ impl ForkPoolController {
             tokio::select! {
                 _ = ticker.tick() => {
                     self.reap_fill_tasks();
+                    self.reap_delete_tasks();
                     if let Err(error) = self.reconcile_once(true).await {
                         tracing::warn!(%error, "fork pool reconciliation failed");
                     }
                 }
                 _ = reconcile_notify.notified() => {
                     self.reap_fill_tasks();
+                    self.reap_delete_tasks();
                     if let Err(error) = self.reconcile_once(false).await {
                         tracing::warn!(%error, "fork pool reconciliation failed");
                     }
@@ -152,9 +164,20 @@ impl ForkPoolController {
                         tracing::warn!(%error, "fork pool reconciliation failed");
                     }
                 }
+                result = self.deletes.join_next(), if !self.deletes.is_empty() => {
+                    // A removed worker may have drained a deleting pool or made
+                    // room for its pool's next delete. A delete that failed is
+                    // left to the next tick, so it cannot spin this loop.
+                    if self.handle_delete_task(result) {
+                        if let Err(error) = self.reconcile_once(false).await {
+                            tracing::warn!(%error, "fork pool reconciliation failed");
+                        }
+                    }
+                }
                 changed = self.shutdown_rx.changed() => {
                     if changed.is_err() || *self.shutdown_rx.borrow() {
                         self.fills.abort_all();
+                        self.deletes.abort_all();
                         tracing::info!("fork pool controller shutting down");
                         break;
                     }
@@ -194,6 +217,34 @@ impl ForkPoolController {
     fn reap_fill_tasks(&mut self) {
         while let Some(result) = self.fills.try_join_next() {
             self.handle_fill_task(Some(result));
+        }
+    }
+
+    /// Forget a finished delete. Returns whether it removed its worker's slot.
+    fn handle_delete_task(
+        &mut self,
+        result: Option<Result<(String, bool), tokio::task::JoinError>>,
+    ) -> bool {
+        match result {
+            Some(Ok((machine, removed))) => {
+                self.deleting.remove(&machine);
+                removed
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%error, "fork pool worker delete task failed");
+                // A panic loses the task's machine name, so let every retiring
+                // worker be tried again. A second delete of a machine waits for
+                // its lifecycle lock and then finds the machine gone.
+                self.deleting.clear();
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn reap_delete_tasks(&mut self) {
+        while let Some(result) = self.deletes.try_join_next() {
+            self.handle_delete_task(Some(result));
         }
     }
 
@@ -469,33 +520,81 @@ impl ForkPoolController {
         Ok(())
     }
 
-    async fn delete_retired_workers(&self) -> Result<(), String> {
+    /// Start deleting the retiring workers that are not being deleted yet.
+    ///
+    /// Each delete is its own task, as fills are: however long one worker takes
+    /// to go, the pass moves on to expire leases and refill every pool, and the
+    /// other workers' deletes do not queue behind it.
+    async fn delete_retired_workers(&mut self) -> Result<(), String> {
         let db = self.state.db().clone();
         let slots = tokio::task::spawn_blocking(move || db.list_retiring_fork_pool_slots())
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         for slot in slots {
-            match delete_one(self.state.clone(), slot.machine_name.clone()).await {
-                Ok(_) | Err(crate::api::error::ApiError::NotFound(_)) => {
-                    let db = self.state.db().clone();
-                    let machine = slot.machine_name;
-                    tokio::task::spawn_blocking(move || db.remove_fork_pool_slot(&machine))
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .map_err(|e| e.to_string())?;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        pool = %slot.pool_name,
-                        machine = %slot.machine_name,
-                        error = ?error,
-                        "failed to retire fork pool worker"
-                    );
-                }
+            if self.deleting.contains_key(&slot.machine_name) {
+                continue;
             }
+            let in_flight = self
+                .deleting
+                .values()
+                .filter(|pool| **pool == slot.pool_name)
+                .count();
+            if in_flight >= MAX_CONCURRENT_POOL_DELETES {
+                continue;
+            }
+            self.deleting
+                .insert(slot.machine_name.clone(), slot.pool_name.clone());
+            let state = self.state.clone();
+            self.deletes.spawn(async move {
+                let removed = match Self::delete_retired_worker(state, &slot).await {
+                    Ok(removed) => removed,
+                    Err(error) => {
+                        tracing::warn!(
+                            pool = %slot.pool_name,
+                            machine = %slot.machine_name,
+                            %error,
+                            "failed to forget retired fork pool worker"
+                        );
+                        false
+                    }
+                };
+                (slot.machine_name, removed)
+            });
         }
         Ok(())
+    }
+
+    /// Delete one retiring worker and forget its slot. Returns whether the slot
+    /// is gone; a worker that could not be deleted stays retiring for a later
+    /// pass.
+    async fn delete_retired_worker(
+        state: Arc<ApiState>,
+        slot: &ForkPoolSlotRecord,
+    ) -> Result<bool, String> {
+        // Forced: the worker's disks go with it, so its guest is owed no flush
+        // and gets no say in how long the worker outlives its lease. A branch
+        // has no staged mounts to synchronize back either.
+        match delete_one(state.clone(), slot.machine_name.clone(), true).await {
+            Ok(_) | Err(crate::api::error::ApiError::NotFound(_)) => {
+                let db = state.db().clone();
+                let machine = slot.machine_name.clone();
+                tokio::task::spawn_blocking(move || db.remove_fork_pool_slot(&machine))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    pool = %slot.pool_name,
+                    machine = %slot.machine_name,
+                    error = ?error,
+                    "failed to retire fork pool worker"
+                );
+                Ok(false)
+            }
+        }
     }
 
     async fn retire_dead_leased_workers(&self) -> Result<(), String> {
@@ -927,5 +1026,153 @@ mod tests {
             "cuda_reconstruction"
         );
         assert_eq!(provision_failure_reason("agent never pinged"), "other");
+    }
+
+    /// Run `test` again in a child whose smolvm data is a temporary directory:
+    /// the controller deletes machines.
+    fn isolated(test: &str, run: impl FnOnce()) {
+        const FLAG: &str = "SMOL_POOL_CONTROLLER_TEST";
+        if std::env::var_os(FLAG).is_some() {
+            run();
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("api::pool_controller::tests::{test}"),
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(FLAG, "1")
+            .env("HOME", root.path())
+            .env("SMOLVM_DATA_DIR", root.path())
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn pool(name: &str) -> ForkPoolRecord {
+        ForkPoolRecord {
+            name: name.into(),
+            golden: "golden".into(),
+            desired_ready: 1,
+            max_active: None,
+            auto_admission: false,
+            cuda_device_ordinal: None,
+            share_weights: false,
+            freeze_source: false,
+            ready_timeout_secs: 30,
+            lease_ttl_secs: 60,
+            created_at: 100,
+            deleting: false,
+        }
+    }
+
+    async fn wait_for(what: &str, reached: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !reached() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[test]
+    fn a_worker_delete_that_hangs_does_not_hold_up_another_pools_lease_expiry() {
+        isolated(
+            "a_worker_delete_that_hangs_does_not_hold_up_another_pools_lease_expiry",
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(a_hung_delete_leaves_the_other_pool_running());
+            },
+        );
+    }
+
+    async fn a_hung_delete_leaves_the_other_pool_running() {
+        use crate::config::{RecordState, VmRecord};
+        use crate::db::ForkPoolSlotClaim;
+        use crate::pool::{ClaimForkPoolSlot, ForkLeaseState};
+
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::SmolvmDb::open_at(&root.path().join("pools.db")).unwrap();
+        let now = crate::util::current_timestamp();
+
+        // A pool being deleted, with one worker to retire. The worker's machine
+        // is already gone, so its delete has only the lifecycle lock to wait for.
+        db.insert_fork_pool_if_not_exists(&pool("stuck")).unwrap();
+        assert!(db
+            .reserve_fork_pool_slot("stuck", "stuck-worker", now)
+            .unwrap());
+        assert_eq!(
+            db.begin_delete_fork_pool("stuck", false, now).unwrap(),
+            Some(true)
+        );
+
+        // Another pool, whose only worker is leased for two more seconds.
+        db.insert_fork_pool_if_not_exists(&pool("leased")).unwrap();
+        let mut worker = VmRecord::new("leased-worker".into(), 1, 128, vec![], vec![], false);
+        worker.golden = Some("golden".into());
+        worker.forkpoint_held = true;
+        db.insert_vm(&worker.name, &worker).unwrap();
+        assert!(db
+            .reserve_fork_pool_slot("leased", &worker.name, now)
+            .unwrap());
+        assert!(db.mark_fork_pool_slot_ready(&worker.name, now).unwrap());
+        let claimed = db
+            .claim_fork_pool_slot(ForkPoolSlotClaim {
+                pool_name: "leased",
+                lease_id: "lease",
+                idempotency_key: "request",
+                assignment: &[],
+                payload_sha256: None,
+                require_private_workspace: false,
+                admission_limit: None,
+                ttl_secs: 2,
+                now,
+            })
+            .unwrap();
+        assert!(matches!(claimed, ClaimForkPoolSlot::Claimed(_)));
+        db.mark_fork_lease_active("lease", now).unwrap().unwrap();
+        // A paused worker stays leased without a process, and a pool that wants
+        // no ready workers starts no fill.
+        db.update_vm(&worker.name, |record| record.state = RecordState::Paused)
+            .unwrap();
+        db.resize_fork_pool("leased", 0, now).unwrap();
+
+        let state = Arc::new(ApiState::with_db(db));
+        let lifecycle = state.lifecycle_lock("stuck-worker").lock_owned().await;
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let controller = tokio::spawn(ForkPoolController::new(state.clone(), shutdown_rx).run());
+
+        wait_for("the other pool's lease to expire", || {
+            let lease = state.db().get_fork_lease("leased", "lease").unwrap();
+            lease.unwrap().state == ForkLeaseState::Expired
+        })
+        .await;
+        let stuck = state.db().get_fork_pool_slot("stuck-worker").unwrap();
+        assert_eq!(stuck.unwrap().state, ForkPoolSlotState::Retiring);
+
+        // The delete goes through once nothing holds it, and its pool with it.
+        drop(lifecycle);
+        wait_for("the deleted pool to be finalized", || {
+            state.db().get_fork_pool("stuck").unwrap().is_none()
+        })
+        .await;
+        shutdown.send(true).unwrap();
+        controller.await.unwrap();
     }
 }

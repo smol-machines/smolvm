@@ -194,6 +194,7 @@ async fn exec_buffered(
         // machine rather than merely reuse its overlay.
         let machine_for_run = machine_rec.clone();
         let machine_image = machine_rec.and_then(|r| r.image);
+        let timeout = req.timeout_secs.map(Duration::from_secs);
         let pid = if let Some(image) = machine_image {
             let mounts_config = {
                 let e = entry.lock();
@@ -205,7 +206,7 @@ async fn exec_buffered(
             };
             with_machine_client_traced(&entry, tid, move |c| {
                 if c.query(&image)?.is_none() {
-                    c.pull_with_registry_config(&image)?;
+                    c.pull_for_command(&image, timeout)?;
                 }
                 // The volumes are derived from the env the machine will see, so
                 // keep a copy before the builder consumes it.
@@ -271,7 +272,7 @@ async fn exec_buffered(
             // round-trip on every exec, and works once cached even on
             // network-restricted machines.
             if c.query(&image)?.is_none() {
-                c.pull_with_registry_config(&image)?;
+                c.pull_for_command(&image, timeout)?;
             }
             let env_for_volumes = env.clone();
             let config = crate::agent::RunConfig::new(image, command)
@@ -384,7 +385,7 @@ pub async fn exec_stream(
             };
             with_machine_client_traced(&entry_exec, tid, move |c| {
                 if c.query(&image)?.is_none() {
-                    c.pull_with_registry_config(&image)?;
+                    c.pull_for_command(&image, timeout)?;
                 }
                 // The volumes are derived from the env the machine will see, so
                 // keep a copy before the builder consumes it.
@@ -415,7 +416,7 @@ pub async fn exec_stream(
         // event instead of silently ending the stream.
         if let Err(e) = result {
             let _ = err_tx
-                .send(crate::agent::ExecEvent::Error(format!("{e:?}")))
+                .send(crate::agent::ExecEvent::Error(e.message().to_string()))
                 .await;
         }
     });
@@ -1096,7 +1097,12 @@ pub async fn stream_logs(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     let log_path = match query.source.as_deref() {
-        None | Some("console") => console_log_path(&state, &id)?,
+        None | Some("console") => {
+            // Locks the machine's entry, which can be held for a whole boot,
+            // and may read the database: both off the reactor.
+            let (state, id) = (state.clone(), id.clone());
+            tokio::task::spawn_blocking(move || console_log_path(&state, &id)).await??
+        }
         Some("workload") => workload_log_path(&state, &id).await?,
         Some(other) => {
             return Err(ApiError::BadRequest(format!(

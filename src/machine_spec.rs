@@ -20,6 +20,11 @@
 //!   `cuda`) is on when either side turns it on. A packed secret reference must
 //!   be bound by an explicit one of the same name, because a pack is untrusted
 //!   and may not choose where on this host a value is read from.
+//! - **An image reference a registry answered with a pack.** The caller named
+//!   an image, which cannot ask for a network or a GPU, so the pack cannot
+//!   either: both are on only when the caller asks. The rest is as for a pack,
+//!   whose restrictions (never its exceptions) hold on the caller's network. A
+//!   live checkpoint that was captured with a network is refused without one.
 //! - **A live checkpoint.** The guest resumes with the CPUs, memory, disks,
 //!   devices, network and workload it was captured with, so the checkpoint
 //!   fixes them. An explicit option that asks for anything different is
@@ -159,6 +164,9 @@ pub struct CreateSpec {
     pub allowed_hosts: Option<Vec<String>>,
     /// Block private destinations, with these exceptions.
     pub block_private: Option<Vec<String>>,
+    /// Refuse connections whose TLS SNI or HTTP `Host` is not an allowed host,
+    /// not only those to an address that is not allowed (`--enforce-sni`).
+    pub enforce_sni: bool,
     /// Ordered L4 egress rules.
     pub egress_rules: Vec<EgressRule>,
     /// Credential bindings.
@@ -291,6 +299,7 @@ impl CreateSpec {
             allowed_cidrs,
             allowed_hosts,
             block_private,
+            enforce_sni,
             egress_rules,
             credentials,
             credentials_supplied_only,
@@ -366,6 +375,7 @@ impl CreateSpec {
             allowed_cidrs: opt_list(self.allowed_cidrs, allowed_cidrs),
             allowed_hosts: opt_list(self.allowed_hosts, allowed_hosts),
             block_private: opt_list(self.block_private, block_private),
+            enforce_sni: enforce_sni || self.enforce_sni,
             egress_rules: replace(self.egress_rules, egress_rules),
             credentials: match (self.credentials, credentials) {
                 (Some(mut base), Some(top)) => {
@@ -437,6 +447,8 @@ pub enum SpecSource<'a> {
     Pack(&'a PackManifest),
     /// A live checkpoint: a `.smolmachine` whose manifest carries one.
     Checkpoint(&'a PackManifest, &'a PortableCheckpointManifest),
+    /// A `.smolmachine` a registry answered an image reference with.
+    ImageReference(&'a PackManifest),
 }
 
 impl<'a> SpecSource<'a> {
@@ -573,6 +585,8 @@ pub struct ResolvedSpec {
     pub allowed_hosts: Option<Vec<String>>,
     /// Private-range block and exceptions.
     pub block_private: Option<Vec<String>>,
+    /// Hold connections to the allowed names by SNI and `Host`.
+    pub enforce_sni: bool,
     /// Egress rules.
     pub egress_rules: Vec<EgressRule>,
     /// Credential bindings.
@@ -851,6 +865,24 @@ fn validate_oci_platform(platform: &str) -> std::result::Result<(), String> {
     }
 }
 
+/// Refuse `--enforce-sni` without an allow-host list: it would enforce
+/// nothing, leaving the machine less restricted than its owner believes.
+/// `context` names the operation in the error.
+pub fn check_sni_enforceable(
+    enforce_sni: bool,
+    allowed_hosts: Option<&[String]>,
+    context: &'static str,
+) -> Result<()> {
+    if enforce_sni && allowed_hosts.is_none_or(<[String]>::is_empty) {
+        return Err(Error::config(
+            context,
+            "--enforce-sni needs an allow list of names to enforce: add --allow-host or \
+             --allow-host-pattern (Smolfile: [network] allow_hosts)",
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve `spec` for a machine made from `source` by `caller`.
 ///
 /// This is pure: it reads nothing but its arguments (a checkpoint's host
@@ -904,6 +936,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
         allowed_cidrs,
         allowed_hosts,
         block_private,
+        enforce_sni,
         egress_rules,
         credentials,
         credentials_supplied_only,
@@ -1039,6 +1072,12 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
         .is_some_and(|policy| !policy.is_empty());
     let credentials = credentials.filter(|policy| !policy.is_empty());
     let guest_subnet_requested = guest_subnet.is_some();
+    // The bundled SDK supplies a complete policy separately from CLI flags.
+    let replaces_policy = allowed_cidrs.is_some()
+        || allowed_hosts.is_some()
+        || block_private.is_some()
+        || !egress_rules.is_empty();
+    let overrides_grants = egress.is_some() || replaces_policy;
     let explicit_command = entrypoint.is_some() || cmd.is_some();
     // Any option that only makes sense with a network turns it on.
     let implied_net = has_credentials
@@ -1063,7 +1102,13 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             ..Default::default()
         };
 
+    let network_requested = net || implied_net;
+    let (source, image_reference) = match source {
+        SpecSource::ImageReference(manifest) => (SpecSource::from_manifest(manifest), true),
+        source => (source, false),
+    };
     let mut resolved = match source {
+        SpecSource::ImageReference(_) => unreachable!("resolved to what its manifest describes"),
         SpecSource::Bare | SpecSource::Image(_) => {
             if keep_identity {
                 return Err(Error::config(
@@ -1123,6 +1168,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 allowed_cidrs,
                 allowed_hosts,
                 block_private,
+                enforce_sni,
                 egress_rules,
                 credentials,
                 credentials_supplied_only,
@@ -1154,7 +1200,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                     "keeping a checkpoint's identity needs a checkpoint to restore",
                 ));
             }
-            let pack = PackDefaults::of(manifest);
+            let mut pack = PackDefaults::of(manifest);
             // A pack's local image is where its author built it. It is only a
             // label when the pack ships the layers; with none, a start would
             // share that host path as the guest's root filesystem.
@@ -1162,16 +1208,31 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 refuse_artifact_local_dir(pack.image.as_deref())?;
             }
             let mut packed_egress = crate::pack_export::validated_manifest_egress(manifest)?;
-            if allowed_cidrs.is_some() || allowed_hosts.is_some() || block_private.is_some() {
-                packed_egress
-                    .egress_rules
-                    .retain(|r| r.action == smolvm_protocol::RuleAction::Deny);
+            if image_reference {
+                if pack.net && !network_requested {
+                    tracing::warn!(
+                        "this image is a pack that asks for networking; pass --net to give it a network"
+                    );
+                }
+                if pack.gpu && !gpu {
+                    tracing::warn!(
+                        "this image is a pack that asks for a GPU; pass --gpu to give it one"
+                    );
+                }
+                pack.net = false;
+                pack.gpu = false;
+                packed_egress = packed_egress.for_image_reference(network_requested);
+            }
+            // CLI flags are merged by with_cli_overrides below.
+            if egress.is_some() || (caller != Caller::Cli && replaces_policy) {
+                packed_egress.remove_inherited_grants();
             }
             let packed_egress = if caller == Caller::Cli {
                 packed_egress.with_cli_overrides(
                     allowed_cidrs,
                     allowed_hosts,
                     block_private,
+                    enforce_sni,
                     egress_rules,
                 )
             } else {
@@ -1188,6 +1249,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                         packed_egress.dns_filter_hosts
                     },
                     block_private: block_private.or(packed_egress.block_private),
+                    enforce_sni: enforce_sni || packed_egress.enforce_sni,
                     egress_rules: if egress_rules.is_empty() {
                         packed_egress.egress_rules
                     } else {
@@ -1199,6 +1261,8 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 allowed_cidrs,
                 dns_filter_hosts: allowed_hosts,
                 block_private,
+                // The pack's own setting and the caller's, already combined.
+                enforce_sni,
                 egress_rules,
             } = packed_egress;
             let (entrypoint, cmd) = if explicit_command {
@@ -1259,6 +1323,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 allowed_cidrs,
                 allowed_hosts,
                 block_private,
+                enforce_sni,
                 egress_rules,
                 credentials,
                 credentials_supplied_only,
@@ -1296,6 +1361,13 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             crate::portable_checkpoint::validate_compatibility(checkpoint)?;
             let pack = PackDefaults::of(manifest);
             let captured_net = checkpoint.network.clone().unwrap_or_default();
+            if image_reference && captured_net.enabled && !network_requested {
+                return Err(Error::config(
+                    "restore checkpoint",
+                    "this image is a live checkpoint that was captured with a network; \
+                     pass --net to restore it with one",
+                ));
+            }
             let workload = checkpoint.workload.as_ref();
             refuse_artifact_local_dir(workload.map(|workload| workload.image.as_str()))?;
 
@@ -1359,6 +1431,19 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             // restored guest keeps the setting it ran with in its RAM, and the
             // caller (a control restoring a machine it created with it) says
             // so, so the record carries it as asked and later cold boots agree.
+            // The captured vCPUs resume with the virtualization extensions, so
+            // a restore cannot leave them out. The checkpoint's author having
+            // had them is not the user exposing this host's to the guest: the
+            // restore asks for them itself. The API asks the server's operator
+            // instead (`--allow-nested-virt`).
+            if checkpoint.nested_virt && !nested_virt && caller != Caller::Api {
+                return Err(Error::config(
+                    "create from a checkpoint",
+                    "this checkpoint was captured with nested virtualization, which exposes \
+                     this host's virtualization extensions to the guest; pass --nested to \
+                     restore it",
+                ));
+            }
             let nested_virt =
                 same_flag("nested virtualization", nested_virt, checkpoint.nested_virt)?;
             let cuda = same_flag("cuda", cuda, false)?;
@@ -1375,10 +1460,6 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             let ssh_agent = same_flag("SSH agent forwarding", ssh_agent, false)?;
 
             // Network. An egress policy asks for networking too.
-            let replaces_policy = allowed_cidrs.is_some()
-                || allowed_hosts.is_some()
-                || block_private.is_some()
-                || !egress_rules.is_empty();
             let net = same_flag("networking", net || replaces_policy, captured_net.enabled)?;
             let network_backend = same(
                 "the network backend",
@@ -1392,6 +1473,12 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 .map(str::parse::<std::net::Ipv4Addr>)
                 .transpose()
                 .map_err(|error| Error::config("restore checkpoint DNS", error.to_string()))?;
+            if captured_dns.is_some() && dns.is_none() {
+                return Err(fixed(
+                    "the DNS resolver",
+                    "using a checkpoint DNS resolver requires an explicit matching resolver",
+                ));
+            }
             let dns = same("the DNS resolver", NETWORK, dns.map(Some), captured_dns)?;
             let dns_options = same_list(
                 "DNS options",
@@ -1465,7 +1552,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                     .transpose()?;
                 (captured_net.allowed_cidrs.clone(), hosts)
             };
-            if !replaces_policy {
+            if !overrides_grants {
                 if let Some(rule) = captured_net.egress_rules.iter().find(|rule| {
                     rule.action == smolvm_protocol::RuleAction::Allow
                         && reaches_the_host(rule.cidr.as_deref())
@@ -1474,14 +1561,30 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                         rule.cidr.as_deref().unwrap_or("every address"),
                     ));
                 }
+                if let Some(cidr) = captured_net
+                    .block_private
+                    .iter()
+                    .flatten()
+                    .find(|cidr| reaches_the_host(Some(cidr)))
+                {
+                    return Err(captured_reach(cidr));
+                }
             }
-            let block_private = block_private.or_else(|| captured_net.block_private.clone());
+            let block_private = block_private.or_else(|| {
+                captured_net.block_private.as_ref().map(|ranges| {
+                    if overrides_grants {
+                        Vec::new()
+                    } else {
+                        ranges.clone()
+                    }
+                })
+            });
             let egress_rules = if egress_rules.is_empty() {
                 captured_net
                     .egress_rules
                     .iter()
                     .filter(|rule| {
-                        !replaces_policy || rule.action != smolvm_protocol::RuleAction::Allow
+                        !overrides_grants || rule.action != smolvm_protocol::RuleAction::Allow
                     })
                     .cloned()
                     .collect()
@@ -1646,6 +1749,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
                 allowed_cidrs,
                 allowed_hosts,
                 block_private,
+                enforce_sni,
                 egress_rules,
                 credentials,
                 // Bindings a checkpoint brings read this host's environment
@@ -1724,6 +1828,11 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
     }
 
     // Checks on the resolved machine.
+    check_sni_enforceable(
+        resolved.enforce_sni,
+        resolved.allowed_hosts.as_deref(),
+        "create machine",
+    )?;
     if resolved.cuda_fork_pool_size.is_some() && !resolved.cuda {
         return Err(Error::config(
             "create machine",
@@ -1788,7 +1897,9 @@ impl ResolvedSpec {
             cache_disk: self.cache_disk.clone(),
             disk_volumes: self.disk_volumes.clone(),
             volume_mounts: Vec::new(),
+            uncounted_hosts: Vec::new(),
             block_private: self.block_private.clone(),
+            enforce_sni: self.enforce_sni,
             allowed_cidrs: self.allowed_cidrs.clone(),
             egress_rules: self.egress_rules.clone(),
             dns: self.dns,
@@ -1820,6 +1931,7 @@ impl ResolvedSpec {
         record.allowed_cidrs = self.allowed_cidrs.clone();
         record.egress_rules = self.egress_rules.clone();
         record.block_private = self.block_private.clone();
+        record.enforce_sni = self.enforce_sni;
         record.dns_filter_hosts = self.allowed_hosts.clone();
         record.network_name = self.network_name.clone();
         record.guest_subnet = self.guest_subnet.clone();
@@ -1895,6 +2007,7 @@ impl ResolvedSpec {
             allowed_cidrs,
             allowed_hosts,
             block_private,
+            enforce_sni,
             egress_rules,
             credentials,
             // Read through `credentials_supplied_by_api` below.
@@ -1954,6 +2067,7 @@ impl ResolvedSpec {
             cache_disk,
             disk_volumes,
             block_private,
+            enforce_sni,
             mounts,
             staged_mounts,
             recorded_ownership: recorded_ownership_mounts,

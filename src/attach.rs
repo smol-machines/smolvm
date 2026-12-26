@@ -127,9 +127,36 @@ pub fn list(name: &str) -> Result<Vec<AttachedMount>> {
     client.attached_mounts()
 }
 
+/// `source`, provided it still resolves to itself. It is the canonical path
+/// the caller validated (see [`crate::data::storage::HostMount`]), but it is
+/// shared by name: a guest that can write a parent directory of it could have
+/// replaced a directory on the way with a link since, and nothing has checked
+/// what the link names.
+fn unchanged_source(source: &Path) -> Result<PathBuf> {
+    let resolved = std::fs::canonicalize(source).map_err(|e| {
+        Error::config(
+            "attach mount",
+            format!("host path {}: {e}", source.display()),
+        )
+    })?;
+    if resolved != source {
+        return Err(Error::config(
+            "attach mount",
+            format!(
+                "host path {} changed after it was checked: it now resolves to {}",
+                source.display(),
+                resolved.display()
+            ),
+        ));
+    }
+    Ok(resolved)
+}
+
 /// Mount the host directory `source` at `target` in the running machine `name`.
-/// `boot_targets` are the guest paths of the mounts it started with, which an
-/// attached mount may not cover.
+/// `source` is the canonical path that passed
+/// [`crate::data::storage::HostMount`] validation; it is refused if it no
+/// longer resolves to itself. `boot_targets` are the guest paths of the mounts
+/// it started with, which an attached mount may not cover.
 pub fn attach(
     name: &str,
     source: &Path,
@@ -139,12 +166,7 @@ pub fn attach(
 ) -> Result<AttachedMount> {
     let _admission = crate::db::SmolvmDb::open()?
         .admit_workload_mutation(Some(name), &[source.to_path_buf()])?;
-    let source = std::fs::canonicalize(source).map_err(|e| {
-        Error::config(
-            "attach mount",
-            format!("host path {}: {e}", source.display()),
-        )
-    })?;
+    let source = unchanged_source(source)?;
     if !source.is_dir() {
         return Err(Error::config(
             "attach mount",
@@ -195,6 +217,9 @@ pub fn attach(
     let share = share_name(&target);
     let source_str = source.to_string_lossy().into_owned();
     let tag = tag(read_only);
+    // The guest answered the listing above in its own time, and the VMM
+    // resolves the path it is given by name.
+    unchanged_source(&source)?;
     control(name, &format!("SHARE_ADD {tag} {share} {source_arg}"))?;
     if let Err(error) = client.attach_mount(&share, &source_str, read_only, &target_str) {
         // Never leave a share the guest can reach but did not ask for.
@@ -374,6 +399,34 @@ mod tests {
         assert!(overlaps(Path::new("/srv"), Path::new("/srv/a")));
         assert!(!overlaps(Path::new("/srv/ab"), Path::new("/srv/a")));
         assert!(!overlaps(Path::new("/srv/b"), Path::new("/srv/a")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_replaced_by_a_link_since_validation_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let source = root.join("project/data");
+        std::fs::create_dir_all(&source).unwrap();
+        assert_eq!(unchanged_source(&source).unwrap(), source);
+
+        // the directory itself, then one above it, becomes a link
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("data")).unwrap();
+        std::fs::remove_dir(&source).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &source).unwrap();
+        let error = unchanged_source(&source).unwrap_err().to_string();
+        assert!(error.contains("changed after it was checked"), "{error}");
+        std::fs::remove_dir_all(root.join("project")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("project")).unwrap();
+        let error = unchanged_source(&source).unwrap_err().to_string();
+        assert!(error.contains("changed after it was checked"), "{error}");
+
+        // a source that is gone is an error of its own
+        let error = unchanged_source(&root.join("gone"))
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("changed after it was checked"), "{error}");
     }
 
     #[test]

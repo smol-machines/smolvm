@@ -40,12 +40,20 @@ use super::{KrunFunctions, PortMapping, VmResources};
 /// a host resolves to many IPs across many refresh cycles.
 const EGRESS_CIDR_CAP: usize = 512;
 
-/// Stable tmpfs directory used by one VM's CUDA file-ring transport.
-///
-/// The path is derived from the full per-VM runtime directory rather than its
-/// basename. This avoids collisions when two independent smolvm homes contain
-/// a machine with the same name. A stable path lets the lifecycle manager
-/// reclaim it after a signal-terminated VMM, where Rust destructors do not run.
+/// Most that one VM's CUDA ring share holds: what its DAX aperture maps at
+/// once. The guest writes the share as it likes, so this is the host memory a
+/// CUDA machine can take on top of its own, whatever `/dev/shm` has free.
+#[cfg(target_os = "linux")]
+const CUDA_RING_TMPFS_BYTES: u64 = super::virtiofs::CUDA_RING_DAX_WINDOW;
+
+/// Most files the ring share holds. Each one pins kernel memory that the byte
+/// limit does not count.
+#[cfg(target_os = "linux")]
+const CUDA_RING_TMPFS_INODES: u64 = 16 * 1024;
+
+/// Where older versions kept one VM's CUDA ring files in host memory. Only
+/// cleanup still uses it: the ring is now on a tmpfs of the VM's own
+/// ([`CudaRing`]), which goes with the VMM.
 #[cfg(target_os = "linux")]
 pub(crate) fn cuda_ring_tmpfs_path(vm_runtime_dir: &Path) -> PathBuf {
     use sha2::{Digest, Sha256};
@@ -96,29 +104,125 @@ pub(crate) fn cleanup_cuda_ring_dir(vm_runtime_dir: &Path) -> std::io::Result<()
     remove_owned_directory(&vm_runtime_dir.join("cuda-ring"))
 }
 
-#[cfg(target_os = "linux")]
-struct CudaRingDirGuard {
-    path: PathBuf,
+/// The host side of a CUDA machine's DAX ring mount (`/opt/smolvm-ring`): the
+/// directory the guest shim and the CUDA daemon both map for the file-backed
+/// ring transport and for mapped host allocations.
+pub struct CudaRing {
+    /// What the guest is given.
+    share: PathBuf,
+    /// Where the daemon opens the same files. `None` when the guest is given
+    /// an empty read-only directory in place of a ring.
+    daemon_path: Option<PathBuf>,
+    /// The ring's filesystem. It goes with this process, however that ends, so
+    /// nothing of the guest's is left in host memory for a later cleanup.
+    #[cfg(target_os = "linux")]
+    _tmpfs: Option<(crate::process::PrivateTmpfs, std::fs::File)>,
 }
 
-#[cfg(target_os = "linux")]
-impl Drop for CudaRingDirGuard {
-    fn drop(&mut self) {
-        if let Err(error) = remove_owned_directory(&self.path) {
+impl CudaRing {
+    /// Make the ring of the VM whose runtime directory is `vm_runtime_dir` and
+    /// that has `mounts` mounts of its own. `None` for a VM without a ring
+    /// device. Opt out with `SMOLVM_CUDA_FILE_RING=0`.
+    ///
+    /// On Linux this runs before the VMM is confined, which would keep it from
+    /// making the tmpfs. A branch is confined differently from its source, and
+    /// a guest restored from a snapshot expects the devices it was saved with,
+    /// so whether there is a device never depends on whether a tmpfs could be
+    /// made: without one the guest gets a directory it cannot write, and the
+    /// CUDA client uses its socket transport.
+    pub fn prepare(vm_runtime_dir: &Path, mounts: usize) -> Option<Self> {
+        // Device-slot budget: libkrun EINVALs the VM config once the virtio
+        // device count crosses its table size (measured: 4 user mounts + the
+        // ring device fails; either alone boots). Skip the ring mount rather
+        // than brick the boot — such machines simply stay on socket transport.
+        if mounts > 3 {
             tracing::warn!(
-                %error,
-                path = %self.path.display(),
-                "failed to clean CUDA tmpfs ring directory"
+                mounts,
+                "skipping CUDA ring mount: virtio device budget exhausted (clone rings unavailable; socket transport)"
             );
+            return None;
+        }
+        if std::env::var("SMOLVM_CUDA_FILE_RING").as_deref() == Ok("0") {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match Self::on_private_tmpfs() {
+                Ok(ring) => return Some(ring),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "CUDA ring tmpfs unavailable; using socket transport, and mapped host allocations the contiguous-memory fallback"
+                ),
+            }
+            let share = vm_runtime_dir.join("cuda-ring");
+            if let Err(error) = create_owned_directory(&share) {
+                tracing::warn!(%error, path = %share.display(), "CUDA ring directory unavailable");
+                return None;
+            }
+            Some(Self {
+                share,
+                daemon_path: None,
+                _tmpfs: None,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let share = vm_runtime_dir.join("cuda-ring");
+            std::fs::create_dir_all(&share).ok()?;
+            Some(Self {
+                daemon_path: Some(share.clone()),
+                share,
+            })
         }
     }
-}
 
-#[cfg(target_os = "linux")]
-fn create_cuda_ring_dir(vm_runtime_dir: &Path) -> std::io::Result<CudaRingDirGuard> {
-    let path = cuda_ring_tmpfs_path(vm_runtime_dir);
-    create_owned_directory(&path)?;
-    Ok(CudaRingDirGuard { path })
+    /// A ring on a tmpfs of the VM's own, so that what the guest stores in it
+    /// is bounded by [`CUDA_RING_TMPFS_BYTES`] and not by what the host has
+    /// left: a plain directory, in `/dev/shm` or on the data disk, cannot be
+    /// given a limit. It has to be a tmpfs because the NVIDIA driver registers
+    /// (`cuMemHostRegister`) no mapping of an ordinary disk file.
+    ///
+    /// The tmpfs is mounted nowhere (`process::private_tmpfs`). The daemon
+    /// reaches it through its holder. This process keeps a descriptor of its
+    /// own, because once confined by Landlock it may not look into another
+    /// process.
+    #[cfg(target_os = "linux")]
+    fn on_private_tmpfs() -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let tmpfs = crate::process::private_tmpfs(CUDA_RING_TMPFS_BYTES, CUDA_RING_TMPFS_INODES)?;
+        // A directory inside it, so that neither path ends in a link.
+        let daemon_path = tmpfs.path.join("ring");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&daemon_path)?;
+        let root = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&tmpfs.path)?;
+        Ok(Self {
+            share: PathBuf::from(format!("/proc/self/fd/{}/ring", root.as_raw_fd())),
+            daemon_path: Some(daemon_path),
+            _tmpfs: Some((tmpfs, root)),
+        })
+    }
+
+    /// The directory the VMM needs read and write access to.
+    pub fn share(&self) -> &Path {
+        &self.share
+    }
+
+    fn guest_mount(&self) -> HostMount {
+        HostMount {
+            source: self.share.clone(),
+            target: PathBuf::from("/opt/smolvm-ring"),
+            read_only: self.daemon_path.is_none(),
+            staged: false,
+            recorded_ownership: false,
+            owner: None,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -221,7 +325,7 @@ pub fn create_disk_overlays(specs: &[DiskOverlaySpec]) -> Result<()> {
         // libkrun opens the base (and what its header names, an external data
         // file included) as this process: a base in a machine's directory must
         // be a chain smolvm attached.
-        crate::disk_grants::admit_chain(base, None, "disk overlay")?;
+        let admitted = crate::disk_grants::admit_chain(base, None, "disk overlay")?;
         let base_c = path_to_cstring(base)?;
         let failed = |rc: i32| {
             Error::agent(
@@ -254,7 +358,10 @@ pub fn create_disk_overlays(specs: &[DiskOverlaySpec]) -> Result<()> {
         staged
             .publish()
             .map_err(|e| Error::agent("create disk overlay", e.to_string()))?;
-        crate::disk_grants::record(overlay, base);
+        // The grant looks the base up by name again, where its machine may
+        // have left a link since the walk: only a file the walk admitted
+        // is recorded.
+        crate::disk_grants::record(overlay, base, &admitted);
     }
     Ok(())
 }
@@ -451,6 +558,63 @@ fn pack_has_image_layers(sidecar: &Path) -> bool {
         .unwrap_or(true)
 }
 
+/// Publish a machine's shared-pack pointer again, from the pack the machine
+/// was created from, when the file at its name is not one smolvm kept
+/// ([`super::read_shared_pack_pointer`]): an earlier engine handed the pointer
+/// to the machine's uid at the uid drop, or that uid put another file there.
+/// What that file names is used only when it is proved to be that pack's
+/// extraction ([`crate::artifact_cache::republish_proved_lease`]); otherwise
+/// the entry is the one the sidecar in the machine's record selects. Best
+/// effort: once that pack is gone too the pointer stays unfollowed.
+///
+/// Every start does this. A machine that has been up since an earlier engine
+/// started it has not had one, so what reads the pointer of a running machine
+/// (a branch, a checkpoint, an export) does it first as well.
+#[cfg(target_os = "linux")]
+pub(crate) fn reclaim_shared_pack_pointer(layers_cache_dir: &Path, sidecar: &Path) {
+    let pointer = super::shared_pack_pointer_path(layers_cache_dir);
+    match crate::nofollow::read_kept_file(&pointer, 4096) {
+        Ok(_) => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {}
+    }
+    match crate::artifact_cache::republish_proved_lease(layers_cache_dir, sidecar) {
+        Ok(true) => {
+            tracing::info!(pointer = %pointer.display(), "published the shared pack pointer again");
+            return;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::debug!(pointer = %pointer.display(), %error, "shared pack pointer names no proved extraction");
+        }
+    }
+    if !smolvm_pack::extract::shared_extract_enabled() {
+        return;
+    }
+    let published = smolvm_pack::packer::read_footer_from_sidecar(sidecar)
+        .map_err(std::io::Error::other)
+        .and_then(|footer| {
+            crate::artifact_cache::materialize_shared_pack_lease(
+                sidecar,
+                &footer,
+                layers_cache_dir,
+                false,
+            )
+        });
+    match published {
+        Ok(lease) => tracing::info!(
+            pointer = %pointer.display(),
+            shared = %lease.shared_dir.display(),
+            "published the shared pack pointer again from the machine's pack"
+        ),
+        Err(error) => tracing::warn!(
+            pointer = %pointer.display(),
+            %error,
+            "could not publish the shared pack pointer again from the machine's pack"
+        ),
+    }
+}
+
 pub(crate) fn shared_layers_populated(layers: &Path) -> bool {
     std::fs::read_dir(layers)
         .map(|rd| rd.flatten().any(|e| e.path().is_dir()))
@@ -522,6 +686,11 @@ impl LaunchFeatures {
             return Ok(self);
         }
         let has_image_layers = pack_has_image_layers(Path::new(sidecar_path));
+        // A pointer the machine's uid holds (an earlier engine handed it over
+        // at the uid drop) or put there is not followed: publish it again
+        // from the machine's own pack before it is read.
+        #[cfg(target_os = "linux")]
+        reclaim_shared_pack_pointer(layers_cache_dir, Path::new(sidecar_path));
 
         // Shared pack store: if create extracted the pack into the node's shared
         // content-addressed store and dropped a pointer beside this machine, the
@@ -601,8 +770,11 @@ impl LaunchFeatures {
             // (pre-this-layout machine, or an interrupted create), OR the
             // extraction marker survived while the layer files themselves were
             // deleted (cache cleaners take the large files and leave the tiny
-            // marker). Extract from the source bundle, which must still be
-            // present in that case; force past the marker when it lies.
+            // marker), OR `layers` is no longer the extraction's own directory
+            // (the machine's user can leave a link at the name). Extract from
+            // the source bundle, which must still be present in that case;
+            // force past the marker when it lies: the old entry, a link
+            // included, is removed and never extracted or booted through.
             let sidecar = Path::new(sidecar_path);
             if !sidecar.exists() {
                 return Err(Error::agent(
@@ -707,6 +879,8 @@ pub struct LaunchConfig<'a> {
     /// the calls on the NVIDIA GPU. Resolved at the boot-config boundary (the
     /// subprocess reads `SMOLVM_CUDA_SOCK`) so the launcher stays policy-free.
     pub cuda_socket: Option<&'a Path>,
+    /// The machine's CUDA ring, made with [`CudaRing::prepare`].
+    pub cuda_ring: Option<&'a CudaRing>,
     /// Host-side Docker socket to expose. When set, libkrun listens on this
     /// path and the guest proxies connections to its in-guest dockerd socket,
     /// so a host client reaches the daemon at `DOCKER_HOST=unix://<this path>`.
@@ -732,11 +906,9 @@ pub struct LaunchConfig<'a> {
     /// `resources.cache_disk` is set. Attached right after the managed disks
     /// with block id `cache`, the id a branch pivots it by.
     pub cache_disk_layer: Option<&'a Path>,
-    /// Whether DNS filtering was configured for this launch, even if the
-    /// host-side proxy socket could not be created.
-    pub dns_filter_enabled: bool,
-    /// Hostnames to periodically re-resolve for the live egress policy.
-    /// When set, a background thread re-resolves these every 5 minutes and
+    /// The hostnames this launch may reach. An empty list is a policy too: it
+    /// allows none, so it still selects the backend that enforces it.
+    /// When it names any, a background thread re-resolves these every 5 minutes and
     /// atomically replaces the CIDR list via the Arc handle obtained from
     /// libkrun. This keeps the egress allow-list accurate for long-running VMs
     /// hitting CDN-backed hosts whose IPs rotate.
@@ -798,6 +970,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         ssh_agent_socket,
         dns_filter_socket: _,
         cuda_socket,
+        cuda_ring,
         docker_socket,
         workload_log_socket,
         auto_ports,
@@ -806,7 +979,6 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         packed_layers_dax_window,
         extra_disks,
         cache_disk_layer,
-        dns_filter_enabled,
         egress_refresh_hosts,
         egress_telemetry,
         pod_net,
@@ -860,81 +1032,13 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
         ));
     }
 
-    // CUDA machines get an implicit dax RING mount: a per-machine host dir the
-    // guest shim and the CUDA daemon both mmap for the file-backed clone-ring
-    // transport and mapped host allocations. On Linux, tmpfs backing is
-    // required for NVIDIA cuMemHostRegister; an ordinary disk file is rejected
-    // by the driver. Linux uses a deterministic, per-machine tmpfs directory so
-    // AgentManager can reclaim it even when the VMM is terminated by a signal
-    // and this process's destructors do not run. Other platforms retain a
-    // per-VM directory used by file rings. The guest sees either at
-    // /opt/smolvm-ring.
-    // Opt out with SMOLVM_CUDA_FILE_RING=0.
+    // CUDA machines get an implicit DAX ring mount (see `CudaRing`).
     let mut mounts_vec: Vec<crate::data::storage::HostMount> = mounts.to_vec();
-    #[cfg(target_os = "linux")]
-    let mut _cuda_ring_guard: Option<CudaRingDirGuard> = None;
     if cuda_socket.is_some() {
-        // Device-slot budget: libkrun EINVALs the VM config once the virtio
-        // device count crosses its table size (measured: 4 user mounts + the
-        // ring device fails; either alone boots). Skip the ring mount rather
-        // than brick the boot — such machines simply stay on socket transport.
-        if mounts_vec.len() > 3 {
-            tracing::warn!(
-                mounts = mounts_vec.len(),
-                "skipping CUDA ring mount: virtio device budget exhausted (clone rings unavailable; socket transport)"
-            );
-        } else if std::env::var("SMOLVM_CUDA_FILE_RING").as_deref() != Ok("0") {
-            let vm_runtime_dir = vsock_socket.parent().unwrap_or_else(|| Path::new("."));
-            let fallback_ring_dir = vm_runtime_dir.join("cuda-ring");
-            #[cfg(target_os = "linux")]
-            let ring_dir = match create_cuda_ring_dir(vm_runtime_dir) {
-                Ok(guard) => {
-                    let path = guard.path.clone();
-                    _cuda_ring_guard = Some(guard);
-                    Some(path)
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "CUDA tmpfs ring unavailable; mapped host allocations will use the contiguous-memory fallback"
-                    );
-                    match create_owned_directory(&fallback_ring_dir) {
-                        Ok(()) => Some(fallback_ring_dir.clone()),
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                path = %fallback_ring_dir.display(),
-                                "CUDA fallback ring directory unavailable; using socket transport"
-                            );
-                            None
-                        }
-                    }
-                }
-            };
-            #[cfg(not(target_os = "linux"))]
-            let ring_dir = Some(fallback_ring_dir);
-            if let Some(dir) = ring_dir {
-                #[cfg(target_os = "linux")]
-                let directory_ready = true;
-                #[cfg(not(target_os = "linux"))]
-                let directory_ready = std::fs::create_dir_all(&dir).is_ok();
-                if directory_ready {
-                    // SAFETY-free env set: single-threaded launch path, before
-                    // the proxy threads spawn (they read these lazily anyway).
-                    unsafe {
-                        std::env::set_var("SMOLVM_CUDA_RING_HOST_DIR", &dir);
-                    }
-                    mounts_vec.push(crate::data::storage::HostMount {
-                        source: dir,
-                        target: std::path::PathBuf::from("/opt/smolvm-ring"),
-                        read_only: false,
-                        staged: false,
-                        recorded_ownership: false,
-                        owner: None,
-                    });
-                }
-            }
-        }
+        mounts_vec.extend(cuda_ring.map(CudaRing::guest_mount));
+        crate::cuda_host::ring_host_dir_decided(
+            cuda_ring.and_then(|ring| ring.daemon_path.as_deref()),
+        );
     }
     // Only the public CA is exposed; the signing key stays in the parent dir.
     if let Some(credentials) = credentials {
@@ -1250,7 +1354,7 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
 
         let network_plan = select_network_plan(
             resources,
-            *dns_filter_enabled,
+            egress_refresh_hosts.as_deref(),
             port_mappings.len(),
             credentials.is_some() || external_interceptor.is_some(),
         );
@@ -1546,6 +1650,11 @@ pub fn launch_agent_vm(config: &LaunchConfig<'_>) -> Result<()> {
                     .and_then(|policy| match &resources.block_private {
                         Some(exceptions) => policy.with_private_floor(exceptions),
                         None => Ok(policy),
+                    })
+                    .map(|policy| {
+                        policy
+                            .with_sni_enforcement(resources.enforce_sni)
+                            .with_uncounted_hosts(&resources.uncounted_hosts)
                     })
                     .map_err(|reason| Error::agent("egress rules", reason))?
                 } else {
@@ -3140,12 +3249,10 @@ fn refuse_policy_on_pod_network(
 
 fn select_network_plan(
     resources: &VmResources,
-    dns_filter_enabled: bool,
+    dns_filter_hosts: Option<&[String]>,
     port_count: usize,
     has_credentials: bool,
 ) -> crate::network::LaunchNetworkPlan {
-    let dns_filter_placeholder = [String::from("configured")];
-    let dns_filter_hosts = dns_filter_enabled.then_some(dns_filter_placeholder.as_slice());
     crate::network::plan_launch_network_with(
         resources,
         dns_filter_hosts,
@@ -3764,6 +3871,20 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_allow_host_list_selects_the_backend_that_enforces_it() {
+        let resources = VmResources {
+            network: true,
+            ..VmResources::default()
+        };
+        for hosts in [vec![], vec!["example.com".to_string()]] {
+            assert_eq!(
+                select_network_plan(&resources, Some(&hosts), 0, false).backend,
+                crate::network::EffectiveNetworkBackend::VirtioNet
+            );
+        }
+    }
+
+    #[test]
     fn external_interceptor_requires_an_exclusive_host_binding() {
         let endpoint = smolvm_protocol::InterceptEndpoint {
             addr: "127.0.0.1:1234".parse().unwrap(),
@@ -3772,7 +3893,7 @@ mod tests {
         let resources = VmResources::default();
         assert!(validate_external_interceptor(&endpoint, &resources, false, false).is_ok());
         assert_eq!(
-            select_network_plan(&resources, false, 0, true).backend,
+            select_network_plan(&resources, None, 0, true).backend,
             crate::network::EffectiveNetworkBackend::VirtioNet
         );
         for addr in ["0.0.0.0:1234", "192.0.2.1:1234", "127.0.0.1:0"] {
@@ -3872,6 +3993,54 @@ mod tests {
         assert_eq!(first.parent(), Some(Path::new("/dev/shm")));
     }
 
+    /// The guest fills its ring share as it likes, so the share has to be a
+    /// filesystem with a limit of its own rather than a directory of the
+    /// host's `/dev/shm`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cuda_ring_is_a_tmpfs_with_a_limit_of_its_own() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ring = CudaRing::prepare(tmp.path(), 3).unwrap();
+        // A host that lets this user mount nothing.
+        let Some(daemon_path) = ring.daemon_path.clone() else {
+            eprintln!("skipping cuda_ring_is_a_tmpfs_with_a_limit_of_its_own: no tmpfs");
+            assert!(ring.guest_mount().read_only);
+            return;
+        };
+        assert!(!ring.guest_mount().read_only);
+        assert!(ring.share.symlink_metadata().unwrap().is_dir());
+        assert_ne!(
+            ring.share.metadata().unwrap().dev(),
+            fs::metadata("/dev/shm").unwrap().dev()
+        );
+
+        let share = CString::new(ring.share.as_os_str().as_bytes()).unwrap();
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statfs(share.as_ptr(), &mut stat) }, 0);
+        assert_eq!(
+            stat.f_blocks as u64 * stat.f_bsize as u64,
+            CUDA_RING_TMPFS_BYTES
+        );
+        assert_eq!(stat.f_files as u64, CUDA_RING_TMPFS_INODES);
+
+        // What the guest writes is what the daemon opens, and it goes with
+        // the ring.
+        fs::write(ring.share.join("ring-1.bin"), b"ring").unwrap();
+        assert_eq!(fs::read(daemon_path.join("ring-1.bin")).unwrap(), b"ring");
+        drop(ring);
+        assert!(!daemon_path.exists());
+    }
+
+    /// Past the device budget there is no ring device at all.
+    #[test]
+    fn cuda_ring_stays_within_the_device_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(CudaRing::prepare(tmp.path(), 4).is_none());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn owned_directory_cleanup_removes_directory_but_refuses_symlink() {
@@ -3907,6 +4076,57 @@ mod tests {
         let pointer = super::super::shared_pack_pointer_path(&layers_cache_dir);
         fs::write(&pointer, shared.to_string_lossy().as_bytes()).unwrap();
         layers_cache_dir
+    }
+
+    /// A file at the pointer's name that smolvm did not keep there (here a
+    /// link, which the machine's user could leave as easily as a file of its
+    /// own) is replaced by a pointer to the machine's own pack, whatever it
+    /// named. smolvm's own pointer and a machine without one are left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pointer_smolvm_did_not_keep_is_published_again_from_the_machines_pack() {
+        use smolvm_pack::{format::PackManifest, packer::Packer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let artifact = tmp.path().join("own.smolmachine");
+        let manifest = PackManifest::new(
+            "vm://source".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        Packer::new(manifest).pack_artifact(&artifact).unwrap();
+        let footer = smolvm_pack::packer::read_footer_from_sidecar(&artifact).unwrap();
+        let shared_root = tmp.path().join("_shared");
+        let other = shared_root.join("0ddba11a");
+        fs::create_dir_all(&other).unwrap();
+        let other = other.canonicalize().unwrap();
+        let cache = machine_with_pointer(tmp.path(), &other);
+        let pointer = super::super::shared_pack_pointer_path(&cache);
+
+        // smolvm's own pointer stays, wherever it points
+        reclaim_shared_pack_pointer(&cache, &artifact);
+        assert_eq!(
+            super::super::read_shared_pack_pointer(&cache),
+            Some(other.clone())
+        );
+
+        // no pointer: a machine with a private extraction keeps it
+        fs::remove_file(&pointer).unwrap();
+        reclaim_shared_pack_pointer(&cache, &artifact);
+        assert!(fs::symlink_metadata(&pointer).is_err());
+
+        let planted = tmp.path().join("planted");
+        fs::write(&planted, other.to_string_lossy().as_bytes()).unwrap();
+        std::os::unix::fs::symlink(&planted, &pointer).unwrap();
+        assert_eq!(super::super::read_shared_pack_pointer(&cache), None);
+        reclaim_shared_pack_pointer(&cache, &artifact);
+        let own = smolvm_pack::extract::shared_pack_dir(&shared_root, footer.checksum);
+        assert_eq!(
+            super::super::read_shared_pack_pointer(&cache),
+            Some(own.canonicalize().unwrap())
+        );
+        assert!(fs::symlink_metadata(&pointer).unwrap().is_file());
     }
 
     // A VM-mode pack still needs its extracted disks, but no layer filesystem:
@@ -3977,6 +4197,75 @@ mod tests {
         assert!(LaunchFeatures::default()
             .with_packed_layers_with_mode(&missing, Some(artifact_path), false)
             .is_err());
+    }
+
+    // The machine's user owns its data directory, so it can put the private
+    // extraction's `layers` aside and leave a link at the name. Booting over
+    // it would grant the VMM (Landlock) and share with the guest whatever host
+    // directory the link names: the start re-extracts the pack instead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_left_at_the_layers_directory_is_re_extracted_not_booted_over() {
+        use smolvm_pack::{assets::AssetCollector, format::PackManifest, packer::Packer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut layer = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_cksum();
+        layer
+            .append_data(&mut header, "hello", &b"world"[..])
+            .unwrap();
+        let mut collector = AssetCollector::new(tmp.path().join("staging")).unwrap();
+        collector
+            .add_layer("sha256:abc123def456", &layer.into_inner().unwrap())
+            .unwrap();
+        let artifact = tmp.path().join("image.smolmachine");
+        let manifest = PackManifest::new(
+            "test:latest".into(),
+            "sha256:test".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        Packer::new(manifest)
+            .with_assets(collector)
+            .pack_artifact(&artifact)
+            .unwrap();
+        let artifact_path = artifact.to_str().unwrap();
+
+        let cache = tmp.path().join("vm").join("pack");
+        let layers = cache.join("layers");
+        let features = LaunchFeatures::default()
+            .with_packed_layers(&cache, Some(artifact_path))
+            .unwrap();
+        assert_eq!(
+            features.packed_layers_dir.as_deref(),
+            Some(layers.as_path())
+        );
+
+        // A host directory the machine was never given, shaped enough like a
+        // layer cache (a subdirectory) to pass for one when listed by name.
+        let host = tmp.path().join("host");
+        fs::create_dir_all(host.join("archive")).unwrap();
+        fs::write(host.join("customers.csv"), b"host file").unwrap();
+        fs::rename(&layers, cache.join("layers.real")).unwrap();
+        std::os::unix::fs::symlink(&host, &layers).unwrap();
+        assert!(smolvm_pack::extract::is_extracted(&cache));
+
+        let features = LaunchFeatures::default()
+            .with_packed_layers(&cache, Some(artifact_path))
+            .unwrap();
+        assert_eq!(
+            features.packed_layers_dir.as_deref(),
+            Some(layers.as_path())
+        );
+        assert!(fs::symlink_metadata(&layers).unwrap().is_dir());
+        assert!(smolvm_pack::extract::cached_layers_usable(&cache));
+        // Nothing was extracted, changed or removed through the link.
+        assert_eq!(fs::read(host.join("customers.csv")).unwrap(), b"host file");
+        assert!(fs::read_dir(host.join("archive")).unwrap().next().is_none());
+        assert_eq!(fs::read_dir(&host).unwrap().count(), 2);
     }
 
     // Regression: the shared-store branch must present the `layers/` SUBDIR of the

@@ -235,26 +235,94 @@ pub fn parse_labels(raw: &[String]) -> crate::Result<std::collections::BTreeMap<
 /// `std`'s Unix implementation recurses once per directory level, and a tree a
 /// guest built through a shared folder can be nested deeper than any thread's
 /// stack (a guest only needs `mkdir d && cd d` in a loop). Here every
-/// subdirectory is first moved up into `path` itself under a fresh name, then
-/// emptied, so the walk never goes more than one level below `path`, holds at
-/// most two directories open and needs no path longer than one name. Symlinks
-/// are removed, never followed. A missing `path` is `NotFound`, as with `std`.
+/// subdirectory with something in it is first moved up into `path` itself
+/// under a fresh name, then emptied, so the walk never goes more than one
+/// level below `path`, holds at most two directories open and needs no path
+/// longer than one name. Symlinks are removed, never followed. A directory
+/// whose mode keeps its owner out, as one unpacked from somebody's archive can
+/// have, gets the owner's access back first, where `std` fails and leaves the
+/// tree. A missing `path` is `NotFound`, as with `std`.
 #[cfg(unix)]
 pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return std::fs::remove_file(path);
+    }
+    let open = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+    };
+    let owner_only = || std::fs::Permissions::from_mode(0o700);
+    let root = match open() {
+        // Its own mode keeps its owner out. Never so for root, which must not
+        // change a mode by name: the name may be a machine's to swap.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::fs::set_permissions(path, owner_only())?;
+            open()?
+        }
+        opened => opened?,
+    };
+    if root.metadata()?.mode() & 0o700 != 0o700 {
+        // Failure shows when an entry cannot be removed.
+        let _ = root.set_permissions(owner_only());
+    }
+    empty_dir_flat(&root.into())?;
+    std::fs::remove_dir(path)
+}
+
+/// Remove everything in the open directory `root`, the way
+/// [`remove_dir_all_flat`] does: for a caller that reached the directory by a
+/// descriptor and removes its name itself ([`crate::nofollow`]). As in `std`,
+/// an entry that is gone when its turn comes is no error, and one that
+/// appears after its directory was read is left for the `rmdir` that follows
+/// to report.
+#[cfg(unix)]
+pub(crate) fn empty_dir_flat(root: &std::os::fd::OwnedFd) -> std::io::Result<()> {
     use std::ffi::{CStr, CString};
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
 
-    /// Names read per directory scan. A scan is repeated until it finds
-    /// nothing, so a huge directory is processed in bounded batches.
+    /// Names read per directory scan. A scan that read this many is followed
+    /// by another, so a huge directory is processed in bounded batches.
     const BATCH: usize = 1024;
 
     fn cstr(bytes: &[u8]) -> io::Result<CString> {
         CString::new(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
     }
 
+    /// Give the owner full access to the directory `name` in `parent`.
+    fn restore_access(parent: libc::c_int, name: &CStr) -> bool {
+        // SAFETY: valid descriptor (or AT_FDCWD) and C string.
+        unsafe { libc::fchmodat(parent, name.as_ptr(), 0o700, 0) == 0 }
+    }
+
     fn open_dir_at(parent: libc::c_int, name: &CStr) -> io::Result<OwnedFd> {
+        let dir = match open_dir_as_is(parent, name) {
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && restore_access(parent, name) =>
+            {
+                open_dir_as_is(parent, name)?
+            }
+            opened => opened?,
+        };
+        // SAFETY: `stat` is plain old data filled in by fstat.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid descriptor and out pointer.
+        if unsafe { libc::fstat(dir.as_raw_fd(), &mut stat) } == 0 && stat.st_mode & 0o700 != 0o700
+        {
+            // Failure shows when an entry cannot be removed.
+            // SAFETY: valid descriptor.
+            unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) };
+        }
+        Ok(dir)
+    }
+
+    fn open_dir_as_is(parent: libc::c_int, name: &CStr) -> io::Result<OwnedFd> {
         // SAFETY: `name` is a valid C string; the returned descriptor is owned.
         let fd = unsafe {
             libc::openat(
@@ -361,45 +429,53 @@ pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
         unsafe { libc::__error() }
     }
 
+    /// Remove `name` from `dir`; one that is already gone is removed.
     fn unlink_at(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
         // SAFETY: valid descriptor and C string.
         if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
+            return Ok(());
+        }
+        match io::Error::last_os_error() {
+            error if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            error => Err(error),
         }
     }
 
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.is_dir() {
-        return std::fs::remove_file(path);
-    }
-    let path_c = cstr(path.as_os_str().as_bytes())?;
-    let root = open_dir_at(libc::AT_FDCWD, &path_c)?;
     let mut moved = 0u64;
     loop {
-        let entries = scan(&root)?;
-        if entries.is_empty() {
-            break;
-        }
+        let entries = scan(root)?;
+        // Scanned again only for what this scan had no room for or moves up.
+        // Not until nothing is found: whoever keeps adding to the tree would
+        // keep that going for ever.
+        let mut again = entries.len() == BATCH;
         for (name, is_dir) in entries {
             if !is_dir {
-                unlink_at(&root, &name, 0)?;
+                unlink_at(root, &name, 0)?;
                 continue;
             }
             // Empty this child one level deep: its subdirectories move up
             // into the root, to be emptied by a later scan.
-            let child = open_dir_at(root.as_raw_fd(), &name)?;
+            let child = match open_dir_at(root.as_raw_fd(), &name) {
+                Ok(child) => child,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             loop {
                 let inner = scan(&child)?;
-                if inner.is_empty() {
-                    break;
-                }
+                let last = inner.len() < BATCH;
                 for (entry, entry_is_dir) in inner {
                     if !entry_is_dir {
                         unlink_at(&child, &entry, 0)?;
                         continue;
                     }
+                    // An empty one goes where it is, and only one with
+                    // something in it moves: that takes write access to the
+                    // directory moved, and `std` removes an empty one its
+                    // user cannot write to (an unpacked `/proc`, mode 0555).
+                    if unlink_at(&child, &entry, libc::AT_REMOVEDIR).is_ok() {
+                        continue;
+                    }
+                    let mut opened_up = false;
                     loop {
                         moved += 1;
                         let fresh = cstr(format!(".smolvm-rm-{moved}").as_bytes())?;
@@ -413,9 +489,21 @@ pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
                             )
                         };
                         if rc == 0 {
+                            again = true;
                             break;
                         }
                         let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::NotFound {
+                            break;
+                        }
+                        // Moving a directory rewrites its `..`, so it has to be
+                        // writable itself.
+                        if error.kind() == io::ErrorKind::PermissionDenied
+                            && !std::mem::replace(&mut opened_up, true)
+                            && restore_access(child.as_raw_fd(), &entry)
+                        {
+                            continue;
+                        }
                         // The fresh name is taken by a non-empty directory
                         // (EEXIST on some systems) or by a file: try the next.
                         if !matches!(
@@ -426,13 +514,47 @@ pub fn remove_dir_all_flat(path: &std::path::Path) -> std::io::Result<()> {
                         }
                     }
                 }
+                if last {
+                    break;
+                }
             }
             drop(child);
-            unlink_at(&root, &name, libc::AT_REMOVEDIR)?;
+            unlink_at(root, &name, libc::AT_REMOVEDIR)?;
+        }
+        if !again {
+            return Ok(());
         }
     }
-    drop(root);
-    std::fs::remove_dir(path)
+}
+
+/// A temporary directory that somebody else's archive is unpacked into. Its
+/// directories have the modes the archive gives them, which can keep
+/// [`tempfile::TempDir`] from removing them.
+pub struct ForeignTempDir(tempfile::TempDir);
+
+impl From<tempfile::TempDir> for ForeignTempDir {
+    fn from(directory: tempfile::TempDir) -> Self {
+        Self(directory)
+    }
+}
+
+impl ForeignTempDir {
+    /// Where the directory is.
+    pub fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+impl Drop for ForeignTempDir {
+    fn drop(&mut self) {
+        let path = self.0.path();
+        match remove_dir_all_flat(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = %path.display(), %error, "could not remove a temporary directory")
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Off Unix, `std`'s removal: its Windows implementation keeps its own list
@@ -477,11 +599,12 @@ mod remove_tree_tests {
     fn a_tree_deeper_than_any_stack_is_removed_on_a_small_one() {
         // std's recursive removal needs a stack frame per level. Run on a
         // 128 KiB stack to show this one needs none. Fewer levels on macOS,
-        // where each directory made that deep costs far more.
+        // where each directory made that deep costs far more: still enough to
+        // overflow that stack at 64 bytes a level.
         let depth = if cfg!(target_os = "linux") {
             50_000
         } else {
-            10_000
+            2_000
         };
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("vol");
@@ -516,6 +639,33 @@ mod remove_tree_tests {
         assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
     }
 
+    /// Run as a user modes apply to; root removes these anyway.
+    #[test]
+    fn directories_that_keep_their_owner_out_are_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let mut made = Vec::new();
+        for mode in [0o000, 0o500, 0o400, 0o300] {
+            for at in [format!("{mode:o}"), format!("a/b/{mode:o}")] {
+                let at = root.join(at);
+                std::fs::create_dir_all(at.join("in/ner")).unwrap();
+                std::fs::write(at.join("in/file"), b"x").unwrap();
+                made.push((at.join("in"), mode));
+                made.push((at, mode));
+            }
+        }
+        made.push((root.clone(), 0o500));
+        for (at, mode) in made {
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        drop(super::ForeignTempDir::from(
+            tempfile::tempdir_in(dir.path()).unwrap(),
+        ));
+        remove_dir_all_flat(&root).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn a_missing_path_is_not_found_and_a_file_is_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -525,6 +675,23 @@ mod remove_tree_tests {
         std::fs::write(&file, b"x").unwrap();
         remove_dir_all_flat(&file).unwrap();
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn an_empty_directory_its_user_cannot_write_to_is_removed() {
+        // As `std` removes it: `rmdir` asks nothing of the directory itself,
+        // while moving it up first would (of anyone but root).
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vol");
+        std::fs::create_dir_all(root.join("rootfs/proc")).unwrap();
+        std::fs::create_dir_all(root.join("rootfs/usr/lib/empty")).unwrap();
+        for locked in ["rootfs/proc", "rootfs/usr/lib/empty"] {
+            std::fs::set_permissions(root.join(locked), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+        }
+        remove_dir_all_flat(&root).unwrap();
+        assert!(!root.exists());
     }
 }
 

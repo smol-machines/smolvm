@@ -516,6 +516,11 @@ pub struct VmRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_private: Option<Vec<String>>,
 
+    /// Enforce the allow-host list by TLS SNI and HTTP `Host` as well as by
+    /// address (`--enforce-sni`). See `VmResources::enforce_sni`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce_sni: bool,
+
     /// Volume mounts (host_path, guest_path, read_only).
     #[serde(default)]
     pub mounts: Vec<(String, String, bool)>,
@@ -868,7 +873,8 @@ pub struct VmRecord {
     pub credentials_supplied_bindings: std::collections::BTreeSet<String>,
 
     /// Variables that backed a binding when an HTTP API caller or embedder
-    /// changed the bindings. A secret reference under one of these names is
+    /// changed the bindings, or when `machine update --no-net` cleared them.
+    /// A secret reference under one of these names is
     /// never handed to the workload as plaintext, even once no binding names
     /// it: unbinding a variable must not turn the operator's secret into
     /// readable environment.
@@ -1131,6 +1137,7 @@ impl VmRecord {
             cache_disk: None,
             disk_volumes: Vec::new(),
             block_private: None,
+            enforce_sni: false,
             mounts,
             staged_mounts: Vec::new(),
             recorded_ownership: false,
@@ -1254,6 +1261,7 @@ impl VmRecord {
             cache_disk: None,
             disk_volumes: Vec::new(),
             block_private: None,
+            enforce_sni: false,
             mounts,
             staged_mounts: Vec::new(),
             recorded_ownership: false,
@@ -1738,7 +1746,8 @@ impl VmRecord {
         let resumes_saved_memory =
             self.paused_checkpoint.is_some() || self.checkpoint_head.is_some();
         let before = self.launch_network_plan().backend;
-        let after = next.launch_network_plan().backend;
+        let plan = next.launch_network_plan();
+        let after = plan.backend;
         // An allow list (deny-all included) is enforced by virtio-net's
         // host-side stack only; on TSI it would be silently unenforced. A
         // machine pinned to TSI (explicitly, or by a checkpoint it resumes)
@@ -1770,6 +1779,12 @@ impl VmRecord {
                      rather than turning the network off), or recreate the machine",
                     self.name
                 ),
+            ));
+        }
+        if !network && plan.outbound {
+            return Err(crate::Error::config(
+                "egress policy",
+                "these settings require outbound networking; remove network memberships and private network policy before blocking networking",
             ));
         }
         *self = next;
@@ -2063,6 +2078,8 @@ impl VmRecord {
             disk_volumes: self.disk_volumes.clone(),
             volume_mounts: Vec::new(),
             block_private: self.block_private.clone(),
+            enforce_sni: self.enforce_sni,
+            uncounted_hosts: crate::remote_volume::filesystem_hosts(&self.remote_volumes),
             allowed_cidrs: self.allowed_cidrs.clone(),
             egress_rules: self.egress_rules.clone(),
             dns: self.dns,
@@ -3315,6 +3332,23 @@ mod tests {
 
     fn networked(name: &str) -> VmRecord {
         VmRecord::new(name.into(), 1, 512, vec![], vec![], true)
+    }
+
+    #[test]
+    fn network_contract_block_checks_the_launch_plan() {
+        let mut named = networked("named");
+        named.network_name = Some("team".into());
+        let mut private = networked("private");
+        private.block_private = Some(vec![]);
+        let blocked = network::EgressPolicy::default();
+        for mut record in [named, private] {
+            assert!(record.apply_egress_policy(&blocked).is_err());
+            assert!(record.network);
+        }
+        let mut subnet = networked("subnet");
+        subnet.guest_subnet = Some("10.200.0.0/30".into());
+        subnet.apply_egress_policy(&blocked).unwrap();
+        assert!(!subnet.launch_network_plan().outbound);
     }
 
     #[test]

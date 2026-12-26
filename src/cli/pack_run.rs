@@ -442,6 +442,11 @@ pub struct PackRunCmd {
     #[clap(skip)]
     pub egress: Option<ResolvedEgressPolicy>,
 
+    /// Whether the guest gets the GPU, whatever the manifest says. `None`
+    /// keeps the manifest's setting. Not a CLI flag.
+    #[clap(skip)]
+    pub gpu_override: Option<bool>,
+
     /// Secret refs the LOCAL caller supplied on the CLI (`--secret-env` /
     /// `--secret-file`), keyed by guest env var. `machine run` sets these when it
     /// serves a run through this command; a direct `pack run` carries none. They
@@ -465,6 +470,10 @@ pub struct ResolvedEgressPolicy {
     /// manifest fallback — a user-supplied `.smolmachine`'s manifest is the
     /// packaged intent.
     pub network_override: Option<bool>,
+    /// The pack is what a registry answered an image reference with: its own
+    /// restrictions hold on the network the caller asked for, and it grants
+    /// nothing (see `ValidatedManifestEgress::for_image_reference`).
+    pub image_reference: bool,
     /// Outbound CIDR allow-list. The `--allow-host` names are not in it: the
     /// boot resolves `dns_filter_hosts` itself (`resolve_pack_allow_list_hosts`).
     pub allowed_cidrs: Option<Vec<String>>,
@@ -472,6 +481,8 @@ pub struct ResolvedEgressPolicy {
     pub dns_filter_hosts: Option<Vec<String>>,
     /// `--block-private` and its `--allow-private` exceptions.
     pub block_private: Option<Vec<String>>,
+    /// `--enforce-sni`, over the names in `dns_filter_hosts`.
+    pub enforce_sni: bool,
     /// Ordered egress rules, deny CIDRs first.
     pub egress_rules: Vec<smolvm_protocol::EgressRule>,
 }
@@ -503,10 +514,16 @@ pub(crate) fn effective_pack_allow_list(
     let Some(policy) = egress else {
         return Ok(manifest_egress);
     };
-    if let Some(network) = policy.network_override {
+    let manifest_egress = if policy.image_reference {
+        manifest_egress.for_image_reference(policy.network_override == Some(true))
+    } else {
+        manifest_egress
+    };
+    if let Some(network) = policy.network_override.filter(|_| !policy.image_reference) {
         if !network {
             return Ok(smolvm::pack_export::ValidatedManifestEgress {
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: None,
                 dns_filter_hosts: None,
                 egress_rules: Vec::new(),
@@ -514,6 +531,7 @@ pub(crate) fn effective_pack_allow_list(
         }
         return Ok(smolvm::pack_export::ValidatedManifestEgress {
             block_private: policy.block_private.clone(),
+            enforce_sni: policy.enforce_sni,
             allowed_cidrs: policy.allowed_cidrs.clone(),
             dns_filter_hosts: policy.dns_filter_hosts.clone(),
             egress_rules: policy.egress_rules.clone(),
@@ -523,6 +541,7 @@ pub(crate) fn effective_pack_allow_list(
         policy.allowed_cidrs.clone(),
         policy.dns_filter_hosts.clone(),
         policy.block_private.clone(),
+        policy.enforce_sni,
         policy.egress_rules.clone(),
     ))
 }
@@ -665,6 +684,7 @@ impl PackRunCmd {
         let ssh_agent_socket = resolve_ssh_agent_socket(self.ssh_agent)?;
         let smolvm::pack_export::ValidatedManifestEgress {
             block_private: effective_block_private,
+            enforce_sni: effective_enforce_sni,
             allowed_cidrs: mut effective_allowed_cidrs,
             dns_filter_hosts: effective_dns_filter_hosts,
             egress_rules: effective_egress_rules,
@@ -678,6 +698,19 @@ impl PackRunCmd {
                 || effective_dns_filter_hosts.is_some()
                 || !effective_egress_rules.is_empty(),
         );
+        let gpu_enabled = self.gpu_override.unwrap_or(manifest.gpu);
+        if self.egress.as_ref().is_some_and(|e| e.image_reference) {
+            if manifest.network && !network_enabled {
+                eprintln!(
+                    "note: this image is a pack that asks for networking; pass --net to give it a network"
+                );
+            }
+            if manifest.gpu && !gpu_enabled {
+                eprintln!(
+                    "note: this image is a pack that asks for a GPU; pass --gpu to give it one"
+                );
+            }
+        }
         if network_enabled {
             resolve_pack_allow_list_hosts(
                 &mut effective_allowed_cidrs,
@@ -813,7 +846,7 @@ impl PackRunCmd {
             network_name: None,
             guest_subnet: None,
             switch: None,
-            gpu: manifest.gpu,
+            gpu: gpu_enabled,
             nested_virt: false,
             cuda: cuda_enabled,
             storage_gib,
@@ -824,7 +857,9 @@ impl PackRunCmd {
             cache_disk: None,
             disk_volumes: disk_volumes.clone(),
             volume_mounts: Vec::new(),
+            uncounted_hosts: Vec::new(),
             block_private: effective_block_private,
+            enforce_sni: effective_enforce_sni,
             gpu_vram_mib: None,
             rosetta: false,
             no_workspace: false,
@@ -1925,6 +1960,7 @@ fn run_ephemeral(
                 overlay: args.overlay,
                 block_io: args.block_io,
                 egress: None,
+                gpu_override: None,
                 force_extract,
                 info: false,
                 debug,
@@ -2096,6 +2132,7 @@ fn run_from_cache(
     let port_mappings = ports.clone();
     let smolvm::pack_export::ValidatedManifestEgress {
         block_private: effective_block_private,
+        enforce_sni: effective_enforce_sni,
         allowed_cidrs: mut effective_allowed_cidrs,
         dns_filter_hosts: effective_dns_filter_hosts,
         egress_rules: effective_egress_rules,
@@ -2134,7 +2171,9 @@ fn run_from_cache(
         cache_disk: None,
         disk_volumes: disk_volumes.clone(),
         volume_mounts: Vec::new(),
+        uncounted_hosts: Vec::new(),
         block_private: effective_block_private,
+        enforce_sni: effective_enforce_sni,
         gpu_vram_mib: None,
         rosetta: false,
         no_workspace: false,
@@ -2665,6 +2704,7 @@ fn daemon_start(
     let port_mappings = ports.clone();
     let smolvm::pack_export::ValidatedManifestEgress {
         block_private: effective_block_private,
+        enforce_sni: effective_enforce_sni,
         allowed_cidrs: mut effective_allowed_cidrs,
         dns_filter_hosts: effective_dns_filter_hosts,
         egress_rules: effective_egress_rules,
@@ -2703,7 +2743,9 @@ fn daemon_start(
         cache_disk: None,
         disk_volumes: disk_volumes.clone(),
         volume_mounts: Vec::new(),
+        uncounted_hosts: Vec::new(),
         block_private: effective_block_private,
+        enforce_sni: effective_enforce_sni,
         gpu_vram_mib: None,
         rosetta: false,
         no_workspace: false,
@@ -3166,9 +3208,11 @@ mod tests {
         // must win.
         let closed = ResolvedEgressPolicy {
             network_override: Some(false),
+            image_reference: false,
             allowed_cidrs: None,
             dns_filter_hosts: None,
             block_private: None,
+            enforce_sni: false,
             egress_rules: Vec::new(),
         };
         assert!(!effective_network(Some(&closed), false, true));
@@ -3186,9 +3230,11 @@ mod tests {
         // allow-list rides along but the manifest still decides the default.
         let policy = ResolvedEgressPolicy {
             network_override: None,
+            image_reference: false,
             allowed_cidrs: Some(vec!["140.82.112.0/20".to_string()]),
             dns_filter_hosts: Some(vec!["github.com".to_string()]),
             block_private: None,
+            enforce_sni: false,
             egress_rules: Vec::new(),
         };
         assert!(effective_network(Some(&policy), false, true));
@@ -3216,6 +3262,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_named_as_an_image_decides_no_network() {
+        let mut manifest = smolvm_pack::PackManifest::new(
+            "alpine".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        manifest.network = true;
+        manifest.block_private = Some(vec!["10.0.0.0/8".into()]);
+        manifest.dns_filter_hosts = Some(vec!["pypi.org".into()]);
+        let policy = |net| ResolvedEgressPolicy {
+            network_override: Some(net),
+            image_reference: true,
+            ..Default::default()
+        };
+        let offline = effective_pack_allow_list(Some(&policy(false)), &manifest).unwrap();
+        assert!(!effective_network(Some(&policy(false)), false, true));
+        assert_eq!(offline.block_private, None);
+        assert_eq!(offline.dns_filter_hosts, None);
+        let online = effective_pack_allow_list(Some(&policy(true)), &manifest).unwrap();
+        assert!(effective_network(Some(&policy(true)), false, false));
+        assert_eq!(online.block_private, Some(vec![]));
+        assert_eq!(online.dns_filter_hosts, manifest.dns_filter_hosts);
+    }
+
+    #[test]
     fn effective_pack_allow_list_preserves_manifest_unless_overridden() {
         let mut manifest = smolvm_pack::PackManifest::new(
             String::new(),
@@ -3237,6 +3309,7 @@ mod tests {
             effective_pack_allow_list(None, &manifest).unwrap(),
             smolvm::pack_export::ValidatedManifestEgress {
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: Some(vec!["1.1.1.1/32".to_string()]),
                 dns_filter_hosts: Some(vec!["pypi.org".to_string()]),
                 egress_rules: manifest.egress_rules.clone(),
@@ -3250,6 +3323,7 @@ mod tests {
             effective_pack_allow_list(Some(&empty), &manifest).unwrap(),
             smolvm::pack_export::ValidatedManifestEgress {
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: Some(vec!["1.1.1.1/32".to_string()]),
                 dns_filter_hosts: Some(vec!["pypi.org".to_string()]),
                 egress_rules: manifest.egress_rules.clone(),
@@ -3266,6 +3340,7 @@ mod tests {
             effective_pack_allow_list(Some(&override_hosts), &manifest).unwrap(),
             smolvm::pack_export::ValidatedManifestEgress {
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: None,
                 dns_filter_hosts: Some(vec!["*.example.com".to_string()]),
                 egress_rules: manifest.egress_rules.clone(),
@@ -3283,11 +3358,45 @@ mod tests {
             effective_pack_allow_list(Some(&disabled), &manifest).unwrap(),
             smolvm::pack_export::ValidatedManifestEgress {
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: None,
                 dns_filter_hosts: None,
                 egress_rules: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn a_callers_name_enforcement_follows_the_override_rules_at_run_time() {
+        let mut manifest = smolvm_pack::PackManifest::new(
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        manifest.dns_filter_hosts = Some(vec!["pypi.org".to_string()]);
+        let policy =
+            |network_override, hosts: Option<Vec<String>>, enforce_sni| ResolvedEgressPolicy {
+                network_override,
+                dns_filter_hosts: hosts,
+                enforce_sni,
+                ..Default::default()
+            };
+        let enforced = |manifest: &smolvm_pack::PackManifest,
+                        policy: Option<&ResolvedEgressPolicy>| {
+            effective_pack_allow_list(policy, manifest).map(|egress| egress.enforce_sni)
+        };
+
+        // A caller can turn it on for a pack that lacks it.
+        assert!(!enforced(&manifest, None).unwrap());
+        assert!(enforced(&manifest, Some(&policy(None, None, true))).unwrap());
+        // Turning networking off clears every part of the policy.
+        assert!(!enforced(&manifest, Some(&policy(Some(false), None, true))).unwrap());
+        // An absolute override carries the caller's own setting.
+        let absolute = |enforce_sni, hosts| policy(Some(true), hosts, enforce_sni);
+        assert!(!enforced(&manifest, Some(&absolute(false, None))).unwrap());
+        let named = Some(vec!["a.test".to_string()]);
+        assert!(enforced(&manifest, Some(&absolute(true, named))).unwrap());
     }
 
     #[test]

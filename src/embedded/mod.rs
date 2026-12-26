@@ -9,6 +9,7 @@ mod runtime;
 mod session;
 
 pub use crate::agent::fork::ForkSourcePolicy;
+pub use crate::image_seed::set_digest_ttl as set_seed_digest_ttl;
 pub use control::MachineSpec;
 pub use exec::{ExecCancel, ExecOptions};
 pub use runtime::{

@@ -169,6 +169,9 @@ const MAX_GENERATION_MANIFEST_BYTES: u64 = 64 * 1024;
 /// after one freezes it, the other remains blocked in the now-paused VM. The
 /// lock spans readiness, checkpointing, clone boot, and any rollback.
 pub struct ForkSourceLock {
+    /// Held for as long as the operation is a start, and released before the
+    /// lock itself; see [`lock_fork_source_to_start`].
+    _start: Option<File>,
     _file: File,
 }
 
@@ -194,7 +197,10 @@ impl ForkSourceLock {
         };
         lock_file_exclusive(&file)
             .map_err(|error| Error::agent("fork source lock", error.to_string()))?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _start: None,
+            _file: file,
+        })
     }
 
     fn try_acquire_at(path: &Path) -> Result<Option<Self>> {
@@ -217,7 +223,10 @@ impl ForkSourceLock {
                 .map_err(|error| Error::agent("fork source lock", error.to_string()))?,
         };
         match try_lock_file_exclusive(&file) {
-            Ok(()) => Ok(Some(Self { _file: file })),
+            Ok(()) => Ok(Some(Self {
+                _start: None,
+                _file: file,
+            })),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(Error::agent("fork source lock", error.to_string())),
         }
@@ -232,6 +241,101 @@ impl ForkSourceLock {
 pub fn lock_fork_source(source: &str) -> Result<ForkSourceLock> {
     validate_vm_name(source, "fork source").map_err(|error| Error::config("fork source", error))?;
     ForkSourceLock::acquire_at(&fork_source_lock_path(source))
+}
+
+/// [`lock_fork_source`] for a start, which waits on the guest it booted for as
+/// long as an image pull or a workload launch takes. Marking it as a start
+/// lets a forced stop or delete end it instead of queueing behind it
+/// ([`end_start_in_progress`]); a fork, a checkpoint or anything else holding
+/// the lock is never cut short. The mark is a lock file too, so it goes with
+/// the process that holds it.
+pub fn lock_fork_source_to_start(source: &str) -> Result<ForkSourceLock> {
+    let mut lock = lock_fork_source(source)?;
+    let mark = open_lock_file(&start_mark_path(source))?;
+    // Only an instant's check by a forced stop or delete is ever in the way.
+    mark.lock()
+        .map_err(|error| Error::agent("start operation lock", error.to_string()))?;
+    lock._start = Some(mark);
+    Ok(lock)
+}
+
+/// How long a forced stop or delete waits for a start to finish by itself.
+pub const START_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often it then looks for a start to end, until it has the locks: one
+/// that was still booting has no process to end yet.
+pub const START_END_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// [`lock_fork_source`] for a forced stop or delete: a start still holding the
+/// lock after [`START_PATIENCE`] is ended, if `may_end` agrees.
+pub fn lock_fork_source_by_force(
+    source: &str,
+    may_end: impl Fn() -> bool + Send,
+) -> Result<ForkSourceLock> {
+    std::thread::scope(|scope| {
+        let (locked, waiting) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            let mut wait = START_PATIENCE;
+            while waiting.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if may_end() {
+                    end_start_in_progress(source);
+                }
+                wait = START_END_RETRY;
+            }
+        });
+        // Queued on the lock rather than polling for it, so that a run of
+        // other short holders cannot keep it from ever being free.
+        let lock = lock_fork_source(source);
+        drop(locked);
+        lock
+    })
+}
+
+/// Kill the VMM of `source` if a start of it is in progress, which fails that
+/// start and frees its locks. The guest is what it waits on, and may never
+/// answer. Returns whether a process was killed.
+pub fn end_start_in_progress(source: &str) -> bool {
+    if !start_in_progress(&start_mark_path(source)) {
+        return false;
+    }
+    let dir = vm_data_dir(source);
+    let Some((pid, Some(start_time))) =
+        crate::process::read_machine_pid_file(&dir.join("agent.pid"))
+    else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    let killed = crate::process::kill_machine_named_pid(&dir, pid, start_time);
+    #[cfg(not(target_os = "linux"))]
+    let killed = crate::process::kill_verified(pid, Some(start_time));
+    if killed {
+        tracing::warn!(machine = %source, pid, "ended a start to stop its machine by force");
+    }
+    killed
+}
+
+/// Whether a start holds the mark at `path`. Shared, so that two forced
+/// operations looking at once do not take each other for a start.
+fn start_in_progress(path: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .is_ok_and(|mark| {
+            matches!(
+                mark.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        })
+}
+
+fn open_lock_file(path: &Path) -> Result<File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| Error::agent("start operation lock", error.to_string()))
 }
 
 /// Serialize pause/resume retries before taking the capture's source lock.
@@ -275,6 +379,12 @@ fn fork_source_lock_path(source: &str) -> PathBuf {
 /// machine's fork-source lock, for the same reason.
 fn saved_execution_lock_path(source: &str) -> PathBuf {
     fork_source_lock_path(source).with_extension("pause-operation.lock")
+}
+
+/// The mark of [`lock_fork_source_to_start`], beside the machine's
+/// fork-source lock.
+fn start_mark_path(source: &str) -> PathBuf {
+    fork_source_lock_path(source).with_extension("start-operation.lock")
 }
 
 #[cfg(unix)]
@@ -383,13 +493,15 @@ fn try_lock_file_exclusive(file: &File) -> std::io::Result<()> {
     }
 }
 
-/// The machine name a fork-source or pause-operation lock file belongs to, or
-/// `None` when the path is neither. The inverse of the names
-/// [`fork_source_lock_path`] and [`saved_execution_lock_path`] build.
+/// The machine name a fork-source, pause- or start-operation lock file belongs to, or
+/// `None` when the path is none of them. The inverse of the names
+/// [`fork_source_lock_path`], [`saved_execution_lock_path`] and
+/// [`start_mark_path`] build.
 fn fork_source_lock_owner(path: &Path) -> Option<String> {
     let file_name = path.file_name()?.to_str()?.strip_prefix('.')?;
     let source = file_name
         .strip_suffix(".fork-operation.pause-operation.lock")
+        .or_else(|| file_name.strip_suffix(".fork-operation.start-operation.lock"))
         .or_else(|| file_name.strip_suffix(".fork-operation.lock"))?;
     (!source.is_empty()).then(|| source.to_string())
 }
@@ -2142,9 +2254,15 @@ fn verify_rotated_layer(file: &File, dest: &Path) -> Result<()> {
 }
 
 /// Open a disk layer to read its header: never through a link at its name,
-/// never blocking on a FIFO, only a regular file.
+/// never blocking on a FIFO, only a regular file. A layer's header names the
+/// next one, and its VMM may have written any path there, so what is at the
+/// name is looked at before it is opened: opening a device can itself have
+/// an effect.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_disk_header(path: &Path) -> std::io::Result<File> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     let file = crate::nofollow::open_file(path, false)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
@@ -3368,6 +3486,9 @@ pub struct ForkSpec<'a> {
     pub hold: bool,
     /// Labels set on the clone over the ones it inherits from the golden.
     pub labels: &'a [(String, String)],
+    /// The names the caller gives the clone's volumes, by guest path (`/` for
+    /// the machine's own disk). A volume named here is the caller's to delete.
+    pub volume_names: &'a BTreeMap<String, String>,
 }
 
 /// Freeze a running, forkable `golden`, snapshot it, register `clone` in the DB
@@ -3402,6 +3523,7 @@ pub fn prepare_fork(
             fork_secrets,
             hold: false,
             labels,
+            volume_names: &BTreeMap::new(),
         }],
         source_policy,
     )?;
@@ -3432,6 +3554,7 @@ pub fn prepare_held_fork(
             fork_secrets,
             hold: true,
             labels,
+            volume_names: &BTreeMap::new(),
         }],
         source_policy,
     )?;
@@ -3968,7 +4091,15 @@ pub(crate) fn prepare_forks_reusing(
                     )
                 })
         {
-            if let Err(error) = super::virtiofs::record_snapshot_window(&snapshot_dir, window) {
+            // The generation is the VMM's by now, and so is the machine
+            // directory above its index: it is entered from there without
+            // following a link, as everything else in it is.
+            let recorded = match snapshot_parts(&snapshot_dir) {
+                Some((machine, root, id)) => crate::nofollow::pin_dir(machine, &[root, id], false),
+                None => crate::nofollow::pin_dir(&snapshot_dir, &[], false),
+            }
+            .and_then(|held| super::virtiofs::record_snapshot_window(&held, window));
+            if let Err(error) = recorded {
                 tracing::warn!(%golden, %error, "could not record the snapshot DAX window; clones use the legacy window");
             }
         }
@@ -4040,8 +4171,15 @@ pub(crate) fn prepare_forks_reusing(
     #[cfg(unix)]
     let targets: Vec<_> = specs
         .iter()
-        .map(|spec| (vm_data_dir(spec.clone), spec.clone))
-        .collect();
+        .map(|spec| {
+            Ok(crate::mighty_volume::CloneTarget {
+                vm_dir: vm_data_dir(spec.clone),
+                machine: spec.clone,
+                names: crate::mighty_volume::branch_volume_names(&gdir, spec.volume_names)?,
+            })
+        })
+        .collect::<Result<_>>()
+        .map_err(preparation_error)?;
     #[cfg(unix)]
     let cloned_volumes =
         crate::mighty_volume::clone_for_branches(&gdir, &targets).map_err(preparation_error)?;
@@ -4068,9 +4206,9 @@ pub(crate) fn prepare_forks_reusing(
                 #[cfg(unix)]
                 if cloned_volumes {
                     // Includes targets whose local preparation never started.
-                    for (dir, _) in &targets {
-                        crate::mighty_volume::delete_owned(dir);
-                        crate::mighty_volume::forget(dir);
+                    for target in &targets {
+                        crate::mighty_volume::delete_cloned(&target.vm_dir);
+                        crate::mighty_volume::forget(&target.vm_dir);
                     }
                 }
                 return Err(preparation_error(error));
@@ -4241,10 +4379,24 @@ fn prepare_clone_from_snapshot(
         let golden_layers = crate::agent::machine_layers_cache_dir(golden);
         #[cfg(target_os = "linux")]
         {
+            use crate::artifact_cache::LeaseUse;
             let clone_layers = crate::agent::machine_layers_cache_dir(clone);
-            let copied_shared_lease =
-                crate::artifact_cache::copy_shared_pack_lease(&golden_layers, &clone_layers)
-                    .map_err(|e| Error::agent("copy shared pack lease", e.to_string()))?;
+            // The source may have been up since before this engine: its lease
+            // is taken back first. One made from a checkpoint names no pack,
+            // so nothing of its clone's is mounted from the lease.
+            let lease_use = match golden_rec.source_smolmachine.as_deref() {
+                Some(sidecar) => {
+                    super::reclaim_shared_pack_pointer(&golden_layers, Path::new(sidecar));
+                    LeaseUse::Mount
+                }
+                None => LeaseUse::Retain,
+            };
+            let copied_shared_lease = crate::artifact_cache::copy_shared_pack_lease(
+                &golden_layers,
+                &clone_layers,
+                lease_use,
+            )
+            .map_err(|e| Error::agent("copy shared pack lease", e.to_string()))?;
             if copied_shared_lease.is_none() && smolvm_pack::extract::is_extracted(&golden_layers) {
                 std::os::unix::fs::symlink(&golden_layers, &clone_layers)
                     .map_err(|e| Error::agent("link clone pack dir", e.to_string()))?;
@@ -4369,6 +4521,19 @@ fn prepare_clone_from_snapshot(
         let _ = std::fs::remove_dir_all(&clone_dir);
     }
     result
+}
+
+/// Undo a prepared branch that never came up: its volumes, its record and its
+/// directory. Its VM must already be stopped. The volumes were cloned for it
+/// and may be attached, and what names them is kept outside its directory, so
+/// removing only the record and directory leaves them attached for good and
+/// their names taken from the next branch called the same.
+pub fn discard_clone(db: &SmolvmDb, clone: &str) {
+    let dir = vm_data_dir(clone);
+    #[cfg(unix)]
+    crate::mighty_volume::discard_branch(&dir);
+    let _ = db.remove_vm(clone);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Give the clone its own disks. The source's block workers were quiesced and
@@ -4615,6 +4780,25 @@ fn rejuvenation_hosts_script(root: &str, clone: &str) -> String {
     )
 }
 
+/// Reseed the clone's kernel random generator from `seed`. `agent` is the guest's
+/// agent binary, the one program there that can issue the ioctls.
+///
+/// A source started by an older release boots its clones with that release's
+/// agent, which has no reseed mode and would start a second agent. `--version`
+/// makes it exit instead, and its answer selects the plain write: the seed is
+/// used at the kernel's next timed reseed.
+fn rejuvenation_rng_script(agent: &str, seed: &str) -> String {
+    format!(
+        "RNG=$(printf '%s' '{seed}' | {agent} {mode} --version); \
+         if [ \"$RNG\" != '{done}' ]; then \
+             echo 'rejuvenate-stage=rng-reseed-unsupported' >&2; \
+             printf '%s' '{seed}' > /dev/urandom 2>/dev/null || true; \
+         fi",
+        mode = smolvm_protocol::forkpoint::RESEED_RNG_ARG,
+        done = smolvm_protocol::forkpoint::RESEED_RNG_DONE,
+    )
+}
+
 /// Build the shell script that re-mints a clone's on-disk identity. Kept as a
 /// pure function of `(clone, seed, host_epoch)` so the security-critical
 /// contents (fresh machine-id, regenerated SSH host keys, wall-clock re-stamp)
@@ -4631,12 +4815,12 @@ fn rejuvenation_hosts_script(root: &str, clone: &str) -> String {
 /// instead (`crate::workload::persistent_overlay_owner`).
 ///
 /// The script is fail-hard on the *unambiguously per-machine* identity material
-/// (`set -e`): if a clone cannot get its own machine-id or SSH host keys, the
-/// fork must fail rather than vend a clone that impersonates the golden. Steps
-/// that are legitimately absent on minimal/library images (no sshd, no dbus,
-/// no cloud-init) are guarded so they no-op instead of failing.
+/// (`set -e`): if a clone cannot get its own machine-id, SSH host keys or random
+/// numbers, the fork must fail rather than vend a clone that impersonates the
+/// golden. Steps that are legitimately absent on minimal/library images (no
+/// sshd, no dbus, no cloud-init) are guarded so they no-op instead of failing.
 ///
-/// The wall-clock re-stamp is the one deliberate fail-*soft* step: a skewed
+/// The wall-clock re-stamp is a deliberate fail-*soft* step: a skewed
 /// clock breaks apt/TLS validity but is recoverable and is not an isolation
 /// breach, so it must not tear the clone down, it only leaves a `clock-failed`
 /// stage marker.
@@ -4785,6 +4969,7 @@ fn build_rejuvenation_script(
         "echo 'rejuvenate-stage=clock-skipped' >&2".to_string()
     };
     let hosts_block = rejuvenation_hosts_script(&root, clone);
+    let rng_block = rejuvenation_rng_script("/usr/local/bin/smolvm-agent", seed);
     // `keep_machine_id` is the one opt-out of the fail-hard identity set: a
     // same-tenant fan-out may keep the source's machine-id so per-machine caches
     // keyed by it (Nx names its cache database after it) survive the fork. SSH
@@ -4810,7 +4995,7 @@ fn build_rejuvenation_script(
          {runtime_hostname}\
          {restored_container}\
          echo 'rejuvenate-stage=identity' >&2; \
-         printf '%s' '{s}' > /dev/urandom 2>/dev/null || true; \
+         {rng_block}; \
          MID=$(printf '%.32s' '{s}'); \
          printf '%s\\n' '{c}' > {root}/etc/hostname; \
          {hosts_block}; \
@@ -4847,10 +5032,10 @@ fn rejuvenation_host_epoch() -> u64 {
     }
 }
 
-fn clock_reset_failed(stderr: &[u8]) -> bool {
+fn stage_reported(stderr: &[u8], stage: &str) -> bool {
     stderr
         .split(|byte| *byte == b'\n')
-        .any(|line| line == b"rejuvenate-stage=clock-failed")
+        .any(|line| line.strip_prefix(b"rejuvenate-stage=") == Some(stage.as_bytes()))
 }
 
 /// Per-clone identity rejuvenation after a fork. A fork CoW-clones the golden's
@@ -4861,7 +5046,7 @@ fn clock_reset_failed(stderr: &[u8]) -> bool {
 /// duplicate-identity bug. This runs over the freshly-booted clone's agent to
 /// give it a fresh hostname, machine-id, SSH host keys, to re-stamp its wall
 /// clock to the host's time on Linux/KVM (a fork inherits the golden's frozen
-/// CLOCK_REALTIME there), and to stir the kernel RNG with fresh host entropy so
+/// CLOCK_REALTIME there), and to reseed the kernel RNG from fresh host entropy so
 /// the random streams diverge. HVF/WHP use libkrun's host time-sync pusher
 /// instead and must not be stepped backward by a second clock source here.
 ///
@@ -4871,9 +5056,10 @@ fn clock_reset_failed(stderr: &[u8]) -> bool {
 /// tear the clone down — a clone that still carries the golden's identity must
 /// never be vended (see [`fail_closed_on_rejuvenation`]).
 ///
-/// The lone exception is the wall-clock re-stamp, which is fail-*soft* (a skewed
-/// clock is recoverable and not an impersonation vector): it cannot fail the
-/// rejuvenation, only emit a `clock-failed` stage marker.
+/// The wall-clock re-stamp is fail-*soft* (a skewed clock is recoverable and not
+/// an impersonation vector): it cannot fail the rejuvenation, only emit a
+/// `clock-failed` stage marker. The RNG reseed must succeed, except on a guest
+/// whose agent predates it, which leaves `rng-reseed-unsupported`.
 ///
 /// RESIDUAL LIMITATION (out of scope, intentional): this rejuvenates only
 /// *on-disk* identity. It cannot scrub the golden's *in-RAM* secrets — a
@@ -4882,9 +5068,10 @@ fn clock_reset_failed(stderr: &[u8]) -> bool {
 /// fork-from-warm and is not fixable here; the mitigation is a product
 /// constraint (goldens must be prepacked library base images that mint no
 /// per-instance boot secrets in RAM, and/or restart key daemons post-fork), not
-/// disk rejuvenation. Likewise this stirs but does not *credit* entropy
-/// (no `RNDADDENTROPY`/VMGENID yet) and does not re-address the network
-/// (MAC/IP; safe under the default TSI backend) — both are follow-ups.
+/// disk rejuvenation. Likewise a generator a process seeded in its own memory
+/// before the fork (Python's `random`, an OpenSSL DRBG) stays inherited. The
+/// network is not re-addressed either (MAC/IP; safe under the default TSI
+/// backend), a follow-up.
 pub fn rejuvenate_clone(clone: &str, record: &VmRecord) -> Result<()> {
     rejuvenate_clone_with(clone, record, false)
 }
@@ -4993,10 +5180,17 @@ fn rejuvenate_once(
         None,
     ) {
         Ok((0, _, stderr)) => {
-            if clock_reset_failed(&stderr) {
+            if stage_reported(&stderr, "clock-failed") {
                 tracing::warn!(
                     clone,
                     "clone rejuvenation succeeded but the Linux/KVM wall-clock reset failed"
+                );
+            }
+            if stage_reported(&stderr, "rng-reseed-unsupported") {
+                tracing::warn!(
+                    clone,
+                    "the source's guest agent is too old to reseed the clone's random generator; \
+                     clones of one checkpoint may draw the same random numbers for about a minute"
                 );
             }
             Ok(())
@@ -6255,6 +6449,21 @@ tmpfs /tmp tmpfs rw 0 0
             .contains("cycle"));
     }
 
+    /// A layer's VMM can name a terminal it holds as the layer's backing. The
+    /// server that measures the chain refuses it without taking it as its
+    /// controlling terminal, which the VMM could then hang up to kill it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_named_as_a_backing_is_refused_and_never_the_controlling_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let top = temp.path().join("storage.qcow2");
+        assert!(!crate::nofollow::takes_controlling_terminal(|terminal| {
+            write_test_qcow2(&top, Some(terminal.to_str().unwrap()));
+            assert!(qcow2_backing_depth(&top).is_err());
+            assert!(open_disk_header(terminal).is_err());
+        }));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn relocating_for_another_owner_keeps_shared_layers_private() {
@@ -6666,6 +6875,54 @@ tmpfs /tmp tmpfs rw 0 0
         waiter.join().unwrap();
     }
 
+    /// A forced stop or delete ends a start that holds the lock, by killing the
+    /// process its machine booted, but nothing else that holds it, and not when
+    /// the delete is going to be refused.
+    #[test]
+    #[cfg(unix)]
+    fn only_a_start_is_ended_to_take_its_lock_by_force() {
+        let name = format!("forced-lock-{}", std::process::id());
+        let dir = vm_data_dir(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vmm = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let pid = vmm.id() as i32;
+        let started = crate::process::process_start_time(pid).unwrap();
+        std::fs::write(dir.join("agent.pid"), format!("{pid}\n{started}\n")).unwrap();
+
+        let fork = lock_fork_source(&name).unwrap();
+        assert!(!end_start_in_progress(&name), "a fork is never cut short");
+        drop(fork);
+        let start = lock_fork_source_to_start(&name).unwrap();
+        drop(start);
+        assert!(!end_start_in_progress(&name), "the mark goes with the lock");
+
+        let start = lock_fork_source_to_start(&name).unwrap();
+        let (kept, ended) = std::thread::scope(|scope| {
+            let refused = scope.spawn(|| drop(lock_fork_source_by_force(&name, || false)));
+            std::thread::sleep(START_PATIENCE + Duration::from_secs(1));
+            let kept = vmm.try_wait().unwrap().is_none();
+            let forced = scope.spawn(|| drop(lock_fork_source_by_force(&name, || true)));
+            let ended = std::time::Instant::now();
+            // The start waits on its guest, and fails once that is gone.
+            vmm.wait().unwrap();
+            let ended = ended.elapsed();
+            drop(start);
+            forced.join().unwrap();
+            refused.join().unwrap();
+            (kept, ended)
+        });
+        assert!(kept, "a start was ended for a delete that is refused");
+        assert!(ended >= START_PATIENCE, "ended after only {ended:?}");
+        assert!(ended < START_PATIENCE * 6, "ended after {ended:?}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(start_mark_path(&name));
+        let _ = std::fs::remove_file(fork_source_lock_path(&name));
+    }
+
     /// A lock file names its machine, and the sweep must recover that name the
     /// same way the path builds it -- including names containing dots, which the
     /// `.<name>.fork-operation.lock` shape makes ambiguous to a naive split.
@@ -6685,6 +6942,10 @@ tmpfs /tmp tmpfs rw 0 0
             );
             assert_eq!(
                 fork_source_lock_owner(&saved_execution_lock_path(source)).as_deref(),
+                Some(source)
+            );
+            assert_eq!(
+                fork_source_lock_owner(&start_mark_path(source)).as_deref(),
                 Some(source)
             );
         }
@@ -7546,8 +7807,8 @@ tmpfs /tmp tmpfs rw 0 0
         assert!(script.contains("/var/lib/dbus/machine-id"));
         assert!(script.contains("MID=$(printf '%.32s' 'deadbeef')"));
         assert!(
-            script.find("> /dev/urandom").unwrap() < script.find(r#""$KG" -A"#).unwrap(),
-            "host entropy must be mixed before SSH keys are generated: {script}"
+            script.find("smolvm-agent reseed-rng").unwrap() < script.find(r#""$KG" -A"#).unwrap(),
+            "the RNG must be reseeded before SSH keys are generated: {script}"
         );
         // The clone name and RNG seed are threaded through.
         assert!(script.contains("clone-a"));
@@ -7756,12 +8017,43 @@ tmpfs /tmp tmpfs rw 0 0
 
     #[test]
     fn clock_reset_failure_marker_is_detected_on_successful_exec() {
-        assert!(clock_reset_failed(
-            b"rejuvenate-stage=clock\nrejuvenate-stage=clock-failed\nrejuvenate-stage=hostname\n"
+        assert!(stage_reported(
+            b"rejuvenate-stage=clock\nrejuvenate-stage=clock-failed\nrejuvenate-stage=hostname\n",
+            "clock-failed"
         ));
-        assert!(!clock_reset_failed(
-            b"rejuvenate-stage=clock\nrejuvenate-stage=hostname\n"
+        assert!(!stage_reported(
+            b"rejuvenate-stage=clock\nrejuvenate-stage=hostname\n",
+            "clock-failed"
         ));
+    }
+
+    // Clones that keep the checkpoint's generator hand out the same random
+    // numbers, so only an agent too old to reseed may leave it, and visibly.
+    #[cfg(unix)]
+    #[test]
+    fn rng_reseed_fails_the_clone_unless_the_agent_predates_it() {
+        for (case, agent, succeeds, marker) in [
+            (
+                "reseeded",
+                "[ $(cat) = c0ffee ] && echo reseeded",
+                true,
+                false,
+            ),
+            ("older agent", "echo 1.45.0", true, true),
+            ("ioctl failed", "exit 1", false, false),
+        ] {
+            let script = rejuvenation_rng_script(&format!("/bin/sh -c '{agent}'"), "c0ffee");
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-ec", &script])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), succeeds, "{case}: {out:?}");
+            assert_eq!(
+                stage_reported(&out.stderr, "rng-reseed-unsupported"),
+                marker,
+                "{case}: {out:?}"
+            );
+        }
     }
 
     #[test]

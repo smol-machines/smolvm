@@ -43,7 +43,13 @@ buffered virtiofs path.
   the guest's connection is reset and the machine log names the limit.
   Virtio-net also caps a machine at 65,536 open TCP connections
   (`SMOLVM_TCP_RELAY_CAPACITY`, 1 to 1,048,576 on the host process); a connect
-  past it is refused and the machine log says so. Outbound connections leave
+  past it is refused and the machine log says so. Behind an egress interceptor
+  or decider, 256 of a machine's connections wait for its answer at a time and
+  the rest wait their turn. It caps a machine at 4,096
+  open UDP flows (one per guest source port and destination; a flow closes
+  60 s after its last datagram), because each holds a host UDP port that no
+  other socket on the host can use meanwhile; a datagram that would open one
+  more is dropped and the machine log says so. Outbound connections leave
   from the host's own local ports, which every machine on the host shares: a
   closed connection keeps its port for the TCP TIME-WAIT (60 s on Linux, 30 s
   on macOS, whose range is 16,384 ports), so a guest that opens and closes

@@ -158,6 +158,91 @@ fn image_export_source(vm: &VmRecord, rebase_from_image: bool) -> Option<ImageEx
     })
 }
 
+/// A bare machine's storage disk as a raw image its pack can carry.
+fn bare_storage_for_pack(vm_dir: &Path, staging_dir: &Path) -> crate::Result<PathBuf> {
+    #[cfg(unix)]
+    if let Some(copy) = crate::mighty_volume::StorageDiskCopy::of(vm_dir)? {
+        let flat = staging_dir.join("storage-volume.raw");
+        copy.write_to(&flat)?;
+        return Ok(flat);
+    }
+    let (storage_disk, storage_fmt) = resolve_disk_image(vm_dir, STORAGE_DISK_FILENAME);
+    if !storage_disk.exists() {
+        return Err(Error::agent(
+            "collect storage",
+            format!("storage disk not found at {}", storage_disk.display()),
+        ));
+    }
+    match storage_fmt {
+        DiskFormat::Raw => admitted_raw_disk(vm_dir, &storage_disk, staging_dir, "storage-own.raw"),
+        DiskFormat::Qcow2 => {
+            let flat = staging_dir.join("storage-flat.raw");
+            flatten_qcow2_to_raw(&storage_disk, &flat)?;
+            Ok(flat)
+        }
+    }
+}
+
+/// Reads of a copied device under way at once. A volume's device reads what it
+/// lacks from an object store, where each read waits long and many can wait
+/// together.
+#[cfg(unix)]
+const DEVICE_COPY_READS: u64 = 32;
+
+/// Copy a block device into a file of its size, leaving what reads as zero
+/// unwritten so a mostly empty disk costs its data and not its size. With
+/// `written`, only those ranges are read: the rest is known to be zeros.
+#[cfg(unix)]
+pub(crate) fn copy_device_to_sparse_file(
+    device: &Path,
+    written: Option<&[std::ops::Range<u64>]>,
+    out: &Path,
+) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
+    const CHUNK: u64 = 1 << 20;
+    let mut from = std::fs::File::open(device)?;
+    let size = from.seek(SeekFrom::End(0))?;
+    let to = std::fs::File::create(out)?;
+    to.set_len(size)?;
+    let whole = 0..size;
+    let ranges = written.unwrap_or(std::slice::from_ref(&whole));
+    let chunks = std::sync::Mutex::new(ranges.iter().flat_map(|range| {
+        let end = range.end.min(size);
+        (range.start..end)
+            .step_by(CHUNK as usize)
+            .map(move |at| (at, (end - at).min(CHUNK) as usize))
+    }));
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let copy = || {
+        let mut chunk = vec![0_u8; CHUNK as usize];
+        while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+            let next = chunks
+                .lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .next();
+            let Some((at, len)) = next else { break };
+            let data = &mut chunk[..len];
+            from.read_exact_at(data, at)
+                .and_then(|()| match data.iter().any(|byte| *byte != 0) {
+                    true => to.write_all_at(data, at),
+                    false => Ok(()),
+                })
+                .inspect_err(|_| failed.store(true, std::sync::atomic::Ordering::Relaxed))?;
+        }
+        Ok(())
+    };
+    let reads = size.div_ceil(CHUNK).clamp(1, DEVICE_COPY_READS);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..reads).map(|_| scope.spawn(copy)).collect();
+        workers.into_iter().try_for_each(|worker| {
+            worker
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("a device copy panicked")))
+        })
+    })
+}
+
 /// Collect a stopped machine's pack assets into `collector` and report the
 /// pack mode. The caller has already: loaded the record, verified the machine
 /// is stopped, and collected its base assets (runtime libs, agent rootfs,
@@ -176,7 +261,6 @@ pub fn collect_from_vm_assets(
     #[cfg(unix)]
     crate::lazy_disk::settle(&vm_dir)?;
     let (overlay_disk, overlay_fmt) = resolve_disk_image(&vm_dir, OVERLAY_DISK_FILENAME);
-    let (storage_disk, storage_fmt) = resolve_disk_image(&vm_dir, STORAGE_DISK_FILENAME);
     let is_image_based = vm.image.is_some();
 
     if !is_image_based && !overlay_disk.exists() {
@@ -264,22 +348,7 @@ pub fn collect_from_vm_assets(
                 .add_overlay_template(&overlay_for_pack)
                 .map_err(|e| Error::agent("collect overlay", e.to_string()))?;
 
-            if !storage_disk.exists() {
-                return Err(Error::agent(
-                    "collect storage",
-                    format!("storage disk not found at {}", storage_disk.display()),
-                ));
-            }
-            let storage_for_pack = match storage_fmt {
-                DiskFormat::Raw => {
-                    admitted_raw_disk(&vm_dir, &storage_disk, staging_dir, "storage-own.raw")?
-                }
-                DiskFormat::Qcow2 => {
-                    let flat = staging_dir.join("storage-flat.raw");
-                    flatten_qcow2_to_raw(&storage_disk, &flat)?;
-                    flat
-                }
-            };
+            let storage_for_pack = bare_storage_for_pack(&vm_dir, staging_dir)?;
             println!("Copying storage disk ({})...", storage_for_pack.display());
             collector
                 .add_vm_storage_template(&storage_for_pack)
@@ -341,6 +410,8 @@ pub fn seed_manifest_from_vm(manifest: &mut PackManifest, vm: &VmRecord, assets:
 pub struct ValidatedManifestEgress {
     /// Private-range exceptions; `Some([])` blocks every private range.
     pub block_private: Option<Vec<String>>,
+    /// `--enforce-sni`, over the names in `dns_filter_hosts`.
+    pub enforce_sni: bool,
     /// Outbound CIDR allow-list carried with the pack.
     pub allowed_cidrs: Option<Vec<String>>,
     /// Hostnames and patterns permitted by the guest DNS filter.
@@ -350,25 +421,54 @@ pub struct ValidatedManifestEgress {
 }
 
 impl ValidatedManifestEgress {
+    /// Preserve deny rules and the private-range block when the caller
+    /// sets policy. Only the caller can grant exceptions in that case.
+    pub(crate) fn remove_inherited_grants(&mut self) {
+        if let Some(ranges) = &mut self.block_private {
+            ranges.clear();
+        }
+        self.egress_rules
+            .retain(|rule| rule.action == smolvm_protocol::RuleAction::Deny);
+    }
+
+    /// What is left of a pack's policy when the caller named an image and the
+    /// registry answered with a pack: its restrictions on a network the caller
+    /// asked for, and nothing without one. An image can grant nothing, so
+    /// neither can the pack.
+    pub fn for_image_reference(mut self, network_requested: bool) -> Self {
+        if !network_requested {
+            return Self {
+                block_private: None,
+                enforce_sni: false,
+                allowed_cidrs: None,
+                dns_filter_hosts: None,
+                egress_rules: Vec::new(),
+            };
+        }
+        self.remove_inherited_grants();
+        self
+    }
+
     /// Layer CLI policy over an artifact: replace an explicit allow list as a
     /// unit, retain inherited restrictions, and put new denies before allows.
     pub fn with_cli_overrides(
-        self,
+        mut self,
         allowed_cidrs: Option<Vec<String>>,
         dns_filter_hosts: Option<Vec<String>>,
         block_private: Option<Vec<String>>,
+        enforce_sni: bool,
         rules: Vec<smolvm_protocol::EgressRule>,
     ) -> Self {
         let replaces_allow_list = allowed_cidrs.is_some() || dns_filter_hosts.is_some();
+        if replaces_allow_list || block_private.is_some() || !rules.is_empty() {
+            self.remove_inherited_grants();
+        }
         let mut egress_rules: Vec<_> = rules
             .iter()
             .filter(|rule| rule.action == smolvm_protocol::RuleAction::Deny)
             .cloned()
             .collect();
-        egress_rules.extend(self.egress_rules.into_iter().filter(|r| {
-            !(replaces_allow_list || block_private.is_some())
-                || r.action == smolvm_protocol::RuleAction::Deny
-        }));
+        egress_rules.extend(self.egress_rules);
         egress_rules.extend(
             rules
                 .into_iter()
@@ -386,6 +486,7 @@ impl ValidatedManifestEgress {
                 self.dns_filter_hosts
             },
             block_private: block_private.or(self.block_private),
+            enforce_sni: enforce_sni || self.enforce_sni,
             egress_rules,
         }
     }
@@ -470,6 +571,7 @@ pub fn validated_manifest_egress(
     }
     Ok(ValidatedManifestEgress {
         block_private,
+        enforce_sni: false,
         allowed_cidrs,
         dns_filter_hosts,
         egress_rules,
@@ -633,6 +735,10 @@ struct ExportVm {
     /// Size of the disk the helper writes the image and flattened output to,
     /// so a failure that fills it can say so.
     storage_gib: u64,
+    /// The copy the helper reads when the source's storage disk is a volume,
+    /// deleted after the helper is gone.
+    #[cfg(unix)]
+    _source_copy: Option<crate::mighty_volume::StorageDiskCopy>,
 }
 
 impl ExportVm {
@@ -648,7 +754,22 @@ impl ExportVm {
     ) -> crate::Result<Self> {
         #[cfg(unix)]
         crate::lazy_disk::settle(source_vm_dir)?;
-        let (storage_disk, storage_fmt) = resolve_disk_image(source_vm_dir, STORAGE_DISK_FILENAME);
+        // A helper that outlived its export holds its copy's device open, and
+        // the copy is removed only once that helper is stopped.
+        #[cfg(unix)]
+        if crate::mighty_volume::storage_disk_on_volume(source_vm_dir) {
+            reap_stale_export_scratch();
+        }
+        #[cfg(unix)]
+        let source_copy = crate::mighty_volume::StorageDiskCopy::of(source_vm_dir)?;
+        #[cfg(unix)]
+        let source_device = source_copy.as_ref().map(|copy| copy.device().to_path_buf());
+        #[cfg(not(unix))]
+        let source_device: Option<PathBuf> = None;
+        let (storage_disk, storage_fmt) = match &source_device {
+            Some(device) => (device.clone(), DiskFormat::Raw),
+            None => resolve_disk_image(source_vm_dir, STORAGE_DISK_FILENAME),
+        };
         // A machine that has never been started has no disks yet — attaching
         // the nonexistent image would boot the helper into a cryptic libkrun
         // EINVAL. Fail with the actionable story instead.
@@ -685,7 +806,13 @@ impl ExportVm {
         // and the agent died, surfacing as a bare "connection closed" with
         // nothing naming the disk. These disks are sparse, so a generous
         // virtual size costs nothing on the host until it is actually written.
-        let source_apparent_gib = disk_virtual_size(&storage_disk, storage_fmt)
+        let source_bytes = match &source_device {
+            Some(device) => std::fs::File::open(device)
+                .and_then(|mut file| std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)))
+                .ok(),
+            None => disk_virtual_size(&storage_disk, storage_fmt),
+        };
+        let source_apparent_gib = source_bytes
             .map(|bytes| bytes.div_ceil(1024 * 1024 * 1024))
             .unwrap_or(0);
         let packed_layers_gib = packed_layers_dir
@@ -707,16 +834,29 @@ impl ExportVm {
             AgentManager::for_vm_with_sizes(&scratch_name, Some(helper_storage_gib), None)?;
         std::fs::write(data_dir.join(EXPORT_SCRATCH_MARKER), &scratch_name)?;
         // Mounting ext4 can replay its journal and update metadata. Keep those
-        // writes in scratch storage, never in the stopped machine's disk.
-        let source_view = data_dir.join("export-source.qcow2");
-        if let Err(error) =
-            crate::agent::create_disk_overlays(&[(source_view.clone(), storage_disk, storage_fmt)])
-        {
-            let _ = std::fs::remove_dir_all(&data_dir);
-            return Err(error);
-        }
+        // writes in scratch storage, never in the stopped machine's disk. A
+        // volume's copy is scratch already.
+        let source_disk = match source_device {
+            Some(device) => {
+                #[cfg(unix)]
+                give_to_owner_of(source_vm_dir, &device)?;
+                (device, false, DiskFormat::Raw)
+            }
+            None => {
+                let source_view = data_dir.join("export-source.qcow2");
+                if let Err(error) = crate::agent::create_disk_overlays(&[(
+                    source_view.clone(),
+                    storage_disk,
+                    storage_fmt,
+                )]) {
+                    let _ = std::fs::remove_dir_all(&data_dir);
+                    return Err(error);
+                }
+                (source_view, false, DiskFormat::Qcow2)
+            }
+        };
         let features = LaunchFeatures {
-            extra_disks: vec![(source_view, false, DiskFormat::Qcow2)],
+            extra_disks: vec![source_disk],
             packed_layers_dir,
             // Under per-VM uid isolation the source VM's dir is 0700/its-own-uid;
             // this helper's whole job is reading that VM's disks, so run it as
@@ -759,7 +899,9 @@ impl ExportVm {
                 cache_disk: None,
                 disk_volumes: Vec::new(),
                 volume_mounts: Vec::new(),
+                uncounted_hosts: Vec::new(),
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: None,
                 egress_rules: Vec::new(),
                 network_name: None,
@@ -789,6 +931,8 @@ impl ExportVm {
             manager,
             data_dir,
             storage_gib: helper_storage_gib,
+            #[cfg(unix)]
+            _source_copy: source_copy,
         })
     }
 
@@ -882,6 +1026,23 @@ impl ExportVm {
     }
 }
 
+/// Let the export helper open `device`: it runs as the user that owns the
+/// source machine's directory (`uid_share_dir`), and the device is root's.
+#[cfg(unix)]
+fn give_to_owner_of(source_vm_dir: &Path, device: &Path) -> crate::Result<()> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    let owner = crate::disk_grants::machine_owner(source_vm_dir);
+    std::os::unix::fs::chown(device, owner, None).map_err(|e| {
+        Error::agent(
+            "pack from VM",
+            format!("giving {} to the export helper: {e}", device.display()),
+        )
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn prepare_export_layer_mount(
     mut features: LaunchFeatures,
@@ -893,9 +1054,13 @@ fn prepare_export_layer_mount(
         && features.packed_layers_dir.is_some()
     {
         let helper_layers = helper_dir.join("pack");
-        let lease = crate::artifact_cache::copy_shared_pack_lease(&source_layers, &helper_layers)
-            .map_err(|error| Error::agent("lease export layers", error.to_string()))?
-            .ok_or_else(|| Error::agent("lease export layers", "source lease disappeared"))?;
+        let lease = crate::artifact_cache::copy_shared_pack_lease(
+            &source_layers,
+            &helper_layers,
+            crate::artifact_cache::LeaseUse::Mount,
+        )
+        .map_err(|error| Error::agent("lease export layers", error.to_string()))?
+        .ok_or_else(|| Error::agent("lease export layers", "source lease disappeared"))?;
         // The helper drops to the source UID; root-owned shared layers must
         // reach it through an idmapped mount, not the private cache path.
         features.packed_layers_dir = Some(helper_layers);
@@ -1360,6 +1525,33 @@ mod cached_export_tests {
         unrelated.wait().unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_disk_reads_as_the_device_and_leaves_zeros_unwritten() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("device"), dir.path().join("copy"));
+        let device = std::fs::File::create(&from).unwrap();
+        // Not a whole number of chunks, with data at both ends.
+        device.set_len((64 << 20) + 4096).unwrap();
+        device.write_all_at(&[0xAB; 4096], 1024).unwrap();
+        device.write_all_at(&[0xCD; 4096], 64 << 20).unwrap();
+        // Read whole, and where it is known what was written: one range ends
+        // past the device, whose size is no multiple of the unit.
+        let written = [0..1 << 20, 64 << 20..96 << 20];
+        for known in [None, Some(&written[..])] {
+            copy_device_to_sparse_file(&from, known, &to).unwrap();
+            assert!(std::fs::read(&from).unwrap() == std::fs::read(&to).unwrap());
+            assert!(std::fs::metadata(&to).unwrap().blocks() * 512 < 8 << 20);
+        }
+        copy_device_to_sparse_file(&from, Some(&written[..1]), &to).unwrap();
+        let copied = std::fs::read(&to).unwrap();
+        assert!(
+            copied[1024] == 0xAB && copied[64 << 20] == 0,
+            "read no further than told"
+        );
+    }
+
     /// A never-started machine is refused before any helper boots, naming the
     /// start that creates its disk and the stop the export needs after it.
     #[test]
@@ -1645,6 +1837,10 @@ fn export_flattened_from_artifact_sourced(
     include_workspace: bool,
 ) -> crate::Result<()> {
     let cache_dir = machine_layers_cache_dir(vm_name);
+    #[cfg(target_os = "linux")]
+    if let Some(sidecar) = source_smolmachine {
+        crate::agent::reclaim_shared_pack_pointer(&cache_dir, Path::new(sidecar));
+    }
     let pack_content_dir = read_shared_pack_pointer(&cache_dir).unwrap_or(cache_dir.clone());
     let mut layer_ids = ordered_cached_layer_ids(&pack_content_dir);
     // Self-heal a missing or damaged layer cache from the machine's source
@@ -2025,7 +2221,9 @@ fn flatten_qcow2_to_raw(qcow2_path: &Path, dest_raw: &Path) -> crate::Result<()>
             cache_disk: None,
             disk_volumes: Vec::new(),
             volume_mounts: Vec::new(),
+            uncounted_hosts: Vec::new(),
             block_private: None,
+            enforce_sni: false,
             allowed_cidrs: None,
             egress_rules: Vec::new(),
             network_name: None,
@@ -2316,6 +2514,7 @@ mod from_vm_manifest_tests {
             validated_manifest_egress(&m).unwrap(),
             ValidatedManifestEgress {
                 block_private: rec.block_private,
+                enforce_sni: false,
                 allowed_cidrs: rec.allowed_cidrs,
                 dns_filter_hosts: rec.dns_filter_hosts,
                 egress_rules: rec.egress_rules,
