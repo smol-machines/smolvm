@@ -606,7 +606,8 @@ pub fn create_router(state: Arc<ApiState>, cors_origins: Vec<String>) -> Router 
         .route("/{id}", delete(handlers::volumes::deprovision_volume))
         .route(
             "/named/{name}",
-            delete(handlers::volumes::delete_named_volume),
+            delete(handlers::volumes::delete_named_volume)
+                .put(handlers::volumes::grow_named_volume),
         );
 
     // Fused rollout handlers own their deadlines so cancelled clients abort the
