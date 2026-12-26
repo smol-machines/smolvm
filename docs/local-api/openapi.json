@@ -1584,7 +1584,7 @@
         "tags": [
           "Machines"
         ],
-        "summary": "Branch a running source into many children, in the cloud API's shape. All\nor nothing: a child that fails deletes every child made before it.",
+        "summary": "Branch a running source into many children, in the cloud API's shape. All\nor nothing: when any child fails, every child that was made is deleted.",
         "operationId": "branch_machines_batch",
         "parameters": [
           {
@@ -2116,7 +2116,7 @@
             }
           },
           "409": {
-            "description": "Change needs the machine stopped",
+            "description": "Change needs the machine stopped, or another change to the running machine's allow list held it too long",
             "content": {
               "application/json": {
                 "schema": {
@@ -2353,7 +2353,7 @@
         "tags": [
           "Machines"
         ],
-        "summary": "Replace a stopped machine's extra CA roots, as `machine update\n--extra-ca-roots` does: they are added to its guest CA bundle and trusted by\nits credential interceptor from its next start. `null` removes them. A\npaused machine resumes with the trust it was paused with, so it is refused.",
+        "summary": "Replace a stopped machine's guest CA roots. Only the local operator can\nadd trust roots to the credential interceptor. `null` removes the guest roots. A\npaused machine resumes with the trust it was paused with, so it is refused.",
         "operationId": "set_machine_extra_ca_roots",
         "parameters": [
           {
@@ -3069,7 +3069,7 @@
             }
           },
           "409": {
-            "description": "The change needs the machine stopped, or (`blocked`) another change to the machine's credential bindings held them too long",
+            "description": "The change needs the machine stopped, or another change to the running machine's allow list or (`blocked`) to its credential bindings held them too long",
             "content": {
               "application/json": {
                 "schema": {
@@ -5252,7 +5252,14 @@
               "string",
               "null"
             ],
-            "description": "Extra CA roots the machine trusts beside the public ones, as PEM\ncertificates (the content, never a path on the server; at most 2 MiB).\nThey are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,\nwhich `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and\ntrusted by the machine's credential interceptor for upstream\nconnections. Anything but certificates, such as a private key, is\nrefused."
+            "description": "Extra CA roots the machine trusts beside the public ones, as PEM\ncertificates (the content, never a path on the server; at most 2 MiB).\nThey are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,\nwhich `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name).\nThey do not extend the credential interceptor's upstream trust.\nAnything but certificates, such as a private key, is\nrefused."
+          },
+          "filesystems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FilesystemMountSpec"
+            },
+            "description": "Account filesystems to mount before the workload starts."
           },
           "from": {
             "type": [
@@ -5444,7 +5451,7 @@
               "string",
               "null"
             ],
-            "description": "Keep the machine's storage disk on this volume, in the request's\nnamespace, instead of in a file on the host (the CLI's\n`--storage-volume`): its image, what its workload changes and\n`/workspace` are then in the volume store, and a machine created with\nthe same volume on another host has them. Made at the machine's\nstorage size if there is none of this name. With `from`, only for an\nartifact that names no volumes of its own."
+            "description": "Keep the machine's storage disk on this volume, in the request's\nnamespace, instead of in a file on the host (the CLI's\n`--storage-volume`): its image, what its workload changes and\n`/workspace` are then in the volume store, and a machine created with\nthe same volume on another host has them. Made at the machine's\nstorage size if there is none of this name. With `from`, only for an\nartifact that names no volumes of its own, or a checkpoint that keeps\nits disk in the volume store: the machine's disk is then a new volume of\nthis name with what the checkpoint's holds, and is not deleted with it."
           },
           "takeVolumes": {
             "type": "boolean",
@@ -5820,7 +5827,7 @@
           },
           "dest": {
             "type": "string",
-            "description": "What matched: the name asked in a DNS question or a TLS ClientHello,\nor `ip:port`."
+            "description": "What matched: the name asked in a DNS question or a TLS ClientHello,\nor `ip:port` (the bare `ip` for an ICMP echo)."
           },
           "firstAt": {
             "type": "string",
@@ -6321,6 +6328,36 @@
           }
         }
       },
+      "FilesystemMountSpec": {
+        "type": "object",
+        "description": "An account filesystem to mount in a machine. The machine opens it through\nthe account's API and needs outbound network access to reach it.",
+        "required": [
+          "name",
+          "target",
+          "access"
+        ],
+        "properties": {
+          "access": {
+            "type": "object",
+            "description": "The API that serves the filesystem and the pass that opens it."
+          },
+          "name": {
+            "type": "string",
+            "description": "The filesystem's name.",
+            "example": "work"
+          },
+          "readonly": {
+            "type": "boolean",
+            "description": "Follow published changes without writing."
+          },
+          "target": {
+            "type": "string",
+            "description": "Path inside the machine.",
+            "example": "/work"
+          }
+        },
+        "additionalProperties": false
+      },
       "ForkBatchRequest": {
         "type": "object",
         "description": "Request to branch a running source into many children in one call, as the\ncloud API takes it. All or nothing: if any child fails, every child made is\ndeleted.",
@@ -6806,6 +6843,16 @@
             "example": 8,
             "minimum": 0
           },
+          "volumeNames": {
+            "type": "object",
+            "description": "Names for the clones the child gets of its source's volumes, by where\nthe source mounts each (`/` for the machine's own disk), in the source\nvolume's namespace. A volume named here is the caller's: deleting the\nchild leaves it in the store, so the child can move to another host\nwith it. A clone not named here is deleted with the child.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "waitReady": {
             "type": "boolean",
             "description": "Wait for the workload's standard forkpoint before snapshotting, then\nrelease the clone only after identity and fork parameters are installed."
@@ -7256,7 +7303,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Actual host disk consumed by this machine's data dir, in MiB (real blocks of\nthe sparse disk images, not provisioned capacity). An instantaneous gauge the\ncontrol integrates over time for active-disk billing. Omitted when the data\ndir can't be read.",
+            "description": "Actual host disk consumed by this machine's data dir, in MiB (real blocks of\nthe sparse disk images, not provisioned capacity). An instantaneous gauge the\ncontrol integrates over time for active-disk billing, measured at most every\n30 seconds. Omitted when the data dir can't be read or is still being\nmeasured for the first time.",
             "example": 256,
             "minimum": 0
           },
@@ -7303,7 +7350,7 @@
             "items": {
               "$ref": "#/components/schemas/EgressSignal"
             },
-            "description": "Matches against the operator's egress watchlist (`smolvm serve\n--egress-watchlist`), and stratum handshakes under the built-in label\n`stratum` (a miner logging in to its pool, whatever the pool), and\n`tls-unreadable` for a TLS opening whose server name cannot be read\nwhile a watchlist is attached, grouped by label and destination, latest\nfirst. Omitted when there are none. Recorded by the host-side network stack the\nguest cannot reach, for virtio-net machines."
+            "description": "Matches against the operator's egress watchlist (`smolvm serve\n--egress-watchlist`), and stratum handshakes under the built-in label\n`stratum` (a miner logging in to its pool, whatever the pool), and\n`tls-unreadable` for a TLS opening whose server name cannot be read\nand `dns-unreadable` for a DNS query whose question cannot be read\nwhile a watchlist is attached, grouped by label and destination, latest\nfirst. Omitted when there are none. Recorded by the host-side network stack the\nguest cannot reach, for virtio-net machines."
           },
           "forkable": {
             "type": "boolean",
@@ -8507,6 +8554,10 @@
               "type": "object"
             },
             "description": "Ordered transport, CIDR and port rules applied before legacy egress policy."
+          },
+          "enforceSni": {
+            "type": "boolean",
+            "description": "Also hold a connection to the names in `allowed_hosts`, not only to\ntheir addresses: the TLS SNI (or HTTP `Host`) of each connection must\nname an allowed host. Without it an allowed host's address admits every\nother site served from it, such as on a shared CDN. Fails closed: a\nconnection that names no host is refused. Needs `allowed_hosts`."
           },
           "gpu": {
             "type": [

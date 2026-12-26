@@ -10,9 +10,11 @@ use crate::agent::{
     shared_pack_cache_root, shared_pack_pointer_path, vm_cache_root, SHARED_PACK_POINTER,
 };
 use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -230,7 +232,12 @@ fn read_artifact_digest(shared_dir: &Path) -> io::Result<String> {
     smolvm_pack::extract::read_shared_artifact_sha256(shared_dir)
 }
 
-fn atomic_publish_pointer(pointer: &Path, shared_dir: &Path) -> io::Result<()> {
+/// Publish `pointer` naming `shared_dir`, as a file this process keeps to
+/// itself ([`crate::nofollow::read_kept_file`]): its own, read-only and closed
+/// to everyone else, and never handed to the owner of the machine directory
+/// it sits in, who can put no other file at the name that is followed
+/// ([`crate::agent::read_shared_pack_pointer`]).
+pub(crate) fn atomic_publish_pointer(pointer: &Path, shared_dir: &Path) -> io::Result<()> {
     let parent = pointer.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -247,8 +254,10 @@ fn atomic_publish_pointer(pointer: &Path, shared_dir: &Path) -> io::Result<()> {
         let mut file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .mode(0o600)
+            .mode(crate::nofollow::KEPT_FILE_MODE)
             .open(&temp)?;
+        // its final mode whatever the umask was
+        file.set_permissions(fs::Permissions::from_mode(crate::nofollow::KEPT_FILE_MODE))?;
         writeln!(file, "{}", shared_dir.display())?;
         file.sync_all()?;
         fs::rename(&temp, pointer)?;
@@ -265,7 +274,19 @@ fn read_lease_from_machine_dir(
     machine_dir: &Path,
     shared_root: &Path,
 ) -> io::Result<Option<SharedPackLease>> {
-    let Some(shared_dir) = read_leased_shared_dir(machine_dir, shared_root)? else {
+    // What the lease names is handed on: to a fork clone or an export helper
+    // as its own pack, to a COW disk as its backing. So it is read only from
+    // a pointer smolvm published, never from one the machine's user put there.
+    read_lease(machine_dir, shared_root, true)
+}
+
+/// The lease in `machine_dir`; `published` as in [`read_leased_shared_dir`].
+fn read_lease(
+    machine_dir: &Path,
+    shared_root: &Path,
+    published: bool,
+) -> io::Result<Option<SharedPackLease>> {
+    let Some(shared_dir) = read_leased_shared_dir(machine_dir, shared_root, published)? else {
         return Ok(None);
     };
     let artifact_sha256 = read_artifact_digest(&shared_dir)?;
@@ -276,11 +297,26 @@ fn read_lease_from_machine_dir(
 }
 
 /// The shared extraction a machine directory's pointer names, if it has one.
-fn read_leased_shared_dir(machine_dir: &Path, shared_root: &Path) -> io::Result<Option<PathBuf>> {
+///
+/// `published` refuses a pointer that is not the file smolvm published and
+/// kept ([`crate::nofollow::read_kept_file`]): one the machine's user wrote,
+/// or moved to the name, could name any other machine's extraction
+/// ([`crate::agent::read_shared_pack_pointer`]). Pruning reads without it:
+/// there a pointer only ever keeps an extraction from being removed.
+fn read_leased_shared_dir(
+    machine_dir: &Path,
+    shared_root: &Path,
+    published: bool,
+) -> io::Result<Option<PathBuf>> {
     let pointer = machine_dir.join(SHARED_PACK_POINTER);
     // In a directory the machine's user owns: read in one open that follows
     // no link, never blocks on a FIFO and stops at a pointer's size.
-    let raw = match crate::nofollow::read_file(&pointer, 4096) {
+    let read = if published {
+        crate::nofollow::read_kept_file
+    } else {
+        crate::nofollow::read_file
+    };
+    let raw = match read(&pointer, 4096) {
         Ok(raw) => raw,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -546,6 +582,66 @@ pub fn open_prepared_checkpoint(reference: &str) -> io::Result<PreparedCheckpoin
     Ok(PreparedCheckpoint { path, _lock: lock })
 }
 
+/// Publish a machine's pointer again as a file this process keeps
+/// ([`read_leased_shared_dir`]) when what it names is proved to be the
+/// machine's own pack: an extraction recorded as that of the digest `sidecar`,
+/// the registry blob in the machine's record, is named by. Needs neither the
+/// blob, which may be evicted by now, nor another extraction. Returns whether
+/// it published the pointer.
+pub(crate) fn republish_proved_lease(
+    machine_layers_dir: &Path,
+    sidecar: &Path,
+) -> io::Result<bool> {
+    republish_proved_lease_in(
+        &vm_cache_root(),
+        &shared_pack_cache_root(),
+        machine_layers_dir,
+        sidecar,
+    )
+}
+
+fn republish_proved_lease_in(
+    vm_root: &Path,
+    shared_root: &Path,
+    machine_layers_dir: &Path,
+    sidecar: &Path,
+) -> io::Result<bool> {
+    let Some(digest) = sidecar
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("sha256_"))
+    else {
+        return Ok(false);
+    };
+    let _lock = lock_artifact_cache(vm_root, false)?;
+    let machine_dir = machine_layers_dir.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "machine pack dir has no parent",
+        )
+    })?;
+    let Some(shared_dir) = read_leased_shared_dir(machine_dir, shared_root, false)? else {
+        return Ok(false);
+    };
+    if read_artifact_digest(&shared_dir)? != digest {
+        return Ok(false);
+    }
+    atomic_publish_pointer(&shared_pack_pointer_path(machine_layers_dir), &shared_dir)?;
+    Ok(true)
+}
+
+/// What a fork clone or an export helper does with the lease it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseUse {
+    /// The extraction is mounted into it, so only a pointer smolvm published
+    /// and kept is copied.
+    Mount,
+    /// It has no pack of its own to mount (its machine came from a
+    /// checkpoint): the lease only keeps the extraction from being pruned, as
+    /// the source's own does whoever wrote it.
+    Retain,
+}
+
 /// Copy a golden machine's shared artifact lease to a fork clone atomically.
 ///
 /// Returns `None` when the golden uses a private extraction rather than the
@@ -553,10 +649,17 @@ pub fn open_prepared_checkpoint(reference: &str) -> io::Result<PreparedCheckpoin
 pub fn copy_shared_pack_lease(
     golden_layers_dir: &Path,
     clone_layers_dir: &Path,
+    lease_use: LeaseUse,
 ) -> io::Result<Option<SharedPackLease>> {
     let vm_root = vm_cache_root();
     let shared_root = shared_pack_cache_root();
-    copy_shared_pack_lease_in(&vm_root, &shared_root, golden_layers_dir, clone_layers_dir)
+    copy_shared_pack_lease_in(
+        &vm_root,
+        &shared_root,
+        golden_layers_dir,
+        clone_layers_dir,
+        lease_use,
+    )
 }
 
 fn copy_shared_pack_lease_in(
@@ -564,12 +667,14 @@ fn copy_shared_pack_lease_in(
     shared_root: &Path,
     golden_layers_dir: &Path,
     clone_layers_dir: &Path,
+    lease_use: LeaseUse,
 ) -> io::Result<Option<SharedPackLease>> {
     let _lock = lock_artifact_cache(vm_root, false)?;
     let golden_machine_dir = golden_layers_dir.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "golden pack dir has no parent")
     })?;
-    let Some(lease) = read_lease_from_machine_dir(golden_machine_dir, shared_root)? else {
+    let published = lease_use == LeaseUse::Mount;
+    let Some(lease) = read_lease(golden_machine_dir, shared_root, published)? else {
         return Ok(None);
     };
     fs::create_dir_all(clone_layers_dir)?;
@@ -697,7 +802,7 @@ fn collect_machine_leases(
         // one extracted before artifact digests were recorded is protected by
         // its path alone. Neither may abort the scan: every caller is a cleanup
         // that would otherwise never run again on this host.
-        let shared_dir = match read_leased_shared_dir(&entry.path(), shared_root) {
+        let shared_dir = match read_leased_shared_dir(&entry.path(), shared_root, false) {
             Ok(Some(shared_dir)) => shared_dir,
             Ok(None) => continue,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -736,39 +841,201 @@ fn write_back_in_progress(shared_dir: &Path) -> bool {
 }
 
 fn allocated_usage(path: &Path) -> io::Result<u64> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let mut bytes = metadata.blocks().saturating_mul(512);
-    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
-        for entry in read_own_dir(path, &metadata)? {
-            bytes = bytes.saturating_add(allocated_usage(&entry?.path())?);
-        }
-    }
+    let mut bytes = 0u64;
+    walk_tree(path, &mut |stat, _| {
+        bytes = bytes.saturating_add(allocated_bytes(stat));
+        Ok(())
+    })?;
     Ok(bytes)
 }
 
-/// List a directory of the cache, giving one this user owns back the owner's
-/// read and search bits when an artifact's mode took them away: a single
-/// mode-000 directory otherwise fails every size check, and with it every
-/// trim of the whole store. A VMM running as this user could not serve such a
-/// directory anyway.
-fn read_own_dir(path: &Path, metadata: &fs::Metadata) -> io::Result<fs::ReadDir> {
-    match fs::read_dir(path) {
-        Err(error)
-            if error.kind() == io::ErrorKind::PermissionDenied
-                && metadata.uid() == unsafe { libc::geteuid() } =>
-        {
-            fs::set_permissions(
-                path,
-                fs::Permissions::from_mode((metadata.mode() & 0o7777) | 0o700),
-            )?;
-            fs::read_dir(path)
+/// Visit `path` and, when it is a directory, everything below it: each entry
+/// with its `lstat`, a directory also with its open descriptor. No link is
+/// followed. A missing `path` has nothing to visit, and an entry that goes
+/// away during the walk is passed over.
+///
+/// An artifact decides how its extraction is nested, and through a link of
+/// its own it can unpack a file whose path from the root is longer than
+/// `PATH_MAX`. A walk that names each entry by its path cannot stat such a
+/// file, and one that recurses or keeps every level open is bounded by the
+/// stack or the descriptor limit; either failure used to end every trim and
+/// prune of the whole store. Here an entry is named relative to its
+/// directory's descriptor, only the directory being listed is open, and the
+/// way back up is its `..`, checked to be the directory the walk came from.
+fn walk_tree(
+    path: &Path,
+    visit: &mut dyn FnMut(&libc::stat, Option<&OwnedFd>) -> io::Result<()>,
+) -> io::Result<()> {
+    let root = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let stat = match stat_at(libc::AT_FDCWD, &root) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !is_dir(&stat) {
+        return visit(&stat, None);
+    }
+    let (mut dir, stat) = open_own_dir(libc::AT_FDCWD, &root)?;
+    visit(&stat, Some(&dir))?;
+    // For each directory from `path` down to `dir`: what identifies it, and
+    // the directories in it still to enter.
+    let mut levels = vec![(inode_id(&stat), visit_entries(&dir, visit)?)];
+    while let Some((_, pending)) = levels.last_mut() {
+        if let Some(name) = pending.pop() {
+            let (child, stat) = match open_own_dir(dir.as_raw_fd(), &name) {
+                Ok(opened) => opened,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            visit(&stat, Some(&child))?;
+            levels.push((inode_id(&stat), visit_entries(&child, visit)?));
+            dir = child;
+            continue;
+        }
+        levels.pop();
+        let Some((parent_id, _)) = levels.last() else {
+            break;
+        };
+        let parent = open_dir_at(dir.as_raw_fd(), c"..")?;
+        if inode_id(&stat_at(parent.as_raw_fd(), c".")?) != *parent_id {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "a directory below {} moved while it was walked",
+                    path.display()
+                ),
+            ));
+        }
+        dir = parent;
+    }
+    Ok(())
+}
+
+/// Visit what `dir` holds that is not a directory, and return the names of
+/// the directories in it.
+fn visit_entries(
+    dir: &OwnedFd,
+    visit: &mut dyn FnMut(&libc::stat, Option<&OwnedFd>) -> io::Result<()>,
+) -> io::Result<Vec<CString>> {
+    // The stream closes the descriptor it is given, so it gets a duplicate.
+    let stream_fd = dir.try_clone()?.into_raw_fd();
+    // SAFETY: a live directory descriptor, owned by the stream from here on.
+    let stream = unsafe { libc::fdopendir(stream_fd) };
+    if stream.is_null() {
+        let error = io::Error::last_os_error();
+        // SAFETY: fdopendir failed, so the duplicate is still ours to close.
+        unsafe { libc::close(stream_fd) };
+        return Err(error);
+    }
+    let mut dirs = Vec::new();
+    let result = loop {
+        // SAFETY: errno is thread-local; reset it to tell the end from an error.
+        unsafe { *libc::__errno_location() = 0 };
+        // SAFETY: `stream` is a live directory stream.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            break match error.raw_os_error() {
+                Some(0) => Ok(()),
+                _ => Err(error),
+            };
+        }
+        // SAFETY: readdir returned a live entry whose name is NUL-terminated
+        // and stays valid until the next call on this stream.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let stat = match stat_at(dir.as_raw_fd(), name) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => break Err(error),
+        };
+        if is_dir(&stat) {
+            dirs.push(name.to_owned());
+        } else if let Err(error) = visit(&stat, None) {
+            break Err(error);
+        }
+    };
+    // SAFETY: closes the stream and its duplicate descriptor exactly once.
+    unsafe { libc::closedir(stream) };
+    result.map(|()| dirs)
+}
+
+/// Open directory `name` in `parent` for [`walk_tree`], not following a link,
+/// with its `stat`. One this user owns is given back the owner's bits when
+/// an artifact's mode took the read or the search bit away: a single mode-000
+/// directory otherwise fails every size check, and with it every trim of the
+/// whole store. A VMM running as this user could not serve such a directory
+/// anyway.
+fn open_own_dir(parent: RawFd, name: &CStr) -> io::Result<(OwnedFd, libc::stat)> {
+    let open = || -> io::Result<(OwnedFd, libc::stat)> {
+        let dir = open_dir_at(parent, name)?;
+        // Through the directory rather than of its descriptor: what the walk
+        // does next, reaching the entries and `..`, takes the search bit too.
+        let stat = stat_at(dir.as_raw_fd(), c".")?;
+        Ok((dir, stat))
+    };
+    match open() {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let stat = stat_at(parent, name)?;
+            if !is_dir(&stat) || stat.st_uid != unsafe { libc::geteuid() } {
+                return Err(error);
+            }
+            let mode = (stat.st_mode & 0o7777) | 0o700;
+            // SAFETY: a NUL-terminated name; `parent` is a live directory
+            // descriptor or `AT_FDCWD`.
+            if unsafe { libc::fchmodat(parent, name.as_ptr(), mode, 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            open()
         }
         other => other,
     }
+}
+
+fn open_dir_at(parent: RawFd, name: &CStr) -> io::Result<OwnedFd> {
+    // SAFETY: a NUL-terminated name; `parent` is a live directory descriptor
+    // or `AT_FDCWD`.
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and is owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `lstat` of `name` in `parent`.
+fn stat_at(parent: RawFd, name: &CStr) -> io::Result<libc::stat> {
+    // SAFETY: plain data the call fills in.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated name, a buffer of the right type, and `parent`
+    // is a live directory descriptor or `AT_FDCWD`.
+    if unsafe { libc::fstatat(parent, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat)
+}
+
+fn is_dir(stat: &libc::stat) -> bool {
+    stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+#[allow(clippy::unnecessary_cast)] // the field types differ between platforms
+fn inode_id(stat: &libc::stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+fn allocated_bytes(stat: &libc::stat) -> u64 {
+    // st_blocks is in 512-byte units regardless of the fs block size.
+    (stat.st_blocks as u64).saturating_mul(512)
 }
 
 fn path_modified(path: &Path) -> io::Result<SystemTime> {
@@ -912,36 +1179,30 @@ fn validate_real_cache_root(path: &Path) -> io::Result<()> {
 }
 
 fn make_tree_owner_writable(path: &Path) -> io::Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if metadata.file_type().is_symlink() {
-        // `remove_dir_all` unlinks an in-tree symlink rather than traversing it.
-        // Do not chmod or recurse through artifact-owned links.
-        return Ok(());
-    }
-    if metadata.file_type().is_dir() {
-        let mode = metadata.permissions().mode();
-        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
-        for entry in fs::read_dir(path)? {
-            make_tree_owner_writable(&entry?.path())?;
+    // Directories only, and none behind an artifact-owned link: removal
+    // unlinks an in-tree symlink rather than traversing it.
+    walk_tree(path, &mut |stat, dir| {
+        let Some(dir) = dir else {
+            return Ok(());
+        };
+        // SAFETY: a live directory descriptor.
+        if unsafe { libc::fchmod(dir.as_raw_fd(), (stat.st_mode & 0o7777) | 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn remove_candidate(candidate: &CacheCandidate) -> io::Result<()> {
     for path in &candidate.cow_dirs {
         make_tree_owner_writable(path)?;
-        fs::remove_dir_all(path)?;
+        crate::util::remove_dir_all_flat(path)?;
     }
     for path in &candidate.shared_dirs {
         smolvm_pack::extract::force_detach_layers_volume(path);
         make_tree_owner_writable(path)?;
         smolvm_pack::extract::invalidate_extraction(path)?;
-        fs::remove_dir_all(path)?;
+        crate::util::remove_dir_all_flat(path)?;
     }
     for path in &candidate.metadata_files {
         match fs::remove_file(path) {
@@ -1294,44 +1555,28 @@ fn trim_unleased_shared_packs_with(
 /// Allocated bytes under `path` held only by this tree: a file also linked
 /// elsewhere frees nothing when the tree is removed, but one whose every
 /// name is inside the tree does, and counts once.
+#[allow(clippy::unnecessary_cast)] // the field types differ between platforms
 fn unshared_usage(path: &Path) -> io::Result<u64> {
     // (device, inode) -> (names found in the tree, links, allocated bytes)
     let mut linked: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
-    let mut bytes = unshared_usage_in(path, &mut linked)?;
+    let mut bytes = 0u64;
+    walk_tree(path, &mut |stat, dir| {
+        let own = allocated_bytes(stat);
+        let links = stat.st_nlink as u64;
+        if dir.is_none() && links > 1 {
+            let entry = linked.entry(inode_id(stat)).or_insert((0, links, own));
+            entry.0 += 1;
+        } else {
+            bytes = bytes.saturating_add(own);
+        }
+        Ok(())
+    })?;
     for (seen, links, allocated) in linked.into_values() {
         if seen >= links {
             bytes = bytes.saturating_add(allocated);
         }
     }
     Ok(bytes)
-}
-
-fn unshared_usage_in(
-    path: &Path,
-    linked: &mut HashMap<(u64, u64), (u64, u64, u64)>,
-) -> io::Result<u64> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let own = metadata.blocks().saturating_mul(512);
-    if metadata.file_type().is_dir() {
-        let mut bytes = own;
-        for entry in read_own_dir(path, &metadata)? {
-            bytes = bytes.saturating_add(unshared_usage_in(&entry?.path(), linked)?);
-        }
-        return Ok(bytes);
-    }
-    if metadata.nlink() > 1 {
-        let entry =
-            linked
-                .entry((metadata.dev(), metadata.ino()))
-                .or_insert((0, metadata.nlink(), own));
-        entry.0 += 1;
-        return Ok(0);
-    }
-    Ok(own)
 }
 
 /// How long a prune waits for the cache. A machine's create or restore holds
@@ -1773,6 +2018,7 @@ mod tests {
                 &root.join("_shared"),
                 &source.join("pack"),
                 &child.join("pack"),
+                LeaseUse::Mount,
             )
             .unwrap();
             assert_eq!(linked.unwrap().shared_dir, leased.canonicalize().unwrap());
@@ -2053,11 +2299,113 @@ mod tests {
         // check and with it every trim of the store.
         let unreadable = shared_a.join("layers");
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        // Nor may one that can be listed but not searched: what is in it
+        // cannot be sized.
+        let unsearchable = shared_b.join("layers");
+        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o400)).unwrap();
 
         let report = prune_artifact_caches_in(&root, 0, false).unwrap();
         assert_eq!(report.entries.len(), 2);
         assert!(!shared_a.exists());
         assert!(!shared_b.exists());
+    }
+
+    #[test]
+    fn a_file_past_path_max_does_not_stop_the_trim_or_the_prune() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
+        // A directory almost `PATH_MAX` deep, a link to it beside it, and a
+        // file written through the link: the short path an unpack creates it
+        // by works, its path from the root does not.
+        fn install_file_past_path_max(dir: &Path) {
+            let mut deep = dir.to_path_buf();
+            while deep.as_os_str().len() < 3850 {
+                deep.push("d".repeat(200));
+            }
+            fs::create_dir_all(&deep).unwrap();
+            std::os::unix::fs::symlink(&deep, dir.join("s")).unwrap();
+            let name = "f".repeat(255);
+            fs::write(dir.join("s").join(&name), vec![1u8; 1 << 16]).unwrap();
+            assert_eq!(
+                fs::symlink_metadata(deep.join(&name))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ENAMETOOLONG)
+            );
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        for pass in ["trim", "prune"] {
+            let (shared_a, cow_a) = install_artifact(&root, "deadbeef", DIGEST_A);
+            let (shared_b, _) = install_artifact(&root, "cafebabe", DIGEST_B);
+            install_file_past_path_max(&shared_a.join("layers"));
+            assert!(allocated_usage(&shared_a).unwrap() >= 1 << 16, "{pass}");
+            assert!(unshared_usage(&shared_a).unwrap() >= 1 << 16, "{pass}");
+
+            let report = if pass == "trim" {
+                trim_unleased_shared_packs_in(&root, 0, u64::MAX)
+                    .unwrap()
+                    .unwrap()
+            } else {
+                prune_artifact_caches_in(&root, 0, false).unwrap()
+            };
+            assert_eq!(report.entries.len(), 2, "{pass}");
+            assert!(!shared_a.exists() && !cow_a.exists(), "{pass}");
+            assert!(!shared_b.exists(), "{pass}");
+        }
+    }
+
+    #[test]
+    fn a_tree_deeper_than_any_stack_is_walked_on_a_small_one() {
+        const DEPTH: usize = 5_000;
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        // One level at a time through descriptors, a file in each directory
+        // and the directories left read-only: no path could name the lower ones.
+        let mut dir = fs::File::open(&tree).unwrap();
+        for _ in 0..DEPTH {
+            // SAFETY: NUL-terminated names and a live directory descriptor; the
+            // new descriptor is owned by the `File` it is put in.
+            let next = unsafe {
+                let file = libc::openat(dir.as_raw_fd(), c"f".as_ptr(), libc::O_CREAT, 0o600);
+                assert!(file >= 0);
+                libc::close(file);
+                assert_eq!(libc::mkdirat(dir.as_raw_fd(), c"d".as_ptr(), 0o700), 0);
+                let next = libc::openat(dir.as_raw_fd(), c"d".as_ptr(), libc::O_DIRECTORY);
+                assert!(next >= 0);
+                fs::File::from_raw_fd(next)
+            };
+            dir.set_permissions(fs::Permissions::from_mode(0o500))
+                .unwrap();
+            dir = next;
+        }
+        drop(dir);
+
+        let walked = tree.clone();
+        let (dirs, files) = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let (mut dirs, mut files) = (0, 0);
+                walk_tree(&walked, &mut |_, dir| {
+                    *if dir.is_some() { &mut dirs } else { &mut files } += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(
+                    unshared_usage(&walked).unwrap(),
+                    allocated_usage(&walked).unwrap()
+                );
+                make_tree_owner_writable(&walked).unwrap();
+                (dirs, files)
+            })
+            .unwrap()
+            .join()
+            .expect("the walk must not overflow its stack");
+        assert_eq!((dirs, files), (DEPTH + 1, DEPTH));
+        crate::util::remove_dir_all_flat(&tree).unwrap();
+        assert!(!tree.exists());
     }
 
     #[test]
@@ -2090,6 +2438,7 @@ mod tests {
             &shared_root,
             &golden.join("pack"),
             &clone.join("pack"),
+            LeaseUse::Mount,
         )
         .unwrap()
         .unwrap();
@@ -2099,6 +2448,106 @@ mod tests {
                 .unwrap(),
             lease
         );
+    }
+
+    /// A pointer is published read-only to this user alone whatever the
+    /// umask, and a later lease replaces it all the same.
+    #[test]
+    fn a_pointer_is_published_as_a_kept_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        let shared_root = root.join("_shared");
+        let (first, _) = install_artifact(&root, "deadbeef", DIGEST_A);
+        let (second, _) = install_artifact(&root, "cafef00d", DIGEST_B);
+        let machine = machine_dir(&root, "01");
+        for shared in [&first, &second] {
+            publish_test_lease(&machine, shared);
+            let pointer = fs::metadata(machine.join(SHARED_PACK_POINTER)).unwrap();
+            assert_eq!(pointer.mode() & 0o7777, crate::nofollow::KEPT_FILE_MODE);
+            assert_eq!(
+                read_leased_shared_dir(&machine, &shared_root, true).unwrap(),
+                Some(shared.canonicalize().unwrap())
+            );
+        }
+    }
+
+    /// A pointer the machine's user owns, or one of root's other files in
+    /// the machine's directory that user moved to the name, may name any
+    /// machine's extraction: it is no lease to copy to a clone, and still
+    /// keeps what it names from being pruned.
+    #[test]
+    #[ignore = "requires root to hand the pointer to a machine's user"]
+    fn a_pointer_the_machines_user_put_there_is_no_lease_to_copy() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        let shared_root = root.join("_shared");
+        let (other, _) = install_artifact(&root, "deadbeef", DIGEST_A);
+        let golden = machine_dir(&root, "01");
+        let clone = machine_dir(&root, "02");
+        publish_test_lease(&golden, &other);
+        // as an earlier engine's uid drop left it, or as that user rewrote it
+        crate::process::chown_tree(&golden, 2_000_000, 2_000_000).unwrap();
+        let refused = || {
+            let error = copy_shared_pack_lease_in(
+                &root,
+                &shared_root,
+                &golden.join("pack"),
+                &clone.join("pack"),
+                LeaseUse::Mount,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(!clone.join(SHARED_PACK_POINTER).exists());
+            let (_, retained) = collect_machine_leases(&root, &shared_root).unwrap();
+            assert!(retained.contains(&other.canonicalize().unwrap()));
+        };
+        refused();
+
+        // the log root opened for the VMM's stderr under umask 077
+        let pointer = golden.join(SHARED_PACK_POINTER);
+        fs::remove_file(&pointer).unwrap();
+        fs::write(&pointer, format!("{}\n", other.display())).unwrap();
+        fs::set_permissions(&pointer, fs::Permissions::from_mode(0o600)).unwrap();
+        refused();
+    }
+
+    /// A machine an engine before 1.45.5 started has given its pointer to its
+    /// user. Its branches get their lease all the same: from the pack its
+    /// record names, though that blob is gone, or, with no pack recorded, one
+    /// that only retains the extraction. Another machine's pack is no proof.
+    #[test]
+    #[ignore = "requires root to hand the pointer to a machine's user"]
+    fn a_machine_an_earlier_engine_started_can_be_branched() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vms");
+        let shared_root = root.join("_shared");
+        let (own, _) = install_artifact(&root, "deadbeef", DIGEST_A);
+        let golden = machine_dir(&root, "01");
+        let layers = golden.join("pack");
+        publish_test_lease(&golden, &own);
+        crate::process::chown_tree(&golden, 2_000_000, 2_000_000).unwrap();
+        let blob = |digest: &str| temp.path().join(format!("sha256_{digest}"));
+        let branch = |suffix: &str, lease_use| {
+            let clone = machine_dir(&root, suffix).join("pack");
+            copy_shared_pack_lease_in(&root, &shared_root, &layers, &clone, lease_use)
+        };
+        let republish = |sidecar: &Path| {
+            republish_proved_lease_in(&root, &shared_root, &layers, sidecar).unwrap()
+        };
+
+        branch("02", LeaseUse::Mount).unwrap_err();
+        let retained = branch("03", LeaseUse::Retain).unwrap().unwrap();
+        assert_eq!(retained.shared_dir, own.canonicalize().unwrap());
+
+        assert!(!republish(&blob(DIGEST_B)));
+        assert!(!republish(&temp.path().join("app.smolmachine")));
+        branch("02", LeaseUse::Mount).unwrap_err();
+
+        assert!(republish(&blob(DIGEST_A)));
+        let mounted = branch("02", LeaseUse::Mount).unwrap().unwrap();
+        assert_eq!(mounted, retained);
     }
 
     #[test]

@@ -155,3 +155,6 @@ Files land under `/workspace`. A lease returns the worker's `machine` name for
 the exec and file APIs. Reusing an `idempotencyKey` with a different body is
 refused. Without `waitSecs` a lease fails with 503 when no worker is ready.
 `PUT …/size` changes the target and `DELETE …?force=true` cancels active leases.
+A worker is deleted once its lease completes, expires or fails, without its
+guest's shutdown handshake: copy out what the job produced before completing
+the lease.

@@ -373,12 +373,42 @@ pub enum CheckpointLayout {
 
 /// One generation summarized in a checkpoint file's history.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "CheckpointGenerationFields")]
 pub struct CheckpointGeneration {
     /// Identity and parent of the generation.
     #[serde(flatten)]
     pub lineage: CheckpointLineage,
     /// Bytes of actual data the generation describes.
     pub data_bytes: u64,
+}
+
+/// How a [`CheckpointGeneration`] is read: as one plain struct. For a struct
+/// with a flattened field serde buffers every field it does not know as a
+/// value tree before dropping it, at dozens of bytes of memory per byte of
+/// JSON, and the manifest may be one someone else wrote. A plain struct skips
+/// such a field without keeping it.
+#[derive(Deserialize)]
+struct CheckpointGenerationFields {
+    id: String,
+    #[serde(default)]
+    parent: Option<String>,
+    machine: String,
+    created_at: String,
+    data_bytes: u64,
+}
+
+impl From<CheckpointGenerationFields> for CheckpointGeneration {
+    fn from(fields: CheckpointGenerationFields) -> Self {
+        Self {
+            lineage: CheckpointLineage {
+                id: fields.id,
+                parent: fields.parent,
+                machine: fields.machine,
+                created_at: fields.created_at,
+            },
+            data_bytes: fields.data_bytes,
+        }
+    }
 }
 
 /// One integrity-protected file belonging to a portable live checkpoint.
@@ -546,7 +576,11 @@ pub struct CheckpointNetwork {
 /// hypervisor remains the final authority for applying the captured
 /// architectural CPU state.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    try_from = "CheckpointCpuContractFields"
+)]
 pub enum CheckpointCpuContract {
     /// libkrun's portable Intel/KVM CPU profile (`KRUN_CPU_TEMPLATE_PORTABLE`).
     /// The source VM ran under it from its first instruction, so no feature
@@ -610,6 +644,49 @@ pub struct CheckpointVolume {
     /// host of the same store) goes on with that same volume.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moves: bool,
+    /// Store identity and attachment generation held at pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<(u64, u64)>,
+}
+
+/// How a [`CheckpointCpuContract`] is read: as one plain struct, because an
+/// internally tagged enum buffers every field beside its tag the way a
+/// flattened struct does (see [`CheckpointGenerationFields`]). A new variant
+/// needs its kind and its fields here. Each field is read with its own type
+/// whatever the kind, so none is kept as an untyped value, and one of the
+/// wrong type is refused even beside a kind that does not use it.
+#[derive(Deserialize)]
+struct CheckpointCpuContractFields {
+    kind: CheckpointCpuContractKind,
+    #[serde(default)]
+    fingerprint: Option<String>,
+    #[serde(default)]
+    features: Option<Vec<String>>,
+}
+
+/// The `kind` tag of each [`CheckpointCpuContract`] variant.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum CheckpointCpuContractKind {
+    LinuxKvmIntelPortableV1,
+    ExactV1,
+    Aarch64FeaturesV1,
+}
+
+impl TryFrom<CheckpointCpuContractFields> for CheckpointCpuContract {
+    type Error = &'static str;
+
+    fn try_from(fields: CheckpointCpuContractFields) -> std::result::Result<Self, Self::Error> {
+        Ok(match fields.kind {
+            CheckpointCpuContractKind::LinuxKvmIntelPortableV1 => Self::LinuxKvmIntelPortableV1,
+            CheckpointCpuContractKind::ExactV1 => Self::ExactV1 {
+                fingerprint: fields.fingerprint.ok_or("missing field `fingerprint`")?,
+            },
+            CheckpointCpuContractKind::Aarch64FeaturesV1 => Self::Aarch64FeaturesV1 {
+                features: fields.features.ok_or("missing field `features`")?,
+            },
+        })
+    }
 }
 
 /// Compatibility and payload metadata for a portable live checkpoint.
@@ -1137,6 +1214,96 @@ mod tests {
         let contract: CheckpointCpuContract = serde_json::from_str(json).unwrap();
         assert_eq!(contract, CheckpointCpuContract::LinuxKvmIntelPortableV1);
         assert_eq!(serde_json::to_string(&contract).unwrap(), json);
+    }
+
+    #[test]
+    fn a_generation_reads_back_as_written_and_ignores_unknown_fields() {
+        let json = r#"{"id":"a","parent":"b","machine":"m","created_at":"t","data_bytes":7}"#;
+        let generation: CheckpointGeneration = serde_json::from_str(json).unwrap();
+        assert_eq!(generation.lineage.parent.as_deref(), Some("b"));
+        assert_eq!(serde_json::to_string(&generation).unwrap(), json);
+        let extended = json.replace('}', r#","later":[1,2]}"#);
+        assert_eq!(
+            serde_json::from_str::<CheckpointGeneration>(&extended).unwrap(),
+            generation
+        );
+        let rootless = r#"{"id":"a","machine":"m","created_at":"t","data_bytes":7}"#;
+        let root: CheckpointGeneration = serde_json::from_str(rootless).unwrap();
+        assert_eq!(root.lineage.parent, None);
+        assert_eq!(serde_json::to_string(&root).unwrap(), rootless);
+        assert!(
+            serde_json::from_str::<CheckpointGeneration>(r#"{"id":"a","machine":"m"}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn every_cpu_contract_reads_back_as_written_and_ignores_unknown_fields() {
+        let contracts = [
+            CheckpointCpuContract::LinuxKvmIntelPortableV1,
+            CheckpointCpuContract::ExactV1 {
+                fingerprint: "f".to_string(),
+            },
+            CheckpointCpuContract::Aarch64FeaturesV1 {
+                features: vec!["FEAT_AES".to_string()],
+            },
+        ];
+        for contract in contracts {
+            let json = serde_json::to_string(&contract).unwrap();
+            assert_eq!(
+                serde_json::from_str::<CheckpointCpuContract>(&json).unwrap(),
+                contract
+            );
+            // An unknown field is skipped wherever the tag sits.
+            let after = json.replace('}', r#","later":[1,2]}"#);
+            assert_eq!(
+                serde_json::from_str::<CheckpointCpuContract>(&after).unwrap(),
+                contract
+            );
+            let before = json.replacen('{', r#"{"later":[1,2],"#, 1);
+            assert_eq!(
+                serde_json::from_str::<CheckpointCpuContract>(&before).unwrap(),
+                contract
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&CheckpointCpuContract::ExactV1 {
+                fingerprint: "f".to_string()
+            })
+            .unwrap(),
+            r#"{"kind":"exact-v1","fingerprint":"f"}"#
+        );
+        for refused in [
+            r#"{}"#,
+            r#"{"kind":"exact-v2","fingerprint":"f"}"#,
+            r#"{"kind":"exact-v1"}"#,
+            r#"{"kind":"aarch64-features-v1"}"#,
+            r#"{"fingerprint":"f"}"#,
+            // A variant's field keeps its type beside another kind.
+            r#"{"kind":"linux-kvm-intel-portable-v1","fingerprint":[1,2]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CheckpointCpuContract>(refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_fields_of_a_generation_and_a_cpu_contract_are_skipped_unread() {
+        // serde_json checks a number's range only where it reads the number,
+        // so `1e999` passes exactly where the field is skipped rather than
+        // buffered as a value first: buffering is what let a 16 MiB manifest
+        // cost over a GiB to parse.
+        let generation =
+            r#"{"later":[[1e999]],"id":"a","machine":"m","created_at":"t","data_bytes":7}"#;
+        serde_json::from_str::<CheckpointGeneration>(generation).unwrap();
+        for contract in [
+            r#"{"later":[[1e999]],"kind":"linux-kvm-intel-portable-v1"}"#,
+            r#"{"kind":"exact-v1","later":[[1e999]],"fingerprint":"f"}"#,
+            r#"{"kind":"aarch64-features-v1","features":[],"later":[[1e999]]}"#,
+        ] {
+            serde_json::from_str::<CheckpointCpuContract>(contract).unwrap();
+        }
     }
 
     #[test]

@@ -442,6 +442,11 @@ pub struct PackRunCmd {
     #[clap(skip)]
     pub egress: Option<ResolvedEgressPolicy>,
 
+    /// Whether the guest gets the GPU, whatever the manifest says. `None`
+    /// keeps the manifest's setting. Not a CLI flag.
+    #[clap(skip)]
+    pub gpu_override: Option<bool>,
+
     /// Secret refs the LOCAL caller supplied on the CLI (`--secret-env` /
     /// `--secret-file`), keyed by guest env var. `machine run` sets these when it
     /// serves a run through this command; a direct `pack run` carries none. They
@@ -465,6 +470,10 @@ pub struct ResolvedEgressPolicy {
     /// manifest fallback — a user-supplied `.smolmachine`'s manifest is the
     /// packaged intent.
     pub network_override: Option<bool>,
+    /// The pack is what a registry answered an image reference with: its own
+    /// restrictions hold on the network the caller asked for, and it grants
+    /// nothing (see `ValidatedManifestEgress::for_image_reference`).
+    pub image_reference: bool,
     /// Outbound CIDR allow-list. The `--allow-host` names are not in it: the
     /// boot resolves `dns_filter_hosts` itself (`resolve_pack_allow_list_hosts`).
     pub allowed_cidrs: Option<Vec<String>>,
@@ -472,6 +481,8 @@ pub struct ResolvedEgressPolicy {
     pub dns_filter_hosts: Option<Vec<String>>,
     /// `--block-private` and its `--allow-private` exceptions.
     pub block_private: Option<Vec<String>>,
+    /// `--enforce-sni`, over the names in `dns_filter_hosts`.
+    pub enforce_sni: bool,
     /// Ordered egress rules, deny CIDRs first.
     pub egress_rules: Vec<smolvm_protocol::EgressRule>,
 }
@@ -503,10 +514,16 @@ pub(crate) fn effective_pack_allow_list(
     let Some(policy) = egress else {
         return Ok(manifest_egress);
     };
-    if let Some(network) = policy.network_override {
+    let manifest_egress = if policy.image_reference {
+        manifest_egress.for_image_reference(policy.network_override == Some(true))
+    } else {
+        manifest_egress
+    };
+    if let Some(network) = policy.network_override.filter(|_| !policy.image_reference) {
         if !network {
             return Ok(smolvm::pack_export::ValidatedManifestEgress {
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: None,
                 dns_filter_hosts: None,
                 egress_rules: Vec::new(),
@@ -514,6 +531,7 @@ pub(crate) fn effective_pack_allow_list(
         }
         return Ok(smolvm::pack_export::ValidatedManifestEgress {
             block_private: policy.block_private.clone(),
+            enforce_sni: policy.enforce_sni,
             allowed_cidrs: policy.allowed_cidrs.clone(),
             dns_filter_hosts: policy.dns_filter_hosts.clone(),
             egress_rules: policy.egress_rules.clone(),
@@ -523,6 +541,7 @@ pub(crate) fn effective_pack_allow_list(
         policy.allowed_cidrs.clone(),
         policy.dns_filter_hosts.clone(),
         policy.block_private.clone(),
+        policy.enforce_sni,
         policy.egress_rules.clone(),
     ))
 }
@@ -613,6 +632,8 @@ impl PackRunCmd {
             return Ok(());
         }
 
+        check_pack_launch(smolvm::process::vm_uid_drop_active())?;
+
         // 4b. Legacy-format heads-up. Packs built before the format was reset lack
         //     a recorded `smolvm_version` (it deserializes empty via the compat
         //     default). They read fine — `--info` and extraction work — but their
@@ -663,6 +684,7 @@ impl PackRunCmd {
         let ssh_agent_socket = resolve_ssh_agent_socket(self.ssh_agent)?;
         let smolvm::pack_export::ValidatedManifestEgress {
             block_private: effective_block_private,
+            enforce_sni: effective_enforce_sni,
             allowed_cidrs: mut effective_allowed_cidrs,
             dns_filter_hosts: effective_dns_filter_hosts,
             egress_rules: effective_egress_rules,
@@ -676,6 +698,19 @@ impl PackRunCmd {
                 || effective_dns_filter_hosts.is_some()
                 || !effective_egress_rules.is_empty(),
         );
+        let gpu_enabled = self.gpu_override.unwrap_or(manifest.gpu);
+        if self.egress.as_ref().is_some_and(|e| e.image_reference) {
+            if manifest.network && !network_enabled {
+                eprintln!(
+                    "note: this image is a pack that asks for networking; pass --net to give it a network"
+                );
+            }
+            if manifest.gpu && !gpu_enabled {
+                eprintln!(
+                    "note: this image is a pack that asks for a GPU; pass --gpu to give it one"
+                );
+            }
+        }
         if network_enabled {
             resolve_pack_allow_list_hosts(
                 &mut effective_allowed_cidrs,
@@ -705,7 +740,7 @@ impl PackRunCmd {
         };
         let fresh = self.force_extract || !reusable;
         if fresh {
-            refuse_reextract_under_daemon(footer.checksum)?;
+            refuse_reextract_under_daemon(PackCache::Sidecar(footer.checksum))?;
         }
         let observed_sha256 = extract::extract_sidecar_for_agent_hashed(
             &sidecar_path,
@@ -811,7 +846,7 @@ impl PackRunCmd {
             network_name: None,
             guest_subnet: None,
             switch: None,
-            gpu: manifest.gpu,
+            gpu: gpu_enabled,
             nested_virt: false,
             cuda: cuda_enabled,
             storage_gib,
@@ -822,7 +857,9 @@ impl PackRunCmd {
             cache_disk: None,
             disk_volumes: disk_volumes.clone(),
             volume_mounts: Vec::new(),
+            uncounted_hosts: Vec::new(),
             block_private: effective_block_private,
+            enforce_sni: effective_enforce_sni,
             gpu_vram_mib: None,
             rosetta: false,
             no_workspace: false,
@@ -1379,7 +1416,7 @@ fn build_env(
     let mut env: Vec<(String, String)> = manifest
         .env
         .iter()
-        .filter_map(|e| parse_env_spec(e))
+        .filter_map(|e| smolvm::util::artifact_env_entry(e))
         .collect();
 
     // A .smolmachine is a portable artifact that may have been authored on
@@ -1830,6 +1867,15 @@ pub fn run_as_packed_binary(mode: PackedMode) -> ! {
     }
 }
 
+// The standalone launcher has no managed machine identity or uid lease.
+fn check_pack_launch(isolation_required: bool) -> smolvm::Result<()> {
+    if isolation_required {
+        return Err(Error::config("launch packed VM",
+            "Run the pack as an unprivileged user or use smolvm machine create --name NAME --from FILE followed by smolvm machine start --name NAME for per-VM isolation."));
+    }
+    Ok(())
+}
+
 fn pack_run_inner(mode: PackedMode, cli: PackedCli) -> smolvm::Result<()> {
     let debug = cli.debug;
     let force_extract = cli.force_extract;
@@ -1837,16 +1883,19 @@ fn pack_run_inner(mode: PackedMode, cli: PackedCli) -> smolvm::Result<()> {
         .command
         .unwrap_or(PackedCmd::Run(PackedRunArgs::default()));
 
+    if matches!(command, PackedCmd::Run(_) | PackedCmd::Start(_)) {
+        check_pack_launch(smolvm::process::vm_uid_drop_active())?;
+    }
     match command {
         PackedCmd::Run(args) => run_ephemeral(mode, args, debug, force_extract),
         PackedCmd::Start(args) => daemon_start(&mode, args, debug, force_extract),
         PackedCmd::Exec(args) => {
-            let checksum = mode_checksum(&mode);
+            let checksum = PackCache::for_mode(&mode);
             let manifest = read_manifest_for_mode(&mode)?;
             daemon_exec(checksum, args, debug, &manifest)
         }
         PackedCmd::Shell => {
-            let checksum = mode_checksum(&mode);
+            let checksum = PackCache::for_mode(&mode);
             let manifest = read_manifest_for_mode(&mode)?;
             daemon_exec(
                 checksum,
@@ -1861,17 +1910,16 @@ fn pack_run_inner(mode: PackedMode, cli: PackedCli) -> smolvm::Result<()> {
             )
         }
         PackedCmd::Stop => {
-            let checksum = mode_checksum(&mode);
+            let checksum = PackCache::for_mode(&mode);
             daemon_stop(checksum, debug)
         }
         PackedCmd::Status => {
-            let checksum = mode_checksum(&mode);
+            let checksum = PackCache::for_mode(&mode);
             daemon_status(checksum)
         }
         PackedCmd::Info => {
-            let checksum = mode_checksum(&mode);
             let manifest = read_manifest_for_mode(&mode)?;
-            print_manifest_info(&manifest, checksum);
+            print_manifest_info(&manifest, mode_checksum(&mode));
             Ok(())
         }
     }
@@ -1914,6 +1962,7 @@ fn run_ephemeral(
                 overlay: args.overlay,
                 block_io: args.block_io,
                 egress: None,
+                gpu_override: None,
                 force_extract,
                 info: false,
                 debug,
@@ -1958,7 +2007,8 @@ fn run_section_mode(
     debug: bool,
     force_extract: bool,
 ) -> smolvm::Result<()> {
-    let cache_dir = extract::get_cache_dir(checksum)
+    let cache_dir = PackCache::Executable(checksum)
+        .dir()
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
     let in_use = extract::mark_in_use(&cache_dir)
         .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
@@ -1974,8 +2024,9 @@ fn run_section_mode(
     .map_err(|e| Error::agent("identify packed assets", e.to_string()))?;
     let needs_extract = force_extract || !reusable;
     if needs_extract {
-        refuse_reextract_under_daemon(checksum)?;
-        extract::clear_for_extraction(&cache_dir);
+        refuse_reextract_under_daemon(PackCache::Executable(checksum))?;
+        extract::clear_for_extraction(&cache_dir)
+            .map_err(|e| Error::agent("clear pack cache", e.to_string()))?;
         unsafe {
             extract::extract_from_section(&cache_dir, assets_ptr, assets_size, debug)
                 .map_err(|e| Error::agent("extract section assets", e.to_string()))?;
@@ -1999,7 +2050,8 @@ fn run_embedded_mode(
     let manifest = smolvm_pack::read_manifest(&exe_path)
         .map_err(|e| Error::agent("read manifest", e.to_string()))?;
 
-    let cache_dir = extract::get_cache_dir(footer.checksum)
+    let cache_dir = PackCache::Executable(footer.checksum)
+        .dir()
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
     let in_use = extract::mark_in_use(&cache_dir)
         .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
@@ -2009,8 +2061,9 @@ fn run_embedded_mode(
             .map_err(|e| Error::agent("identify packed binary", e.to_string()))?;
     let needs_extract = force_extract || !reusable;
     if needs_extract {
-        refuse_reextract_under_daemon(footer.checksum)?;
-        extract::clear_for_extraction(&cache_dir);
+        refuse_reextract_under_daemon(PackCache::Executable(footer.checksum))?;
+        extract::clear_for_extraction(&cache_dir)
+            .map_err(|e| Error::agent("clear pack cache", e.to_string()))?;
         extract::extract_from_binary(&exe_path, &cache_dir, &footer, debug)
             .map_err(|e| Error::agent("extract embedded assets", e.to_string()))?;
         extract::record_extracted_from(&cache_dir, &digest, &exe_path)
@@ -2081,6 +2134,7 @@ fn run_from_cache(
     let port_mappings = ports.clone();
     let smolvm::pack_export::ValidatedManifestEgress {
         block_private: effective_block_private,
+        enforce_sni: effective_enforce_sni,
         allowed_cidrs: mut effective_allowed_cidrs,
         dns_filter_hosts: effective_dns_filter_hosts,
         egress_rules: effective_egress_rules,
@@ -2119,7 +2173,9 @@ fn run_from_cache(
         cache_disk: None,
         disk_volumes: disk_volumes.clone(),
         volume_mounts: Vec::new(),
+        uncounted_hosts: Vec::new(),
         block_private: effective_block_private,
+        enforce_sni: effective_enforce_sni,
         gpu_vram_mib: None,
         rosetta: false,
         no_workspace: false,
@@ -2354,11 +2410,36 @@ fn mode_checksum(mode: &PackedMode) -> u32 {
     }
 }
 
-/// Get the daemon state directory for a given checksum.
-///
-/// Returns `~/.cache/smolvm-pack/{checksum:08x}/daemon/`.
-fn daemon_dir(checksum: u32) -> smolvm::Result<PathBuf> {
-    let cache_dir = extract::get_cache_dir(checksum)
+// Assets from an executable may supply native libraries. Never reuse a
+// downloaded sidecar's directory, even when both have the same footer CRC.
+#[derive(Clone, Copy)]
+enum PackCache {
+    Sidecar(u32),
+    Executable(u32),
+}
+
+impl PackCache {
+    fn for_mode(mode: &PackedMode) -> Self {
+        match mode {
+            PackedMode::Sidecar { .. } => Self::Sidecar(mode_checksum(mode)),
+            _ => Self::Executable(mode_checksum(mode)),
+        }
+    }
+
+    fn dir(self) -> std::io::Result<PathBuf> {
+        match self {
+            Self::Sidecar(key) => extract::get_cache_dir(key),
+            Self::Executable(key) => {
+                let path = extract::get_cache_dir(key)?;
+                Ok(path.with_file_name(format!("exe-{key:08x}")))
+            }
+        }
+    }
+}
+
+fn daemon_dir(checksum: PackCache) -> smolvm::Result<PathBuf> {
+    let cache_dir = checksum
+        .dir()
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
     Ok(cache_dir.join("daemon"))
 }
@@ -2367,7 +2448,7 @@ fn daemon_dir(checksum: u32) -> smolvm::Result<PathBuf> {
 ///
 /// The PID file format is: `{pid}\n{start_time}`.
 /// Returns `None` if the file doesn't exist or is malformed.
-fn read_daemon_pid(checksum: u32) -> Option<(smolvm::process::Pid, Option<u64>)> {
+fn read_daemon_pid(checksum: PackCache) -> Option<(smolvm::process::Pid, Option<u64>)> {
     let dir = daemon_dir(checksum).ok()?;
     let pid_path = dir.join("agent.pid");
     let contents = std::fs::read_to_string(&pid_path).ok()?;
@@ -2379,7 +2460,7 @@ fn read_daemon_pid(checksum: u32) -> Option<(smolvm::process::Pid, Option<u64>)>
 
 /// Write PID and start time to the daemon PID file.
 fn write_daemon_pid(
-    checksum: u32,
+    checksum: PackCache,
     pid: smolvm::process::Pid,
     start_time: Option<u64>,
 ) -> smolvm::Result<()> {
@@ -2408,7 +2489,7 @@ fn read_manifest_for_mode(mode: &PackedMode) -> smolvm::Result<smolvm_pack::Pack
 
 /// A re-extraction empties the cache dir, which a running daemon of the same
 /// checksum is using: refuse it then rather than pull its files away.
-fn refuse_reextract_under_daemon(checksum: u32) -> smolvm::Result<()> {
+fn refuse_reextract_under_daemon(checksum: PackCache) -> smolvm::Result<()> {
     if is_daemon_running(checksum) {
         return Err(Error::agent(
             "extract assets",
@@ -2421,8 +2502,9 @@ fn refuse_reextract_under_daemon(checksum: u32) -> smolvm::Result<()> {
 
 /// Ensure assets are extracted to the cache directory for the given mode.
 fn ensure_extracted(mode: &PackedMode, force: bool, debug: bool) -> smolvm::Result<PathBuf> {
-    let checksum = mode_checksum(mode);
-    let cache_dir = extract::get_cache_dir(checksum)
+    let checksum = PackCache::for_mode(mode);
+    let cache_dir = checksum
+        .dir()
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
 
     // The cache is named by the CRC-32 anyone can forge: only an extraction of
@@ -2460,7 +2542,9 @@ fn ensure_extracted(mode: &PackedMode, force: bool, debug: bool) -> smolvm::Resu
     };
     let needs_extract = force || !reusable;
     if needs_extract {
-        extract::clear_for_extraction(&cache_dir);
+        refuse_reextract_under_daemon(checksum)?;
+        extract::clear_for_extraction(&cache_dir)
+            .map_err(|e| Error::agent("clear pack cache", e.to_string()))?;
         match mode {
             #[cfg(target_os = "macos")]
             PackedMode::Section {
@@ -2500,7 +2584,7 @@ fn ensure_extracted(mode: &PackedMode, force: bool, debug: bool) -> smolvm::Resu
 }
 
 /// Check if the daemon is currently running and connectable.
-fn is_daemon_running(checksum: u32) -> bool {
+fn is_daemon_running(checksum: PackCache) -> bool {
     let Some((pid, start_time)) = read_daemon_pid(checksum) else {
         return false;
     };
@@ -2536,8 +2620,18 @@ fn daemon_start(
     debug: bool,
     force_extract: bool,
 ) -> smolvm::Result<()> {
-    let checksum = mode_checksum(mode);
+    let checksum = PackCache::for_mode(mode);
     let manifest = read_manifest_for_mode(mode)?;
+    if let PackCache::Executable(key) = checksum {
+        let prior = daemon_dir(PackCache::Sidecar(key))?.join("storage.ext4");
+        if prior
+            .try_exists()
+            .map_err(|e| Error::agent("check prior daemon storage", e.to_string()))?
+            && !daemon_dir(checksum)?.join("storage.ext4").exists()
+        {
+            return Err(Error::config("start packed daemon", format!("Existing daemon disk at {}. Stop the old daemon and back up its disk before starting with a separate executable cache.", prior.display())));
+        }
+    }
 
     // Before extracting: a re-extraction empties the cache dir, which a running
     // daemon is using.
@@ -2548,7 +2642,8 @@ fn daemon_start(
     }
 
     // Held from before extracting until the VM process's own lease replaces it.
-    let in_use = extract::get_cache_dir(checksum)
+    let in_use = checksum
+        .dir()
         .and_then(|cache_dir| extract::mark_in_use(&cache_dir))
         .map_err(|e| Error::agent("mark pack cache in use", e.to_string()))?;
 
@@ -2613,6 +2708,7 @@ fn daemon_start(
     let port_mappings = ports.clone();
     let smolvm::pack_export::ValidatedManifestEgress {
         block_private: effective_block_private,
+        enforce_sni: effective_enforce_sni,
         allowed_cidrs: mut effective_allowed_cidrs,
         dns_filter_hosts: effective_dns_filter_hosts,
         egress_rules: effective_egress_rules,
@@ -2651,7 +2747,9 @@ fn daemon_start(
         cache_disk: None,
         disk_volumes: disk_volumes.clone(),
         volume_mounts: Vec::new(),
+        uncounted_hosts: Vec::new(),
         block_private: effective_block_private,
+        enforce_sni: effective_enforce_sni,
         gpu_vram_mib: None,
         rosetta: false,
         no_workspace: false,
@@ -2861,7 +2959,7 @@ fn daemon_start(
 
 /// Execute a command in the running daemon VM.
 fn daemon_exec(
-    checksum: u32,
+    checksum: PackCache,
     args: PackedExecArgs,
     debug: bool,
     manifest: &smolvm_pack::PackManifest,
@@ -2911,7 +3009,7 @@ fn daemon_exec(
 }
 
 /// Stop the daemon VM.
-fn daemon_stop(checksum: u32, debug: bool) -> smolvm::Result<()> {
+fn daemon_stop(checksum: PackCache, debug: bool) -> smolvm::Result<()> {
     let Some((pid, start_time)) = read_daemon_pid(checksum) else {
         println!("Daemon not running");
         return Ok(());
@@ -2962,7 +3060,8 @@ fn daemon_stop(checksum: u32, debug: bool) -> smolvm::Result<()> {
 
     // Release the persistent daemon lease. Detaches the case-sensitive
     // volume if no other leases remain.
-    let cache_dir = extract::get_cache_dir(checksum)
+    let cache_dir = checksum
+        .dir()
         .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
     extract::release_daemon_lease(&cache_dir);
     extract::clear_daemon_in_use(&cache_dir);
@@ -2972,7 +3071,7 @@ fn daemon_stop(checksum: u32, debug: bool) -> smolvm::Result<()> {
 }
 
 /// Check daemon status.
-fn daemon_status(checksum: u32) -> smolvm::Result<()> {
+fn daemon_status(checksum: PackCache) -> smolvm::Result<()> {
     let Some((pid, start_time)) = read_daemon_pid(checksum) else {
         println!("Status: not running");
         return Ok(());
@@ -3012,6 +3111,26 @@ fn daemon_status(checksum: u32) -> smolvm::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn isolated_launch_requires_a_managed_machine() {
+        assert!(super::check_pack_launch(false).is_ok());
+        assert!(super::check_pack_launch(true)
+            .unwrap_err()
+            .to_string()
+            .contains("machine create"));
+    }
+
+    #[test]
+    fn downloaded_packs_and_executables_never_share_a_cache() {
+        let sidecar = super::PackCache::Sidecar(1);
+        let binary = super::PackCache::Executable(1);
+        assert_ne!(sidecar.dir().unwrap(), binary.dir().unwrap());
+        assert_ne!(
+            super::daemon_dir(sidecar).unwrap(),
+            super::daemon_dir(binary).unwrap()
+        );
+    }
+
     use super::*;
 
     /// A `.smolmachine` is data: libraries extracted from it are never what
@@ -3095,9 +3214,11 @@ mod tests {
         // must win.
         let closed = ResolvedEgressPolicy {
             network_override: Some(false),
+            image_reference: false,
             allowed_cidrs: None,
             dns_filter_hosts: None,
             block_private: None,
+            enforce_sni: false,
             egress_rules: Vec::new(),
         };
         assert!(!effective_network(Some(&closed), false, true));
@@ -3115,9 +3236,11 @@ mod tests {
         // allow-list rides along but the manifest still decides the default.
         let policy = ResolvedEgressPolicy {
             network_override: None,
+            image_reference: false,
             allowed_cidrs: Some(vec!["140.82.112.0/20".to_string()]),
             dns_filter_hosts: Some(vec!["github.com".to_string()]),
             block_private: None,
+            enforce_sni: false,
             egress_rules: Vec::new(),
         };
         assert!(effective_network(Some(&policy), false, true));
@@ -3145,6 +3268,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_named_as_an_image_decides_no_network() {
+        let mut manifest = smolvm_pack::PackManifest::new(
+            "alpine".into(),
+            "none".into(),
+            "linux/amd64".into(),
+            "linux/amd64".into(),
+        );
+        manifest.network = true;
+        manifest.block_private = Some(vec!["10.0.0.0/8".into()]);
+        manifest.dns_filter_hosts = Some(vec!["pypi.org".into()]);
+        let policy = |net| ResolvedEgressPolicy {
+            network_override: Some(net),
+            image_reference: true,
+            ..Default::default()
+        };
+        let offline = effective_pack_allow_list(Some(&policy(false)), &manifest).unwrap();
+        assert!(!effective_network(Some(&policy(false)), false, true));
+        assert_eq!(offline.block_private, None);
+        assert_eq!(offline.dns_filter_hosts, None);
+        let online = effective_pack_allow_list(Some(&policy(true)), &manifest).unwrap();
+        assert!(effective_network(Some(&policy(true)), false, false));
+        assert_eq!(online.block_private, Some(vec![]));
+        assert_eq!(online.dns_filter_hosts, manifest.dns_filter_hosts);
+    }
+
+    #[test]
     fn effective_pack_allow_list_preserves_manifest_unless_overridden() {
         let mut manifest = smolvm_pack::PackManifest::new(
             String::new(),
@@ -3166,6 +3315,7 @@ mod tests {
             effective_pack_allow_list(None, &manifest).unwrap(),
             smolvm::pack_export::ValidatedManifestEgress {
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: Some(vec!["1.1.1.1/32".to_string()]),
                 dns_filter_hosts: Some(vec!["pypi.org".to_string()]),
                 egress_rules: manifest.egress_rules.clone(),
@@ -3179,6 +3329,7 @@ mod tests {
             effective_pack_allow_list(Some(&empty), &manifest).unwrap(),
             smolvm::pack_export::ValidatedManifestEgress {
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: Some(vec!["1.1.1.1/32".to_string()]),
                 dns_filter_hosts: Some(vec!["pypi.org".to_string()]),
                 egress_rules: manifest.egress_rules.clone(),
@@ -3195,6 +3346,7 @@ mod tests {
             effective_pack_allow_list(Some(&override_hosts), &manifest).unwrap(),
             smolvm::pack_export::ValidatedManifestEgress {
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: None,
                 dns_filter_hosts: Some(vec!["*.example.com".to_string()]),
                 egress_rules: manifest.egress_rules.clone(),
@@ -3212,11 +3364,45 @@ mod tests {
             effective_pack_allow_list(Some(&disabled), &manifest).unwrap(),
             smolvm::pack_export::ValidatedManifestEgress {
                 block_private: None,
+                enforce_sni: false,
                 allowed_cidrs: None,
                 dns_filter_hosts: None,
                 egress_rules: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn a_callers_name_enforcement_follows_the_override_rules_at_run_time() {
+        let mut manifest = smolvm_pack::PackManifest::new(
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        manifest.dns_filter_hosts = Some(vec!["pypi.org".to_string()]);
+        let policy =
+            |network_override, hosts: Option<Vec<String>>, enforce_sni| ResolvedEgressPolicy {
+                network_override,
+                dns_filter_hosts: hosts,
+                enforce_sni,
+                ..Default::default()
+            };
+        let enforced = |manifest: &smolvm_pack::PackManifest,
+                        policy: Option<&ResolvedEgressPolicy>| {
+            effective_pack_allow_list(policy, manifest).map(|egress| egress.enforce_sni)
+        };
+
+        // A caller can turn it on for a pack that lacks it.
+        assert!(!enforced(&manifest, None).unwrap());
+        assert!(enforced(&manifest, Some(&policy(None, None, true))).unwrap());
+        // Turning networking off clears every part of the policy.
+        assert!(!enforced(&manifest, Some(&policy(Some(false), None, true))).unwrap());
+        // An absolute override carries the caller's own setting.
+        let absolute = |enforce_sni, hosts| policy(Some(true), hosts, enforce_sni);
+        assert!(!enforced(&manifest, Some(&absolute(false, None))).unwrap());
+        let named = Some(vec!["a.test".to_string()]);
+        assert!(enforced(&manifest, Some(&absolute(true, named))).unwrap());
     }
 
     #[test]

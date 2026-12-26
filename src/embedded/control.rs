@@ -119,7 +119,9 @@ impl MachineSpec {
             cache_disk,
             disk_volumes,
             volume_mounts: _,
+            uncounted_hosts: _,
             block_private,
+            enforce_sni,
             allowed_cidrs,
             egress_rules,
             dns,
@@ -154,6 +156,7 @@ impl MachineSpec {
             allowed_cidrs,
             allowed_hosts: (!allowed_hosts.is_empty()).then_some(allowed_hosts),
             block_private,
+            enforce_sni,
             egress_rules,
             // A value comes from `supply_credential_values`, else from the
             // embedding process's own variable of the binding's name.
@@ -310,8 +313,6 @@ pub fn set_egress_policy(
             actual: format!("{state:?}"),
         });
     }
-    let mut updated = record.clone();
-    updated.apply_egress_policy(policy)?;
     db.update_vm_for_record(&record, |r| {
         if !matches!(
             r.actual_state(),
@@ -322,25 +323,8 @@ pub fn set_egress_policy(
                 "machine started while settings were being reviewed",
             ));
         }
-        let had_outbound = r.outbound_without_credentials();
-        r.network = updated.network;
-        r.allowed_cidrs = updated.allowed_cidrs.clone();
-        r.dns_filter_hosts = updated.dns_filter_hosts.clone();
-        r.egress_rules = updated.egress_rules.clone();
-        // checked again as the record is now: a binding may have been added since it was reviewed
-        if had_outbound
-            && !r.outbound_without_credentials()
-            && r.credential_policy.as_ref().is_some_and(|p| !p.is_empty())
-        {
-            return Err(Error::config(
-                "egress policy",
-                format!(
-                    "machine '{name}' has credential bindings, which require outbound networking; \
-                     remove them before turning networking off"
-                ),
-            ));
-        }
-        Ok(())
+        // Evaluate the current bindings and network membership in the same transaction.
+        r.apply_egress_policy(policy)
     })?;
     Ok(())
 }
@@ -363,7 +347,7 @@ pub(crate) fn start_vm_with_interceptor(
     name: &str,
     interceptor: Option<smolvm_protocol::InterceptEndpoint>,
 ) -> Result<StartedVm> {
-    let startup_lock = crate::agent::fork::lock_fork_source(name)?;
+    let startup_lock = crate::agent::fork::lock_fork_source_to_start(name)?;
     let record = get_record(db, name)?;
     if record.paused_checkpoint.is_some() {
         return Err(Error::agent_conflict(
@@ -379,11 +363,19 @@ pub(crate) fn start_vm_with_interceptor(
         name,
         record,
         &crate::registry::PullAuth::FromConfig,
+        crate::image_seed::digest_ttl(),
     )?;
     crate::network::private_floor::log_record_hosts_blocked_by_private_floor(name, &record);
     // A fresh registry-image machine starts on a shared seed of its image, as
     // the CLI and API do, so an SDK create skips the in-guest pull.
-    crate::image_seed::seed_first_start(name, &record, false, None, None, None);
+    crate::image_seed::seed_first_start(
+        name,
+        &record,
+        false,
+        crate::image_seed::digest_ttl(),
+        None,
+        None,
+    );
     let mut started = launch_from_record(
         &record,
         LaunchFeatures {
@@ -549,7 +541,7 @@ fn launch_from_record(record: &VmRecord, features: LaunchFeatures) -> Result<Sta
 /// `machine start --forkable`, surfaced for the embedded SDK.
 /// Start or reconnect to a forkable VM and retain the actual launch status.
 pub(crate) fn start_forkable_vm(db: &SmolvmDb, name: &str) -> Result<StartedVm> {
-    let startup_lock = crate::agent::fork::lock_fork_source(name)?;
+    let startup_lock = crate::agent::fork::lock_fork_source_to_start(name)?;
     let record = get_record(db, name)?;
     if record.paused_checkpoint.is_some() {
         return Err(Error::agent_conflict(
@@ -566,8 +558,16 @@ pub(crate) fn start_forkable_vm(db: &SmolvmDb, name: &str) -> Result<StartedVm> 
         name,
         record,
         &crate::registry::PullAuth::FromConfig,
+        crate::image_seed::digest_ttl(),
     )?;
-    crate::image_seed::seed_first_start(name, &record, false, None, None, None);
+    crate::image_seed::seed_first_start(
+        name,
+        &record,
+        false,
+        crate::image_seed::digest_ttl(),
+        None,
+        None,
+    );
     let features = LaunchFeatures {
         forkable: true,
         ..LaunchFeatures::default()
@@ -588,7 +588,7 @@ pub fn start_vm_with_netns(
     name: &str,
     netns: std::path::PathBuf,
 ) -> Result<VmHandle> {
-    let startup_lock = crate::agent::fork::lock_fork_source(name)?;
+    let startup_lock = crate::agent::fork::lock_fork_source_to_start(name)?;
     let record = get_record(db, name)?;
     if record.paused_checkpoint.is_some() {
         return Err(Error::agent_conflict(
@@ -679,8 +679,7 @@ pub(crate) fn fork_vm_adjusted(
     adjust(&mut prep.clone_record);
     let record = prep.clone_record.clone();
     if let Err(error) = db.update_vm(clone, |r| *r = record) {
-        let _ = db.remove_vm(clone);
-        let _ = std::fs::remove_dir_all(crate::agent::vm_data_dir(clone));
+        crate::agent::fork::discard_clone(db, clone);
         return Err(error);
     }
     boot_prepared_fork(db, clone, prep, false, None, None, None, false)
@@ -752,8 +751,7 @@ fn boot_prepared_fork(
         Err((first, retry)) => {
             // prepare_fork already registered the clone; fail closed only after
             // both complete boot transactions fail.
-            let _ = db.remove_vm(clone);
-            let _ = std::fs::remove_dir_all(crate::agent::vm_data_dir(clone));
+            crate::agent::fork::discard_clone(db, clone);
             Err(Error::agent(
                 "fork clone boot",
                 format!("clone '{clone}' first attempt failed: {first}; retry failed: {retry}"),
@@ -825,6 +823,7 @@ pub fn fork_vm_batch(
     let startup_commit = Some(transaction.file());
     #[cfg(not(unix))]
     let startup_commit = None;
+    let no_names = std::collections::BTreeMap::new();
     let specs: Vec<_> = clones
         .iter()
         .map(|(name, ports)| crate::agent::fork::ForkSpec {
@@ -835,6 +834,7 @@ pub fn fork_vm_batch(
             fork_secrets: &empty_secrets,
             hold: false,
             labels: &[],
+            volume_names: &no_names,
         })
         .collect();
     let prepared = crate::agent::fork::prepare_forks(db, golden, &specs, source_policy)?;
@@ -944,8 +944,7 @@ pub fn fork_vm_batch(
             }
         }
         for (name, _) in clones {
-            let _ = db.remove_vm(name);
-            let _ = std::fs::remove_dir_all(crate::agent::vm_data_dir(name));
+            crate::agent::fork::discard_clone(db, name);
         }
         return Err(error);
     }
@@ -1030,9 +1029,10 @@ pub(crate) fn delete_vm_locked(db: &SmolvmDb, name: &str) -> Result<()> {
 /// alive, and only via [`delete_vm`] (DB record + disk images, never a signal) —
 /// so a reused pid is never harmed and a user's CLI/SDK machine is never touched.
 /// The liveness check is start-time verified, so a pid reused by an unrelated
-/// process reads as not-alive. Best-effort; returns the count reclaimed.
-pub fn reconcile_runtime_machines(db: &SmolvmDb) -> Result<usize> {
-    let mut reclaimed = 0;
+/// process reads as not-alive. Best-effort; returns the names reclaimed, so
+/// the caller can remove what it kept for them.
+pub fn reconcile_runtime_machines(db: &SmolvmDb) -> Result<Vec<String>> {
+    let mut reclaimed = Vec::new();
     for (name, record) in db.list_vms()? {
         if record.runtime_managed
             && record.state == RecordState::Running
@@ -1040,8 +1040,8 @@ pub fn reconcile_runtime_machines(db: &SmolvmDb) -> Result<usize> {
         {
             match delete_vm(db, &name) {
                 Ok(()) => {
-                    reclaimed += 1;
                     tracing::info!(machine = %name, "reconcile: reclaimed stale sandbox VM (record + disks)");
+                    reclaimed.push(name);
                 }
                 Err(e) => {
                     tracing::warn!(machine = %name, error = %e, "reconcile: failed to reclaim stale sandbox VM")
@@ -1229,7 +1229,7 @@ mod tests {
 
         let reclaimed = reconcile_runtime_machines(&db).unwrap();
 
-        assert_eq!(reclaimed, 1);
+        assert_eq!(reclaimed, ["sandbox-stale"]);
         assert!(
             db.get_vm("sandbox-stale").unwrap().is_none(),
             "dead sandbox reclaimed"

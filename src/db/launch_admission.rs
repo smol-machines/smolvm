@@ -200,6 +200,10 @@ fn unreadable_reparse_point(path: &Path) -> bool {
 
 /// Canonical spelling catches symlinks; file identity also catches hard links.
 /// Metadata-only checks on Unix work for disks and sockets without opening them.
+/// Both names were resolved when they were reserved, so neither is followed
+/// here: a running machine's process owns its data directory, and a link it has
+/// since put at a recorded name is no resource, like a name that no longer
+/// resolves. Neither may fail an operation on another machine.
 pub(super) fn same_resource(a: &Path, b: &Path) -> std::io::Result<bool> {
     if a == b {
         return Ok(true);
@@ -212,9 +216,15 @@ pub(super) fn same_resource(a: &Path, b: &Path) -> std::io::Result<bool> {
         if unreadable_reparse_point(path) {
             return Ok(None);
         }
-        match path.metadata() {
+        match path.symlink_metadata() {
+            Ok(value) if value.file_type().is_symlink() => Ok(None),
             Ok(value) => Ok(Some(value)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            // a directory on the way replaced by a link to itself, or by a file
+            #[cfg(unix)]
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     };

@@ -28,14 +28,19 @@ static SNAPSHOT: RwLock<Option<Snapshot>> = RwLock::new(None);
 
 /// Whether `ip` is one of this host's own interface addresses.
 pub(crate) fn host_owns(ip: IpAddr) -> bool {
-    let ip = canonical(ip);
-    current().contains(&ip)
+    owned_or_unknown(ip, &current())
 }
 
-/// An IPv4-mapped IPv6 address reaches the same host as its IPv4 form.
+// A failed interface enumeration produces an empty snapshot. Keep the
+// private floor closed until the next refresh, even for public host IPs.
+fn owned_or_unknown(ip: IpAddr, addrs: &[IpAddr]) -> bool {
+    (cfg!(unix) && addrs.is_empty()) || addrs.contains(&ip) || addrs.contains(&canonical(ip))
+}
+
+/// An IPv4-mapped or NAT64 IPv6 address reaches the same host as its IPv4 form.
 fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V6(v6) => crate::egress::embedded_ipv4(v6).map_or(ip, IpAddr::V4),
         IpAddr::V4(_) => ip,
     }
 }
@@ -122,6 +127,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snapshot_failure_is_temporary_and_closed() {
+        let ip = "192.0.2.1".parse().unwrap();
+        assert!(owned_or_unknown(ip, &[]));
+        assert!(!owned_or_unknown(ip, &["127.0.0.1".parse().unwrap()]));
+    }
+
+    #[test]
     fn the_host_owns_its_loopback_and_not_a_documentation_address() {
         let addrs = interface_addresses();
         assert!(addrs.contains(&"127.0.0.1".parse().unwrap()), "{addrs:?}");
@@ -130,6 +142,11 @@ mod tests {
             host_owns("::ffff:127.0.0.1".parse().unwrap()),
             "mapped form"
         );
+        assert!(
+            host_owns("64:ff9b::127.0.0.1".parse().unwrap()),
+            "NAT64 form"
+        );
         assert!(!host_owns("203.0.113.77".parse().unwrap()));
+        assert!(!host_owns("64:ff9b::203.0.113.77".parse().unwrap()));
     }
 }

@@ -38,6 +38,15 @@ Without `krun_add_input_device` the session is view-only.
 The server has no authentication: anything that can reach the port can view
 and control the desktop. Keep it on loopback.
 
+The browser client must be opened by `localhost` or an IP address, such as
+`http://192.168.1.5:5900/` for a display bound to a network address. Opened by
+a DNS name the page loads but the display refuses its WebSocket, because a
+page on another site can point its own name at this host. To open it by name,
+or through a proxy that serves it under one, list the page's origin in
+`SMOLVM_VNC_ORIGIN` (comma-separated, read when the machine starts), for
+example `SMOLVM_VNC_ORIGIN=https://desk.example`. A native VNC client may use
+any name.
+
 With `ffmpeg` on the host, the browser client receives H.264 instead of raw
 pixels; see [hardware-video.md](hardware-video.md). For a full desktop, see
 [examples/desktop](../examples/desktop/README.md).

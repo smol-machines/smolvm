@@ -273,9 +273,9 @@ const API_REQUEST_TIMEOUT_SECS: u64 = 300;
 
 /// Timeout for creating a machine. Creating one from an image builds its image
 /// seed, which pulls the whole image inside the request, and a large image from
-/// a customer's own registry runs past [`API_REQUEST_TIMEOUT_SECS`]. Each image
-/// pull is already bounded at ten minutes (`IMAGE_PULL_TIMEOUT_SECS`), so this
-/// window sits above that and the pull, not the request, decides when it is
+/// a customer's own registry runs past [`API_REQUEST_TIMEOUT_SECS`]. An image
+/// pull that goes silent fails after ten minutes (`IMAGE_PULL_TIMEOUT_SECS`), so
+/// this window sits above that and the pull, not the request, decides when it is
 /// stuck. The control plane's create timeout matches it.
 const CREATE_REQUEST_TIMEOUT_SECS: u64 = 900;
 const _: () = assert!(
@@ -786,8 +786,9 @@ fn is_foreign_web_request(allowed: &[HeaderValue], headers: &axum::http::HeaderM
 }
 
 /// Whether a `Host` value names this machine without DNS: `localhost` or an IP
-/// address. A page can re-point any other name at 127.0.0.1 (DNS rebinding).
-fn is_local_host_name(host: &str) -> bool {
+/// address. A page can re-point any other name at one of this host's addresses
+/// (DNS rebinding).
+pub(crate) fn is_local_host_name(host: &str) -> bool {
     let name = host_name(host);
     name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok()
 }

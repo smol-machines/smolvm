@@ -28,6 +28,7 @@ pub use format::{
     PackFooter, PackManifest, PackMode, SectionHeader, FOOTER_SIZE, MAGIC, SECTION_HEADER_SIZE,
     SECTION_MAGIC, SIDECAR_EXTENSION,
 };
+pub use meta_guard::{guarded_archive, MetaMemberGuard};
 pub use packer::{
     read_footer, read_footer_from_sidecar, read_manifest, read_manifest_from_sidecar,
     sidecar_path_for, verify_sidecar_checksum, Packer,

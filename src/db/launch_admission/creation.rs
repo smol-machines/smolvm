@@ -182,7 +182,8 @@ impl CreationOwner {
             _ => return Err(conflict("creation directory has no matching name binding")),
         }
         smolvm_pack::extract::force_detach_layers_volume(&dir.join("pack"));
-        match std::fs::remove_dir_all(dir) {
+        // not `std::fs::remove_dir_all`: that VMM chose the depth
+        match crate::util::remove_dir_all_flat(dir) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),

@@ -404,15 +404,51 @@ mod write_backpressure_tests {
     }
 }
 
-/// Read timeout for image pull operations (10 minutes).
-/// Image pulls can take a long time for large images over slow connections.
+/// Maximum silence during an image pull (10 minutes). Large images can take a
+/// long time over slow connections; the agent reports progress meanwhile, and
+/// [`image_pull_limit`] bounds the whole pull.
 pub(crate) const IMAGE_PULL_TIMEOUT_SECS: u64 = 600;
+
+/// Longest an image pull or a detached start may take in all (1 hour). Progress
+/// comes from the guest, so it may show that work goes on but not decide for
+/// how long the host waits: a start holds its machine's locks throughout.
+const GUEST_OPERATION_LIMIT_SECS: u64 = 60 * 60;
+
+/// The total limit of an image pull, honoring `SMOLVM_PULL_TIMEOUT_SECS`
+/// (seconds, must be > 0).
+fn image_pull_limit() -> Duration {
+    let secs = std::env::var("SMOLVM_PULL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(GUEST_OPERATION_LIMIT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Shortest time a pull gets when a command with a timeout needs its image
+/// first: a short timeout is meant for the command, not for the download.
+const MIN_EXEC_PULL_SECS: u64 = 30;
+
+/// How long past its timeout a streamed command may take to end: the guest
+/// kills it, waits for its output pipes and sends what they held.
+#[cfg(not(test))]
+const STREAMED_END_GRACE: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const STREAMED_END_GRACE: Duration = Duration::from_secs(1);
+
+/// Longest the guest may take to sync and install an upload of `bytes` once it
+/// has all of it: past the 600 s the agent allows itself to unpack one into a
+/// container, and longer for a large one (4 MiB/s).
+fn upload_finish_limit(bytes: u64) -> Duration {
+    Duration::from_secs(900 + bytes / (4 << 20))
+}
 
 /// Maximum silence while starting a detached container.
 ///
 /// Archive flattening may take arbitrarily long, but the agent streams progress
 /// while work is advancing. Each progress response starts a fresh socket read,
-/// so this remains an inactivity timeout rather than a total operation limit.
+/// so this is an inactivity timeout; [`GUEST_OPERATION_LIMIT_SECS`], or this
+/// window when it is set longer, is the total limit.
 const DETACHED_START_TIMEOUT_SECS: u64 = 600;
 
 /// Resolve the detached-start read window, honoring `SMOLVM_START_TIMEOUT_SECS`
@@ -1150,7 +1186,8 @@ fn is_benign_shutdown_error(error_str: &str) -> bool {
 
 /// Resolve credentials for the registry that will actually receive the pull.
 /// The login a pull sends. One the caller passed explicitly always goes; the
-/// host's saved ones are withheld from a machine whose image an artifact chose.
+/// host's saved ones are withheld from a machine whose image an artifact chose
+/// and from one that runs another container's image.
 fn pull_auth(
     withhold_saved: bool,
     config: &RegistryConfig,
@@ -1200,6 +1237,12 @@ pub struct AgentClient {
     trace_id: Option<String>,
     /// Filesystem this connection's file requests act on; see [`Self::use_target`].
     file_target: Option<WorkloadTarget>,
+    /// When the operation in progress must have ended, whatever the guest
+    /// sends until then; see [`Self::within`].
+    deadline: Option<Instant>,
+    /// Set once a reply may be outstanding or half read: what the socket still
+    /// holds, which closing it does not discard, answers nothing asked later.
+    out_of_step: bool,
     /// The agent's advertised capabilities, read once per connection.
     capabilities: Option<Vec<String>>,
     /// Cumulative output ceiling of a streaming exec on this connection; see
@@ -1211,9 +1254,18 @@ pub struct AgentClient {
     /// Why command termination could not be confirmed after an output pipe closed.
     /// Staged files must remain in the VM until a caller can recover them.
     session_end_error: Option<String>,
-    /// Set for a machine whose image an artifact chose: its pulls go out
-    /// without this host's registry logins (see `VmRecord::image_from_artifact`).
+    /// Set for a machine whose image an artifact chose, or that runs another
+    /// container's image: its pulls go out without this host's registry
+    /// logins (see `VmRecord::image_from_artifact`).
     withhold_registry_logins: bool,
+}
+
+/// The earlier of two deadlines, where `None` is no deadline.
+fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 fn stalled_read_error(bytes_read: usize, propagate_initial_wouldblock: bool) -> std::io::Error {
@@ -1245,6 +1297,38 @@ fn agent_error(op: &str, message: String, code: Option<&str>) -> Error {
     }
 }
 
+/// Longest error text taken from the agent: a frame holds up to 32 MiB, and an
+/// error is logged, wrapped and returned again on its way up.
+const MAX_AGENT_ERROR_BYTES: usize = 16 * 1024;
+
+/// Text the guest chose, fit to log and to print: cut at
+/// [`MAX_AGENT_ERROR_BYTES`], and with control characters other than line
+/// breaks and tabs escaped, so none reaches a terminal.
+fn bounded_agent_text(mut text: String) -> String {
+    if text.len() > MAX_AGENT_ERROR_BYTES {
+        let hidden = text.len();
+        let mut end = MAX_AGENT_ERROR_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str(&format!("… ({} bytes not shown)", hidden - end));
+    }
+    let unprintable = |c: char| c.is_control() && !matches!(c, '\n' | '\t' | '\r');
+    if !text.contains(unprintable) {
+        return text;
+    }
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unprintable(c) {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 /// Translate an agent error that is really a protocol-version skew.
 ///
 /// An agent replying `invalid request: unknown variant `X` …` is older than
@@ -1261,6 +1345,7 @@ fn agent_error(op: &str, message: String, code: Option<&str>) -> Error {
 /// shared match helpers and every inline `AgentResponse::Error` match
 /// (`branchpoint_*`, `pod_*`, …) all see the rewritten message.
 fn describe_agent_error(message: String) -> String {
+    let message = bounded_agent_text(message);
     let Some(rest) = message.strip_prefix("invalid request: unknown variant `") else {
         return message;
     };
@@ -1275,6 +1360,9 @@ fn describe_agent_error(message: String) -> String {
 }
 
 /// Extract typed data from an `Ok` response.
+/// Largest reply to a ping: a version and the names of the agent's features.
+const MAX_PONG_FRAME: u32 = 64 * 1024;
+
 fn expect_data<T: serde::de::DeserializeOwned>(resp: AgentResponse, op: &str) -> Result<T> {
     match resp {
         AgentResponse::Ok {
@@ -1351,7 +1439,7 @@ fn branchpoint_outcome<T>(
         AgentResponse::Error { message, code } => Ok(Err(BranchpointFailure { code, message })),
         other => Err(Error::agent(
             "branchpoint",
-            format!("unexpected response: {other:?}"),
+            format!("unexpected response: {}", other.log_summary()),
         )),
     }
 }
@@ -1413,6 +1501,8 @@ impl AgentClient {
             stream,
             trace_id: None,
             file_target: None,
+            deadline: None,
+            out_of_step: false,
             capabilities: None,
             binary_stream: Arc::new(AtomicBool::new(false)),
             streaming_output_cap: Some(MAX_STREAMING_EXEC_OUTPUT),
@@ -1433,6 +1523,24 @@ impl AgentClient {
     ///
     /// This is a helper to ensure timeout failures are always handled properly,
     /// preventing indefinite hangs on read operations.
+    /// Run `work`, giving the guest `limit` in all for whatever `work` waits
+    /// on. The read timeout bounds one silence and starts again with every
+    /// frame, so a guest that keeps sending progress would otherwise hold the
+    /// caller, its thread and its locks for as long as it liked. A limit
+    /// already in force is never extended. Once it passes, the connection is
+    /// closed: the reply still outstanding could be taken for another's.
+    pub fn within<T>(
+        &mut self,
+        limit: Duration,
+        work: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let outer = self.deadline;
+        self.deadline = earlier(outer, Instant::now().checked_add(limit));
+        let result = work(self);
+        self.deadline = outer;
+        result
+    }
+
     fn set_read_timeout(&self, timeout: Duration) -> Result<()> {
         self.stream.set_read_timeout(Some(timeout)).map_err(|e| {
             Error::agent(
@@ -1603,6 +1711,8 @@ impl AgentClient {
             stream,
             trace_id: None,
             file_target: None,
+            deadline: None,
+            out_of_step: false,
             capabilities: None,
             binary_stream: Arc::new(AtomicBool::new(false)),
             streaming_output_cap: Some(MAX_STREAMING_EXEC_OUTPUT),
@@ -1655,17 +1765,32 @@ impl AgentClient {
         req: &AgentRequest,
         idle_timeout: Duration,
     ) -> Result<AgentResponse> {
-        // Encode and send request
+        let body = self.request_body(req, idle_timeout, MAX_FRAME_SIZE)?;
+        self.decode_response(&body)
+    }
+
+    /// Send a request and read its reply's frame, of at most `max_frame` bytes.
+    fn request_body(
+        &mut self,
+        req: &AgentRequest,
+        idle_timeout: Duration,
+        max_frame: u32,
+    ) -> Result<Vec<u8>> {
         let data = self.encode_traced(req)?;
         write_all_with_idle_timeout(&mut self.stream, &data, idle_timeout)
             .map_err(|e| Error::agent("send message", e.to_string()))?;
-
-        // Read response
-        self.receive()
+        self.receive_body(max_frame)
     }
 
     fn ping_info(&mut self) -> Result<(u32, Vec<String>)> {
-        let resp = self.request(&AgentRequest::Ping)?;
+        // Every status query and machine listing pings each guest, so what one
+        // can make the host read and decode for it is kept small.
+        let body = self.request_body(
+            &AgentRequest::Ping,
+            Duration::from_secs(REQUEST_WRITE_IDLE_TIMEOUT_SECS),
+            MAX_PONG_FRAME,
+        )?;
+        let resp = self.decode_response(&body)?;
 
         match resp {
             AgentResponse::Pong {
@@ -1826,7 +1951,10 @@ impl AgentClient {
             let registry = extract_registry(image);
 
             // Apply mirror if configured
-            let img = if let Some(mirror) = registry_config.get_mirror(&registry) {
+            let mirror = registry_config
+                .get_mirror(&registry)
+                .filter(|mirror| *mirror != registry);
+            let img = if let Some(mirror) = mirror {
                 let mirrored = rewrite_image_registry(image, mirror);
                 tracing::debug!(
                     original = %image,
@@ -1841,12 +1969,13 @@ impl AgentClient {
 
             // Credentials must be scoped to the registry that receives the
             // request. A mirror is a different host and cannot inherit the
-            // upstream registry's saved token or Docker login credentials.
+            // upstream registry's saved token, Docker login credentials or
+            // the login the caller passed for it.
             let auth = pull_auth(
                 self.withhold_registry_logins,
                 &registry_config,
                 &img,
-                options.auth,
+                options.auth.filter(|_| mirror.is_none()),
             );
             (img, auth)
         } else {
@@ -1868,6 +1997,16 @@ impl AgentClient {
 
     /// Internal implementation of image pull.
     fn pull_image_internal<F: FnMut(usize, usize, &str)>(
+        &mut self,
+        request: AgentRequest,
+        progress: Option<F>,
+    ) -> Result<ImageInfo> {
+        self.within(image_pull_limit(), |client| {
+            client.pull_image_until_done(request, progress)
+        })
+    }
+
+    fn pull_image_until_done<F: FnMut(usize, usize, &str)>(
         &mut self,
         request: AgentRequest,
         mut progress: Option<F>,
@@ -1924,7 +2063,8 @@ impl AgentClient {
     }
 
     /// Pull without this host's saved registry logins, for a machine whose
-    /// image a pack or checkpoint chose.
+    /// image a pack or checkpoint chose, or one the Docker engine booted for
+    /// another container's image.
     pub fn withhold_registry_logins(&mut self) {
         self.withhold_registry_logins = true;
     }
@@ -1937,6 +2077,23 @@ impl AgentClient {
     /// Shorthand for `pull(image, PullOptions::new().use_registry_config(true))`.
     pub fn pull_with_registry_config(&mut self, image: &str) -> Result<ImageInfo> {
         self.pull(image, PullOptions::new().use_registry_config(true))
+    }
+
+    /// Pull the image a command needs first. A command with a timeout does not
+    /// wait on the pull much longer than on itself; the guest goes on pulling,
+    /// so a later command finds the image.
+    pub fn pull_for_command(
+        &mut self,
+        image: &str,
+        timeout: Option<Duration>,
+    ) -> Result<ImageInfo> {
+        match timeout {
+            Some(timeout) => {
+                let limit = timeout.max(Duration::from_secs(MIN_EXEC_PULL_SECS));
+                self.within(limit, |client| client.pull_with_registry_config(image))
+            }
+            None => self.pull_with_registry_config(image),
+        }
     }
 
     /// Pull an OCI image with registry config and progress callback.
@@ -2204,16 +2361,28 @@ impl AgentClient {
     /// Agents older than this request reject it as an unknown variant, so a
     /// caller should treat an error as "not available" rather than a failure.
     pub fn list_directory(&mut self, path: &str) -> Result<Vec<smolvm_protocol::DirectoryEntry>> {
-        let resp = self.request(&AgentRequest::ListDirectory {
-            path: path.to_string(),
-            target: self.file_target.clone(),
-        })?;
-        #[derive(serde::Deserialize)]
-        struct Listing {
-            entries: Vec<smolvm_protocol::DirectoryEntry>,
+        use smolvm_protocol::binary_stream::{decode_directory_response, DirectoryResponse};
+        let body = self.request_body(
+            &AgentRequest::ListDirectory {
+                path: path.to_string(),
+                target: self.file_target.clone(),
+            },
+            Duration::from_secs(REQUEST_WRITE_IDLE_TIMEOUT_SECS),
+            MAX_FRAME_SIZE,
+        )?;
+        match decode_directory_response(&body)
+            .map_err(|e| Error::agent("deserialize response", e.to_string()))?
+        {
+            DirectoryResponse::Entries(entries) => Ok(entries),
+            DirectoryResponse::Other(AgentResponse::Error { message, code }) => Err(agent_error(
+                "list directory",
+                describe_agent_error(message),
+                code.as_deref(),
+            )),
+            DirectoryResponse::Other(_) => {
+                Err(Error::agent("list directory", "unexpected response type"))
+            }
         }
-        let listing: Listing = expect_data(resp, "list directory")?;
-        Ok(listing.entries)
     }
 
     /// Bind a host directory the VMM attached under `share` onto `target`.
@@ -2237,7 +2406,7 @@ impl AgentClient {
             }
             other => Err(Error::agent(
                 "attach mount",
-                format!("unexpected response: {other:?}"),
+                format!("unexpected response: {}", other.log_summary()),
             )),
         }
     }
@@ -2259,7 +2428,7 @@ impl AgentClient {
             }
             other => Err(Error::agent(
                 "detach mount",
-                format!("unexpected response: {other:?}"),
+                format!("unexpected response: {}", other.log_summary()),
             )),
         }
     }
@@ -2404,7 +2573,7 @@ impl AgentClient {
             AgentResponse::Error { message, .. } => Err(Error::agent("credential trust", message)),
             other => Err(Error::agent(
                 "credential trust",
-                format!("unexpected response: {other:?}"),
+                format!("unexpected response: {}", other.log_summary()),
             )),
         }
     }
@@ -2651,10 +2820,13 @@ impl AgentClient {
         }
         let mut body = vec![0; len];
         self.shutdown_read_until(&mut body, deadline)?;
-        let (response, binary) = smolvm_protocol::binary_stream::decode_response(&body)
-            .map_err(|error| Error::agent(op, error.to_string()))?;
+        let (mut response, binary) = smolvm_protocol::binary_stream::decode_response(&body)
+            .map_err(|error| Error::agent(op, bounded_agent_text(error.to_string())))?;
         if binary {
             self.binary_stream.store(true, Ordering::Release);
+        }
+        if let AgentResponse::Error { message, .. } = &mut response {
+            *message = bounded_agent_text(std::mem::take(message));
         }
         Ok(response)
     }
@@ -3140,7 +3312,7 @@ impl AgentClient {
             stop_timeout_secs: None,
         })?;
 
-        self.collect_with_streaming_stdin(stdin_data, "run streaming", on_event)
+        self.collect_with_streaming_stdin(stdin_data, "run streaming", config.timeout, on_event)
     }
 
     /// Run a command interactively with streaming I/O.
@@ -3198,6 +3370,11 @@ impl AgentClient {
     /// Requires `config.persistent_overlay_id` to be set — detached containers
     /// only make sense when there is a persistent overlay to associate with.
     pub fn run_container_detached(&mut self, config: RunConfig) -> Result<String> {
+        let limit = detached_start_timeout().max(Duration::from_secs(GUEST_OPERATION_LIMIT_SECS));
+        self.within(limit, |client| client.start_detached_until_done(config))
+    }
+
+    fn start_detached_until_done(&mut self, config: RunConfig) -> Result<String> {
         // Container startup involves overlay setup, a one-time flatten of a local
         // image archive into guest storage, and crun init, which can far exceed
         // the default 30s read timeout on first run (cold overlay, cold image).
@@ -3608,7 +3785,7 @@ impl AgentClient {
             }
             other => Err(Error::agent(
                 "interactive control",
-                format!("unexpected response: {other:?}"),
+                format!("unexpected response: {}", other.log_summary()),
             )),
         }
     }
@@ -3847,9 +4024,9 @@ impl AgentClient {
             )?;
             // The last chunk syncs and installs the file, which the agent
             // reports as progress while it lasts; each frame restarts the
-            // read timeout.
-            while done && matches!(resp, AgentResponse::Progress { .. }) {
-                resp = self.receive()?;
+            // read timeout, but not the limit on the whole wait.
+            if done {
+                resp = self.receive_upload_result(resp, total_size)?;
             }
             expect_ok(resp, "stream write chunk")?;
             on_progress(bytes_sent);
@@ -3859,6 +4036,21 @@ impl AgentClient {
             }
         }
         Ok(())
+    }
+
+    /// The final answer to an upload of `bytes` whose first reply to the last
+    /// chunk was `response`, past the progress sent while it is installed.
+    fn receive_upload_result(
+        &mut self,
+        mut response: AgentResponse,
+        bytes: u64,
+    ) -> Result<AgentResponse> {
+        self.within(upload_finish_limit(bytes), |client| {
+            while matches!(response, AgentResponse::Progress { .. }) {
+                response = client.receive()?;
+            }
+            Ok(response)
+        })
     }
 
     /// Read a file from the VM.
@@ -4222,13 +4414,14 @@ impl AgentClient {
             stdin_data: None,
         })?;
 
-        self.collect_with_streaming_stdin(stdin_data, "streaming exec", on_event)
+        self.collect_with_streaming_stdin(stdin_data, "streaming exec", timeout, on_event)
     }
 
     fn collect_with_streaming_stdin<F>(
         &mut self,
         stdin_data: Option<Vec<u8>>,
         op: &str,
+        timeout: Option<Duration>,
         on_event: F,
     ) -> Result<()>
     where
@@ -4236,7 +4429,7 @@ impl AgentClient {
     {
         let Some(data) = stdin_data.filter(|data| !data.is_empty()) else {
             self.send_streaming_stdin(None)?;
-            return collect_exec_events(self, op, on_event);
+            return collect_exec_events(self, op, timeout, on_event);
         };
 
         // Write stdin on a separate handle while draining stdout/stderr on
@@ -4247,6 +4440,8 @@ impl AgentClient {
             stream: self.stream.try_clone()?,
             trace_id: self.trace_id.clone(),
             file_target: self.file_target.clone(),
+            deadline: None,
+            out_of_step: false,
             capabilities: self.capabilities.clone(),
             streaming_output_cap: self.streaming_output_cap,
             reader_gone: self.reader_gone,
@@ -4265,7 +4460,7 @@ impl AgentClient {
             });
             let mut exited = false;
             let mut on_event = on_event;
-            let result = collect_exec_events(self, op, |event| {
+            let result = collect_exec_events(self, op, timeout, |event| {
                 if matches!(event, ExecEvent::Exit(_)) {
                     exited = true;
                 }
@@ -4495,17 +4690,60 @@ impl AgentClient {
     /// [`MIN_FRAME_BODY_WINDOW`]; [`MID_FRAME_READ_LIMIT`] with no read
     /// timeout), however the peer paces its bytes.
     fn receive(&mut self) -> Result<AgentResponse> {
+        let body = self.receive_body(MAX_FRAME_SIZE)?;
+        self.decode_response(&body)
+    }
+
+    /// The error of an operation that outlived its limit (see
+    /// [`Self::within`]), closing the connection it was read from.
+    fn close_past_deadline(&mut self) -> Error {
+        self.out_of_step = true;
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out: the machine did not finish in the time allowed",
+        )
+        .into()
+    }
+
+    fn receive_body(&mut self, max_frame: u32) -> Result<Vec<u8>> {
+        if self.out_of_step {
+            return Err(Error::agent(
+                "receive response",
+                "the connection was closed by an earlier failure",
+            ));
+        }
         // Check if a read timeout is set — if so, WouldBlock before any data
         // means a real timeout and should be propagated. If no timeout (interactive
         // sessions), WouldBlock is always a spurious macOS vsock EAGAIN.
-        let window = self.stream.read_timeout().ok().flatten();
+        let mut window = self.stream.read_timeout().ok().flatten();
+        let mut deadline_ends_wait = false;
+        let left = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
+        if let Some(deadline) = self.deadline {
+            let left = left(deadline);
+            if left.is_zero() {
+                return Err(self.close_past_deadline());
+            }
+            // Settled here, not by the clock afterwards: a wait counted in whole
+            // milliseconds can end just before the deadline.
+            deadline_ends_wait = window.is_none_or(|window| left <= window);
+            window = Some(window.map_or(left, |window| window.min(left)));
+        }
         let has_timeout = window.is_some();
 
         let mut header = [0u8; 4];
         if let Err(e) = self.read_exact_retry(&mut header, has_timeout, window) {
+            let timed_out = matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            );
+            if timed_out && deadline_ends_wait {
+                return Err(self.close_past_deadline());
+            }
             // Anything but "nothing arrived" may have consumed part of the
             // header: the stream is desynchronized, so no later read may use it.
             if e.kind() != std::io::ErrorKind::WouldBlock {
+                self.out_of_step = true;
                 let _ = self.stream.shutdown(std::net::Shutdown::Read);
             }
             return Err(e.into());
@@ -4513,37 +4751,39 @@ impl AgentClient {
         let len = u32::from_be_bytes(header) as usize;
 
         // Validate frame size to prevent OOM from malicious/buggy responses
-        if len > MAX_FRAME_SIZE as usize {
+        if len > max_frame as usize {
             // Header consumed but body not read — stream is desynchronized.
             // Shut down the read half so all future reads fail immediately
             // rather than interpreting body bytes as a frame header.
+            self.out_of_step = true;
             let _ = self.stream.shutdown(std::net::Shutdown::Read);
             return Err(Error::agent(
                 "validate frame",
-                format!(
-                    "frame too large: {} bytes (max: {} bytes)",
-                    len, MAX_FRAME_SIZE
-                ),
+                format!("frame too large: {} bytes (max: {} bytes)", len, max_frame),
             ));
         }
 
         let mut buf = vec![0u8; len];
-        let body_window = window.map_or(MID_FRAME_READ_LIMIT, |w| w.max(MIN_FRAME_BODY_WINDOW));
+        let mut body_window = window.map_or(MID_FRAME_READ_LIMIT, |w| w.max(MIN_FRAME_BODY_WINDOW));
+        if let Some(deadline) = self.deadline {
+            body_window = body_window.min(left(deadline));
+        }
         // Always retry body reads — header is already consumed so we can't
         // propagate an error without corrupting the stream.
         if let Err(e) = self.read_exact_retry(&mut buf, false, Some(body_window)) {
             // Body read failed — stream is desynchronized. Shut down the
             // read half so future reads fail cleanly.
+            self.out_of_step = true;
             let _ = self.stream.shutdown(std::net::Shutdown::Read);
             return Err(e.into());
         }
 
-        self.decode_response(&buf)
+        Ok(buf)
     }
 
     fn decode_response(&mut self, body: &[u8]) -> Result<AgentResponse> {
         let (mut resp, binary) = smolvm_protocol::binary_stream::decode_response(body)
-            .map_err(|e| Error::agent("deserialize response", e.to_string()))?;
+            .map_err(|e| Error::agent("deserialize response", bounded_agent_text(e.to_string())))?;
         if binary {
             self.binary_stream.store(true, Ordering::Release);
         }
@@ -4581,12 +4821,40 @@ impl AgentClient {
 /// unaffected by this cap.
 const MAX_STREAMING_EXEC_OUTPUT: usize = 11 * 1024 * 1024;
 
-fn collect_exec_events<F>(client: &mut AgentClient, op: &str, on_event: F) -> Result<()>
+/// Collect a streamed command's events. One with a `timeout` ends by then, plus
+/// [`STREAMED_END_GRACE`], whatever frames the guest keeps sending. Time spent
+/// in `on_event` is the reader's, not the guest's, and is not counted.
+fn collect_exec_events<F>(
+    client: &mut AgentClient,
+    op: &str,
+    timeout: Option<Duration>,
+    mut on_event: F,
+) -> Result<()>
 where
     F: FnMut(ExecEvent),
 {
     let cap = client.streaming_output_cap;
-    collect_exec_events_inner(|| client.receive(), op, cap, on_event)
+    let outer = client.deadline;
+    let ends = timeout
+        .and_then(|timeout| timeout.checked_add(STREAMED_END_GRACE))
+        .and_then(|limit| Instant::now().checked_add(limit));
+    let handling = std::cell::Cell::new(Duration::ZERO);
+    let result = collect_exec_events_inner(
+        || {
+            let ends = ends.and_then(|ends| ends.checked_add(handling.get()));
+            client.deadline = earlier(outer, ends);
+            client.receive()
+        },
+        op,
+        cap,
+        |event| {
+            let started = Instant::now();
+            on_event(event);
+            handling.set(handling.get() + started.elapsed());
+        },
+    );
+    client.deadline = outer;
+    result
 }
 
 /// Cap-parameterized core of [`collect_exec_events`], pulling responses from a
@@ -4809,6 +5077,37 @@ mod relay_output_tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
+    /// Status queries ping every guest, so a guest's answer to one is held to
+    /// what a pong needs, while the same frame answers other requests.
+    #[test]
+    fn a_ping_reply_is_limited_to_what_a_pong_needs() {
+        use super::*;
+        use std::io::{Read, Write};
+
+        let answer = |pad: usize| {
+            let (host, mut guest) = UdsStream::pair().unwrap();
+            let guest = std::thread::spawn(move || {
+                let mut header = [0; 4];
+                guest.read_exact(&mut header).unwrap();
+                let mut request = vec![0; u32::from_be_bytes(header) as usize];
+                guest.read_exact(&mut request).unwrap();
+                let body = format!(
+                    r#"{{"status":"pong","version":{PROTOCOL_VERSION},"capabilities":["{}"]}}"#,
+                    "a".repeat(pad)
+                );
+                guest.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+                // The host stops reading a frame it refuses.
+                let _ = guest.write_all(body.as_bytes());
+            });
+            let result = AgentClient::from_stream(host).ping();
+            guest.join().unwrap();
+            result
+        };
+        assert_eq!(answer(1024).unwrap(), PROTOCOL_VERSION);
+        let error = answer(MAX_PONG_FRAME as usize).unwrap_err().to_string();
+        assert!(error.contains("frame too large"), "{error}");
+    }
+
     #[test]
     fn interrupted_session_waits_for_guest_exit_before_returning() {
         use super::{AgentClient, AgentResponse};
@@ -4995,7 +5294,7 @@ where
             other => {
                 return Err(Error::agent(
                     "read file",
-                    format!("unexpected response: {:?}", other),
+                    format!("unexpected response: {}", other.log_summary()),
                 ));
             }
         }
@@ -5625,6 +5924,134 @@ mod run_container_detached_tests {
 
         assert_eq!(id, "container-123");
         server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod operation_limit_tests {
+    //! A guest that answers every request with progress, or output, and never
+    //! with a result, against each operation that waits past such frames.
+    use super::*;
+    use smolvm_protocol::encode_message;
+
+    const LIMIT: Duration = Duration::from_millis(400);
+
+    fn progress() -> AgentResponse {
+        AgentResponse::Progress {
+            message: "still at it".into(),
+            percent: None,
+            layer: None,
+        }
+    }
+
+    /// A client of a guest that sends `frame` every 20 ms for as long as the
+    /// connection is open, once it has sent `first`.
+    fn dripping(first: Vec<AgentResponse>, frame: AgentResponse) -> AgentClient {
+        let (ours, theirs) = UdsStream::pair().unwrap();
+        let mut requests = theirs.try_clone().unwrap();
+        std::thread::spawn(move || std::io::copy(&mut requests, &mut std::io::sink()));
+        std::thread::spawn(move || {
+            let mut theirs = theirs;
+            let mut frames = first.into_iter();
+            while theirs
+                .write_all(&encode_message(&frames.next().unwrap_or(frame.clone())).unwrap())
+                .is_ok()
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        AgentClient::from_stream(ours)
+    }
+
+    /// Run `work` against the dripping guest: it must fail as timed out soon
+    /// after `LIMIT`, and leave a connection nothing more can be read from.
+    fn ends<T>(mut client: AgentClient, work: impl FnOnce(&mut AgentClient) -> Result<T>) {
+        let started = Instant::now();
+        let error = client
+            .within(LIMIT, work)
+            .err()
+            .expect("no result was sent");
+        let took = started.elapsed();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        // The wait is counted in whole milliseconds.
+        assert!(took >= LIMIT * 9 / 10 && took < LIMIT * 10, "took {took:?}");
+        assert!(
+            client.deadline.is_none(),
+            "the limit ends with the operation"
+        );
+        assert!(client.receive().is_err(), "a late reply must not be read");
+    }
+
+    #[test]
+    fn progress_does_not_extend_a_pull() {
+        ends(dripping(vec![], progress()), |c| {
+            c.pull("app", PullOptions::new())
+        });
+    }
+
+    #[test]
+    fn progress_does_not_extend_a_detached_start() {
+        ends(dripping(vec![], progress()), |c| {
+            c.run_container_detached(RunConfig::new("app", vec![]))
+        });
+    }
+
+    #[test]
+    fn progress_does_not_extend_an_upload() {
+        let ok = AgentResponse::Ok { data: None };
+        ends(dripping(vec![ok], progress()), |c| {
+            c.receive()?;
+            let first = c.receive()?;
+            c.receive_upload_result(first, 1)
+        });
+    }
+
+    #[test]
+    fn a_limit_inside_another_does_not_extend_it() {
+        ends(dripping(vec![], progress()), |c| {
+            c.within(LIMIT * 100, |c| c.pull("app", PullOptions::new()))
+        });
+    }
+
+    /// The command's own timeout ends a stream, whether the guest sends
+    /// progress or output, empty or not; time the reader takes is not counted.
+    #[test]
+    fn frames_do_not_extend_a_streamed_command_past_its_timeout() {
+        let output = |data: &[u8]| AgentResponse::Stdout {
+            data: data.to_vec(),
+        };
+        for frame in [progress(), output(b""), output(b"x")] {
+            let mut client = dripping(vec![AgentResponse::Started], frame);
+            let started = Instant::now();
+            let mut last = None;
+            let _ = client.vm_exec_streaming_with(
+                vec!["true".into()],
+                vec![],
+                None,
+                Some(LIMIT),
+                |event| last = Some(event),
+            );
+            let took = started.elapsed();
+            assert!(took >= STREAMED_END_GRACE, "took {took:?}");
+            assert!(took < (LIMIT + STREAMED_END_GRACE) * 5, "took {took:?}");
+        }
+
+        let mut frames = vec![AgentResponse::Started];
+        frames.extend(vec![output(b"x"); 4]);
+        frames.push(AgentResponse::Exited {
+            exit_code: 7,
+            oom: false,
+        });
+        let mut code = None;
+        dripping(frames, progress())
+            .vm_exec_streaming_with(vec!["true".into()], vec![], None, Some(LIMIT), |event| {
+                match event {
+                    ExecEvent::Exit(status) => code = Some(status),
+                    _ => std::thread::sleep(Duration::from_millis(500)),
+                }
+            })
+            .unwrap();
+        assert_eq!(code, Some(7), "a slow reader lost the command's exit");
     }
 }
 
@@ -6773,6 +7200,19 @@ mod flatten_version_tests {
 #[cfg(test)]
 mod agent_error_skew_tests {
     use super::describe_agent_error;
+
+    /// An error from the guest is cut and cannot drive a terminal, while an
+    /// ordinary multi-line one reads as it was written.
+    #[test]
+    fn agent_error_text_is_bounded_and_printable() {
+        use super::{bounded_agent_text, MAX_AGENT_ERROR_BYTES};
+        let honest = "mount failed:\n\tno such device";
+        assert_eq!(bounded_agent_text(honest.into()), honest);
+        assert_eq!(bounded_agent_text("a\x1b[2Jb".into()), "a\\u{1b}[2Jb");
+        let long = bounded_agent_text("\u{e9}".repeat(4 << 20));
+        assert!(long.len() < MAX_AGENT_ERROR_BYTES + 64, "{}", long.len());
+        assert!(long.ends_with(" bytes not shown)"));
+    }
 
     #[test]
     fn unknown_variant_becomes_a_version_mismatch_message() {

@@ -82,9 +82,26 @@ container. Restart policies, health checks (and so Compose's `depends_on: servic
 `docker pause`, `docker top`, `docker stats`, `docker cp`, `docker logs --follow --timestamps
 --tail`, `docker attach`, `docker wait` and `docker rename` work as they do with Docker.
 
+A machine stops when its guest confirms the shutdown, and a guest can decline. Removing a
+container does not depend on that answer: `docker rm` asks a machine still running behind an
+exited container to shut down once more and then ends it regardless, and `docker rm -f` ends the
+machine without the shutdown handshake (guest writes not yet synchronized are lost). A removed
+container leaves no machine, published port or mount behind.
+
+A container's output is kept on the host in Docker's `json-file` format, in
+`engine/containers/<id>/<id>-json.log`, and rotated as Docker rotates it: `--log-opt max-size`
+(`10m`, `1g`) is the size a file is rotated at and `--log-opt max-file` the number of files kept,
+one if only a size is given. A container that names no size does not get an unlimited log, as it
+would with Docker, since its workload could then fill the host's disk: its log is rotated at
+10 MiB and four files are kept. `docker logs` reads the rotated files too. There is no other log
+driver: the two options apply whichever one a container names.
+
 Images are pulled from the image's registry with the credentials in `~/.docker/config.json`,
 including credential helpers, or the ones a client sends (`X-Registry-Auth`). A
-`[images.registries."docker.io"] mirror` in the smolvm configuration applies to the engine too.
+`[images.registries."docker.io"] mirror` in the smolvm configuration applies to the engine too. A
+pull through a mirror sends it only the credentials saved for the mirror's own host, never the
+ones for the image's registry, saved or sent by the client. `docker login` checks a login with
+the registry itself, not its mirror.
 
 ## Moving images
 
@@ -102,12 +119,16 @@ including credential helpers, or the ones a client sends (`X-Registry-Auth`). A
 A pulled image boots from its registry: each container's guest pulls it. Every other image (a
 loaded archive, an import, a commit, or a pull from a registry on this host, such as
 `localhost:5000`, which a guest cannot reach) is an archive in smolvm's local image cache, booted
-as `smolvm machine run --image ./image.tar` boots one.
+as `smolvm machine run --image ./image.tar` boots one. One `docker load` or `docker import` stores
+at most the image limit (8 GiB, raised with `SMOLVM_MAX_IMAGE_BYTES` in the engine's environment),
+counting every image of the archive unpacked.
 
 ## Storage
 
 - **Bind mounts** (`-v /host/path:/path`, `--mount type=bind`) share the host directory into the
-  machine. A single file can be bound; `:ro` is read-only.
+  machine. Use `:ro` for read-only access. A single-file bind shares only that file and requires
+  a regular file on the same filesystem as the engine directory. Writes follow the original inode.
+  Recreate the container after replacing the file by rename or upgrading an older single-file bind.
 - **Named volumes** are host directories under `engine/volumes/<name>/_data`. A new volume
   mounted over a path the image has files at starts with those files, as with Docker. On Linux,
   the owner a container sets on a volume's files (a database's `chown`) is kept as an extended
@@ -116,8 +137,9 @@ as `smolvm machine run --image ./image.tar` boots one.
   source, gets a new volume named by a random id, as with Docker, unless something else is
   mounted there. It starts with the image's files at that path, stays with the container across
   restarts (and across a Compose recreate), and goes with `docker rm -v` or `docker volume prune`.
-- **`--volumes-from`** mounts another container's volumes and binds at the same paths (`:ro`
-  makes them read-only).
+- **`--volumes-from`** mounts another container's volumes and binds at the same paths (`:ro`,
+  alone or with other options as in `:ro,z`, makes them read-only; a mount the other container
+  has read-only stays read-only whatever the mode).
 - **tmpfs** (`--tmpfs`, `--mount type=tmpfs`) is a tmpfs in the machine.
 
 ## Ports
@@ -139,7 +161,9 @@ engine connects those stacks with a switch:
   address, container name, service name and alias; a name resolves only on the networks the asking
   container shares with it.
 - Containers on different networks cannot reach each other at all, by name or address.
-- `docker network connect` and `disconnect` work on running containers.
+- `docker network connect` and `disconnect` work on running containers. A container disconnected
+  from its last network has no network at all, running or started later: nothing it sends leaves
+  its machine, and its published ports stop answering, until it is connected to a network again.
 - `--internal` networks have no way out.
 - `--ipv6` (Compose's `enable_ipv6: true`) gives a network an IPv6 subnet as well, the one the
   client names or a unique-local /64: each container gets an IPv6 address on it, reachable by the
@@ -150,8 +174,13 @@ engine connects those stacks with a switch:
 other container's machine, so it shares its network (loopback included) and its hostname, as with
 Docker, while keeping its own filesystem and mounts. The other container has to be running, and
 the container stops if it does. Such a container cannot publish ports or mount a Unix socket.
+Its image is pulled in the other container's machine without your registry credentials, which
+the other container could read there. An image that machine cannot pull without them is fetched
+on the host instead, as `docker save` fetches one, and the container boots from that archive.
 `--network host` is accepted with a warning and gives the container the default network: a
 container is a machine and cannot share the host's network.
+`--network none` gives the container's machine no network device. So does a create request with
+`NetworkDisabled` set, whatever network it names: the container is created with the `none` mode.
 
 ## The Docker socket inside a container
 

@@ -50,6 +50,25 @@ pub struct MountSpec {
     pub staged: bool,
 }
 
+/// An account filesystem to mount in a machine. The machine opens it through
+/// the account's API and needs outbound network access to reach it.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FilesystemMountSpec {
+    /// The filesystem's name.
+    #[schema(example = "work")]
+    pub name: String,
+    /// Path inside the machine.
+    #[schema(example = "/work")]
+    pub target: String,
+    /// Follow published changes without writing.
+    #[serde(default)]
+    pub readonly: bool,
+    /// The API that serves the filesystem and the pass that opens it.
+    #[schema(value_type = Object)]
+    pub access: crate::remote_volume::FilesystemAccess,
+}
+
 /// Mount information (for responses, includes virtiofs tag).
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct MountInfo {
@@ -215,6 +234,13 @@ pub struct ResourceSpec {
     /// them by name. Combine with `allowed_cidrs` to also permit fixed ranges.
     #[serde(default)]
     pub allowed_hosts: Option<Vec<String>>,
+    /// Also hold a connection to the names in `allowed_hosts`, not only to
+    /// their addresses: the TLS SNI (or HTTP `Host`) of each connection must
+    /// name an allowed host. Without it an allowed host's address admits every
+    /// other site served from it, such as on a shared CDN. Fails closed: a
+    /// connection that names no host is refused. Needs `allowed_hosts`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce_sni: bool,
     /// Credential bindings substituted by the host: the workload receives a
     /// placeholder in each `environment_variable` and the real value is
     /// injected only on HTTPS requests to that binding's `allowed_hosts`.
@@ -1228,6 +1254,9 @@ pub struct CreateMachineRequest {
     /// Host mounts to attach.
     #[serde(default)]
     pub mounts: Vec<MountSpec>,
+    /// Account filesystems to mount before the workload starts.
+    #[serde(default)]
+    pub filesystems: Vec<FilesystemMountSpec>,
     /// Guest paths kept on the machine's storage disk instead of its overlay
     /// root, like Docker's anonymous volume `-v /var/lib/docker` (the CLI's
     /// `-v PATH` with no host side). Put a nested container engine's data root
@@ -1252,7 +1281,9 @@ pub struct CreateMachineRequest {
     /// `/workspace` are then in the volume store, and a machine created with
     /// the same volume on another host has them. Made at the machine's
     /// storage size if there is none of this name. With `from`, only for an
-    /// artifact that names no volumes of its own.
+    /// artifact that names no volumes of its own, or a checkpoint that keeps
+    /// its disk in the volume store: the machine's disk is then a new volume of
+    /// this name with what the checkpoint's holds, and is not deleted with it.
     #[serde(default)]
     pub storage_volume: Option<String>,
     /// Have the machine's first start take its volumes from a host that still
@@ -1354,9 +1385,9 @@ pub struct CreateMachineRequest {
     /// Extra CA roots the machine trusts beside the public ones, as PEM
     /// certificates (the content, never a path on the server; at most 2 MiB).
     /// They are appended to the guest's CA bundle (`/run/smolvm/ca-bundle.pem`,
-    /// which `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name) and
-    /// trusted by the machine's credential interceptor for upstream
-    /// connections. Anything but certificates, such as a private key, is
+    /// which `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and similar then name).
+    /// They do not extend the credential interceptor's upstream trust.
+    /// Anything but certificates, such as a private key, is
     /// refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_ca_roots: Option<String>,
@@ -1741,6 +1772,7 @@ pub struct MachineInfo {
     /// --egress-watchlist`), and stratum handshakes under the built-in label
     /// `stratum` (a miner logging in to its pool, whatever the pool), and
     /// `tls-unreadable` for a TLS opening whose server name cannot be read
+    /// and `dns-unreadable` for a DNS query whose question cannot be read
     /// while a watchlist is attached, grouped by label and destination, latest
     /// first. Omitted when there are none. Recorded by the host-side network stack the
     /// guest cannot reach, for virtio-net machines.
@@ -1807,8 +1839,9 @@ pub struct MachineInfo {
     pub shared_memory_mapped_mb: Option<u64>,
     /// Actual host disk consumed by this machine's data dir, in MiB (real blocks of
     /// the sparse disk images, not provisioned capacity). An instantaneous gauge the
-    /// control integrates over time for active-disk billing. Omitted when the data
-    /// dir can't be read.
+    /// control integrates over time for active-disk billing, measured at most every
+    /// 30 seconds. Omitted when the data dir can't be read or is still being
+    /// measured for the first time.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(example = 256)]
     pub disk_used_mb: Option<u64>,
@@ -2304,6 +2337,13 @@ pub struct ForkRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(example = 8)]
     pub siblings: Option<u32>,
+    /// Names for the clones the child gets of its source's volumes, by where
+    /// the source mounts each (`/` for the machine's own disk), in the source
+    /// volume's namespace. A volume named here is the caller's: deleting the
+    /// child leaves it in the store, so the child can move to another host
+    /// with it. A clone not named here is deleted with the child.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub volume_names: std::collections::BTreeMap<String, String>,
 }
 
 /// Preferred public name for [`ForkRequest`].

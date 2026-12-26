@@ -290,6 +290,18 @@ impl EmbeddedRuntime {
         self.pause_machine_inner(name, None)
     }
 
+    /// Export a paused machine for another host, including RAM and disk layers
+    /// kept outside the local pause file. Leaves the local resume point intact.
+    pub fn export_paused_checkpoint(&self, name: &str, output: &std::path::Path) -> Result<()> {
+        let export = self.with_name_lock(name, || {
+            let _operation = crate::agent::fork::lock_saved_execution(name)?;
+            let _source = crate::agent::fork::lock_fork_source(name)?;
+            let record = control::get_record(&self.db, name)?;
+            crate::portable_checkpoint::PausedExport::prepare(&record)
+        })?;
+        export.write_to(output)
+    }
+
     /// Retry a durable pause without ever pausing a later resumed execution.
     pub fn pause_machine_with_operation(&self, name: &str, operation: &str) -> Result<()> {
         if operation.is_empty()
@@ -687,8 +699,8 @@ impl EmbeddedRuntime {
 
     /// Reclaim shim-managed sandbox VMs whose process is gone (node reboot or a
     /// shim crash left the record + disks behind). See
-    /// [`control::reconcile_runtime_machines`]. Returns the count reclaimed.
-    pub fn reconcile_runtime_machines(&self) -> Result<usize> {
+    /// [`control::reconcile_runtime_machines`]. Returns the names reclaimed.
+    pub fn reconcile_runtime_machines(&self) -> Result<Vec<String>> {
         control::reconcile_runtime_machines(&self.db)
     }
 
@@ -754,7 +766,7 @@ impl EmbeddedRuntime {
     ) -> Result<()> {
         let _admission = self.db.admit_workload_mutation(Some(name), &[])?;
         self.with_name_lock(name, || {
-            let startup_lock = crate::agent::fork::lock_fork_source(name)?;
+            let startup_lock = crate::agent::fork::lock_fork_source_to_start(name)?;
             if control::get_record(&self.db, name)?
                 .paused_checkpoint
                 .is_some()
@@ -1572,7 +1584,7 @@ impl EmbeddedRuntime {
             let running =
                 crate::agent::state_probe::resolve_state(name, &record) == RecordState::Running;
             let live = running.then(|| values.clone());
-            crate::credentials::supply_values(name, values);
+            crate::credentials::supply_values(name, &record, values);
             match live {
                 Some(values) => crate::agent::apply_live_credential_values(name, &values),
                 None => Ok(()),
@@ -1633,7 +1645,8 @@ impl EmbeddedRuntime {
                 .collect();
             // values this embedder supplied stay with their binding even when it changes their binding's hosts: they
             // are its own, unlike a value the operator handed the running machine, which the change dropped
-            let held = crate::credentials::retain_and_supply_values(name, &keep, values);
+            let held =
+                crate::credentials::retain_and_supply_values(name, &set.record, &keep, values);
             // a deferred binding is not the running machine's yet
             let live_values: std::collections::BTreeMap<_, _> = held
                 .into_iter()
@@ -2695,8 +2708,10 @@ mod tests {
             .map(|b| b.name)
             .collect();
         assert_eq!(names, ["github", "notion"]);
+        let record = control::get_record(&runtime.db, "rebind").unwrap();
         let held = crate::credentials::retain_and_supply_values(
             "rebind",
+            &record,
             &["github", "notion"],
             Default::default(),
         );
@@ -2713,6 +2728,7 @@ mod tests {
             .unwrap();
         let held = crate::credentials::retain_and_supply_values(
             "rebind",
+            &record,
             &["github", "notion"],
             Default::default(),
         );

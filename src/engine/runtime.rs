@@ -100,6 +100,15 @@ impl AgentReader {
 
     /// A caller with a bounded streaming protocol can impose a smaller limit.
     pub(crate) async fn recv_limited(&mut self, limit: usize) -> std::io::Result<AgentResponse> {
+        let body = self.recv_body(limit).await?;
+        let (response, binary) = smolvm_protocol::binary_stream::decode_response(&body)?;
+        if binary {
+            self.1.store(true, Ordering::Release);
+        }
+        Ok(response)
+    }
+
+    async fn recv_body(&mut self, limit: usize) -> std::io::Result<Vec<u8>> {
         let mut header = [0u8; 4];
         self.0.read_exact(&mut header).await?;
         let len = u32::from_be_bytes(header) as usize;
@@ -111,12 +120,21 @@ impl AgentReader {
         }
         let mut body = vec![0u8; len];
         self.0.read_exact(&mut body).await?;
-        let (response, binary) = smolvm_protocol::binary_stream::decode_response(&body)?;
-        if binary {
-            self.1.store(true, Ordering::Release);
-        }
-        Ok(response)
+        Ok(body)
     }
+}
+
+/// List a directory on a fresh connection.
+pub(crate) async fn list_directory(
+    socket: &Path,
+    request: &AgentRequest,
+) -> std::io::Result<smolvm_protocol::binary_stream::DirectoryResponse> {
+    let (mut r, mut w) = connect(socket).await?;
+    w.send(request).await?;
+    let body = tokio::time::timeout(std::time::Duration::from_secs(30), r.recv_body(MAX_FRAME))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "agent did not answer"))??;
+    smolvm_protocol::binary_stream::decode_directory_response(&body)
 }
 
 /// Send one request on a fresh connection and return the agent's reply.

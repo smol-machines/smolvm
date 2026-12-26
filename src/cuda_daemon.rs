@@ -10,7 +10,7 @@
 //! socket isn't already live. The daemon then persists across VMs (it is not
 //! tied to any single VM's boot subprocess) until the host shuts down.
 
-use crate::platform::uds::UdsListener;
+use crate::platform::uds::{UdsListener, UdsStream};
 use smolvm_cuda::host::{serve, serve_with_options, Backend, CpuBackend, GpuBackend, ServeOptions};
 use std::io;
 use std::io::{Read, Write};
@@ -37,10 +37,28 @@ const CLONE_WORKER_CAPABILITY_FILE: &str = "daemon.capability";
 /// unrelated machines share a CUDA process or context.
 pub const CUDA_DOMAIN_ENV: &str = "SMOLVM_CUDA_DOMAIN";
 
+/// Where the daemons keep their sockets, spawn locks, worker status files and
+/// domain records.
 fn data_root() -> PathBuf {
-    std::env::var_os("SMOLVM_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("smolvm"))
+    data_root_in(
+        std::env::var_os("SMOLVM_DATA_DIR"),
+        &crate::agent::vm_cache_root(),
+    )
+}
+
+/// `SMOLVM_DATA_DIR` when one is named, otherwise the parent of the machines'
+/// data directories, which follows the data root a root `serve` or an embedder
+/// selects by moving `HOME` alone. Never the shared temporary directory: every
+/// VMM can write there, so one could own `/tmp/smolvm` before the daemon, which
+/// works in this directory by path and as root.
+fn data_root_in(data_dir: Option<std::ffi::OsString>, vm_cache_root: &Path) -> PathBuf {
+    match data_dir {
+        Some(root) => PathBuf::from(root),
+        None => vm_cache_root
+            .parent()
+            .unwrap_or(vm_cache_root)
+            .to_path_buf(),
+    }
 }
 
 /// A domain is a short name usable in a socket path.
@@ -83,10 +101,18 @@ fn socket_domain(sock: &Path) -> Option<String> {
 /// Whether a peer running as `uid` may use `domain`'s daemon: root or this
 /// daemon's own user (smolvm itself, and VMMs not given a uid of their own),
 /// or a VMM whose machine the host's uid registry names and whose recorded
-/// domain is `domain`. A clone sharing its golden's uid resolves to the golden.
-fn peer_in_domain(uid: u32, domain: &str, uid_registry: &Path, records: &Path) -> bool {
+/// domain is `domain`. A clone sharing its golden's uid resolves to the golden,
+/// also once it has been stopped and started into a domain of its own, so the
+/// domain's own machine is known by `machine_uid` ([`domain_machine_uid`]).
+fn peer_in_domain(
+    uid: u32,
+    domain: &str,
+    uid_registry: &Path,
+    records: &Path,
+    machine_uid: Option<u32>,
+) -> bool {
     // SAFETY: geteuid has no preconditions.
-    if uid == 0 || uid == unsafe { libc::geteuid() } {
+    if uid == 0 || uid == unsafe { libc::geteuid() } || Some(uid) == machine_uid {
         return true;
     }
     let Ok(machine) = std::fs::read_to_string(uid_registry.join(uid.to_string())) else {
@@ -96,6 +122,15 @@ fn peer_in_domain(uid: u32, domain: &str, uid_registry: &Path, records: &Path) -
     valid_domain(machine)
         && std::fs::read_to_string(records.join(machine))
             .is_ok_and(|recorded| recorded.trim() == domain)
+}
+
+/// The uid that the machine `domain` is named after runs as: the owner of its
+/// directory, which the host gives to the machine's VMM.
+fn domain_machine_uid(domain: &str) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = crate::agent::vm_cache_root().join(domain);
+    let metadata = std::fs::symlink_metadata(dir).ok()?;
+    metadata.is_dir().then(|| metadata.uid())
 }
 
 /// Where the host records each machine's domain: beside the sockets, not in
@@ -205,22 +240,35 @@ fn configure_daemon_socket_access(
     std::fs::set_permissions(sock, std::fs::Permissions::from_mode(mode))
 }
 
+#[cfg(target_os = "linux")]
+fn bind_with_mode(path: &Path, mode: u32) -> io::Result<UdsListener> {
+    UdsListener::bind_with_mode(path, mode)
+}
+
+/// macOS cannot set the mode of an unbound socket. It is bound in a directory
+/// only this user can enter, and moved to `path` once its mode is set: the
+/// umask would do, but applies to what other threads create meanwhile.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn bind_with_mode(path: &Path, mode: u32) -> io::Result<UdsListener> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let private = tempfile::Builder::new().prefix(".s").tempdir_in(parent)?;
+    let staged = private.path().join("s");
+    let listener = UdsListener::bind(&staged)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode))?;
+    std::fs::rename(&staged, path)?;
+    Ok(listener)
+}
+
 #[cfg(unix)]
 fn bind_daemon_listener(sock: &Path) -> io::Result<UdsListener> {
     let (mode, group) = current_daemon_socket_access()?;
-    // AF_UNIX socket nodes start at 0777 minus umask. Restrict the node during
-    // bind/listen itself so an unrelated process cannot queue a connection in
-    // the interval before the final ownership update.
-    let socket_umask = libc::mode_t::try_from(0o777_u32 & !mode).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid CUDA daemon socket mode",
-        )
-    })?;
-    let old_umask = unsafe { libc::umask(socket_umask) };
-    let listener = UdsListener::bind(sock);
-    unsafe { libc::umask(old_umask) };
-    let listener = listener?;
+    // Restrict the node as it is created, so an unrelated process cannot queue
+    // a connection in the interval before the final ownership update.
+    // A path too long for a socket address is bound through a private alias
+    // directory.
+    let address = krun_socket::SocketPath::new(sock)?;
+    let listener = bind_with_mode(address.path(), mode)?;
     configure_daemon_socket_access(sock, mode, group)?;
     Ok(listener)
 }
@@ -1283,7 +1331,7 @@ pub fn run_mps_supervisor(fd: i32) -> io::Result<()> {
 
 /// True if a daemon is already listening on `sock` (a probe connect succeeds).
 fn is_alive(sock: &Path) -> bool {
-    UnixStream::connect(sock).is_ok()
+    UdsStream::connect(sock).is_ok()
 }
 
 /// How long the daemon may sit with ZERO open connections before it exits and
@@ -1616,38 +1664,12 @@ pub fn run(sock: &Path) -> io::Result<()> {
                         for stream in tcp.incoming() {
                             match stream {
                                 Ok(s) => {
-                                    let _ = s.set_nodelay(true); // low-latency RPC
-                                                                 // Path 3: a REMOTE isolating fork clone (its VM
-                                                                 // proxies here over TCP) gets a worker process
-                                                                 // exactly like a local one — the golden's memory
-                                                                 // and the clone worker both live on THIS GPU
-                                                                 // host; only the RPC crosses the network.
-                                    #[cfg(unix)]
-                                    let policy = {
-                                        use std::os::unix::io::AsRawFd;
-                                        // Clone-marked connections (preamble from the
-                                        // remote clone VM's proxy) route to a worker or
-                                        // are rejected; a golden's reconnect (token, no
-                                        // preamble) falls through to in-daemon serving.
-                                        let mut policy = consume_policy_preamble(s.as_raw_fd());
-                                        // A ring dir names a directory on the
-                                        // advertiser's host and this peer has no
-                                        // verified identity: consumed, never honored.
-                                        let _ = consume_ring_dir_preamble(s.as_raw_fd());
-                                        if route_clone_connection(
-                                            s.as_raw_fd(),
-                                            None,
-                                            None,
-                                            &mut policy,
-                                        ) {
-                                            drop(s); // worker owns it / rejected
-                                            continue;
-                                        }
-                                        policy
-                                    };
-                                    #[cfg(not(unix))]
-                                    let policy = ServeOptions::default();
-                                    spawn_serve(s, &active_tcp, None, None, policy, None);
+                                    let active = active_tcp.clone();
+                                    // On its own thread: see `route_and_serve`.
+                                    thread::Builder::new()
+                                        .name("cuda-daemon-route".into())
+                                        .spawn(move || route_and_serve_tcp(s, &active))
+                                        .ok();
                                 }
                                 Err(e) => {
                                     tracing::debug!(error = %e, "CUDA daemon TCP accept error")
@@ -1675,16 +1697,18 @@ pub fn run(sock: &Path) -> io::Result<()> {
     let domain_records = domain_record_dir();
     for stream in listener.incoming() {
         match stream {
-            // Count the connection open for the whole serve loop so a frozen golden
-            // (idle but connected) keeps the daemon alive for its clones.
             Ok(stream) => {
                 #[cfg(unix)]
                 if let Some(domain) = domain.as_deref() {
                     use std::os::unix::io::AsRawFd;
                     let admitted = match peer_credentials(stream.as_raw_fd()) {
-                        Some((_, uid)) => {
-                            peer_in_domain(uid, domain, &uid_registry, &domain_records)
-                        }
+                        Some((_, uid)) => peer_in_domain(
+                            uid,
+                            domain,
+                            &uid_registry,
+                            &domain_records,
+                            domain_machine_uid(domain),
+                        ),
                         // No per-VM uids to tell machines apart off Linux.
                         None => !cfg!(target_os = "linux"),
                     };
@@ -1696,53 +1720,11 @@ pub fn run(sock: &Path) -> io::Result<()> {
                         continue;
                     }
                 }
-                // Path 3 (M1): an isolating fork clone (its VM's proxy sends a
-                // clone preamble) is served in its own worker PROCESS (own
-                // context/UVA) so it can hold memory at the golden's exact VAs.
-                // A GOLDEN's reconnect — same lineage token, NO preamble —
-                // falls through and resumes in-daemon: routing it to a worker
-                // would silently serve it a reconstructed COPY of its memory.
-                // Only fires under SMOLVM_CUDA_FORK_WORKERS; otherwise legacy.
-                #[cfg(unix)]
-                let (guest_ram, ring_dir, policy, golden_connection) = {
-                    use std::os::unix::io::AsRawFd;
-                    let mut policy = consume_policy_preamble(stream.as_raw_fd());
-                    // Every pid and directory a client advertises is bound to
-                    // the peer the kernel reports for this connection: its
-                    // VMM's own pid, and ring files only its own user owns.
-                    let peer = peer_credentials(stream.as_raw_fd());
-                    let ram = consume_ram_preamble(stream.as_raw_fd())
-                        .filter(|(pid, _)| advert_pid_is_peer(*pid, peer, "guest-RAM"));
-                    let rdir = consume_ring_dir_preamble(stream.as_raw_fd())
-                        .and_then(|path| RingDir::bind(path, peer));
-                    let procmem = consume_procmem_preamble(stream.as_raw_fd())
-                        .filter(|(pid, _)| advert_pid_is_peer(*pid, peer, "clone live-RAM"));
-                    if route_clone_connection(
-                        stream.as_raw_fd(),
-                        rdir.as_ref(),
-                        procmem,
-                        &mut policy,
-                    ) {
-                        drop(stream); // worker owns it / rejected
-                        continue;
-                    }
-                    let golden_connection = ram.as_ref().map(|(pid, _)| {
-                        let token = peek_clone_token(stream.as_raw_fd()).unwrap_or(0);
-                        (*pid, token, stream.as_raw_fd())
-                    });
-                    (ram, rdir, policy, golden_connection)
-                };
-                #[cfg(not(unix))]
-                let (guest_ram, ring_dir, policy, golden_connection) =
-                    (None, None::<RingDir>, ServeOptions::default(), None);
-                spawn_serve(
-                    stream,
-                    &active,
-                    guest_ram,
-                    ring_dir,
-                    policy,
-                    golden_connection,
-                );
+                let active = active.clone();
+                thread::Builder::new()
+                    .name("cuda-daemon-route".into())
+                    .spawn(move || route_and_serve(stream, &active))
+                    .ok();
             }
             Err(e) => tracing::debug!(error = %e, "CUDA daemon accept error"),
         }
@@ -1750,16 +1732,122 @@ pub fn run(sock: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Route one accepted connection and serve it, on a thread of its own: routing
+/// reads the connection's first bytes, some of which the guest sends, so a guest
+/// that sends none holds up its own connection and not the accept loop.
+fn route_and_serve(stream: UdsStream, active: &Arc<AtomicUsize>) {
+    // Counted open from here on, so the idle watchdog never takes a daemon with
+    // a connection still being routed, and a frozen golden (idle but connected)
+    // keeps the daemon alive for its clones.
+    let _routing = ConnGuard::new(active);
+    // Path 3 (M1): an isolating fork clone (its VM's proxy sends a
+    // clone preamble) is served in its own worker PROCESS (own
+    // context/UVA) so it can hold memory at the golden's exact VAs.
+    // A GOLDEN's reconnect — same lineage token, NO preamble —
+    // falls through and resumes in-daemon: routing it to a worker
+    // would silently serve it a reconstructed COPY of its memory.
+    // Only fires under SMOLVM_CUDA_FORK_WORKERS; otherwise legacy.
+    #[cfg(unix)]
+    let (guest_ram, ring_dir, policy, golden_connection) = {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let mut policy = consume_policy_preamble(fd);
+        // Every pid and directory a client advertises is bound to
+        // the peer the kernel reports for this connection: its
+        // VMM's own pid, and ring files only its own user owns.
+        // The memory behind that pid is opened here, once, while
+        // the binding can be checked; whoever serves the
+        // connection gets the descriptor, never a pid to open.
+        let peer = peer_credentials(fd);
+        let ram = consume_ram_preamble(fd);
+        let rdir = consume_ring_dir_preamble(fd);
+        let procmem = consume_procmem_preamble(fd);
+        let clone = consume_clone_preamble(fd);
+        // These adverts are host facts (whose RAM, which ring dir, whose
+        // worker) that only the proxy may state. It closes them with the
+        // marker; without one, the guest's own bytes could stand in for an
+        // advert the proxy did not send. Everything past the marker is the
+        // guest's and goes to the RPC loop unparsed.
+        match consume_host_adverts_end(fd) {
+            HostAdvertsEnd::Found => {}
+            HostAdvertsEnd::Closed => return, // `is_alive` probe
+            HostAdvertsEnd::Missing => {
+                tracing::warn!(
+                    "dropped a CUDA connection that did not end its adverts: \
+                     its machine was started by an older smolvm and needs a restart"
+                );
+                return;
+            }
+        }
+        let ram = ram.and_then(|advert| PeerRam::bind(advert, peer, "guest-RAM"));
+        let rdir = rdir.and_then(|path| RingDir::bind(path, peer));
+        let procmem = procmem.and_then(|advert| PeerRam::bind(advert, peer, "clone live-RAM"));
+        if route_clone_connection(fd, clone, rdir.as_ref(), procmem, &mut policy) {
+            return; // worker owns it / rejected
+        }
+        let golden_connection = ram.as_ref().map(|ram| {
+            let token = peek_clone_token(fd).unwrap_or(0);
+            (ram.pid(), token, fd)
+        });
+        (ram, rdir, policy, golden_connection)
+    };
+    #[cfg(not(unix))]
+    let (guest_ram, ring_dir, policy, golden_connection) =
+        (None, None::<RingDir>, ServeOptions::default(), None);
+    spawn_serve(
+        stream,
+        active,
+        guest_ram,
+        ring_dir,
+        policy,
+        golden_connection,
+    );
+}
+
+/// [`route_and_serve`] for the network transport.
+fn route_and_serve_tcp(stream: std::net::TcpStream, active: &Arc<AtomicUsize>) {
+    let _routing = ConnGuard::new(active);
+    let _ = stream.set_nodelay(true); // low-latency RPC
+
+    // Path 3: a REMOTE isolating fork clone (its VM proxies here over TCP) gets
+    // a worker process exactly like a local one — the golden's memory and the
+    // clone worker both live on THIS GPU host; only the RPC crosses the network.
+    #[cfg(unix)]
+    let policy = {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        // Clone-marked connections (preamble from the remote clone VM's proxy)
+        // route to a worker or are rejected; a golden's reconnect (token, no
+        // preamble) falls through to in-daemon serving.
+        let mut policy = consume_policy_preamble(fd);
+        // A ring dir names a directory on the advertiser's host and this peer
+        // has no verified identity: consumed, never honored.
+        let _ = consume_ring_dir_preamble(fd);
+        let clone = consume_clone_preamble(fd);
+        // A proxy closes its adverts with the marker; a shim dialing this port
+        // directly (SMOLVM_CUDA_RPC=tcp:) sends neither, so it is not required.
+        let _ = consume_host_adverts_end(fd);
+        if route_clone_connection(fd, clone, None, None, &mut policy) {
+            return; // worker owns it / rejected
+        }
+        policy
+    };
+    #[cfg(not(unix))]
+    let policy = ServeOptions::default();
+    spawn_serve(stream, active, None, None, policy, None);
+}
+
 /// Serve one accepted connection on its own thread with a fresh backend, counting
 /// it against `active` for the idle watchdog. Generic over the stream type so the
 /// local UDS listener and the optional TCP listener share one path.
-/// `guest_ram`: the VM's pid and guest-RAM regions (from the RAM preamble) —
-/// installing them lets GPA memcpys reach guest RAM directly through
-/// `/proc/<pid>/mem` instead of the socket copy.
+/// `guest_ram`: the VM's pid and guest-RAM regions (from the RAM preamble)
+/// with its `/proc/<pid>/mem` as the accept loop opened it — installing them
+/// lets GPA memcpys reach guest RAM directly through that descriptor instead
+/// of the socket copy.
 fn spawn_serve<S>(
     stream: S,
     active: &Arc<AtomicUsize>,
-    guest_ram: Option<GuestRamAdvert>,
+    guest_ram: Option<PeerRam>,
     ring_dir: Option<RingDir>,
     options: ServeOptions,
     #[cfg(unix)] golden_connection: Option<(u32, u64, std::os::unix::io::RawFd)>,
@@ -1778,9 +1866,13 @@ fn spawn_serve<S>(
             #[cfg(unix)]
             let _golden_guard = golden_guard;
             let mut backend = make_backend();
-            if let Some((pid, regions)) = guest_ram {
+            if let Some(PeerRam {
+                advert: (pid, regions),
+                mem: Some(mem),
+            }) = guest_ram
+            {
                 let count = regions.len();
-                if backend.set_guest_ram_procmem(pid, regions) {
+                if backend.set_guest_ram_procmem(mem, regions) {
                     tracing::info!(pid, count, "guest-RAM reachable via /proc/<pid>/mem");
                 }
             }
@@ -1801,10 +1893,8 @@ fn spawn_serve<S>(
 type ProcMemAdvert = (u32, Vec<(u64, u64, u64)>);
 type GuestRamAdvert = (u32, Vec<(u64, u64, u64)>);
 
-/// Flags for the accept-loop preamble/Init peeks. The accepted socket is
-/// blocking, so a plain `MSG_PEEK` waits indefinitely on a client that connects
-/// and sends nothing — and these peeks run on the accept loop, so that one client
-/// would stall every other connection. Each peek loop already retries a short
+/// Flags for the preamble/Init peeks. The accepted socket is blocking, so a plain
+/// `MSG_PEEK` waits indefinitely on a client that connects and sends nothing. Each peek loop already retries a short
 /// read for ~1s; with `MSG_DONTWAIT` an empty socket is just another short read
 /// (`-1`/`EAGAIN`), so the loop's bound applies to it too.
 #[cfg(unix)]
@@ -1859,6 +1949,63 @@ fn consume_policy_preamble(fd: std::os::unix::io::RawFd) -> ServeOptions {
     }
 }
 
+/// What `consume_host_adverts_end` found next on a just-accepted connection.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostAdvertsEnd {
+    /// The marker; it was consumed and the guest's bytes follow.
+    Found,
+    /// Other bytes (left untouched): a proxy predating the marker, or a peer
+    /// that is not a proxy at all.
+    Missing,
+    /// The peer hung up without sending anything (`is_alive` probes do).
+    Closed,
+}
+
+/// Consume the end-of-adverts marker (`cuda_host::HOST_ADVERTS_END`) the per-VM
+/// proxy writes after its last advert and before the first guest byte. Peek-based
+/// like the advert consumers: anything else stays on the stream.
+#[cfg(unix)]
+fn consume_host_adverts_end(fd: std::os::unix::io::RawFd) -> HostAdvertsEnd {
+    let mut buf = [0u8; 8];
+    let mut n = 0isize;
+    for _ in 0..200 {
+        // SAFETY: MSG_PEEK into a fixed stack buffer on an accepted socket.
+        n = unsafe {
+            libc::recv(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                PEEK_NONBLOCK,
+            )
+        };
+        if n >= 8 || n == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if n == 0 {
+        return HostAdvertsEnd::Closed;
+    }
+    if n < 8 || buf != crate::cuda_host::HOST_ADVERTS_END {
+        return HostAdvertsEnd::Missing;
+    }
+    // SAFETY: consume exactly the marker just observed.
+    let read = unsafe {
+        libc::recv(
+            fd,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+            libc::MSG_WAITALL,
+        )
+    };
+    if read == buf.len() as isize {
+        HostAdvertsEnd::Found
+    } else {
+        HostAdvertsEnd::Missing
+    }
+}
+
 /// Serialize a proc-mem advert into the worker env value (see `procmem_from_env`).
 fn procmem_to_env(pid: u32, regions: &[(u64, u64, u64)]) -> String {
     let mut out = pid.to_string();
@@ -1885,6 +2032,22 @@ fn procmem_from_env() -> Option<ProcMemAdvert> {
         regions.push((g, h, l));
     }
     Some((pid, regions))
+}
+
+/// The clone's open `/proc/<pid>/mem` this worker inherited from its daemon
+/// ([`spawn_clone_worker`]), which opened it at accept while it could tell
+/// whose memory it was. The worker is given the descriptor and never the pid
+/// to open: it may run as root, and the pid may since name another process.
+/// Taken once, after any re-exec, which leaves the descriptor open in its slot.
+#[cfg(unix)]
+fn procmem_fd_from_env() -> Option<std::fs::File> {
+    let fd = std::env::var("SMOLVM_CUDA_CLONE_PROCMEM_FD")
+        .ok()?
+        .parse::<std::os::unix::io::RawFd>()
+        .ok()?;
+    // SAFETY: spawn_clone_worker transfers sole ownership of this inherited
+    // descriptor to the worker and clears CLOEXEC before exec.
+    (fd > 2).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 fn consume_procmem_preamble(fd: std::os::unix::io::RawFd) -> Option<ProcMemAdvert> {
@@ -2052,6 +2215,118 @@ fn advert_pid_matches(pid: u32, peer: Option<(u32, u32)>, me: u32) -> bool {
         Some((peer_pid, _)) => peer_pid == pid,
         None => me != 0,
     }
+}
+
+/// A guest-RAM advert (`SMVGRAM2` or `SMVGPVM1`) bound to the peer that sent
+/// it. `mem` is the advertiser's `/proc/<pid>/mem`, opened once at accept
+/// while the process behind the pid could be told to be the peer's
+/// ([`open_peer_mem`]). Every copy to or from that guest RAM goes through
+/// this descriptor, in the daemon and in the clone worker it is handed to;
+/// the pid is kept for the clone's lifetime and status file and is never
+/// opened again, since by then it may name another process. `mem` is `None`
+/// for the zero-region form, and when the memory could not be opened: the
+/// guest then copies over the socket or the ring.
+#[cfg(unix)]
+struct PeerRam {
+    advert: ProcMemAdvert,
+    mem: Option<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl PeerRam {
+    /// Bind `advert`, received on a connection whose peer is `peer`
+    /// (`(pid, uid)` from the kernel), or `None` when it names a process
+    /// other than that peer ([`advert_pid_is_peer`]).
+    fn bind(advert: ProcMemAdvert, peer: Option<(u32, u32)>, what: &str) -> Option<Self> {
+        let (pid, regions) = &advert;
+        if !advert_pid_is_peer(*pid, peer, what) {
+            return None;
+        }
+        let mem = if regions.is_empty() {
+            None
+        } else {
+            open_peer_mem(*pid, peer, what)
+        };
+        Some(Self { advert, mem })
+    }
+
+    /// The advertiser's pid: the clone's lifetime, never a process to open.
+    fn pid(&self) -> u32 {
+        self.advert.0
+    }
+}
+
+/// Open the memory of `pid`, the peer the kernel reported for a connection,
+/// for the guest-RAM copies its advert asks for. `SO_PEERCRED` is recorded at
+/// connect and outlives the process, so the number may by now belong to
+/// someone else: a thread of this daemon, a worker it spawned, another
+/// machine's VMM. The process is therefore pinned by a pidfd across the open
+/// and the check that it runs entirely as the peer's user
+/// ([`crate::process::runs_only_as`]), the way a machine-named pid is pinned
+/// before it is signalled. The descriptor returned follows that one address
+/// space: not a later owner of the pid, nor an image the process execs.
+#[cfg(target_os = "linux")]
+fn open_peer_mem(pid: u32, peer: Option<(u32, u32)>, what: &str) -> Option<std::fs::File> {
+    // SAFETY: pidfd_open takes a pid and a flags word and returns a new fd.
+    // It refuses a thread id, which is what a reused pid is inside a process.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        tracing::warn!(
+            pid,
+            %error,
+            "ignoring the regions of a {what} advertisement: its process cannot be pinned"
+        );
+        return None;
+    }
+    // SAFETY: a non-negative return is a fresh fd this function owns.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    let mem = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/proc/{pid}/mem"))
+    {
+        Ok(mem) => mem,
+        Err(error) => {
+            tracing::warn!(
+                pid,
+                %error,
+                "{what} advertisement: /proc/<pid>/mem open failed; proc-mem off"
+            );
+            return None;
+        }
+    };
+    // Checked after the open, not before: a process that passed the check
+    // and then exec'd a set-uid image would be opened as that image. Opened
+    // first, the descriptor stays with the image the process left behind.
+    let peers = peer.is_none_or(|(_, uid)| crate::process::runs_only_as(pid as i32, uid));
+    // Still alive after the open and the check: the pid named the pinned
+    // process throughout, since a pid is not reused while its process exists.
+    // SAFETY: a live pidfd, signal 0, no siginfo and no flags.
+    let alive = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    } == 0;
+    if !(peers && alive) {
+        tracing::warn!(
+            pid,
+            ?peer,
+            "ignoring the regions of a {what} advertisement: its pid is no longer the peer's"
+        );
+        return None;
+    }
+    Some(mem)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_peer_mem(_pid: u32, _peer: Option<(u32, u32)>, _what: &str) -> Option<std::fs::File> {
+    // No /proc/<pid>/mem to reach guest RAM through.
+    None
 }
 
 /// Consume a ring-dir advertisement (`SMVRDIR1` + u16 len + host path) if
@@ -2270,13 +2545,13 @@ fn make_backend() -> Box<dyn Backend> {
     }
 }
 
-/// Per-thread state that cannot use the clone worker's process-global fallback.
-/// Module/function images and stream/event maps are installed process-wide by
-/// `set_handle_trans`, so copying them into every attached channel is wasteful.
-type CloneChannelSeed = (
-    Option<std::collections::HashMap<u64, u64>>,
-    Vec<(u64, u64, u64)>,
-);
+/// State handed to every attached channel of the clone worker: the staged
+/// allocation translations. Module/function images and stream/event maps are
+/// installed process-wide by `set_handle_trans`, so copying them into every
+/// attached channel is wasteful. The VMM handle map is installed process-wide
+/// by `set_vmm_trans` and must NOT be copied: a release consumes its entry, and
+/// a channel with its own copy would release the same allocation again.
+type CloneChannelSeed = Vec<(u64, u64, u64)>;
 
 struct CloneWorkerReadiness {
     vm_pid: Option<u32>,
@@ -2422,7 +2697,9 @@ pub fn run_clone_worker(fd: std::os::unix::io::RawFd) -> io::Result<()> {
     let _ = backend.primary_ctx_retain(clone_dev);
     // Clone transport: consume the proc-mem advert (SMVGPVM1) the clone proxy
     // sent right after its clone preamble, so D2H/H2D reach the clone's LIVE
-    // guest RAM via /proc/<pid>/mem instead of the ring-copy fallback.
+    // guest RAM via /proc/<pid>/mem instead of the ring-copy fallback. The
+    // daemon opened that file when it accepted the advert; this worker only
+    // ever uses the descriptor it was handed.
     if let Some((pid, regions)) = clone_procmem {
         let n = regions.len();
         if regions.is_empty() {
@@ -2430,7 +2707,9 @@ pub fn run_clone_worker(fd: std::os::unix::io::RawFd) -> io::Result<()> {
                 pid,
                 "cuda clone-worker: tracking clone VM lifetime before live-RAM attach"
             );
-        } else if backend.set_guest_ram_procmem(pid, regions) {
+        } else if procmem_fd_from_env()
+            .is_some_and(|mem| backend.set_guest_ram_procmem(mem, regions))
+        {
             tracing::info!(
                 pid,
                 count = n,
@@ -2443,10 +2722,6 @@ pub fn run_clone_worker(fd: std::os::unix::io::RawFd) -> io::Result<()> {
             );
         }
     }
-    // Seed state for late-attached guest channels (see the attach listener
-    // below). VMM handle translation is thread-local; module/function and
-    // stream/event translation have process-global fallbacks.
-    let mut seed_vmm: Option<std::collections::HashMap<u64, u64>> = None;
     // M2: reconstruct the golden's memory at its exact VAs from the layout the
     // daemon passed (SMOLVM_CUDA_CLONE_LAYOUT) + the golden's physical exported to
     // fds 4.. — BEFORE serving, so the clone's inherited pointers are valid verbatim.
@@ -2458,10 +2733,11 @@ pub fn run_clone_worker(fd: std::os::unix::io::RawFd) -> io::Result<()> {
             vmm_handles = vmm_trans.len(),
             "cuda clone-worker: reconstructed golden memory at its VAs"
         );
-        seed_vmm = Some(vmm_trans.clone());
         // The clone unmaps/releases inherited chunks by their GOLDEN handle
         // values (torch expandable_segments trims segments under pressure);
         // untranslated, cuMemRelease segfaults on the foreign-context handle.
+        // Installed once for the process: late-attached channels (see the
+        // attach listener below) share this map rather than getting a copy.
         smolvm_cuda::host::set_vmm_trans(vmm_trans);
         // Barrier: VMM reconstruction must fully settle before the clone runs, or a
         // later cuModuleLoadData surfaces a sticky async fault from the copies.
@@ -2579,8 +2855,7 @@ pub fn run_clone_worker(fd: std::os::unix::io::RawFd) -> io::Result<()> {
         .ok()
         .and_then(|v| v.parse::<std::os::unix::io::RawFd>().ok())
     {
-        let seed_alloc = smolvm_cuda::host::worker_alloc_trans_snapshot();
-        let seed = std::sync::Arc::new((seed_vmm, seed_alloc));
+        let seed = std::sync::Arc::new(smolvm_cuda::host::worker_alloc_trans_snapshot());
         Some(spawn_clone_attach_listener(
             ctrl,
             clone_dev,
@@ -2774,35 +3049,35 @@ fn clone_worker_idle_timeout_from(value: Option<&str>) -> Duration {
 }
 
 /// Serve one late-attached guest channel inside the clone worker. Own backend
-/// handle, same primary context (same UVA space), and only the thread-local
-/// translations that lack process-global fallbacks.
+/// handle, same primary context (same UVA space), and the process-global
+/// translations every other channel of the worker resolves through.
 #[cfg(unix)]
 #[allow(clippy::type_complexity)]
 fn serve_attached_channel(
     fd: std::os::unix::io::RawFd,
     dev: i32,
     seed: &CloneChannelSeed,
-    attached_procmem: Option<ProcMemAdvert>,
+    attached_procmem: Option<PeerRam>,
 ) {
     use std::os::unix::io::FromRawFd;
     let mut backend = make_backend();
     let _ = backend.init();
     let _ = backend.primary_ctx_retain(dev);
-    if let Some((pid, regions)) = attached_procmem
-        .or_else(procmem_from_env)
-        .filter(|(_, regions)| !regions.is_empty())
+    // Only the memory the daemon opened for this very connection's peer. A
+    // channel that advertised none gets none: the pid the worker was spawned
+    // for is not opened here, where it may name another process by now.
+    if let Some(PeerRam {
+        advert: (_, regions),
+        mem: Some(mem),
+    }) = attached_procmem
     {
-        backend.set_guest_ram_procmem(pid, regions);
+        backend.set_guest_ram_procmem(mem, regions);
     }
     // File-ring transport: attached channels serve on their own threads, and
     // the ring dir is per-worker (thread-local install per serve thread).
     install_ring_dir(ring_dir_from_env());
-    let (vmm, alloc) = seed;
-    if let Some(v) = vmm {
-        smolvm_cuda::host::set_vmm_trans(v.clone());
-    }
-    if !alloc.is_empty() {
-        smolvm_cuda::host::set_worker_alloc_trans(alloc.clone());
+    if !seed.is_empty() {
+        smolvm_cuda::host::set_worker_alloc_trans(seed.clone());
     }
     let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -3887,6 +4162,15 @@ fn clone_worker_registry() -> &'static Mutex<std::collections::HashMap<(u64, u64
     REG.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Live worker processes one clone may hold. A clone gets a worker for each
+/// process layout its guest names by lineage token, and the guest decides how
+/// many layouts exist (every token-less Init registers one). A worker is a host
+/// process with its own CUDA context; it is this daemon's child, so the clone
+/// VM's cgroup limits do not cover it, and it stays until that VMM exits. The
+/// count is therefore bounded here rather than left to the guest.
+#[cfg(unix)]
+const MAX_CLONE_WORKERS_PER_CLONE: usize = 32;
+
 fn daemon_has_live_cuda_clients(connections: usize, workers: usize, snapshots: usize) -> bool {
     connections > 0 || workers > 0 || snapshots > 0
 }
@@ -4206,6 +4490,17 @@ fn unique_live_clone_worker(
     }
 }
 
+#[cfg(unix)]
+fn live_workers_of_clone(
+    reg: &std::collections::HashMap<(u64, u64), CloneWorkerEntry>,
+    clone_id: u64,
+    mut is_live: impl FnMut(u32) -> bool,
+) -> usize {
+    reg.iter()
+        .filter(|&(&(_, cid), &(pid, _))| cid == clone_id && is_live(pid))
+        .count()
+}
+
 fn clone_worker_share_env(requested: bool, configured: Option<&str>) -> Option<&'static str> {
     if matches!(configured, Some("0" | "false" | "off")) {
         Some("0")
@@ -4239,20 +4534,22 @@ fn disabled_worker_route(flags: u8, workers: bool, isolate: bool) -> Option<bool
     (!workers || !isolate).then_some(flags & 2 != 0)
 }
 
-/// Route one just-accepted connection: strip the clone preamble (always), and
-/// when it marks an isolating fork clone, spawn/refuse its worker. Returns
-/// `true` when the connection was consumed (routed or rejected); `false` means
-/// the caller serves it normally — including a GOLDEN's own reconnect, whose
-/// token-bearing Init WITHOUT the preamble must resume in-daemon (a worker
-/// would silently serve it a reconstructed COPY of its memory).
+/// Route one just-accepted connection by its clone preamble (already stripped
+/// by the accept loop, always): when it marks an isolating fork clone,
+/// spawn/refuse its worker. Returns `true` when the connection was consumed
+/// (routed or rejected); `false` means the caller serves it normally —
+/// including a GOLDEN's own reconnect, whose token-bearing Init WITHOUT the
+/// preamble must resume in-daemon (a worker would silently serve it a
+/// reconstructed COPY of its memory).
 #[cfg(unix)]
 fn route_clone_connection(
     fd: std::os::unix::io::RawFd,
+    clone: Option<(u64, u8)>,
     ring_dir: Option<&RingDir>,
-    procmem: Option<ProcMemAdvert>,
+    procmem: Option<PeerRam>,
     options: &mut ServeOptions,
 ) -> bool {
-    let Some((clone_id, flags)) = consume_clone_preamble(fd) else {
+    let Some((clone_id, flags)) = clone else {
         return false;
     };
     // Shared-context clones fall through to ordinary serving, while isolated
@@ -4296,8 +4593,8 @@ fn route_clone_connection(
         }
         let tokens = smolvm_cuda::host::layout_tokens();
         if tokens.is_empty() {
-            if let Some((vm_pid, _)) = procmem.as_ref() {
-                if let Err(error) = publish_clone_worker_status(*vm_pid, CloneWorkerStatus::Ready) {
+            if let Some(vm_pid) = procmem.as_ref().map(PeerRam::pid) {
+                if let Err(error) = publish_clone_worker_status(vm_pid, CloneWorkerStatus::Ready) {
                     tracing::warn!(vm_pid, %error, "failed to publish empty CUDA clone readiness");
                 }
             }
@@ -4308,7 +4605,7 @@ fn route_clone_connection(
             return true;
         }
         let mut memory_tokens = Vec::new();
-        let clone_vm_pid = procmem.as_ref().map_or(0, |(pid, _)| *pid);
+        let clone_vm_pid = procmem.as_ref().map_or(0, PeerRam::pid);
         for token in tokens {
             if retain_metadata_layout_for_clone(token, clone_id, clone_vm_pid) {
                 tracing::info!(
@@ -4322,9 +4619,9 @@ fn route_clone_connection(
         }
         let [token] = memory_tokens.as_slice() else {
             if memory_tokens.is_empty() {
-                if let Some((vm_pid, _)) = procmem.as_ref() {
+                if let Some(vm_pid) = procmem.as_ref().map(PeerRam::pid) {
                     if let Err(error) =
-                        publish_clone_worker_status(*vm_pid, CloneWorkerStatus::Ready)
+                        publish_clone_worker_status(vm_pid, CloneWorkerStatus::Ready)
                     {
                         tracing::warn!(vm_pid, %error, "failed to publish metadata-only CUDA clone readiness");
                     }
@@ -4343,7 +4640,7 @@ fn route_clone_connection(
             share_weights,
             preload_modules,
             ring_dir,
-            procmem.clone(),
+            procmem.as_ref(),
             *options,
         ) {
             Ok((pid, ctrl)) => {
@@ -4359,8 +4656,8 @@ fn route_clone_connection(
                 true
             }
             Err(e) => {
-                if let Some((vm_pid, _)) = procmem.as_ref() {
-                    let _ = publish_clone_worker_status(*vm_pid, CloneWorkerStatus::Failed);
+                if let Some(vm_pid) = procmem.as_ref().map(PeerRam::pid) {
+                    let _ = publish_clone_worker_status(vm_pid, CloneWorkerStatus::Failed);
                 }
                 tracing::warn!(error = %e, token, clone_id, "warm dial: process worker spawn failed");
                 true
@@ -4513,13 +4810,30 @@ fn route_clone_connection(
             }
         }
     }
+    // Every lookup above missed, so this token would cost a new process. The
+    // token is the guest's choice and so is the number of layouts it can name;
+    // the clone id comes from the VMM's proxy. Refuse once this clone holds its
+    // share of workers instead of spawning one per token the guest presents.
+    let workers = live_workers_of_clone(&reg, clone_id, |pid| {
+        // SAFETY: kill(pid, 0) — pure liveness probe, no signal delivered.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    });
+    if workers >= MAX_CLONE_WORKERS_PER_CLONE {
+        tracing::warn!(
+            token,
+            clone_id,
+            workers,
+            "clone already holds the maximum number of worker processes; rejecting the connection"
+        );
+        return true; // consumed: caller drops the stream (fail fast)
+    }
     match spawn_clone_worker(
         fd,
         token,
         share_weights,
         preload_modules,
         ring_dir,
-        procmem.clone(),
+        procmem.as_ref(),
         *options,
     ) {
         Ok((pid, ctrl)) => {
@@ -4535,8 +4849,8 @@ fn route_clone_connection(
             maybe_evict_frozen_golden(token, options, &reg);
         }
         Err(e) => {
-            if let Some((vm_pid, _)) = procmem.as_ref() {
-                let _ = publish_clone_worker_status(*vm_pid, CloneWorkerStatus::Failed);
+            if let Some(vm_pid) = procmem.as_ref().map(PeerRam::pid) {
+                let _ = publish_clone_worker_status(vm_pid, CloneWorkerStatus::Failed);
             }
             // REJECT rather than serve in-process: this IS an isolating clone
             // (preamble matched), and the legacy shared path can't serve it —
@@ -4614,18 +4928,23 @@ fn decode_attach_procmem(data: &[u8]) -> io::Result<Option<ProcMemAdvert>> {
 /// SCM_RIGHTS-send one fd plus the accepted clone connection's live-RAM
 /// advert. A warm-spawned worker predates that advert, so forwarding it here
 /// is what lets late-attached channels use the clone's COW guest pages rather
-/// than failing every GPA copy with CUDA_ERROR_NOT_FOUND.
+/// than failing every GPA copy with CUDA_ERROR_NOT_FOUND. The advertiser's
+/// memory travels as a second fd, the one the accept loop opened for the
+/// connection's peer: the worker is never left to open the advertised pid.
 #[cfg(unix)]
 fn send_fd(
     chan: std::os::unix::io::RawFd,
     fd: std::os::unix::io::RawFd,
-    procmem: Option<&ProcMemAdvert>,
+    procmem: Option<&PeerRam>,
 ) -> io::Result<()> {
-    let mut data = encode_attach_procmem(procmem);
+    let mut data = encode_attach_procmem(procmem.map(|ram| &ram.advert));
     let mut iov = libc::iovec {
         iov_base: data.as_mut_ptr() as *mut libc::c_void,
         iov_len: data.len(),
     };
+    let mem = procmem.and_then(|ram| ram.mem.as_ref());
+    let fds = [fd, mem.map_or(-1, |mem| mem.as_raw_fd())];
+    let fds_len = if mem.is_some() { 8 } else { 4 };
     // SAFETY: standard sendmsg with a single SCM_RIGHTS cmsg over buffers that
     // outlive the call; CMSG_* macros compute the layout.
     unsafe {
@@ -4634,12 +4953,16 @@ fn send_fd(
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cmsgbuf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = libc::CMSG_SPACE(4) as _;
+        msg.msg_controllen = libc::CMSG_SPACE(fds_len) as _;
         let c = libc::CMSG_FIRSTHDR(&msg);
         (*c).cmsg_level = libc::SOL_SOCKET;
         (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(4) as _;
-        std::ptr::copy_nonoverlapping(&fd as *const i32 as *const u8, libc::CMSG_DATA(c), 4);
+        (*c).cmsg_len = libc::CMSG_LEN(fds_len) as _;
+        std::ptr::copy_nonoverlapping(
+            fds.as_ptr() as *const u8,
+            libc::CMSG_DATA(c),
+            fds_len as usize,
+        );
         let n = libc::sendmsg(chan, &msg, 0);
         if n < 0 {
             return Err(io::Error::last_os_error());
@@ -4654,26 +4977,27 @@ fn send_fd(
     Ok(())
 }
 
-/// Blocking receive of one SCM_RIGHTS fd and its optional live-RAM advert;
-/// `Err` on close/garbage ends the worker's attach listener.
+/// Blocking receive of one SCM_RIGHTS fd and its optional live-RAM advert,
+/// with the advertiser's open memory as a second fd when the daemon bound
+/// one; `Err` on close/garbage ends the worker's attach listener.
 #[cfg(unix)]
 fn recv_fd(
     chan: std::os::unix::io::RawFd,
-) -> io::Result<(std::os::unix::io::RawFd, Option<ProcMemAdvert>)> {
+) -> io::Result<(std::os::unix::io::RawFd, Option<PeerRam>)> {
     let mut data = [0u8; 4096];
     let mut iov = libc::iovec {
         iov_base: data.as_mut_ptr() as *mut libc::c_void,
         iov_len: data.len(),
     };
-    // SAFETY: standard recvmsg with room for one SCM_RIGHTS cmsg; buffers
-    // outlive the call.
+    // SAFETY: standard recvmsg with room for one SCM_RIGHTS cmsg of two fds;
+    // buffers outlive the call.
     unsafe {
         let mut cmsgbuf = [0u8; 32];
         let mut msg: libc::msghdr = std::mem::zeroed();
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cmsgbuf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = libc::CMSG_SPACE(4) as _;
+        msg.msg_controllen = libc::CMSG_SPACE(8) as _;
         let n = libc::recvmsg(chan, &mut msg, 0);
         if n < 0 {
             return Err(io::Error::last_os_error());
@@ -4691,12 +5015,26 @@ fn recv_fd(
                 "control message without an fd",
             ));
         }
-        let mut fd: i32 = -1;
-        std::ptr::copy_nonoverlapping(libc::CMSG_DATA(c), &mut fd as *mut i32 as *mut u8, 4);
+        let mut fds = [-1i32; 2];
+        let received = ((*c).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize) / 4;
+        std::ptr::copy_nonoverlapping(
+            libc::CMSG_DATA(c),
+            fds.as_mut_ptr() as *mut u8,
+            4 * received.min(fds.len()),
+        );
+        let [fd, mem] = fds;
+        // We own every SCM_RIGHTS duplicate once recvmsg succeeds: the memory
+        // closes with this handle on whichever path it is not passed on.
+        let mem = (mem >= 0).then(|| std::fs::File::from_raw_fd(mem));
+        if fd < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "control message without an fd",
+            ));
+        }
         match decode_attach_procmem(&data[..n as usize]) {
-            Ok(procmem) => Ok((fd, procmem)),
+            Ok(advert) => Ok((fd, advert.map(|advert| PeerRam { advert, mem }))),
             Err(e) => {
-                // We own the SCM_RIGHTS duplicate once recvmsg succeeds.
                 // Malformed metadata must not leak one fd per bad packet.
                 libc::close(fd);
                 Err(e)
@@ -4890,6 +5228,33 @@ impl Drop for CachedHostSnapshot {
     }
 }
 
+/// Descriptors collected for a clone worker that has not been spawned yet.
+///
+/// Every export fd holds a driver reference on the golden's physical
+/// allocation, and a guest can make worker setup fail as often as it likes, so
+/// no return may leave one open in the daemon. Dropping the set closes
+/// whatever was not handed on with [`PendingExportFds::into_raw`].
+#[cfg(unix)]
+struct PendingExportFds(Vec<std::os::unix::io::RawFd>);
+
+#[cfg(unix)]
+impl PendingExportFds {
+    /// Give the descriptors to the caller, which closes them from here on.
+    fn into_raw(mut self) -> Vec<std::os::unix::io::RawFd> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PendingExportFds {
+    fn drop(&mut self) {
+        for &fd in &self.0 {
+            // SAFETY: the set owns every descriptor it still holds.
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
 /// Move owned descriptor sources above every `dup2` destination used by a
 /// clone worker. Otherwise an early `dup2` can overwrite a later source and
 /// make the worker import the wrong GPU allocation.
@@ -5015,9 +5380,7 @@ fn prepare_module_blob(
     if let Some(blob) = cached_module_blob(token) {
         return Ok(blob);
     }
-    let directory = std::env::temp_dir().join("smolvm");
-    std::fs::create_dir_all(&directory)?;
-    let mut writable = tempfile::tempfile_in(&directory)?;
+    let mut writable = tempfile::tempfile()?;
     writable.write_all(bytes)?;
     finish_module_blob(token, revision, writable, bytes.len() as u64, None)
 }
@@ -5033,9 +5396,7 @@ fn prepare_streamed_module_blob(
     if let Some(blob) = cached_module_blob(token) {
         return Ok(blob);
     }
-    let directory = std::env::temp_dir().join("smolvm");
-    std::fs::create_dir_all(&directory)?;
-    let mut writable = tempfile::tempfile_in(&directory)?;
+    let mut writable = tempfile::tempfile()?;
     let bytes = {
         let mut output = std::io::BufWriter::with_capacity(1 << 20, &mut writable);
         let bytes = write_module_handoff(&mut output, snapshot, oplogs, module_images.as_ref())?;
@@ -5525,6 +5886,7 @@ struct CloneWorkerSpawnFds<'a> {
     publish: Option<(i32, i32)>,
     module: Option<(i32, i32)>,
     module_images: Option<(i32, i32)>,
+    procmem: Option<(i32, i32)>,
 }
 
 /// Launch a clone worker without copying the CUDA daemon's large address space.
@@ -5554,6 +5916,9 @@ fn posix_spawn_clone_worker(
         actions.dup2(source, slot)?;
     }
     if let Some((source, slot)) = fds.module_images {
+        actions.dup2(source, slot)?;
+    }
+    if let Some((source, slot)) = fds.procmem {
         actions.dup2(source, slot)?;
     }
 
@@ -5632,7 +5997,7 @@ fn spawn_clone_worker(
     share_weights: bool,
     preload_modules: bool,
     ring_dir: Option<&RingDir>,
-    procmem: Option<ProcMemAdvert>,
+    procmem: Option<&PeerRam>,
     options: ServeOptions,
 ) -> io::Result<(u32, std::os::unix::io::RawFd)> {
     let exe = std::env::current_exe()?;
@@ -5672,7 +6037,7 @@ fn spawn_clone_worker(
         (
             cached.device,
             cached.layout.clone(),
-            cached.duplicate_fds()?,
+            PendingExportFds(cached.duplicate_fds()?),
         )
     } else {
         // Gather the golden's VMM layout (reservations + maps→physical handle).
@@ -5730,15 +6095,15 @@ fn spawn_clone_worker(
             layout.push_str(&format!("{va:x}:{size:x},"));
         }
         layout.push_str("|maps=");
-        let mut export_fds: Vec<i32> = Vec::new();
+        let mut export_fds = PendingExportFds(Vec::new());
         let mut snapshot_fd = None;
         let mut snapshot_offset = 0u64;
         let mut snapshot_complete = host_snapshot;
         if host_snapshot {
             match create_host_snapshot_memfd() {
                 Ok(fd) => {
-                    let idx = export_fds.len();
-                    export_fds.push(fd);
+                    let idx = export_fds.0.len();
+                    export_fds.0.push(fd);
                     snapshot_fd = Some((fd, idx));
                 }
                 Err(error) => {
@@ -5782,14 +6147,18 @@ fn spawn_clone_worker(
                     snapshot_complete = false;
                 }
             }
-            let efd = backend.mem_export_handle(ch.handle).map_err(|error| {
-                io::Error::other(format!(
-                    "failed to export golden VMM range {:#x}+{:#x}: {error}",
-                    ch.va, ch.size
-                ))
-            })?;
-            let idx = export_fds.len();
-            export_fds.push(efd);
+            // The snapshot is of a live layout: a session may have released this
+            // handle since it mapped the chunk, and the driver dereferences a
+            // handle rather than validate it. Export it only while still held.
+            let efd = smolvm_cuda::host::export_live_vmm_handle(backend.as_mut(), ch.handle)
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "failed to export golden VMM range {:#x}+{:#x}: {error}",
+                        ch.va, ch.size
+                    ))
+                })?;
+            let idx = export_fds.0.len();
+            export_fds.0.push(efd);
             let ld = u8::from(safe);
             layout.push_str(&format!(
                 "{:x}:{:x}:{}:{}:{:x},",
@@ -5854,8 +6223,8 @@ fn spawn_clone_worker(
                 }
                 match stage_alloc_copies(backend.as_mut(), golden_dev, &allocs, &regions, total) {
                     Ok(efd) => {
-                        let idx = export_fds.len();
-                        export_fds.push(efd);
+                        let idx = export_fds.0.len();
+                        export_fds.0.push(efd);
                         layout.push_str(&format!("|astage={idx}|aregions="));
                         let mut off = 0u64;
                         for &(b0, e0) in &regions {
@@ -5894,14 +6263,14 @@ fn spawn_clone_worker(
             }
         }
         if snapshot_complete {
-            match retain_host_snapshot(token, &layout, golden_dev, &export_fds, snapshot_offset) {
+            match retain_host_snapshot(token, &layout, golden_dev, &export_fds.0, snapshot_offset) {
                 Ok(()) => {
                     let owner = bind_host_snapshot_to_golden(token);
                     if owner.is_some() {
                         tracing::info!(
                             token,
                             ?owner,
-                            fds = export_fds.len(),
+                            fds = export_fds.0.len(),
                             host_bytes = snapshot_offset,
                             "retained golden host snapshot for clone reuse"
                         );
@@ -5938,24 +6307,13 @@ fn spawn_clone_worker(
         Some(build) => match build.join() {
             Ok(result) => result,
             Err(_) => {
-                for &fd in &export_fds {
-                    unsafe { libc::close(fd) };
-                }
                 return Err(io::Error::other("CUDA module handoff builder panicked"));
             }
         },
         None => module_blob_for_token(token),
     };
     #[cfg(target_os = "linux")]
-    let module_blob = match module_blob_result {
-        Ok(blob) => blob,
-        Err(error) => {
-            for &fd in &export_fds {
-                unsafe { libc::close(fd) };
-            }
-            return Err(error);
-        }
-    };
+    let module_blob = module_blob_result?;
     #[cfg(not(target_os = "linux"))]
     let modpath = if let Some((_revision, blob)) = serialize_module_handoff(token)? {
         let directory = std::env::temp_dir().join("smolvm");
@@ -5977,11 +6335,7 @@ fn spawn_clone_worker(
     // variable-length proc-mem advert. A byte stream could split/coalesce the
     // metadata and associate the next channel's live-RAM map with the wrong fd.
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sp.as_mut_ptr()) } != 0 {
-        let error = io::Error::last_os_error();
-        for fd in export_fds {
-            unsafe { libc::close(fd) };
-        }
-        return Err(error);
+        return Err(io::Error::last_os_error());
     }
     let publish_enabled = TENSOR_BUNDLE_SERVICE_READY.load(Ordering::Acquire);
     let mut publish_sp = [-1i32; 2];
@@ -5994,12 +6348,9 @@ fn spawn_clone_worker(
             libc::close(sp[0]);
             libc::close(sp[1]);
         }
-        for fd in export_fds {
-            unsafe { libc::close(fd) };
-        }
         return Err(error);
     }
-    let ctrl_slot = 4 + export_fds.len() as i32;
+    let ctrl_slot = 4 + export_fds.0.len() as i32;
     let publish_slot = ctrl_slot + 1;
     #[cfg(target_os = "linux")]
     let module_slot = publish_slot + i32::from(publish_enabled);
@@ -6013,6 +6364,20 @@ fn spawn_clone_worker(
     let source_minimum = module_images_slot + i32::from(has_module_images);
     #[cfg(not(target_os = "linux"))]
     let source_minimum = publish_slot + i32::from(publish_enabled);
+    // The clone's live RAM, as the accept loop opened it for the peer: the
+    // worker inherits this descriptor in the slot after all the others, and
+    // is given no pid to open. A duplicate that cannot be made costs the
+    // clone its proc-mem transport (ring-copy fallback), not its worker.
+    let procmem_slot = source_minimum;
+    let procmem_child = procmem.and_then(|ram| ram.mem.as_ref()).and_then(|mem| {
+        // SAFETY: duplicating a descriptor borrowed for this call, above
+        // its own dup2 destination.
+        let fd = unsafe { libc::fcntl(mem.as_raw_fd(), libc::F_DUPFD_CLOEXEC, procmem_slot + 1) };
+        // SAFETY: a non-negative return is a fresh fd owned here; it is
+        // closed on every return below, after the spawn included.
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+    });
+    let source_minimum = procmem_slot + i32::from(procmem_child.is_some());
     #[cfg(target_os = "linux")]
     let module_child = if let Some(blob) = &module_blob {
         let fd =
@@ -6026,9 +6391,6 @@ fn spawn_clone_worker(
                     libc::close(publish_sp[0]);
                     libc::close(publish_sp[1]);
                 }
-            }
-            for fd in export_fds {
-                unsafe { libc::close(fd) };
             }
             return Err(error);
         }
@@ -6054,9 +6416,6 @@ fn spawn_clone_worker(
                 if module_child >= 0 {
                     libc::close(module_child);
                 }
-            }
-            for fd in export_fds {
-                unsafe { libc::close(fd) };
             }
             return Err(error);
         }
@@ -6088,9 +6447,6 @@ fn spawn_clone_worker(
         if module_images_child >= 0 {
             unsafe { libc::close(module_images_child) };
         }
-        for fd in export_fds {
-            unsafe { libc::close(fd) };
-        }
         return Err(error);
     }
     let publish_child = if publish_enabled {
@@ -6111,16 +6467,13 @@ fn spawn_clone_worker(
             if module_images_child >= 0 {
                 unsafe { libc::close(module_images_child) };
             }
-            for fd in export_fds {
-                unsafe { libc::close(fd) };
-            }
             return Err(error);
         }
         fd
     } else {
         -1
     };
-    let export_fds = match lift_owned_fds(export_fds, source_minimum) {
+    let export_fds = match lift_owned_fds(export_fds.into_raw(), source_minimum) {
         Ok(fds) => fds,
         Err(error) => {
             unsafe {
@@ -6182,10 +6535,18 @@ fn spawn_clone_worker(
     }
     // Clone live-RAM transport: hand the worker our (pid, gpa, host_va, len) so
     // it can pread/pwrite /proc/<pid>/mem for D2H/H2D instead of ring-copying.
-    if let Some((pid, regions)) = &procmem {
+    // The pid only names the clone's lifetime; its memory is the inherited
+    // descriptor.
+    if let Some((pid, regions)) = procmem.map(|ram| &ram.advert) {
         worker_env.push((
             std::ffi::OsString::from("SMOLVM_CUDA_CLONE_PROCMEM"),
             std::ffi::OsString::from(procmem_to_env(*pid, regions)),
+        ));
+    }
+    if procmem_child.is_some() {
+        worker_env.push((
+            std::ffi::OsString::from("SMOLVM_CUDA_CLONE_PROCMEM_FD"),
+            std::ffi::OsString::from(procmem_slot.to_string()),
         ));
     }
     if let Some(rd) = ring_dir {
@@ -6259,6 +6620,9 @@ fn spawn_clone_worker(
             publish: publish_enabled.then_some((publish_child, publish_slot)),
             module: module_action,
             module_images: module_images_action,
+            procmem: procmem_child
+                .as_ref()
+                .map(|source| (source.as_raw_fd(), procmem_slot)),
         },
     );
     // The child (if any) forked with its own copies; drop ours either way so
@@ -6425,17 +6789,18 @@ mod mps_tests {
         decode_clone_worker_status, disabled_worker_route, encode_attach_procmem,
         encode_clone_worker_capability, encode_clone_worker_status, fork_snapshot_enabled,
         golden_eviction_enabled, host_snapshot_fits, host_snapshot_reconstructable, lift_owned_fds,
-        live_host_snapshot_count, local_cuda_daemon_socket, map_module_blob_fd, memfd_region_hva,
-        mps_enabled, next_clone_reservation_reexec, ordinary_regions_are_reserved,
-        posix_spawn_clone_worker, prepare_module_blob, prepare_streamed_module_blob,
-        prune_dead_clone_worker_statuses_in, publish_clone_worker_capability, range_is_reserved,
-        read_host_snapshot, reconstruct_golden_modules, recv_fd, redeem_tensor_bundle_from_stream,
-        seal_host_snapshot, select_golden_owner, send_fd, send_tensor_bundle_to_parent,
-        serve_tensor_bundle_consumer, spawn_clone_attach_listener_with_timeout,
-        spawn_tensor_bundle_receiver, tensor_bundle_ttl_from, unique_live_clone_worker,
-        validate_tensor_bundle_metadata, write_module_handoff, CloneWorkerSpawnFds,
-        CloneWorkerStatus, DEFAULT_TENSOR_BUNDLE_TTL, MAX_CLONE_RESERVATION_GRANULARITY,
-        TENSOR_CONSUME_MAGIC,
+        live_host_snapshot_count, live_workers_of_clone, local_cuda_daemon_socket,
+        map_module_blob_fd, memfd_region_hva, mps_enabled, next_clone_reservation_reexec,
+        ordinary_regions_are_reserved, posix_spawn_clone_worker, prepare_module_blob,
+        prepare_streamed_module_blob, prune_dead_clone_worker_statuses_in,
+        publish_clone_worker_capability, range_is_reserved, read_host_snapshot,
+        reconstruct_golden_modules, recv_fd, redeem_tensor_bundle_from_stream, seal_host_snapshot,
+        select_golden_owner, send_fd, send_tensor_bundle_to_parent, serve_tensor_bundle_consumer,
+        spawn_clone_attach_listener_with_timeout, spawn_tensor_bundle_receiver,
+        tensor_bundle_ttl_from, unique_live_clone_worker, validate_tensor_bundle_metadata,
+        write_module_handoff, CloneWorkerSpawnFds, CloneWorkerStatus, HostAdvertsEnd, PeerRam,
+        PendingExportFds, DEFAULT_TENSOR_BUNDLE_TTL, MAX_CLONE_RESERVATION_GRANULARITY,
+        MAX_CLONE_WORKERS_PER_CLONE, TENSOR_CONSUME_MAGIC,
     };
     use std::collections::HashMap;
     use std::io::{self, Write};
@@ -6473,6 +6838,20 @@ mod mps_tests {
             (0o660, Some(123))
         );
         assert!(daemon_socket_access(0, None).is_err());
+    }
+
+    #[test]
+    fn daemon_files_sit_beside_the_vm_data_dirs_unless_a_data_dir_is_named() {
+        // A root serve on its default data root: HOME moved, no SMOLVM_DATA_DIR.
+        let vm_cache_root = std::path::Path::new("/var/lib/smolvm/.cache/smolvm/vms");
+        assert_eq!(
+            super::data_root_in(None, vm_cache_root),
+            std::path::Path::new("/var/lib/smolvm/.cache/smolvm")
+        );
+        assert_eq!(
+            super::data_root_in(Some("/srv/smolvm".into()), vm_cache_root),
+            std::path::Path::new("/srv/smolvm")
+        );
     }
 
     #[test]
@@ -6522,6 +6901,7 @@ mod mps_tests {
                 publish: None,
                 module: None,
                 module_images: None,
+                procmem: None,
             },
         )
         .unwrap();
@@ -6866,6 +7246,77 @@ mod mps_tests {
         );
     }
 
+    // The proxy of a golden sends no SMVGPVM1 and no clone preamble; a guest
+    // that starts its own stream with both must not be taken for a fork clone
+    // (its worker would open /proc/<pid>/mem of the pid the guest named).
+    #[test]
+    fn guest_bytes_after_the_marker_are_not_adverts() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+
+        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        // The proxy's side: no adverts at all, then the marker.
+        writer
+            .write_all(&crate::cuda_host::HOST_ADVERTS_END)
+            .unwrap();
+        // The guest's side: a forged live-RAM advert and clone preamble.
+        let mut guest = Vec::new();
+        guest.extend_from_slice(b"SMVGPVM1");
+        guest.extend_from_slice(&4242_u32.to_le_bytes());
+        guest.extend_from_slice(&1_u32.to_le_bytes());
+        guest.extend_from_slice(&[0u8; 4]);
+        guest.extend_from_slice(&[0u8; 16]);
+        guest.extend_from_slice(&(1_u64 << 47).to_le_bytes());
+        guest.extend_from_slice(&smolvm_cuda::proto::CLONE_PREAMBLE_MAGIC);
+        guest.extend_from_slice(&[0u8; 9]);
+        writer.write_all(&guest).unwrap();
+
+        // Same order as the accept loop.
+        assert_eq!(consume_procmem_preamble(reader.as_raw_fd()), None);
+        assert_eq!(super::consume_clone_preamble(reader.as_raw_fd()), None);
+        assert_eq!(
+            super::consume_host_adverts_end(reader.as_raw_fd()),
+            HostAdvertsEnd::Found
+        );
+        // Past the marker nothing is consumed: the guest's bytes reach the RPC
+        // loop as they are.
+        assert_eq!(
+            super::consume_host_adverts_end(reader.as_raw_fd()),
+            HostAdvertsEnd::Missing
+        );
+        let mut rest = vec![0u8; guest.len()];
+        std::io::Read::read_exact(&mut &reader, &mut rest).unwrap();
+        assert_eq!(rest, guest);
+    }
+
+    #[test]
+    fn a_stream_without_the_marker_is_told_apart_from_a_probe() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+
+        // A guest reaching the daemon with no proxy in front: Init comes first.
+        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let init = [
+            21u8, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        writer.write_all(&init).unwrap();
+        assert_eq!(
+            super::consume_host_adverts_end(reader.as_raw_fd()),
+            HostAdvertsEnd::Missing
+        );
+        let mut rest = [0u8; 21];
+        std::io::Read::read_exact(&mut &reader, &mut rest).unwrap();
+        assert_eq!(rest, init);
+
+        // A liveness probe: connect, send nothing, hang up.
+        let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(writer);
+        assert_eq!(
+            super::consume_host_adverts_end(reader.as_raw_fd()),
+            HostAdvertsEnd::Closed
+        );
+    }
+
     #[test]
     fn clone_worker_idle_grace_has_bounded_default_and_override() {
         assert_eq!(clone_worker_idle_timeout_from(None).as_secs(), 300);
@@ -7041,7 +7492,7 @@ mod mps_tests {
         let listener = spawn_clone_attach_listener_with_timeout(
             sockets[1],
             0,
-            Arc::new((None, Vec::new())),
+            Arc::new(Vec::new()),
             active.clone(),
             None,
             Duration::ZERO,
@@ -7087,14 +7538,62 @@ mod mps_tests {
         assert_eq!(rc, 0);
         let file = tempfile::tempfile().unwrap();
         let advert = (4242, vec![(0x1000, 0x2000, 0x3000)]);
+        let unbound = PeerRam {
+            advert: advert.clone(),
+            mem: None,
+        };
 
-        send_fd(sockets[0], file.as_raw_fd(), Some(&advert)).unwrap();
+        send_fd(sockets[0], file.as_raw_fd(), Some(&unbound)).unwrap();
         let (received, got) = recv_fd(sockets[1]).unwrap();
 
-        assert_eq!(got, Some(advert));
+        let got = got.unwrap();
+        assert_eq!(got.advert, advert);
+        assert!(got.mem.is_none(), "no memory was bound, so none arrives");
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::fstat(received, &mut stat) }, 0);
         assert!(stat.st_size >= 0);
+        unsafe {
+            libc::close(received);
+            libc::close(sockets[0]);
+            libc::close(sockets[1]);
+        }
+    }
+
+    // The worker reaches an attached channel's guest RAM through the very
+    // descriptor the daemon opened for that connection's peer; the pid in the
+    // advert is a name for the clone, never something the worker opens.
+    #[test]
+    fn clone_attach_hands_over_the_memory_the_daemon_opened() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+
+        let mut sockets = [-1; 2];
+        let rc = unsafe {
+            libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sockets.as_mut_ptr())
+        };
+        assert_eq!(rc, 0);
+        let connection = tempfile::tempfile().unwrap();
+        let memory = tempfile::tempfile().unwrap();
+        memory.write_all_at(b"live guest ram", 0x2000).unwrap();
+        // A pid that names no process: were it opened, there would be nothing.
+        let bound = PeerRam {
+            advert: (u32::MAX, vec![(0x1000, 0x2000, 0x3000)]),
+            mem: Some(memory.try_clone().unwrap()),
+        };
+
+        send_fd(sockets[0], connection.as_raw_fd(), Some(&bound)).unwrap();
+        let (received, got) = recv_fd(sockets[1]).unwrap();
+
+        let got = got.unwrap();
+        assert_eq!(got.advert, bound.advert);
+        let mem = got.mem.expect("the bound memory arrives with the channel");
+        assert_eq!(
+            mem.metadata().unwrap().ino(),
+            memory.metadata().unwrap().ino()
+        );
+        let mut bytes = [0u8; 14];
+        mem.read_exact_at(&mut bytes, 0x2000).unwrap();
+        assert_eq!(&bytes, b"live guest ram");
         unsafe {
             libc::close(received);
             libc::close(sockets[0]);
@@ -7403,6 +7902,71 @@ mod mps_tests {
         assert_eq!(std::fs::read(pipe.join("owner-sentinel")).unwrap(), b"keep");
         assert!(!logs.exists());
     }
+
+    #[test]
+    fn clone_worker_limit_counts_only_the_clones_own_live_workers() {
+        let mut workers = HashMap::new();
+        for token in 1..=MAX_CLONE_WORKERS_PER_CLONE as u64 {
+            workers.insert((token, 7), (100 + token as u32, 200 + token as i32));
+        }
+        // Another clone resuming the same tokens has a budget of its own.
+        workers.insert((1, 8), (301, 401));
+        workers.insert((2, 8), (302, 402));
+
+        assert_eq!(
+            live_workers_of_clone(&workers, 7, |_| true),
+            MAX_CLONE_WORKERS_PER_CLONE
+        );
+        assert_eq!(live_workers_of_clone(&workers, 8, |_| true), 2);
+        assert_eq!(live_workers_of_clone(&workers, 9, |_| true), 0);
+        // A worker that has exited frees its slot.
+        assert_eq!(
+            live_workers_of_clone(&workers, 7, |pid| pid != 101),
+            MAX_CLONE_WORKERS_PER_CLONE - 1
+        );
+    }
+
+    // An export fd left open in the daemon pins a golden allocation, and a guest
+    // can make worker setup fail repeatedly: the fds collected for a worker that
+    // is never spawned are closed, the ones handed on to the spawn are not.
+    #[test]
+    fn export_fds_of_a_worker_that_was_not_spawned_are_closed() {
+        use std::io::Read as _;
+        use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+        use std::os::unix::net::UnixStream;
+
+        // Each export is one end of a socket pair: its peer reads end-of-file
+        // once the export is closed, and times out while it is still open.
+        fn export() -> (UnixStream, i32) {
+            let (peer, export) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            (peer, export.into_raw_fd())
+        }
+        let mut byte = [0_u8; 1];
+
+        let mut peers = Vec::new();
+        let mut exports = PendingExportFds(Vec::new());
+        for _ in 0..3 {
+            let (peer, fd) = export();
+            peers.push(peer);
+            exports.0.push(fd);
+        }
+        // What an early return from worker setup does.
+        drop(exports);
+        for peer in &mut peers {
+            assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        }
+
+        let (mut peer, fd) = export();
+        let handed_on = PendingExportFds(vec![fd]).into_raw();
+        assert_eq!(handed_on, [fd]);
+        let mut export = unsafe { UnixStream::from_raw_fd(fd) };
+        export.write_all(b"x").unwrap();
+        assert_eq!(peer.read(&mut byte).unwrap(), 1);
+        drop(export);
+        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -7440,6 +8004,65 @@ mod advert_binding_tests {
             RingDir::bind_as(dir(), None, 1000).and_then(|d| d.owner),
             None
         );
+    }
+
+    /// The memory behind an advertised pid is opened once, at accept, and
+    /// only while that pid still names a process of the connection's peer.
+    /// The kernel's record of the peer outlives it, so the number may have
+    /// passed on since: to a thread (what a reused pid is inside the daemon
+    /// itself), to a process of another user, or to nobody.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn advertised_memory_is_opened_only_while_the_pid_is_still_the_peers() {
+        use std::os::unix::fs::FileExt as _;
+
+        let me = std::process::id();
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let guest_ram = *b"live guest ram";
+        let regions = vec![(0, guest_ram.as_ptr() as u64, guest_ram.len() as u64)];
+
+        let bound = PeerRam::bind((me, regions.clone()), Some((me, uid)), "test").unwrap();
+        let mut bytes = [0u8; 14];
+        bound
+            .mem
+            .as_ref()
+            .expect("the peer's own memory is opened")
+            .read_exact_at(&mut bytes, guest_ram.as_ptr() as u64)
+            .unwrap();
+        assert_eq!(bytes, guest_ram);
+
+        // A process other than the peer is not bound at all.
+        assert!(PeerRam::bind((1, regions.clone()), Some((me, uid)), "test").is_none());
+        // The zero-region form carries a lifetime, and opens nothing.
+        let lifetime = PeerRam::bind((me, Vec::new()), Some((me, uid)), "test").unwrap();
+        assert_eq!(lifetime.pid(), me);
+        assert!(lifetime.mem.is_none());
+
+        // The peer's pid, reused by a process that runs as somebody else.
+        let other_user = PeerRam::bind((me, regions.clone()), Some((me, uid + 1)), "test").unwrap();
+        assert!(other_user.mem.is_none());
+        assert!(open_peer_mem(me, Some((me, uid + 1)), "test").is_none());
+
+        // The peer's pid, reused by a thread of this process.
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: gettid has no preconditions.
+            tid_tx.send(unsafe { libc::gettid() } as u32).unwrap();
+            let _ = done_rx.recv();
+        });
+        let tid = tid_rx.recv().unwrap();
+        assert!(std::path::Path::new(&format!("/proc/{tid}/mem")).exists());
+        assert!(open_peer_mem(tid, Some((tid, uid)), "test").is_none());
+        drop(done_tx);
+        thread.join().unwrap();
+
+        // The peer's pid, not reused: the process is gone.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        assert!(open_peer_mem(gone, Some((gone, uid)), "test").is_none());
     }
 }
 
@@ -7502,6 +8125,29 @@ mod domain_tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_is_created_with_the_mode_asked_for() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let sock = root.path().join("s");
+        let _listener = bind_with_mode(&sock, 0o600).unwrap();
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(is_alive(&sock));
+    }
+
+    /// The socket lives in the user's data directory, however deep that is.
+    #[test]
+    fn a_daemon_socket_in_a_deep_directory_is_reachable() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("d".repeat(120));
+        std::fs::create_dir(&dir).unwrap();
+        let sock = dir.join("aaaaaaaaaaaaaaaa.sock");
+        let _listener = bind_daemon_listener(&sock).unwrap();
+        assert!(is_alive(&sock));
+    }
+
     #[test]
     fn only_a_domains_own_vmms_are_admitted() {
         let root = tempfile::tempdir().unwrap();
@@ -7517,20 +8163,26 @@ mod domain_tests {
         std::fs::write(records.join("bbbbbbbbbbbbbbbb"), "aaaaaaaaaaaaaaaa").unwrap();
         std::fs::write(records.join("dddddddddddddddd"), "dddddddddddddddd").unwrap();
         let domain = "aaaaaaaaaaaaaaaa";
-        assert!(peer_in_domain(2000001, domain, &registry, &records));
+        assert!(peer_in_domain(2000001, domain, &registry, &records, None));
         assert!(
-            peer_in_domain(2000002, domain, &registry, &records),
+            peer_in_domain(2000002, domain, &registry, &records, None),
             "a clone joins its golden"
         );
         assert!(
-            !peer_in_domain(2000003, domain, &registry, &records),
+            !peer_in_domain(2000003, domain, &registry, &records, None),
             "another lineage"
         );
         assert!(
-            !peer_in_domain(2000099, domain, &registry, &records),
+            !peer_in_domain(2000099, domain, &registry, &records, None),
             "an unregistered uid"
         );
-        assert!(peer_in_domain(0, domain, &registry, &records), "root");
+        assert!(peer_in_domain(0, domain, &registry, &records, None), "root");
+
+        // A clone that shares its golden's uid, restarted into its own domain.
+        let restarted = "cccccccccccccccc";
+        let admitted = |uid| peer_in_domain(uid, restarted, &registry, &records, Some(2000001));
+        assert!(admitted(2000001));
+        assert!(!admitted(2000003), "another lineage");
     }
 
     #[test]

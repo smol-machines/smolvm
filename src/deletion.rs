@@ -116,13 +116,7 @@ pub(crate) fn remove_owned_data_and_record(
     // Volumes the machine's first start made go with it; their record is in
     // the directory removed next.
     #[cfg(unix)]
-    {
-        // A machine that was created and never stopped still holds its devices.
-        crate::mighty_volume::release_after_stop(runtime);
-        // A branch's volumes were cloned for it and go with it.
-        crate::mighty_volume::delete_owned(runtime);
-        crate::mighty_volume::forget(runtime);
-    }
+    crate::mighty_volume::discard(runtime);
     remove_data_dir(name, runtime)?;
     crate::credentials::remove_bindings_lock(runtime);
     crate::portable_checkpoint::remove_paused_layers(runtime)?;
@@ -166,7 +160,9 @@ fn remove_data_dir(name: &str, runtime: &Path) -> Result<()> {
         Err(error) => return Err(Error::storage("inspect machine data", error.to_string())),
     }
     for attempt in 1..=6 {
-        match std::fs::remove_dir_all(runtime) {
+        // Not `std::fs::remove_dir_all`, which recurses once per level: the
+        // machine's own user chose how deep this tree is.
+        match crate::util::remove_dir_all_flat(runtime) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempt < 6 => {

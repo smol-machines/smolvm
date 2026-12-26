@@ -48,6 +48,10 @@ pub struct S3Volume {
     /// Session token, when temporary credentials are in use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_token: Option<String>,
+    /// Not a bucket but a filesystem of the account: `bucket` is its name,
+    /// `endpoint` the account's API and `session_token` the machine's pass to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filesystem: bool,
 }
 
 /// Guest support for owned container TCP listener discovery and raw app connections.
@@ -1995,6 +1999,32 @@ pub mod error_codes {
 }
 
 impl AgentResponse {
+    /// The response's variant name and nothing else, for logs and error
+    /// messages: the twin of [`AgentRequest::log_summary`].
+    ///
+    /// Use this, never `{:?}`, to report a response the caller did not
+    /// expect. The guest chose its content, and `Debug` prints a payload byte
+    /// by byte as decimal numbers, so one 32 MiB `Stdout` frame becomes a
+    /// 160 MiB string. The match is exhaustive with no catch-all on purpose,
+    /// as it is for requests.
+    pub fn log_summary(&self) -> &'static str {
+        match self {
+            AgentResponse::ContainerSession { .. } => "ContainerSession",
+            AgentResponse::Ok { .. } => "Ok",
+            AgentResponse::Pong { .. } => "Pong",
+            AgentResponse::Progress { .. } => "Progress",
+            AgentResponse::Error { .. } => "Error",
+            AgentResponse::Completed { .. } => "Completed",
+            AgentResponse::Started => "Started",
+            AgentResponse::Stdout { .. } => "Stdout",
+            AgentResponse::Stderr { .. } => "Stderr",
+            AgentResponse::Exited { .. } => "Exited",
+            AgentResponse::Pids { .. } => "Pids",
+            AgentResponse::Stats { .. } => "Stats",
+            AgentResponse::DataChunk { .. } => "DataChunk",
+        }
+    }
+
     /// Create an error response with the given message and code.
     ///
     /// # Example

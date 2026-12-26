@@ -1,4 +1,6 @@
-//! Quiesce internal disks for shutdown without freezing host-shared filesystems.
+//! Quiesce the machine's disks for shutdown without freezing host-shared
+//! filesystems: its own disks and named volumes are frozen, and every other
+//! block device is flushed.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -150,8 +152,119 @@ impl State {
     }
 }
 
+/// Longest a stop waits for the disks to be flushed. An attached disk whose
+/// host file stopped answering must not keep the machine from stopping.
 #[cfg(target_os = "linux")]
-pub fn freeze_internal_filesystems() -> io::Result<()> {
+const DISK_FLUSH_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Run `flush` on every device at once, for at most `limit` in all. Returns
+/// what failed or did not finish.
+fn flush_all(
+    devices: Vec<String>,
+    limit: std::time::Duration,
+    flush: impl Fn(&str) -> io::Result<()> + Clone + Send + 'static,
+) -> Vec<String> {
+    let deadline = std::time::Instant::now() + limit;
+    let mut problems = Vec::new();
+    let mut pending = std::collections::BTreeSet::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for device in devices {
+        // Not joined: a flush of a disk that hangs never returns.
+        let (tx, flush, name) = (tx.clone(), flush.clone(), device.clone());
+        let spawned = std::thread::Builder::new()
+            .name("disk-flush".into())
+            .spawn(move || {
+                let result = flush(&name);
+                let _ = tx.send((name, result));
+            });
+        match spawned {
+            Ok(_) => {
+                pending.insert(device);
+            }
+            Err(error) => problems.push(format!("{device}: {error}")),
+        }
+    }
+    drop(tx);
+    while !pending.is_empty() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let Ok((device, result)) = rx.recv_timeout(left) else {
+            break;
+        };
+        pending.remove(&device);
+        if let Err(error) = result {
+            problems.push(format!("{device}: {error}"));
+        }
+    }
+    problems.extend(pending.iter().map(|device| format!("{device}: timed out")));
+    problems
+}
+
+/// Write out what the guest holds in memory for disks attached with `--disk`.
+/// The guest mounts those itself, usually in a container's mount namespace
+/// that the agent's mount table does not show, so this goes by block device:
+/// BLKFLSBUF syncs the filesystem mounted from a device wherever it is
+/// mounted, or the device's own cache if none is.
+///
+/// The machine's own disks are flushed alongside, so one attached disk that
+/// hangs does not cost them their writes if the caller stops waiting. Best
+/// effort: the machine still stops when a disk cannot be flushed.
+#[cfg(target_os = "linux")]
+fn flush_disks() {
+    use std::os::fd::AsRawFd;
+    let mut devices = Vec::new();
+    let entries = match std::fs::read_dir("/sys/class/block") {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(%error, "could not list block devices to flush before shutdown");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is = |file: &str, value: &str| {
+            std::fs::read_to_string(entry.path().join(file)).is_ok_and(|v| v.trim() == value)
+        };
+        if !is("ro", "1") && !is("size", "0") {
+            devices.push(name);
+        }
+    }
+    let problems = flush_all(devices, DISK_FLUSH_LIMIT, |name| {
+        let device = std::fs::File::open(format!("/dev/{name}"))?;
+        // SAFETY: BLKFLSBUF takes no argument and `device` is open.
+        if unsafe {
+            libc::ioctl(
+                device.as_raw_fd(),
+                nix::request_code_none!(0x12, 97) as _,
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    });
+    if !problems.is_empty() {
+        tracing::warn!(
+            problems = problems.join("; "),
+            "disks may be missing recent writes"
+        );
+    }
+}
+
+/// Flush every disk, then freeze the machine's own.
+#[cfg(target_os = "linux")]
+pub fn quiesce_disks() -> io::Result<()> {
+    flush_disks();
+    freeze_internal_filesystems()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn quiesce_disks() -> io::Result<()> {
+    freeze_internal_filesystems()
+}
+
+#[cfg(target_os = "linux")]
+fn freeze_internal_filesystems() -> io::Result<()> {
     use std::os::fd::AsRawFd;
     static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
         frozen: Vec::new(),
@@ -215,7 +328,7 @@ pub fn freeze_internal_filesystems() -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn freeze_internal_filesystems() -> io::Result<()> {
+fn freeze_internal_filesystems() -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "filesystem freeze requires a Linux guest",
@@ -267,6 +380,22 @@ mod tests {
             unescape_mount_path("/path\\040with\\134slash").unwrap(),
             "/path with\\slash"
         );
+    }
+
+    #[test]
+    fn a_disk_that_never_answers_or_fails_does_not_hold_up_the_rest() {
+        let problems = flush_all(
+            vec!["vdc".into(), "vdd".into(), "vde".into()],
+            std::time::Duration::from_millis(200),
+            |device| match device {
+                "vdc" => loop {
+                    std::thread::park();
+                },
+                "vdd" => Err(io::Error::other("I/O error")),
+                _ => Ok(()),
+            },
+        );
+        assert_eq!(problems, ["vdd: I/O error", "vdc: timed out"]);
     }
 
     #[test]

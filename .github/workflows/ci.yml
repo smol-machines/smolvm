@@ -7,52 +7,47 @@ on:
   workflow_call:
   workflow_dispatch:
 
+# A newer push to a pull request replaces the run of the one before it. Runs of
+# main, and of a release calling this workflow, always finish.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   # Every Linux job runs on smol machines (`runs-on: smol`, or `smol-arm64` on arm64 nodes; sized automatically,
   # warm-started from a golden of the job's last run). The macOS job runs on our own Mac mini; native Windows stays on
   # GitHub-hosted runners.
-  # CI builds the release profile only to check it compiles, warns nothing and passes its tests; that binary is never
-  # shipped. Thin LTO with 16 codegen units keeps cross-crate optimisation but runs it in parallel: an incremental
-  # release build of the main crate drops from ~300 s (fat LTO, 1 codegen unit, one core) to a fraction of that.
-  # Shipped binaries come from release.yml / scripts/build-dist.sh, which do not read this file and keep the fat-LTO
-  # profile in Cargo.toml.
-  CARGO_PROFILE_RELEASE_LTO: thin
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  # Nothing built here is shipped, and release.yml builds the release profile for every platform, nightly too: CI
+  # builds the dev profile the tests need anyway. A panic still names its file and line without debug info.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   # ==========================================================================
   # Quick checks (no platform-specific deps needed)
   # ==========================================================================
-  fmt:
-    name: Format
+  checks:
+    name: Checks
     runs-on: smol
     steps:
+      # LFS on: the libkrun checks read the actual bundled binaries.
       - uses: actions/checkout@v6
+        with:
+          lfs: true
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - run: cargo fmt --all -- --check
+      - name: Format
+        run: cargo fmt --all -- --check
       - name: Test Docker response-shape validation
         run: python3 -m unittest discover -s tests -p test_engine_conformance_unit.py
-
-  secrets-guards:
-    name: Secrets invariants
-    runs-on: smol
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check secrets guardrails
+      - name: Secrets invariants
         run: ./scripts/check-secrets-guards.sh
-
-  libkrun-provenance:
-    name: libkrun freshness
-    runs-on: smol
-    steps:
-      # LFS on: check-krun-exports.sh reads the actual bundled lib binaries.
-      # (check-libkrun-provenance.sh itself only needs the pinned gitlinks.)
-      - uses: actions/checkout@v4
-        with:
-          lfs: true
+      # Scans Cargo.lock for RustSec advisories. No ignore list: an advisory is
+      # fixed by upgrading past it.
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Cargo audit
+        run: cargo audit
       - name: Bundled libkrun matches the pinned submodule
         run: ./scripts/check-libkrun-provenance.sh
       # nm (ELF), llvm-nm (Mach-O dylib), mingw objdump (PE dll exports).
@@ -75,17 +70,6 @@ jobs:
       - name: Bundled libkrun embeds a static guest init
         run: python3 ./scripts/check-krun-init-static.py
 
-  audit:
-    name: Cargo Audit
-    runs-on: smol
-    # Scans Cargo.lock for RustSec advisories — no engine/libkrun needed. No
-    # ignore list: an advisory is fixed by upgrading past it.
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@cargo-audit
-      - run: cargo audit
-
   # ==========================================================================
   # macOS Build & Test (Apple Silicon)
   # ==========================================================================
@@ -106,6 +90,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: taiki-e/install-action@nextest
 
       - name: Cache cargo
         # our own Mac already holds this job's target/; any other runner restores the cache like GitHub's
@@ -131,7 +116,7 @@ jobs:
           file lib/*.dylib
 
       - name: Build
-        run: cargo build --release
+        run: cargo build
         env:
           LIBRARY_PATH: ${{ github.workspace }}/lib
 
@@ -154,36 +139,26 @@ jobs:
         env:
           LIBRARY_PATH: ${{ github.workspace }}/lib
 
-      # Also root-package scope for now: smolvm-network's ICMP relay test builds
-      # echo requests with a zero ident/checksum for the kernel to fill in, which
-      # is Linux ping-socket behaviour, so it times out on macOS. Linux runs the
-      # reliable member-crate suites listed below.
+      # One command for every package, so each is compiled once. Of
+      # smolvm-network only these: its ICMP relay test builds echo requests with
+      # a zero ident/checksum for the kernel to fill in, which is Linux
+      # ping-socket behaviour. The Linux job runs all of it.
       - name: Run unit tests
         run: |
-          cargo test --lib
+          cargo nextest run --no-fail-fast --lib --bins -p smolvm -p smolvm-agent -p smolvm-network -E '
+            not package(smolvm-network)
+            or test(fragment) or test(maximum_datagrams)
+            or test(registered_relay_stream_disables_nagle) or test(guest_relay_sockets_disable_nagle)'
           python3 -m unittest discover -s tests -p test_macos_deployment_target.py
         env:
           LIBRARY_PATH: ${{ github.workspace }}/lib
           DYLD_LIBRARY_PATH: ${{ github.workspace }}/lib
 
-      - name: Test TCP relay socket options
-        run: |
-          cargo test -p smolvm-network --lib tcp_relay::tests::registered_relay_stream_disables_nagle_for_outbound_and_accepted_sockets -- --exact
-          cargo test -p smolvm-network --lib tcp_relay::tests::guest_relay_sockets_disable_nagle_for_outbound_and_published_connections -- --exact
-          cargo test -p smolvm-network --lib fragment
-          cargo test -p smolvm-network --lib maximum_datagrams
-
-      - name: Run agent unit tests
-        run: cargo test -p smolvm-agent --bins
-        env:
-          LIBRARY_PATH: ${{ github.workspace }}/lib
-          DYLD_LIBRARY_PATH: ${{ github.workspace }}/lib
-
       - name: Sign binary
-        run: codesign --force --sign - --entitlements smolvm.entitlements target/release/smolvm
+        run: codesign --force --sign - --entitlements smolvm.entitlements target/debug/smolvm
 
       - name: Verify binary runs
-        run: ./target/release/smolvm --version
+        run: ./target/debug/smolvm --version
         env:
           DYLD_LIBRARY_PATH: ${{ github.workspace }}/lib
       # Note: Integration tests (E2E VM tests) require Hypervisor.framework access,
@@ -201,10 +176,8 @@ jobs:
         include:
           - arch: x86_64
             runner: smol
-            target: x86_64-unknown-linux-gnu
           - arch: aarch64
             runner: smol-arm64
-            target: aarch64-unknown-linux-gnu
 
     steps:
       - uses: actions/checkout@v6
@@ -212,7 +185,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: ${{ matrix.target }}
+      - uses: taiki-e/install-action@nextest
 
       # target/ lives outside the checkout, so checkout's clean leaves it for a warm runner (a branch of this job's golden).
       # An absolute path: actions/cache refuses '..' in a path, so a save with one fails and a restore never matches
@@ -228,8 +201,8 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             ${{ env.CARGO_TARGET_DIR }}
-          key: linux-${{ matrix.arch }}-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: linux-${{ matrix.arch }}-cargo-
+          key: linux-${{ matrix.arch }}-dev-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: linux-${{ matrix.arch }}-dev-cargo-
 
       - name: Install build dependencies
         run: |
@@ -239,89 +212,31 @@ jobs:
             libssl-dev \
             pkg-config
 
-      # libkrun is not easily available on Ubuntu, so we create a stub library
-      # for linking. This allows us to compile and run unit tests.
-      # Full integration tests require macOS or a Linux machine with KVM.
-      - name: Create libkrun stub for linking
-        run: |
-          # Create minimal stub that satisfies the linker
-          cat > /tmp/libkrun_stub.c << 'EOF'
-          // Stub implementations - these won't be called in unit tests
-          int krun_create_ctx() { return -1; }
-          int krun_free_ctx(int ctx) { return 0; }
-          int krun_set_vm_config(int ctx, int cpus, int mem) { return -1; }
-          int krun_set_root(int ctx, const char* path) { return -1; }
-          int krun_set_workdir(int ctx, const char* path) { return -1; }
-          int krun_set_exec(int ctx, const char* path, char** argv, char** env) { return -1; }
-          int krun_start_enter(int ctx) { return -1; }
-          int krun_set_log_level(int level) { return 0; }
-          int krun_add_disk2(int ctx, const char* id, const char* path, int flags, int ro) { return -1; }
-          int krun_set_port_map(int ctx, char** map) { return -1; }
-          int krun_add_vsock_port(int ctx, int port, const char* path) { return -1; }
-          int krun_add_vsock_port2(int ctx, int port, const char* path, int flags) { return -1; }
-          int krun_disable_implicit_vsock(int ctx) { return -1; }
-          int krun_add_vsock(int ctx, int tsi_features) { return -1; }
-          int krun_set_passt_fd(int ctx, int fd) { return -1; }
-          int krun_add_virtiofs(int ctx, const char* tag, const char* path) { return -1; }
-          int krun_add_virtiofs2(int ctx, const char* tag, const char* path, int flags) { return -1; }
-          int krun_set_console_output(int ctx, const char* path) { return -1; }
-          int krun_add_virtio_console_default(int ctx) { return -1; }
-          EOF
-          gcc -shared -fPIC -o /tmp/libkrun.so /tmp/libkrun_stub.c
-          sudo cp /tmp/libkrun.so /usr/local/lib/
-          sudo ln -sf /usr/local/lib/libkrun.so /usr/local/lib/libkrun.1.dylib
-          sudo ldconfig
-
-      - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
-        env:
-          LIBRARY_PATH: /usr/local/lib
-
       # --workspace: Linux is where the guest crates (smolvm-agent, the CUDA
       # shims) actually build and ship, so their lints are meaningful here.
       # The macOS job stays at root-package scope — see the comment there.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
-        env:
-          LIBRARY_PATH: /usr/local/lib
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # Every library crate with host-runnable unit tests is listed explicitly
-      # except smolvm-network: its real-socket suite hangs on the Linux runner,
-      # and its ICMP relay test is already known to be platform-sensitive.
-      # The agent and K8s shim suites run in the dedicated steps below. The CUDA
-      # guest/shim and codegen crates have no unit tests; Clippy and the
-      # standalone guest build checks above still compile them.
+      # The whole workspace, always as `--workspace`: naming packages instead
+      # selects other features and compiles everything again. Each test runs in a
+      # process of its own, so none sees another's environment, umask or globals.
       - name: Run unit tests
         run: |
-          cargo test --lib --target ${{ matrix.target }} \
-            -p smolvm -p smolvm-pack -p smolvm-registry \
-            -p smolvm-protocol -p smolfile -p smolvm-cuda -p smolvm-s3fs
+          cargo nextest run --no-fail-fast --workspace --lib --bins
           python3 -m unittest discover -s tests -p test_crun_builder.py
-        env:
-          LIBRARY_PATH: /usr/local/lib
-          LD_LIBRARY_PATH: /usr/local/lib
-
-      - name: Test TCP relay socket options
-        run: |
-          cargo test -p smolvm-network --lib --target ${{ matrix.target }} tcp_relay::tests::registered_relay_stream_disables_nagle_for_outbound_and_accepted_sockets -- --exact
-          cargo test -p smolvm-network --lib --target ${{ matrix.target }} tcp_relay::tests::guest_relay_sockets_disable_nagle_for_outbound_and_published_connections -- --exact
-          cargo test -p smolvm-network --lib --target ${{ matrix.target }} fragment
-          cargo test -p smolvm-network --lib --target ${{ matrix.target }} maximum_datagrams
           python3 scripts/test-smoltcp.py
 
-      - name: Run agent unit tests
-        run: cargo test -p smolvm-agent --bins --target ${{ matrix.target }}
-        env:
-          LIBRARY_PATH: /usr/local/lib
-          LD_LIBRARY_PATH: /usr/local/lib
+      # Each machine has a user of its own only under root, so what an engine
+      # does with files an earlier one handed that user is tested there.
+      - name: Run pack lease tests as root
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          cargo nextest run --no-fail-fast --workspace --lib --bins --run-ignored only \
+            --config "target.$host.runner='sudo'" -E '
+            test(=artifact_cache::tests::a_machine_an_earlier_engine_started_can_be_branched)
+            or test(=artifact_cache::tests::a_pointer_the_machines_user_put_there_is_no_lease_to_copy)'
 
-      # The Kubernetes containerd-shim runtime: its Task-state-machine and
-      # pod-lifecycle tests run on the MockBackend, so they need no KVM.
-      - name: Run K8s shim unit tests
-        run: cargo test -p smolvm-shim --target ${{ matrix.target }}
-        env:
-          LIBRARY_PATH: /usr/local/lib
-          LD_LIBRARY_PATH: /usr/local/lib
       # Note: Full VM integration tests (and critest CRI conformance) require
       # KVM + real libkrun. Run those locally on a machine with KVM access.
 
@@ -340,10 +255,10 @@ jobs:
         run: apk add --no-cache build-base curl git bash clang-dev linux-headers pkgconf perl
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build
+      - name: Check
         env:
           RUSTFLAGS: "-C target-feature=-crt-static"
-        run: cargo build --bin smolvm
+        run: cargo check --bin smolvm
 
   windows:
     name: Windows (x86_64, cross)
@@ -367,8 +282,8 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: windows-gnu-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: windows-gnu-cargo-
+          key: windows-gnu-dev-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: windows-gnu-dev-cargo-
 
       - name: Install mingw-w64 cross toolchain
         run: |
@@ -382,10 +297,10 @@ jobs:
       # the WHP QA harness (unit tests can additionally be run under Wine with
       # CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine).
       - name: Build
-        run: cargo build --release --target x86_64-pc-windows-gnu
+        run: cargo build --target x86_64-pc-windows-gnu
 
       - name: Clippy
-        run: cargo clippy --release --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+        run: cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 
   # ==========================================================================
   # Windows native unit tests (real NTFS, not cross-compiled)
@@ -402,9 +317,9 @@ jobs:
       - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
 
       - name: Cache cargo
-        # on a warm smol runner the restore is served from the machine's own copy and keeps the newer files target/ holds
         uses: actions/cache@v5
         with:
           path: |
@@ -412,23 +327,15 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: windows-msvc-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: windows-msvc-cargo-
+          key: windows-msvc-dev-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: windows-msvc-dev-cargo-
 
       - name: Native Windows unit tests
         run: |
-          cargo test -p smolvm-pack --lib
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p smolvm-paths --lib
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --lib copy_paths
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --lib pinning_a_missing_snapshot_index_makes_it
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p smolvm-network --lib fragment
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p smolvm-network --lib maximum_datagrams
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo nextest run --no-fail-fast --lib -p smolvm -p smolvm-pack -p smolvm-paths -p smolvm-network -E '
+            package(smolvm-pack) or package(smolvm-paths)
+            or (package(smolvm) and (test(copy_paths) or test(pinning_a_missing_snapshot_index_makes_it)))
+            or (package(smolvm-network) and (test(fragment) or test(maximum_datagrams)))'
 
   # ==========================================================================
   # Build agent (Linux musl for static binary)
@@ -531,61 +438,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential libssl-dev pkg-config
 
-      # Same linking stub the Linux job uses — smol only needs to COMPILE
-      # against this engine tree, not boot VMs.
-      - name: Create libkrun stub for linking
-        run: |
-          cat > /tmp/libkrun_stub.c << 'EOF'
-          int krun_create_ctx() { return -1; }
-          int krun_free_ctx(int ctx) { return 0; }
-          int krun_set_vm_config(int ctx, int cpus, int mem) { return -1; }
-          int krun_set_root(int ctx, const char* path) { return -1; }
-          int krun_set_workdir(int ctx, const char* path) { return -1; }
-          int krun_set_exec(int ctx, const char* path, char** argv, char** env) { return -1; }
-          int krun_start_enter(int ctx) { return -1; }
-          int krun_set_log_level(int level) { return 0; }
-          int krun_add_disk2(int ctx, const char* id, const char* path, int flags, int ro) { return -1; }
-          int krun_set_port_map(int ctx, char** map) { return -1; }
-          int krun_add_vsock_port(int ctx, int port, const char* path) { return -1; }
-          int krun_add_vsock_port2(int ctx, int port, const char* path, int flags) { return -1; }
-          int krun_disable_implicit_vsock(int ctx) { return -1; }
-          int krun_add_vsock(int ctx, int tsi_features) { return -1; }
-          int krun_set_passt_fd(int ctx, int fd) { return -1; }
-          int krun_add_virtiofs(int ctx, const char* tag, const char* path) { return -1; }
-          int krun_add_virtiofs2(int ctx, const char* tag, const char* path, int flags) { return -1; }
-          int krun_set_console_output(int ctx, const char* path) { return -1; }
-          int krun_add_virtio_console_default(int ctx) { return -1; }
-          EOF
-          gcc -shared -fPIC -o /tmp/libkrun.so /tmp/libkrun_stub.c
-          sudo cp /tmp/libkrun.so /usr/local/lib/
-          sudo ldconfig
-
+      # smol only needs to COMPILE against this engine tree. Its build script
+      # insists on a libkrun, which a check never links or loads.
       - name: Compile smol against this engine tree
         working-directory: smol
-        run: cargo check --bin smol
+        run: |
+          mkdir -p "$LIBKRUN_BUNDLE" && touch "$LIBKRUN_BUNDLE/libkrun.so"
+          cargo check --bin smol
         env:
-          LIBRARY_PATH: /usr/local/lib
-          LIBKRUN_BUNDLE: /usr/local/lib
+          LIBKRUN_BUNDLE: ${{ runner.temp }}/libkrun
 
   # ==========================================================================
   # Summary job for branch protection
   # ==========================================================================
   ci-success:
     name: CI Success
-    needs: [fmt, macos, linux, linux-musl, windows, agent, smol-compat]
+    needs: [checks, macos, linux, linux-musl, windows, windows-native-test, agent, smol-compat]
     runs-on: smol
     if: always()
     steps:
       - name: Check all jobs passed
         run: |
-          if [[ "${{ needs.fmt.result }}" != "success" ]] || \
-             [[ "${{ needs.macos.result }}" != "success" ]] || \
-             [[ "${{ needs.linux.result }}" != "success" ]] || \
-             [[ "${{ needs.linux-musl.result }}" != "success" ]] || \
-             [[ "${{ needs.windows.result }}" != "success" ]] || \
-             [[ "${{ needs.agent.result }}" != "success" ]] || \
-             [[ "${{ needs.smol-compat.result }}" != "success" ]]; then
-            echo "One or more jobs failed"
-            exit 1
-          fi
-          echo "All CI jobs passed!"
+          echo '${{ toJSON(needs) }}'
+          ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}

@@ -22,6 +22,14 @@
 //!   ahead of what the client acknowledged; past that the node stops reading
 //!   its output, which blocks the command's writes exactly as a slow pipe
 //!   reader would. Nothing is dropped.
+//! - The buffer is bounded in chunks too. The guest agent chooses how much
+//!   output one of its frames carries, down to a byte, so frames of one stream
+//!   are joined into chunks of up to [`CHUNK_BYTES`], and a session holds at
+//!   most [`MAX_CHUNKS`] chunks. Only output that keeps alternating between
+//!   stdout and stderr a few bytes at a time meets that bound before the
+//!   window; it is then treated as a full window is: a followed command waits
+//!   for its reader's next acknowledgement, a detached one keeps the newest
+//!   chunks and a returning reader is told what it lost.
 //! - The rule when a client falls too far behind: once nobody has read the
 //!   session for the detach grace (120 s by default), the command is no longer
 //!   held back. The node keeps only the newest window of output, and a client
@@ -49,6 +57,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use tokio_util::bytes::BytesMut;
 
 /// Largest stdin frame: one frame is one message to the agent, so it is
 /// applied whole or not at all. Frames are applied strictly in order, one round
@@ -81,6 +90,17 @@ const PACE: Duration = Duration::from_millis(100);
 
 /// Output enough to answer a paced reader at once.
 const PACE_BATCH: u64 = 256 * 1024;
+
+/// How large a chunk grows by joining output frames of one stream: the guest
+/// agent's own read size, so the frames of a command that writes in bulk are
+/// kept as they arrive. A larger frame is a chunk of its own.
+pub const CHUNK_BYTES: usize = 64 * 1024;
+
+/// Most chunks one session holds. Stdout and stderr cannot share a chunk, so
+/// joining alone leaves a guest that alternates one-byte frames of each with
+/// a chunk per byte, and a chunk costs the node some 80 bytes beside its
+/// data, and more again in every answer that carries it.
+pub const MAX_CHUNKS: usize = 16 * 1024;
 
 /// Most sessions one node holds, running or not yet collected.
 pub const MAX_SESSIONS: usize = 4096;
@@ -394,7 +414,8 @@ impl ExecSession {
     }
 
     /// Append output from the command, waiting while a followed reader is a
-    /// window behind. Called from the blocking thread that runs the session.
+    /// window (or [`MAX_CHUNKS`] chunks) behind. Called from the blocking
+    /// thread that runs the session.
     pub fn push_output(&self, stream: OutputStream, data: Vec<u8>) {
         if data.is_empty() {
             return;
@@ -406,7 +427,8 @@ impl ExecSession {
                 return;
             }
             let unread = inner.end - inner.acked;
-            if unread < window || self.detached(&inner) {
+            let full = unread >= window || inner.chunks.len() >= MAX_CHUNKS;
+            if !full || self.detached(&inner) {
                 break;
             }
             self.acked_cv
@@ -414,11 +436,29 @@ impl ExecSession {
         }
         let offset = inner.end;
         inner.end += data.len() as u64;
-        inner.chunks.push_back(Chunk {
-            offset,
-            stream,
-            data: Bytes::from(data),
-        });
+        // A frame is as small as the guest agent made it, and the window
+        // counts bytes: join it to the newest chunk while that has room, so
+        // what a session holds does not depend on how its output was framed.
+        // A chunk a reader acknowledged part of is left to be dropped whole.
+        let acked = inner.acked;
+        match inner.chunks.back_mut() {
+            Some(last)
+                if last.stream == stream
+                    && last.offset >= acked
+                    && last.data.len() + data.len() <= CHUNK_BYTES =>
+            {
+                // In place unless a reader holds a piece of the chunk right
+                // now; then the chunk moves to a buffer of its own first.
+                let mut joined = BytesMut::from(std::mem::take(&mut last.data));
+                joined.extend_from_slice(&data);
+                last.data = joined.freeze();
+            }
+            _ => inner.chunks.push_back(Chunk {
+                offset,
+                stream,
+                data: Bytes::from(data),
+            }),
+        }
         self.trim(&mut inner);
         drop(inner);
         self.bump();
@@ -430,12 +470,16 @@ impl ExecSession {
     }
 
     /// Drop what is no longer needed: bytes a reader acknowledged and, once the
-    /// session is detached, anything older than the newest window.
+    /// session is detached, anything older than the newest window or than the
+    /// newest [`MAX_CHUNKS`] chunks.
     fn trim(&self, inner: &mut Inner) {
         while inner.chunks.front().is_some_and(|c| c.end() <= inner.acked) {
             inner.chunks.pop_front();
         }
         if self.detached(inner) {
+            while inner.chunks.len() > MAX_CHUNKS {
+                inner.chunks.pop_front();
+            }
             let keep_from = inner.end.saturating_sub(self.limits.window as u64);
             while let Some(front) = inner.chunks.front_mut() {
                 if front.end() <= keep_from {
@@ -1000,6 +1044,17 @@ impl ExecSessions {
             .collect()
     }
 
+    /// The machine of each session whose command runs (or is starting).
+    pub fn running_machines(&self) -> Vec<String> {
+        self.inner
+            .sessions
+            .lock()
+            .values()
+            .filter(|s| s.state() != SessionState::Exited)
+            .map(|s| s.machine.clone())
+            .collect()
+    }
+
     /// Counts by state, for metrics: (running, exited).
     pub fn counts(&self) -> (usize, usize) {
         let sessions = self.inner.sessions.lock();
@@ -1284,6 +1339,123 @@ mod tests {
             Ok(1),
             "a resend still acknowledges"
         );
+    }
+
+    #[test]
+    fn output_in_one_byte_frames_is_held_in_whole_chunks() {
+        let limits = Limits {
+            window: 4 * CHUNK_BYTES,
+            detach_grace: Duration::from_secs(60),
+            exit_ttl: Duration::from_secs(60),
+        };
+        let s = session(limits, false);
+        for i in 0..limits.window {
+            s.push_output(OutputStream::Stdout, vec![(i % 251) as u8]);
+        }
+        assert_eq!(s.inner.lock().chunks.len(), 4);
+        // A change of stream starts a chunk, and so does a frame that no
+        // longer fits the newest one; offsets are those of the bytes.
+        s.ack(limits.window as u64);
+        s.push_output(OutputStream::Stdout, b"ab".to_vec());
+        s.push_output(OutputStream::Stdout, b"cd".to_vec());
+        s.push_output(OutputStream::Stderr, b"e".to_vec());
+        s.push_output(OutputStream::Stderr, b"f".to_vec());
+        s.push_output(OutputStream::Stdout, vec![b'x'; CHUNK_BYTES]);
+        s.push_output(OutputStream::Stdout, b"y".to_vec());
+        let b = s.read(0, 1 << 20, false).unwrap();
+        let pieces: Vec<_> = b
+            .output
+            .iter()
+            .map(|p| (p.stream, p.offset - limits.window as u64, p.data.len()))
+            .collect();
+        assert_eq!(
+            pieces,
+            vec![
+                (OutputStream::Stdout, 0, 4),
+                (OutputStream::Stderr, 4, 2),
+                (OutputStream::Stdout, 6, CHUNK_BYTES),
+                (OutputStream::Stdout, 6 + CHUNK_BYTES as u64, 1),
+            ]
+        );
+        assert_eq!(&bytes_of(&b)[..6], b"abcdef");
+        // A piece a reader still holds is not changed under it.
+        s.push_output(OutputStream::Stdout, b"z".to_vec());
+        assert_eq!(&b.output[3].data[..], b"y");
+        let again = s.read(b.next, 10, false).unwrap();
+        assert_eq!(bytes_of(&again), b"z");
+    }
+
+    #[test]
+    fn a_followed_command_alternating_streams_waits_at_the_chunk_limit() {
+        let limits = Limits {
+            window: 8 * 1024 * 1024,
+            detach_grace: Duration::from_secs(60),
+            exit_ttl: Duration::from_secs(60),
+        };
+        let s = session(limits, false);
+        let total = 3 * MAX_CHUNKS;
+        let producer = {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                for i in 0..total {
+                    let stream = if i % 2 == 0 {
+                        OutputStream::Stdout
+                    } else {
+                        OutputStream::Stderr
+                    };
+                    s.push_output(stream, vec![(i % 251) as u8]);
+                }
+                s.finish(Exit {
+                    code: Some(0),
+                    error: None,
+                });
+            })
+        };
+        // Nobody has read yet: the command stops a chunk limit in, far short
+        // of the window.
+        while s.inner.lock().chunks.len() < MAX_CHUNKS {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(s.inner.lock().end, MAX_CHUNKS as u64);
+        let mut got = Vec::new();
+        let mut next = 0;
+        loop {
+            let b = s.read(next, 1 << 20, true).unwrap();
+            assert!(b.lost.is_none());
+            assert!(b.output.len() <= MAX_CHUNKS);
+            got.extend(bytes_of(&b));
+            next = b.next;
+            if b.done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        producer.join().unwrap();
+        assert_eq!(got.len(), total);
+        assert!(got.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+    }
+
+    #[test]
+    fn a_detached_command_alternating_streams_keeps_only_the_newest_chunks() {
+        let limits = Limits {
+            window: 8 * 1024 * 1024,
+            detach_grace: Duration::from_millis(0),
+            exit_ttl: Duration::from_secs(60),
+        };
+        let s = session(limits, false);
+        for i in 0..2 * MAX_CHUNKS {
+            let stream = if i % 2 == 0 {
+                OutputStream::Stdout
+            } else {
+                OutputStream::Stderr
+            };
+            s.push_output(stream, vec![b'x']);
+        }
+        assert_eq!(s.inner.lock().chunks.len(), MAX_CHUNKS);
+        let b = s.read(0, 1 << 20, true).unwrap();
+        assert_eq!(b.lost, Some((0, MAX_CHUNKS as u64)));
+        assert_eq!(b.output.len(), MAX_CHUNKS);
     }
 
     #[tokio::test]

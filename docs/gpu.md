@@ -109,6 +109,13 @@ Affected kernels can intermittently report `ENOMEM` on the first `KVM_RUN` even
 with ample host memory; smolvm reduces exposure and replaces a failed worker,
 but the kernel update is the definitive fix.
 
+On Linux the guest and the host also share a directory of ring and pinned
+buffers (`/opt/smolvm-ring` in the guest). It is a tmpfs of the machine's own
+that holds at most 512 MiB, whatever the guest writes there, and is freed when
+the VMM exits. Making it takes root or unprivileged user namespaces; where the
+host allows neither, the directory is read-only and CUDA calls go over the
+slower socket transport.
+
 The VM boundary still isolates the workload's CPU, memory, and filesystem. GPU access is mediated by host processes and the shared host GPU, so GPU isolation remains process-level rather than a hardware or VM boundary. Do not treat CUDA remoting as a hardened multi-tenant GPU isolation boundary.
 
 See [GPU access by API remoting: how a driverless microVM runs CUDA](https://smolmachines.com/engineering/gpu-over-vsock) for the design, trade-offs, and comparison with passthrough.

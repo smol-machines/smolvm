@@ -32,6 +32,15 @@ pub use smolvm_cuda::PROTO_HASH;
 type GuestRamProvider = Box<dyn Fn() -> Option<Vec<(u64, u64, u64)>> + Send + Sync>;
 static GUEST_RAM: OnceLock<GuestRamProvider> = OnceLock::new();
 
+/// The host directory behind this VM's DAX ring mount, or `None` for a VM that
+/// has no such mount. Unset until the launcher has decided.
+static RING_HOST_DIR: OnceLock<Option<String>> = OnceLock::new();
+
+/// Record what the launcher gave the guest as its ring mount.
+pub(crate) fn ring_host_dir_decided(dir: Option<&Path>) {
+    let _ = RING_HOST_DIR.set(dir.map(|dir| dir.to_string_lossy().into_owned()));
+}
+
 /// Install the guest-RAM provider. Called once by the launcher before
 /// `krun_start_enter`; the closure resolves lazily once the VM is up.
 pub fn set_guest_ram_provider(f: GuestRamProvider) {
@@ -132,11 +141,14 @@ pub fn start_with_clone_mode(socket_path: &Path, is_fork_clone: bool) -> std::io
                         // worker, so it must carry the ring-dir advert — the
                         // worker inherits the dir at spawn and every later
                         // attached channel resolves RingSetupFile against it.
+                        // This thread runs beside the launcher, which makes
+                        // the dir: wait for it, or the worker never has one.
+                        RING_HOST_DIR.wait();
                         let rd = ring_dir_advert();
                         let policy = cuda_policy_advert();
                         if addr.starts_with('/') {
                             #[cfg(unix)]
-                            if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&addr) {
+                            if let Ok(mut s) = crate::platform::uds::UdsStream::connect(&addr) {
                                 #[cfg(target_os = "linux")]
                                 let lifetime = clone_lifetime_advert();
                                 if policy.as_ref().is_none_or(|p| s.write_all(p).is_ok())
@@ -152,6 +164,7 @@ pub fn start_with_clone_mode(socket_path: &Path, is_fork_clone: bool) -> std::io
                                         }
                                     }
                                     && s.write_all(&p).is_ok()
+                                    && s.write_all(&HOST_ADVERTS_END).is_ok()
                                 {
                                     tracing::info!("cuda-host: clone warm dial sent");
                                     let mut b = [0u8; 1];
@@ -162,6 +175,7 @@ pub fn start_with_clone_mode(socket_path: &Path, is_fork_clone: bool) -> std::io
                             if policy.as_ref().is_none_or(|p| s.write_all(p).is_ok())
                                 && rd.as_ref().is_none_or(|r| s.write_all(r).is_ok())
                                 && s.write_all(&p).is_ok()
+                                && s.write_all(&HOST_ADVERTS_END).is_ok()
                             {
                                 tracing::info!("cuda-host: clone warm dial sent");
                                 let mut b = [0u8; 1];
@@ -200,7 +214,7 @@ pub fn start_with_clone_mode(socket_path: &Path, is_fork_clone: bool) -> std::io
                                     return;
                                 }
                                 smolvm_cuda::host::ring_dir_set(
-                                    std::env::var("SMOLVM_CUDA_RING_HOST_DIR").ok(),
+                                    RING_HOST_DIR.get().cloned().flatten(),
                                 );
                                 let mut backend = make_backend();
                                 if let Err(e) =
@@ -286,12 +300,22 @@ fn clone_preamble(identity: Option<CloneProxyIdentity>, warm: bool) -> Option<[u
     Some(p)
 }
 
+/// End of the host-only adverts. Every daemon connection a proxy opens writes
+/// it after its last advert (policy, guest RAM, ring dir, live RAM, clone
+/// preamble — each optional) and before relaying any guest byte. The daemon
+/// takes adverts only up to this marker and drops a connection that does not
+/// carry it, so a guest cannot supply an advert the proxy left out by starting
+/// its own stream with one: the proxy sends no `SMVGPVM1` or clone preamble for
+/// a golden, and a guest that did would otherwise get a worker holding
+/// `/proc/<pid>/mem` of a pid it chose.
+pub(crate) const HOST_ADVERTS_END: [u8; 8] = *b"SMVHEND1";
+
 /// Ring-dir advert (`SMVRDIR1` + u16 len + host path): tells the daemon which
 /// HOST directory backs this VM's dax ring mount, so a guest `RingSetupFile`
-/// can be honored. Sent on every daemon connection when the launcher exported
-/// `SMOLVM_CUDA_RING_HOST_DIR` (CUDA machines with the ring mount).
+/// can be honored. Sent on every daemon connection of a CUDA machine that has
+/// the ring mount.
 fn ring_dir_advert() -> Option<Vec<u8>> {
-    let dir = std::env::var("SMOLVM_CUDA_RING_HOST_DIR").ok()?;
+    let dir = RING_HOST_DIR.get()?.as_deref()?;
     if dir.is_empty() || dir.len() > 512 {
         return None;
     }
@@ -469,7 +493,7 @@ fn proxy_to_daemon(
         #[cfg(unix)]
         {
             use std::io::Write as _;
-            let mut daemon = std::os::unix::net::UnixStream::connect(addr)?;
+            let mut daemon = crate::platform::uds::UdsStream::connect(addr)?;
             if let Some(p) = cuda_policy_advert() {
                 daemon.write_all(&p)?;
             }
@@ -493,6 +517,8 @@ fn proxy_to_daemon(
             if let Some(p) = preamble() {
                 daemon.write_all(&p)?;
             }
+            // Nothing the guest sends from here on can pass for an advert.
+            daemon.write_all(&HOST_ADVERTS_END)?;
             let sd = daemon.try_clone()?;
             return pump(guest, daemon.try_clone()?, daemon, move || {
                 let _ = sd.shutdown(std::net::Shutdown::Both);
@@ -517,6 +543,7 @@ fn proxy_to_daemon(
         use std::io::Write as _;
         daemon.write_all(&p)?;
     }
+    std::io::Write::write_all(&mut daemon, &HOST_ADVERTS_END)?;
     let sd = daemon.try_clone()?;
     pump(guest, daemon.try_clone()?, daemon, move || {
         let _ = sd.shutdown(std::net::Shutdown::Both);
