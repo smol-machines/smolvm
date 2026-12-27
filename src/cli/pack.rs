@@ -194,6 +194,7 @@ impl CheckpointCmd {
                 name_storage_volume: false,
                 keep_storage_volume_as: None,
                 keep_volumes_as: Default::default(),
+                hold_memory: false,
             },
             self.history,
         )?;
