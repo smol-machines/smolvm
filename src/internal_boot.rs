@@ -750,6 +750,15 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
         }
     }
 
+    // On macOS the VMM runs as the invoking user, so a Seatbelt profile is its
+    // only boundary: install it before libkrun loads, as Landlock is above.
+    // Fails closed.
+    #[cfg(target_os = "macos")]
+    if let Err(e) = crate::macos_sandbox::confine(&macos_vmm_grants(&config)) {
+        eprintln!("[sandbox] confining the VMM failed, refusing to boot unconfined: {e}");
+        crate::process::exit_child(1);
+    }
+
     // Prepare services that need to exec before the VMM is confined.  The
     // seccomp filter itself is installed by the launcher after libkrun has
     // configured all devices but immediately before krun_start_enter.  That
@@ -1022,9 +1031,113 @@ fn run_inner(config_path: PathBuf, token: Option<String>) -> crate::Result<()> {
     crate::process::exit_child(1);
 }
 
+/// What a macOS VMM may reach: its machine's own directory, disks, logs,
+/// sockets and mounts, the files it boots from, and nothing else of the user's.
+#[cfg(target_os = "macos")]
+fn macos_vmm_grants(
+    config: &crate::agent::boot_config::BootConfig,
+) -> crate::macos_sandbox::Grants {
+    use smolvm_protocol::publish_socket::SocketDirection;
+    let mut grants = crate::macos_sandbox::Grants::default();
+    grants.read.push(config.rootfs_path.clone());
+    grants.read.extend(config.packed_layers_dir.clone());
+    grants.read.extend(crate::agent::find_lib_dir());
+    grants
+        .read
+        .extend(std::env::var_os("SMOLVM_LIB_DIR").map(PathBuf::from));
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.canonicalize().ok())
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        grants.read.push(dir);
+    }
+    // Disk templates a fresh machine's qcow2 disks are backed by.
+    if let Some(home) = smolvm_paths::home_dir() {
+        grants.read.push(home.join(".smolvm"));
+    }
+    grants.read.extend(boot_lazy_checkpoint(config));
+    grants.read.extend(boot_disk_backing_paths(
+        &config.storage_disk_path,
+        &config.overlay_disk_path,
+        &config.extra_disks,
+        cache_disk_layer(config).as_deref(),
+    ));
+    grants
+        .read
+        .extend(std::env::var_os("SMOLVM_SNAPSHOT_DIR").map(PathBuf::from));
+
+    for path in [
+        &config.storage_disk_path,
+        &config.overlay_disk_path,
+        &config.vsock_socket,
+        &config.startup_error_log,
+    ] {
+        grants.write.extend(path.parent().map(Path::to_path_buf));
+    }
+    // A disk on a volume is a link in the machine's directory to a file
+    // outside it.
+    for path in [&config.storage_disk_path, &config.overlay_disk_path] {
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            grants.write.extend(std::fs::canonicalize(path).ok());
+        }
+    }
+    grants.write.extend(config.storage_device.clone());
+    for log in [&config.console_log, &config.workload_log] {
+        grants
+            .write
+            .extend(log.as_ref().and_then(|l| l.parent()).map(Path::to_path_buf));
+    }
+    for (path, read_only, _format) in &config.extra_disks {
+        if *read_only {
+            grants.read.push(path.clone());
+        } else {
+            grants.write.push(path.clone());
+        }
+    }
+    for mount in &config.mounts {
+        if mount.read_only {
+            grants.read.push(mount.source.clone());
+        } else {
+            grants.write.push(mount.source.clone());
+        }
+    }
+    grants.connect.extend(config.ssh_agent_socket.clone());
+    for socket in &config.published_sockets {
+        let Some(host) = socket.host_path.as_ref().map(PathBuf::from) else {
+            continue;
+        };
+        match socket.direction {
+            SocketDirection::Mount => grants.connect.push(host),
+            SocketDirection::Expose | SocketDirection::Serial => grants.write.push(host),
+        }
+    }
+    grants.gpu = config.resources.gpu;
+    // libkrun's guest-RAM files: in $TMPDIR as libkrun picks it.
+    grants.ram_dir = Some(PathBuf::from(
+        std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into()),
+    ));
+    // A branch maps its source's RAM, named in the fork manifest that leads
+    // with the source VMM's pid.
+    grants.ram_source_pid = std::env::var_os("SMOLVM_SNAPSHOT_DIR")
+        .and_then(|dir| std::fs::read(Path::new(&dir).join("manifest.bin")).ok())
+        .and_then(|bytes| Some(i32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?)))
+        .and_then(|pid| u32::try_from(pid).ok());
+    if let Some(credentials) = &config.credentials {
+        grants.write.push(credentials.ca_dir.clone());
+        for source in credentials.sources.values() {
+            grants.read.extend(source.from_file.clone());
+            if source.from_keychain.is_some() {
+                grants.keychain = smolvm_paths::home_dir().map(|h| h.join("Library/Keychains"));
+            }
+        }
+    }
+    grants
+}
+
 /// Grant backing-file reads for every attached disk, including export helpers
 /// and the cache disk's shared base under the machine's own layer.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn boot_disk_backing_paths(
     storage: &Path,
     overlay: &Path,
@@ -1042,7 +1155,7 @@ fn boot_disk_backing_paths(
 /// the guest made look like qcow2 must not widen what the VMM may read or have
 /// a seed mounted for it. Storage and overlay are qcow2 exactly when
 /// [`open_boot_disk`] opens them so.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn boot_qcow2_disks<'a>(
     storage: &'a Path,
     overlay: &'a Path,
@@ -1168,7 +1281,7 @@ mod restore_confinement_tests {
 
 /// The stored checkpoint this machine's lazy disks read, by smolvm's own record
 /// of it: the descriptors beside the disks are the VMM uid's to write.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn boot_lazy_checkpoint(config: &crate::agent::boot_config::BootConfig) -> Option<PathBuf> {
     let machine = config.storage_disk_path.parent()?;
     crate::lazy_disk::trusted_checkpoint(&crate::checkpoint_delta::node_store(), machine)
@@ -1195,7 +1308,7 @@ fn seed_dir_in(chain: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// Resolve a bounded qcow2 backing chain; raw and backing-less files add nothing.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn qcow2_backing_chain(path: &std::path::Path) -> Vec<std::path::PathBuf> {
     use std::io::{Read, Seek, SeekFrom};
     let mut chain = Vec::new();
