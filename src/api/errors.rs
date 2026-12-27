@@ -213,11 +213,24 @@ impl From<crate::error::Error> for ApiError {
                 {
                     ApiError::BadRequest(reason.clone())
                 }
+                crate::error::AgentErrorKind::Other if is_volume_daemon_behind(reason) => {
+                    ApiError::Unavailable(reason.clone())
+                }
                 crate::error::AgentErrorKind::Other => ApiError::Internal(reason.clone()),
             },
+            _ if is_volume_daemon_behind(&err.to_string()) => {
+                ApiError::Unavailable(err.to_string())
+            }
             _ => ApiError::Internal(err.to_string()),
         }
     }
+}
+
+/// Whether a failure is this host's volume daemon refusing more work while it
+/// is behind. Its own words say to try again, so it is a 503, which clients
+/// retry, not a 500 logged as an error.
+pub(crate) fn is_volume_daemon_behind(message: &str) -> bool {
+    message.contains("volume daemon is behind")
 }
 
 /// Whether a failure says the storage service refused a remote volume (a bad
@@ -265,6 +278,26 @@ impl From<tokio::task::JoinError> for ApiError {
 mod tests {
     use super::*;
     use axum::http::StatusCode;
+
+    /// A volume daemon that is behind says to try again: a 503 clients retry,
+    /// however the refusal reached the API, not a 500.
+    #[test]
+    fn a_volume_daemon_that_is_behind_is_unavailable() {
+        let behind =
+            "the volume daemon is behind: 300 requests of this host are waiting on it; try again";
+        assert!(matches!(
+            ApiError::from(crate::Error::agent("storage volume", behind)),
+            ApiError::Unavailable(_)
+        ));
+        assert!(matches!(
+            ApiError::from(crate::Error::Io(std::io::Error::other(behind))),
+            ApiError::Unavailable(_)
+        ));
+        assert!(matches!(
+            ApiError::from(crate::Error::agent("storage volume", "no such volume")),
+            ApiError::Internal(_)
+        ));
+    }
 
     /// What a WebSocket frame or a batch item reports as an error's code is
     /// what its HTTP response carries.

@@ -198,7 +198,14 @@ pub async fn named_volume_usage() -> Result<Json<NamedVolumeUsageResponse>, ApiE
         })
         .await
         .map_err(|e| ApiError::internal(format!("task error: {e}")))?
-        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+        .map_err(|error| {
+            let message = error.to_string();
+            if crate::api::error::is_volume_daemon_behind(&message) {
+                ApiError::Unavailable(message)
+            } else {
+                ApiError::BadRequest(message)
+            }
+        })?;
         Ok(Json(NamedVolumeUsageResponse {
             namespaces,
             collector_age_seconds: engine.collector_age_seconds,
@@ -241,6 +248,9 @@ pub async fn delete_named_volume(
             Ok(()) => Ok(StatusCode::NO_CONTENT),
             Err(error) if error.to_string().contains("is attached") => {
                 Err(ApiError::Conflict(error.to_string()))
+            }
+            Err(error) if crate::api::error::is_volume_daemon_behind(&error.to_string()) => {
+                Err(ApiError::Unavailable(error.to_string()))
             }
             Err(error) => Err(ApiError::BadRequest(error.to_string())),
         }

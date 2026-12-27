@@ -4416,6 +4416,9 @@ fn classify_launch_error(e: String) -> ApiError {
     {
         return ApiError::BadRequest(e);
     }
+    if crate::api::error::is_volume_daemon_behind(&e) {
+        return ApiError::Unavailable(e);
+    }
     // A volume another host still has: nothing is wrong with this host, and
     // the caller decides whether that host is gone (`takeVolumes`). The words
     // are smolvm's own, from the attach that was refused.
@@ -10175,6 +10178,15 @@ mod tests {
                 "storage volume: attaching volume 'd': error no such volume".to_string()
             ),
             ApiError::Internal(_)
+        ));
+    }
+
+    #[test]
+    fn classify_launch_error_says_a_volume_daemon_that_is_behind_is_unavailable() {
+        let behind = "failed to create agent manager: agent operation failed: storage volume: the volume daemon is behind: 300 requests of this host are waiting on it; try again";
+        assert!(matches!(
+            classify_launch_error(behind.to_string()),
+            ApiError::Unavailable(_)
         ));
     }
 
