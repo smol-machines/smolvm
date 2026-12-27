@@ -282,8 +282,10 @@ with a prefix or brackets, as in `[2001:db8::1]:443`). It is the one way to
 open UDP beyond DNS for a machine started with an external egress interceptor,
 which otherwise denies every datagram. Every deny is checked first, the
 metadata floor and `--block-private` still apply (only `--allow-private`
-re-opens a private range), and DNS keeps its own path. It implies `--net`;
-the Smolfile form is `[network] allow_udp`.
+re-opens a private range), and DNS keeps its own path. UDP to the gateway
+reaches the host's loopback, as TCP does, where the rules also admit the
+loopback address (`--allow-udp 100.96.0.1:5353 --allow-udp 127.0.0.1:5353`).
+It implies `--net`; the Smolfile form is `[network] allow_udp`.
 `--enforce-sni` holds each connection to the `--allow-host` names, not only to
 their addresses. An allowed host's address admits every site served from it,
 such as a shared CDN edge, so with the flag a connection's TLS SNI, or the

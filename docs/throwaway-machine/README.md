@@ -116,7 +116,10 @@ UDP service anyway. A deny CIDR still wins over it, cloud metadata stays blocked
 keeps private ranges closed unless `--allow-private` re-opens them, and DNS on port 53 keeps its own
 path. It implies `--net`, the Smolfile form is `[network] allow_udp`, and `machine update
 --allow-udp` / `--remove-allow-udp` change it, live on a machine started with an allow list, as
-`--allow-cidr` does. A live removal also stops a connection whose handshake is still in progress:
+`--allow-cidr` does. UDP to the machine's gateway reaches a service on the host's loopback, as TCP
+does, where the rules leave loopback open: `--deny-cidr 127.0.0.0/8` closes it, and a machine with
+an allow list needs a rule for each address, such as `--allow-udp 100.96.0.1:5353 --allow-udp
+127.0.0.1:5353` for one port (`100.96.0.1` is the gateway unless `--guest-subnet` moves it). A live removal also stops a connection whose handshake is still in progress:
 the policy in force when the handshake completes decides whether it is dialed.
 
 ```console

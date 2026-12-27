@@ -2409,7 +2409,7 @@ mod tests {
         policy.floor = FloorMode::MetadataOnly;
         let datagrams = policy.deny_all_datagrams();
         let udp = |destination: &str| {
-            crate::udp_relay::should_relay_udp(destination.parse().unwrap(), &datagrams)
+            crate::udp_relay::should_relay_udp(&[], destination.parse().unwrap(), &datagrams)
         };
 
         assert!(udp("192.0.2.10:3478"));
@@ -2430,9 +2430,26 @@ mod tests {
         ));
         assert!(!datagrams.allows_flow(FlowTransport::Icmp, "192.0.2.10".parse().unwrap(), None));
         assert!(crate::udp_relay::should_relay_udp(
+            &[],
             "203.0.113.5:3478".parse().unwrap(),
             &policy
         ));
+    }
+
+    /// The relay takes a gateway datagram to the host's loopback, so a rule
+    /// that closes loopback closes the way to it through the gateway.
+    #[test]
+    fn udp_to_the_gateway_needs_host_loopback_open() {
+        let gateway = ["100.96.0.1".parse().unwrap()];
+        let udp = |destination: &str, policy: &EgressPolicy| {
+            crate::udp_relay::should_relay_udp(&gateway, destination.parse().unwrap(), policy)
+        };
+        let open = EgressPolicy::unrestricted().with_host_loopback_allowed();
+        assert!(udp("100.96.0.1:5353", &open));
+
+        let closed = open.with_rules(&[deny_cidr("127.0.0.0/8")]).unwrap();
+        assert!(!udp("100.96.0.1:5353", &closed));
+        assert!(udp("203.0.113.5:5353", &closed));
     }
 
     #[test]
@@ -2446,7 +2463,7 @@ mod tests {
         policy.floor = FloorMode::Strict;
         let datagrams = policy.deny_all_datagrams();
         let udp = |destination: &str| {
-            crate::udp_relay::should_relay_udp(destination.parse().unwrap(), &datagrams)
+            crate::udp_relay::should_relay_udp(&[], destination.parse().unwrap(), &datagrams)
         };
         assert!(!udp("169.254.169.254:123"));
         assert!(!udp("10.1.2.3:123"));
@@ -2454,7 +2471,7 @@ mod tests {
         policy.floor = FloorMode::MetadataOnly;
         let datagrams = policy.deny_all_datagrams();
         let udp = |destination: &str| {
-            crate::udp_relay::should_relay_udp(destination.parse().unwrap(), &datagrams)
+            crate::udp_relay::should_relay_udp(&[], destination.parse().unwrap(), &datagrams)
         };
         assert!(!udp("169.254.169.254:123"), "metadata stays closed");
         assert!(udp("10.1.2.3:123"));
@@ -2472,7 +2489,11 @@ mod tests {
             let excepted = !exceptions.is_empty();
             for candidate in [policy.clone(), policy.deny_all_datagrams()] {
                 let udp = |destination: &str| {
-                    crate::udp_relay::should_relay_udp(destination.parse().unwrap(), &candidate)
+                    crate::udp_relay::should_relay_udp(
+                        &[],
+                        destination.parse().unwrap(),
+                        &candidate,
+                    )
                 };
                 assert_eq!(udp("10.1.2.3:123"), excepted);
                 assert!(!udp("10.2.0.1:123"));
@@ -2645,7 +2666,7 @@ mod tests {
         let datagrams = policy.deny_all_datagrams();
         let gateway_copy = policy.clone();
         let udp = |destination: &str| {
-            crate::udp_relay::should_relay_udp(destination.parse().unwrap(), &datagrams)
+            crate::udp_relay::should_relay_udp(&[], destination.parse().unwrap(), &datagrams)
         };
         assert!(!udp("192.0.2.10:3478"));
         assert!(udp("10.1.2.3:123"));
@@ -2911,7 +2932,7 @@ mod tests {
             .with_rules(&[udp_allow("192.0.2.1", Some((123, 123)))])
             .unwrap();
         let relayed = |policy: &EgressPolicy, destination: &str| {
-            crate::udp_relay::should_relay_udp(destination.parse().unwrap(), policy)
+            crate::udp_relay::should_relay_udp(&[], destination.parse().unwrap(), policy)
         };
         // Without enforcement the allow list admits the UDP flow (HTTP/3).
         assert!(relayed(&policy, "198.51.100.1:443"));

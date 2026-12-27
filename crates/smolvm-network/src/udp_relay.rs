@@ -37,7 +37,7 @@ use polling::{Event, Events};
 use smoltcp::iface::{SocketHandle, SocketSet};
 use smoltcp::socket::udp::{PacketBuffer, PacketMetadata, Socket as UdpSocket, UdpMetadata};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as HostUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as HostUdpSocket};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread;
@@ -102,16 +102,19 @@ pub struct UdpRelayChannels {
 /// `reply_wake` is the smoltcp poll loop's existing relay wake pipe — pulsed
 /// whenever a reply is queued so the loop wakes to deliver it to the guest.
 /// The thread exits when `shutdown` reports true (checked at least once per
-/// [`RELAY_POLL_MAX_MS`]).
+/// [`RELAY_POLL_MAX_MS`]). A datagram to one of `gateway_ips` goes to the
+/// host's loopback.
 pub fn start_udp_relay(
+    gateway_ips: Vec<IpAddr>,
     reply_wake: Arc<WakePipe>,
     shutdown: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> UdpRelayChannels {
-    start_udp_relay_with_flow_limit(reply_wake, shutdown, MAX_FLOWS)
+    start_udp_relay_with_flow_limit(gateway_ips, reply_wake, shutdown, MAX_FLOWS)
 }
 
 /// [`start_udp_relay`] with the flow table capped at `max_flows`.
 fn start_udp_relay_with_flow_limit(
+    gateway_ips: Vec<IpAddr>,
     reply_wake: Arc<WakePipe>,
     shutdown: Arc<dyn Fn() -> bool + Send + Sync>,
     max_flows: usize,
@@ -125,6 +128,7 @@ fn start_udp_relay_with_flow_limit(
         .name("smolvm-udp-relay".into())
         .spawn(move || {
             run_udp_relay(
+                gateway_ips,
                 to_relay_rx,
                 from_relay_tx,
                 thread_wake,
@@ -150,6 +154,7 @@ struct UdpFlow {
 }
 
 fn run_udp_relay(
+    gateway_ips: Vec<IpAddr>,
     outbound: Receiver<UdpDatagram>,
     inbound: SyncSender<UdpDatagram>,
     wake: WakePipe,
@@ -195,7 +200,8 @@ fn run_udp_relay(
                             });
                             continue;
                         }
-                        let socket = match create_flow_socket(datagram.destination) {
+                        let host = host_connect_addr(&gateway_ips, datagram.destination);
+                        let socket = match create_flow_socket(host) {
                             Ok(socket) => socket,
                             Err(err) => {
                                 socket_failures.note(|failed| {
@@ -319,6 +325,22 @@ impl FullWarning {
         self.reported = self.total;
         self.last = Some(now);
     }
+}
+
+/// The host-side address the relay sends a guest flow to: the host's loopback
+/// for a gateway address, as `TcpRelayTable::host_connect_addr` maps a TCP
+/// flow. The flow keeps the address the guest sent to, so replies come back to
+/// it from the gateway.
+fn host_connect_addr(gateway_ips: &[IpAddr], destination: SocketAddr) -> SocketAddr {
+    if gateway_ips.contains(&destination.ip()) {
+        let loopback = if destination.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        };
+        return SocketAddr::new(loopback, destination.port());
+    }
+    destination
 }
 
 /// Open a non-blocking host UDP socket connected to `destination`.
@@ -522,14 +544,24 @@ impl Default for UdpSocketTable {
 /// DNS (:53) is excluded — it has its own intercept-and-filter path. Egress
 /// policy applies exactly as for TCP (static CIDRs + DNS-learned IPs), and
 /// name enforcement refuses what no egress rule admits.
-pub fn should_relay_udp(destination: SocketAddr, egress: &EgressPolicy) -> bool {
-    destination.port() != 53
-        && egress.allows_flow(
+///
+/// A datagram to one of `gateway_ips` goes to the host's loopback, so the
+/// policy has to admit that address too, as `TcpRelayTable::destination_allowed`
+/// asks of a TCP flow: a rule that closes host loopback closes this way to it.
+pub fn should_relay_udp(
+    gateway_ips: &[IpAddr],
+    destination: SocketAddr,
+    egress: &EgressPolicy,
+) -> bool {
+    let admits = |address: SocketAddr| {
+        egress.allows_flow(
             smolvm_protocol::FlowTransport::Udp,
-            destination.ip(),
-            Some(destination.port()),
-        )
-        && !egress.refuses_udp_unnamed(destination)
+            address.ip(),
+            Some(address.port()),
+        ) && !egress.refuses_udp_unnamed(address)
+    };
+    let host = host_connect_addr(gateway_ips, destination);
+    destination.port() != 53 && admits(destination) && (host == destination || admits(host))
 }
 
 fn endpoint_to_socket_addr(endpoint: smoltcp::wire::IpEndpoint) -> SocketAddr {
@@ -579,13 +611,21 @@ mod tests {
 
     #[test]
     fn relay_thread_round_trips_a_datagram() {
+        round_trip_through_relay(vec![], Ipv4Addr::LOCALHOST.into());
+    }
+
+    /// A guest datagram to `destination_ip` reaches a server on the host's
+    /// loopback through a relay with `gateway_ips`, and its reply comes back
+    /// from the address the guest sent to.
+    fn round_trip_through_relay(gateway_ips: Vec<IpAddr>, destination_ip: IpAddr) {
         let server = HostUdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = server.local_addr().unwrap();
+        let server_addr = SocketAddr::new(destination_ip, server.local_addr().unwrap().port());
 
         let reply_wake = Arc::new(WakePipe::new());
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let channels = start_udp_relay(
+            gateway_ips,
             reply_wake.clone(),
             Arc::new(move || stop_flag.load(Ordering::Relaxed)),
         );
@@ -623,6 +663,21 @@ mod tests {
         channels.relay_thread_wake.wake();
     }
 
+    /// A datagram to the gateway reaches a service on the host's loopback, and
+    /// its reply comes back to the guest from the gateway.
+    #[test]
+    fn relay_thread_takes_a_gateway_datagram_to_host_loopback() {
+        let gateway: IpAddr = "100.96.0.1".parse().unwrap();
+        round_trip_through_relay(vec![gateway], gateway);
+        assert_eq!(
+            host_connect_addr(
+                &["fd00::1".parse().unwrap()],
+                "[fd00::1]:9".parse().unwrap()
+            ),
+            "[::1]:9".parse().unwrap()
+        );
+    }
+
     #[test]
     fn relay_thread_opens_no_host_socket_past_the_flow_limit() {
         const LIMIT: usize = 4;
@@ -633,6 +688,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let channels = start_udp_relay_with_flow_limit(
+            vec![],
             reply_wake,
             Arc::new(move || stop_flag.load(Ordering::Relaxed)),
             LIMIT,
@@ -673,17 +729,19 @@ mod tests {
     #[test]
     fn should_relay_respects_dns_carveout_and_policy() {
         let open = EgressPolicy::unrestricted();
-        assert!(should_relay_udp("1.2.3.4:123".parse().unwrap(), &open));
-        assert!(!should_relay_udp("1.2.3.4:53".parse().unwrap(), &open));
+        assert!(should_relay_udp(&[], "1.2.3.4:123".parse().unwrap(), &open));
+        assert!(!should_relay_udp(&[], "1.2.3.4:53".parse().unwrap(), &open));
 
         // Public CIDR — a private allow-list entry would be overridden by the
         // egress hard-floor (see egress.rs tests).
         let restricted = EgressPolicy::from_allowed_cidrs(Some(&["8.8.8.0/24".into()]));
         assert!(should_relay_udp(
+            &[],
             "8.8.8.3:123".parse().unwrap(),
             &restricted
         ));
         assert!(!should_relay_udp(
+            &[],
             "1.2.3.4:123".parse().unwrap(),
             &restricted
         ));

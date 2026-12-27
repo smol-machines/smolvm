@@ -32,7 +32,7 @@ use crate::PortMapping;
 use polling::{Event, Events};
 use smoltcp::iface::{SocketHandle, SocketSet};
 use smoltcp::socket::udp::{PacketBuffer, PacketMetadata, Socket as UdpSocket, UdpMetadata};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket as HostUdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
@@ -305,6 +305,8 @@ pub struct PublishedUdpTable {
     sessions: HashMap<(u16, SocketAddr), Session>,
     /// Gateway port -> the session it carries, for classifying guest replies.
     by_gateway_port: HashMap<u16, (u16, SocketAddr)>,
+    /// Gateway ports whose session ended: a guest may still answer on one.
+    ended: HashSet<u16>,
     next_port: u16,
 }
 
@@ -317,6 +319,7 @@ impl PublishedUdpTable {
             guest_ip,
             sessions: HashMap::new(),
             by_gateway_port: HashMap::new(),
+            ended: HashSet::new(),
             next_port: SESSION_PORT_START + seed % (SESSION_PORT_END - SESSION_PORT_START + 1),
         }
     }
@@ -325,6 +328,14 @@ impl PublishedUdpTable {
     pub fn is_session_endpoint(&self, destination: SocketAddr) -> bool {
         destination.ip() == std::net::IpAddr::V4(self.gateway_ip)
             && self.by_gateway_port.contains_key(&destination.port())
+    }
+
+    /// Whether a guest datagram to `destination` answers a session that has
+    /// ended. It has no client left to reach, and is not egress: relayed as a
+    /// flow to the gateway, it would go to that port on the host's loopback.
+    pub fn is_ended_session(&self, destination: SocketAddr) -> bool {
+        destination.ip() == std::net::IpAddr::V4(self.gateway_ip)
+            && self.ended.contains(&destination.port())
     }
 
     /// Number of live client sessions.
@@ -418,6 +429,7 @@ impl PublishedUdpTable {
             },
         );
         self.by_gateway_port.insert(gateway_port, key);
+        self.ended.remove(&gateway_port);
         Some(handle)
     }
 
@@ -486,12 +498,13 @@ impl PublishedUdpTable {
     /// Close sessions silent for [`SESSION_IDLE_TIMEOUT`].
     pub fn expire_idle(&mut self, sockets: &mut SocketSet<'_>) {
         let now = Instant::now();
-        let by_gateway_port = &mut self.by_gateway_port;
+        let (by_gateway_port, ended) = (&mut self.by_gateway_port, &mut self.ended);
         self.sessions.retain(|_, session| {
             let live = now.duration_since(session.last_active) < SESSION_IDLE_TIMEOUT;
             if !live {
                 sockets.remove(session.handle);
                 by_gateway_port.remove(&session.gateway_port);
+                ended.insert(session.gateway_port);
             }
             live
         });
@@ -597,6 +610,19 @@ mod tests {
             assert!(!table.is_session_endpoint(SocketAddr::new(guest.into(), *port)));
         }
         assert!(!table.is_session_endpoint(SocketAddr::new(gateway.into(), 1)));
+
+        // An ended session's port is remembered, so a late answer is dropped
+        // rather than relayed as a flow to the gateway.
+        for session in table.sessions.values_mut() {
+            session.last_active -= SESSION_IDLE_TIMEOUT;
+        }
+        table.expire_idle(&mut sockets);
+        assert!(table.is_empty());
+        for port in ports {
+            let endpoint = SocketAddr::new(gateway.into(), port);
+            assert!(table.is_ended_session(endpoint) && !table.is_session_endpoint(endpoint));
+            assert!(!table.is_ended_session(SocketAddr::new(guest.into(), port)));
+        }
     }
 
     #[test]
