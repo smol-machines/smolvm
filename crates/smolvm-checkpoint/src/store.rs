@@ -5285,8 +5285,24 @@ mod tests {
 
         let synced = root.path().join("synced.checkpoint");
         let deferred = root.path().join("deferred.checkpoint");
-        let a = export_chunked(&directory, None, &synced, |_| {}).unwrap();
-        let b = export_chunked_deferred_sync(&directory, None, &deferred, |_| {}).unwrap();
+        // An archive records the second its files were staged in, so only two
+        // exports made within one are the same bytes.
+        let second = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let (a, b) = loop {
+            let started = second();
+            let a = export_chunked(&directory, None, &synced, |_| {}).unwrap();
+            let b = export_chunked_deferred_sync(&directory, None, &deferred, |_| {}).unwrap();
+            if second() == started {
+                break (a, b);
+            }
+            fs::remove_file(&synced).unwrap();
+            fs::remove_file(&deferred).unwrap();
+        };
         assert_eq!(a.bytes, b.bytes, "the same size is reported");
         assert_eq!(a.objects, b.objects);
         assert_eq!(
