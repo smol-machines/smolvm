@@ -120,6 +120,34 @@ async fn send_connecting(req: reqwest::RequestBuilder) -> reqwest::Result<reqwes
     current.send().await
 }
 
+/// [`send_connecting`] for a request whose body cannot be sent twice, such as
+/// a pack's streamed upload: `req` carries no body yet, and `make_body` gives a
+/// fresh one for each try. A push failed on the same moment of unresolved
+/// names that pulls already ride out.
+async fn send_connecting_with<F>(
+    req: reqwest::RequestBuilder,
+    make_body: &F,
+) -> Result<reqwest::Response>
+where
+    F: Fn() -> Result<reqwest::Body>,
+{
+    let mut current = req;
+    for pause in CONNECT_RETRY_PAUSES {
+        let Some(next) = current.try_clone() else {
+            break;
+        };
+        match current.body(make_body()?).send().await {
+            Err(error) if error.is_connect() => {
+                tracing::warn!(error = %crate::format_error_chain(&error), "registry upload did not connect; sending it again");
+                tokio::time::sleep(pause).await;
+                current = next;
+            }
+            other => return Ok(other?),
+        }
+    }
+    Ok(current.body(make_body()?).send().await?)
+}
+
 /// Use the host's installed roots alongside the bundled public roots. When a
 /// caller explicitly supplies the same bundle used by `--trust-host-certs`,
 /// add its certificates to both registry and auth-service requests as well.
@@ -702,9 +730,9 @@ impl RegistryClient {
     ///
     /// Unlike `push_blob`, this does not buffer the entire blob in memory.
     /// The caller pre-computes the digest and provides a **body factory** that
-    /// can produce a fresh `reqwest::Body` on each call. The factory may be
-    /// called up to 3 times (initial attempt + 2 auth retries), so it must be
-    /// able to reopen or rewind the source (e.g., reopen the file).
+    /// can produce a fresh `reqwest::Body` on each call. The factory is called
+    /// once per try (auth retries, and sends that never connected), so it must
+    /// be able to reopen or rewind the source (e.g., reopen the file).
     ///
     /// The PUT request is routed through [`send_nonreplayable`], which guarantees
     /// that a 401 challenge is always handled correctly: the factory produces a
@@ -1764,7 +1792,8 @@ impl RegistryClient {
     ///
     /// Unlike [`send_replayable`], this method does not rely on `try_clone()` of a
     /// pre-built body. Instead, the caller supplies a **factory** that produces a
-    /// fresh `reqwest::Body` on each call. The factory may be invoked up to 3 times.
+    /// fresh `reqwest::Body` on each call, once per try: a send that never
+    /// connected is tried again too ([`send_connecting_with`]).
     ///
     /// Protocol steps:
     ///  1. Attach a preemptive bearer from `last_challenge` cache if available
@@ -1799,7 +1828,7 @@ impl RegistryClient {
         let (initial, sent_basic) = self.with_known_auth(req);
 
         // Step 2: send with a fresh body from the factory.
-        let resp = initial.body(make_body()?).send().await?;
+        let resp = send_connecting_with(initial, &make_body).await?;
         if resp.status() != reqwest::StatusCode::UNAUTHORIZED || !self.challenge_origin(resp.url())
         {
             return Ok(resp);
@@ -1827,7 +1856,7 @@ impl RegistryClient {
 
         // Step 3: token for the scope this request actually needs, fresh body.
         let token = self.get_token(&challenge, false).await?;
-        let resp = retry1.bearer_auth(token).body(make_body()?).send().await?;
+        let resp = send_connecting_with(retry1.bearer_auth(token), &make_body).await?;
         if resp.status() != reqwest::StatusCode::UNAUTHORIZED || !self.challenge_origin(resp.url())
         {
             return Ok(resp);
@@ -1835,7 +1864,7 @@ impl RegistryClient {
 
         // Step 4: force-evict stale cache entry, genuinely fresh token, final body.
         let token = self.get_token(&challenge, true).await?;
-        Ok(retry2.bearer_auth(token).body(make_body()?).send().await?)
+        send_connecting_with(retry2.bearer_auth(token), &make_body).await
     }
 
     /// Attach what this registry is already known to take: a cached bearer
@@ -2808,6 +2837,63 @@ mod http_tests {
         assert_eq!(response.status(), 200);
         let server = late.await.unwrap();
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// An upload whose body cannot be sent twice is tried again when it never
+    /// connected, with a fresh body from its factory, and arrives whole.
+    #[tokio::test]
+    async fn an_upload_that_did_not_connect_is_sent_again_with_a_fresh_body() {
+        let (socket, address) = refusing_address();
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let listener = socket.listen(16).unwrap().into_std().unwrap();
+            let server = MockServer::builder().listener(listener).start().await;
+            Mock::given(method("PUT"))
+                .and(path("/v2/upload"))
+                .respond_with(ResponseTemplate::new(201))
+                .mount(&server)
+                .await;
+            server
+        });
+        let make_body = || {
+            Ok(reqwest::Body::wrap_stream(futures_util::stream::iter([
+                Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"layer bytes")),
+            ])))
+        };
+        let response = send_connecting_with(
+            reqwest::Client::new().put(format!("http://{address}/v2/upload")),
+            &make_body,
+        )
+        .await
+        .expect("the second or third try connects");
+        assert_eq!(response.status(), 201);
+        let server = late.await.unwrap();
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].body, b"layer bytes");
+    }
+
+    /// An upload that never connects is tried three times, and the failure to
+    /// connect is what comes back.
+    #[tokio::test]
+    async fn an_upload_that_never_connects_fails_as_one() {
+        let (_socket, address) = refusing_address();
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        let make_body = || {
+            made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(reqwest::Body::from("layer bytes"))
+        };
+        let error = send_connecting_with(
+            reqwest::Client::new().put(format!("http://{address}/v2/upload")),
+            &make_body,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, RegistryError::Http(ref e) if e.is_connect()),
+            "{error:?}"
+        );
+        assert_eq!(made.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 
     /// With nothing ever there, the request is tried three times and the
