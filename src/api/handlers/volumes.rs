@@ -247,6 +247,42 @@ pub async fn delete_named_volume(
     }
 }
 
+/// Request body for `PUT /api/v1/volumes/named/{name}`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GrowNamedVolumeRequest {
+    /// The size the volume is to have, in GiB.
+    pub size_gb: u64,
+}
+
+/// Make a named volume larger. The next machine to mount it, on any host of
+/// the store, has the new size; one that has it mounted now is not disturbed.
+/// A volume that is as large already, or that no machine has mounted yet, is
+/// left as it is.
+pub async fn grow_named_volume(
+    Path(name): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<NamedVolumeQuery>,
+    Json(request): Json<GrowNamedVolumeRequest>,
+) -> Result<StatusCode, ApiError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (name, query, request);
+        Err(ApiError::BadRequest(
+            "named volumes need a Linux host".into(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        tokio::task::spawn_blocking(move || {
+            crate::mighty_volume::grow_named(query.namespace.as_deref(), &name, request.size_gb)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("task error: {e}")))?
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+        Ok(StatusCode::NO_CONTENT)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

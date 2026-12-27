@@ -492,25 +492,192 @@ pub(crate) fn grow_filesystem(
     }
 }
 
-/// Grow a mounted managed filesystem to fill its block device, for a boot
-/// after the host grew the disk of a stopped machine. Returns the
-/// filesystem's size in bytes afterwards.
-///
-/// resize2fs refuses to grow a filesystem unmounted once it has been mounted
-/// since its last forced check; the kernel grows the mounted filesystem in
-/// place, never moving or rewriting existing data.
+/// How a mounted filesystem is made larger, read from its superblock.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+struct Growth {
+    /// The inode percentage xfs is told to keep; `None` for ext4.
+    xfs_inode_percent: Option<u32>,
+    block_size: u64,
+    blocks: u64,
+    /// The size it is grown to.
+    wanted: u64,
+    /// The most it gains in one request.
+    step: u64,
+}
+
+/// The most allocation groups an xfs filesystem is grown to. A start reads the
+/// headers of every one of them, and their size is fixed when the filesystem
+/// is made, a quarter of it for a small one: it grows to 1024 times that.
+#[cfg(any(target_os = "linux", test))]
+const XFS_MAX_GROUPS: u64 = 4 << 10;
+
+/// Allocation groups added to an xfs filesystem at a time. The kernel holds
+/// the headers of all of them in memory until they are written.
+#[cfg(any(target_os = "linux", test))]
+const XFS_STEP_GROUPS: u64 = 256;
+
+/// Bytes added to an ext4 filesystem at a time.
+#[cfg(any(target_os = "linux", test))]
+const EXT4_STEP: u64 = 256 << 30;
+
+/// How the filesystem that starts with `start`, its first 2048 bytes, comes to
+/// fill a device of `capacity` bytes; `None` when it cannot be any larger.
+#[cfg(any(target_os = "linux", test))]
+fn growth(start: &[u8; 2048], capacity: u64) -> io::Result<Option<Growth>> {
+    let growth = if &start[..4] == b"XFSB" {
+        let u32_at = |at: usize| u32::from_be_bytes(start[at..at + 4].try_into().unwrap());
+        let block_size = u64::from(u32_at(4));
+        let group = u64::from(u32_at(84));
+        if !block_size.is_power_of_two() || block_size < 512 || group == 0 {
+            return Err(io::Error::other("invalid xfs superblock"));
+        }
+        let blocks = u64::from_be_bytes(start[8..16].try_into().unwrap());
+        let wanted = (capacity / block_size).min(group * XFS_MAX_GROUPS);
+        // xfs has no use for a last piece under 64 blocks, and leaves it.
+        if wanted < blocks.saturating_add(64) {
+            return Ok(None);
+        }
+        Growth {
+            xfs_inode_percent: Some(u32::from(start[127])),
+            block_size,
+            blocks,
+            wanted,
+            step: group * XFS_STEP_GROUPS,
+        }
+    } else {
+        let superblock: &[u8; 1024] = start[1024..].try_into().unwrap();
+        let u32_at = |at: usize| u32::from_le_bytes(superblock[at..at + 4].try_into().unwrap());
+        let (bytes, block_size) = filesystem_bytes(superblock)?;
+        let (group, inodes) = (u64::from(u32_at(32)), u64::from(u32_at(40)));
+        if group == 0 || inodes == 0 {
+            return Err(io::Error::other("invalid ext4 superblock"));
+        }
+        // Inodes are numbered in 32 bits, and every group brings its own.
+        let most = u64::from(u32::MAX) / inodes * group;
+        let blocks = bytes / block_size;
+        let wanted = (capacity / block_size).min(most);
+        // The filesystem may not use a partial last block.
+        if wanted <= blocks.saturating_add(1) {
+            return Ok(None);
+        }
+        Growth {
+            xfs_inode_percent: None,
+            block_size,
+            blocks,
+            wanted,
+            step: EXT4_STEP / block_size,
+        }
+    };
+    Ok(Some(growth))
+}
+
 #[cfg(target_os = "linux")]
-pub(crate) fn grow_mounted_to_device(disk: ManagedDisk) -> io::Result<u64> {
-    let _guard = RESIZE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let capacity = File::open(device_path(disk))?.seek(SeekFrom::End(0))?;
-    online_resize(disk, capacity)?;
-    let mut sb = [0; 1024];
-    File::open(device_path(disk))?.read_exact_at(&mut sb, 1024)?;
-    let (bytes, block_size) = filesystem_bytes(&sb)?;
-    verify_filesystem_capacity(bytes, block_size, capacity)?;
-    Ok(bytes)
+impl Growth {
+    /// Add one step to the filesystem mounted at `mount`; true once it has the
+    /// size wanted. The kernel grows it in place, never moving what it holds.
+    fn advance(&mut self, mount: &File) -> io::Result<bool> {
+        let _guard = RESIZE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = self.blocks.saturating_add(self.step).min(self.wanted);
+        let done = if let Some(inode_percent) = self.xfs_inode_percent {
+            /// `struct xfs_growfs_data` of the Linux xfs UAPI.
+            #[repr(C)]
+            struct Request {
+                blocks: u64,
+                inode_percent: u32,
+            }
+            let request = Request {
+                blocks: next,
+                inode_percent,
+            };
+            // SAFETY: XFS_IOC_FSGROWFSDATA, _IOW('X', 110, struct
+            // xfs_growfs_data), on the filesystem's own mount.
+            unsafe {
+                libc::ioctl(
+                    mount.as_raw_fd(),
+                    libc::_IOW::<Request>(u32::from(b'X'), 110),
+                    &request,
+                )
+            }
+        } else {
+            // SAFETY: EXT4_IOC_RESIZE_FS, _IOW('f', 16, __u64), as in
+            // `online_resize`, on the filesystem's own mount.
+            unsafe {
+                libc::ioctl(
+                    mount.as_raw_fd(),
+                    libc::_IOW::<u64>(u32::from(b'f'), 16),
+                    &next,
+                )
+            }
+        };
+        if done != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.blocks = next;
+        Ok(next == self.wanted)
+    }
+
+    fn bytes(&self) -> u64 {
+        self.blocks * self.block_size
+    }
+}
+
+/// Grow the filesystem mounted read-write at `mount` to fill `device`, which
+/// the host may have made larger since it was last mounted.
+///
+/// The first step is done on return; a filesystem that needs more gains them
+/// while the machine runs, so its start never waits for them. One that does
+/// not finish is whole at the size it reached, and goes on at the next start.
+#[cfg(target_os = "linux")]
+pub(crate) fn grow_to_device(device: &std::path::Path, mount: &std::path::Path) {
+    let name = device.display().to_string();
+    let ended = |name: &str, ended: io::Result<u64>| match ended {
+        Ok(bytes) => crate::boot_log(
+            "INFO",
+            &format!("{name}: filesystem grown to {bytes} bytes"),
+        ),
+        Err(error) => crate::boot_log(
+            "WARN",
+            &format!("{name}: filesystem keeps the size it has: {error}"),
+        ),
+    };
+    let first = || -> io::Result<Option<(Growth, File, bool)>> {
+        let mut file = File::open(device)?;
+        let capacity = file.seek(SeekFrom::End(0))?;
+        let mount = File::open(mount)?;
+        if mount.metadata()?.dev() != file.metadata()?.rdev() {
+            return Err(io::Error::other("another device is mounted there"));
+        }
+        let mut start = [0; 2048];
+        file.read_exact_at(&mut start, 0)?;
+        let Some(mut growth) = growth(&start, capacity)? else {
+            return Ok(None);
+        };
+        let done = growth.advance(&mount)?;
+        Ok(Some((growth, mount, done)))
+    };
+    let (mut growth, mount) = match first() {
+        Ok(None) => return,
+        Ok(Some((growth, _, true))) => return ended(&name, Ok(growth.bytes())),
+        Ok(Some((growth, mount, false))) => (growth, mount),
+        Err(error) => return ended(&name, Err(error)),
+    };
+    let rest = {
+        let name = name.clone();
+        move || loop {
+            match growth.advance(&mount) {
+                Ok(false) => {}
+                Ok(true) => return ended(&name, Ok(growth.bytes())),
+                Err(error) => return ended(&name, Err(error)),
+            }
+        }
+    };
+    let spawned = std::thread::Builder::new().name("grow-volume".into());
+    if let Err(error) = spawned.spawn(rest) {
+        ended(&name, Err(error));
+    }
 }
 
 fn filesystem_mount(disk: ManagedDisk, expected: u64) -> io::Result<String> {
@@ -609,6 +776,45 @@ fn online_resize(disk: ManagedDisk, expected: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filesystem_grows_to_its_device_as_far_as_it_can() {
+        assert!(growth(&[0; 2048], 1 << 40).is_err());
+
+        // 20 GiB in four groups of 5 GiB.
+        let mut xfs = [0_u8; 2048];
+        xfs[..4].copy_from_slice(b"XFSB");
+        xfs[4..8].copy_from_slice(&4096_u32.to_be_bytes());
+        xfs[8..16].copy_from_slice(&5_242_880_u64.to_be_bytes());
+        xfs[84..88].copy_from_slice(&1_310_720_u32.to_be_bytes());
+        xfs[127] = 25;
+        let to = |start: &[u8; 2048], capacity: u64| {
+            growth(start, capacity)
+                .unwrap()
+                .map(|growth| growth.wanted * growth.block_size)
+        };
+        assert_eq!(to(&xfs, 20 << 30), None);
+        assert_eq!(to(&xfs, (20 << 30) + (63 << 12)), None);
+        assert_eq!(to(&xfs, 10 << 30), None, "never made smaller");
+        assert_eq!(to(&xfs, 100 << 30), Some(100 << 30));
+        assert_eq!(to(&xfs, 16 << 40), Some(16 << 40));
+        let steps = growth(&xfs, 16 << 40).unwrap().unwrap();
+        assert_eq!(steps.xfs_inode_percent, Some(25));
+        assert_eq!(steps.step * steps.block_size, 1280 << 30);
+        assert_eq!(to(&xfs, 128 << 40), Some(20 << 40), "1024 times over");
+
+        // 20 GiB with 8192 inodes in every 128 MiB.
+        let mut ext4 = [0_u8; 2048];
+        ext4[1024 + 4..1024 + 8].copy_from_slice(&5_242_880_u32.to_le_bytes());
+        ext4[1024 + 24..1024 + 28].copy_from_slice(&2_u32.to_le_bytes());
+        ext4[1024 + 32..1024 + 36].copy_from_slice(&32_768_u32.to_le_bytes());
+        ext4[1024 + 40..1024 + 44].copy_from_slice(&8192_u32.to_le_bytes());
+        ext4[1024 + 56..1024 + 58].copy_from_slice(&0xef53_u16.to_le_bytes());
+        assert_eq!(to(&ext4, 20 << 30), None);
+        assert_eq!(to(&ext4, 10 << 30), None);
+        assert_eq!(to(&ext4, 100 << 30), Some(100 << 30));
+        assert_eq!(to(&ext4, 128 << 40), Some((64 << 40) - (128 << 20)));
+    }
 
     #[test]
     fn filesystem_helper_accepts_only_managed_disks_and_valid_capacities() {
