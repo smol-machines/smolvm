@@ -70,6 +70,16 @@ fn admit(counter: &'static AtomicUsize, most: usize) -> io::Result<InFlight> {
 /// once left theirs). The ones past the bound wait their turn instead.
 pub const MAX_GIVING_BACK: usize = 64;
 
+/// How often a clone is asked for when the daemon keeps taking it back.
+const CLONE_ATTEMPTS: usize = 3;
+
+/// The daemon removes a clone that took so long that the packs it names may
+/// have been collected, and says that nothing is left of it. A clone it could
+/// not take back is answered otherwise, and its names must not be asked for again.
+fn took_back_slow_clone(reply: &str) -> bool {
+    reply.starts_with("error the clone took ") && reply.ends_with("nothing was created, try again")
+}
+
 struct Turns {
     taken: Mutex<usize>,
     freed: Condvar,
@@ -385,12 +395,27 @@ impl Client {
             Some(s) => format!("{}@{}", name(source)?, name(s)?),
             None => name(source)?.to_owned(),
         };
-        self.ack(&format!("clone {from} {}", name(dest)?), 60)
+        Self::acknowledged(self.clone_request(&format!("clone {from} {}", name(dest)?))?)
+    }
+
+    /// Ask for a clone, again when the daemon took back one that was too slow
+    /// to be sure of. One stalled request to the store is enough for that, and
+    /// the next attempt takes its usual fraction of a second.
+    fn clone_request(&self, line: &str) -> io::Result<String> {
+        let mut attempt = 1;
+        loop {
+            let reply = self.request(line, Duration::from_secs(60))?;
+            if attempt == CLONE_ATTEMPTS || !took_back_slow_clone(&reply) {
+                return Ok(reply);
+            }
+            attempt += 1;
+        }
     }
 
     /// Clone one snapshot into explicit names. Only an older daemon's
     /// command list returns `Ok(false)`, allowing individual requests.
-    /// Never retry on an error, which can include an uncertain outcome.
+    /// Never retry on an error, which can include an uncertain outcome; only
+    /// a clone the daemon says it took back is asked for again.
     pub fn clone_batch(
         &self,
         source: &str,
@@ -408,7 +433,7 @@ impl Client {
             line.push(' ');
             line.push_str(name(target)?);
         }
-        let reply = self.request(&line, Duration::from_secs(60))?;
+        let reply = self.clone_request(&line)?;
         if reply.starts_with("error expected clone|usage-by-namespace|check-store|") {
             return Ok(false);
         }
@@ -1149,6 +1174,40 @@ mod tests {
         assert!(client.usage_by_namespace().is_err());
         client.check_store().unwrap();
         server.join().unwrap();
+        std::fs::remove_file(client.socket).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    /// A clone the daemon took back is asked for again, a few times; one whose
+    /// outcome is anything else is not.
+    #[test]
+    fn a_clone_taken_back_for_being_slow_is_tried_again() {
+        const SLOW: &str = "error the clone took 5361 ms, too long to be safe against collection: nothing was created, try again\n";
+        const LEFT: &str = "error the clone failed or was too slow, and these could not be taken back and must not be used: team.copy\n";
+        let dir = std::env::temp_dir().join(format!("mighty-sdk-slow-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let client = Client::new(&dir);
+        let socket = UnixListener::bind(&client.socket).unwrap();
+        let answers = [SLOW, "ok\n", SLOW, "ok\n", SLOW, SLOW, SLOW, LEFT];
+        let server = std::thread::spawn(move || {
+            answers.map(|answer| {
+                let (mut peer, _) = socket.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&peer).read_line(&mut line).unwrap();
+                peer.write_all(answer.as_bytes()).unwrap();
+                line.trim().to_string()
+            })
+        });
+        let clone = || client.clone_volume("team.db", Some("base"), "team.copy");
+        clone().unwrap();
+        assert!(client
+            .clone_batch("team.db", "base", &["team.a".into(), "team.b".into()])
+            .unwrap());
+        assert!(clone().unwrap_err().to_string().contains("try again"));
+        assert!(clone().unwrap_err().to_string().contains("must not"));
+        let asked = server.join().unwrap();
+        assert_eq!(asked[2], asked[3]);
+        assert_eq!(asked[3], "clone-batch team.db@base team.a team.b");
         std::fs::remove_file(client.socket).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
