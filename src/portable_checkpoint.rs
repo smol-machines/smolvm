@@ -1482,7 +1482,7 @@ pub fn restore_from_path_with(
             format!("{} is not a checkpoint", artifact.display()),
         )
     })?;
-    validate_compatibility(checkpoint)?;
+    validate_restorable(checkpoint)?;
     crate::platform::ensure_artifact_arch_matches_host(&manifest.platform)?;
     if let Some(cache) = &checkpoint.cache_disk {
         return Err(Error::config(
@@ -7785,6 +7785,24 @@ fn validate_lineage_ids(checkpoint: &PortableCheckpointManifest) -> Result<()> {
     Ok(())
 }
 
+/// [`validate_compatibility`] for making a machine from `checkpoint`, which
+/// also needs its RAM in the file. A pause's own file leaves the RAM beside the
+/// paused machine, so only that machine's resume can use it; restored anywhere
+/// else it failed late, with a bare "No such file or directory".
+pub fn validate_restorable(checkpoint: &PortableCheckpointManifest) -> Result<()> {
+    validate_compatibility(checkpoint)?;
+    if checkpoint.memory_kept_beside {
+        return Err(Error::config(
+            "restore checkpoint",
+            "this file was saved by pausing a machine, and the machine's memory stayed on the \
+             computer that paused it; take a file that restores anywhere with `machine \
+             checkpoint`, or, if `smol machine move` uploaded this one, update smol and move \
+             the machine again",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate that a checkpoint may be restored by this host and runtime.
 pub fn validate_compatibility(checkpoint: &PortableCheckpointManifest) -> Result<()> {
     let required = match checkpoint.payload {
@@ -12766,6 +12784,10 @@ mod tests {
             .pack_artifact(&pause)
             .unwrap();
 
+        let refused = validate_restorable(&checkpoint).unwrap_err().to_string();
+        assert!(refused.contains("memory stayed on"), "{refused}");
+        validate_compatibility(&checkpoint).expect("its own machine still resumes from it");
+
         assert!(prepare_paused_export(&vm, &pause).is_err());
         let (kept, mut image) = KeptResume::begin(&vm).unwrap();
         image.write_all(&bytes).unwrap();
@@ -12783,7 +12805,7 @@ mod tests {
         std::fs::remove_file(pause).unwrap();
 
         let exported = smolvm_pack::packer::read_manifest_from_sidecar(&output).unwrap();
-        assert!(!exported.checkpoint.unwrap().memory_kept_beside);
+        validate_restorable(&exported.checkpoint.unwrap()).unwrap();
         let extracted = dir.path().join("other-host");
         let footer = verified_sidecar_footer(&output).unwrap();
         smolvm_pack::extract::extract_checkpoint_sidecar(
