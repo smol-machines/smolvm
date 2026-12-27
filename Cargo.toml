@@ -21,7 +21,7 @@ members = [
     "crates/smolvm-shim",
     "crates/smolvm-smolfile",
 ]
-exclude = ["vendor/smoltcp", "vendor/russh", "vendor/tar"]
+exclude = ["vendor/smoltcp", "vendor/russh", "vendor/tar", "vendor/cgroups-rs"]
 resolver = "2"
 
 [package]
@@ -147,7 +147,7 @@ mighty-sdk = { path = "crates/mighty-sdk", version = "0.1.0" }
 [target.'cfg(target_os = "linux")'.dependencies]
 seccompiler = "0.4"
 landlock = "0.4"
-secret-service = { version = "5.2", default-features = false, features = ["rt-async-io-crypto-rust"] }
+secret-service = { version = "6.0", default-features = false, features = ["rt-default", "crypto-rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
@@ -192,6 +192,10 @@ wiremock = "0.6"
 
 [build-dependencies]
 pkg-config = "0.3"
+
+# containerd-shim reaches this one, so it is replaced rather than named.
+[patch.crates-io]
+cgroups-rs = { path = "vendor/cgroups-rs" }
 
 [workspace.dependencies]
 tar = { package = "smolvm-tar", path = "vendor/tar", version = "=0.4.46-smol.1" }
