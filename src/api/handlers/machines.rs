@@ -7877,8 +7877,12 @@ pub async fn resize_machine(
         if storage_gb > current_storage_gb {
             #[cfg(unix)]
             let on_volume =
-                crate::mighty_volume::grow_storage_disk(&vm_data_dir(&name), storage_gb)
-                    .map_err(|e| ApiError::internal(format!("failed to expand storage: {e}")))?;
+                crate::mighty_volume::grow_storage_disk(&vm_data_dir(&name), storage_gb).map_err(
+                    |error| match error {
+                        crate::Error::Config { .. } => ApiError::BadRequest(error.to_string()),
+                        error => ApiError::internal(format!("failed to expand storage: {error}")),
+                    },
+                )?;
             #[cfg(not(unix))]
             let on_volume = false;
             if !on_volume {

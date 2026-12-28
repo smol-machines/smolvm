@@ -802,7 +802,7 @@ fn starts_blank(device: &Path) -> std::io::Result<bool> {
 /// Give a blank volume its filesystem. Called only for a disk
 /// [`starts_blank`] has passed.
 #[cfg(target_os = "linux")]
-fn format_volume_disk(device: &str, fstype: &str) -> std::io::Result<()> {
+pub(crate) fn format_volume_disk(device: &str, fstype: &str) -> std::io::Result<()> {
     let (mkfs, args): (&str, &[&str]) = match fstype {
         "xfs" => ("mkfs.xfs", &["-q", "-f", "-K"]),
         _ => (
