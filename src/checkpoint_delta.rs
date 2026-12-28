@@ -144,13 +144,18 @@ pub struct IncrementalCapture {
 /// even when a base is held, so a caller can bound how long a chain of deltas
 /// a restore must import; the capture still lands in the store and the next
 /// one can be a delta of it.
+///
+/// With [`CaptureOptions::hold_memory`] the capture is one for another host to
+/// take over at once: its file is complete but for the RAM, which is held for
+/// that host, and nothing of it stays here, so the machine's next capture
+/// continues from the one before.
+///
+/// [`CaptureOptions::hold_memory`]: crate::portable_checkpoint::CaptureOptions::hold_memory
 pub fn capture(
     name: &str,
     artifact: &Path,
     force_full: bool,
-    name_storage_volume: bool,
-    keep_storage_volume_as: Option<String>,
-    keep_volumes_as: std::collections::BTreeMap<String, String>,
+    options: crate::portable_checkpoint::CaptureOptions,
     release_source: impl FnOnce(),
 ) -> Result<IncrementalCapture> {
     let store = node_store();
@@ -178,11 +183,12 @@ pub fn capture(
         name,
         &output,
         &store,
-        name_storage_volume,
-        keep_storage_volume_as,
-        keep_volumes_as,
+        options,
         release_source,
     )?;
+    // Let go of again if anything below fails: nobody would come for it.
+    let mut held = HeldMemory(result.held_memory.clone());
+    let force_full = force_full || held.0.is_some();
     let store_elapsed = started.elapsed();
     let manifest =
         store::read_manifest(unpublished.directory()).map_err(io("read stored checkpoint"))?;
@@ -234,7 +240,12 @@ pub fn capture(
         export_ms = export_elapsed.as_millis() as u64,
         "incremental checkpoint exported"
     );
-    publish_in_background(&store, &lineage.id, unpublished)?;
+    if held.0.take().is_some() {
+        // Its RAM is not in the store: no later capture can continue from it.
+        drop(unpublished);
+    } else {
+        publish_in_background(&store, &lineage.id, unpublished)?;
+    }
     Ok(IncrementalCapture {
         result,
         base: base.and(lineage.parent),
@@ -243,6 +254,17 @@ pub fn capture(
         store_elapsed,
         export_elapsed,
     })
+}
+
+/// Lets go of a capture's held RAM unless its ticket is handed on.
+struct HeldMemory(Option<crate::memory_handoff::Ticket>);
+
+impl Drop for HeldMemory {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.0.take() {
+            crate::memory_handoff::cancel(&ticket);
+        }
+    }
 }
 
 /// Publish a capture whose artifact is already written, off the request: only
@@ -1159,14 +1181,16 @@ fn materialize_over_base(
 /// extraction directory its footer names, reusing the closest held base's
 /// materialization. Returns `None` for classic files.
 pub fn prepare_restore(artifact: &Path) -> Result<Option<PathBuf>> {
-    prepare_restore_with_digest(artifact, None)
+    prepare_restore_with_digest(artifact, None, None)
 }
 
 /// [`prepare_restore`] given the SHA-256 the service took of `artifact` as it
-/// received it, so recording the tree's identity does not read it again.
+/// received it, so recording the tree's identity does not read it again, and
+/// the RAM of a checkpoint whose capture held it apart, on its way here.
 pub fn prepare_restore_with_digest(
     artifact: &Path,
     mut digest: Option<smolvm_pack::extract::ArtifactDigestProof>,
+    mut memory: Option<crate::memory_handoff::Incoming>,
 ) -> Result<Option<PathBuf>> {
     let footer = smolvm_pack::packer::read_footer_from_sidecar(artifact)
         .map_err(|e| Error::agent("read checkpoint footer", e.to_string()))?;
@@ -1279,7 +1303,7 @@ pub fn prepare_restore_with_digest(
     // Only Linux defers the write-back (it needs the host's boot id to tell a
     // later boot that the RAM may be lost); elsewhere the RAM is flushed before
     // the tree is published.
-    let ram_in_tree = !skip("checkpoint/memory.bin");
+    let ram_in_tree = memory.is_some() || !skip("checkpoint/memory.bin");
     let defer_ram_sync = ram_in_tree && cfg!(target_os = "linux");
     let unsynced = smolvm_pack::extract::unsynced_marker_path(&shared);
     if defer_ram_sync {
@@ -1308,6 +1332,15 @@ pub fn prepare_restore_with_digest(
         let _ = crate::util::remove_dir_all_flat(&partial);
         Error::agent("materialize checkpoint", error.to_string())
     })?;
+    if let Some(memory) = memory.take() {
+        let place = std::fs::create_dir_all(partial.join("checkpoint"))
+            .map_err(io("place machine memory"))
+            .and_then(|()| memory.place(&partial.join("checkpoint/memory.bin")));
+        if let Err(error) = place {
+            let _ = crate::util::remove_dir_all_flat(&partial);
+            return Err(error);
+        }
+    }
     #[cfg(unix)]
     {
         let recorded = crate::nofollow::replace_file(
