@@ -4608,6 +4608,17 @@ pub fn is_our_process(pid: Pid, expected_start_time: Option<u64>) -> bool {
     }
 }
 
+/// Whether `pid` now belongs to a process other than the one saved with
+/// `saved_start_time`. True only when both start times are known and differ:
+/// an unknown one is no proof of reuse, and neither is a saved 0, which macOS
+/// builds before 0.1.8 recorded for a VM whose start time they could not read.
+pub(crate) fn is_reused_pid(pid: Pid, saved_start_time: Option<u64>) -> bool {
+    match (saved_start_time, process_start_time(pid)) {
+        (None | Some(0), _) | (_, None) => false,
+        (Some(saved), Some(actual)) => !start_time_matches(actual, saved),
+    }
+}
+
 /// Strict version of [`is_our_process`] for signal/kill paths.
 ///
 /// Returns `false` when start time is missing (legacy records) rather than

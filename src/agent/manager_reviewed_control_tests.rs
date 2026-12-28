@@ -203,6 +203,75 @@ fn shutdown_and_cached_kill_refuse_a_recycled_process_identity() {
     );
 }
 
+/// The launch check's answer when only the PID file, then only the record,
+/// names `pid` with `start`.
+fn launch_checks(
+    manager: &AgentManager,
+    db: &SmolvmDb,
+    pid: i32,
+    start: Option<u64>,
+) -> [Result<()>; 2] {
+    let line = start.map_or(String::new(), |start| start.to_string());
+    std::fs::write(&manager.pid_file, format!("{pid}\n{line}")).unwrap();
+    let from_file = manager.verify_no_persisted_process();
+    std::fs::remove_file(&manager.pid_file).unwrap();
+    let record = |pid, start| {
+        db.update_vm("reviewed-control", |r| {
+            r.pid = pid;
+            r.pid_start_time = start;
+        })
+        .unwrap()
+    };
+    record(Some(pid), start);
+    let from_record = manager.verify_no_persisted_process();
+    record(None, None);
+    [from_file, from_record]
+}
+
+#[test]
+fn launch_passes_a_saved_pid_that_another_process_now_has() {
+    isolated(
+        "launch_passes_a_saved_pid_that_another_process_now_has",
+        |root| {
+            let (db, _) = fixture();
+            let manager = make_manager(root);
+            let child = child();
+            let pid = child.0.id() as i32;
+            let start = process::process_start_time(pid).unwrap();
+            for check in launch_checks(&manager, &db, pid, Some(start + 60_000_000)) {
+                check.unwrap();
+            }
+        },
+    );
+}
+
+#[test]
+fn launch_refuses_a_saved_pid_that_may_still_be_the_vm() {
+    isolated(
+        "launch_refuses_a_saved_pid_that_may_still_be_the_vm",
+        |root| {
+            let (db, _) = fixture();
+            let manager = make_manager(root);
+            let child = child();
+            let pid = child.0.id() as i32;
+            let start = process::process_start_time(pid).unwrap();
+            let mut saved = vec![Some(start), None, Some(0)];
+            // Old macOS records hold seconds.
+            if cfg!(target_os = "macos") {
+                saved.push(Some(start / 1_000_000));
+            }
+            for saved in saved {
+                for check in launch_checks(&manager, &db, pid, saved) {
+                    let error = check.unwrap_err().to_string();
+                    assert!(error.contains("refusing a second launch"), "{saved:?}");
+                }
+            }
+            // A start time that cannot be read is not a different one.
+            assert!(!process::is_reused_pid(i32::MAX, Some(start)));
+        },
+    );
+}
+
 #[test]
 fn manager_control_fences_original_record_and_external_disks_until_release() {
     isolated(
