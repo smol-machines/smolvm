@@ -7112,11 +7112,15 @@ impl CreateCmd {
             } else if smolvm_pack::extract::shared_extract_enabled() {
                 #[cfg(target_os = "linux")]
                 {
-                    let lease = smolvm::artifact_cache::materialize_shared_pack_lease(
+                    let lease = smolvm::artifact_cache::materialize_shared_pack_lease_with_options(
                         sidecar_path,
                         footer.as_ref().expect("file artifact has a footer"),
                         &cache_dir,
                         false,
+                        smolvm_pack::extract::SharedExtractOptions {
+                            agent_version: Some(env!("CARGO_PKG_VERSION")),
+                            ..Default::default()
+                        },
                     )
                     .map_err(|e| smolvm::Error::agent("extract sidecar (shared)", e.to_string()))?;
                     Ok((lease.shared_dir, Some(lease.artifact_sha256)))

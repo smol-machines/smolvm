@@ -147,9 +147,107 @@ pub(crate) fn forget(kind: Resolved, image: &str, auth: &PullAuth) {
     let _ = std::fs::remove_file(path_for(&root(), kind, image, auth));
 }
 
+/// How long after a machine's create its first start may use what the create
+/// asked the registry.
+#[cfg(unix)]
+const FIRST_START_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the registry answered while a machine was being created.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub(crate) struct Asked {
+    pub image: String,
+    pub digest: String,
+    /// The registry answered a request with no credentials.
+    pub public: bool,
+    pub at: std::time::Instant,
+}
+
+/// What the creates of machines that have not started yet asked, by machine.
+/// Only in this process: `smolvm serve` creates a machine and starts it a
+/// moment later, and each asked the registry the same question.
+#[cfg(unix)]
+static ASKED_AT_CREATE: std::sync::Mutex<std::collections::BTreeMap<String, Asked>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Remember, for the first start of `machine`, what its create asked with the
+/// host's own registry settings.
+#[cfg(unix)]
+pub(crate) fn asked_at_create(machine: &str, asked: Asked) {
+    let mut all = ASKED_AT_CREATE.lock().unwrap_or_else(|e| e.into_inner());
+    // Machines that were never started would otherwise stay here.
+    all.retain(|_, asked| asked.at.elapsed() < FIRST_START_WITHIN);
+    all.insert(machine.to_string(), asked);
+}
+
+/// The digest `machine`'s create was given for `image`, once, if its first
+/// start may use it: it is seconds old, and either the start would ask with the
+/// same settings the create did, or the image is public. A start that brings
+/// credentials for an image that is not has them checked by the registry.
+#[cfg(unix)]
+pub(crate) fn take_asked_at_create(machine: &str, image: &str, auth: &PullAuth) -> Option<String> {
+    let asked = ASKED_AT_CREATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(machine)?;
+    (asked.image == image
+        && asked.at.elapsed() < FIRST_START_WITHIN
+        && (asked.public || matches!(auth, PullAuth::FromConfig)))
+    .then_some(asked.digest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_start_uses_what_its_create_asked_only_where_nothing_is_left_to_check() {
+        let basic = PullAuth::Basic {
+            username: "u".into(),
+            password: "p".into(),
+        };
+        let create = |machine: &str, public: bool, at: std::time::Instant| {
+            asked_at_create(
+                machine,
+                Asked {
+                    image: "alpine".into(),
+                    digest: "sha256:aa".into(),
+                    public,
+                    at,
+                },
+            )
+        };
+        let now = std::time::Instant::now;
+        let take = |machine: &str, image: &str, auth: &PullAuth| {
+            take_asked_at_create(machine, image, auth)
+        };
+
+        // Public: whatever the start brings. Used once, so a second start asks.
+        create("asked-public", true, now());
+        assert_eq!(
+            take("asked-public", "alpine", &basic),
+            Some("sha256:aa".into())
+        );
+        assert_eq!(take("asked-public", "alpine", &basic), None);
+
+        // Read with the host's login: that says nothing about the caller's.
+        create("asked-login", false, now());
+        assert_eq!(take("asked-login", "alpine", &basic), None);
+        create("asked-login", false, now());
+        assert_eq!(
+            take("asked-login", "alpine", &PullAuth::FromConfig),
+            Some("sha256:aa".into())
+        );
+
+        // Another image, or a create too long ago.
+        create("asked-other", true, now());
+        assert_eq!(take("asked-other", "busybox", &basic), None);
+        if let Some(old) = now().checked_sub(FIRST_START_WITHIN) {
+            create("asked-old", true, old);
+            assert_eq!(take("asked-old", "alpine", &basic), None);
+        }
+    }
 
     #[test]
     fn cached_digest_honors_image_and_ttl() {
