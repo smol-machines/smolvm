@@ -925,7 +925,7 @@ pub fn expand_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> Result<()> {
 }
 
 /// Refuse a storage disk of `gib` for a machine whose disk is a file.
-pub(crate) fn check_disk_file_size(gib: u64) -> Result<()> {
+pub fn check_disk_file_size(gib: u64) -> Result<()> {
     if gib <= MAX_DISK_FILE_GIB {
         return Ok(());
     }

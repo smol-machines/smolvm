@@ -3254,6 +3254,23 @@ fn write_status_output_to(writer: &mut impl Write, output: &str) -> smolvm::Resu
 }
 
 #[cfg(test)]
+mod expand_disks_tests {
+    /// A start refuses a disk file past the largest one and a disk cannot
+    /// shrink, so a resize of a file disk past it is refused before anything
+    /// is grown: `machine resize` and `machine update --storage` both come here.
+    #[test]
+    fn a_file_disk_is_not_grown_past_the_largest_disk_file() {
+        let record =
+            smolvm::config::VmRecord::new("expand-cap".into(), 1, 512, vec![], vec![], false);
+        let too_big = smolvm::storage::MAX_DISK_FILE_GIB + 1;
+        let refused = super::expand_disks("expand-cap", &record, Some(too_big), None)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("has to be a volume"), "{refused}");
+    }
+}
+
+#[cfg(test)]
 mod status_output_tests {
     use super::write_status_output_to;
     use std::io::{self, Write};
@@ -4094,6 +4111,13 @@ pub fn expand_disks(
         smolvm::mighty_volume::storage_disk_on_volume(&smolvm::agent::vm_data_dir(name));
     #[cfg(not(unix))]
     let storage_on_volume = false;
+    // A start refuses a disk file past the largest one, and disks cannot
+    // shrink: a machine grown past it could never start again.
+    if let Some(size) =
+        new_storage_gb.filter(|size| !storage_on_volume && *size > current_storage_gb)
+    {
+        smolvm::storage::check_disk_file_size(size)?;
+    }
     let storage_physical =
         if !storage_on_volume && new_storage_gb.is_some_and(|size| size > current_storage_gb) {
             disk_resize_is_physical(
