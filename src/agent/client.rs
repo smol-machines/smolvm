@@ -2578,6 +2578,25 @@ impl AgentClient {
         }
     }
 
+    /// Choose whether the terminals open in the machine now outlive their
+    /// connections. Returns how many there are; none on an older agent, which
+    /// ends every terminal with its connection.
+    pub fn keep_terminals(&mut self, keep: bool) -> Result<u64> {
+        if !self.supports_capability(smolvm_protocol::KEEP_TERMINALS_CAPABILITY)? {
+            return Ok(0);
+        }
+        match self.request(&AgentRequest::KeepTerminals { keep })? {
+            AgentResponse::Ok { data } => Ok(data
+                .and_then(|data| data.get("terminals")?.as_u64())
+                .unwrap_or(0)),
+            AgentResponse::Error { message, .. } => Err(Error::agent("keep terminals", message)),
+            other => Err(Error::agent(
+                "keep terminals",
+                format!("unexpected response: {}", other.log_summary()),
+            )),
+        }
+    }
+
     /// Online only an existing block-aligned RAM range after runtime hot-add.
     pub fn online_memory(&mut self, start_address: u64, length_bytes: u64) -> Result<()> {
         if !self.supports_capability(smolvm_protocol::ONLINE_MEMORY_GROWTH_CAPABILITY)? {

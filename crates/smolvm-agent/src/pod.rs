@@ -1800,7 +1800,7 @@ fn start_exec_process(
         }
     }
 
-    let loop_result = crate::run_streamed_exec(stream, spawned, None);
+    let loop_result = crate::run_streamed_exec(stream, spawned, None, None);
 
     // The exec is done — clear the tracked pid.
     {
