@@ -126,11 +126,10 @@ fn preparation_crash_releases_ownership_without_reviving_boot_authority() {
         let preparation = db
             .reserve_vm_preparation(Some("web"), &root.join("storage.img"), &[])
             .unwrap();
-        fs::write(
-            root.join("prepared"),
-            serde_json::to_vec(&preparation.ticket).unwrap(),
-        )
-        .unwrap();
+        publish(
+            &root.join("prepared"),
+            &serde_json::to_vec(&preparation.ticket).unwrap(),
+        );
         loop {
             std::thread::park();
         }
@@ -461,6 +460,13 @@ impl Drop for OwnedChild {
     }
 }
 
+/// Put a file `wait_file` waits for in place whole: it looks only for the name.
+fn publish(path: &Path, contents: &[u8]) {
+    let staged = path.with_extension("tmp");
+    fs::write(&staged, contents).unwrap();
+    fs::rename(staged, path).unwrap();
+}
+
 fn wait_file(path: &Path, child: &mut OwnedChild) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !path.exists() {
@@ -491,11 +497,10 @@ fn startup_survives_controller_crash_on_both_sides_of_boot_admission() {
             let _reservation = db
                 .reserve_vm_launch(Some(record), &root.join("storage.img"), &[], &[])
                 .unwrap();
-            fs::write(
-                root.join("ticket"),
-                serde_json::to_vec(&_reservation.ticket).unwrap(),
-            )
-            .unwrap();
+            publish(
+                &root.join("ticket"),
+                &serde_json::to_vec(&_reservation.ticket).unwrap(),
+            );
             loop {
                 if root.join("detach").exists() {
                     return;
@@ -511,7 +516,7 @@ fn startup_survives_controller_crash_on_both_sides_of_boot_admission() {
         }
         assert_eq!(role, "boot");
         db.admit_vm_boot(&ticket.token).unwrap();
-        fs::write(root.join("admitted"), b"ready").unwrap();
+        publish(&root.join("admitted"), b"ready");
         loop {
             std::thread::park();
         }
