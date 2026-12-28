@@ -404,8 +404,78 @@ fn filesystem_bytes(superblock: &[u8; 1024]) -> io::Result<(u64, u64)> {
     Ok((bytes, block_size))
 }
 
-fn verify_filesystem_capacity(bytes: u64, block_size: u64, expected: u64) -> io::Result<()> {
-    if bytes == 0 || bytes > expected || expected - bytes >= block_size {
+/// The size and block size of a mounted xfs filesystem, asked of the kernel:
+/// its superblock on the device is behind while it is mounted.
+#[cfg(target_os = "linux")]
+fn xfs_geometry(mount: &File) -> io::Result<XfsGeometry> {
+    let mut geometry = XfsGeometry::default();
+    // Linux xfs UAPI: XFS_IOC_FSGEOMETRY_V1, _IOR('X', 100, xfs_fsop_geom_v1).
+    let request = libc::_IOR::<XfsGeometry>(b'X' as u32, 100);
+    // SAFETY: the descriptor is open and the kernel fills a struct of this size.
+    if unsafe { libc::ioctl(mount.as_raw_fd(), request, &mut geometry) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(geometry)
+}
+
+/// How far short of its device an xfs filesystem may end when it fills it:
+/// mkfs.xfs rounds its allocation groups down to even sizes, and the kernel
+/// adds no group smaller than 64 blocks.
+#[cfg(target_os = "linux")]
+pub(crate) const XFS_SLACK_BYTES: u64 = 16 << 20;
+
+/// `struct xfs_fsop_geom_v1`.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Default)]
+struct XfsGeometry {
+    block_size: u32,
+    _before: [u32; 6],
+    /// Most of the filesystem inodes may take, in percent.
+    inode_max_percent: u32,
+    data_blocks: u64,
+    _after: [u64; 9],
+}
+
+/// `struct xfs_growfs_data`.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct XfsGrow {
+    data_blocks: u64,
+    inode_max_percent: u32,
+}
+
+/// The size and block size of the filesystem a managed disk is mounted as, and
+/// how far short of the disk it may end and still fill it.
+fn mounted_filesystem_bytes(mount: &File, device: &File) -> io::Result<(u64, u64, u64)> {
+    #[cfg(target_os = "linux")]
+    if is_xfs(device)? {
+        let geometry = xfs_geometry(mount)?;
+        let block_size = u64::from(geometry.block_size);
+        return geometry
+            .data_blocks
+            .checked_mul(block_size)
+            .map(|bytes| (bytes, block_size, XFS_SLACK_BYTES))
+            .ok_or_else(|| io::Error::other("xfs capacity overflow"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = mount;
+    let mut sb = [0; 1024];
+    device.read_exact_at(&mut sb, 1024)?;
+    let (bytes, block_size) = filesystem_bytes(&sb)?;
+    Ok((bytes, block_size, block_size))
+}
+
+/// Whether a device holds an xfs filesystem, by its superblock's magic.
+#[cfg(target_os = "linux")]
+fn is_xfs(device: &File) -> io::Result<bool> {
+    let mut magic = [0; 4];
+    device.read_exact_at(&mut magic, 0)?;
+    Ok(&magic == b"XFSB")
+}
+
+fn verify_filesystem_capacity(bytes: u64, slack: u64, expected: u64) -> io::Result<()> {
+    if bytes == 0 || bytes > expected || expected - bytes >= slack {
         return Err(io::Error::other(format!(
             "disk grew to {expected} bytes but filesystem covers {bytes}; filesystem growth is incomplete"
         )));
@@ -469,16 +539,13 @@ pub(crate) fn grow_filesystem(
         return response;
     }
     let verified = (|| -> io::Result<u64> {
-        let _mounted = File::open(mount)?;
+        let mounted = File::open(mount)?;
         #[cfg(target_os = "linux")]
-        if unsafe { libc::syncfs(_mounted.as_raw_fd()) } != 0 {
+        if unsafe { libc::syncfs(mounted.as_raw_fd()) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let file = File::open(device)?;
-        let mut sb = [0; 1024];
-        file.read_exact_at(&mut sb, 1024)?;
-        let (bytes, block_size) = filesystem_bytes(&sb)?;
-        verify_filesystem_capacity(bytes, block_size, expected)?;
+        let (bytes, _, slack) = mounted_filesystem_bytes(&mounted, &File::open(device)?)?;
+        verify_filesystem_capacity(bytes, slack, expected)?;
         Ok(bytes)
     })();
     match verified {
@@ -504,12 +571,12 @@ pub(crate) fn grow_mounted_to_device(disk: ManagedDisk) -> io::Result<u64> {
     let _guard = RESIZE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let capacity = File::open(device_path(disk))?.seek(SeekFrom::End(0))?;
+    let mut device = File::open(device_path(disk))?;
+    let capacity = device.seek(SeekFrom::End(0))?;
     online_resize(disk, capacity)?;
-    let mut sb = [0; 1024];
-    File::open(device_path(disk))?.read_exact_at(&mut sb, 1024)?;
-    let (bytes, block_size) = filesystem_bytes(&sb)?;
-    verify_filesystem_capacity(bytes, block_size, capacity)?;
+    let mount = File::open(filesystem_mount(disk, capacity)?)?;
+    let (bytes, _, slack) = mounted_filesystem_bytes(&mount, &device)?;
+    verify_filesystem_capacity(bytes, slack, capacity)?;
     Ok(bytes)
 }
 
@@ -527,12 +594,12 @@ fn filesystem_mount(disk: ManagedDisk, expected: u64) -> io::Result<String> {
             let fields: Vec<_> = line.split_whitespace().collect();
             (fields.len() >= 4
                 && fields[0] == device
-                && fields[2] == "ext4"
+                && matches!(fields[2], "ext4" | "xfs")
                 && fields[3].split(',').any(|option| option == "rw"))
             .then(|| unescape_mount_path(fields[1]))
         })
         .ok_or_else(|| {
-            io::Error::other("managed disk must already be mounted read-write as ext4")
+            io::Error::other("managed disk must already be mounted read-write as ext4 or xfs")
         })?;
     if File::open(&mount)?.metadata()?.dev() != file.metadata()?.rdev() {
         return Err(io::Error::other("managed filesystem mount changed"));
@@ -580,19 +647,30 @@ fn online_resize(disk: ManagedDisk, expected: u64) -> io::Result<()> {
         if mount.metadata()?.dev() != file.metadata()?.rdev() {
             return Err(io::Error::other("managed filesystem mount changed"));
         }
-        let mut sb = [0; 1024];
-        file.read_exact_at(&mut sb, 1024)?;
-        let (bytes, block_size) = filesystem_bytes(&sb)?;
+        let (bytes, block_size, _) = mounted_filesystem_bytes(&mount, &file)?;
         if bytes > expected {
             return Err(io::Error::other("filesystem shrink is not supported"));
         }
         let blocks = expected / block_size;
-        // Linux ext4 UAPI: _IOW('f', 16, __u64), on a pinned mount descriptor.
-        let request = libc::_IOW::<u64>(b'f' as u32, 16);
-        if bytes / block_size != blocks
-            && unsafe { libc::ioctl(mount.as_raw_fd(), request, &blocks) } != 0
-        {
-            return Err(io::Error::last_os_error());
+        if bytes / block_size != blocks {
+            let grown = if is_xfs(&file)? {
+                let grow = XfsGrow {
+                    data_blocks: blocks,
+                    inode_max_percent: xfs_geometry(&mount)?.inode_max_percent,
+                };
+                // Linux xfs UAPI: XFS_IOC_FSGROWFSDATA, _IOW('X', 110, xfs_growfs_data).
+                let request = libc::_IOW::<XfsGrow>(b'X' as u32, 110);
+                // SAFETY: a pinned mount descriptor and a struct of the size named.
+                unsafe { libc::ioctl(mount.as_raw_fd(), request, &grow) }
+            } else {
+                // Linux ext4 UAPI: _IOW('f', 16, __u64), on a pinned mount descriptor.
+                let request = libc::_IOW::<u64>(b'f' as u32, 16);
+                // SAFETY: a pinned mount descriptor and the u64 the request names.
+                unsafe { libc::ioctl(mount.as_raw_fd(), request, &blocks) }
+            };
+            if grown != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
         if unsafe { libc::syncfs(mount.as_raw_fd()) } != 0 {
             return Err(io::Error::last_os_error());

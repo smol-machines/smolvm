@@ -1377,7 +1377,7 @@ pub fn resolve(source: SpecSource<'_>, spec: CreateSpec, caller: Caller) -> Resu
             }
         }
         SpecSource::Checkpoint(manifest, checkpoint) => {
-            crate::portable_checkpoint::validate_compatibility(checkpoint)?;
+            crate::portable_checkpoint::validate_restorable(checkpoint)?;
             let pack = PackDefaults::of(manifest);
             let captured_net = checkpoint.network.clone().unwrap_or_default();
             if image_reference && captured_net.enabled && !network_requested {

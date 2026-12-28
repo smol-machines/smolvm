@@ -69,7 +69,7 @@ pub fn prune_in_background() {
 pub use imp::{
     discard_unbooted_storage, ensure_image_seed, exit_by_signal, interruptible,
     prewarm_recent_seeds, revalidate_seed, seed_root, seed_storage, seed_storage_with_trust,
-    seedable_image, shared_disk_of, wants_seed, SharedDisk, SEED_MACHINE_PREFIX,
+    seedable_image, shared_disk_of, wants_seed, Account, SharedDisk, SEED_MACHINE_PREFIX,
 };
 
 /// Whether a seed can serve a pull for `platform`. A seed holds the image for
@@ -562,6 +562,8 @@ mod imp {
         if name.starts_with(SEED_MACHINE_PREFIX)
             || std::env::var("SMOLVM_IMAGE_SEEDS").is_ok_and(|v| v.trim() == "0")
             || storage_gb == Some(0)
+            // Such a disk is a volume with another filesystem than a seed's.
+            || storage_gb.is_some_and(|gib| gib > crate::storage::MAX_DISK_FILE_GIB)
         {
             return None;
         }
@@ -748,8 +750,8 @@ mod imp {
             ));
         };
         // Before the machine's disk is on the seed: its first start reads this.
-        if may_share(image, auth) {
-            note_shared_disk(&key_dir, image, &digest, small_seed_gb(storage_gb));
+        if let Some(file) = disk_note(image, auth) {
+            note_disk(&key_dir, file, image, &digest, small_seed_gb(storage_gb));
         }
         attach_seed_disk(name, &seed, format, storage_gb)?;
         // Recently used seeds are the last to be evicted.
@@ -810,7 +812,13 @@ mod imp {
 
     /// Beside a seed: the volume that holds the same disk in the host's volume
     /// store, for machines whose storage disk is a volume, and its size.
-    const SHARED_DISK_FILE: &str = "shared-disk";
+    pub(super) const SHARED_DISK_FILE: &str = "shared-disk";
+
+    /// The same for an image pulled with an account's own credentials: what
+    /// the name of each account's own volume of it is made from. The seed's
+    /// directory also has an empty file named for each of those volumes, by
+    /// which they are deleted when the seed is evicted.
+    pub(super) const OWN_DISK_FILE: &str = "own-disk";
 
     /// A seed's disk as a volume every host of the store can clone.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -821,13 +829,32 @@ mod imp {
         pub size_gib: u64,
         /// The seed on this host it is made from.
         pub seed: PathBuf,
+        /// Whether it is one account's own, and so encrypted with its key.
+        pub own: bool,
     }
 
-    /// Whether every account of a store may start from this image's disk: one
-    /// the host itself can pull. One pulled with a caller's own credentials, or
-    /// an archive a caller gave, is that caller's and stays on this host.
-    pub(super) fn may_share(image: &str, auth: &PullAuth) -> bool {
-        matches!(auth, PullAuth::FromConfig | PullAuth::Anonymous) && local_archive(image).is_none()
+    /// The account a machine's storage volume belongs to: its namespace, and
+    /// the key its volumes are encrypted with where they are (which is why this
+    /// has no `Debug`).
+    pub struct Account {
+        /// The namespace its volumes are named in.
+        pub namespace: String,
+        /// What its data key file holds.
+        pub key: Option<Vec<u8>>,
+    }
+
+    /// Which note the disk of `image` gets. Every account of a store may start
+    /// from the disk of an image the host itself can pull. One pulled with a
+    /// caller's own credentials is that caller's, and each account has a disk
+    /// of its own of it. An archive a caller gave stays on this host.
+    pub(super) fn disk_note(image: &str, auth: &PullAuth) -> Option<&'static str> {
+        if local_archive(image).is_some() {
+            return None;
+        }
+        Some(match auth {
+            PullAuth::FromConfig | PullAuth::Anonymous => SHARED_DISK_FILE,
+            PullAuth::Basic { .. } | PullAuth::Bearer(_) | PullAuth::Identity(_) => OWN_DISK_FILE,
+        })
     }
 
     /// The volume that holds the disk of `image` at `digest`. The same on every
@@ -850,44 +877,104 @@ mod imp {
         format!("{}.{id}", crate::mighty_volume::IMAGE_NAMESPACE)
     }
 
-    pub(super) fn note_shared_disk(
+    /// The volume that holds one account's own disk of the image noted as
+    /// `noted`. The key is in the name: a volume is a clone of one only where
+    /// it is read with the key that one was written with, also where two hosts
+    /// of a store have each made the account a key.
+    pub(super) fn own_disk_name(noted: &str, account: &Account) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"own image disk\0");
+        hash.update(noted.as_bytes());
+        hash.update([0, u8::from(account.key.is_some())]);
+        hash.update(account.key.as_deref().unwrap_or_default());
+        let id = hex::encode(&hash.finalize()[..16]);
+        format!(
+            "{}.{}.{id}",
+            crate::mighty_volume::IMAGE_NAMESPACE,
+            account.namespace
+        )
+    }
+
+    pub(super) fn note_disk(
         key_dir: &Path,
+        file: &str,
         image: &str,
         digest: &str,
         small_gb: Option<u64>,
     ) {
-        let file = key_dir.join(SHARED_DISK_FILE);
+        let file = key_dir.join(file);
         if file.exists() {
             return;
         }
         let size = small_gb.unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB);
         let line = format!("{} {size}", shared_disk_name(image, digest, size));
         if let Err(error) = crate::nofollow::replace_file(&file, line.as_bytes(), 0o600) {
-            tracing::debug!(%error, "could not note the image's shared disk");
+            tracing::debug!(%error, "could not note the image's disk");
         }
     }
 
-    /// The shared disk noted beside the seed at `seed`, if the image is one
-    /// that may be shared.
-    pub(super) fn noted_shared_disk(seed: &Path) -> Option<SharedDisk> {
-        let noted =
-            crate::nofollow::read_file(&seed.with_file_name(SHARED_DISK_FILE), 4096).ok()?;
+    fn noted_disk(seed: &Path, file: &str) -> Option<SharedDisk> {
+        let noted = crate::nofollow::read_file(&seed.with_file_name(file), 4096).ok()?;
         let (volume, size) = std::str::from_utf8(&noted).ok()?.trim().split_once(' ')?;
         Some(SharedDisk {
             volume: volume.to_string(),
             size_gib: size.parse().ok()?,
             seed: seed.to_path_buf(),
+            own: file == OWN_DISK_FILE,
         })
     }
 
-    /// The shared disk of the image a machine that has never started begins
-    /// from, if its storage disk is on a seed of this host.
-    pub fn shared_disk_of(vm_dir: &Path) -> Option<SharedDisk> {
+    /// The disk a volume of `account` may be a clone of, for the seed at
+    /// `seed`: the one all accounts share if the image is one the host can
+    /// pull, else the account's own, else none.
+    pub(super) fn disk_for(seed: &Path, account: Option<Account>) -> Option<SharedDisk> {
+        if let Some(shared) = noted_disk(seed, SHARED_DISK_FILE) {
+            return Some(shared);
+        }
+        let account = account?;
+        let mut own = noted_disk(seed, OWN_DISK_FILE)?;
+        own.volume = own_disk_name(&own.volume, &account);
+        // Not without the file its eviction is told by.
+        let file = seed.with_file_name(&own.volume);
+        if !file.exists() {
+            crate::nofollow::replace_file(&file, b"", 0o600)
+                .inspect_err(
+                    |error| tracing::debug!(%error, "could not note the account's image disk"),
+                )
+                .ok()?;
+        }
+        Some(own)
+    }
+
+    /// Every volume that holds the disk of the seed at `seed`: the shared one
+    /// and each account's own.
+    pub(super) fn volumes_of(seed: &Path) -> Vec<String> {
+        let prefix = format!("{}.", crate::mighty_volume::IMAGE_NAMESPACE);
+        let own = seed
+            .parent()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&prefix));
+        noted_disk(seed, SHARED_DISK_FILE)
+            .map(|disk| disk.volume)
+            .into_iter()
+            .chain(own)
+            .collect()
+    }
+
+    /// The image's disk that a machine of `account` that has never started
+    /// begins from, if its storage disk is on a seed of this host. The seed is
+    /// there only because the registry gave the image to the credentials this
+    /// start came with.
+    pub fn shared_disk_of(vm_dir: &Path, account: Option<Account>) -> Option<SharedDisk> {
         let (_, seed) = seed_behind(&vm_dir.join(crate::storage::STORAGE_DISK_FILENAME))?;
         if seed.parent()?.parent()? != seed_root() {
             return None;
         }
-        noted_shared_disk(&seed)
+        disk_for(&seed, account)
     }
 
     /// The storage disk at `base` and the seed it was made from: what a chain
@@ -1684,14 +1771,14 @@ mod imp {
                 continue;
             };
             nonce += 1;
-            let disk = noted_shared_disk(&seed);
+            let disks = volumes_of(&seed);
             let evicting = root.join(format!(
                 "{EVICTING_PREFIX}{key}-{}-{nonce}",
                 std::process::id()
             ));
             if std::fs::rename(dir, &evicting).is_ok() {
                 total = total.saturating_sub(bytes);
-                shared.extend(disk.map(|disk| disk.volume));
+                shared.extend(disks);
                 let _ = std::fs::remove_dir_all(&evicting);
                 tracing::info!(seed = %seed.display(), "evicted image seed");
             }
@@ -1985,22 +2072,56 @@ mod tests {
         disk
     }
 
+    fn an_account(namespace: &str, key: &[u8]) -> Account {
+        Account {
+            namespace: namespace.into(),
+            key: Some(key.to_vec()),
+        }
+    }
+
     #[test]
     fn only_an_image_the_host_can_pull_is_shared_under_one_name_everywhere() {
         use crate::registry::PullAuth;
-        assert!(may_share("alpine", &PullAuth::FromConfig));
-        assert!(may_share("alpine", &PullAuth::Anonymous));
-        let own = PullAuth::Basic {
+        let shared = Some(SHARED_DISK_FILE);
+        assert_eq!(disk_note("alpine", &PullAuth::FromConfig), shared);
+        assert_eq!(disk_note("alpine", &PullAuth::Anonymous), shared);
+        let basic = PullAuth::Basic {
             username: "u".into(),
             password: "p".into(),
         };
-        assert!(!may_share("alpine", &own));
-        assert!(!may_share("alpine", &PullAuth::Bearer("t".into())));
+        let own = Some(OWN_DISK_FILE);
+        assert_eq!(disk_note("alpine", &basic), own);
+        assert_eq!(disk_note("alpine", &PullAuth::Bearer("t".into())), own);
         let name = shared_disk_name("alpine", "sha256:1", 20);
         assert!(name.starts_with("imagedisk."));
         assert_eq!(name, shared_disk_name("alpine", "sha256:1", 20));
         assert_ne!(name, shared_disk_name("alpine", "sha256:2", 20));
         assert_ne!(name, shared_disk_name("alpine", "sha256:1", 10));
+    }
+
+    #[test]
+    fn an_account_starts_a_private_image_from_its_own_disk_and_no_other() {
+        let root = tempfile::tempdir().unwrap();
+        let seed = fake_seed(root.path(), "a".repeat(64).as_str(), 0);
+        let dir = seed.parent().unwrap();
+        note_disk(dir, OWN_DISK_FILE, "r.example/app", "sha256:1", None);
+        let disk = |namespace: &str, key: &[u8]| {
+            let disk = disk_for(&seed, Some(an_account(namespace, key))).unwrap();
+            assert!(disk.own && disk.volume.starts_with(&format!("imagedisk.{namespace}.")));
+            disk.volume
+        };
+        let one = disk("t1", b"k1");
+        assert_eq!(one, disk("t1", b"k1"), "the same at every start");
+        assert_ne!(one, disk("t2", b"k1"), "another account has another");
+        // Written with a key this host does not have for the account.
+        assert_ne!(one, disk("t1", b"k2"));
+        assert_eq!(disk_for(&seed, None), None, "and none without an account");
+        assert_eq!(volumes_of(&seed).len(), 3, "each is known at the eviction");
+        // Once the host itself can pull the image, all start from one disk.
+        note_disk(dir, SHARED_DISK_FILE, "r.example/app", "sha256:1", None);
+        let shared = disk_for(&seed, Some(an_account("t1", b"k1"))).unwrap();
+        assert!(!shared.own);
+        assert_eq!(shared, disk_for(&seed, None).unwrap());
     }
 
     #[test]
@@ -2011,23 +2132,29 @@ mod tests {
         let keep = fake_seed(root.path(), "c".repeat(64).as_str(), 3600);
         let canonical = referenced.canonicalize().unwrap();
         for seed in [&old, &referenced, &keep] {
-            note_shared_disk(
+            note_disk(
                 seed.parent().unwrap(),
+                OWN_DISK_FILE,
                 "alpine",
                 &seed.to_string_lossy(),
                 None,
             );
         }
-        let shared = noted_shared_disk(&old).unwrap();
-        let evicted = prune_with(root.path(), 1, &keep, || {
+        let mut disks: Vec<_> = ["t1", "t2"]
+            .map(|account| {
+                disk_for(&old, Some(an_account(account, b"k")))
+                    .unwrap()
+                    .volume
+            })
+            .into();
+        disk_for(&keep, Some(an_account("t1", b"k"))).unwrap();
+        let mut evicted = prune_with(root.path(), 1, &keep, || {
             Ok([canonical].into_iter().collect())
         });
         assert!(!old.exists(), "an old unreferenced seed is evicted");
-        assert_eq!(
-            evicted,
-            [shared.volume],
-            "and the volume that holds its disk with it"
-        );
+        evicted.sort();
+        disks.sort();
+        assert_eq!(evicted, disks, "and every account's volume of its disk");
         assert!(referenced.exists(), "a seed a disk backs onto is kept");
         assert!(keep.exists(), "the seed just built is kept");
     }
@@ -2109,6 +2236,7 @@ mod tests {
         assert!(seedable_image(name, Some("alpine"), Some(default)).is_some());
         assert!(seedable_image(name, Some("alpine"), Some(default * 5)).is_some());
         assert!(seedable_image(name, Some("alpine"), Some(8)).is_some());
+        assert!(seedable_image(name, Some("alpine"), Some(16_001)).is_none());
         assert_eq!(small_seed_gb(None), None);
         assert_eq!(small_seed_gb(Some(default)), None);
         assert_eq!(small_seed_gb(Some(default * 5)), None);

@@ -291,6 +291,7 @@ fn execute(
                 terminal,
                 session.timeout_ms,
                 Some(&owned.control),
+                None,
             )
         }
         None => crate::run_interactive_loop_controlled(

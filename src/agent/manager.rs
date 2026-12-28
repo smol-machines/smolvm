@@ -170,10 +170,15 @@ fn open_storage_disk_for_manager(
             },
         ) if path.exists() => StorageDisk::open_existing_with_format(path, format),
         (DiskFormat::Raw, DiskAccess::Launch { storage_gib, .. }) => {
-            StorageDisk::open_or_overlay_at(
-                path,
-                storage_gib.unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB),
-            )
+            let gib = storage_gib.unwrap_or(crate::storage::DEFAULT_STORAGE_SIZE_GIB);
+            // A larger disk is a volume, which the launch sees to. Its file is
+            // not used, and a host's ext4 holds none of 16 TiB.
+            let gib = if gib > crate::storage::MAX_DISK_FILE_GIB {
+                crate::storage::DEFAULT_STORAGE_SIZE_GIB
+            } else {
+                gib
+            };
+            StorageDisk::open_or_overlay_at(path, gib)
         }
     }
 }
@@ -5063,6 +5068,9 @@ impl AgentManager {
         };
         #[cfg(not(unix))]
         let storage_device = None;
+        if storage_device.is_none() {
+            crate::storage::check_disk_file_size(storage_size_gb)?;
+        }
 
         // Write boot config to a file the subprocess will read
         let config = BootConfig {

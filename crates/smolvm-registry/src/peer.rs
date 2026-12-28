@@ -63,10 +63,38 @@ pub(crate) fn peer_client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
+/// The client for a transfer spread over several connections to one peer. It
+/// speaks HTTP/1.1 only, so that each request made at the same time has a
+/// connection, and so a core, of its own.
+pub fn transfer_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            peer_client_builder()
+                .and_then(|builder| {
+                    builder
+                        .http1_only()
+                        // Each is a transfer's own, on that transfer's runtime.
+                        .pool_max_idle_per_host(0)
+                        .build()
+                        .map_err(|e| format!("build node->node mTLS client: {e}"))
+                })
+                .map_err(|e| tracing::warn!(error = %e, "transfers from peers disabled"))
+                .ok()
+        })
+        .as_ref()
+}
+
+fn build_peer_client() -> std::result::Result<reqwest::Client, String> {
+    peer_client_builder()?
+        .build()
+        .map_err(|e| format!("build node->node mTLS client: {e}"))
+}
+
 /// Build the node→node mTLS client: our node cert/key as the client identity,
 /// trusting only the fleet node-CA (built-in roots disabled — peers are private
 /// fleet nodes, never public CAs).
-fn build_peer_client() -> std::result::Result<reqwest::Client, String> {
+fn peer_client_builder() -> std::result::Result<reqwest::ClientBuilder, String> {
     let cert = read_env_file(ENV_CERT)?;
     let key = read_env_file(ENV_KEY)?;
     let ca = read_env_file(ENV_CLIENT_CA)?;
@@ -82,7 +110,7 @@ fn build_peer_client() -> std::result::Result<reqwest::Client, String> {
     let ca_cert = reqwest::Certificate::from_pem(&ca)
         .map_err(|e| format!("parse node CA from {ENV_CLIENT_CA}: {e}"))?;
 
-    reqwest::Client::builder()
+    Ok(reqwest::Client::builder()
         .use_rustls_tls()
         // Peers are private fleet nodes signed by our node-CA; do not trust the
         // public web PKI for node→node traffic.
@@ -91,9 +119,7 @@ fn build_peer_client() -> std::result::Result<reqwest::Client, String> {
         .identity(identity)
         .connect_timeout(PEER_CONNECT_TIMEOUT)
         .read_timeout(PEER_READ_TIMEOUT)
-        .redirect(peer_redirects())
-        .build()
-        .map_err(|e| format!("build node->node mTLS client: {e}"))
+        .redirect(peer_redirects()))
 }
 
 /// A sibling serves a blob or refuses it; it has no reason to redirect. A

@@ -182,6 +182,14 @@ pub struct ServeStartCmd {
     )]
     mtls_allow_peer_blobs: bool,
 
+    /// Also listen on this address for sibling hosts, and let a checkpoint taken
+    /// to move a machine leave its RAM out for the host that takes the machine
+    /// over to fetch from here directly. Only hosts with a certificate of the
+    /// serve TLS client CA can connect, and only to fetch RAM they were given
+    /// the key of. Needs serve TLS. Unset, every checkpoint carries its RAM.
+    #[arg(long = "peer-listen", value_name = "ADDR:PORT")]
+    peer_listen: Option<SocketAddr>,
+
     /// Seconds a stopping server gives in-flight requests to finish once it has
     /// stopped accepting connections. Whatever still runs after that is dropped
     /// and the process exits. Without the flag, SMOLVM_SERVE_SHUTDOWN_GRACE_SECS
@@ -321,6 +329,9 @@ impl ServeStartCmd {
             operation: "serve tls".to_string(),
             reason: e.to_string(),
         })?;
+        if let Some(addr) = self.peer_listen {
+            serve_peers(addr)?;
+        }
         // An unauthenticated API on a network address hands every client that
         // reaches it command execution in the VMs: refuse it before binding.
         let exposure = check_listen_auth(&listen_target, tls.is_some(), self.insecure_no_auth)?;
@@ -1388,6 +1399,53 @@ fn log_inflight(message: &'static str) {
 
 fn log_requests_cut_off() {
     log_inflight("requests still running at the end of the shutdown grace were cut off");
+}
+
+/// Serve held machine RAM to sibling hosts on `addr`, from a runtime of its
+/// own: encrypting gigabytes must not hold up the API. It offers nothing else,
+/// so it takes any certificate the client CA signed, whatever the API requires
+/// of its own clients.
+fn serve_peers(addr: SocketAddr) -> Result<()> {
+    let failed = |reason: String| smolvm::error::Error::Config {
+        operation: "serve --peer-listen".to_string(),
+        reason,
+    };
+    let tls = super::serve_tls::resolve_tls(Default::default())
+        .map_err(failed)?
+        .ok_or_else(|| {
+            failed("sibling hosts are told apart by certificate: configure serve TLS".into())
+        })?;
+    let listener = std::net::TcpListener::bind(addr).map_err(smolvm::error::Error::Io)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(smolvm::error::Error::Io)?;
+    let port = listener
+        .local_addr()
+        .map_err(smolvm::error::Error::Io)?
+        .port();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 16));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .thread_name("smolvm-peers")
+        .enable_all()
+        .build()
+        .map_err(smolvm::error::Error::Io)?;
+    std::thread::Builder::new()
+        .name("smolvm-peers".into())
+        .spawn(move || {
+            let served = runtime.block_on(async move {
+                axum_server::from_tcp(listener)
+                    .acceptor(super::serve_tls::IdentityAcceptor::new(&tls))
+                    .serve(smolvm::memory_handoff::router().into_make_service())
+                    .await
+            });
+            smolvm::memory_handoff::serve_on(0);
+            tracing::error!(result = ?served, "peer listener ended; checkpoints carry their RAM again");
+        })
+        .map_err(smolvm::error::Error::Io)?;
+    smolvm::memory_handoff::serve_on(port);
+    tracing::info!(address = %addr, "serving machine memory to sibling hosts");
+    Ok(())
 }
 
 /// Start the HTTPS server's graceful shutdown when `signal` resolves: stop

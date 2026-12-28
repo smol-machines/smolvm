@@ -1056,6 +1056,17 @@ pub struct CaptureCheckpointQuery {
     /// capture fails; the reply's `storageVolumeKept` (a header where the
     /// artifact is streamed) says whether it was made.
     pub keep_storage_volume_as: Option<String>,
+    /// The same for the machine's other volumes: a JSON object of where the
+    /// machine mounts each to the name to keep it under. A volume left out
+    /// stays the machine's, and the checkpoint restores only while it exists.
+    pub keep_volumes_as: Option<String>,
+    /// Leave the machine's RAM out of an incremental capture and hold it for
+    /// the node that will restore it, which fetches it straight from here with
+    /// what the reply's `heldMemory` gives. For a copy made at once: the RAM is
+    /// let go after a minute, and the checkpoint is of no use without it. A
+    /// node that serves no peers (`--peer-listen`), or predates this, captures
+    /// the whole checkpoint instead and gives no `heldMemory`.
+    pub hold_memory: Option<bool>,
 }
 
 /// Capture a live checkpoint of a running machine and stream it back as a
@@ -1124,8 +1135,17 @@ pub async fn capture_portable_checkpoint(
     });
     let incremental = capture_options.incremental.unwrap_or(false);
     let force_full = capture_options.force_full.unwrap_or(false);
+    // Only a reply in JSON can say where the RAM is.
+    let hold_memory =
+        capture_options.hold_memory.unwrap_or(false) && (upload_urls.is_some() || defer_upload);
     let name_storage_volume = capture_options.name_storage_volume.unwrap_or(false);
     let keep_storage_volume_as = capture_options.keep_storage_volume_as.clone();
+    let keep_volumes_as = match capture_options.keep_volumes_as.as_deref() {
+        Some(names) => serde_json::from_str(names).map_err(|error| {
+            ApiError::BadRequest(format!("invalid checkpoint keep_volumes_as: {error}"))
+        })?,
+        None => Default::default(),
+    };
     // Keep staging alive until the background capture finishes, even on disconnect.
     let (transfer, result) = with_owned_transfer(transfer, move |_dir| {
         if incremental {
@@ -1133,8 +1153,13 @@ pub async fn capture_portable_checkpoint(
                 &capture_name,
                 &capture_path,
                 force_full,
-                name_storage_volume,
-                keep_storage_volume_as,
+                crate::portable_checkpoint::CaptureOptions {
+                    name_storage_volume,
+                    keep_storage_volume_as,
+                    keep_volumes_as,
+                    hold_memory,
+                    ..Default::default()
+                },
                 move || drop(guard),
             )
             .map(|capture| (capture.result.clone(), None, Some(capture)));
@@ -1146,6 +1171,7 @@ pub async fn capture_portable_checkpoint(
                 prepared_cache_budget_bytes,
                 name_storage_volume,
                 keep_storage_volume_as,
+                keep_volumes_as,
                 ..Default::default()
             },
             crate::portable_checkpoint::DEFAULT_HISTORY,
@@ -1553,6 +1579,17 @@ fn with_lineage(
             fields.insert("baseLineageId".into(), base.clone().into());
         }
         fields.insert("reusedBytes".into(), capture.result.reused_bytes.into());
+        if let Some(ticket) = &capture.result.held_memory {
+            fields.insert(
+                "heldMemory".into(),
+                serde_json::json!({
+                    "id": ticket.id,
+                    "key": ticket.key,
+                    "port": ticket.port,
+                    "bytes": ticket.bytes,
+                }),
+            );
+        }
     }
     reply
 }
@@ -1795,6 +1832,33 @@ pub struct RestoreCheckpointQuery {
     /// `storageVolume` of a create request: what the machine's own volume is
     /// called, for a checkpoint that keeps its disk in the volume store.
     pub storage_volume: Option<String>,
+    /// JSON `volumes` of a create request: the same for the volumes a
+    /// checkpoint names elsewhere, by where the machine mounts them.
+    pub volumes: Option<String>,
+    /// Where the machine's RAM is held, for a checkpoint captured with
+    /// `hold_memory`: `https://HOST:PORT/p2p/memory/ID` of the capturing node,
+    /// from its `heldMemory`. The key goes in the `x-smolvm-memory-key` header.
+    pub memory_url: Option<String>,
+}
+
+/// Where the capturing node holds a machine's RAM: its peer listener, by
+/// address. Fetched with this node's own peer identity, from a host that
+/// proves one of the same authority, and never through a redirect.
+fn checked_memory_url(raw: &str) -> Result<reqwest::Url, ApiError> {
+    let refused = || ApiError::BadRequest("invalid memory_url".to_string());
+    let url = reqwest::Url::parse(raw).map_err(|_| refused())?;
+    let id = url.path().strip_prefix("/p2p/memory/").unwrap_or_default();
+    let named = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    let addressed = url.port().is_some()
+        && url.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+        });
+    if url.scheme() != "https" || !named || !addressed || url.query().is_some() {
+        return Err(refused());
+    }
+    Ok(url)
 }
 
 /// Object-store hosts a checkpoint may be fetched from.
@@ -2397,6 +2461,7 @@ fn restore_create_request(
     let allowed_hosts: Option<Vec<String>> = field(&options.allowed_hosts, "allowed hosts")?;
     let egress_rules: Vec<smolvm_protocol::EgressRule> =
         field(&options.egress_rules, "egress rules")?.unwrap_or_default();
+    let volumes: Option<serde_json::Value> = field(&options.volumes, "volumes")?;
     serde_json::from_value(serde_json::json!({
         "name": name,
         "ports": ports,
@@ -2407,6 +2472,7 @@ fn restore_create_request(
         "egressRules": egress_rules,
         "volumeNamespace": options.volume_namespace,
         "storageVolume": options.storage_volume,
+        "volumes": volumes.unwrap_or_else(|| serde_json::json!([])),
     }))
     .map_err(|error| ApiError::internal(format!("build checkpoint restore request: {error}")))
 }
@@ -2441,6 +2507,30 @@ pub async fn restore_portable_checkpoint(
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     let mut create = restore_create_request(&name, &options, registry_token)?;
+    // The machine's RAM starts on its way at once, beside the checkpoint's own
+    // fetch, into the directory its restore tree is made in.
+    let memory = match options.memory_url.as_deref() {
+        Some(raw) => {
+            let url = checked_memory_url(raw)?;
+            let key = request
+                .headers()
+                .get("x-smolvm-memory-key")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| ApiError::BadRequest("memory_url needs its key".to_string()))?
+                .to_string();
+            let incoming = tokio::task::spawn_blocking(move || {
+                let directory = crate::agent::shared_pack_cache_root();
+                std::fs::create_dir_all(&directory)?;
+                crate::memory_handoff::Incoming::fetch(url, key, &directory)
+            })
+            .await
+            .map_err(|error| ApiError::internal(format!("memory fetch task: {error}")))?
+            .map_err(ApiError::from)?;
+            Some(incoming)
+        }
+        None => None,
+    };
+    let memory_handed_over = memory.is_some();
     // A cached artifact is hard-linked straight into a staging directory:
     // nothing is created or fetched, and the cache's own inode is untouched by
     // whatever the restore does with its copy. Overlapping restores of the same
@@ -2676,7 +2766,7 @@ pub async fn restore_portable_checkpoint(
                 return crate::checkpoint_delta::import(&input)
                     .map(|imported| imported.map(|imported| imported.id));
             }
-            crate::checkpoint_delta::prepare_restore_with_digest(&input, digest)
+            crate::checkpoint_delta::prepare_restore_with_digest(&input, digest, memory)
                 .map(|tree| tree.map(|tree| tree.display().to_string()))
         })
         .await
@@ -2734,7 +2824,14 @@ pub async fn restore_portable_checkpoint(
     // The cache take verified this request's pinned artifact; hand that
     // verification over so creation does not read the payload a second time.
     // It only applies if the path creation uses still names that exact inode.
-    let result = create_machine_inner(State(state), Json(create), verified, cache_hit).await;
+    let result = create_machine_inner(
+        State(state),
+        Json(create),
+        verified,
+        cache_hit,
+        memory_handed_over,
+    )
+    .await;
     #[cfg(target_os = "linux")]
     drop(prepared);
     // The restore no longer leases the checkpoint's shared extraction.
@@ -3063,7 +3160,7 @@ pub async fn create_machine(
     Json(req): Json<CreateMachineRequest>,
 ) -> Result<Json<MachineInfo>, ApiError> {
     crate::api::cache_base_budget::defend_reserve(&state).await;
-    create_machine_inner(State(state), Json(req), None, false).await
+    create_machine_inner(State(state), Json(req), None, false, false).await
 }
 
 /// Run a create to its end whether or not its client is still waiting.
@@ -3079,12 +3176,14 @@ async fn create_machine_inner(
     req: Json<CreateMachineRequest>,
     verified: Option<crate::portable_checkpoint::VerifiedSidecar>,
     cached_checkpoint: bool,
+    memory_handed_over: bool,
 ) -> Result<Json<MachineInfo>, ApiError> {
     tokio::spawn(create_machine_to_end(
         state,
         req,
         verified,
         cached_checkpoint,
+        memory_handed_over,
     ))
     .await
     .map_err(|e| ApiError::internal(format!("create task: {e}")))?
@@ -3094,12 +3193,15 @@ async fn create_machine_inner(
 /// artifact that this same request already performed on a pinned descriptor.
 /// The reuse is granted only when the path about to be used still resolves to
 /// that unchanged inode; otherwise the artifact is verified afresh here. This
-/// is a private request-scoped handoff, not a public option.
+/// is a private request-scoped handoff, not a public option. So is
+/// `memory_handed_over`: the checkpoint's own file holds no RAM, and this
+/// request put what the capturing host sent into its restore tree.
 async fn create_machine_to_end(
     State(state): State<Arc<ApiState>>,
     Json(mut req): Json<CreateMachineRequest>,
     verified: Option<crate::portable_checkpoint::VerifiedSidecar>,
     cached_checkpoint: bool,
+    memory_handed_over: bool,
 ) -> Result<Json<MachineInfo>, ApiError> {
     req.fold_cloud_shape().map_err(ApiError::BadRequest)?;
     for (key, value) in &req.labels {
@@ -3402,8 +3504,13 @@ async fn create_machine_to_end(
             }
             Ok::<_, ApiError>(digest)
         }).await.map_err(|e| ApiError::internal(format!("checkpoint verification task: {e}")))??;
-        let manifest = smolvm_pack::packer::read_manifest_from_sidecar(path)
+        let mut manifest = smolvm_pack::packer::read_manifest_from_sidecar(path)
             .map_err(|e| ApiError::internal(format!("read .smolmachine: {}", e)))?;
+        if memory_handed_over {
+            if let Some(checkpoint) = manifest.checkpoint.as_mut() {
+                checkpoint.memory_kept_beside = false;
+            }
+        }
         // Reject a cross-architecture artifact up front (400, not a mid-boot 500):
         // a packed VM/image carries native binaries that cannot run under a
         // different-arch guest kernel. Guest arch must match; host OS need not.
@@ -3444,27 +3551,23 @@ async fn create_machine_to_end(
     let manifest_checkpoint = manifest
         .as_ref()
         .and_then(|manifest| manifest.checkpoint.clone());
-    // A checkpoint that keeps its disk in the volume store gives the machine a
-    // clone of it, and the request may say what the clone is called.
+    // A checkpoint gives the machine a clone of each volume it names, and the
+    // request may say what the clones are called.
     #[cfg(unix)]
     let mut volume_mounts = volume_mounts;
     #[cfg(unix)]
     let mut clone_names = crate::mighty_volume::BranchVolumeNames::new();
     #[cfg(unix)]
-    if manifest_checkpoint.as_ref().is_some_and(|checkpoint| {
-        checkpoint
-            .volumes
-            .iter()
-            .any(|volume| volume.target == crate::mighty_volume::STORAGE_DISK && !volume.moves)
-    }) {
+    for volume in manifest_checkpoint
+        .iter()
+        .flat_map(|checkpoint| &checkpoint.volumes)
+        .filter(|volume| !volume.moves)
+    {
         if let Some(at) = volume_mounts
             .iter()
-            .position(crate::mighty_volume::Mount::is_storage_disk)
+            .position(|mount| mount.target == volume.target)
         {
-            clone_names.insert(
-                crate::mighty_volume::STORAGE_DISK.to_string(),
-                volume_mounts.remove(at).volume.name,
-            );
+            clone_names.insert(volume.target.clone(), volume_mounts.remove(at).volume.name);
         }
     }
     // A pack of a machine without an image keeps that machine's root filesystem
@@ -3492,7 +3595,7 @@ async fn create_machine_to_end(
             .is_some_and(|manifest| manifest.checkpoint.is_some() || !manifest.volumes.is_empty())
     {
         return Err(ApiError::BadRequest(
-            "volumes cannot be given with a machine made from a checkpoint or from an artifact that names volumes: it takes the volumes its artifact names"
+            "volumes cannot be given with a machine made from a checkpoint or from an artifact that names volumes, except to name its copies of a checkpoint's: it takes the volumes its artifact names"
                 .into(),
         ));
     }
@@ -7774,8 +7877,12 @@ pub async fn resize_machine(
         if storage_gb > current_storage_gb {
             #[cfg(unix)]
             let on_volume =
-                crate::mighty_volume::grow_storage_disk(&vm_data_dir(&name), storage_gb)
-                    .map_err(|e| ApiError::internal(format!("failed to expand storage: {e}")))?;
+                crate::mighty_volume::grow_storage_disk(&vm_data_dir(&name), storage_gb).map_err(
+                    |error| match error {
+                        crate::Error::Config { .. } => ApiError::BadRequest(error.to_string()),
+                        error => ApiError::internal(format!("failed to expand storage: {error}")),
+                    },
+                )?;
             #[cfg(not(unix))]
             let on_volume = false;
             if !on_volume {
@@ -9487,6 +9594,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, ApiError::BadRequest(_)), "{error:?}");
+    }
+
+    /// Names given for the machine's volumes reach the create request too: a
+    /// dropped one left the volume to be deleted with the machine.
+    #[test]
+    fn restore_query_volume_names_reach_the_create_request() {
+        let options = |volumes: &str| RestoreCheckpointQuery {
+            volumes: Some(volumes.into()),
+            ..Default::default()
+        };
+        let named = options(r#"[{"name":"new","target":"/data"}]"#);
+        let create = restore_create_request("restored", &named, None).unwrap();
+        let named: Vec<_> = create
+            .volumes
+            .iter()
+            .map(|v| (&*v.name, &*v.target))
+            .collect();
+        assert_eq!(named, [("new", "/data")]);
+        assert!(restore_create_request("restored", &options("new"), None).is_err());
     }
 
     /// A restore's egress fields reach the create request it runs, so the

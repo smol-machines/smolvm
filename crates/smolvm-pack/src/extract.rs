@@ -1411,6 +1411,7 @@ fn safe_unpack_skipping<R: Read>(
                 }
             }
         }
+        let mut linked_symlink = None;
         match entry_type {
             tar::EntryType::Regular
             | tar::EntryType::GNUSparse
@@ -1440,55 +1441,14 @@ fn safe_unpack_skipping<R: Read>(
                         ),
                     ));
                 }
-                // Allow symlinks but validate the target stays within dest.
-                if let Some(link_target) = entry.link_name()? {
-                    let link_target = link_target.to_path_buf();
-                    // tar targets use Unix semantics: an absolute target starts
-                    // with '/'. `Path::is_absolute` is false for those on Windows
-                    // (no drive), and `Path::join` would then treat the leading
-                    // slash as a root that wipes `dest`, so detect it by string.
-                    let target_str = link_target.to_string_lossy();
-                    // Resolve relative symlinks against the entry's parent dir
-                    let resolved = if target_str.starts_with('/') {
-                        // Absolute symlinks: jail to dest (e.g., /lib/foo → dest/lib/foo)
-                        dest.join(target_str.trim_start_matches('/'))
-                    } else {
-                        let parent = entry_path.parent().unwrap_or(Path::new(""));
-                        dest.join(parent).join(&link_target)
-                    };
-                    // Normalize the path by resolving .. components
-                    let normalized = normalize_path(&resolved);
-                    if !normalized.starts_with(&canonical_dest) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "tar symlink '{}' -> '{}' escapes destination directory",
-                                entry_path.display(),
-                                link_target.display()
-                            ),
-                        ));
-                    }
-                    // Root-cause guard (Fix 1b): reject an ABSOLUTE symlink that
-                    // resolves to the destination ROOT itself (e.g. `foo -> /`,
-                    // `x -> /..`). The jailed check above passes these (they
-                    // "stay within dest" only because the jail rewrite collapses
-                    // them onto dest), but on disk the symlink is created with
-                    // its LITERAL target, turning `foo` into an alias for the
-                    // real filesystem root — the exact primitive a later
-                    // `foo/etc/...` entry uses to escape. A legitimate absolute
-                    // symlink points to a sub-path (`/usr/lib/y`), never at the
-                    // root, so this preserves in-image absolute links.
-                    if target_str.starts_with('/') && normalized == canonical_dest {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "tar symlink '{}' -> '{}' aliases the destination root",
-                                entry_path.display(),
-                                link_target.display()
-                            ),
-                        ));
-                    }
-                }
+                // Any target is kept as written. The guest reads it against its
+                // own root, where `/` (Wine's `z:`) and more `..` than there are
+                // directories are ordinary links, and refusing one leaves a
+                // machine's saved disk unable to start. On the host such a link
+                // is no worse than one to `/etc`: every write beneath a link
+                // below goes through `resolve_in_root`,
+                // `verify_parent_within_dest` or the tar crate's own check of
+                // the real parent, none of which leaves `dest`.
             }
             tar::EntryType::Link => {
                 // Allow hardlinks but validate the target stays within dest.
@@ -1510,10 +1470,16 @@ fn safe_unpack_skipping<R: Read>(
                             ),
                         ));
                     }
+                    // Another name for a symlink: the link itself is shared, as
+                    // tar archives it, not what it points to on this host. The
+                    // tar crate follows it and refuses, or drops, the entry.
+                    let target = resolve_in_root(dest, &link_target, false)?;
+                    if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                        linked_symlink = Some(target);
                     // Skip hardlinks whose target was skipped (e.g., overlayfs
                     // whiteout char devices). The target doesn't exist on disk
                     // so creating the hardlink would fail.
-                    if !normalized.exists() {
+                    } else if !normalized.exists() {
                         continue;
                     }
                 }
@@ -1701,6 +1667,17 @@ fn safe_unpack_skipping<R: Read>(
                 ));
             }
             set_owner(&full_path, host_uid, host_gid);
+        } else if let Some(target) = &linked_symlink {
+            if *target == full_path {
+                continue;
+            }
+            if let Some(parent) = full_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if fs::symlink_metadata(&full_path).is_ok_and(|m| !m.is_dir()) {
+                fs::remove_file(&full_path)?;
+            }
+            fs::hard_link(target, &full_path)?;
         } else {
             match entry.unpack_in(dest) {
                 Ok(true) => {}
@@ -1767,8 +1744,8 @@ fn safe_unpack_skipping<R: Read>(
         // server presents the host's stat when no record exists — so every
         // symlink in a packed image reached the guest owned by the host user,
         // `/bin/sh` included, while the regular files beside it were right.
-        if owner_xattr && entry_type != tar::EntryType::Link {
-            if entry_type == tar::EntryType::Symlink {
+        if owner_xattr && (entry_type != tar::EntryType::Link || linked_symlink.is_some()) {
+            if entry_type == tar::EntryType::Symlink || linked_symlink.is_some() {
                 let on_link = record_symlink_override_stat(&full_path, uid, gid);
                 // Only Linux's server reads the directory record.
                 let in_dir = !on_link && cfg!(target_os = "linux");
@@ -9340,29 +9317,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_safe_unpack_rejects_symlink_entry_escaping_dest_absolute() {
-        // An absolute-target symlink `evil -> /etc/passwd` is jailed to
-        // `dest/etc/passwd`, staying inside dest, so it is allowed. But an
-        // absolute target with `..` that climbs out (`/../escape`) must be
-        // rejected — this guards the absolute-symlink jailing branch.
-        let temp_dir = tempfile::tempdir().unwrap();
-        let dest = temp_dir.path().join("dest");
-        fs::create_dir(&dest).unwrap();
-
-        let tar_bytes = make_symlink_tar("evil", "/../../escape");
-        let mut archive = tar::Archive::new(tar_bytes.as_slice());
-        let result = safe_unpack(&mut archive, &dest);
-
-        assert!(
-            result.is_err(),
-            "escaping absolute symlink must be rejected"
-        );
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
-        assert!(!dest.join("evil").exists(), "symlink must not be created");
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn test_safe_unpack_allows_in_dest_symlink() {
         // A well-behaved relative symlink that stays within dest is accepted.
         let temp_dir = tempfile::tempdir().unwrap();
@@ -9441,31 +9395,91 @@ mod tests {
         );
     }
 
-    // ---------------------------------------------------------------------
-    // Fix 1b (root cause): an absolute symlink that aliases the dest ROOT
-    // itself (`foo -> /`) is the parent-escape primitive and must be rejected
-    // at creation — it must never appear on disk.
-    // ---------------------------------------------------------------------
+    /// A machine's disk holds links to `/` (Wine's `z:`) and links with more
+    /// `..` than directories above them. Each is restored as written, whatever
+    /// name it goes by, and nothing under one is written to the host.
     #[cfg(unix)]
     #[test]
-    fn test_safe_unpack_rejects_absolute_symlink_aliasing_root() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let dest = temp_dir.path().join("dest");
-        fs::create_dir(&dest).unwrap();
+    fn a_guest_link_to_the_root_or_above_it_is_kept_as_written() {
+        let link = |builder: &mut tar::Builder<Vec<u8>>, name: &str, target: &str, hard: bool| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(if hard {
+                tar::EntryType::Link
+            } else {
+                tar::EntryType::Symlink
+            });
+            header.set_size(0);
+            header.set_mode(0o777);
+            builder.append_link(&mut header, name, target).unwrap();
+        };
+        let unpack = |tar_bytes: Vec<u8>, dest: &Path, owner_xattr: bool| {
+            safe_unpack_guest_tree(
+                &mut tar::Archive::new(tar_bytes.as_slice()),
+                dest,
+                &SafeUnpackLimits::from_env(),
+                false,
+                owner_xattr,
+            )
+        };
+        for owner_xattr in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            if owner_xattr && !user_xattrs_supported(root.path()) {
+                continue;
+            }
+            let dest = root.path().join("layer");
+            fs::create_dir(&dest).unwrap();
+            let links = [
+                ("wine/dosdevices/z:", "/"),
+                ("up", "../../../usr/lib"),
+                ("over", "/../../x"),
+                ("dot", "/."),
+            ];
+            let mut builder = tar::Builder::new(Vec::new());
+            for (name, target) in links {
+                link(&mut builder, name, target, false);
+            }
+            link(&mut builder, "copy/dosdevices/z:", links[0].0, true);
+            link(&mut builder, "up", "up", true);
+            unpack(builder.into_inner().unwrap(), &dest, owner_xattr).unwrap();
+            for (name, target) in links.into_iter().chain([("copy/dosdevices/z:", "/")]) {
+                assert_eq!(
+                    fs::read_link(dest.join(name)).unwrap(),
+                    Path::new(target),
+                    "{name}"
+                );
+            }
 
-        let tar_bytes = make_symlink_tar("foo", "/");
-        let mut archive = tar::Archive::new(tar_bytes.as_slice());
-        let result = safe_unpack(&mut archive, &dest);
-
-        assert!(
-            result.is_err(),
-            "absolute symlink aliasing dest root must be rejected"
-        );
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
-        assert!(
-            !dest.join("foo").exists() && fs::symlink_metadata(dest.join("foo")).is_err(),
-            "root-aliasing symlink must never be created on disk"
-        );
+            // A hostile layer: what it puts beneath the link stays off the host.
+            let host = root.path().canonicalize().unwrap().join("host");
+            fs::create_dir(&host).unwrap();
+            fs::write(host.join("secret"), b"host data").unwrap();
+            let beneath = format!("z{}", host.display());
+            for size in [16usize, 4 << 20] {
+                let mut builder = tar::Builder::new(Vec::new());
+                link(&mut builder, "z", "/", false);
+                let mut file = tar::Header::new_gnu();
+                file.set_size(size as u64);
+                file.set_mode(0o644);
+                builder
+                    .append_data(
+                        &mut file,
+                        format!("{beneath}/planted"),
+                        vec![7u8; size].as_slice(),
+                    )
+                    .unwrap();
+                let dest = root.path().join(format!("hostile-{size}"));
+                fs::create_dir(&dest).unwrap();
+                let _ = unpack(builder.into_inner().unwrap(), &dest, owner_xattr);
+                assert!(!host.join("planted").exists(), "size={size}");
+            }
+            let mut builder = tar::Builder::new(Vec::new());
+            link(&mut builder, "z", "/", false);
+            link(&mut builder, "taken", &format!("{beneath}/secret"), true);
+            let dest = root.path().join("hostile-hard-link");
+            fs::create_dir(&dest).unwrap();
+            let _ = unpack(builder.into_inner().unwrap(), &dest, owner_xattr);
+            assert!(fs::symlink_metadata(dest.join("taken")).is_err());
+        }
     }
 
     // ---------------------------------------------------------------------
