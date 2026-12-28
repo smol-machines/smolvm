@@ -228,6 +228,76 @@ fn crashed_recovery_owner_releases_only_after_confirmed_exit() {
     );
 }
 
+/// Leaves the row a killed stop of `record` leaves, naming `owner`.
+fn abandon(db: &SmolvmDb, record: &VmRecord, owner: serde_json::Value) {
+    let guard = db.reserve_vm_recovery(record).unwrap();
+    Connection::open(&db.path)
+        .unwrap()
+        .execute(
+            "UPDATE vm_recovery_owners
+             SET data=CAST(json_set(CAST(data AS TEXT),'$.owner',json(?2)) AS BLOB) WHERE name=?1",
+            params![record.name, owner.to_string()],
+        )
+        .unwrap();
+    std::mem::forget(guard);
+}
+
+#[test]
+fn an_update_passes_a_dead_owner_of_its_own_machine() {
+    isolated("an_update_passes_a_dead_owner_of_its_own_machine", || {
+        let (db, record) = fixture();
+        let other = VmRecord::new("other".into(), 1, 128, vec![], vec![], false);
+        db.insert_vm(&other.name, &other).unwrap();
+        let raw = Connection::open(&db.path).unwrap();
+        let dead = serde_json::json!({"pid": i32::MAX, "start": 1});
+        for batch in [false, true] {
+            raw.execute("DELETE FROM vm_recovery_owners WHERE name='other'", [])
+                .unwrap();
+            abandon(&db, &record, dead.clone());
+            // Another machine's corrupt row fences only that machine.
+            raw.execute(
+                "INSERT INTO vm_recovery_owners(name,token,data) VALUES ('other','','{}')",
+                [],
+            )
+            .unwrap();
+            if batch {
+                db.update_vms(std::slice::from_ref(&record.name), |_, r| r.mem = 512)
+                    .unwrap();
+            } else {
+                db.update_vm(&record.name, |r| r.mem = 256).unwrap();
+            }
+            let mem = db.get_vm(&record.name).unwrap().unwrap().mem;
+            assert_eq!(mem, if batch { 512 } else { 256 });
+            assert!(db.update_vm(&other.name, |r| r.mem = 256).is_err());
+        }
+    });
+}
+
+#[test]
+fn an_update_refuses_an_owner_not_known_to_be_dead() {
+    isolated("an_update_refuses_an_owner_not_known_to_be_dead", || {
+        let (db, record) = fixture();
+        let refused = || {
+            assert!(db.update_vm(&record.name, |r| r.mem = 256).is_err());
+            assert!(db
+                .update_vms(std::slice::from_ref(&record.name), |_, r| r.mem = 256)
+                .is_err());
+            assert_eq!(db.get_vm(&record.name).unwrap().unwrap().mem, record.mem);
+        };
+        let live = db.reserve_vm_recovery(&record).unwrap();
+        refused();
+        drop(live);
+        // macOS does not let another user read the start time of process 1.
+        let start = crate::process::process_start_time(1).unwrap_or(1);
+        abandon(&db, &record, serde_json::json!({"pid": 1, "start": start}));
+        refused();
+        let raw = Connection::open(&db.path).unwrap();
+        raw.execute("UPDATE vm_recovery_owners SET data='{}'", [])
+            .unwrap();
+        refused();
+    });
+}
+
 #[test]
 fn recovery_reviews_competing_owners_of_disks_outside_the_runtime_directory() {
     isolated(

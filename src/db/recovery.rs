@@ -64,11 +64,16 @@ pub(super) fn install(conn: &mut Connection) -> Result<()> {
 }
 
 fn rows(conn: &Connection) -> Result<Vec<(String, String, Recovery)>> {
+    rows_of(conn, None)
+}
+
+/// Every row, or only `machine`'s.
+fn rows_of(conn: &Connection, machine: Option<&str>) -> Result<Vec<(String, String, Recovery)>> {
     let mut statement = conn
-        .prepare("SELECT name, token, data FROM vm_recovery_owners")
+        .prepare("SELECT name, token, data FROM vm_recovery_owners WHERE ?1 IS NULL OR name=?1")
         .db_err("read recovery owners")?;
     let rows = statement
-        .query_map([], |r| {
+        .query_map([machine], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -130,17 +135,34 @@ pub(super) fn refuse_conflicts(
 ) -> Result<()> {
     for (name, token, saved) in rows(conn)? {
         if !saved.owner.may_be_alive() {
-            conn.execute(
-                "DELETE FROM vm_recovery_owners WHERE name=?1 AND token=?2",
-                params![name, token],
-            )
-            .db_err("retire exited recovery owner")?;
+            retire(conn, &name, &token)?;
             continue;
         }
         if overlaps_recovery(&saved, &name, machine, paths)? {
             return Err(conflict(
                 "another lifecycle operation owns this machine; retry after it finishes",
             ));
+        }
+    }
+    Ok(())
+}
+
+fn retire(conn: &Connection, name: &str, token: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM vm_recovery_owners WHERE name=?1 AND token=?2",
+        params![name, token],
+    )
+    .db_err("retire exited recovery owner")?;
+    Ok(())
+}
+
+/// Called inside an update's write transaction, before it writes `machine`'s
+/// row: the triggers refuse while an owner row exists, a dead owner's included.
+/// Reads only this machine's row, so another's corrupt row cannot fail the update.
+pub(super) fn retire_dead_owner(conn: &Connection, machine: &str) -> Result<()> {
+    for (name, token, saved) in rows_of(conn, Some(machine))? {
+        if !saved.owner.may_be_alive() {
+            retire(conn, &name, &token)?;
         }
     }
     Ok(())
