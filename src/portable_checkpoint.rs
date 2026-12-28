@@ -6019,6 +6019,9 @@ fn inspect_qcow2(path: &Path) -> Result<(Option<String>, Option<String>)> {
 /// compacting its chain) costs in proportion to it.
 const MAX_RESTORED_DISK_BYTES: u64 = 16 << 40;
 
+/// Largest volume a restored machine may have as its storage disk: 1 PiB.
+const MAX_VOLUME_BYTES: u64 = 1 << 50;
+
 /// The virtual size a qcow2 header declares.
 fn qcow2_declared_size(path: &Path) -> Result<u64> {
     use imago::format::drivers::FormatDriverInstance;
@@ -8042,16 +8045,26 @@ pub fn validate_compatibility(checkpoint: &PortableCheckpointManifest) -> Result
             "checkpoint has invalid zero CPU or memory resources",
         ));
     }
-    if [checkpoint.storage_gib, checkpoint.overlay_gib]
-        .into_iter()
-        .flatten()
-        .any(|gib| gib.saturating_mul(1 << 30) > MAX_RESTORED_DISK_BYTES)
+    // A storage disk kept as a volume is not made here: it has the size the
+    // volume has, up to the largest there is.
+    let on_volume = checkpoint
+        .volumes
+        .iter()
+        .any(|volume| volume.target == crate::volume_spec::STORAGE_DISK);
+    let most_storage = if on_volume {
+        MAX_VOLUME_BYTES
+    } else {
+        MAX_RESTORED_DISK_BYTES
+    };
+    let past = |gib: Option<u64>, most| gib.is_some_and(|gib| gib.saturating_mul(1 << 30) > most);
+    if past(checkpoint.storage_gib, most_storage)
+        || past(checkpoint.overlay_gib, MAX_RESTORED_DISK_BYTES)
     {
         return Err(Error::agent(
             "restore checkpoint",
             format!(
                 "checkpoint disk sizes exceed the {} GiB limit for a restored disk",
-                MAX_RESTORED_DISK_BYTES >> 30
+                most_storage >> 30
             ),
         ));
     }
@@ -13442,6 +13455,22 @@ mod tests {
         // the manifest's own sizes are held to the same limit
         let mut checkpoint = minimal_checkpoint_manifest();
         checkpoint.storage_gib = Some((MAX_RESTORED_DISK_BYTES >> 30) + 1);
+        assert!(validate_compatibility(&checkpoint).is_err());
+        // unless the disk is a volume, which is not made here
+        checkpoint
+            .volumes
+            .push(smolvm_pack::format::CheckpointVolume {
+                name: "kept".into(),
+                snapshot: String::new(),
+                target: crate::volume_spec::STORAGE_DISK.into(),
+                read_only: false,
+                filesystem: "xfs".into(),
+                moves: false,
+                handoff: None,
+            });
+        checkpoint.storage_gib = Some(1 << 20);
+        validate_compatibility(&checkpoint).unwrap();
+        checkpoint.storage_gib = Some((1 << 20) + 1);
         assert!(validate_compatibility(&checkpoint).is_err());
         checkpoint.storage_gib = Some(20);
         checkpoint.overlay_gib = Some(u64::MAX);

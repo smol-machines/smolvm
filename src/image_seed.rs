@@ -562,6 +562,8 @@ mod imp {
         if name.starts_with(SEED_MACHINE_PREFIX)
             || std::env::var("SMOLVM_IMAGE_SEEDS").is_ok_and(|v| v.trim() == "0")
             || storage_gb == Some(0)
+            // Such a disk is a volume with another filesystem than a seed's.
+            || storage_gb.is_some_and(|gib| gib > crate::storage::MAX_DISK_FILE_GIB)
         {
             return None;
         }
@@ -2234,6 +2236,7 @@ mod tests {
         assert!(seedable_image(name, Some("alpine"), Some(default)).is_some());
         assert!(seedable_image(name, Some("alpine"), Some(default * 5)).is_some());
         assert!(seedable_image(name, Some("alpine"), Some(8)).is_some());
+        assert!(seedable_image(name, Some("alpine"), Some(16_001)).is_none());
         assert_eq!(small_seed_gb(None), None);
         assert_eq!(small_seed_gb(Some(default)), None);
         assert_eq!(small_seed_gb(Some(default * 5)), None);

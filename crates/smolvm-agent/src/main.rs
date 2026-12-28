@@ -2205,13 +2205,32 @@ fn managed_fstype(device: &str) -> &'static str {
 
 #[cfg(target_os = "linux")]
 /// How a managed disk's filesystem reaches the size of its device. An xfs
-/// filesystem is made at the size of its volume and is never grown here.
+/// filesystem only grows once it is mounted.
 fn growth_of_device(device: &str, fstype: &str) -> Ext4Growth {
-    if fstype == "xfs" {
-        Ext4Growth::Full
-    } else {
-        ext4_growth_of_device(device)
+    if fstype != "xfs" {
+        return ext4_growth_of_device(device);
     }
+    match xfs_fills_device(device) {
+        Ok(false) => Ext4Growth::Online,
+        _ => Ext4Growth::Full,
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Whether an xfs filesystem already spans its device as far as it can
+/// ([`live_resources::XFS_SLACK_BYTES`]): sb_blocksize and sb_dblocks,
+/// big-endian at bytes 4 and 8.
+fn xfs_fills_device(device: &str) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(device)?;
+    let mut superblock = [0u8; 16];
+    file.read_exact(&mut superblock)?;
+    let device_bytes = file.seek(SeekFrom::End(0))?;
+    let [_, _, _, _, a, b, c, d, blocks @ ..] = superblock;
+    let block_size = u64::from(u32::from_be_bytes([a, b, c, d]));
+    let bytes = u64::from_be_bytes(blocks).saturating_mul(block_size);
+    Ok(bytes.saturating_add(live_resources::XFS_SLACK_BYTES) > device_bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -2261,6 +2280,21 @@ fn format_blank_ext4(mkfs: &str, device: &str, options: &[&str], label: &str) ->
         }
     }
     boot_log("INFO", &format!("formatting blank {label} disk"));
+    // ext4 as made here ends just short of 16,384 GiB. The host gives a disk
+    // larger than this xfs too.
+    const EXT4_MAX_BYTES: u64 = 16_000 << 30;
+    if std::fs::File::open(device)
+        .and_then(|mut disk| std::io::Seek::seek(&mut disk, std::io::SeekFrom::End(0)))
+        .is_ok_and(|bytes| bytes > EXT4_MAX_BYTES)
+    {
+        return match storage::format_volume_disk(device, "xfs") {
+            Ok(()) => true,
+            Err(error) => {
+                boot_log("ERROR", &format!("{label} disk: mkfs.xfs failed: {error}"));
+                false
+            }
+        };
+    }
     match std::process::Command::new(mkfs)
         .args(["-F", "-q"])
         .args(options)
@@ -10301,12 +10335,24 @@ mod format_guard_tests {
             "ext4",
             "a blank disk is ext4's to make"
         );
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&disk)
-            .unwrap()
-            .write_all_at(b"XFSB", 0)
-            .unwrap();
+        let blocks = std::fs::metadata(&disk).unwrap().len() / 4096;
+        let holds = |blocks: u64| {
+            let mut superblock = b"XFSB".to_vec();
+            superblock.extend(4096_u32.to_be_bytes());
+            superblock.extend(blocks.to_be_bytes());
+            let file = std::fs::OpenOptions::new().write(true).open(&disk);
+            file.unwrap().write_all_at(&superblock, 0).unwrap();
+        };
+        // mkfs.xfs left one of 20 TiB 20 blocks short of its device.
+        holds(blocks - 20);
+        assert_eq!(growth_of_device(&disk, "xfs"), Ext4Growth::Full);
+        holds(blocks / 2);
+        assert_eq!(
+            growth_of_device(&disk, "xfs"),
+            Ext4Growth::Online,
+            "one smaller than its device grows once mounted"
+        );
+        holds(blocks);
         assert!(holds_xfs(&disk).unwrap());
         assert_eq!(managed_fstype(&disk), "xfs");
         assert_eq!(growth_of_device(&disk, "xfs"), Ext4Growth::Full);

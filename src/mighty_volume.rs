@@ -745,13 +745,14 @@ fn is_blank(device: &Path) -> Result<bool> {
 /// The machine then starts as one on a file does, without fetching its image
 /// again. A volume that holds a filesystem is left as it is. Where there is
 /// no such file, or it cannot be copied, the volume is given an empty
-/// filesystem and the guest fetches the image as for any new disk.
+/// filesystem and the guest fetches the image as for any new disk; so is one
+/// that is to be xfs, which the file is not.
 fn fill_storage_disk_if_blank(vm_dir: &Path, device: &Path, filesystem: Filesystem) -> Result<()> {
     if !is_blank(device)? {
         return Ok(());
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
+    if filesystem == Filesystem::Ext4 {
         let (file, _) =
             crate::agent::resolve_disk_image(vm_dir, crate::data::storage::STORAGE_DISK_FILENAME);
         if file.is_file() {
@@ -984,12 +985,7 @@ pub struct Mount {
     pub read_only: bool,
 }
 
-/// The place, among a machine's mounts, of the volume that is the machine's
-/// own storage disk. No path a caller can name: a mount's path begins with a
-/// slash. Such a machine keeps everything its storage disk holds (its image,
-/// what its workload has changed, `/workspace`) in the store, and can be
-/// started next on a host that has never had it.
-pub const STORAGE_DISK: &str = "disk:storage";
+pub use crate::volume_spec::STORAGE_DISK;
 
 /// The name a machine on a storage volume keeps its workload's filesystem
 /// under on that volume (`VmRecord::disk_overlay_owner`): the same for every
@@ -1005,19 +1001,24 @@ impl Mount {
 }
 
 /// The volume to record as the machine's storage disk: `gib` large, which is
-/// the size the machine sees, and ext4, which is what a machine's storage
-/// disk is.
+/// the size the machine sees. It is ext4, which is what a machine's storage
+/// disk is, up to [`crate::storage::MAX_DISK_FILE_GIB`], and xfs beyond it.
 ///
 /// With a log beyond this host set (`smolvm config volumes --storage-log`),
 /// the volume is attached with it: a machine's storage disk holds what the
 /// machine was told is safe, and a flush that has only reached this host's
 /// disk is lost with the host.
 pub fn as_storage_disk(volume: StorageVolume, gib: u64) -> Result<Mount> {
+    let filesystem = if gib > crate::storage::MAX_DISK_FILE_GIB {
+        Filesystem::Xfs
+    } else {
+        Filesystem::Ext4
+    };
     let mut volume = StorageVolume {
         size_gib: Some(gib).filter(|gib| *gib > 0),
         ..volume
     }
-    .with_filesystem(Filesystem::Ext4);
+    .with_filesystem(filesystem);
     let log = crate::settings::SmolSettings::load()
         .unwrap_or_default()
         .volumes
@@ -1131,8 +1132,18 @@ pub fn storage_disk_is_stored(mounts: &[Mount]) -> bool {
 pub fn grow_storage_disk(vm_dir: &Path, gib: u64) -> Result<bool> {
     let mut mounts = recorded_mounts(vm_dir)?;
     let Some(disk) = mounts.iter_mut().find(|mount| mount.is_storage_disk()) else {
+        crate::storage::check_disk_file_size(gib)?;
         return Ok(false);
     };
+    if gib > crate::storage::MAX_DISK_FILE_GIB && disk.volume.filesystem == Filesystem::Ext4 {
+        return Err(Error::config(
+            "resize storage disk",
+            format!(
+                "this machine's disk was made as ext4, which holds at most {} GiB; create a machine with a larger disk instead",
+                crate::storage::MAX_DISK_FILE_GIB
+            ),
+        ));
+    }
     disk.volume.size_gib = Some(gib);
     record_mounts(vm_dir, &mounts)?;
     Ok(true)
@@ -1366,7 +1377,8 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
             // Also when the volume may be taken from another host: the control
             // plane says so of every start, a machine's first among them, and
             // a volume that is there already is not cloned over.
-            if mount.is_storage_disk() {
+            // An image's disk is ext4, so a disk too large for that starts empty.
+            if mount.is_storage_disk() && mount.volume.filesystem == Filesystem::Ext4 {
                 unstored = clone_image_disk(vm_dir, &mount.volume, || {
                     crate::image_seed::shared_disk_of(vm_dir, account_of(&mount.volume))
                 });
@@ -2284,7 +2296,9 @@ fn named_by_artifact(
     named.handoff = volume.handoff;
     if volume.target == STORAGE_DISK {
         // No size: the volume exists, and keeps the size it has.
-        return as_storage_disk(named, 0);
+        let mut disk = as_storage_disk(named, 0)?;
+        disk.volume.filesystem = volume.filesystem.parse()?;
+        return Ok(disk);
     }
     Ok(Mount {
         volume: named.with_filesystem(volume.filesystem.parse()?),
@@ -3312,8 +3326,10 @@ mod tests {
         };
         let daemon = Path::new("/var/lib/mighty");
         let storage = named_by_artifact(&named(STORAGE_DISK), daemon).unwrap();
-        let fresh =
+        let mut fresh =
             as_storage_disk(StorageVolume::new("root", Some(daemon), None).unwrap(), 0).unwrap();
+        // It keeps the filesystem it was made with, which says how far it grows.
+        fresh.volume.filesystem = Filesystem::Xfs;
         // Whatever this host attaches a new machine's storage disk with (its
         // log beyond itself, when one is set), a carried one gets too.
         assert_eq!(storage, fresh);
@@ -4036,6 +4052,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let machine = root.path().join("vms/m");
         assert!(!grow_storage_disk(&machine, 50).unwrap());
+        assert!(grow_storage_disk(&machine, 16_001).is_err());
         let named = |name: &str| StorageVolume::new(name, Some(root.path()), Some(5)).unwrap();
         let data = Mount {
             volume: named("org.data"),
@@ -4054,6 +4071,28 @@ mod tests {
             .map(|mount| mount.volume.size_gib)
             .collect();
         assert_eq!(sizes, [Some(5), Some(50)]);
+    }
+
+    #[test]
+    fn a_storage_disk_too_large_for_ext4_is_xfs() {
+        let root = tempfile::tempdir().unwrap();
+        let machine = root.path().join("vms/m");
+        let disk = |gib| {
+            let volume = StorageVolume::new("org.root", Some(root.path()), None).unwrap();
+            as_storage_disk(volume, gib).unwrap()
+        };
+        assert_eq!(disk(16_000).volume.filesystem, Filesystem::Ext4);
+        assert_eq!(disk(16_001).volume.filesystem, Filesystem::Xfs);
+
+        // One made as ext4 cannot follow, and keeps the size it has.
+        record_mounts(&machine, &[disk(200)]).unwrap();
+        assert!(grow_storage_disk(&machine, 16_001).is_err());
+        assert_eq!(
+            recorded_mounts(&machine).unwrap()[0].volume.size_gib,
+            Some(200)
+        );
+        record_mounts(&machine, &[disk(20_000)]).unwrap();
+        assert!(grow_storage_disk(&machine, 1 << 20).unwrap());
     }
 
     #[test]
