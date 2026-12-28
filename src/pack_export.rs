@@ -691,16 +691,25 @@ fn host_available_memory_mib() -> Option<u64> {
 fn export_helper_storage_gib(source_apparent_gib: u64, packed_layers_gib: u64) -> u64 {
     parse_helper_override(std::env::var(EXPORT_HELPER_STORAGE_ENV).ok().as_deref())
         .unwrap_or_else(|| helper_storage_for(source_apparent_gib, packed_layers_gib))
+        .min(crate::storage::MAX_DISK_FILE_GIB)
 }
 
 /// The policy above, separated from the environment it reads, so the whole
 /// table can be asserted without mutating process-global state (which races
 /// with every other test in the binary).
+///
+/// The helper's disk is a sparse file, so it is held to the largest a disk
+/// file may be: past that a launch refuses it, and every export of a source
+/// over a third of that size failed before it read a byte. The space it uses
+/// is what it writes, not its apparent size.
 fn helper_storage_for(source_apparent_gib: u64, packed_layers_gib: u64) -> u64 {
     source_apparent_gib
         .max(packed_layers_gib)
         .saturating_mul(EXPORT_HELPER_STORAGE_FACTOR)
-        .max(EXPORT_HELPER_MIN_STORAGE_GIB)
+        .clamp(
+            EXPORT_HELPER_MIN_STORAGE_GIB,
+            crate::storage::MAX_DISK_FILE_GIB,
+        )
 }
 
 /// A usable [`EXPORT_HELPER_STORAGE_ENV`] value. Anything unparsable or zero
@@ -2623,6 +2632,16 @@ mod export_helper_sizing_tests {
         assert!(helper_storage_for(50, 0) > 50);
         assert_eq!(helper_storage_for(50, 0), 150);
         assert_eq!(helper_storage_for(100, 0), 300);
+    }
+
+    /// A helper disk past the largest disk file is refused at launch, so a
+    /// large source gets the largest the helper may have instead.
+    #[test]
+    fn a_large_machine_gets_a_helper_disk_a_launch_accepts() {
+        let max = crate::storage::MAX_DISK_FILE_GIB;
+        assert_eq!(helper_storage_for(6_000, 0), max);
+        assert_eq!(helper_storage_for(0, u64::MAX), max);
+        assert!(crate::storage::check_disk_file_size(helper_storage_for(1 << 40, 0)).is_ok());
     }
 
     #[test]
