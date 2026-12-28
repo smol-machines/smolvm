@@ -1839,6 +1839,13 @@ fn start_vm_named_with_db(
     Ok(())
 }
 
+/// Whether a running machine was left by a start that stopped before its init
+/// commands finished. The machine is already `Running` at that point (the VMM
+/// publishes its boot), so a later start must not treat it as fully set up.
+fn running_with_unfinished_init(record: &VmRecord) -> bool {
+    !record.init.is_empty() && !record.init_completed
+}
+
 /// Printed before a start or run downloads its image.
 pub fn print_image_download_notice() {
     eprintln!("Downloading the image for this machine. This start can take longer than usual.");
@@ -1914,9 +1921,28 @@ fn start_vm_named_locked(
                     "stop the running machine before binding an interceptor",
                 ));
             }
-            let pid_suffix = format_pid_suffix(record.pid);
-            println!("Machine '{}' already running{}", name, pid_suffix);
-            return Ok(false);
+            if running_with_unfinished_init(&record) {
+                // The machine booted but its init commands never finished: a
+                // previous start was killed while it was running them. A start
+                // holds the startup lock until init ends, so holding it here
+                // means no start is still working. Stop the leftover VM and
+                // let this start run init again instead of reporting success.
+                println!(
+                    "Machine '{}' is running but its init commands did not finish; restarting it",
+                    name
+                );
+                let manager = AgentManager::for_existing_vm_record(&record)
+                    .map_err(|e| Error::agent("start machine", e.to_string()))?;
+                manager.detach();
+                record = manager
+                    .stop_persisted(&record, None)
+                    .map_err(|e| Error::agent("start machine", e.to_string()))?;
+                kill_orphaned_boot_process(name);
+            } else {
+                let pid_suffix = format_pid_suffix(record.pid);
+                println!("Machine '{}' already running{}", name, pid_suffix);
+                return Ok(false);
+            }
         }
         RecordState::Unreachable => {
             // Zombie VMM: kill it, clear the record, fall through to
@@ -5685,5 +5711,38 @@ mod held_process_tests {
         );
         smolvm::agent::state_probe::refuse_start_while_held(&db, name).unwrap();
         assert_eq!(db.get_vm(name).unwrap().unwrap().pid, None);
+    }
+}
+
+/// A machine whose `--init` never finished is still `Running` after the first
+/// start is killed, so the next start must restart it rather than report it
+/// as already running.
+#[cfg(test)]
+mod unfinished_init_tests {
+    use super::*;
+
+    fn record_with_init(init: Vec<&str>, init_completed: bool) -> VmRecord {
+        let mut record = VmRecord::new("worker".to_string(), 1, 256, vec![], vec![], false);
+        record.init = init.into_iter().map(str::to_string).collect();
+        record.init_completed = init_completed;
+        record
+    }
+
+    #[test]
+    fn a_running_machine_with_unfinished_init_is_restarted() {
+        let record = record_with_init(vec!["touch /root/setup-done"], false);
+        assert!(running_with_unfinished_init(&record));
+    }
+
+    #[test]
+    fn a_running_machine_whose_init_completed_is_left_running() {
+        let record = record_with_init(vec!["touch /root/setup-done"], true);
+        assert!(!running_with_unfinished_init(&record));
+    }
+
+    #[test]
+    fn a_running_machine_without_init_commands_is_left_running() {
+        let record = record_with_init(vec![], false);
+        assert!(!running_with_unfinished_init(&record));
     }
 }
