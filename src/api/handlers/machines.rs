@@ -3765,6 +3765,7 @@ async fn create_machine_to_end(
                 let options = smolvm_pack::extract::SharedExtractOptions {
                     digest,
                     defer_memory_sync: true,
+                    ..Default::default()
                 };
                 let result = crate::portable_checkpoint::materialize_pack_layers_with_options(
                     &name, path, options,
@@ -4878,13 +4879,14 @@ async fn start_machine_transaction(
                 .flatten()
         };
         if let Some(image) = preseeded_image {
+            let mut on_seed = false;
             match crate::image_seed::revalidate_seed(
                 &name_clone,
                 &image,
                 &seed_auth,
                 crate::image_seed::digest_ttl(),
             ) {
-                Ok(true) => {}
+                Ok(true) => on_seed = true,
                 Ok(false) => {
                     seed_image = seedable_image(&image);
                 }
@@ -4898,8 +4900,10 @@ async fn start_machine_transaction(
             // A fresh machine still has the blank disk its create made. When
             // this start is what makes its image seedable (an archive the host
             // fetched now, or a private image whose credentials only the start
-            // carries), the disk holds nothing, so drop it and seed instead.
+            // carries), the disk holds nothing, so drop it and seed instead. A
+            // disk just found to be on the image's seed is not blank.
             if seed_image.is_none()
+                && !on_seed
                 && !stored
                 && crate::image_seed::discard_unbooted_storage(
                     &name_clone,

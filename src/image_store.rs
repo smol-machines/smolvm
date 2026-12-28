@@ -42,6 +42,16 @@ pub async fn authorized_digest(reference: &str, auth: &PullAuth) -> Result<Strin
 /// GET, so this is the same gate as [`authorized_digest`] at a fraction of the
 /// cost. A caller keying cached content on it must add the platform.
 pub async fn authorized_reference_digest(reference: &str, auth: &PullAuth) -> Result<String> {
+    Ok(authorized_reference(reference, auth).await?.0)
+}
+
+/// [`authorized_reference_digest`], and whether the registry gave it to a
+/// request with no credentials at all: the image is then public, and there is
+/// no permission left to check for anyone else who asks for it.
+pub(crate) async fn authorized_reference(
+    reference: &str,
+    auth: &PullAuth,
+) -> Result<(String, bool)> {
     let reference = &without_pinned_tag(reference);
     let parsed = Reference::parse(reference)
         .map_err(|e| Error::config("image-auth", format!("bad reference: {}", e.reason)))?;
@@ -54,10 +64,11 @@ pub async fn authorized_reference_digest(reference: &str, auth: &PullAuth) -> Re
     let host = crate::registry::extract_registry(reference);
     let client = registry_client(&host, &config, auth);
     let repo = repo_for(&host, &parsed);
-    client
+    let digest = client
         .head_manifest_digest(&repo, &want)
         .await
-        .map_err(|e| Error::agent("image-auth", e.to_string()))
+        .map_err(|e| Error::agent("image-auth", e.to_string()))?;
+    Ok((digest, client.is_anonymous()))
 }
 
 /// The config and ordered layers of the platform image the caller can pull.

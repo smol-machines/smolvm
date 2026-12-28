@@ -533,6 +533,14 @@ impl RegistryClient {
         self
     }
 
+    /// Whether this client sends no credentials: what it reads, anyone who can
+    /// reach the registry can read.
+    pub fn is_anonymous(&self) -> bool {
+        self.auth_token.is_none()
+            && self.identity_token.is_none()
+            && self.basic_credentials.is_none()
+    }
+
     /// Return the Basic credentials, if configured via [`Self::with_basic_credentials`].
     pub fn basic_credentials(&self) -> Option<(&str, &str)> {
         self.basic_credentials

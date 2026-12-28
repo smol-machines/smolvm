@@ -5384,8 +5384,12 @@ fn restore_extract_filter_with_rootfs(
 pub fn materialize_pack_layers_with_options(
     name: &str,
     sidecar: &Path,
-    options: smolvm_pack::extract::SharedExtractOptions,
+    mut options: smolvm_pack::extract::SharedExtractOptions,
 ) -> Result<()> {
+    // The machine boots this host's agent. One restored while it runs may have
+    // the image's layers mounted as the host unpacked them, or its own copy of
+    // them: the entry chosen for this version serves both.
+    options.agent_version = Some(env!("CARGO_PKG_VERSION"));
     let cache_dir = crate::agent::machine_layers_cache_dir(name);
     let footer = smolvm_pack::packer::read_footer_from_sidecar(sidecar)
         .map_err(|error| Error::agent("read sidecar footer", error.to_string()))?;
