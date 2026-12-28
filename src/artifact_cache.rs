@@ -432,7 +432,12 @@ pub fn prepare_shared_pack(sidecar_path: &Path) -> io::Result<Option<PathBuf>> {
     let vm_root = vm_cache_root();
     let shared_root = shared_pack_cache_root();
     let _lock = lock_artifact_cache(&vm_root, false)?;
-    let shared_dir = smolvm_pack::extract::shared_pack_dir(&shared_root, footer.checksum);
+    let (shared_dir, agent_version) = smolvm_pack::extract::shared_pack_dir_for_agent(
+        sidecar_path,
+        &shared_root,
+        &footer,
+        Some(env!("CARGO_PKG_VERSION")),
+    );
     if smolvm_pack::extract::is_extracted(&shared_dir) {
         return Ok(None);
     }
@@ -441,7 +446,10 @@ pub fn prepare_shared_pack(sidecar_path: &Path) -> io::Result<Option<PathBuf>> {
         &shared_root,
         &footer,
         false,
-        smolvm_pack::extract::SharedExtractOptions::default(),
+        smolvm_pack::extract::SharedExtractOptions {
+            agent_version,
+            ..Default::default()
+        },
     )?;
     Ok(Some(shared_dir))
 }

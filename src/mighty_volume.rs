@@ -126,7 +126,7 @@ impl StorageVolume {
                 ));
             }
             self.attach_flags
-                .extend(["--data-key-file".to_string(), text.into_owned()]);
+                .extend([DATA_KEY_FLAG.to_string(), text.into_owned()]);
         }
         for (flag, value) in [("--iops-cap", iops), ("--mbps-cap", mbps)] {
             if let Some(value) = value.filter(|v| *v > 0) {
@@ -614,17 +614,20 @@ fn paused_holder(stored: &str, paused: &[(String, PathBuf)]) -> Option<String> {
         .map(|(machine, _)| machine.clone())
 }
 
+/// The namespace a stored volume name is in. A volume in no namespace may have
+/// a dot in its name: what stands before it is then no namespace, and the key
+/// command is not asked for its key.
+fn namespace_of_stored(name: &str) -> Option<&str> {
+    let (namespace, _) = name.split_once('.')?;
+    is_namespace(namespace).then_some(namespace)
+}
+
 /// The key file a stored volume name's namespace has on this host, if the
 /// name is in a namespace that has one: for a volume named by a checkpoint or
 /// a pack, which says the stored name and not how it was given.
 fn key_of_stored(name: &str) -> Option<PathBuf> {
     let settings = crate::settings::SmolSettings::load().unwrap_or_default();
-    let (namespace, _) = name.split_once('.')?;
-    // A volume in no namespace may have a dot in its name: what stands before
-    // it is then no namespace, and the key command is not asked for its key.
-    if !is_namespace(namespace) {
-        return None;
-    }
+    let namespace = namespace_of_stored(name)?;
     let dir = settings.volumes.key_dir?;
     // With a key command the key is the same wherever it is asked for, and a
     // host that has not had this namespace before can have it now. Without
@@ -742,13 +745,14 @@ fn is_blank(device: &Path) -> Result<bool> {
 /// The machine then starts as one on a file does, without fetching its image
 /// again. A volume that holds a filesystem is left as it is. Where there is
 /// no such file, or it cannot be copied, the volume is given an empty
-/// filesystem and the guest fetches the image as for any new disk.
+/// filesystem and the guest fetches the image as for any new disk; so is one
+/// that is to be xfs, which the file is not.
 fn fill_storage_disk_if_blank(vm_dir: &Path, device: &Path, filesystem: Filesystem) -> Result<()> {
     if !is_blank(device)? {
         return Ok(());
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
+    if filesystem == Filesystem::Ext4 {
         let (file, _) =
             crate::agent::resolve_disk_image(vm_dir, crate::data::storage::STORAGE_DISK_FILENAME);
         if file.is_file() {
@@ -767,9 +771,11 @@ fn fill_storage_disk_if_blank(vm_dir: &Path, device: &Path, filesystem: Filesyst
 }
 
 /// The namespace of the volumes that hold images' disks, ready to start from:
-/// the engine's own, which no caller can name a volume in. They are not
-/// encrypted with any account's key, so a volume of any account can be a clone
-/// of one, and hold only images the host itself can pull
+/// the engine's own, which no caller can name a volume in. The disk of an image
+/// the host itself can pull is not encrypted with any account's key, so a
+/// volume of any account can be a clone of it. The disk of an image pulled
+/// with an account's own credentials is that account's: named for its
+/// namespace, encrypted with its key, and cloned for its volumes only
 /// ([`crate::image_seed::SharedDisk`]).
 pub(crate) const IMAGE_NAMESPACE: &str = "imagedisk";
 
@@ -795,46 +801,75 @@ pub fn store_image_disks_in_background() {
 /// Make the storage volume of a machine that has never started a clone of its
 /// image's disk, where the store has that disk and does not have the volume.
 /// The machine then starts on its image with nothing copied, and the store
-/// keeps the image once for all of them. Returns the image's disk when the
-/// store lacks it. Best-effort: a volume this did not make is made and filled
-/// as before.
+/// keeps the image once for all of them. Best-effort: a volume this did not
+/// make is made and filled as before.
 fn clone_image_disk(
     vm_dir: &Path,
     volume: &StorageVolume,
     image: impl FnOnce() -> Option<crate::image_seed::SharedDisk>,
-) -> Option<crate::image_seed::SharedDisk> {
+) -> ImageDisk {
     // Once for a machine, and kept where the machine's own process cannot
     // write: after its first start its disk file is not to be believed.
     let tried = records_dir(vm_dir).join("image-disk");
     if tried.exists() {
-        return None;
+        return ImageDisk::NotUsed;
     }
     let image = image();
     if let Err(error) = std::fs::write(&tried, b"") {
         tracing::debug!(%error, "could not note the first start");
-        return None;
+        return ImageDisk::NotUsed;
     }
-    let image = image?;
+    let Some(image) = image else {
+        return ImageDisk::NotUsed;
+    };
     let started = std::time::Instant::now();
-    match volume
-        .client()
-        .clone_volume(&image.volume, None, &volume.name)
-    {
-        Ok(()) => {
+    let client = volume.client();
+    let larger = volume.size_gib.filter(|gib| *gib > image.size_gib);
+    // Whether the clone is as large as the volume is to be.
+    let cloned = match larger {
+        Some(gib) => client
+            .clone_volume_at_size(&image.volume, &volume.name, gib)
+            .and_then(|made| {
+                if !made {
+                    client.clone_volume(&image.volume, None, &volume.name)?;
+                }
+                Ok(made)
+            }),
+        None => client
+            .clone_volume(&image.volume, None, &volume.name)
+            .map(|()| true),
+    };
+    match cloned {
+        Ok(whole) => {
             tracing::info!(
                 volume = %volume.name,
                 image = %image.volume,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "storage volume cloned from its image's disk"
             );
-            None
+            if whole {
+                ImageDisk::Cloned
+            } else {
+                ImageDisk::NotUsed
+            }
         }
-        Err(error) if lacks(&error, &image.volume) => Some(image),
+        Err(error) if lacks(&error, &image.volume) => ImageDisk::Lacking(image),
         Err(error) => {
             tracing::debug!(volume = %volume.name, %error, "storage volume not cloned from its image's disk");
-            None
+            ImageDisk::NotUsed
         }
     }
+}
+
+/// What [`clone_image_disk`] did for a machine's storage volume.
+#[derive(Debug, PartialEq, Eq)]
+enum ImageDisk {
+    /// Made the volume, at its full size: there is nothing left to ensure.
+    Cloned,
+    /// The store does not have this image's disk yet.
+    Lacking(crate::image_seed::SharedDisk),
+    /// The volume may be missing, or smaller than it is to be.
+    NotUsed,
 }
 
 /// Whether the store answered that it has no volume `name`.
@@ -844,8 +879,22 @@ fn lacks(error: &std::io::Error, name: &str) -> bool {
         .contains(&format!("no volume named {name}"))
 }
 
+/// The account whose own image disks `volume` may be a clone of: the one whose
+/// namespace it is in. None where the key it is read with cannot be read here.
+fn account_of(volume: &StorageVolume) -> Option<crate::image_seed::Account> {
+    let namespace = namespace_of_stored(&volume.name)?.to_string();
+    let key = volume
+        .data_key_file()
+        .map(std::fs::read)
+        .transpose()
+        .inspect_err(|error| tracing::debug!(%error, "could not read the account's key"))
+        .ok()?;
+    Some(crate::image_seed::Account { namespace, key })
+}
+
 /// Store an image's disk on a thread of its own, one image at a time.
-fn store_image_disk_later(image: crate::image_seed::SharedDisk, daemon_dir: PathBuf) {
+/// `machine` is the volume that would have been a clone of it.
+fn store_image_disk_later(image: crate::image_seed::SharedDisk, machine: &StorageVolume) {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let storing = || STORING.lock().unwrap_or_else(|e| e.into_inner());
     if !STORES_IMAGE_DISKS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -858,12 +907,14 @@ fn store_image_disk_later(image: crate::image_seed::SharedDisk, daemon_dir: Path
         }
     }
     let name = image.volume.clone();
+    let daemon_dir = machine.daemon_dir.clone();
+    let key = machine.data_key_file().map(Path::to_path_buf);
     let spawned = std::thread::Builder::new()
         .name("store-image-disk".into())
         .spawn(move || {
             let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
             let started = std::time::Instant::now();
-            match store_image_disk(&image, &daemon_dir) {
+            match store_image_disk(&image, &daemon_dir, key.as_deref()) {
                 Ok(()) => tracing::info!(
                     image = %image.volume,
                     elapsed_ms = started.elapsed().as_millis() as u64,
@@ -882,8 +933,13 @@ fn store_image_disk_later(image: crate::image_seed::SharedDisk, daemon_dir: Path
 
 /// Fill a volume of this host's own from the seed and only then give the disk
 /// its name, by a clone: a volume of that name is always whole, whatever ends
-/// this halfway and however many hosts store the same image at once.
-fn store_image_disk(image: &crate::image_seed::SharedDisk, daemon_dir: &Path) -> Result<()> {
+/// this halfway and however many hosts store the same image at once. An
+/// account's own disk is encrypted with `key`, the one its volumes have.
+fn store_image_disk(
+    image: &crate::image_seed::SharedDisk,
+    daemon_dir: &Path,
+    key: Option<&Path>,
+) -> Result<()> {
     use sha2::Digest;
     let mut host = [0_u8; 256];
     // SAFETY: the buffer is as large as the call is told.
@@ -895,7 +951,8 @@ fn store_image_disk(image: &crate::image_seed::SharedDisk, daemon_dir: &Path) ->
         &format!("{}.{host}", image.volume),
         Some(daemon_dir),
         Some(image.size_gib),
-    )?;
+    )?
+    .with_attach_flags(key.filter(|_| image.own), None, None)?;
     // Every start from the image reads these packs, the next one on this host
     // within seconds. The daemon keeps none of what it uploads unless told to,
     // and that start would fetch them from the store while it boots.
@@ -957,12 +1014,7 @@ pub struct Mount {
     pub read_only: bool,
 }
 
-/// The place, among a machine's mounts, of the volume that is the machine's
-/// own storage disk. No path a caller can name: a mount's path begins with a
-/// slash. Such a machine keeps everything its storage disk holds (its image,
-/// what its workload has changed, `/workspace`) in the store, and can be
-/// started next on a host that has never had it.
-pub const STORAGE_DISK: &str = "disk:storage";
+pub use crate::volume_spec::STORAGE_DISK;
 
 /// The name a machine on a storage volume keeps its workload's filesystem
 /// under on that volume (`VmRecord::disk_overlay_owner`): the same for every
@@ -978,19 +1030,24 @@ impl Mount {
 }
 
 /// The volume to record as the machine's storage disk: `gib` large, which is
-/// the size the machine sees, and ext4, which is what a machine's storage
-/// disk is.
+/// the size the machine sees. It is ext4, which is what a machine's storage
+/// disk is, up to [`crate::storage::MAX_DISK_FILE_GIB`], and xfs beyond it.
 ///
 /// With a log beyond this host set (`smolvm config volumes --storage-log`),
 /// the volume is attached with it: a machine's storage disk holds what the
 /// machine was told is safe, and a flush that has only reached this host's
 /// disk is lost with the host.
 pub fn as_storage_disk(volume: StorageVolume, gib: u64) -> Result<Mount> {
+    let filesystem = if gib > crate::storage::MAX_DISK_FILE_GIB {
+        Filesystem::Xfs
+    } else {
+        Filesystem::Ext4
+    };
     let mut volume = StorageVolume {
         size_gib: Some(gib).filter(|gib| *gib > 0),
         ..volume
     }
-    .with_filesystem(Filesystem::Ext4);
+    .with_filesystem(filesystem);
     let log = crate::settings::SmolSettings::load()
         .unwrap_or_default()
         .volumes
@@ -1012,6 +1069,9 @@ pub fn as_storage_disk(volume: StorageVolume, gib: u64) -> Result<Mount> {
 
 /// The attach flag that names a volume's log beyond this host.
 const LOG_FLAG: &str = "--peer";
+
+/// The attach flag that names the file with the key of what a volume stores.
+const DATA_KEY_FLAG: &str = "--data-key-file";
 
 /// Refuse a log that is not one the engine takes: `zonal:BUCKET`,
 /// `express:BUCKET` or `HOST:PORT`, one word.
@@ -1035,9 +1095,19 @@ pub fn check_log(log: &str) -> Result<()> {
 impl StorageVolume {
     /// The log beyond this host the volume is attached with, if it has one.
     fn log(&self) -> Option<&str> {
+        self.flag(LOG_FLAG)
+    }
+
+    /// The file with the key the volume's data is encrypted with, if it is.
+    fn data_key_file(&self) -> Option<&Path> {
+        self.flag(DATA_KEY_FLAG).map(Path::new)
+    }
+
+    /// The value the volume is attached with for `name`.
+    fn flag(&self, name: &str) -> Option<&str> {
         self.attach_flags
             .iter()
-            .position(|flag| flag == LOG_FLAG)
+            .position(|flag| flag == name)
             .and_then(|at| self.attach_flags.get(at + 1))
             .map(String::as_str)
     }
@@ -1091,8 +1161,18 @@ pub fn storage_disk_is_stored(mounts: &[Mount]) -> bool {
 pub fn grow_storage_disk(vm_dir: &Path, gib: u64) -> Result<bool> {
     let mut mounts = recorded_mounts(vm_dir)?;
     let Some(disk) = mounts.iter_mut().find(|mount| mount.is_storage_disk()) else {
+        crate::storage::check_disk_file_size(gib)?;
         return Ok(false);
     };
+    if gib > crate::storage::MAX_DISK_FILE_GIB && disk.volume.filesystem == Filesystem::Ext4 {
+        return Err(Error::config(
+            "resize storage disk",
+            format!(
+                "this machine's disk was made as ext4, which holds at most {} GiB; create a machine with a larger disk instead",
+                crate::storage::MAX_DISK_FILE_GIB
+            ),
+        ));
+    }
     disk.volume.size_gib = Some(gib);
     record_mounts(vm_dir, &mounts)?;
     Ok(true)
@@ -1326,15 +1406,23 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
             // Also when the volume may be taken from another host: the control
             // plane says so of every start, a machine's first among them, and
             // a volume that is there already is not cloned over.
-            if mount.is_storage_disk() {
-                unstored = clone_image_disk(vm_dir, &mount.volume, || {
-                    crate::image_seed::shared_disk_of(vm_dir)
-                });
+            // An image's disk is ext4, so a disk too large for that starts empty.
+            let mut there = false;
+            if mount.is_storage_disk() && mount.volume.filesystem == Filesystem::Ext4 {
+                match clone_image_disk(vm_dir, &mount.volume, || {
+                    crate::image_seed::shared_disk_of(vm_dir, account_of(&mount.volume))
+                }) {
+                    ImageDisk::Cloned => there = true,
+                    ImageDisk::Lacking(image) => unstored = Some(image),
+                    ImageDisk::NotUsed => {}
+                }
             }
-            mount
-                .volume
-                .client()
-                .ensure(&mount.volume.name, mount.volume.size_gib)?;
+            if !there {
+                mount
+                    .volume
+                    .client()
+                    .ensure(&mount.volume.name, mount.volume.size_gib)?;
+            }
             // Taken from a host that is gone: what that host left in the
             // volume's log is played first, which is what the log is for. The
             // flag is for this one attach and is not kept.
@@ -1385,7 +1473,7 @@ fn prepare_mount(vm_dir: &Path, mount: &Mount, take: bool) -> Result<()> {
         }
     }
     if let Some(image) = unstored {
-        store_image_disk_later(image, mount.volume.daemon_dir.clone());
+        store_image_disk_later(image, &mount.volume);
     }
     Ok(())
 }
@@ -2069,23 +2157,26 @@ pub fn snapshot_for_checkpoint(
     Ok(volumes)
 }
 
-/// Keep the storage disk of the machine in `vm_dir`, as the checkpoint being
-/// taken of it found it, in a volume of its own called `name` in the machine's
-/// namespace, and have the checkpoint's `volumes` say that one. It holds what
-/// the snapshot did without a copy, and stays when the machine and its volume
-/// go. `false` for a machine whose storage disk is a file.
-pub fn keep_storage_disk(
+/// Keep the volume the machine in `vm_dir` has at `path` (`/` for its storage
+/// disk), as the checkpoint being taken of it found it, in a volume of its own
+/// called `name` in the machine's namespace, and have the checkpoint's
+/// `volumes` say that one. It holds what the snapshot did without a copy, and
+/// stays when the machine and its volume go. `false` for a machine with no
+/// volume there, as one whose storage disk is a file.
+pub fn keep_volume(
     vm_dir: &Path,
     volumes: &mut [smolvm_pack::format::CheckpointVolume],
+    path: &str,
     name: &str,
 ) -> Result<bool> {
-    let Some(disk) = volumes.iter_mut().find(|v| v.target == STORAGE_DISK) else {
+    let target = if path == "/" { STORAGE_DISK } else { path };
+    let Some(disk) = volumes.iter_mut().find(|v| v.target == target) else {
         return Ok(false);
     };
-    let asked = [("/".to_string(), name.to_string())].into();
+    let asked = [(path.to_string(), name.to_string())].into();
     let kept = branch_volume_names(vm_dir, &asked)?
-        .remove(STORAGE_DISK)
-        .ok_or_else(|| Error::agent("checkpoint machine", "the machine's disk has no name"))?;
+        .remove(target)
+        .ok_or_else(|| Error::agent("checkpoint machine", "the machine's volume has no name"))?;
     let client = recorded_mounts(vm_dir)?
         .iter()
         .find(|mount| mount.volume.name == disk.name)
@@ -2093,7 +2184,7 @@ pub fn keep_storage_disk(
         .ok_or_else(|| {
             Error::agent(
                 "checkpoint machine",
-                "the machine's disk changed as it was captured",
+                "the machine's volumes changed as it was captured",
             )
         })?;
     client
@@ -2241,7 +2332,9 @@ fn named_by_artifact(
     named.handoff = volume.handoff;
     if volume.target == STORAGE_DISK {
         // No size: the volume exists, and keeps the size it has.
-        return as_storage_disk(named, 0);
+        let mut disk = as_storage_disk(named, 0)?;
+        disk.volume.filesystem = volume.filesystem.parse()?;
+        return Ok(disk);
     }
     Ok(Mount {
         volume: named.with_filesystem(volume.filesystem.parse()?),
@@ -2748,6 +2841,9 @@ mod tests {
         assert!(!pause_lost(&dir));
     }
 
+    /// Among a [`naming_daemon`]'s volumes: it does not know a clone's size.
+    const NO_CLONE_SIZE: &str = "before-1.7.12";
+
     /// A volume daemon in `root` that keeps names and no data: what it was
     /// asked, and the volumes it has. Every volume's device is `root/device`.
     fn naming_daemon(
@@ -2770,6 +2866,9 @@ mod tests {
                 let mut state = shared.lock().unwrap();
                 state.0.push(words[..words.len().min(3)].join(" "));
                 let answer = match (words[0], words[1]) {
+                    ("clone", _) if words.len() > 3 && state.1.contains(NO_CLONE_SIZE) => {
+                        "error expected clone SOURCE[@SNAPSHOT] TARGET".to_string()
+                    }
                     ("clone", from) if !state.1.contains(from) => {
                         format!("error no volume named {from}")
                     }
@@ -2809,6 +2908,7 @@ mod tests {
             volume: format!("{IMAGE_NAMESPACE}.a1"),
             size_gib: 20,
             seed,
+            own: false,
         }
     }
 
@@ -2819,10 +2919,10 @@ mod tests {
         let daemon = naming_daemon(root.path(), &[]);
         // Smaller than the disk: the copy fails.
         std::fs::write(root.path().join("device"), vec![0_u8; 1 << 20]).unwrap();
-        assert!(store_image_disk(&image, root.path()).is_err());
+        assert!(store_image_disk(&image, root.path(), None).is_err());
         assert!(daemon.lock().unwrap().1.is_empty(), "and nothing is left");
         std::fs::write(root.path().join("device"), vec![0_u8; 4 << 20]).unwrap();
-        store_image_disk(&image, root.path()).unwrap();
+        store_image_disk(&image, root.path(), None).unwrap();
         let state = daemon.lock().unwrap();
         assert!(state.1.iter().eq([&image.volume]), "{:?}", state.1);
         let asked: Vec<_> = state.0.iter().rev().take(6).rev().collect();
@@ -2840,8 +2940,41 @@ mod tests {
         assert!(device[..3 << 20].iter().all(|byte| *byte == 7));
         drop(state);
         // Another host was first: no error, and its disk stays.
-        store_image_disk(&image, root.path()).unwrap();
+        store_image_disk(&image, root.path(), None).unwrap();
         assert!(daemon.lock().unwrap().1.iter().eq([&image.volume]));
+    }
+
+    #[test]
+    fn an_accounts_own_image_disk_is_written_with_its_key() {
+        let root = tempfile::tempdir().unwrap();
+        let key = root.path().join("t1.key");
+        std::fs::write(&key, [7_u8; 32]).unwrap();
+        let volume = |name: &str| {
+            StorageVolume::new(name, Some(root.path()), Some(20))
+                .and_then(|volume| volume.with_attach_flags(Some(&key), Some(100), None))
+                .unwrap()
+        };
+        let account = account_of(&volume("t1.new")).unwrap();
+        assert_eq!(account.namespace, "t1");
+        assert_eq!(account.key.as_deref(), Some(&[7_u8; 32][..]));
+        assert!(account_of(&volume("new")).is_none(), "in no namespace");
+        assert!(account_of(&volume(&format!("{IMAGE_NAMESPACE}.a1"))).is_none());
+
+        let daemon = naming_daemon(root.path(), &[]);
+        std::fs::write(root.path().join("device"), vec![0_u8; 4 << 20]).unwrap();
+        // One all accounts share is written with nobody's key.
+        for own in [true, false] {
+            let image = crate::image_seed::SharedDisk {
+                own,
+                ..an_image(root.path())
+            };
+            store_image_disk(&image, root.path(), Some(&key)).unwrap();
+            let state = daemon.lock().unwrap();
+            let attach = state.0.iter().rfind(|line| line.starts_with("attach "));
+            assert_eq!(attach.unwrap().contains("--data-key-file"), own);
+        }
+        std::fs::remove_file(&key).unwrap();
+        assert!(account_of(&volume("t1.new")).is_none(), "its key is gone");
     }
 
     #[test]
@@ -2861,25 +2994,45 @@ mod tests {
         };
         let has = |name: &str| daemon.lock().unwrap().1.contains(name);
         let one = machine("one");
-        assert!(clone(&one, "t1.new", &image).is_none());
+        assert_eq!(clone(&one, "t1.new", &image), ImageDisk::Cloned);
         assert!(has("t1.new"));
         // Not again: from its first start on, the machine's own process has
         // had its directory, and what the disk there says it is on is not read.
-        assert!(clone_image_disk(&one, &volume("t1.other"), || unreachable!()).is_none());
+        assert_eq!(
+            clone_image_disk(&one, &volume("t1.other"), || unreachable!()),
+            ImageDisk::NotUsed
+        );
         assert!(!has("t1.other"));
         // A volume that is there already is left as it is, and asks for nothing.
-        assert!(clone(&machine("two"), "t1.old", &image).is_none());
+        assert_eq!(clone(&machine("two"), "t1.old", &image), ImageDisk::NotUsed);
         // An image the store lacks is one to store.
         let lacking = crate::image_seed::SharedDisk {
             volume: format!("{IMAGE_NAMESPACE}.b2"),
             ..image.clone()
         };
         let three = machine("three");
-        assert_eq!(clone(&three, "t1.three", &lacking), Some(lacking));
+        assert_eq!(
+            clone(&three, "t1.three", &lacking),
+            ImageDisk::Lacking(lacking)
+        );
         assert!(!has("t1.three"));
         // A machine whose disk is on no image is left alone.
         let four = machine("four");
-        assert!(clone_image_disk(&four, &volume("t1.four"), || None).is_none());
+        assert_eq!(
+            clone_image_disk(&four, &volume("t1.four"), || None),
+            ImageDisk::NotUsed
+        );
+        // Larger than its image: made at its size, or, by a daemon that does
+        // not know the size, made as large as the image and still to be grown.
+        let large = |name: &str| StorageVolume::new(name, Some(root.path()), Some(200)).unwrap();
+        let clone_large = |machine_name: &str, name: &str| {
+            clone_image_disk(&machine(machine_name), &large(name), || Some(image.clone()))
+        };
+        assert_eq!(clone_large("five", "t1.five"), ImageDisk::Cloned);
+        assert!(has("t1.five"));
+        daemon.lock().unwrap().1.insert(NO_CLONE_SIZE.to_string());
+        assert_eq!(clone_large("six", "t1.six"), ImageDisk::NotUsed);
+        assert!(has("t1.six"));
     }
 
     #[test]
@@ -3235,8 +3388,10 @@ mod tests {
         };
         let daemon = Path::new("/var/lib/mighty");
         let storage = named_by_artifact(&named(STORAGE_DISK), daemon).unwrap();
-        let fresh =
+        let mut fresh =
             as_storage_disk(StorageVolume::new("root", Some(daemon), None).unwrap(), 0).unwrap();
+        // It keeps the filesystem it was made with, which says how far it grows.
+        fresh.volume.filesystem = Filesystem::Xfs;
         // Whatever this host attaches a new machine's storage disk with (its
         // log beyond itself, when one is set), a carried one gets too.
         assert_eq!(storage, fresh);
@@ -3895,7 +4050,7 @@ mod tests {
     }
 
     #[test]
-    fn a_checkpoint_keeps_the_storage_disk_under_a_name_of_its_callers() {
+    fn a_checkpoint_keeps_its_volumes_under_names_of_its_callers() {
         let root = tempfile::tempdir().unwrap();
         let daemon = answering_daemon(root.path());
         let source = root.path().join("vms/source");
@@ -3910,15 +4065,18 @@ mod tests {
 
         let mut volumes = snapshot_for_checkpoint(&source).unwrap();
         let snapshot = volumes[0].snapshot.clone();
-        assert!(keep_storage_disk(&source, &mut volumes, "bad/name").is_err());
-        assert!(keep_storage_disk(&source, &mut volumes, "kept").unwrap());
+        let mut keep = |path: &str, name: &str| keep_volume(&source, &mut volumes, path, name);
+        assert!(keep("/", "bad/name").is_err());
+        assert!(keep("/", "kept").unwrap());
+        assert!(keep("/data", "kept-data").unwrap());
+        assert!(!keep("/elsewhere", "kept").unwrap());
         let left: Vec<_> = volumes
             .iter()
             .map(|volume| (volume.name.as_str(), volume.snapshot.as_str()))
             .collect();
-        assert_eq!(left, [("org.kept", ""), ("org.data", snapshot.as_str())]);
+        assert_eq!(left, [("org.kept", ""), ("org.kept-data", "")]);
         // A machine whose disk is a file has none to keep.
-        assert!(!keep_storage_disk(&source, &mut volumes[1..], "kept").unwrap());
+        assert!(!keep_volume(&source, &mut volumes[1..], "/", "kept").unwrap());
         assert_eq!(
             asked_of(daemon, root.path()),
             [
@@ -3926,6 +4084,8 @@ mod tests {
                 "snapshot org.data".to_string(),
                 format!("clone org.root@{snapshot}"),
                 "snapshot-delete org.root".to_string(),
+                format!("clone org.data@{snapshot}"),
+                "snapshot-delete org.data".to_string(),
             ]
         );
     }
@@ -3954,6 +4114,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let machine = root.path().join("vms/m");
         assert!(!grow_storage_disk(&machine, 50).unwrap());
+        assert!(grow_storage_disk(&machine, 16_001).is_err());
         let named = |name: &str| StorageVolume::new(name, Some(root.path()), Some(5)).unwrap();
         let data = Mount {
             volume: named("org.data"),
@@ -3972,6 +4133,28 @@ mod tests {
             .map(|mount| mount.volume.size_gib)
             .collect();
         assert_eq!(sizes, [Some(5), Some(50)]);
+    }
+
+    #[test]
+    fn a_storage_disk_too_large_for_ext4_is_xfs() {
+        let root = tempfile::tempdir().unwrap();
+        let machine = root.path().join("vms/m");
+        let disk = |gib| {
+            let volume = StorageVolume::new("org.root", Some(root.path()), None).unwrap();
+            as_storage_disk(volume, gib).unwrap()
+        };
+        assert_eq!(disk(16_000).volume.filesystem, Filesystem::Ext4);
+        assert_eq!(disk(16_001).volume.filesystem, Filesystem::Xfs);
+
+        // One made as ext4 cannot follow, and keeps the size it has.
+        record_mounts(&machine, &[disk(200)]).unwrap();
+        assert!(grow_storage_disk(&machine, 16_001).is_err());
+        assert_eq!(
+            recorded_mounts(&machine).unwrap()[0].volume.size_gib,
+            Some(200)
+        );
+        record_mounts(&machine, &[disk(20_000)]).unwrap();
+        assert!(grow_storage_disk(&machine, 1 << 20).unwrap());
     }
 
     #[test]

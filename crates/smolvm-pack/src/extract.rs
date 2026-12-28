@@ -1411,6 +1411,7 @@ fn safe_unpack_skipping<R: Read>(
                 }
             }
         }
+        let mut linked_symlink = None;
         match entry_type {
             tar::EntryType::Regular
             | tar::EntryType::GNUSparse
@@ -1440,55 +1441,14 @@ fn safe_unpack_skipping<R: Read>(
                         ),
                     ));
                 }
-                // Allow symlinks but validate the target stays within dest.
-                if let Some(link_target) = entry.link_name()? {
-                    let link_target = link_target.to_path_buf();
-                    // tar targets use Unix semantics: an absolute target starts
-                    // with '/'. `Path::is_absolute` is false for those on Windows
-                    // (no drive), and `Path::join` would then treat the leading
-                    // slash as a root that wipes `dest`, so detect it by string.
-                    let target_str = link_target.to_string_lossy();
-                    // Resolve relative symlinks against the entry's parent dir
-                    let resolved = if target_str.starts_with('/') {
-                        // Absolute symlinks: jail to dest (e.g., /lib/foo → dest/lib/foo)
-                        dest.join(target_str.trim_start_matches('/'))
-                    } else {
-                        let parent = entry_path.parent().unwrap_or(Path::new(""));
-                        dest.join(parent).join(&link_target)
-                    };
-                    // Normalize the path by resolving .. components
-                    let normalized = normalize_path(&resolved);
-                    if !normalized.starts_with(&canonical_dest) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "tar symlink '{}' -> '{}' escapes destination directory",
-                                entry_path.display(),
-                                link_target.display()
-                            ),
-                        ));
-                    }
-                    // Root-cause guard (Fix 1b): reject an ABSOLUTE symlink that
-                    // resolves to the destination ROOT itself (e.g. `foo -> /`,
-                    // `x -> /..`). The jailed check above passes these (they
-                    // "stay within dest" only because the jail rewrite collapses
-                    // them onto dest), but on disk the symlink is created with
-                    // its LITERAL target, turning `foo` into an alias for the
-                    // real filesystem root — the exact primitive a later
-                    // `foo/etc/...` entry uses to escape. A legitimate absolute
-                    // symlink points to a sub-path (`/usr/lib/y`), never at the
-                    // root, so this preserves in-image absolute links.
-                    if target_str.starts_with('/') && normalized == canonical_dest {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "tar symlink '{}' -> '{}' aliases the destination root",
-                                entry_path.display(),
-                                link_target.display()
-                            ),
-                        ));
-                    }
-                }
+                // Any target is kept as written. The guest reads it against its
+                // own root, where `/` (Wine's `z:`) and more `..` than there are
+                // directories are ordinary links, and refusing one leaves a
+                // machine's saved disk unable to start. On the host such a link
+                // is no worse than one to `/etc`: every write beneath a link
+                // below goes through `resolve_in_root`,
+                // `verify_parent_within_dest` or the tar crate's own check of
+                // the real parent, none of which leaves `dest`.
             }
             tar::EntryType::Link => {
                 // Allow hardlinks but validate the target stays within dest.
@@ -1510,10 +1470,16 @@ fn safe_unpack_skipping<R: Read>(
                             ),
                         ));
                     }
+                    // Another name for a symlink: the link itself is shared, as
+                    // tar archives it, not what it points to on this host. The
+                    // tar crate follows it and refuses, or drops, the entry.
+                    let target = resolve_in_root(dest, &link_target, false)?;
+                    if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                        linked_symlink = Some(target);
                     // Skip hardlinks whose target was skipped (e.g., overlayfs
                     // whiteout char devices). The target doesn't exist on disk
                     // so creating the hardlink would fail.
-                    if !normalized.exists() {
+                    } else if !normalized.exists() {
                         continue;
                     }
                 }
@@ -1701,6 +1667,17 @@ fn safe_unpack_skipping<R: Read>(
                 ));
             }
             set_owner(&full_path, host_uid, host_gid);
+        } else if let Some(target) = &linked_symlink {
+            if *target == full_path {
+                continue;
+            }
+            if let Some(parent) = full_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if fs::symlink_metadata(&full_path).is_ok_and(|m| !m.is_dir()) {
+                fs::remove_file(&full_path)?;
+            }
+            fs::hard_link(target, &full_path)?;
         } else {
             match entry.unpack_in(dest) {
                 Ok(true) => {}
@@ -1767,8 +1744,8 @@ fn safe_unpack_skipping<R: Read>(
         // server presents the host's stat when no record exists — so every
         // symlink in a packed image reached the guest owned by the host user,
         // `/bin/sh` included, while the regular files beside it were right.
-        if owner_xattr && entry_type != tar::EntryType::Link {
-            if entry_type == tar::EntryType::Symlink {
+        if owner_xattr && (entry_type != tar::EntryType::Link || linked_symlink.is_some()) {
+            if entry_type == tar::EntryType::Symlink || linked_symlink.is_some() {
                 let on_link = record_symlink_override_stat(&full_path, uid, gid);
                 // Only Linux's server reads the directory record.
                 let in_dir = !on_link && cfg!(target_os = "linux");
@@ -3181,6 +3158,47 @@ pub fn shared_pack_dir(shared_root: &Path, checksum: u32) -> PathBuf {
     shared_root.join(format!("{:08x}", checksum))
 }
 
+/// Directory holding, for the same pack, the copy whose layers the host has
+/// unpacked for an agent newer than the pack's own.
+///
+/// Apart from [`shared_pack_dir`], because machines made earlier are on that one
+/// with layers they unpacked themselves. Their overlays hide what they deleted
+/// in the way that goes with that copy, so over layers the host unpacked it
+/// would all be there again, under any agent that does not know to look
+/// ([`SharedExtractOptions::agent_version`]). It is named like any other entry,
+/// so an engine that is put back to an earlier version still finds it.
+pub fn shared_unpacked_pack_dir(shared_root: &Path, checksum: u32) -> PathBuf {
+    shared_pack_dir(shared_root, !checksum)
+}
+
+/// The entry a new machine made from `sidecar_path` is put on, and the agent
+/// version to extract it for when that is not the pack's own.
+pub fn shared_pack_dir_for_agent(
+    sidecar_path: &Path,
+    shared_root: &Path,
+    footer: &PackFooter,
+    agent_version: Option<&'static str>,
+) -> (PathBuf, Option<&'static str>) {
+    let own = shared_pack_dir(shared_root, footer.checksum);
+    let Some(agent) = agent_version else {
+        return (own, None);
+    };
+    // A checkpoint's guest goes on running the agent it was saved with.
+    let newer_unpacks = crate::packer::read_manifest_from_sidecar(sidecar_path).is_ok_and(|m| {
+        m.checkpoint.is_none()
+            && !m.assets.layers.is_empty()
+            && fs::create_dir_all(shared_root).is_ok()
+            && !host_layers_via_override_stat(Some(&m.smolvm_version), shared_root)
+            && host_layers_via_override_stat(Some(agent), shared_root)
+    });
+    if newer_unpacks {
+        let dir = shared_unpacked_pack_dir(shared_root, footer.checksum);
+        (dir, Some(agent))
+    } else {
+        (own, None)
+    }
+}
+
 /// Retain the owned, immutable staging tree used to produce a local checkpoint.
 /// Only the capture path may call this: `prepared` must be the exact tree just
 /// packed into `sidecar`, with no live guest writers or untrusted path aliases.
@@ -3327,6 +3345,13 @@ pub struct SharedExtractOptions {
     /// (see [`is_extracted`]). Only for a long-lived process, which is there
     /// to finish the write-back.
     pub defer_memory_sync: bool,
+    /// The version of the agent that will boot the machines made from the pack,
+    /// when that is not the one it was packed with. It decides who unpacks the
+    /// image's layers: a pack built before [`MIN_HOST_LAYERS_VERSION`] is
+    /// otherwise left as tars, and every machine made from it unpacks the whole
+    /// image again on its first start. For machines being created: they are put
+    /// on an entry of their own ([`shared_unpacked_pack_dir`]).
+    pub agent_version: Option<&'static str>,
 }
 
 /// [`extract_sidecar_shared`] with [`SharedExtractOptions`].
@@ -3337,14 +3362,16 @@ pub fn extract_sidecar_shared_with_options(
     debug: bool,
     options: SharedExtractOptions,
 ) -> std::io::Result<PathBuf> {
-    let shared_dir = shared_pack_dir(shared_root, footer.checksum);
+    let (shared_dir, agent_version) =
+        shared_pack_dir_for_agent(sidecar_path, shared_root, footer, options.agent_version);
     // An entry no digest vouches for is extracted again below.
     let was_extracted =
         shared_artifact_sha256_path(&shared_dir).exists() && is_shared_extracted(&shared_dir);
+    let holds_checkpoint = crate::packer::read_manifest_from_sidecar(sidecar_path)
+        .is_ok_and(|m| m.checkpoint.is_some());
     let checkpoint = cfg!(target_os = "linux")
         && std::env::var_os("SMOLVM_DISABLE_CHECKPOINT_WRITEBACK").is_none()
-        && crate::packer::read_manifest_from_sidecar(sidecar_path)
-            .is_ok_and(|m| m.checkpoint.is_some());
+        && holds_checkpoint;
     let defer = checkpoint && options.defer_memory_sync && host_boot_id().is_some();
     let mut deferred = false;
     let mut digest = options.digest;
@@ -3360,7 +3387,7 @@ pub fn extract_sidecar_shared_with_options(
         debug,
         false,
         ExtractContext {
-            agent_version: None,
+            agent_version,
             digest_out: (cfg!(unix) || digest.is_some()).then_some(&mut digest),
             defer_memory_sync: defer.then_some(&mut deferred),
             shared: true,
@@ -8587,6 +8614,73 @@ mod tests {
         assert_eq!(fs::read(&untouched).unwrap(), b"still kept");
     }
 
+    /// The agent the host boots decides who unpacks an old pack's layers: the
+    /// next extraction unpacks them once, for every machine. A checkpoint's
+    /// guest still runs the agent it was saved with, so its layers stay tars.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_old_pack_is_unpacked_once_for_the_agent_that_boots_it() {
+        let temp = tempfile::tempdir().unwrap();
+        if !user_xattrs_supported(temp.path()) {
+            return;
+        }
+        set_host_layers_probe(|| true);
+        let asset = |name: &str| serde_json::json!({"path": format!("checkpoint/{name}"), "size": 0, "sha256": ""});
+        let checkpoint = serde_json::json!({
+            "version": 1, "runtime_abi": "test", "host_platform": "linux/amd64",
+            "cpu_contract": {"kind": "exact-v1", "fingerprint": "test"},
+            "cpus": 1, "memory_mib": 128, "device_profile": "test",
+            "state": asset("state"), "memory": asset("memory.bin"), "layout": asset("layout"),
+        });
+        for (name, checkpoint) in [("image", None), ("checkpoint", Some(checkpoint))] {
+            let dir = temp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            let stub = dir.join("stub");
+            fs::write(&stub, b"#!/bin/sh\necho stub").unwrap();
+            let mut collector = crate::assets::AssetCollector::new(dir.join("staging")).unwrap();
+            collector
+                .add_layer("sha256:abc123def456", &make_tar("hello", b"world"))
+                .unwrap();
+            let mut manifest = crate::format::PackManifest::new(
+                "test:latest".into(),
+                "sha256:test".into(),
+                "linux/amd64".into(),
+                "linux/amd64".into(),
+            );
+            manifest.smolvm_version = "1.13.1".into();
+            let is_checkpoint = checkpoint.is_some();
+            manifest.checkpoint = checkpoint.map(|c| serde_json::from_value(c).unwrap());
+            let packed = dir.join("packed");
+            crate::packer::Packer::new(manifest)
+                .with_stub(&stub)
+                .with_assets(collector)
+                .pack(&packed)
+                .unwrap();
+            let sidecar = packed.with_extension("smolmachine");
+            let footer = crate::packer::read_footer_from_sidecar(&sidecar).unwrap();
+            let root = dir.join("shared");
+            let extract = |agent_version| {
+                let options = SharedExtractOptions {
+                    defer_memory_sync: true,
+                    agent_version,
+                    ..Default::default()
+                };
+                extract_sidecar_shared_with_options(&sidecar, &root, &footer, false, options)
+                    .unwrap()
+            };
+            let unpacked = |entry: &Path| entry.join(HOST_LAYERS_MARKER).exists();
+            let own = extract(None);
+            assert!(!unpacked(&own), "{name}: its own agent cannot use them");
+            let newer = extract(Some("1.46.0"));
+            assert_eq!(unpacked(&newer), !is_checkpoint, "{name}");
+            assert_eq!(newer == own, is_checkpoint, "{name}");
+            // Machines made before are on the first entry, which stays as it is.
+            assert!(!unpacked(&own) && has_layer_tars(&own), "{name}");
+            // For an agent as old as the pack's nothing is unpacked either.
+            assert_eq!(extract(Some("1.13.2")), own, "{name}");
+        }
+    }
+
     #[test]
     fn legacy_digest_identity_is_never_reused_by_the_hashed_path() {
         let identity: super::ArtifactSourceIdentity = serde_json::from_str(
@@ -9367,29 +9461,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_safe_unpack_rejects_symlink_entry_escaping_dest_absolute() {
-        // An absolute-target symlink `evil -> /etc/passwd` is jailed to
-        // `dest/etc/passwd`, staying inside dest, so it is allowed. But an
-        // absolute target with `..` that climbs out (`/../escape`) must be
-        // rejected — this guards the absolute-symlink jailing branch.
-        let temp_dir = tempfile::tempdir().unwrap();
-        let dest = temp_dir.path().join("dest");
-        fs::create_dir(&dest).unwrap();
-
-        let tar_bytes = make_symlink_tar("evil", "/../../escape");
-        let mut archive = tar::Archive::new(tar_bytes.as_slice());
-        let result = safe_unpack(&mut archive, &dest);
-
-        assert!(
-            result.is_err(),
-            "escaping absolute symlink must be rejected"
-        );
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
-        assert!(!dest.join("evil").exists(), "symlink must not be created");
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn test_safe_unpack_allows_in_dest_symlink() {
         // A well-behaved relative symlink that stays within dest is accepted.
         let temp_dir = tempfile::tempdir().unwrap();
@@ -9468,31 +9539,91 @@ mod tests {
         );
     }
 
-    // ---------------------------------------------------------------------
-    // Fix 1b (root cause): an absolute symlink that aliases the dest ROOT
-    // itself (`foo -> /`) is the parent-escape primitive and must be rejected
-    // at creation — it must never appear on disk.
-    // ---------------------------------------------------------------------
+    /// A machine's disk holds links to `/` (Wine's `z:`) and links with more
+    /// `..` than directories above them. Each is restored as written, whatever
+    /// name it goes by, and nothing under one is written to the host.
     #[cfg(unix)]
     #[test]
-    fn test_safe_unpack_rejects_absolute_symlink_aliasing_root() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let dest = temp_dir.path().join("dest");
-        fs::create_dir(&dest).unwrap();
+    fn a_guest_link_to_the_root_or_above_it_is_kept_as_written() {
+        let link = |builder: &mut tar::Builder<Vec<u8>>, name: &str, target: &str, hard: bool| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(if hard {
+                tar::EntryType::Link
+            } else {
+                tar::EntryType::Symlink
+            });
+            header.set_size(0);
+            header.set_mode(0o777);
+            builder.append_link(&mut header, name, target).unwrap();
+        };
+        let unpack = |tar_bytes: Vec<u8>, dest: &Path, owner_xattr: bool| {
+            safe_unpack_guest_tree(
+                &mut tar::Archive::new(tar_bytes.as_slice()),
+                dest,
+                &SafeUnpackLimits::from_env(),
+                false,
+                owner_xattr,
+            )
+        };
+        for owner_xattr in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            if owner_xattr && !user_xattrs_supported(root.path()) {
+                continue;
+            }
+            let dest = root.path().join("layer");
+            fs::create_dir(&dest).unwrap();
+            let links = [
+                ("wine/dosdevices/z:", "/"),
+                ("up", "../../../usr/lib"),
+                ("over", "/../../x"),
+                ("dot", "/."),
+            ];
+            let mut builder = tar::Builder::new(Vec::new());
+            for (name, target) in links {
+                link(&mut builder, name, target, false);
+            }
+            link(&mut builder, "copy/dosdevices/z:", links[0].0, true);
+            link(&mut builder, "up", "up", true);
+            unpack(builder.into_inner().unwrap(), &dest, owner_xattr).unwrap();
+            for (name, target) in links.into_iter().chain([("copy/dosdevices/z:", "/")]) {
+                assert_eq!(
+                    fs::read_link(dest.join(name)).unwrap(),
+                    Path::new(target),
+                    "{name}"
+                );
+            }
 
-        let tar_bytes = make_symlink_tar("foo", "/");
-        let mut archive = tar::Archive::new(tar_bytes.as_slice());
-        let result = safe_unpack(&mut archive, &dest);
-
-        assert!(
-            result.is_err(),
-            "absolute symlink aliasing dest root must be rejected"
-        );
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
-        assert!(
-            !dest.join("foo").exists() && fs::symlink_metadata(dest.join("foo")).is_err(),
-            "root-aliasing symlink must never be created on disk"
-        );
+            // A hostile layer: what it puts beneath the link stays off the host.
+            let host = root.path().canonicalize().unwrap().join("host");
+            fs::create_dir(&host).unwrap();
+            fs::write(host.join("secret"), b"host data").unwrap();
+            let beneath = format!("z{}", host.display());
+            for size in [16usize, 4 << 20] {
+                let mut builder = tar::Builder::new(Vec::new());
+                link(&mut builder, "z", "/", false);
+                let mut file = tar::Header::new_gnu();
+                file.set_size(size as u64);
+                file.set_mode(0o644);
+                builder
+                    .append_data(
+                        &mut file,
+                        format!("{beneath}/planted"),
+                        vec![7u8; size].as_slice(),
+                    )
+                    .unwrap();
+                let dest = root.path().join(format!("hostile-{size}"));
+                fs::create_dir(&dest).unwrap();
+                let _ = unpack(builder.into_inner().unwrap(), &dest, owner_xattr);
+                assert!(!host.join("planted").exists(), "size={size}");
+            }
+            let mut builder = tar::Builder::new(Vec::new());
+            link(&mut builder, "z", "/", false);
+            link(&mut builder, "taken", &format!("{beneath}/secret"), true);
+            let dest = root.path().join("hostile-hard-link");
+            fs::create_dir(&dest).unwrap();
+            let _ = unpack(builder.into_inner().unwrap(), &dest, owner_xattr);
+            assert!(fs::symlink_metadata(dest.join("taken")).is_err());
+        }
     }
 
     // ---------------------------------------------------------------------

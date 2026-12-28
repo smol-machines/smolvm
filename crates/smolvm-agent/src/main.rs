@@ -121,6 +121,8 @@ mod interactive_control;
 #[cfg(all(test, target_os = "linux"))]
 mod interactive_control_tests;
 mod io_target;
+#[cfg(unix)]
+mod kept_terminal;
 mod listener_watch;
 #[cfg(target_os = "linux")]
 mod memory_trim;
@@ -2205,13 +2207,32 @@ fn managed_fstype(device: &str) -> &'static str {
 
 #[cfg(target_os = "linux")]
 /// How a managed disk's filesystem reaches the size of its device. An xfs
-/// filesystem is made at the size of its volume and is never grown here.
+/// filesystem only grows once it is mounted.
 fn growth_of_device(device: &str, fstype: &str) -> Ext4Growth {
-    if fstype == "xfs" {
-        Ext4Growth::Full
-    } else {
-        ext4_growth_of_device(device)
+    if fstype != "xfs" {
+        return ext4_growth_of_device(device);
     }
+    match xfs_fills_device(device) {
+        Ok(false) => Ext4Growth::Online,
+        _ => Ext4Growth::Full,
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Whether an xfs filesystem already spans its device as far as it can
+/// ([`live_resources::XFS_SLACK_BYTES`]): sb_blocksize and sb_dblocks,
+/// big-endian at bytes 4 and 8.
+fn xfs_fills_device(device: &str) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(device)?;
+    let mut superblock = [0u8; 16];
+    file.read_exact(&mut superblock)?;
+    let device_bytes = file.seek(SeekFrom::End(0))?;
+    let [_, _, _, _, a, b, c, d, blocks @ ..] = superblock;
+    let block_size = u64::from(u32::from_be_bytes([a, b, c, d]));
+    let bytes = u64::from_be_bytes(blocks).saturating_mul(block_size);
+    Ok(bytes.saturating_add(live_resources::XFS_SLACK_BYTES) > device_bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -2261,6 +2282,21 @@ fn format_blank_ext4(mkfs: &str, device: &str, options: &[&str], label: &str) ->
         }
     }
     boot_log("INFO", &format!("formatting blank {label} disk"));
+    // ext4 as made here ends just short of 16,384 GiB. The host gives a disk
+    // larger than this xfs too.
+    const EXT4_MAX_BYTES: u64 = 16_000 << 30;
+    if std::fs::File::open(device)
+        .and_then(|mut disk| std::io::Seek::seek(&mut disk, std::io::SeekFrom::End(0)))
+        .is_ok_and(|bytes| bytes > EXT4_MAX_BYTES)
+    {
+        return match storage::format_volume_disk(device, "xfs") {
+            Ok(()) => true,
+            Err(error) => {
+                boot_log("ERROR", &format!("{label} disk: mkfs.xfs failed: {error}"));
+                false
+            }
+        };
+    }
     match std::process::Command::new(mkfs)
         .args(["-F", "-q"])
         .args(options)
@@ -2991,6 +3027,7 @@ fn handle_request(
                 smolvm_protocol::GRACEFUL_WORKLOAD_STOP_CAPABILITY.to_string(),
                 smolvm_protocol::LIVE_CREDENTIAL_TRUST_CAPABILITY.to_string(),
                 smolvm_protocol::PUSHED_CREDENTIAL_TRUST_CAPABILITY.to_string(),
+                smolvm_protocol::KEEP_TERMINALS_CAPABILITY.to_string(),
             ];
             #[cfg(target_os = "linux")]
             if workload::logs_enabled() {
@@ -3019,6 +3056,9 @@ fn handle_request(
         }
 
         AgentRequest::InteractiveControl { request } => interactive_control::handle(&request),
+        AgentRequest::KeepTerminals { keep } => AgentResponse::Ok {
+            data: Some(serde_json::json!({ "terminals": kept_terminal::keep_open(keep) })),
+        },
         AgentRequest::VmExecControlled { .. } => AgentResponse::error(
             "controlled VM exec requires an interactive connection",
             error_codes::INVALID_REQUEST,
@@ -4750,6 +4790,15 @@ fn handle_interactive_run(
             }
         };
 
+    let place = kept_terminal::Place {
+        image: true,
+        user: launch.user.clone(),
+    };
+    if tty && kept_terminal::pick_up(stream, &launch.command, &place)? {
+        maybe_cleanup(&prepared.workload_id);
+        return Ok(());
+    }
+
     // A command that is not there fails the request, with the text a
     // container engine reports, rather than starting and exiting at once.
     if let Some(program) = launch.command.first() {
@@ -4800,7 +4849,7 @@ fn handle_interactive_run(
         }
     };
 
-    let exit_code = match run_streamed_exec(stream, spawned, timeout_ms) {
+    let exit_code = match run_streamed_exec(stream, spawned, timeout_ms, Some(place)) {
         Ok(code) => code,
         Err(error) => {
             maybe_cleanup(&prepared.workload_id);
@@ -5588,11 +5637,22 @@ fn run_streamed_exec(
     stream: &mut WireStream<impl ReadWrite>,
     spawned: InteractiveExec,
     timeout_ms: Option<u64>,
+    place: Option<kept_terminal::Place>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let (mut child, pty, _process_file) = spawned;
     let result = send_response(stream, &AgentResponse::Started).and_then(|()| match pty {
         #[cfg(target_os = "linux")]
-        Some(master) => run_interactive_loop_pty(stream, &mut child, master, timeout_ms),
+        Some(master) => {
+            let terminal = place.map(kept_terminal::Terminal::open).transpose()?;
+            run_interactive_loop_pty_controlled(
+                stream,
+                &mut child,
+                master,
+                timeout_ms,
+                None,
+                terminal.as_ref(),
+            )
+        }
         _ => run_interactive_loop(stream, &mut child, timeout_ms),
     });
     if result.is_err() && matches!(child.try_wait(), Ok(None)) {
@@ -6973,6 +7033,19 @@ const INTERACTIVE_READ_HANGUP: libc::c_short = libc::POLLRDHUP;
 #[cfg(not(target_os = "linux"))]
 const INTERACTIVE_READ_HANGUP: libc::c_short = 0;
 
+/// Whether what `poll` reported for an interactive command's client means it is
+/// gone. `backlogged` is whether input already read waits for the command.
+///
+/// A plain hang-up can still have input queued before it, so it only counts
+/// once that input is not being read. An error always counts: after a machine
+/// resumes or is restored, the kernel marks connections to the old host with an
+/// error and no hang-up, and a loop that ignored it would spin on `poll` for
+/// ever.
+fn client_gone(revents: libc::c_short, backlogged: bool) -> bool {
+    revents & (INTERACTIVE_READ_HANGUP | libc::POLLERR | libc::POLLNVAL) != 0
+        || (backlogged && revents & libc::POLLHUP != 0)
+}
+
 fn run_interactive_loop(
     stream: &mut WireStream<impl ReadWrite>,
     child: &mut Child,
@@ -7142,10 +7215,7 @@ fn run_interactive_loop_io(
         // stdin frame waits for the child pipe. Without this check a client
         // disconnect can leave a child that never reads stdin running until
         // its timeout (or forever if there is no timeout).
-        if poll_fds[2].revents & INTERACTIVE_READ_HANGUP != 0
-            || (!pending_stdin.is_empty()
-                && poll_fds[2].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
-        {
+        if client_gone(poll_fds[2].revents, !pending_stdin.is_empty()) {
             debug!("host disconnected during interactive execution");
             return Ok(kill_child_on_disconnect(child, control));
         }
@@ -7309,9 +7379,11 @@ fn run_interactive_loop_pty(
     pty_master: pty::PtyMaster,
     timeout_ms: Option<u64>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    run_interactive_loop_pty_controlled(stream, child, pty_master, timeout_ms, None)
+    run_interactive_loop_pty_controlled(stream, child, pty_master, timeout_ms, None, None)
 }
 
+/// A client that goes away takes its program with it, unless `terminal` was
+/// kept before a move: then this owns the program until it exits.
 #[cfg(unix)]
 fn run_interactive_loop_pty_controlled(
     stream: &mut WireStream<impl ReadWrite>,
@@ -7319,20 +7391,57 @@ fn run_interactive_loop_pty_controlled(
     pty_master: pty::PtyMaster,
     timeout_ms: Option<u64>,
     control: Option<&interactive_control::Registration>,
+    terminal: Option<&std::sync::Arc<kept_terminal::Terminal>>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    use std::time::{Duration, Instant};
-
-    let start = Instant::now();
-    let deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
-
-    let mut pending_stdin = Vec::new();
-    let mut stdin_offset = 0;
-    let mut input_frame = InteractiveFrame::default();
-
     // Set the master fd to non-blocking so we can poll it.
     if !set_nonblocking(pty_master.as_raw_fd()) {
         warn!("failed to set PTY master to non-blocking mode");
     }
+    let timeout = timeout_ms.map(|ms| {
+        let at = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        (at, ms)
+    });
+    Ok(
+        match serve_pty(stream, child, &pty_master, timeout, control, terminal)? {
+            PtyEnd::Exited(code) => code,
+            PtyEnd::Disconnected => match terminal {
+                Some(terminal) if terminal.is_kept() => {
+                    info!("connection to a kept terminal closed; its program stays");
+                    terminal.hold(child, &pty_master, timeout)
+                }
+                _ => kill_child_on_disconnect(child, control),
+            },
+        },
+    )
+}
+
+/// Why [`serve_pty`] stopped serving a terminal.
+#[cfg(unix)]
+enum PtyEnd {
+    /// The program exited, with this code.
+    Exited(i32),
+    /// The client went away and the program is still running.
+    Disconnected,
+}
+
+/// Relay one client and a terminal's program until either goes away.
+/// `timeout` is when the program is killed and the milliseconds it was given.
+#[cfg(unix)]
+fn serve_pty(
+    stream: &mut WireStream<impl ReadWrite>,
+    child: &mut Child,
+    pty_master: &pty::PtyMaster,
+    timeout: Option<(std::time::Instant, u64)>,
+    control: Option<&interactive_control::Registration>,
+    terminal: Option<&std::sync::Arc<kept_terminal::Terminal>>,
+) -> Result<PtyEnd, Box<dyn std::error::Error>> {
+    use std::time::Instant;
+
+    let deadline = timeout.map(|(at, _)| at);
+
+    let mut pending_stdin = Vec::new();
+    let mut stdin_offset = 0;
+    let mut input_frame = InteractiveFrame::default();
 
     let mut buf = [0u8; IO_BUFFER_SIZE];
     // Wakes the poll below the moment the child exits, instead of on the
@@ -7347,6 +7456,9 @@ fn run_interactive_loop_pty_controlled(
                 match pty_master.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        if let Some(terminal) = terminal {
+                            terminal.record(&buf[..n]);
+                        }
                         send_response(
                             stream,
                             &AgentResponse::Stdout {
@@ -7364,11 +7476,11 @@ fn run_interactive_loop_pty_controlled(
                     Err(_) => break,
                 }
             }
-            return Ok(process::exit_code_from_status(&status));
+            return Ok(PtyEnd::Exited(process::exit_code_from_status(&status)));
         }
 
         // Check timeout.
-        if let (Some(deadline), Some(timeout_ms)) = (deadline, timeout_ms) {
+        if let Some((deadline, timeout_ms)) = timeout {
             if Instant::now() >= deadline {
                 warn!("interactive PTY command timed out, killing process");
                 terminate_interactive_child(child, control);
@@ -7378,7 +7490,7 @@ fn run_interactive_loop_pty_controlled(
                         data: format!("\ncommand timed out after {}ms", timeout_ms).into_bytes(),
                     },
                 )?;
-                return Ok(124);
+                return Ok(PtyEnd::Exited(124));
             }
         }
 
@@ -7431,12 +7543,9 @@ fn run_interactive_loop_pty_controlled(
         // POLLHUP/POLLERR are reported even when POLLIN is disabled while a
         // stdin frame waits for the PTY buffer. Without this check a client
         // disconnect can leave a child running until its timeout.
-        if poll_fds[1].revents & INTERACTIVE_READ_HANGUP != 0
-            || (!pending_stdin.is_empty()
-                && poll_fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
-        {
+        if client_gone(poll_fds[1].revents, !pending_stdin.is_empty()) {
             debug!("host disconnected during interactive execution");
-            return Ok(kill_child_on_disconnect(child, control));
+            return Ok(PtyEnd::Disconnected);
         }
 
         // Read available data from PTY master. If send_response fails
@@ -7447,6 +7556,9 @@ fn run_interactive_loop_pty_controlled(
                 match pty_master.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        if let Some(terminal) = terminal {
+                            terminal.record(&buf[..n]);
+                        }
                         if send_response(
                             stream,
                             &AgentResponse::Stdout {
@@ -7456,7 +7568,7 @@ fn run_interactive_loop_pty_controlled(
                         .is_err()
                         {
                             debug!("host disconnected while sending PTY stdout");
-                            return Ok(kill_child_on_disconnect(child, control));
+                            return Ok(PtyEnd::Disconnected);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -7478,7 +7590,7 @@ fn run_interactive_loop_pty_controlled(
         // If the slave closed, the process is exiting — reap it now.
         if slave_closed {
             let status = child.wait()?;
-            return Ok(process::exit_code_from_status(&status));
+            return Ok(PtyEnd::Exited(process::exit_code_from_status(&status)));
         }
 
         // Read only bytes currently available; a partial frame must leave the
@@ -7494,7 +7606,7 @@ fn run_interactive_loop_pty_controlled(
                 }
                 Err(error) => {
                     debug!(%error, "host disconnected during PTY interactive exec");
-                    return Ok(kill_child_on_disconnect(child, control));
+                    return Ok(PtyEnd::Disconnected);
                 }
             };
 
@@ -9518,6 +9630,16 @@ fn handle_interactive_vm_exec(
         return Ok(());
     }
 
+    // A controlled command belongs to the caller that names it, so it is never
+    // kept past its connection.
+    let place = kept_terminal::Place {
+        image: false,
+        user: None,
+    };
+    if tty && control.is_none() && kept_terminal::pick_up(stream, &command, &place)? {
+        return Ok(());
+    }
+
     let spawned = if control.is_some() {
         spawn_direct_interactive_command_controlled(
             &command,
@@ -9562,7 +9684,20 @@ fn handle_interactive_vm_exec(
         send_response(stream, &AgentResponse::Started)?;
         match pty_master {
             #[cfg(unix)]
-            Some(pty) => run_interactive_loop_pty(stream, &mut child, pty, timeout_ms),
+            Some(pty) => {
+                let terminal = match control {
+                    Some(_) => None,
+                    None => Some(kept_terminal::Terminal::open(place)?),
+                };
+                run_interactive_loop_pty_controlled(
+                    stream,
+                    &mut child,
+                    pty,
+                    timeout_ms,
+                    None,
+                    terminal.as_ref(),
+                )
+            }
             _ => run_interactive_loop(stream, &mut child, timeout_ms),
         }
     })();
@@ -9816,6 +9951,7 @@ mod exec_process_file_tests {
                 &mut WireStream::new(&mut agent),
                 (child, None, Some(file)),
                 Some(2000),
+                None,
             )
             .unwrap();
             assert_eq!(result, 0);
@@ -9838,6 +9974,7 @@ mod exec_process_file_tests {
         let result = run_streamed_exec(
             &mut WireStream::new(&mut agent),
             (child, None, Some(file)),
+            None,
             None,
         );
         assert!(result.is_err());
@@ -10301,12 +10438,24 @@ mod format_guard_tests {
             "ext4",
             "a blank disk is ext4's to make"
         );
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&disk)
-            .unwrap()
-            .write_all_at(b"XFSB", 0)
-            .unwrap();
+        let blocks = std::fs::metadata(&disk).unwrap().len() / 4096;
+        let holds = |blocks: u64| {
+            let mut superblock = b"XFSB".to_vec();
+            superblock.extend(4096_u32.to_be_bytes());
+            superblock.extend(blocks.to_be_bytes());
+            let file = std::fs::OpenOptions::new().write(true).open(&disk);
+            file.unwrap().write_all_at(&superblock, 0).unwrap();
+        };
+        // mkfs.xfs left one of 20 TiB 20 blocks short of its device.
+        holds(blocks - 20);
+        assert_eq!(growth_of_device(&disk, "xfs"), Ext4Growth::Full);
+        holds(blocks / 2);
+        assert_eq!(
+            growth_of_device(&disk, "xfs"),
+            Ext4Growth::Online,
+            "one smaller than its device grows once mounted"
+        );
+        holds(blocks);
         assert!(holds_xfs(&disk).unwrap());
         assert_eq!(managed_fstype(&disk), "xfs");
         assert_eq!(growth_of_device(&disk, "xfs"), Ext4Growth::Full);
@@ -11059,6 +11208,19 @@ mod tests {
         assert_eq!(stdout, input);
         sender.join().unwrap();
         guest.join().unwrap();
+    }
+
+    #[test]
+    fn a_reset_connection_ends_an_interactive_command() {
+        for backlogged in [false, true] {
+            assert!(client_gone(libc::POLLERR, backlogged));
+            assert!(client_gone(libc::POLLNVAL, backlogged));
+            assert!(!client_gone(libc::POLLIN, backlogged));
+            assert!(!client_gone(0, backlogged));
+        }
+        // Input may be queued ahead of the hang-up.
+        assert!(!client_gone(libc::POLLIN | libc::POLLHUP, false));
+        assert!(client_gone(libc::POLLHUP, true));
     }
 
     #[test]

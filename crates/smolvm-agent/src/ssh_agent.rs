@@ -172,7 +172,7 @@ fn relay_to_host(local: std::os::unix::net::UnixStream) -> io::Result<()> {
         }
 
         // local → vsock
-        if poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+        if poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let n = io::Read::read(&mut local, &mut buf)?;
             if n == 0 {
                 break;
@@ -181,7 +181,7 @@ fn relay_to_host(local: std::os::unix::net::UnixStream) -> io::Result<()> {
         }
 
         // vsock → local
-        if poll_fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+        if poll_fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let n = io::Read::read(&mut vsock_conn, &mut buf)?;
             if n == 0 {
                 break;

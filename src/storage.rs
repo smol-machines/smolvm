@@ -18,7 +18,7 @@
 use crate::data::consts::BYTES_PER_GIB;
 pub use crate::data::disk::{DiskFormat, DiskType, Overlay, Storage};
 pub use crate::data::storage::{
-    DEFAULT_OVERLAY_SIZE_GIB, DEFAULT_STORAGE_SIZE_GIB, OVERLAY_DISK_FILENAME,
+    DEFAULT_OVERLAY_SIZE_GIB, DEFAULT_STORAGE_SIZE_GIB, MAX_DISK_FILE_GIB, OVERLAY_DISK_FILENAME,
     STORAGE_DISK_FILENAME,
 };
 use crate::disk_utils;
@@ -922,6 +922,19 @@ pub type OverlayDisk = VmDisk<Overlay>;
 /// Expand a disk image at an arbitrary path for a specific disk type.
 pub fn expand_disk<D: DiskType>(path: &Path, new_size_gb: u64) -> Result<()> {
     disk_utils::expand_sparse_disk::<D>(path, new_size_gb)
+}
+
+/// Refuse a storage disk of `gib` for a machine whose disk is a file.
+pub(crate) fn check_disk_file_size(gib: u64) -> Result<()> {
+    if gib <= MAX_DISK_FILE_GIB {
+        return Ok(());
+    }
+    Err(Error::config(
+        "storage disk",
+        format!(
+            "a disk of {gib} GiB has to be a volume (--storage-volume); one on this host holds at most {MAX_DISK_FILE_GIB} GiB"
+        ),
+    ))
 }
 
 #[cfg(test)]

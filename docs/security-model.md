@@ -59,6 +59,16 @@ smolvm machine create --name app --image alpine \
 Any host process that can open an exposed socket reaches the guest service, and
 the guest gets whatever authority the mounted host socket carries.
 
+## Machine memory between hosts
+
+`serve start --peer-listen ADDR:PORT` opens a second listener, only for sibling
+hosts. It serves one thing: the RAM of a machine that is being copied to another
+host, to the one host that was given that copy's key. A client needs a
+certificate signed by the serve client CA to connect at all, the key is random,
+works once and is never logged, and RAM nobody fetches within a minute is let
+go. The listener needs serve TLS and is off without the flag; every checkpoint
+then carries its RAM.
+
 ## Guest root
 
 Treat root in the guest as untrusted. The VM boundary limits its direct access to the host, while every explicitly forwarded capability, including mounts, network access, ports, and SSH agent access, becomes part of the workload's authority.

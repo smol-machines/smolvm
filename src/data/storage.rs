@@ -13,6 +13,12 @@ pub const DEFAULT_OVERLAY_SIZE_GIB: u64 = 10;
 /// Default size for the shared storage disk (20 GiB sparse).
 pub const DEFAULT_STORAGE_SIZE_GIB: u64 = 20;
 
+/// Largest storage disk kept in a file, and the largest given ext4. The
+/// filesystem every such disk starts from counts its 4 KiB blocks in 32 bits
+/// and so ends just short of 16,384 GiB: grown further, it stayed at the
+/// template's size. A larger disk is a volume, with xfs.
+pub const MAX_DISK_FILE_GIB: u64 = 16_000;
+
 /// Overlay disk filename.
 pub const OVERLAY_DISK_FILENAME: &str = "overlay.raw";
 

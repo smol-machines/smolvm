@@ -5,6 +5,13 @@
 use crate::error::{Error, Result};
 use std::path::Path;
 
+/// The place, among a machine's mounts, of the volume that is the machine's
+/// own storage disk. No path a caller can name: a mount's path begins with a
+/// slash. Such a machine keeps everything its storage disk holds (its image,
+/// what its workload has changed, `/workspace`) in the store, and can be
+/// started next on a host that has never had it.
+pub const STORAGE_DISK: &str = "disk:storage";
+
 /// The filesystem a volume is given when the machine's first start finds it
 /// blank. A volume that already holds a filesystem keeps the one it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

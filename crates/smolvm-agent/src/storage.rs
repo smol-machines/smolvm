@@ -802,7 +802,7 @@ fn starts_blank(device: &Path) -> std::io::Result<bool> {
 /// Give a blank volume its filesystem. Called only for a disk
 /// [`starts_blank`] has passed.
 #[cfg(target_os = "linux")]
-fn format_volume_disk(device: &str, fstype: &str) -> std::io::Result<()> {
+pub(crate) fn format_volume_disk(device: &str, fstype: &str) -> std::io::Result<()> {
     let (mkfs, args): (&str, &[&str]) = match fstype {
         "xfs" => ("mkfs.xfs", &["-q", "-f", "-K"]),
         _ => (
@@ -1529,6 +1529,7 @@ pub fn packed_layers_use_userxattr() -> bool {
                 std::fs::read_to_string(dir.join(OPAQUE_XATTR_MARKER))
                     .map(|value| value.trim() == "user")
                     .unwrap_or(false)
+                    && own_unpacked_layers(dir).is_none()
             })
             .unwrap_or(false)
     })
@@ -1550,6 +1551,42 @@ fn staged_layer_tars(packed_dir: &Path) -> Result<Vec<PathBuf>> {
     }
     tars.sort();
     Ok(tars)
+}
+
+/// Where on the storage disk at `storage_root` this VM unpacks the layers of
+/// `packed_dir` for itself.
+fn guest_layers_dir(storage_root: &Path, packed_dir: &Path) -> PathBuf {
+    let key = packed_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("packed");
+    storage_root.join(GUEST_LAYERS_DIR).join(key)
+}
+
+/// This disk's own copy of the layers in `packed_dir`, when an earlier boot
+/// unpacked them here because the host had not.
+///
+/// The host may unpack them later, once, for the machines made from then on. A
+/// machine that has its own copy stays on it: its overlay was mounted over that
+/// copy, and hides deleted directories with `trusted.overlay.opaque`. Over the
+/// host's copy it would be mounted with `userxattr`, which does not read those,
+/// and what the machine deleted would be there again.
+fn own_unpacked_layers(packed_dir: &Path) -> Option<PathBuf> {
+    own_unpacked_layers_at(Path::new(STORAGE_ROOT), packed_dir)
+}
+
+fn own_unpacked_layers_at(storage_root: &Path, packed_dir: &Path) -> Option<PathBuf> {
+    let out = guest_layers_dir(storage_root, packed_dir);
+    let marker = std::fs::read_to_string(out.join(GUEST_LAYERS_MARKER)).ok()?;
+    // Layers are named by digest, so the names alone say it is the same image.
+    // The rest of the signature is of tars the host may have written again.
+    let own: std::collections::BTreeSet<&str> = marker
+        .split(',')
+        .filter_map(|part| part.split(':').next()?.strip_suffix(".tar"))
+        .collect();
+    let there = ordered_packed_layer_names(packed_dir).ok()?;
+    let there: std::collections::BTreeSet<&str> = there.iter().map(String::as_str).collect();
+    (own == there).then_some(out)
 }
 
 /// Unpack host-staged layer tars onto the storage disk and return that
@@ -1579,14 +1616,10 @@ where
 {
     let tars = staged_layer_tars(packed_dir)?;
     if tars.is_empty() {
-        return Ok(None);
+        return Ok(own_unpacked_layers(packed_dir));
     }
 
-    let key = packed_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("packed");
-    let out = Path::new(STORAGE_ROOT).join(GUEST_LAYERS_DIR).join(key);
+    let out = guest_layers_dir(Path::new(STORAGE_ROOT), packed_dir);
     let marker = out.join(GUEST_LAYERS_MARKER);
     let signature = staged_tars_signature(&tars)?;
     if std::fs::read_to_string(&marker).ok().as_deref() == Some(signature.as_str()) {
@@ -8399,6 +8432,38 @@ mod tests {
         let err = ordered_packed_layer_names(dir.path())
             .expect_err("a store holding no layer must not resolve");
         assert!(err.to_string().contains("no image layers"), "got: {err}");
+    }
+
+    /// A disk that unpacked its image's layers itself keeps that copy once the
+    /// host has unpacked them too: its overlay is on it. No other disk has one.
+    #[test]
+    fn a_disk_keeps_its_own_unpacked_layers_after_the_host_unpacks_them() {
+        let root = tempfile::tempdir().unwrap();
+        let packed = root.path().join("smolvm_packed");
+        std::fs::create_dir_all(&packed).unwrap();
+        for layer in ["aaaa", "bbbb"] {
+            std::fs::write(packed.join(format!("{layer}.tar")), layer).unwrap();
+        }
+        let disk = root.path().join("disk");
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), None);
+        let own = guest_layers_dir(&disk, &packed);
+        std::fs::create_dir_all(&own).unwrap();
+        // An unpack that was cut short has no marker and is not a copy.
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), None);
+        let signature = staged_tars_signature(&staged_layer_tars(&packed).unwrap()).unwrap();
+        std::fs::write(own.join(GUEST_LAYERS_MARKER), signature).unwrap();
+        for layer in ["aaaa", "bbbb"] {
+            std::fs::create_dir(packed.join(layer)).unwrap();
+        }
+        assert!(staged_layer_tars(&packed).unwrap().is_empty());
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), Some(own));
+        assert_eq!(
+            own_unpacked_layers_at(&root.path().join("new"), &packed),
+            None
+        );
+        // Another image at the same place is not what was unpacked.
+        std::fs::create_dir(packed.join("cccc")).unwrap();
+        assert_eq!(own_unpacked_layers_at(&disk, &packed), None);
     }
 
     /// The fallback still works for a legacy store that has no index at all.
