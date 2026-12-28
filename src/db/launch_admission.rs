@@ -423,6 +423,21 @@ impl SmolvmDb {
         })
     }
 
+    /// Whether a live controller (CLI, `smolvm serve`, or embedded runtime)
+    /// still owns this machine's launch. The child VMM may outlive a killed
+    /// CLI start; that orphan is safe to clean up. A live owner is not.
+    pub(crate) fn has_live_launch_controller(&self, name: &str) -> Result<bool> {
+        self.with_read_conn(|conn| {
+            let tx = conn.transaction().db_err("read launch admission")?;
+            for (_, launch) in rows(&tx)? {
+                if launch.name() == Some(name) && launch.owner.may_be_alive() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn reserve_vm_launch(
         &self,

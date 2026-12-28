@@ -1922,11 +1922,26 @@ fn start_vm_named_locked(
                 ));
             }
             if running_with_unfinished_init(&record) {
-                // The machine booted but its init commands never finished: a
-                // previous start was killed while it was running them. A start
-                // holds the startup lock until init ends, so holding it here
-                // means no start is still working. Stop the leftover VM and
-                // let this start run init again instead of reporting success.
+                // The machine booted but its init commands never finished. A
+                // killed CLI start can leave this state with an orphaned VMM,
+                // but an API/serve start never runs init at all and can still
+                // be healthy. Do not stop a machine owned by a live controller.
+                if db.has_live_launch_controller(name)? {
+                    return Err(Error::agent_conflict(
+                        "start machine",
+                        format!(
+                            "machine '{name}' is running but its init commands did not finish, \
+                             and another controller still owns it. Stop it first (for example \
+                             with the API stop endpoint or `smolvm machine stop --name {name}`) \
+                             and then start it again"
+                        ),
+                    ));
+                }
+
+                // The previous CLI start was killed while running init. The
+                // startup lock is released when that process exits, so no
+                // start is still working. Stop the leftover VM and let this
+                // start run init again instead of reporting success.
                 println!(
                     "Machine '{}' is running but its init commands did not finish; restarting it",
                     name

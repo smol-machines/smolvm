@@ -17,6 +17,20 @@ fn member(db: &SmolvmDb) -> Member {
 }
 
 #[test]
+fn live_launch_controller_is_detected_for_named_machine() {
+    let (_root, db, storage, record) = fixture();
+    let launch = db
+        .reserve_vm_launch(Some(record), &storage, &[], &[])
+        .unwrap();
+
+    assert!(db.has_live_launch_controller("web").unwrap());
+    assert!(!db.has_live_launch_controller("other").unwrap());
+
+    drop(launch);
+    assert!(!db.has_live_launch_controller("web").unwrap());
+}
+
+#[test]
 fn preparation_is_exclusive_without_creating_a_machine_or_authorizing_boot() {
     if !crate::test_support::in_own_process!() {
         return;
