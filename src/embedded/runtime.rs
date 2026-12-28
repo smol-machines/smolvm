@@ -285,6 +285,14 @@ impl EmbeddedRuntime {
         })
     }
 
+    /// Choose whether the terminals open in a running machine now outlive their
+    /// connections, before it moves to another host: the next plain shell
+    /// opened there picks one up where it was. Returns how many there are.
+    pub fn keep_terminals(&self, name: &str, keep: bool) -> Result<u64> {
+        self.connect_machine(name)?;
+        self.command_client(name)?.keep_terminals(keep)
+    }
+
     /// Save execution durably and stop at that exact boundary.
     pub fn pause_machine(&self, name: &str) -> Result<()> {
         self.pause_machine_inner(name, None)

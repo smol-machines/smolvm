@@ -71,6 +71,17 @@ impl PtyMaster {
         }
     }
 
+    /// The terminal window's size, as columns and rows.
+    pub fn window_size(&self) -> io::Result<(u16, u16)> {
+        let mut size = std::mem::MaybeUninit::<libc::winsize>::zeroed();
+        // SAFETY: TIOCGWINSZ fills the winsize it is given, on our owned fd.
+        if unsafe { libc::ioctl(self.fd.as_raw_fd(), libc::TIOCGWINSZ, size.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let size = unsafe { size.assume_init() };
+        Ok((size.ws_col, size.ws_row))
+    }
+
     /// A PTY has no write-side shutdown. Only canonical mode has a distinct
     /// EOF character; injecting Ctrl-D into a raw terminal would corrupt data.
     pub fn eof_input(&self) -> io::Result<Vec<u8>> {
