@@ -250,21 +250,22 @@ fn record_left(vm_dir: &Path, volume: &str, left: Left) -> Result<()> {
     Ok(())
 }
 
-/// Let go of `volume` as a resume that did not finish left it, and say where
-/// it stands now, or `None` if it was written to since the pause.
+/// Take `volume` and let it go, and say where it stands now, or `None` if it
+/// was written to since the pause.
 ///
-/// That resume may have attached it any number of times (a daemon that went
-/// away mid-request, a VMM that did not start), so which attachment this is
-/// says nothing. The commit does: a detach commits every write there is
-/// before it answers, and a commit is made only of writes, so a volume let go
-/// at the commit the pause left it at holds what it held then.
-fn left_by_unfinished_resume(volume: &StorageVolume, left: Left) -> Result<Option<Left>> {
+/// It may have been attached any number of times (a daemon that went away
+/// mid-request, a VMM that did not start, a store's own upkeep on another
+/// host), so which attachment this is says nothing. The commit does: a detach
+/// commits every write there is before it answers, and a commit is made only
+/// of writes, so a volume let go at the commit the pause left it at holds what
+/// it held then.
+fn left_unwritten(volume: &StorageVolume, left: Left) -> Result<Option<Left>> {
     volume.attach_served(true)?;
     let now = volume.detach().ok_or_else(|| {
         Error::agent(
             "resume machine",
             format!(
-                "volume '{}' could not be released after an earlier resume did not finish; try again",
+                "volume '{}' could not be released to check that nothing has written to it; try again",
                 volume.name
             ),
         )
@@ -306,11 +307,9 @@ pub(crate) fn verify_pause(vm_dir: &Path) -> Result<()> {
 /// unless each is exactly as the machine left it at its pause: the machine's
 /// saved memory holds its filesystems' own account of those disks, and over
 /// a disk that anything has written since, it would write that stale account
-/// back. A volume another host has attached in the meantime, even to read, is
-/// taken to have changed.
-///
-/// A resume that did not finish can be tried again: each volume is first let
-/// go as that one left it, and must hold what it held at the pause.
+/// back. A volume that something else attached in the meantime, or an earlier
+/// resume that did not finish, is let go once more to see that nothing was
+/// written to it ([`left_unwritten`]).
 pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
     let mounts = paused_mounts(vm_dir, "resume machine")?;
     if mounts.is_empty() {
@@ -323,21 +322,22 @@ pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
         ensure_daemon(&mount.volume.daemon_dir)?;
         hold(vm_dir, name)?;
         let attached = || -> Result<bool> {
-            let left = if again {
-                let Some(now) = left_by_unfinished_resume(&mount.volume, left)? else {
-                    return Ok(false);
-                };
-                record_left(vm_dir, name, now)?;
-                now
-            } else {
-                left
+            let as_left = |left: Left| -> Result<bool> {
+                mount.volume.attach_served(true)?;
+                if left.is_next(mount.volume.standing()?) {
+                    return Ok(true);
+                }
+                mount.volume.detach();
+                Ok(false)
             };
-            mount.volume.attach_served(true)?;
-            if left.is_next(mount.volume.standing()?) {
+            if !again && as_left(left)? {
                 return Ok(true);
             }
-            mount.volume.detach();
-            Ok(false)
+            let Some(now) = left_unwritten(&mount.volume, left)? else {
+                return Ok(false);
+            };
+            record_left(vm_dir, name, now)?;
+            as_left(now)
         };
         let as_left = attached().inspect_err(|_| release_hold(vm_dir, name))?;
         if !as_left {
@@ -346,7 +346,7 @@ pub fn attach_as_left(vm_dir: &Path) -> Result<()> {
             return Err(Error::agent_conflict(
                 "resume machine".to_string(),
                 format!(
-                    "volume '{name}' has been attached since this machine was paused, so its saved memory no longer matches the disk and it cannot be resumed; `machine stop` gives the pause up and leaves the machine stopped, to start from the volume as it is now"
+                    "volume '{name}' has been written to since this machine was paused, so its saved memory no longer matches the disk and it cannot be resumed; `machine stop` gives the pause up and leaves the machine stopped, to start from the volume as it is now"
                 ),
             ));
         }
@@ -3178,13 +3178,31 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_another_host_had_since_the_pause_is_refused() {
-        // Before any resume was begun, even a volume nobody wrote to.
+    fn a_volume_opened_but_not_written_since_the_pause_is_still_the_machines() {
         let root = tempfile::tempdir().unwrap();
         let (daemon, dir) = paused_on(root.path());
-        daemon.with(|v| v.generation += 1);
-        assert!(attach_as_left(&dir).is_err());
-        assert!(pause_lost(&dir));
+        daemon.with(|v| v.generation += 14);
+        attach_as_left(&dir).unwrap();
+        assert!(!pause_lost(&dir));
+        assert!(holds(&dir, "db") && daemon.with(|v| v.attached && v.epoch == 10));
+    }
+
+    #[test]
+    fn a_volume_written_since_the_pause_is_refused() {
+        // By another host that let it go, and by one whose last writes are
+        // committed only when it is next let go.
+        for committed in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (daemon, dir) = paused_on(root.path());
+            daemon.with(|v| {
+                v.generation += 1;
+                v.epoch += u64::from(committed);
+                v.written = !committed;
+            });
+            assert!(attach_as_left(&dir).is_err());
+            assert!(pause_lost(&dir) && !holds(&dir, "db"));
+            assert!(daemon.with(|v| !v.attached));
+        }
         // Between a resume that was cut short and the next, once written to.
         let root = tempfile::tempdir().unwrap();
         let (daemon, dir) = paused_on(root.path());
