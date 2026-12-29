@@ -1,6 +1,10 @@
 //! The `filters` query parameter every list endpoint takes.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::LazyLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::util::{parse_time_filter, UNIX_EPOCH_SECONDS};
 
 /// Parsed filters: each key with the values a client gave for it. A value
 /// matches when ANY of its key's values matches; every key must match.
@@ -110,289 +114,57 @@ fn carries(filter: &str, labels: &BTreeMap<String, String>) -> bool {
     }
 }
 
-/// Exact UTC instant (`0 <= nanos < 1_000_000_000`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Timestamp {
-    secs: i64,
-    nanos: u32,
-}
+// The calendar, optional time and optional zone. The shared parser validates
+// the calendar and offset once missing fields have been filled in.
+static PRUNE_DATE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"^([0-9]{4}-[0-9]{2}-[0-9]{2})",
+        r"([Tt][0-9]{2}(?::[0-9]{2}(?::[0-5][0-9](?:\.[0-9]{1,9})?)?)?)?",
+        r"([Zz]|[+-][0-9]{2}:[0-9]{2})?$",
+    ))
+    .unwrap()
+});
 
-/// Seconds between `0001-01-01T00:00:00Z` and the Unix epoch (`1970-01-01T00:00:00Z`).
-const UNIX_TO_INTERNAL_SECS: i64 = 62_135_596_800;
-
-/// Go's zero `time.Time` (`0001-01-01T00:00:00Z`), treated as an unset
-/// creation time.
-const ZERO_TIMESTAMP: Timestamp = Timestamp {
-    secs: -UNIX_TO_INTERNAL_SECS,
-    nanos: 0,
-};
-
-const NANOS_PER_SEC: i128 = 1_000_000_000;
-
-impl Timestamp {
-    fn now() -> Self {
-        match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) => Self {
-                secs: d.as_secs() as i64,
-                nanos: d.subsec_nanos(),
-            },
-            Err(e) => {
-                let d = e.duration();
-                let secs = d.as_secs() as i64;
-                let nanos = d.subsec_nanos();
-                if nanos == 0 {
-                    Self {
-                        secs: -secs,
-                        nanos: 0,
-                    }
-                } else {
-                    Self {
-                        secs: -secs - 1,
-                        nanos: 1_000_000_000 - nanos,
-                    }
-                }
-            }
-        }
+fn prune_until(value: &str) -> Option<SystemTime> {
+    // Prune must reject non-Go units like "1d" that logs and events accept.
+    static DURATION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[nuµμm]?s|m|h))+$").unwrap()
+    });
+    if value.bytes().all(|b| b.is_ascii_digit() || b == b'.') || DURATION.is_match(value) {
+        return parse_time_filter(value);
     }
-
-    fn checked_sub_nanos(self, delta: i128) -> Option<Self> {
-        let total = i128::from(self.secs) * NANOS_PER_SEC + i128::from(self.nanos);
-        let target = total.checked_sub(delta)?;
-        let secs = i64::try_from(target.div_euclid(NANOS_PER_SEC)).ok()?;
-        let nanos = target.rem_euclid(NANOS_PER_SEC) as u32;
-        Some(Self { secs, nanos })
-    }
-}
-
-fn parse_ascii_digits(s: &str) -> Option<u32> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if value.contains(['t', 'z']) {
         return None;
     }
-    s.parse().ok()
+    let parts = PRUNE_DATE.captures(value)?;
+    let time = parts.get(2).map_or("", |m| m.as_str());
+    let suffix = match time.len() {
+        0 => "T00:00:00",
+        3 => ":00:00",
+        6 => ":00",
+        _ => "",
+    };
+    // Docker uses the daemon's current offset when no zone was given.
+    match parts.get(3) {
+        Some(_) if suffix.is_empty() => parse_time_filter(value),
+        Some(zone) => parse_time_filter(&format!("{}{time}{suffix}{}", &parts[1], zone.as_str())),
+        None => parse_time_filter(&format!(
+            "{}{time}{suffix}{}",
+            &parts[1],
+            chrono::Local::now().offset()
+        )),
+    }
 }
 
-fn parse_nanos_fraction(frac: &str) -> Option<u32> {
-    if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+// Stored creation times must be complete, absolute RFC 3339 timestamps.
+fn created_at(value: &str) -> Option<SystemTime> {
+    let parts = PRUNE_DATE.captures(value)?;
+    if parts.get(2)?.len() < "T00:00:00".len() || parts.get(3).is_none() {
         return None;
     }
-    let mut nanos: u32 = 0;
-    for b in frac.bytes() {
-        nanos = nanos * 10 + u32::from(b - b'0');
-    }
-    for _ in frac.len()..9 {
-        nanos *= 10;
-    }
-    Some(nanos)
-}
-
-fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            let leap =
-                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-            if leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(month);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// Non-negative decimal Unix seconds with optional fractional nanoseconds.
-/// Rejects seconds that overflow Go's internal `time.Unix` representation
-/// (`secs + 62_135_596_800 > i64::MAX`), where Moby wraps into the past.
-fn parse_unix_timestamp(value: &str) -> Option<Timestamp> {
-    let (int_part, frac_part) = match value.split_once('.') {
-        Some((i, f)) => (i, Some(f)),
-        None => (value, None),
-    };
-    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let secs: i64 = int_part.parse().ok()?;
-    secs.checked_add(UNIX_TO_INTERNAL_SECS)?;
-    let nanos = match frac_part {
-        None => 0,
-        Some(frac) => parse_nanos_fraction(frac)?,
-    };
-    Some(Timestamp { secs, nanos })
-}
-
-/// RFC 3339 timestamp with a mandatory timezone (`Z` or `±HH:MM`).
-/// Naive timestamps without a timezone are rejected rather than assumed UTC.
-/// When `strict_case` is true (used for `until`), `T` and `Z` must be uppercase
-/// to match Go's `time.RFC3339Nano`.
-fn parse_rfc3339(value: &str, strict_case: bool) -> Option<Timestamp> {
-    let b = value.as_bytes();
-    let sep_ok = if strict_case {
-        b.get(10) == Some(&b'T')
-    } else {
-        matches!(b.get(10), Some(b'T' | b't'))
-    };
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !sep_ok || b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let year = parse_ascii_digits(value.get(0..4)?)?;
-    let month = parse_ascii_digits(value.get(5..7)?)?;
-    let day = parse_ascii_digits(value.get(8..10)?)?;
-    let hour = parse_ascii_digits(value.get(11..13)?)?;
-    let minute = parse_ascii_digits(value.get(14..16)?)?;
-    let second = parse_ascii_digits(value.get(17..19)?)?;
-    if !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    let mut rest = value.get(19..)?;
-    let nanos = if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-        let nanos = parse_nanos_fraction(&after_dot[..frac_len])?;
-        rest = &after_dot[frac_len..];
-        nanos
-    } else {
-        0
-    };
-    let offset_secs: i64 = match rest {
-        "Z" => 0,
-        "z" if !strict_case => 0,
-        _ => {
-            let rb = rest.as_bytes();
-            if rb.len() != 6 || !matches!(rb[0], b'+' | b'-') || rb[3] != b':' {
-                return None;
-            }
-            let sign: i64 = if rb[0] == b'+' { 1 } else { -1 };
-            let off_h = parse_ascii_digits(rest.get(1..3)?)?;
-            let off_m = parse_ascii_digits(rest.get(4..6)?)?;
-            if off_h > 23 || off_m > 59 {
-                return None;
-            }
-            sign * (i64::from(off_h) * 3600 + i64::from(off_m) * 60)
-        }
-    };
-    let days = days_from_civil(i64::from(year), month, day);
-    let secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
-        - offset_secs;
-    Some(Timestamp { secs, nanos })
-}
-
-/// Go `time.ParseDuration` syntax into signed nanoseconds (`ns`, `us`, `µs`,
-/// `μs`, `ms`, `s`, `m`, `h`; optional leading sign; no whitespace).
-/// Magnitudes above `i64::MAX` (including `i64::MIN`, where Moby's
-/// `reference.Add(-d)` overflows and wraps into the past) are rejected.
-fn parse_go_duration(value: &str) -> Option<i128> {
-    let (neg, mut rest) = if let Some(r) = value.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = value.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, value)
-    };
-    if rest.is_empty() {
-        return None;
-    }
-    let mut total_ns: u128 = 0;
-    while !rest.is_empty() {
-        let int_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let int_str = &rest[..int_len];
-        rest = &rest[int_len..];
-
-        let (has_frac, frac_str) = if let Some(after_dot) = rest.strip_prefix('.') {
-            let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-            let f = &after_dot[..frac_len];
-            rest = &after_dot[frac_len..];
-            (!f.is_empty(), f)
-        } else {
-            (false, "")
-        };
-        if int_str.is_empty() && !has_frac {
-            return None;
-        }
-
-        let unit_len = rest
-            .bytes()
-            .take_while(|&b| !b.is_ascii_digit() && b != b'.')
-            .count();
-        let unit = rest.get(..unit_len)?;
-        rest = rest.get(unit_len..)?;
-        let unit_ns: u128 = match unit {
-            "ns" => 1,
-            "us" | "\u{00b5}s" | "\u{03bc}s" => 1_000,
-            "ms" => 1_000_000,
-            "s" => 1_000_000_000,
-            "m" => 60_000_000_000,
-            "h" => 3_600_000_000_000,
-            _ => return None,
-        };
-
-        let int_val: u128 = if int_str.is_empty() {
-            0
-        } else {
-            int_str.parse().ok()?
-        };
-        let int_ns = int_val.checked_mul(unit_ns)?;
-        total_ns = total_ns.checked_add(int_ns)?;
-
-        if !frac_str.is_empty() {
-            let mut frac_val: u64 = 0;
-            let mut scale: f64 = 1.0;
-            let mut overflow = false;
-            for b in frac_str.bytes() {
-                if overflow || scale >= 1e100 {
-                    continue;
-                }
-                if frac_val > (i64::MAX as u64) / 10 {
-                    overflow = true;
-                    continue;
-                }
-                let next = frac_val * 10 + u64::from(b - b'0');
-                if next > i64::MAX as u64 {
-                    overflow = true;
-                    continue;
-                }
-                frac_val = next;
-                scale *= 10.0;
-            }
-            let frac_ns = ((frac_val as f64) * ((unit_ns as f64) / scale)) as u128;
-            total_ns = total_ns.checked_add(frac_ns)?;
-        }
-    }
-    if total_ns > i64::MAX as u128 {
-        return None;
-    }
-    let signed = if neg {
-        -(total_ns as i128)
-    } else {
-        total_ns as i128
-    };
-    Some(signed)
-}
-
-/// The exact time an `until` value names: decimal Unix seconds, RFC 3339 with
-/// uppercase `T`/`Z` and explicit timezone, or a Go duration relative to now.
-fn until_time(value: &str) -> Option<Timestamp> {
-    parse_unix_timestamp(value)
-        .or_else(|| parse_rfc3339(value, true))
-        .or_else(|| {
-            parse_go_duration(value).and_then(|nanos| Timestamp::now().checked_sub_nanos(nanos))
-        })
+    let at = parse_time_filter(value)?;
+    let zero = UNIX_EPOCH - Duration::from_secs(UNIX_EPOCH_SECONDS);
+    (at != zero).then_some(at)
 }
 
 /// Decode prune filter JSON strictly as Moby's `map[string]map[string]bool` or
@@ -461,14 +233,14 @@ fn parse_all(values: &BTreeMap<String, bool>) -> Result<bool, String> {
 pub(crate) struct PruneFilters {
     labels: Vec<String>,
     negated_labels: Option<Vec<String>>,
-    until: Option<Timestamp>,
+    until: Option<SystemTime>,
     dangling: bool,
     all: bool,
 }
 
 impl PruneFilters {
     /// Parse the filters of a prune that takes the `accepted` keys. `until`
-    /// names one time, as Unix seconds, an RFC 3339 timestamp with timezone,
+    /// names one time, as Unix seconds, a date with or without a timezone,
     /// or a Go duration back from now (`24h`).
     pub(crate) fn parse(raw: Option<&str>, accepted: &[&str]) -> Result<Self, String> {
         let map = parse_prune_map(raw)?;
@@ -486,7 +258,7 @@ impl PruneFilters {
                     return Err("more than one until filter specified".into());
                 }
                 Some(
-                    until_time(value)
+                    prune_until(value)
                         .ok_or_else(|| format!("invalid value for 'until' filter: {value}"))?,
                 )
             }
@@ -528,9 +300,9 @@ impl PruneFilters {
     /// it does not carry all of the `label!` filters. Something whose creation
     /// time is missing, zero, or unreadable is kept when `until` is given.
     pub(crate) fn admits(&self, created: &str, labels: &BTreeMap<String, String>) -> bool {
-        let until_ok = self.until.is_none_or(|until| {
-            parse_rfc3339(created, false).is_some_and(|at| at != ZERO_TIMESTAMP && at <= until)
-        });
+        let until_ok = self
+            .until
+            .is_none_or(|until| created_at(created).is_some_and(|at| at <= until));
         let positive_ok = self.labels.iter().all(|filter| carries(filter, labels));
         let negated_ok = self
             .negated_labels
@@ -623,11 +395,7 @@ mod tests {
             assert!(!f.admits("", &none), "{until}");
         }
         let f = prune(serde_json::json!({"until": {"1h": true}}));
-        let ago = |secs| {
-            super::super::util::rfc3339(
-                std::time::SystemTime::now() - std::time::Duration::from_secs(secs),
-            )
-        };
+        let ago = |secs| super::super::util::rfc3339(SystemTime::now() - Duration::from_secs(secs));
         assert!(f.admits(&ago(2 * 3600), &none));
         assert!(!f.admits(&ago(60), &none));
         // No `until`: the creation time is not consulted.
@@ -672,46 +440,54 @@ mod tests {
     }
 
     #[test]
-    fn prune_until_parses_exact_unix_rfc3339_and_go_durations() {
+    fn prune_local_dates_use_the_daemons_offset() {
+        let zone = *chrono::Local::now().offset();
+        let midnight = parse_time_filter(&format!("2017-01-04T00:00:00{zone}")).unwrap();
+        for input in [
+            "2017-01-04",
+            "2017-01-04T00",
+            "2017-01-04T00:00",
+            "2017-01-04T00:00:00",
+        ] {
+            assert_eq!(prune_until(input), Some(midnight), "{input}");
+        }
+        assert_eq!(
+            prune_until("2017-01-04T00:00:00.123456"),
+            Some(midnight + Duration::from_micros(123_456))
+        );
+    }
+
+    #[test]
+    fn prune_requires_an_absolute_creation_time() {
         let none = BTreeMap::new();
-        // Decimal Unix seconds keep exact nanosecond precision without f64 rounding.
-        let before =
-            PruneFilters::parse(Some(r#"{"until":["1767311999.999999999"]}"#), &["until"]).unwrap();
-        assert!(before.admits("2026-01-01T23:59:59.999999999Z", &none));
-        assert!(!before.admits("2026-01-02T00:00:00Z", &none));
-
-        let after =
-            PruneFilters::parse(Some(r#"{"until":["1767312000.000000001"]}"#), &["until"]).unwrap();
-        assert!(after.admits("2026-01-02T00:00:00Z", &none));
-        assert!(after.admits("2026-01-02T00:00:00.000000001Z", &none));
-        assert!(!after.admits("2026-01-02T00:00:00.000000002Z", &none));
-
-        // RFC 3339 offsets work on both `until` and `created`.
+        let epoch = PruneFilters::parse(Some(r#"{"until":["0"]}"#), &["until"]).unwrap();
+        assert!(epoch.admits("1970-01-01T00:00:00Z", &none));
+        assert!(!epoch.admits("1970-01-01T00:00:00.000000001Z", &none));
         let offset = PruneFilters::parse(
             Some(r#"{"until":["2026-01-02T00:00:00+08:00"]}"#),
             &["until"],
         )
         .unwrap();
-        assert!(offset.admits("2026-01-01T16:00:00Z", &none));
         assert!(offset.admits("2026-01-01T10:30:00-05:30", &none));
-        assert!(!offset.admits("2026-01-01T16:00:00.000000001Z", &none));
-        assert!(!offset.admits("2026-01-02T00:00:01+08:00", &none));
-        // Zero time and unreadable timestamps are kept when `until` is set.
-        assert_eq!(
-            parse_rfc3339(super::super::util::ZERO_TIME, false),
-            Some(ZERO_TIMESTAMP)
-        );
-        assert!(!offset.admits(super::super::util::ZERO_TIME, &none));
-        assert!(!offset.admits("2026-01-01T00:00:00", &none));
-
-        // `0` is the Unix epoch; `0s` is now; signed Go durations work.
-        let epoch = PruneFilters::parse(Some(r#"{"until":["0"]}"#), &["until"]).unwrap();
-        assert!(epoch.admits("1970-01-01T00:00:00Z", &none));
-        assert!(!epoch.admits("2020-01-01T00:00:00Z", &none));
+        assert!(offset.admits("2026-01-01t16:00:00z", &none));
+        assert!(!offset.admits("2026-01-01t16:00:00.000000001z", &none));
 
         let now = PruneFilters::parse(Some(r#"{"until":["0s"]}"#), &["until"]).unwrap();
         assert!(now.admits("2020-01-01T00:00:00Z", &none));
+        for invalid in [
+            super::super::util::ZERO_TIME,
+            "0001-01-01T01:00:00+01:00",
+            "2020-01-01T00:00:00",
+            "2020-01-01T00:00:00.1234567890Z",
+            "1",
+            "24h",
+        ] {
+            assert!(!now.admits(invalid, &none), "{invalid}");
+        }
+    }
 
+    #[test]
+    fn prune_until_accepts_go_durations_and_boundary_values() {
         for valid in [
             "1h30m",
             "1.5h",
@@ -728,49 +504,14 @@ mod tests {
             "2024-02-29T23:59:59Z",
             "2026-01-02T00:00:00+00:00",
             "2026-01-02T00:00:00-00:00",
+            "-9223372036854775807ns",
+            "-2562047h47m16.854775807s",
+            "+9223372036854775807ns",
+            "2562047h47m16.854775807s",
+            "9223371974719179007",
+            "9223371974719179007.999999999",
         ] {
-            let raw = serde_json::json!({"until": [valid]}).to_string();
-            assert!(
-                PruneFilters::parse(Some(&raw), &["until"]).is_ok(),
-                "expected valid until={valid}"
-            );
-        }
-
-        // Duplicate identical `until` entries in the legacy array deduplicate.
-        assert!(PruneFilters::parse(Some(r#"{"until":["24h","24h"]}"#), &["until"]).is_ok());
-
-        for invalid in [
-            "2026-01-02T00:00:00",
-            "2026-01-02 00:00:00",
-            "2026-01-02",
-            "2026-01-02T00:00",
-            "2026-02-29T00:00:00Z",
-            "2026-01-02T00:00:00.Z",
-            "2026-01-02T00:00:00.1234567890Z",
-            "2026-01-02T00:00:00+24:00",
-            "1767312000.",
-            ".5",
-            "1767312000.0000000001",
-            "1e10",
-            "-1",
-            "-0",
-            "+0",
-            "NaN",
-            "-inf",
-            "1d",
-            "1 month",
-            "1week",
-            "1h 30m",
-            "1h-30m",
-            ".s",
-            "10000000h",
-            "",
-        ] {
-            let raw = serde_json::json!({"until": [invalid]}).to_string();
-            assert!(
-                PruneFilters::parse(Some(&raw), &["until"]).is_err(),
-                "expected invalid until={invalid}"
-            );
+            assert!(prune_until(valid).is_some(), "{valid}");
         }
     }
 
@@ -932,69 +673,6 @@ mod tests {
                 "expected error for {bad}"
             );
         }
-    }
-
-    #[test]
-    fn prune_until_rejects_go_overflow_extremes_and_lowercase_rfc3339() {
-        let none = BTreeMap::new();
-        for bad in [
-            "-9223372036854775808ns",
-            "-2562047h47m16.854775808s",
-            "-9223372036.854775808s",
-            "-9223372036854.775808ms",
-            "-9223372036854775.808us",
-            "-9223372036854775.808\u{00b5}s",
-            "-9223372036854775.808\u{03bc}s",
-            "-2562047h47m16s854ms775us808ns",
-            "-9223372036854775807ns1ns",
-            "-9223372036.8547758079999999999s",
-            "-2562047.788015215502222222h",
-            "+9223372036854775808ns",
-            "2562047h47m16.854775808s",
-            "9223371974719179008",
-            "9223371974719179008.0",
-            "9223372036854775807",
-            "9223372036854775807.999999999",
-            "9223372036854775808",
-            "2026-01-02T00:00:00z",
-            "2026-01-02t00:00:00Z",
-            "2026-01-02t00:00:00z",
-        ] {
-            let raw = serde_json::json!({"until": [bad]}).to_string();
-            assert!(
-                PruneFilters::parse(Some(&raw), &["until"]).is_err(),
-                "expected invalid until={bad}"
-            );
-        }
-
-        // Adjacent safe boundaries remain valid and match Moby.
-        for valid in [
-            "-9223372036854775807ns",
-            "-2562047h47m16.854775807s",
-            "+9223372036854775807ns",
-            "2562047h47m16.854775807s",
-            "9223371974719179007",
-            "9223371974719179007.999999999",
-        ] {
-            let raw = serde_json::json!({"until": [valid]}).to_string();
-            assert!(
-                PruneFilters::parse(Some(&raw), &["until"]).is_ok(),
-                "expected valid until={valid}"
-            );
-        }
-        assert_eq!(
-            parse_go_duration("1.99999999999999999999h"),
-            Some(7_200_000_000_000)
-        );
-        let max_safe_unix =
-            PruneFilters::parse(Some(r#"{"until":["9223371974719179007"]}"#), &["until"]).unwrap();
-        assert!(max_safe_unix.admits("2020-01-01T00:00:00Z", &none));
-
-        // Object `created` timestamps still accept lowercase RFC 3339 `t`/`z`.
-        let upper_until =
-            PruneFilters::parse(Some(r#"{"until":["2026-01-02T00:00:00Z"]}"#), &["until"]).unwrap();
-        assert!(upper_until.admits("2026-01-01t23:59:59z", &none));
-        assert!(!upper_until.admits("2026-01-02t00:00:01z", &none));
     }
 
     #[test]

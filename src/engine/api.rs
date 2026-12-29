@@ -2286,35 +2286,35 @@ mod prune_tests {
     }
 
     #[tokio::test]
-    async fn until_refuses_naive_or_non_go_values_and_keeps_nanosecond_precision() {
+    async fn prune_accepts_until_without_a_timezone() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let zone = *chrono::Local::now().offset();
+        let cutoff = format!("2017-01-04T00:00:00{zone}");
+        let after = format!("2017-01-04T00:00:00.000000001{zone}");
+        let at = stopped(&engine, "at", &cutoff, &[]);
+        let newer = stopped(&engine, "newer", &after, &[]);
+        let image = untagged(&engine, 'a', &cutoff, &[]);
+        let newer_image = untagged(&engine, 'b', &after, &[]);
+        let filters = r#"{"until":["2017-01-04T00:00:00"]}"#;
+        let (status, report) = post_prune_filters(engine.clone(), "containers", filters).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(sorted(&report, "ContainersDeleted"), [at]);
+        assert!(engine.find_container(&newer).is_some());
+        let (status, report) = post_prune_filters(engine.clone(), "images", filters).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert!(engine.images.resolve(&image).is_none());
+        assert!(engine.images.resolve(&newer_image).is_some());
+    }
+
+    #[tokio::test]
+    async fn until_keeps_nanosecond_precision_and_honors_offsets() {
         let root = tempfile::tempdir().unwrap();
         let engine = engine(root.path());
         let c_offset = stopped(&engine, "offset", "2026-01-01T20:00:00+08:00", &[]);
         let c_before = stopped(&engine, "before", "2026-01-01T23:59:59.999999999Z", &[]);
         let c_exact = stopped(&engine, "exact", "2026-01-02T00:00:00Z", &[]);
         let c_after = stopped(&engine, "after", "2026-01-02T00:00:00.000000001Z", &[]);
-
-        for bad in [
-            "2026-01-02T00:00:00",
-            "2026-01-02 00:00:00",
-            "2026-01-02",
-            "2026-01-02T00:00",
-            "1e10",
-            "1e30",
-            "inf",
-            "-inf",
-            "NaN",
-            "-1",
-            "1d",
-            "1 month",
-            "1week",
-            "1h 30m",
-        ] {
-            let filters = serde_json::json!({"until": [bad]}).to_string();
-            let (status, _) = post_prune_filters(engine.clone(), "containers", &filters).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "until={bad}");
-        }
-        assert_eq!(engine.containers.read().len(), 4);
 
         // 1 ns before 2026-01-02T00:00:00Z must not round up and delete c_exact.
         let (status, report) = post_prune_filters(
@@ -2759,7 +2759,7 @@ mod prune_tests {
     }
 
     #[tokio::test]
-    async fn until_extreme_overflow_values_and_lowercase_rfc3339_return_400_without_deleting() {
+    async fn invalid_until_returns_400_without_deleting_containers_or_images() {
         let root = tempfile::tempdir().unwrap();
         let engine = engine(root.path());
         let c1 = stopped(&engine, "c1", OLD, &[]);
@@ -2776,6 +2776,22 @@ mod prune_tests {
         );
 
         for bad in [
+            "",
+            "   ",
+            "2026-01-02 00:00:00",
+            "1e10",
+            "1e30",
+            "inf",
+            "-inf",
+            "NaN",
+            "-1",
+            "1d",
+            "1 month",
+            "1week",
+            "1h 30m",
+            "18446744073709551615s1000000000ns",
+            "2017-01-04T00:00:00.1+24:00",
+            "2017-02-29",
             "-9223372036854775808ns",
             "-2562047h47m16.854775808s",
             "-9223372036.854775808s",
@@ -2788,6 +2804,28 @@ mod prune_tests {
             "9223372036854775807.999999999",
             "2026-01-02T00:00:00z",
             "2026-01-02t00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-01-02T00:00:00.Z",
+            "2026-01-02T00:00:00.1234567890Z",
+            "2026-01-02T00:00:00+24:00",
+            "2026-01-02T00:00:00.123+24:00",
+            "1767312000.",
+            ".5",
+            "1767312000.0000000001",
+            "-0",
+            "+0",
+            "1h-30m",
+            ".s",
+            "10000000h",
+            "-9223372036854775.808\u{00b5}s",
+            "-9223372036854775.808\u{03bc}s",
+            "-2562047h47m16s854ms775us808ns",
+            "-9223372036854775807ns1ns",
+            "-2562047.788015215502222222h",
+            "+9223372036854775808ns",
+            "2562047h47m16.854775808s",
+            "9223372036854775808",
+            "2026-01-02t00:00:00z",
         ] {
             let filters = serde_json::json!({"until": [bad]}).to_string();
             for resource in ["containers", "images"] {
