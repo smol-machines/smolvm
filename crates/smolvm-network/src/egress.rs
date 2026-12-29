@@ -561,22 +561,7 @@ impl PeerPacket {
                 }
                 let octets: [u8; 16] = packet[24..40].try_into().ok()?;
                 let destination = IpAddr::V6(Ipv6Addr::from(octets));
-                let (protocol, transport_header) = if packet[6] == 44 {
-                    // Fragment header: the transport header is in the first
-                    // fragment only.
-                    if packet.len() < 48 {
-                        return Some(Self {
-                            destination,
-                            transport: None,
-                            port: None,
-                            opens_flow: false,
-                        });
-                    }
-                    let offset = u16::from_be_bytes([packet[42], packet[43]]) >> 3;
-                    (packet[40], (offset == 0).then(|| &packet[48..]))
-                } else {
-                    (packet[6], Some(&packet[40..]))
-                };
+                let (protocol, transport_header) = ipv6_transport(packet)?;
                 (destination, protocol, transport_header)
             }
             _ => return None,
@@ -610,6 +595,36 @@ impl PeerPacket {
             port,
             opens_flow,
         })
+    }
+}
+
+/// The protocol an IPv6 packet carries behind its extension headers, and that
+/// protocol's header unless the packet is a later fragment. `None` when the
+/// chain is cut short, or continues in another fragment: which deny rule names
+/// the packet is then unknown.
+fn ipv6_transport(packet: &[u8]) -> Option<(u8, Option<&[u8]>)> {
+    let mut next = *packet.get(6)?;
+    let mut rest = packet.get(40..)?;
+    loop {
+        let length = match next {
+            // Hop-by-Hop, Routing, Destination Options, Mobility, HIP, Shim6.
+            0 | 43 | 60 | 135 | 139 | 140 => (usize::from(*rest.get(1)?) + 1) * 8,
+            // Authentication Header, counted in 4-byte units.
+            51 => (usize::from(*rest.get(1)?) + 2) * 4,
+            // Fragment.
+            44 => {
+                let header = rest.get(..8)?;
+                if u16::from_be_bytes([header[2], header[3]]) >> 3 != 0 {
+                    let carried = header[0];
+                    let more_headers = matches!(carried, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140);
+                    return (!more_headers).then_some((carried, None));
+                }
+                8
+            }
+            _ => return Some((next, Some(rest))),
+        };
+        next = rest[0];
+        rest = rest.get(length..)?;
     }
 }
 
@@ -1446,7 +1461,10 @@ impl EgressPolicy {
             // deliberately re-opened by an explicit static CIDR. Cloud-metadata
             // (link-local) and — under Strict — the internal ranges stay
             // absolute: no allow-list entry can re-expose the credential door.
-            if self.floor != FloorMode::Strict && is_host_loopback(ip) {
+            // Under `--block-private` only `--allow-private` re-opens an
+            // address, as a rule checked before this.
+            if !matches!(self.floor, FloorMode::Strict | FloorMode::Private) && is_host_loopback(ip)
+            {
                 return self
                     .inner
                     .as_ref()
@@ -2361,6 +2379,64 @@ mod tests {
         assert!(policy.denies_peer_packet(&ipv4_packet(member, 6, 185, &[0; 8])));
     }
 
+    /// An IPv6 packet to `fd00:1::2` whose first header is `next`.
+    fn ipv6_peer_packet(next: u8, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x60;
+        packet[6] = next;
+        packet[24..40].copy_from_slice(&"fd00:1::2".parse::<Ipv6Addr>().unwrap().octets());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn a_scoped_deny_covers_ipv6_behind_extension_headers() {
+        let policy = EgressPolicy::unrestricted()
+            .with_rules(&[EgressRule {
+                transport: Some(FlowTransport::Tcp),
+                cidr: Some("fd00:1::/64".to_string()),
+                ports: Some(smolvm_protocol::PortRange {
+                    start: 5432,
+                    end: 5432,
+                }),
+                action: RuleAction::Deny,
+            }])
+            .unwrap();
+        let denied =
+            |next, payload: &[u8]| policy.denies_peer_packet(&ipv6_peer_packet(next, payload));
+        let chain = |headers: &[&[u8]], port| {
+            let mut payload = headers.concat();
+            payload.extend_from_slice(&tcp_header(port, 0x02));
+            payload
+        };
+        assert!(denied(6, &chain(&[], 5432)));
+        for (kind, header) in [
+            (0u8, vec![6, 0, 0, 0, 0, 0, 0, 0]),
+            (43, vec![6, 0, 0, 0, 0, 0, 0, 0]),
+            (60, [vec![6, 1], vec![0; 14]].concat()),
+            (135, vec![6, 0, 0, 0, 0, 0, 0, 0]),
+            (51, [vec![6, 1], vec![0; 10]].concat()),
+            (44, vec![6, 0, 0, 1, 0, 0, 0, 7]),
+        ] {
+            assert!(denied(kind, &chain(&[&header], 5432)), "header {kind}");
+            assert!(!denied(kind, &chain(&[&header], 80)), "header {kind}");
+            // Cut inside the header, any deny covers it.
+            assert!(denied(kind, &header[..header.len() - 1]), "cut {kind}");
+            assert!(denied(kind, &[]), "missing {kind}");
+        }
+        let hop_then_options: [&[u8]; 2] = [&[60, 0, 0, 0, 0, 0, 0, 0], &[6, 0, 0, 0, 0, 0, 0, 0]];
+        assert!(denied(0, &chain(&hop_then_options, 5432)));
+        assert!(!denied(0, &chain(&hop_then_options, 80)));
+        // A later fragment has no port; one still inside the extension
+        // headers does not even tell its transport.
+        assert!(denied(44, &[6, 0, 0, 8, 0, 0, 0, 7, 1, 2, 3, 4]));
+        assert!(denied(44, &[60, 0, 0, 8, 0, 0, 0, 7, 1, 2, 3, 4]));
+        assert!(!denied(44, &[17, 0, 0, 8, 0, 0, 0, 7, 1, 2, 3, 4]));
+        // Another protocol stays outside a TCP deny, whatever precedes it.
+        assert!(!denied(60, &[58, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0]));
+        assert!(!denied(59, &[]));
+    }
+
     #[test]
     fn peer_packets_that_open_a_flow_are_told_apart() {
         let dst = [100, 96, 1, 2];
@@ -2458,6 +2534,30 @@ mod tests {
         };
         assert!(!udp("169.254.169.254:123"), "metadata stays closed");
         assert!(udp("10.1.2.3:123"));
+    }
+
+    #[test]
+    fn an_allow_list_never_reopens_loopback_under_the_private_floor() {
+        for cidrs in [
+            vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
+            vec!["127.0.0.0/8".to_string(), "::1/128".to_string()],
+        ] {
+            let mut listed = EgressPolicy::new(Some(&cidrs), None);
+            listed.floor = FloorMode::MetadataAndLoopback;
+            let closed = listed.clone().with_private_floor(&[]).unwrap();
+            let opened = listed
+                .clone()
+                .with_private_floor(&["127.0.0.0/8".to_string(), "::1/128".to_string()])
+                .unwrap();
+            for address in ["127.0.0.1", "::1"] {
+                let ip: IpAddr = address.parse().unwrap();
+                let tcp =
+                    |policy: &EgressPolicy| policy.allows_flow(FlowTransport::Tcp, ip, Some(5432));
+                assert!(tcp(&listed), "{address}");
+                assert!(!tcp(&closed) && !closed.allows(ip), "{address}");
+                assert!(tcp(&opened), "{address}");
+            }
+        }
     }
 
     #[test]
