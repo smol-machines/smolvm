@@ -62,7 +62,7 @@ impl std::str::FromStr for Filesystem {
 /// volume, of any name and with any key.
 pub fn check_target(target: &str) -> Result<()> {
     let plain = target.starts_with('/')
-        && target.len() > 1
+        && !target.trim_start_matches('/').is_empty()
         && !target
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | ','))
@@ -118,7 +118,10 @@ pub fn split_specs(specs: &[String]) -> Result<(Vec<String>, Vec<NamedMount>)> {
         }
         check_target(target)?;
         let target = target.trim_end_matches('/').to_string();
-        if named.iter().any(|(n, t, _)| n == name || *t == target) {
+        if named
+            .iter()
+            .any(|(n, t, _)| n == name || Path::new(t) == Path::new(&target))
+        {
             return Err(fail(format!(
                 "volume '{name}' or its path {target} is given more than once"
             )));
@@ -126,4 +129,30 @@ pub fn split_specs(specs: &[String]) -> Result<(Vec<String>, Vec<NamedMount>)> {
         named.push((name.to_string(), target, mode == Some("ro")));
     }
     Ok((rest, named))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_target_must_be_below_root() {
+        for target in ["/", "//", "///"] {
+            assert!(check_target(target).is_err(), "{target}");
+        }
+        assert!(check_target("/data//").is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repeated_slashes_do_not_distinguish_volume_targets() {
+        let data = "vol-a:/srv/data:ro".to_string();
+        for target in ["/srv//data/", "//srv/data"] {
+            let err = split_specs(&[data.clone(), format!("vol-b:{target}")]).unwrap_err();
+            assert!(err.to_string().contains("given more than once"), "{err}");
+        }
+
+        let (_, mounts) = split_specs(&[data, "vol-b:/srv//logs/".into()]).unwrap();
+        assert_eq!(mounts.len(), 2);
+    }
 }
