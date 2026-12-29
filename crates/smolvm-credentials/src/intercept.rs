@@ -11,7 +11,9 @@
 //!    connection to the destination IP the guest chose;
 //! 4. otherwise splices the raw bytes to the destination untouched, ending
 //!    the flow if a ClientHello its server asks for again (a TLS 1.3
-//!    HelloRetryRequest) names another host than the first.
+//!    HelloRetryRequest) names another host than the first. At an address a
+//!    credential host is served from, only a name the server there holds a
+//!    certificate for is spliced (see [`crate::beside`]).
 //!
 //! Bindings change while the machine runs ([`InterceptorControl`]). A host a
 //! binding stops covering stays intercepted, nothing injected, for as long as
@@ -32,6 +34,7 @@
 //! that compresses anyway has a gzip or deflate body decoded before the check;
 //! any other encoding is refused.
 
+use crate::beside::Beside;
 use crate::ca::MachineCa;
 use crate::policy::{placeholder_shaped, CredentialPolicy, PLACEHOLDER_PREFIX};
 use crate::resolver::{CredentialRequest, CredentialResolver, ResolveError};
@@ -50,7 +53,7 @@ use smolvm_protocol::intercept::{
     connect_verdict, preamble_len, InterceptEndpoint, HEADER_LEN, TOKEN_LEN,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -182,6 +185,10 @@ impl Retired {
 struct Splice {
     /// The server name its ClientHello gave, if any.
     host: Option<String>,
+    /// The address it goes to.
+    address: IpAddr,
+    /// Whether the server there proved it serves `host`, so the flow may stay beside a credential host.
+    vouched: bool,
     cancel: tokio::sync::Notify,
     ended: Mutex<bool>,
     ended_signal: Condvar,
@@ -201,6 +208,14 @@ impl Splice {
             .unwrap_or_else(|e| e.into_inner());
         *ended
     }
+}
+
+/// What a prepared change of bindings will cover that is not intercepted yet.
+struct Pending {
+    /// Host patterns.
+    hosts: Vec<String>,
+    /// Addresses those hosts are served from.
+    addresses: Vec<IpAddr>,
 }
 
 /// Marks its [`Splice`] ended when the flow's task lets go of it, sockets and all.
@@ -233,9 +248,9 @@ struct State {
     /// Flows spliced through untouched and maybe still open. Held while a flow chooses between splicing and
     /// intercepting, and while a change of bindings picks the flows it ends.
     spliced: Mutex<Vec<Arc<Splice>>>,
-    /// Host patterns a prepared change of bindings will cover: new connections to them wait for it to be committed
-    /// or dropped rather than being spliced.
-    pending: Mutex<Option<Vec<String>>>,
+    /// What a prepared change of bindings will cover: new connections to it wait for the change to be committed or
+    /// dropped rather than being spliced.
+    pending: Mutex<Option<Pending>>,
     /// Wakes connections waiting on a pending change once it is decided.
     pending_changed: tokio::sync::Notify,
     /// Connections waiting on a pending change now.
@@ -253,6 +268,8 @@ struct State {
     leaves: Mutex<HashMap<String, Arc<rustls::ServerConfig>>>,
     clients: Mutex<HashMap<(String, SocketAddr), reqwest::Client>>,
     upstream_roots: Vec<reqwest::Certificate>,
+    /// Addresses the hosts intercepted here are served from, and the other names servers there vouched for.
+    beside: Beside,
     sessions: Arc<tokio::sync::Semaphore>,
 }
 
@@ -267,6 +284,7 @@ impl Interceptor {
             addr: listener.local_addr()?,
             token,
         };
+        let beside = Beside::new(&config.upstream_roots_pem);
         let upstream_roots = config
             .upstream_roots_pem
             .iter()
@@ -302,6 +320,7 @@ impl Interceptor {
             leaves: Mutex::new(HashMap::new()),
             clients: Mutex::new(HashMap::new()),
             upstream_roots,
+            beside,
             sessions: Arc::new(tokio::sync::Semaphore::new(MAX_SESSIONS)),
         });
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -400,6 +419,13 @@ impl InterceptorControl {
             .iter()
             .flat_map(|b| b.allowed_hosts.iter().cloned())
             .collect();
+        // Looked up before any lock is taken; the hosts intercepted already are known by their addresses.
+        let fresh: Vec<String> = hosts
+            .iter()
+            .filter(|host| !state.intercepts(host))
+            .cloned()
+            .collect();
+        let addresses = state.beside.look_up_blocking(fresh);
         let ending: Vec<Arc<Splice>> = {
             let mut spliced = state.spliced.lock().expect("spliced flows");
             let mut pending = state.pending.lock().expect("pending change");
@@ -424,17 +450,21 @@ impl InterceptorControl {
                     .cloned()
                     .collect()
             };
-            *pending = Some(held);
+            *pending = Some(Pending {
+                hosts: held,
+                addresses: addresses.clone(),
+            });
             drop(pending);
             spliced.retain(|splice| !splice.has_ended());
             spliced
                 .iter()
                 .filter(|splice| {
-                    splice.host.as_deref().is_some_and(|host| {
-                        hosts.iter().any(|pattern| {
-                            smolvm_protocol::credentials::host_matches(pattern, host)
+                    (!splice.vouched && addresses.contains(&splice.address))
+                        || splice.host.as_deref().is_some_and(|host| {
+                            hosts.iter().any(|pattern| {
+                                smolvm_protocol::credentials::host_matches(pattern, host)
+                            })
                         })
-                    })
                 })
                 .cloned()
                 .collect()
@@ -452,7 +482,7 @@ impl InterceptorControl {
             .filter(|splice| {
                 !splice.wait_ended(deadline.saturating_duration_since(std::time::Instant::now()))
             })
-            .filter_map(|splice| splice.host.as_deref())
+            .map(|splice| splice.host.as_deref().unwrap_or("no server name"))
             .collect();
         if !lingering.is_empty() {
             tracing::warn!(machine = %state.machine, hosts = ?lingering, "connections to hosts the new bindings cover did not end in time; bindings not changed");
@@ -496,6 +526,10 @@ impl PreparedBindings {
         update_resolver: impl FnOnce(),
     ) {
         let state = &self.state;
+        // Known before a held connection decides under the new bindings.
+        if let Some(pending) = state.pending.lock().expect("pending change").as_ref() {
+            state.beside.add(pending.addresses.iter().copied());
+        }
         {
             let mut current = state.bindings.write().unwrap_or_else(|e| e.into_inner());
             let mut cas: Vec<Arc<MachineCa>> = current.cas.first().cloned().into_iter().collect();
@@ -513,6 +547,7 @@ impl PreparedBindings {
         }
         // a host whose CA changed mints its leaf again
         state.leaves.lock().expect("leaf cache").clear();
+        state.beside.look_up_again();
         // Dropping `self` lets held connections decide under the new bindings.
     }
 }
@@ -592,29 +627,51 @@ async fn handle_flow(state: Arc<State>, mut stream: TcpStream) -> Result<()> {
             anyhow::bail!("TLS opening to {destination} whose server name cannot be read");
         }
     };
+    let address = destination.ip().to_canonical();
     // Chosen under the spliced-flow lock, which a change of bindings takes to pick the flows it ends: a flow
     // spliced here is one that change sees. A host a pending change will cover waits for it.
+    let mut vouched = false;
     let splice = loop {
         let notified = state.pending_changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        let named = host.as_deref().filter(|name| state.intercepts(name));
+        if named.is_none() {
+            state.look_up_credential_hosts().await;
+            if !vouched && state.beside.serves(address) {
+                // The server there may answer as the credential host whatever it is asked for, and what it answers
+                // here goes back unchecked: only a host it proves it serves too is let through.
+                vouched = match host.as_deref() {
+                    Some(name) => state.beside.vouches(name, destination).await,
+                    None => false,
+                };
+                if !vouched {
+                    tracing::warn!(machine = %state.machine, %destination, ?host, "a credential host is served from this address, and the server there has no certificate for the name this connection gives, if any; refused");
+                    anyhow::bail!("connection to a credential host's address {destination} that names {host:?}");
+                }
+            }
+        }
         {
             let mut spliced = state.spliced.lock().expect("spliced flows");
-            if !state.pending_covers(host.as_deref()) {
-                break match &host {
-                    Some(name) if state.intercepts(name) => None,
+            if !state.pending_covers(host.as_deref(), address) {
+                match &host {
+                    Some(name) if state.intercepts(name) => break None,
+                    // The address became known as a credential host's since it was checked: check again.
+                    _ if !vouched && state.beside.serves(address) => continue,
                     _ => {
                         spliced.retain(|splice| !splice.has_ended());
                         let splice = Arc::new(Splice {
                             host: host.clone(),
+                            address,
+                            vouched,
                             cancel: tokio::sync::Notify::new(),
                             ended: Mutex::new(false),
                             ended_signal: Condvar::new(),
                         });
                         spliced.push(splice.clone());
-                        Some(SpliceGuard(splice))
+                        break Some(SpliceGuard(splice));
                     }
-                };
+                }
             }
         }
         // Decided within the change's own wait; checked again either way.
@@ -626,6 +683,8 @@ async fn handle_flow(state: Arc<State>, mut stream: TcpStream) -> Result<()> {
         (None, Some(host)) => {
             // The upstream client opens its own verified connection.
             drop(upstream);
+            // Before anything is sent there: from here on the server may hold a value.
+            state.serve_from(address);
             terminate(state, stream, buffered, host, destination).await
         }
         (guard, _) => {
@@ -689,7 +748,7 @@ async fn passthrough(
     tokio::select! {
         relayed = relay => relayed?,
         () = splice.cancel.notified() => {
-            tracing::info!(host = ?splice.host, "spliced connection ended: a binding now covers its host");
+            tracing::info!(host = ?splice.host, "spliced connection ended: a binding now covers its host or address");
         }
     }
     drop(guest);
@@ -822,14 +881,51 @@ impl State {
         resolved.retain(|name, _| new.binding(name).is_some());
     }
 
-    /// Whether a connection to `host` must wait for a pending change of bindings.
-    fn pending_covers(&self, host: Option<&str>) -> bool {
-        let pending = self.pending.lock().expect("pending change");
-        match (pending.as_ref(), host) {
-            (Some(hosts), Some(host)) => hosts
+    /// Whether a connection to `host` at `address` must wait for a pending change of bindings.
+    fn pending_covers(&self, host: Option<&str>, address: IpAddr) -> bool {
+        self.pending
+            .lock()
+            .expect("pending change")
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.addresses.contains(&address)
+                    || host.is_some_and(|host| {
+                        pending.hosts.iter().any(|pattern| {
+                            smolvm_protocol::credentials::host_matches(pattern, host)
+                        })
+                    })
+            })
+    }
+
+    /// Learn the addresses the hosts intercepted here are served from, when they have not been looked up lately.
+    async fn look_up_credential_hosts(&self) {
+        let hosts = || {
+            let bindings = self.bindings();
+            let retired = self.retired.lock().expect("retired values");
+            let leaves = self.leaves.lock().expect("leaf cache");
+            // A wildcard has no address of its own; the names used under it do.
+            bindings
+                .policy
+                .credentials
                 .iter()
-                .any(|pattern| smolvm_protocol::credentials::host_matches(pattern, host)),
-            _ => false,
+                .flat_map(|b| &b.allowed_hosts)
+                .chain(&retired.hosts)
+                .chain(leaves.keys())
+                .cloned()
+                .collect()
+        };
+        self.beside.look_up(hosts).await;
+    }
+
+    /// Record that an intercepted host is served from `address`, and end the connections spliced there before that
+    /// was known.
+    fn serve_from(&self, address: IpAddr) {
+        let spliced = self.spliced.lock().expect("spliced flows");
+        self.beside.add([address]);
+        for splice in spliced.iter() {
+            if splice.address == address && !splice.vouched {
+                splice.cancel.notify_one();
+            }
         }
     }
 
@@ -2856,6 +2952,8 @@ mod tests {
     fn stuck_splice(f: &Fixture, host: &str) -> Arc<Splice> {
         let splice = Arc::new(Splice {
             host: Some(host.to_string()),
+            address: f.upstream.addr.ip(),
+            vouched: false,
             cancel: tokio::sync::Notify::new(),
             ended: Mutex::new(false),
             ended_signal: Condvar::new(),
@@ -4727,5 +4825,175 @@ mod tests {
                 assert!(rest.is_empty(), "the second hello reached the host");
             }
         }
+    }
+
+    /// Accepts any certificate, as a guest that wants the server's answer does.
+    #[derive(Debug)]
+    struct TrustsAnything;
+
+    impl rustls::client::danger::ServerCertVerifier for TrustsAnything {
+        fn verify_server_cert(
+            &self,
+            _: &rustls_pki_types::CertificateDer<'_>,
+            _: &[rustls_pki_types::CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: rustls_pki_types::UnixTime,
+        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+        {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls_pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls_pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    /// Open a connection to the fixture's upstream that names `sni`, or nothing, trusting whatever answers.
+    async fn open_naming(f: &Fixture, sni: Option<&str>) -> std::io::Result<GuestTls> {
+        let mut config = (*client_config(&f.upstream.cert_pem)).clone();
+        config
+            .dangerous()
+            .set_certificate_verifier(Arc::new(TrustsAnything));
+        config.enable_sni = sni.is_some();
+        let mut tcp = TcpStream::connect(f.interceptor.endpoint().addr).await?;
+        tcp.write_all(&f.interceptor.endpoint().preamble(f.upstream.addr))
+            .await?;
+        let mut verdict = [0xffu8; 1];
+        tcp.read_exact(&mut verdict).await?;
+        assert_eq!(verdict[0], 0, "interceptor could not reach the upstream");
+        let name = ServerName::try_from(sni.unwrap_or(CRED_HOST).to_string()).unwrap();
+        TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+    }
+
+    /// What `path` answers on a connection that names `sni`, or nothing if it was refused.
+    async fn read_naming(f: &Fixture, sni: Option<&str>, path: &str) -> String {
+        match open_naming(f, sni).await {
+            Ok(mut tls) => {
+                let read = format!("GET {path} HTTP/1.1\r\nHost: {CRED_HOST}\r\n\r\n");
+                exchange(&mut tls, &read).await
+            }
+            Err(_) => String::new(),
+        }
+    }
+
+    async fn store_secret(f: &Fixture) {
+        let store = format!(
+            "GET /store HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            f.placeholder
+        );
+        let response = guest_request(f, f.ca_pem.as_bytes(), CRED_HOST, &store)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    /// A server may answer a connection that names nothing, or a name it does not serve, as the credential host it
+    /// is: relayed untouched, that hands back a value a binding sent it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_credential_hosts_address_is_not_reached_without_naming_a_host_it_serves() {
+        let mut answered = Vec::new();
+        for sni in [None, Some("made-up.example")] {
+            let f = fixture_with_secret("ghp_besidesecret2468").await;
+            store_secret(&f).await;
+            answered.push((sni, read_naming(&f, sni, "/read").await));
+        }
+        answered.retain(|(_, response)| !response.is_empty());
+        assert!(
+            answered.is_empty(),
+            "read past the interceptor: {answered:?}"
+        );
+    }
+
+    /// Known from a lookup, the address needs no request there first: a value may be stored from an earlier run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_credential_hosts_address_is_known_before_the_guest_uses_it() {
+        let f = fixture().await;
+        f.interceptor
+            .state
+            .beside
+            .names
+            .lock()
+            .unwrap()
+            .insert(CRED_HOST.to_string(), vec![f.upstream.addr.ip()]);
+        for sni in [None, Some("made-up.example")] {
+            assert_eq!(read_naming(&f, sni, "/raw").await, "", "{sni:?}");
+        }
+        assert!(f.upstream.seen.lock().unwrap().is_empty());
+    }
+
+    /// A neighbour the server has a certificate for, and any connection elsewhere, are relayed as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_neighbour_and_other_addresses_are_still_relayed() {
+        let f = fixture().await;
+        for sni in [None, Some("made-up.example"), Some(OTHER_HOST)] {
+            let response = read_naming(&f, sni, "/raw").await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{sni:?}: {response}");
+        }
+        f.interceptor.state.serve_from(f.upstream.addr.ip());
+        for _ in 0..2 {
+            let response = read_naming(&f, Some(OTHER_HOST), "/raw").await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+        assert_eq!(read_naming(&f, None, "/raw").await, "");
+    }
+
+    /// A connection relayed before its address was a credential host's does not outlive that: neither when the guest
+    /// uses the host there, nor when a binding is added for it. One the server vouched for stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connections_relayed_before_an_address_is_a_credential_hosts_are_ended() {
+        let raw = format!("GET /raw HTTP/1.1\r\nHost: {CRED_HOST}\r\n\r\n");
+        let f = fixture().await;
+        let mut nameless = open_naming(&f, None).await.unwrap();
+        assert!(exchange(&mut nameless, &raw).await.contains(" 200 "));
+        f.interceptor.state.serve_from(f.upstream.addr.ip());
+        let mut neighbour = open_naming(&f, Some(OTHER_HOST)).await.unwrap();
+        assert_eq!(exchange(&mut nameless, &raw).await, "");
+        f.interceptor.state.serve_from(f.upstream.addr.ip());
+        assert!(exchange(&mut neighbour, &raw).await.contains(" 200 "));
+
+        const NEW_HOST: &str = "new.credential.test";
+        let f = fixture().await;
+        let mut nameless = open_naming(&f, None).await.unwrap();
+        assert!(exchange(&mut nameless, &raw).await.contains(" 200 "));
+        f.interceptor
+            .state
+            .beside
+            .names
+            .lock()
+            .unwrap()
+            .insert(NEW_HOST.to_string(), vec![f.upstream.addr.ip()]);
+        let policy = CredentialPolicy {
+            credentials: vec![bound("new", NEW_HOST)],
+        };
+        let placeholders = crate::policy::generate_placeholders(&policy);
+        let control = f.interceptor.control();
+        tokio::task::spawn_blocking(move || control.update(policy, placeholders, Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exchange(&mut nameless, &raw).await, "");
+        assert_eq!(read_naming(&f, None, "/raw").await, "");
     }
 }

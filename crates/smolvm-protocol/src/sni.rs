@@ -17,11 +17,11 @@ pub enum Peek {
     Incomplete,
     /// A complete ClientHello carrying this server name.
     ServerName(String),
-    /// Not a TLS ClientHello, or one without a usable SNI.
+    /// Not a TLS ClientHello, or one that names no server.
     NoServerName,
     /// Opens as a TLS handshake but cannot be read as a ClientHello: a record
-    /// version or length outside TLS, another message first, or a malformed
-    /// hello. A lenient server may still read a server name from it, so a
+    /// version or length outside TLS, another message first, or a hello
+    /// malformed anywhere, its server name included. A lenient server may still read a server name from it, so a
     /// caller that checks names must not take it as naming none.
     Unreadable,
 }
@@ -266,6 +266,8 @@ impl HelloWatch {
     }
 }
 
+/// `None` when the hello is malformed anywhere: a lenient server may still read
+/// a name from one that a strict reading finds none in.
 fn parse_client_hello(mut body: &[u8]) -> Option<Peek> {
     // version(2) random(32)
     body = body.get(34..)?;
@@ -279,42 +281,60 @@ fn parse_client_hello(mut body: &[u8]) -> Option<Peek> {
         return Some(Peek::NoServerName);
     }
     let ext_len = u16::from_be_bytes([*body.first()?, *body.get(1)?]) as usize;
-    let mut exts = body.get(2..2 + ext_len)?;
-    while exts.len() >= 4 {
-        let ext_type = u16::from_be_bytes([exts[0], exts[1]]);
-        let len = u16::from_be_bytes([exts[2], exts[3]]) as usize;
+    let mut exts = body.get(2..)?;
+    if exts.len() != ext_len {
+        return None;
+    }
+    let mut named = None;
+    while !exts.is_empty() {
+        let header = exts.get(..4)?;
+        let ext_type = u16::from_be_bytes([header[0], header[1]]);
+        let len = u16::from_be_bytes([header[2], header[3]]) as usize;
         let data = exts.get(4..4 + len)?;
-        if ext_type == 0x0000 {
-            return Some(parse_server_name(data).unwrap_or(Peek::NoServerName));
+        // Sent twice, a server may take the name from either.
+        if ext_type == 0x0000 && named.replace(parse_server_name(data)?).is_some() {
+            return None;
         }
         exts = &exts[4 + len..];
     }
-    Some(Peek::NoServerName)
+    Some(named.unwrap_or(Peek::NoServerName))
 }
 
+/// The name in a `server_name` extension; `None` when it is malformed, holds
+/// more than one, or holds one that cannot be a host's.
 fn parse_server_name(data: &[u8]) -> Option<Peek> {
     let list_len = u16::from_be_bytes([*data.first()?, *data.get(1)?]) as usize;
-    let mut list = data.get(2..2 + list_len)?;
-    while list.len() >= 3 {
-        let name_type = list[0];
-        let len = u16::from_be_bytes([list[1], list[2]]) as usize;
+    let mut list = data.get(2..)?;
+    if list.len() != list_len {
+        return None;
+    }
+    let mut named = None;
+    while !list.is_empty() {
+        let header = list.get(..3)?;
+        let len = u16::from_be_bytes([header[1], header[2]]) as usize;
         let name = list.get(3..3 + len)?;
-        if name_type == 0 {
+        if header[0] == 0 {
             let name = std::str::from_utf8(name).ok()?;
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
-            {
-                return Some(Peek::NoServerName);
+            if named.replace(host_name(name)?).is_some() {
+                return None;
             }
-            return Some(Peek::ServerName(
-                name.trim_end_matches('.').to_ascii_lowercase(),
-            ));
         }
         list = &list[3 + len..];
     }
-    Some(Peek::NoServerName)
+    Some(named.unwrap_or(Peek::NoServerName))
+}
+
+fn host_name(name: &str) -> Option<Peek> {
+    // Some clients put the address they dial here, which names no host.
+    if name.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(Peek::NoServerName);
+    }
+    let host = name.trim_end_matches('.');
+    let valid = !host.is_empty()
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'));
+    valid.then(|| Peek::ServerName(host.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -371,6 +391,102 @@ mod tests {
         assert_eq!(peek_client_hello(b"GET / HTTP/1.1\r\n"), Peek::NoServerName);
         assert_eq!(peek_client_hello(&client_hello(None)), Peek::NoServerName);
         assert_eq!(peek_client_hello(&[]), Peek::Incomplete);
+    }
+
+    /// A hello whose extensions are `exts`, each `(type, data)`, then `tail`.
+    fn hello_with(exts: &[(u16, Vec<u8>)], tail: &[u8]) -> Vec<u8> {
+        let mut all = Vec::new();
+        for (kind, data) in exts {
+            all.extend_from_slice(&kind.to_be_bytes());
+            all.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            all.extend_from_slice(data);
+        }
+        all.extend_from_slice(tail);
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[0u8; 33]);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01, 0x01, 0x00]);
+        body.extend_from_slice(&(all.len() as u16).to_be_bytes());
+        body.extend_from_slice(&all);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(body.len() as u16 + 4).to_be_bytes());
+        record.push(0x01);
+        record.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        record.extend_from_slice(&body);
+        record
+    }
+
+    /// `server_name` data listing `names`, its length off by `off`.
+    fn names(names: &[&[u8]], off: i32) -> Vec<u8> {
+        let mut list = Vec::new();
+        for name in names {
+            list.push(0);
+            list.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            list.extend_from_slice(name);
+        }
+        let mut data = ((list.len() as i32 + off) as u16).to_be_bytes().to_vec();
+        data.extend_from_slice(&list);
+        data
+    }
+
+    #[test]
+    fn a_malformed_or_ambiguous_server_name_is_unreadable_not_absent() {
+        let good = names(&[b"pool.blocked.example"], 0);
+        let named = Peek::ServerName("pool.blocked.example".into());
+        assert_eq!(
+            peek_client_hello(&hello_with(&[(0, good.clone())], &[])),
+            named
+        );
+        for (why, exts, tail) in [
+            (
+                "list longer than its data",
+                vec![(0, names(&[b"pool.blocked.example"], 9))],
+                vec![],
+            ),
+            (
+                "bytes after the list",
+                vec![(0, names(&[b"pool.blocked.example"], -1))],
+                vec![],
+            ),
+            ("no list", vec![(0, vec![])], vec![]),
+            (
+                "two names",
+                vec![(0, names(&[b"front.example", b"pool.blocked.example"], 0))],
+                vec![],
+            ),
+            (
+                "two extensions",
+                vec![(0, names(&[b"front.example"], 0)), (0, good.clone())],
+                vec![],
+            ),
+            ("an empty name", vec![(0, names(&[b""], 0))], vec![]),
+            ("only dots", vec![(0, names(&[b"."], 0))], vec![]),
+            (
+                "not a host name",
+                vec![(0, names(&[b"pool.blocked.example\0"], 0))],
+                vec![],
+            ),
+            ("not text", vec![(0, names(&[b"\xff.example"], 0))], vec![]),
+            (
+                "a cut extension after it",
+                vec![(0, good.clone())],
+                vec![0x00, 0x17],
+            ),
+        ] {
+            let hello = hello_with(&exts, &tail);
+            assert_eq!(peek_client_hello(&hello), Peek::Unreadable, "{why}");
+        }
+        // An address names no host, and a trailing dot changes no name.
+        assert_eq!(
+            peek_client_hello(&hello_with(&[(0, names(&[b"2001:db8::1"], 0))], &[])),
+            Peek::NoServerName
+        );
+        assert_eq!(
+            peek_client_hello(&hello_with(
+                &[(0, names(&[b"pool.blocked.example."], 0))],
+                &[]
+            )),
+            named
+        );
     }
 
     /// `hello`'s handshake bytes re-framed as records of at most `size` bytes,

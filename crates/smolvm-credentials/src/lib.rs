@@ -13,6 +13,7 @@
 //! resolver is consulted per request, so rotation and revocation apply without
 //! restarting the machine.
 
+mod beside;
 pub mod ca;
 pub mod intercept;
 pub mod policy;
