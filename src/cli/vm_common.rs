@@ -1846,6 +1846,16 @@ fn running_with_unfinished_init(record: &VmRecord) -> bool {
     !record.init.is_empty() && !record.init_completed
 }
 
+/// Whether the unfinished init on this running VM belongs to a CLI `start`.
+/// Only the CLI start records the VM process it is setting up. A machine
+/// started by the API, `serve` or the embedded runtime carries no matching
+/// owner and may be in use, so a later start must leave it running.
+fn cli_start_left_unfinished_init(record: &VmRecord) -> bool {
+    running_with_unfinished_init(record)
+        && record.cli_init_owner.is_some()
+        && record.cli_init_owner == record.pid.zip(record.pid_start_time)
+}
+
 /// Printed before a start or run downloads its image.
 pub fn print_image_download_notice() {
     eprintln!("Downloading the image for this machine. This start can take longer than usual.");
@@ -1921,11 +1931,16 @@ fn start_vm_named_locked(
                     "stop the running machine before binding an interceptor",
                 ));
             }
-            if running_with_unfinished_init(&record) {
-                // The machine booted but its init commands never finished. A
-                // killed CLI start can leave this state with an orphaned VMM,
-                // but an API/serve start never runs init at all and can still
-                // be healthy. Do not stop a machine owned by a live controller.
+            if running_with_unfinished_init(&record) && cli_start_left_unfinished_init(&record) {
+                // The machine booted but its init commands never finished, and
+                // this CLI start is the one that began them: a previous start
+                // was killed while running init. The startup lock is released
+                // when that process exits, so no start is still working. Stop
+                // the leftover VM and let this start run init again.
+                // A machine started by the API/serve/embedded runtime never
+                // records a CLI owner for this VM process, so it is treated
+                // as already running below and left alone even if the
+                // controller that started it has since exited.
                 if db.has_live_launch_controller(name)? {
                     return Err(Error::agent_conflict(
                         "start machine",
@@ -1937,11 +1952,6 @@ fn start_vm_named_locked(
                         ),
                     ));
                 }
-
-                // The previous CLI start was killed while running init. The
-                // startup lock is released when that process exits, so no
-                // start is still working. Stop the leftover VM and let this
-                // start run init again instead of reporting success.
                 println!(
                     "Machine '{}' is running but its init commands did not finish; restarting it",
                     name
@@ -2200,6 +2210,22 @@ fn start_vm_named_locked(
     // Get PID immediately (cheap) and print output before DB write
     let pid = manager.child_pid();
 
+    // Record the VM process this CLI start is setting up while its `--init`
+    // commands are still unfinished. Other start paths (API, `serve`, the
+    // embedded runtime) never write it, so a later CLI start can tell this
+    // start's orphaned VM apart from a machine they started and may still use.
+    if running_with_unfinished_init(&record) {
+        if let Some((vmm_pid, vmm_start)) =
+            pid.zip(pid.and_then(smolvm::process::process_start_time))
+        {
+            if let Err(e) = db.update_vm(name, |r| {
+                r.cli_init_owner = Some((vmm_pid, vmm_start));
+            }) {
+                tracing::warn!(error = %e, vm = %name, "failed to record CLI init owner");
+            }
+        }
+    }
+
     // Install SIGINT guard so Ctrl+C during init/pull kills the VM process
     // instead of orphaning it. Disarmed before detach.
     let _sigint_guard = pid.map(smolvm::process::SigintGuard::new);
@@ -2307,6 +2333,7 @@ fn start_vm_named_locked(
         if !record.init.is_empty() || record.image.is_some() {
             let _ = db.update_vm(name, |r| {
                 r.init_completed = true;
+                r.cli_init_owner = None;
             });
         }
     } else if !record.init.is_empty() {
@@ -5759,5 +5786,39 @@ mod unfinished_init_tests {
     fn a_running_machine_without_init_commands_is_left_running() {
         let record = record_with_init(vec![], false);
         assert!(!running_with_unfinished_init(&record));
+    }
+
+    fn cli_started_record(pid: i32, start: u64) -> VmRecord {
+        let mut record = record_with_init(vec!["touch /root/setup-done"], false);
+        record.pid = Some(pid);
+        record.pid_start_time = Some(start);
+        record.cli_init_owner = Some((pid, start));
+        record
+    }
+
+    #[test]
+    fn an_unfinished_init_started_by_this_cli_run_is_restarted() {
+        let record = cli_started_record(4242, 1_700_000_000);
+        assert!(cli_start_left_unfinished_init(&record));
+    }
+
+    #[test]
+    fn an_unfinished_init_started_by_the_api_is_left_running() {
+        let mut record = cli_started_record(4242, 1_700_000_000);
+        record.cli_init_owner = None;
+        assert!(running_with_unfinished_init(&record));
+        assert!(!cli_start_left_unfinished_init(&record));
+    }
+
+    #[test]
+    fn an_unfinished_init_from_another_vm_process_is_left_running() {
+        let mut record = cli_started_record(4242, 1_700_000_000);
+        // The VM was restarted by the API after the CLI start: same PID or
+        // start time alone is not enough to claim its init.
+        record.pid = Some(5252);
+        assert!(!cli_start_left_unfinished_init(&record));
+        record.pid = Some(4242);
+        record.pid_start_time = Some(1_700_000_123);
+        assert!(!cli_start_left_unfinished_init(&record));
     }
 }

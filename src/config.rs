@@ -629,6 +629,15 @@ pub struct VmRecord {
     #[serde(default)]
     pub init_completed: bool,
 
+    /// Process identity (PID, start time) of the VM process whose unfinished
+    /// `--init` commands a CLI `machine start` is running. Only the CLI start
+    /// writes it, and it is cleared once init completes; API, `serve` and
+    /// embedded starts never set it. A later CLI start uses it to tell its
+    /// own orphaned VM (safe to stop and rerun init) from a machine another
+    /// controller started and may still be using.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_init_owner: Option<(i32, u64)>,
+
     /// Remote volumes (S3-compatible object stores) mounted inside the guest
     /// by the agent on every start. See `crate::remote_volume`.
     #[serde(default)]
@@ -1159,6 +1168,7 @@ impl VmRecord {
             last_exit_code: None,
             init: Vec::new(),
             init_completed: false,
+            cli_init_owner: None,
             remote_volumes: Vec::new(),
             env: Vec::new(),
             secret_refs: std::collections::BTreeMap::new(),
@@ -1283,6 +1293,7 @@ impl VmRecord {
             last_exit_code: None,
             init: Vec::new(),
             init_completed: false,
+            cli_init_owner: None,
             remote_volumes: Vec::new(),
             env: Vec::new(),
             secret_refs: std::collections::BTreeMap::new(),

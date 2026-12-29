@@ -2091,6 +2091,7 @@ impl ResolvedSpec {
             init,
             // A restored guest already ran its first start.
             init_completed: is_restore,
+            cli_init_owner: None,
             remote_volumes,
             env,
             secret_refs,
