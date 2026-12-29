@@ -1710,24 +1710,36 @@ pub async fn ensure_machine_running(
             entry.external_interceptor = interceptor;
         }
         // Use subprocess launch to avoid macOS fork-in-multithreaded-process issue.
-        let mut features = build_launch_features(
-            entry.manager.name(),
-            entry.source_smolmachine.as_deref(),
-            entry.packed_image_on_storage,
-            entry.image.as_deref(),
-            entry.resources.allowed_hosts.clone(),
-            entry.credentials.clone(),
-        )?;
-        features.cuda_fork_pool_size = entry.cuda_fork_pool_size;
-        features.cuda_vram_limit_mib = entry.cuda_vram_limit_mib;
-        features.forkable = entry.forkable;
-        features.external_interceptor = entry.external_interceptor;
+        let features = implicit_start_features(&entry, &record)?;
         entry
             .manager
             .ensure_running_via_subprocess(mounts, ports, resources, features)
     })
     .await
     .map_err(|e| crate::Error::agent("ensure running", e.to_string()))?
+}
+
+/// What an implicit start of `record`'s machine, whose entry is `entry`,
+/// launches with.
+fn implicit_start_features(
+    entry: &MachineEntry,
+    record: &crate::config::VmRecord,
+) -> crate::Result<crate::agent::LaunchFeatures> {
+    let mut features = build_launch_features(
+        Some(&record.name),
+        entry.source_smolmachine.as_deref(),
+        entry.packed_image_on_storage,
+        entry.image.as_deref(),
+        entry.resources.allowed_hosts.clone(),
+        entry.credentials.clone(),
+    )?;
+    features.cuda_fork_pool_size = entry.cuda_fork_pool_size;
+    features.cuda_vram_limit_mib = entry.cuda_vram_limit_mib;
+    features.forkable = entry.forkable;
+    features.external_interceptor = entry.external_interceptor;
+    // A branch reads its source's disk layers, which only the source's uid can.
+    features.uid_share_dir = record.vm_uid_owner().map(crate::agent::vm_data_dir);
+    Ok(features)
 }
 
 /// A paused machine must be resumed, never booted fresh: an implicit start
@@ -2507,6 +2519,26 @@ mod tests {
         let features =
             build_launch_features(None, None, true, Some("local:abc"), None, None).unwrap();
         assert_eq!(features.packed_layers_dir, None);
+    }
+
+    #[test]
+    fn an_implicit_start_of_a_branch_runs_as_its_source() {
+        let name = format!("implicit-uid-{:032x}", rand::random::<u128>());
+        let mut record = VmRecord::new(name.clone(), 1, 128, vec![], vec![], false);
+        let shared = |record: &VmRecord| {
+            let entry = crate::api::handlers::machines::machine_entry_from_record(
+                record,
+                AgentManager::for_vm(&name).unwrap(),
+            );
+            implicit_start_features(&entry, record)
+                .unwrap()
+                .uid_share_dir
+        };
+        assert_eq!(shared(&record), None);
+        record.golden = Some("parent".into());
+        record.fork_overlay_owner = Some("root".into());
+        assert_eq!(shared(&record), Some(crate::agent::vm_data_dir("root")));
+        let _ = std::fs::remove_dir_all(crate::agent::vm_data_dir(&name));
     }
 
     #[test]
