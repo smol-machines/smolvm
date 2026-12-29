@@ -1871,8 +1871,22 @@ fn checked_memory_url(raw: &str) -> Result<reqwest::Url, ApiError> {
 /// to the one job it exists for.
 const CHECKPOINT_SOURCE_HOSTS: [&str; 2] = ["storage.googleapis.com", "storage.cloud.google.com"];
 
+/// Whether `host` is an Amazon S3 bucket, `<bucket>.s3.<region>.amazonaws.com`.
+/// Nothing looser: other names under `amazonaws.com` are customers' own servers.
+fn is_s3_bucket_host(host: &str) -> bool {
+    host.strip_suffix(".amazonaws.com")
+        .and_then(|rest| rest.rsplit_once('.'))
+        .is_some_and(|(service, region)| {
+            !region.is_empty()
+                && service
+                    .strip_suffix(".s3")
+                    .is_some_and(|bucket| !bucket.is_empty())
+        })
+}
+
 /// Validate a checkpoint source URL, returning it only when it is an HTTPS URL
-/// pointing at [`CHECKPOINT_SOURCE_HOSTS`] (or a bucket subdomain of one).
+/// pointing at [`CHECKPOINT_SOURCE_HOSTS`] (or a bucket subdomain of one) or an
+/// S3 bucket.
 fn checked_checkpoint_source(raw: &str) -> Result<reqwest::Url, ApiError> {
     let url = reqwest::Url::parse(raw)
         .map_err(|error| ApiError::BadRequest(format!("invalid checkpoint source url: {error}")))?;
@@ -1886,7 +1900,8 @@ fn checked_checkpoint_source(raw: &str) -> Result<reqwest::Url, ApiError> {
         .ok_or_else(|| ApiError::BadRequest("checkpoint source url has no host".to_string()))?;
     let allowed = CHECKPOINT_SOURCE_HOSTS
         .iter()
-        .any(|h| host == *h || host.ends_with(&format!(".{h}")));
+        .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+        || is_s3_bucket_host(host);
     if !allowed {
         return Err(ApiError::BadRequest(format!(
             "checkpoint source host {host} is not an allowed object store"
@@ -2404,6 +2419,12 @@ mod checkpoint_source_tests {
             "https://10.0.0.2/",
             "file:///etc/shadow",
             "https://storage.googleapis.com.evil.test/o",
+            "https://b.s3.us-east-1.amazonaws.com.evil.test/o",
+            "https://ec2-1-2-3-4.compute-1.amazonaws.com/o",
+            "https://my-lb.us-east-1.elb.amazonaws.com/o",
+            "https://s3.us-east-1.amazonaws.com/b/o",
+            "https://xs3.us-east-1.amazonaws.com/o",
+            "https://b.s3..amazonaws.com/o",
             "https://evil.test/storage.googleapis.com",
             "gopher://storage.googleapis.com/",
         ] {
@@ -2428,6 +2449,7 @@ mod checkpoint_source_tests {
         for raw in [
             "https://storage.googleapis.com/smolmachines-snapshots/o.smolcheckpoint?x-goog-signature=ab",
             "https://smolmachines-snapshots.storage.googleapis.com/o.smolcheckpoint?x-goog-signature=ab",
+            "https://snapshots.s3.eu-west-1.amazonaws.com/o.smolcheckpoint?X-Amz-Signature=ab",
             "https://storage.cloud.google.com/smolmachines-snapshots/o.smolcheckpoint",
         ] {
             assert!(
