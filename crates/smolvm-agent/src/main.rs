@@ -9256,6 +9256,9 @@ fn handle_vm_exec_background(
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
     cmd.stdin(Stdio::null());
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: start_session is async-signal-safe.
+    unsafe { cmd.pre_exec(process::start_session) };
 
     match cmd.spawn() {
         Ok(child) => {
@@ -9377,16 +9380,8 @@ fn handle_vm_exec(
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                // setsid creates a new session and process group rooted at
-                // this child. killpg(pgid, SIGKILL) later hits all descendants.
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        // SAFETY: start_session is async-signal-safe.
+        unsafe { cmd.pre_exec(process::start_session) };
     }
 
     // Spawn the command
@@ -9646,7 +9641,6 @@ fn handle_interactive_vm_exec(
             &env,
             workdir.as_deref(),
             tty,
-            true,
             terminal.as_ref(),
         )
     } else {
@@ -9739,7 +9733,7 @@ fn spawn_direct_interactive_command(
     workdir: Option<&str>,
     tty: bool,
 ) -> Result<(Child, Option<pty::PtyMaster>), Box<dyn std::error::Error>> {
-    spawn_direct_interactive_command_controlled(command, env, workdir, tty, false, None)
+    spawn_direct_interactive_command_controlled(command, env, workdir, tty, None)
 }
 
 #[cfg(unix)]
@@ -9748,7 +9742,6 @@ fn spawn_direct_interactive_command_controlled(
     env: &[(String, String)],
     workdir: Option<&str>,
     tty: bool,
-    controlled: bool,
     terminal: Option<&smolvm_protocol::interactive_control::Terminal>,
 ) -> Result<(Child, Option<pty::PtyMaster>), Box<dyn std::error::Error>> {
     use std::os::unix::io::AsRawFd as _;
@@ -9798,9 +9791,8 @@ fn spawn_direct_interactive_command_controlled(
 
         Ok((child, Some(pty_master)))
     } else {
-        if controlled {
-            cmd.process_group(0);
-        }
+        // SAFETY: start_session is async-signal-safe.
+        unsafe { cmd.pre_exec(process::start_session) };
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -9817,7 +9809,6 @@ fn spawn_direct_interactive_command_controlled(
     env: &[(String, String)],
     workdir: Option<&str>,
     _tty: bool,
-    _controlled: bool,
     _terminal: Option<&smolvm_protocol::interactive_control::Terminal>,
 ) -> Result<(Child, Option<()>), Box<dyn std::error::Error>> {
     let mut cmd = Command::new(&command[0]);
@@ -11644,6 +11635,26 @@ mod tests {
             "a child holding stdout must not delay the timeout reply: {elapsed:?}"
         );
         assert!(gone, "{escaped} survived the timed-out command");
+    }
+
+    /// In the agent's group, a command's `kill 0` would stop the machine.
+    #[test]
+    fn detached_and_streamed_vm_execs_lead_their_own_session() {
+        let sleep = ["sleep".to_string(), "30".to_string()];
+        let AgentResponse::Completed { stdout, .. } = handle_vm_exec_background(&sleep, &[], None)
+        else {
+            panic!("the detached exec did not start");
+        };
+        let detached: libc::pid_t = String::from_utf8(stdout).unwrap().parse().unwrap();
+        let (mut streamed, _) = spawn_direct_interactive_command(&sleep, &[], None, false).unwrap();
+        for pid in [detached, streamed.id() as libc::pid_t] {
+            // SAFETY: getsid only reads, and both are this test's own children.
+            let session = unsafe { libc::getsid(pid) };
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            assert_eq!(session, pid);
+        }
+        streamed.wait().unwrap();
+        unsafe { libc::waitpid(detached, std::ptr::null_mut(), 0) };
     }
 
     #[test]

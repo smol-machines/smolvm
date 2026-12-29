@@ -284,9 +284,7 @@ pub fn open_pty(cols: u16, rows: u16) -> io::Result<(PtyMaster, OwnedFd)> {
 pub fn slave_pre_exec(slave_fd: RawFd) -> impl FnMut() -> io::Result<()> {
     move || {
         // Create a new session (detach from parent's controlling terminal).
-        if unsafe { libc::setsid() } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        crate::process::start_session()?;
 
         // Make the slave our controlling terminal.
         // SAFETY: TIOCSCTTY with arg 0 on a valid pty slave fd after setsid().
