@@ -482,9 +482,23 @@ pub fn over_budget(
     now: SystemTime,
     mut reclaims: impl FnMut(&Entry) -> u64,
 ) -> Vec<usize> {
-    let (mut held, mut available) = (held, available);
+    let Ok(chosen) = try_over_budget(entries, held, available, budget, policy, now, |entry| {
+        Ok::<_, std::convert::Infallible>(reclaims(entry))
+    });
+    chosen
+}
+
+fn try_over_budget<E>(
+    entries: &[Entry],
+    mut held: u64,
+    mut available: u64,
+    budget: Budget,
+    policy: &Policy,
+    now: SystemTime,
+    mut reclaim: impl FnMut(&Entry) -> Result<u64, E>,
+) -> Result<Vec<usize>, E> {
     if budget.fits(held, available) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut candidates: Vec<usize> = (0..entries.len())
         .filter(|&index| !entries[index].keep && idle(&entries[index], now) >= policy.grace)
@@ -495,12 +509,12 @@ pub fn over_budget(
         if budget.fits(held, available) {
             break;
         }
-        let bytes = reclaims(&entries[index]);
+        let bytes = reclaim(&entries[index])?;
         held = held.saturating_sub(bytes);
         available = available.saturating_add(bytes);
         chosen.push(index);
     }
-    chosen
+    Ok(chosen)
 }
 
 // ---------------------------------------------------------------------------
@@ -642,7 +656,12 @@ pub struct Report {
     pub held_bytes: u64,
 }
 
-fn forget_entry(store: &Path, entry: &Entry, keep: &Keep, report: &mut Report) -> io::Result<()> {
+fn forget_entry(
+    store: &Path,
+    entry: &Entry,
+    keep: &Keep,
+    report: &mut Report,
+) -> io::Result<Forgotten> {
     let outcome = match entry.id.as_deref() {
         Some(id) => forget_inner(store, id, keep, false)?,
         // No id: nothing can look it up, and it is past its grace.
@@ -659,12 +678,22 @@ fn forget_entry(store: &Path, entry: &Entry, keep: &Keep, report: &mut Report) -
         Forgotten::Deferred => report.in_use += 1,
         Forgotten::Absent => {}
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// Bring `store` within `policy`, keeping what `keep` names. Safe alongside
 /// captures, imports and restores, in this process or another.
 pub fn run(store: &Path, keep: &Keep, policy: &Policy) -> io::Result<Report> {
+    use crate::api::cache_base_budget::filesystem_space;
+    run_with_space(store, keep, policy, filesystem_space)
+}
+
+fn run_with_space(
+    store: &Path,
+    keep: &Keep,
+    policy: &Policy,
+    filesystem_space: impl FnOnce(&Path) -> Option<(u64, u64)>,
+) -> io::Result<Report> {
     let mut report = Report::default();
     if !store.is_dir() {
         return Ok(report);
@@ -691,7 +720,7 @@ pub fn run(store: &Path, keep: &Keep, policy: &Policy) -> io::Result<Report> {
     let mut pruned = store::prune_in_batches(store, PRUNE_BATCH)?;
     report.reclaimed_objects += pruned.removed_objects;
     report.reclaimed_bytes += pruned.removed_bytes;
-    let space = crate::api::cache_base_budget::filesystem_space(store);
+    let space = filesystem_space(store);
     let budget = Budget::for_capacity(space.map(|(capacity, _)| capacity), policy.max_bytes);
     let available = space.map_or(u64::MAX, |(_, available)| available);
     let remaining: Vec<Entry> = entries
@@ -700,23 +729,26 @@ pub fn run(store: &Path, keep: &Keep, policy: &Policy) -> io::Result<Report> {
         .filter(|(index, _)| !gone.contains(index))
         .map(|(_, entry)| entry.clone())
         .collect();
-    let chosen = over_budget(
+    let chosen = try_over_budget(
         &remaining,
         pruned.kept_bytes,
         available,
         budget,
         policy,
         now,
-        |entry| {
-            store::exclusive_objects(&published_dir(store).join(&entry.dir))
+        |entry| -> io::Result<u64> {
+            // Each removal can make shared objects exclusive to the next
+            // checkpoint. A deferred forget releases no links.
+            let bytes = store::exclusive_objects(&published_dir(store).join(&entry.dir))
                 .map(|(_, bytes)| bytes)
-                .unwrap_or(0)
+                .unwrap_or(0);
+            match forget_entry(store, entry, keep, &mut report)? {
+                Forgotten::Removed => Ok(bytes),
+                Forgotten::Deferred | Forgotten::Absent => Ok(0),
+            }
         },
-    );
+    )?;
     if !chosen.is_empty() {
-        for index in chosen {
-            forget_entry(store, &remaining[index], keep, &mut report)?;
-        }
         pruned = store::prune_in_batches(store, PRUNE_BATCH)?;
         report.reclaimed_objects += pruned.removed_objects;
         report.reclaimed_bytes += pruned.removed_bytes;
@@ -1140,6 +1172,74 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn age_checkpoint(store: &Path, id: &str) {
+        let dir = published_dir(store).join(format!("vm-{id}.checkpoint"));
+        for path in [dir.join("checkpoint.json"), dir] {
+            File::open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn trim_to_one_object(store: &Path) -> Report {
+        let before = store::prune_in_batches(store, PRUNE_BATCH).unwrap();
+        assert_eq!(before.kept_objects, 2);
+        let policy = Policy {
+            max_age: None,
+            grace: Duration::ZERO,
+            max_bytes: Some(before.kept_bytes / 2),
+        };
+        // Only the configured limit matters, regardless of free space on the test host.
+        let report = run_with_space(store, &Keep::default(), &policy, |_| None).unwrap();
+        assert_eq!(report.reclaimed_objects, 1);
+        assert_eq!(report.held_bytes, before.kept_bytes / 2);
+        report
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn budget_stops_when_a_shared_object_loses_its_last_checkpoint() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path();
+        let (first, second, newest) = ("1".repeat(32), "2".repeat(32), "3".repeat(32));
+        capture(store, &first, None, b"shared");
+        capture(store, &second, Some(&first), b"shared");
+        capture(store, &newest, Some(&second), b"newest");
+        age_checkpoint(store, &first);
+        age_checkpoint(store, &second);
+
+        let report = trim_to_one_object(store);
+        assert_eq!(report.forgotten, 2);
+        assert!(store::find_lineage(store, &newest).unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn budget_skips_bytes_held_by_a_pinned_checkpoint() {
+        if !crate::test_support::in_own_process!() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path();
+        let (old, new) = ("1".repeat(32), "2".repeat(32));
+        capture(store, &old, None, b"old");
+        capture(store, &new, Some(&old), b"new");
+        let pinned = pin(store, &old).unwrap().unwrap();
+        pinned._file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        age_checkpoint(store, &old);
+
+        let report = trim_to_one_object(store);
+        assert_eq!((report.in_use, report.forgotten), (1, 1));
+        assert!(store::find_lineage(store, &old).unwrap().is_some());
+        assert!(store::find_lineage(store, &new).unwrap().is_none());
     }
 
     #[test]
