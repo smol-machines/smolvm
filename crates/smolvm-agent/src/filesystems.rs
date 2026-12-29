@@ -18,9 +18,9 @@ use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-const CLIENT: &str = "/usr/local/bin/mighty-client";
+const CLIENT: &str = smolvm_protocol::FILESYSTEM_CLIENT;
 /// The client's cache and its journal of unpublished edits.
-const STATE: &str = "/storage/filesystems";
+const STATE: &str = smolvm_protocol::FILESYSTEM_CLIENT_HOME;
 /// How long a mount may take. Taking over from a computer that disappeared
 /// means waiting out its 45-second lease.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(90);
@@ -76,8 +76,7 @@ fn open(volume: &S3Volume) -> Result<String, String> {
     }
     let mut mounted = MOUNTED.lock().unwrap_or_else(|e| e.into_inner());
     // Its own mount, so a read-only one never asks for the right to write.
-    let mode = if volume.read_only { "ro" } else { "rw" };
-    let tag = format!("smolvm_fs_{mode}_{name}");
+    let tag = smolvm_protocol::filesystem_mount_tag(name, volume.read_only);
     let staging = Path::new(paths::VIRTIOFS_MOUNT_ROOT).join(&tag);
     if let Some(at) = mounted.iter().position(|m| m.staging == staging) {
         if matches!(
