@@ -490,6 +490,9 @@ impl ServeStartCmd {
             }
         }
 
+        // Images are named by requests from here on.
+        smolvm::registry::serve_requests();
+
         // Default-on, fail-closed: a `serve` node hosts untrusted tenant guests,
         // so force the STRICT egress floor (blocks cloud metadata, host LAN, the
         // control plane, loopback, and co-resident tenants) rather than inferring
