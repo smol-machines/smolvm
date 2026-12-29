@@ -52,6 +52,11 @@ pub const DEVICE_PROFILE_MOUNT_OWNERSHIP: &str = "smolvm-basic-mount-ownership-v
 pub const DEVICE_PROFILE_PACKED_MOUNT_OWNERSHIP: &str = "smolvm-packed-layers-mount-ownership-v1";
 /// Ownership-aware mounts alongside a carried image archive device.
 pub const DEVICE_PROFILE_ARCHIVE_MOUNT_OWNERSHIP: &str = "smolvm-image-archive-mount-ownership-v1";
+/// A guest with buckets or account filesystems mounted, whatever its image
+/// layers and mount ownership: a reader of this profile knows all of the above.
+/// Older ones refuse it instead of forgetting the mounts, which would leave the
+/// restored machine starting without them later.
+pub const DEVICE_PROFILE_REMOTE_VOLUMES: &str = "smolvm-remote-volumes-v1";
 /// Device profiles understood by this reader; this does not reserve capacity
 /// or waive the CPU, runtime ABI, archive, and device checks during restore.
 pub const SUPPORTED_DEVICE_PROFILES: &[&str] = &[
@@ -61,6 +66,7 @@ pub const SUPPORTED_DEVICE_PROFILES: &[&str] = &[
     DEVICE_PROFILE_MOUNT_OWNERSHIP,
     DEVICE_PROFILE_PACKED_MOUNT_OWNERSHIP,
     DEVICE_PROFILE_ARCHIVE_MOUNT_OWNERSHIP,
+    DEVICE_PROFILE_REMOTE_VOLUMES,
 ];
 const IMAGE_ARCHIVE_ASSET: &str = "checkpoint/image-archive.tar";
 const FIXED_MEMORY_OVERHEAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -2451,6 +2457,7 @@ fn capture_device_profile(vm: &VmRecord) -> &'static str {
         vm.packed_layer_source().is_some(),
         vm.packed_layer_source().is_none() && vm.local_image_layers_dir().is_some(),
         &checkpoint_host_mounts(vm),
+        !vm.remote_volumes.is_empty(),
     )
 }
 
@@ -2458,7 +2465,11 @@ fn checkpoint_device_profile(
     packed: bool,
     archive: bool,
     mounts: &[smolvm_pack::format::CheckpointHostMount],
+    remote_volumes: bool,
 ) -> &'static str {
+    if remote_volumes {
+        return DEVICE_PROFILE_REMOTE_VOLUMES;
+    }
     let owned = mounts
         .iter()
         .any(|mount| mount.recorded_ownership || mount.owner.is_some());
@@ -3072,6 +3083,10 @@ fn capture_with_completion(
             release_free_guest_memory(name, &control, stop_after_capture);
         }
         log_phase(name, "capture_free_memory_hint", &mut phase);
+        if stop_after_capture {
+            crate::remote_volume::hold_filesystems(name, &vm.remote_volumes);
+            log_phase(name, "capture_hold_filesystems", &mut phase);
+        }
     }
     if stop_after_capture {
         remove_paused_disks_marker(&crate::agent::vm_data_dir(name))?;
@@ -3640,6 +3655,7 @@ fn capture_with_completion(
                 .as_ref()
                 .is_some_and(|image| image.archive.is_some()),
             &host_mounts,
+            !vm.remote_volumes.is_empty(),
         )
         .to_string(),
         state: describe_asset(
@@ -3681,6 +3697,7 @@ fn capture_with_completion(
         workload: checkpoint_workload(name, vm),
         network: Some(checkpoint_network(vm)),
         host_mounts,
+        remote_volumes: crate::remote_volume::describe(&vm.remote_volumes),
         packed_layers,
         host_image,
         lineage: Some(smolvm_pack::format::CheckpointLineage {
@@ -5501,8 +5518,10 @@ pub fn validate_capture_profile(vm: &VmRecord, host_mounts: bool) -> Result<()> 
 
 /// [`validate_capture_profile`], and whether the capture stops the machine (a
 /// pause): its mighty volumes then stay where they are, attached to nothing
-/// until it is resumed, and need no capture of their own.
-fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, _stops: bool) -> Result<()> {
+/// until it is resumed, and need no capture of their own. A bucket or account
+/// filesystem goes along too: its client is in the saved memory and carries on
+/// as the same writer, which a copy that runs beside the original must not.
+fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, stops: bool) -> Result<()> {
     let mut unsupported = Vec::new();
     if vm.network_backend == Some(crate::network::NetworkBackend::Host) {
         unsupported.push("host networking");
@@ -5513,8 +5532,8 @@ fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, _stops: bool) -
     if !vm.published_sockets.is_empty() {
         unsupported.push("published sockets");
     }
-    if !vm.remote_volumes.is_empty() {
-        unsupported.push("remote volumes");
+    if !vm.remote_volumes.is_empty() && !stops {
+        unsupported.push("a mounted filesystem or bucket");
     }
     if !vm.secret_refs.is_empty() {
         unsupported.push("host secret references");
@@ -5562,10 +5581,11 @@ fn validate_capture_profile_of(vm: &VmRecord, host_mounts: bool, _stops: bool) -
     if unsupported.is_empty() {
         return Ok(());
     }
-    Err(Error::config(
+    // The machine's own settings, not a fault: nothing was saved and it runs on.
+    Err(Error::agent_conflict(
         "checkpoint machine",
         format!(
-            "the initial portable checkpoint profile does not support {}; stop or detach these resources before capture",
+            "a running machine cannot be saved with {}; `machine stop` keeps its disks",
             unsupported.join(", ")
         ),
     ))
@@ -7965,6 +7985,7 @@ pub fn validate_compatibility(checkpoint: &PortableCheckpointManifest) -> Result
             .as_ref()
             .is_some_and(|host| host.archive.is_some()),
         &checkpoint.host_mounts,
+        !checkpoint.remote_volumes.is_empty(),
     );
     if checkpoint.device_profile != expected_profile {
         return Err(Error::agent(
@@ -9694,6 +9715,7 @@ pub(crate) fn test_checkpoint_manifest() -> PortableCheckpointManifest {
         memory_kept_beside: false,
         volumes: Vec::new(),
         host_mounts: Vec::new(),
+        remote_volumes: Vec::new(),
         version: FORMAT_VERSION,
         runtime_abi: RUNTIME_ABI.to_string(),
         host_platform: crate::platform::Platform::current()
@@ -11538,6 +11560,7 @@ mod tests {
             memory_kept_beside: false,
             volumes: Vec::new(),
             host_mounts: Vec::new(),
+            remote_volumes: Vec::new(),
             version: FORMAT_VERSION,
             runtime_abi: RUNTIME_ABI.to_string(),
             host_platform: crate::platform::Platform::current()
@@ -13394,6 +13417,19 @@ mod tests {
         // A pack source is recorded in the checkpoint and reattached on restore.
         record.mounts.clear();
         validate_capture_profile(&record, false).unwrap();
+
+        // A machine with a bucket or filesystem mounted is saved only when it
+        // stops there: two running copies would be the same writer.
+        record.remote_volumes =
+            vec![crate::remote_volume::from_parts("s3://bucket", "/data", false).unwrap()];
+        validate_capture_profile_of(&record, true, true).unwrap();
+        let refused = validate_capture_profile(&record, true).unwrap_err();
+        assert!(refused.to_string().contains("filesystem or bucket"));
+        assert!(matches!(
+            crate::api::error::ApiError::from(refused),
+            crate::api::error::ApiError::Conflict(_)
+        ));
+        record.remote_volumes.clear();
         record.source_smolmachine = Some("/tmp/source.smolmachine".to_string());
         validate_capture_profile(&record, false).unwrap();
     }
@@ -13655,7 +13691,7 @@ mod tests {
                 mount.recorded_ownership = recorded;
                 mount.owner = owner;
                 let profile =
-                    checkpoint_device_profile(packed, archive, std::slice::from_ref(&mount));
+                    checkpoint_device_profile(packed, archive, std::slice::from_ref(&mount), false);
                 assert_eq!(
                     profile,
                     if recorded || owner.is_some() {

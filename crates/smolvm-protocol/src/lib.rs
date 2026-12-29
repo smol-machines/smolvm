@@ -211,6 +211,21 @@ pub const ROSETTA_TAG: &str = "rosetta";
 /// return the failure to the caller instead of as a server error.
 pub const REMOTE_VOLUME_REFUSED: &str = "refused the volume";
 
+/// The guest program that serves account filesystems, and its home on the
+/// storage disk.
+pub const FILESYSTEM_CLIENT: &str = "/usr/local/bin/mighty-client";
+/// Where [`FILESYSTEM_CLIENT`] keeps its cache and its unpublished edits.
+pub const FILESYSTEM_CLIENT_HOME: &str = "/storage/filesystems";
+
+/// Guest directory the agent mounts virtiofs shares and account filesystems
+/// under, for containers to bind.
+pub const GUEST_SHARE_ROOT: &str = "/run/smolvm/virtiofs";
+
+/// Name of an account filesystem's mount under [`GUEST_SHARE_ROOT`].
+pub fn filesystem_mount_tag(name: &str, read_only: bool) -> String {
+    format!("smolvm_fs_{}_{name}", if read_only { "ro" } else { "rw" })
+}
+
 /// Guest mount point for the Rosetta 2 Linux runtime. The ptrace wrapper execs
 /// `<ROSETTA_GUEST_PATH>/rosetta` (the translator), so this path is baked into
 /// both the wrapper and the `binfmt_misc` registration.

@@ -2445,6 +2445,7 @@ fn restore_create_request(
     name: &str,
     options: &RestoreCheckpointQuery,
     registry_token: Option<String>,
+    filesystems: Option<String>,
 ) -> Result<CreateMachineRequest, ApiError> {
     fn field<T: serde::de::DeserializeOwned>(
         raw: &Option<String>,
@@ -2462,6 +2463,7 @@ fn restore_create_request(
     let egress_rules: Vec<smolvm_protocol::EgressRule> =
         field(&options.egress_rules, "egress rules")?.unwrap_or_default();
     let volumes: Option<serde_json::Value> = field(&options.volumes, "volumes")?;
+    let filesystems: Option<serde_json::Value> = field(&filesystems, "filesystems")?;
     serde_json::from_value(serde_json::json!({
         "name": name,
         "ports": ports,
@@ -2473,6 +2475,7 @@ fn restore_create_request(
         "volumeNamespace": options.volume_namespace,
         "storageVolume": options.storage_volume,
         "volumes": volumes.unwrap_or_else(|| serde_json::json!([])),
+        "filesystems": filesystems.unwrap_or_else(|| serde_json::json!([])),
     }))
     .map_err(|error| ApiError::internal(format!("build checkpoint restore request: {error}")))
 }
@@ -2501,12 +2504,17 @@ pub async fn restore_portable_checkpoint(
     validate_vm_name(&name, "machine name").map_err(ApiError::BadRequest)?;
     // Pull credential for the pack a checkpoint's layers come from, sent as a
     // header so it stays out of URLs and request logs.
-    let registry_token = request
-        .headers()
-        .get("x-smolvm-registry-token")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let mut create = restore_create_request(&name, &options, registry_token)?;
+    let header = |headers: &axum::http::HeaderMap, name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    let registry_token = header(request.headers(), "x-smolvm-registry-token");
+    // `filesystems` of a create request, for a checkpoint of a machine that has
+    // them mounted. A header too: each carries the pass that opens it.
+    let filesystems = header(request.headers(), "x-smolvm-filesystems");
+    let mut create = restore_create_request(&name, &options, registry_token, filesystems)?;
     // The machine's RAM starts on its way at once, beside the checkpoint's own
     // fetch, into the directory its restore tree is made in.
     let memory = match options.memory_url.as_deref() {
@@ -9609,14 +9617,14 @@ mod tests {
             ..Default::default()
         };
         let named = options(r#"[{"name":"new","target":"/data"}]"#);
-        let create = restore_create_request("restored", &named, None).unwrap();
+        let create = restore_create_request("restored", &named, None, None).unwrap();
         let named: Vec<_> = create
             .volumes
             .iter()
             .map(|v| (&*v.name, &*v.target))
             .collect();
         assert_eq!(named, [("new", "/data")]);
-        assert!(restore_create_request("restored", &options("new"), None).is_err());
+        assert!(restore_create_request("restored", &options("new"), None, None).is_err());
     }
 
     /// A restore's egress fields reach the create request it runs, so the
@@ -9628,7 +9636,7 @@ mod tests {
             let url = reqwest::Url::parse_with_params("http://node/checkpoint", query).unwrap();
             let uri: axum::http::Uri = url.as_str().parse().unwrap();
             let Query(options) = Query::<RestoreCheckpointQuery>::try_from_uri(&uri).unwrap();
-            restore_create_request("restored", &options, None)
+            restore_create_request("restored", &options, None, None)
         };
         let captured = restore(&[]).unwrap();
         assert_eq!(captured.allowed_cidrs, None);
