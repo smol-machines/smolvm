@@ -546,13 +546,9 @@ pub(crate) fn matches(image: &ImageRecord, filters: &Filters) -> bool {
 }
 
 /// `docker images --filter reference=...`: a shell-style pattern against
-/// `repo:tag`, or against the repository alone when it has no tag part.
+/// `repo:tag` or the repository alone, including any registry port.
 fn reference_matches(pattern: &str, repo_tag: &str) -> bool {
-    let repo = repo_tag
-        .rsplit_once(':')
-        .map(|(r, _)| r)
-        .unwrap_or(repo_tag);
-    glob(pattern, repo_tag) || (!pattern.contains(':') && glob(pattern, repo))
+    glob(pattern, repo_tag) || glob(pattern, smolvm_protocol::image_repo(repo_tag))
 }
 
 fn glob(pattern: &str, text: &str) -> bool {
@@ -1267,6 +1263,16 @@ mod tests {
         assert!(reference_matches("alp*", "alpine:3"));
         assert!(!reference_matches("busybox", "alpine:latest"));
         assert!(reference_matches("*/app:*", "user/app:1"));
+    }
+
+    #[test]
+    fn a_registry_port_is_not_a_tag_in_a_reference_filter() {
+        let image = "registry:5000/team/app:v1";
+        assert!(reference_matches("registry:5000/team/app", image));
+        assert!(reference_matches("registry:5000/*/app", image));
+        assert!(reference_matches("registry:5000/team/app:v*", image));
+        assert!(!reference_matches("registry:5000/team/app:v2", image));
+        assert!(!reference_matches("registry:5001/team/app", image));
     }
 
     #[test]
